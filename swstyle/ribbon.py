@@ -94,6 +94,7 @@ try:
 except Exception:
     TABS_IN_TITLE = False
 RIBBON_SEP_GAP = 9 if sys.platform == "darwin" else 0
+RIBBON_ISLANDS = sys.platform == "darwin"
 
 T = style.T                        # the theme's colours (T.pane, T.qat, ...), read when painting
 LOGO_RED = QtGui.QColor("#d4202a")
@@ -227,7 +228,7 @@ class OverflowStrip(QtWidgets.QFrame):
 
 
 class RibbonPage(QtWidgets.QWidget):
-    LEFT = 3
+    LEFT = 10 if sys.platform == "darwin" else 3
     RESERVED = 26   # chevron / collapse column on the right
 
 
@@ -428,7 +429,49 @@ class RibbonPage(QtWidgets.QWidget):
         visible = [w for w, _ in self.items if not w.isHidden()]
         if visible and isinstance(visible[-1], Separator):
             visible[-1].hide()
+        self._note_islands()
         return overflow
+
+    # macOS: each group of the ribbon sits on a rounded "island" a shade off the bar, as the toolbar groups of
+    # recent Mac apps do, in place of rules between the groups
+    ISLAND_PAD = 6
+    ISLAND_RADIUS = 9
+    islands = ()
+
+    def _note_islands(self):
+        if not RIBBON_ISLANDS:
+            return
+        spans, current = [], None
+        for w, _keys in self.items:
+            if w.isHidden():
+                continue
+            if isinstance(w, Separator):
+                if current is not None:
+                    spans.append(current)
+                current = None
+                continue
+            g = w.geometry()
+            current = (g.left(), g.right()) if current is None else (min(current[0], g.left()), max(current[1], g.right()))
+        if current is not None:
+            spans.append(current)
+        pad = self.s(self.ISLAND_PAD)
+        spans = tuple((max(0, a - pad), b + pad) for a, b in spans)
+        if spans != self.islands:
+            self.islands = spans
+            self.update()
+
+    def paintEvent(self, event):
+        if not (RIBBON_ISLANDS and self.islands):
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QtGui.QColor(255, 255, 255, 16) if style.dark() else QtGui.QColor(0, 0, 0, 12))
+        r = self.s(self.ISLAND_RADIUS)
+        top = self.s(2)
+        for a, b in self.islands:
+            p.drawRoundedRect(QtCore.QRectF(a, top, b - a, self.height() - 2 * top), r, r)
+        p.end()
 
     def buttons(self):
         """The page's CommandButtons; a page not yet built has none (its state is read when built)."""
