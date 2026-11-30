@@ -385,7 +385,11 @@ class _Sidebar(QtCore.QObject):
         dock.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
         dock.setFloating(True)
         dock.setWindowFlag(QtCore.Qt.FramelessWindowHint, True)
-        dock.show()
+        dock.hide()         # shown with the main window, not before it (the start-up cover keeps that one unseen)
+        self._wait = QtCore.QTimer(self)
+        self._wait.setInterval(250)
+        self._wait.timeout.connect(self._shown_yet)
+        self._wait.start()
         _GLASS_WINDOWS.append(dock)
         _install_clear()
         self.grip = _Grip(self)
@@ -401,7 +405,8 @@ class _Sidebar(QtCore.QObject):
 
     def place(self):
         central = self.mw.centralWidget()
-        if central is None or not self.mw.isVisible():
+        if central is None or not self._main_shown():
+            self.dock.hide()
             return
         origin = central.mapToGlobal(QtCore.QPoint(0, 0))
         m = SIDEBAR_MARGIN
@@ -418,9 +423,20 @@ class _Sidebar(QtCore.QObject):
         # a fixed size: Qt's own resizing of a floating pane (from every edge) is off; the grip sets the width
         self.dock.setFixedSize(self.width, height)
         self.dock.move(origin.x() + m, top)
-        self.dock.setVisible(not self.mw.isMinimized())
+        self.dock.setVisible(self._main_shown())
         self.grip.setGeometry(self.width - GRIP, 0, GRIP, height)
         self.grip.raise_()
+
+    def _main_shown(self):
+        mw = self.mw
+        return mw.isVisible() and not mw.isMinimized() and mw.windowOpacity() >= 0.99
+
+    def _shown_yet(self):
+        if self._main_shown():
+            self._wait.stop()
+            self.place()
+            QtCore.QTimer.singleShot(0, self._native)
+            QtCore.QTimer.singleShot(1500, self.place)
 
     def set_width(self, width):
         width = min(SIDEBAR_MAX, max(SIDEBAR_MIN, int(width)))
