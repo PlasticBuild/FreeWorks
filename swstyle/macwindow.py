@@ -40,6 +40,88 @@ def wanted():
     return sys.platform == "darwin" and not paths.frameless() and paths.params().GetBool("UnifiedTitleBar", True)
 
 
+def glass_wanted():
+    """Translucent panes over a blur of what lies behind the window (Mod/FreeWorks/Glass, on by default)."""
+    return wanted() and paths.params().GetBool("Glass", True)
+
+
+def prepare(mw):
+    """Before the window first shows: a translucent window can only be asked for then."""
+    if glass_wanted() and mw is not None and not mw.isVisible():
+        mw.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+
+
+class _Rect(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double), ("w", ctypes.c_double), ("h", ctypes.c_double)]
+
+
+def _class(name):
+    lib = _objc()
+    lib.objc_getClass.restype = c_void_p
+    lib.objc_getClass.argtypes = [ctypes.c_char_p]
+    return c_void_p(lib.objc_getClass(name.encode()))
+
+
+def _glass(window, view):
+    """A blur of what lies behind the window (an NSVisualEffectView, as the Finder's sidebar has) under the Qt
+    content, which paints its panes translucent. A translucent window gets no such view from AppKit: one is
+    made, the size of the frame, below the content; the window stops painting an opaque background."""
+    lib = _objc()
+    _send(window, "setOpaque:", False, restype=None, argtypes=[c_bool])
+    _send(window, "setBackgroundColor:", _send(_class("NSColor"), "clearColor"), restype=None, argtypes=[c_void_p])
+    frame = _send(view, "superview")
+    subviews = _send(frame, "subviews")
+    effect = None
+    for i in range(_send(subviews, "count", restype=c_ulong)):
+        sub = _send(subviews, "objectAtIndex:", i, argtypes=[c_ulong])
+        if lib.object_getClassName(sub).decode(errors="replace") == "NSVisualEffectView":
+            effect = sub
+            break
+    if effect is None:
+        bounds = _send(frame, "bounds", restype=_Rect)
+        effect = _send(_send(_class("NSVisualEffectView"), "alloc"), "initWithFrame:", bounds, argtypes=[_Rect])
+        _send(effect, "setAutoresizingMask:", 18, restype=None, argtypes=[c_ulong])       # width and height
+        _send(frame, "addSubview:positioned:relativeTo:", effect, -1, view, restype=None,   # NSWindowBelow
+              argtypes=[c_void_p, c_long, c_void_p])
+    _send(effect, "setBlendingMode:", 0, restype=None, argtypes=[c_long])        # behind the window
+    _send(effect, "setMaterial:", MATERIAL_SIDEBAR, restype=None, argtypes=[c_long])
+    _send(effect, "setState:", 1, restype=None, argtypes=[c_long])               # active, also unfocused
+    _install_clear()
+
+
+def _clear_first(obj, event):
+    """Qt on macOS does not clear a translucent window's dirty region before painting it: each translucent pane
+    painted over its last picture (an inactive ribbon tab, the tree's rows before a scroll showed through). The
+    region goes back to transparent first, for the window and every scroll area's viewport (they paint alone)."""
+    try:
+        from PySide import QtGui
+        shell = _state["shell"]
+        mw = shell.window if shell is not None else None
+        if mw is None or not isinstance(obj, QtWidgets.QWidget):
+            return False
+        if obj is not mw:
+            parent = obj.parentWidget()
+            if not isinstance(parent, QtWidgets.QAbstractScrollArea) or parent.viewport() is not obj \
+                    or obj.inherits("QOpenGLWidget") or obj.window() is not mw:
+                return False
+        painter = QtGui.QPainter(obj)
+        painter.setCompositionMode(QtGui.QPainter.CompositionMode_Clear)
+        for rect in event.region():
+            painter.fillRect(rect, QtCore.Qt.transparent)
+        painter.end()
+    except Exception as error:
+        _fw_log("macwindow.py:clear", error)
+    return False
+
+
+def _install_clear():
+    from . import events
+    events.register("macwindow-glass-clear", (QtCore.QEvent.Paint,), _clear_first)
+
+
+MATERIAL_SIDEBAR = 7        # NSVisualEffectMaterialSidebar
+
+
 def _objc():
     if _state["objc"] is None:
         lib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
@@ -97,6 +179,8 @@ def apply(mw=None):
         _send(window, "setTitlebarAppearsTransparent:", True, restype=None, argtypes=[c_bool])
         _send(window, "setTitleVisibility:", TITLE_HIDDEN, restype=None, argtypes=[c_long])
         _hide_title_background(window)
+        if glass_wanted() and mw.testAttribute(QtCore.Qt.WA_TranslucentBackground):
+            _glass(window, c_void_p(int(mw.winId())))
     except Exception as error:
         _fw_log("macwindow.py:apply", error)
         return False

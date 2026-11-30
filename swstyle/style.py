@@ -886,6 +886,12 @@ if sys.platform == "darwin":
     })
     _DARK_DISABLED.update({"WindowText": "#6e6e6e", "Text": "#6e6e6e", "ButtonText": "#6e6e6e",
                            "Base": "#222222", "Highlight": "#3a3a3a", "HighlightedText": "#8a8a8a"})
+    # Glass (macwindow.py): the panes let the blur behind the window through (#AARRGGBB)
+    _GLASS_PARAM = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks")
+    if _GLASS_PARAM.GetBool("Glass", True) and _GLASS_PARAM.GetBool("UnifiedTitleBar", True) and \
+            not _GLASS_PARAM.GetBool("Frameless", False):
+        TOKENS["Dark"].update({"pane": "#9e262626", "qat": "#9e262626", "tab": "#b81e1e1e"})
+        _DARK.update({"Window": "#9e262626", "Base": "#8c1e1e1e", "AlternateBase": "#8c232323"})
 _AMOLED = dict(_DARK, **{
     "Window": "#000000", "Base": "#000000", "AlternateBase": "#0e0e0e", "ToolTipBase": "#0a0a0a",
     "Button": "#161616", "Light": "#333333", "Midlight": "#242424", "Mid": "#161616", "Dark": "#0a0a0a",

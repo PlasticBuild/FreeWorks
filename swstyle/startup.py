@@ -1213,6 +1213,11 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: settings not applied at start: %s\n" % error)
     mw = Gui.getMainWindow()
+    try:
+        from . import macwindow         # macOS: a translucent window for the glass panes, asked for before it shows
+        macwindow.prepare(mw)
+    except Exception as _fw_err:
+        _fw_log("startup.py:glass", _fw_err)
     if paths.frameless() and mw is not None and not mw.isVisible():
         mw.setWindowFlag(Qt.FramelessWindowHint, True)
     try:
