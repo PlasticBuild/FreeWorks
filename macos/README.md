@@ -16,3 +16,21 @@ macOS behaviour is set by preferences under `Mod/FreeWorks` (Tools > Edit parame
 `RightButtonTurn`, `ReverseWheelZoom`, `ProxyWhileMoving`, `CenterAtLaunch`.
 
 Not working on macOS: the embedded 3D Slicer tab (Windows and X11 only).
+
+## Screenshots
+
+Before (0.4.1-alpha as it started on macOS: drawn Windows buttons, 9 px text, no menus in the Mac menu bar):
+
+![before](screenshots/00-before.png)
+
+After: one title row with the traffic lights, the ribbon's groups on islands, the tabs as a peninsula from the
+left edge, the glass side pane (`GlassSidebar`), the system font and dark colours.
+
+![part](screenshots/01-part-features.png)
+![sketch tab](screenshots/02-sketch-tab.png)
+![simulation tab](screenshots/03-simulation-tab.png)
+
+A right-click menu, and the menus in the Mac's own menu bar:
+
+![context menu](screenshots/04-context-menu.png)
+![menu bar](screenshots/05-mac-menu-bar.png)
