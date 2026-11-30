@@ -1336,6 +1336,13 @@ def qss():
     except Exception as _fw_err:
         _fw_log("style.py:tree-text", _fw_err)
     try:
+        from . import macwindow         # glass: the side pane's lists let the pane's one tint show (theirs was black)
+        if macwindow.glass_wanted():
+            sheet += ("\n#SWLeftDock QAbstractScrollArea, #SWLeftDock QAbstractScrollArea > QWidget#qt_scrollarea_viewport"
+                      " { background: transparent; }\n")
+    except Exception as _fw_err:
+        _fw_log("style.py:glass-lists", _fw_err)
+    try:
         from . import macmenus          # macOS: pop-up menus as AppKit draws them
         sheet += macmenus.qss()
     except Exception as _fw_err:
