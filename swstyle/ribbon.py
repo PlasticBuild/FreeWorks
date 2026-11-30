@@ -18,6 +18,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
 import time
 
 import FreeCAD as App
@@ -82,6 +83,8 @@ def _sweep():
         _sweep_timer.stop()
 
 Qt = QtCore.Qt
+# macOS shows the menu bar outside the window, at the top of the screen
+NATIVE_MENU_BAR = sys.platform == "darwin"
 
 T = style.T                        # the theme's colours (T.pane, T.qat, ...), read when painting
 LOGO_RED = QtGui.QColor("#d4202a")
@@ -1226,6 +1229,8 @@ class QatRow(QtWidgets.QWidget):
             _fw_log("ribbon.py:pin_restore", _fw_err)
 
     def _restore_pin(self):
+        if NATIVE_MENU_BAR:
+            return
         if alive(self) and not self.menus.pinned:
             self.show_menus()
             self.menus.pin.setChecked(True)
@@ -1249,6 +1254,8 @@ class QatRow(QtWidgets.QWidget):
             _fw_log("ribbon.py:span_tip", _fw_err)
 
     def show_menus(self):
+        if NATIVE_MENU_BAR:
+            return          # the menus are in the Mac's own menu bar (swmenus): no copy of them in the window
         if not self.menus.isVisible():
             self.menus.rebuild()
             self.menus.move(self.logo.width() + 1, 1)

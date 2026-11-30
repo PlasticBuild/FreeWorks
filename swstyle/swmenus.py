@@ -27,6 +27,7 @@ def _fw_log(site, err):
 
 import FreeCAD as App
 import FreeCADGui as Gui
+import sys
 import time
 from PySide import QtCore, QtGui, QtWidgets
 
@@ -1711,6 +1712,23 @@ def _find_action(menu, label, out, depth=0):
                 return
 
 
+def _fill_empty_for_cocoa(mine, hidden):
+    """macOS shows the menu bar natively, and Cocoa leaves out a menu with no entries. Ours are filled when
+    they open (aboutToShow), so an empty one never showed and never opened: File, Insert, Tools and Help were
+    missing from the Mac's menu bar. An empty one shown in the bar is filled now; opening it fills it again
+    for the moment, as on Windows."""
+    titles = {PREFIX + t.replace("&", ""): (t, e) for t, e in MENUS}
+    for name, a in mine.items():
+        menu = a.menu() if alive(a) else None
+        if name in hidden or menu is None or not alive(menu) or menu.actions() or name not in titles:
+            continue
+        title, entries = titles[name]
+        try:
+            _opened(menu, title, entries)
+        except Exception as _fw_err:
+            _fw_log("swmenus.py:cocoa-fill", _fw_err)
+
+
 def build_top(title, entries, parent):
     menu = _new_menu(title, parent)
     menu.setObjectName(PREFIX + title.replace("&", ""))
@@ -2089,6 +2107,8 @@ def _hook():
         for name, a in mine.items():
             if a.isVisible() == (name in hidden):
                 a.setVisible(name not in hidden)
+        if sys.platform == "darwin":
+            _fill_empty_for_cocoa(mine, hidden)
         if window and window[0].isVisible() == (WINDOW_MENU in hidden):
             window[0].setVisible(WINDOW_MENU not in hidden)
         visible = [a for a in bar.actions() if a.isVisible()]
