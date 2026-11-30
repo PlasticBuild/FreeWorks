@@ -93,7 +93,7 @@ try:
         "User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("TabsInTitleRow", False)
 except Exception:
     TABS_IN_TITLE = False
-RIBBON_SEP_GAP = 15 if sys.platform == "darwin" else 0
+RIBBON_SEP_GAP = 13 if sys.platform == "darwin" else 0
 RIBBON_ISLANDS = sys.platform == "darwin"
 
 T = style.T                        # the theme's colours (T.pane, T.qat, ...), read when painting
@@ -338,7 +338,7 @@ class RibbonPage(QtWidgets.QWidget):
     def _set_compact(self, on):
         """Use Large Buttons with Text off: every button a small icon, the groups side by side in one row
         (the separators between them kept)."""
-        h = self.s(SMALL_H if on else 70)
+        h = self.s(SMALL_H if on else 70 + 2 * ISLAND_VPAD)
         self.setFixedHeight(h)
         for w, _ in self.items:
             if isinstance(w, Separator):
