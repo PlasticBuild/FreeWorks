@@ -138,6 +138,12 @@ def _left_band(sh, height):
     lay = pane.layout() if pane is not None and _alive(pane) else None
     if lay is None:
         return
+    try:
+        dock = getattr(sh, "left_dock", None)
+        if dock is not None and dock.isFloating():
+            height = 0          # the glass side pane (macwindow.py) starts under the tab row itself: no band in it
+    except Exception as _fw_err:
+        _fw_log("tabstrip.py:left-band", _fw_err)
     m = lay.contentsMargins()
     if m.top() != height:
         lay.setContentsMargins(m.left(), height, m.right(), m.bottom())
