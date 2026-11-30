@@ -35,6 +35,12 @@ _state = {"shell": None, "filter": None, "timer": None, "band": None, "geometry"
 
 
 def wanted():
+    try:
+        from . import ribbon
+        if ribbon.TABS_IN_TITLE:
+            return False        # macOS: the tabs are in the title row (ribbon.TopBar._tabs_into_title)
+    except Exception as _fw_err:
+        _fw_log("tabstrip.py:title-tabs", _fw_err)
     return App.ParamGet(PARAM).GetBool("TabsOnGraphicsArea", True)
 
 
