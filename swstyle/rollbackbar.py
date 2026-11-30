@@ -1064,6 +1064,12 @@ class RollbackBar(QtCore.QObject):
         if not enabled():
             self.detach()
             return
+        try:
+            from . import docgen
+            if docgen.interacting():
+                return          # not during a drag or a zoom in the view: the next tick catches up
+        except Exception as _fw_err:
+            _fw_log("rollbackbar.py:interacting", _fw_err)
         if _recomputing():
             self._looks_last = None      # one full pass when the rebuild ends
             return
@@ -1095,7 +1101,16 @@ class RollbackBar(QtCore.QObject):
 
     @staticmethod
     def _looks_sig():
-        """What the grey-under-the-bar looks hang on: each open document's bodies, their Tip and size."""
+        """What the grey-under-the-bar looks hang on: each open document's bodies, their Tip and size
+        (kept for the documents' generation: it walked every object of every document 4 times a second)."""
+        try:
+            from . import docgen
+            return docgen.cached(("rollback_looks",), RollbackBar._looks_sig_now)
+        except Exception:
+            return RollbackBar._looks_sig_now()
+
+    @staticmethod
+    def _looks_sig_now():
         out = []
         for doc in App.listDocuments().values():
             for obj in doc.Objects:

@@ -66,7 +66,9 @@ _OBSERVER = []
 
 
 _VIEW_LOOK = [0.0]
-VIEW_LOOK = 0.5      # s: how often a view-only change (Display Mode, Visibility) is looked for
+VIEW_LOOK = 2.0      # s: how often a view-only change (Display Mode) is looked for with the documents unchanged
+VIEW_LOOK_CHANGED = 0.5     # s: after a document change (docgen)
+_DOC_GEN = [-1]
 
 
 def _view_look():
@@ -74,9 +76,17 @@ def _view_look():
     see it, but such an observer breaks FEM's mesh view providers ("Cannot add static property"), so the
     tick looks again twice a second instead."""
     import time
+    from . import docgen
+    if docgen.interacting():
+        return              # not during a drag or a zoom: the walk below reads every object
     now = time.monotonic()
-    if now - _VIEW_LOOK[0] >= VIEW_LOOK:
+    gen = docgen.generation()
+    # after a document change (Visibility among them) look again within half a second, as before; with
+    # nothing changed only a view-only change (Display Mode) can be missed, so every 2 s is enough
+    wait = VIEW_LOOK_CHANGED if gen != _DOC_GEN[0] else VIEW_LOOK
+    if now - _VIEW_LOOK[0] >= wait:
         _VIEW_LOOK[0] = now
+        _DOC_GEN[0] = gen
         # only a real change counts: bumping every time made each tick read every shape again, twice a
         # second, forever (a whole core on a 144-part model)
         sig = _view_signature()

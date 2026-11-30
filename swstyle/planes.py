@@ -300,8 +300,17 @@ def picked_planes(doc_name):
 def shown_planes(doc_name):
     """The origin planes FreeCAD shows (View > Hide / Show > Planes, or the origin shown)."""
     doc = App.getDocument(doc_name)
-    return [o for o in doc.Objects if (o.TypeId == PLANE and _origins(o) and drawn_by_freecad(o))
-            or (o.TypeId in DATUMS and _datum_shown(o))]
+    # the planes and datums are kept for the documents' generation; only their few visibilities are read
+    # each pass (the pass walked every object, 40 ms on 10 000 objects)
+    # (a shown origin's or plane's Visibility is a document property too: a change moves the generation)
+    from . import docgen
+    origin_planes = docgen.cached(("shown_origin_planes", doc.Name), lambda: [
+        o for o in docgen.objects_of_type(doc, PLANE) if _origins(o) and drawn_by_freecad(o)])
+    datums = [o for o in docgen.objects_of_type(doc, *DATUMS) if _datum_shown(o)]
+    if not datums:
+        return list(origin_planes)
+    names = {o.Name for o in origin_planes} | {o.Name for o in datums}
+    return [o for o in docgen.objects_of_type(doc, PLANE, *DATUMS) if o.Name in names]
 
 
 def _datum_shown(plane):

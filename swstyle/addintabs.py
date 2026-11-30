@@ -720,7 +720,12 @@ def _active_analysis(doc):
         for parent in o.InList:
             if parent.isDerivedFrom("Fem::FemAnalysis"):
                 return parent
-    found = [o for o in doc.Objects if o.isDerivedFrom("Fem::FemAnalysis")]
+    try:
+        from . import docgen         # polled by the simulation tabs: kept for the documents' generation
+        found = docgen.cached(("fem_analyses", doc.Name),
+                              lambda: [o for o in doc.Objects if o.isDerivedFrom("Fem::FemAnalysis")])
+    except Exception:
+        found = [o for o in doc.Objects if o.isDerivedFrom("Fem::FemAnalysis")]
     return found[-1] if found else None
 
 

@@ -92,7 +92,14 @@ def assembly_of(doc=None):
         key = ("assembly_of", doc.Name, g if g >= 0 else len(doc.Objects), g >= 0)
     except Exception:
         return _assembly_of(doc)
-    found = tickcache.get(key, lambda: _assembly_of(doc))
+    if g >= 0:
+        # asmgen's count moves on every object created, deleted or rebuilt: the answer is kept until then
+        # (kept for one pass of the event loop only, a document without an assembly was walked object by
+        # object on every rollback tick and tree paint)
+        from . import docgen
+        found = docgen.cached(key, lambda: _assembly_of(doc))
+    else:
+        found = tickcache.get(key, lambda: _assembly_of(doc))
     if found is not None:
         try:
             found.Name      # deleted since
