@@ -118,13 +118,29 @@ def _make_room(mw):
         row.relayout()
 
 
+def _rehide():
+    shell = _state["shell"]
+    if shell is None or not wanted():
+        return
+    try:
+        _hide_title_background(_ns_window(shell.window))
+    except Exception as error:
+        _fw_log("macwindow.py:rehide", error)
+
+
 class _Watch(QtCore.QObject):
-    """Full screen and back, or a style change, can give the window Qt's own style mask again."""
+    """Full screen and back, or a style change, can give the window Qt's own style mask again; AppKit shows the
+    title bar's background again when the window becomes active or is laid out (after the first show)."""
 
     def eventFilter(self, obj, event):
-        if isinstance(event, QtCore.QEvent) and event.type() in (
-                QtCore.QEvent.Show, QtCore.QEvent.WindowStateChange, QtCore.QEvent.StyleChange):
+        if not isinstance(event, QtCore.QEvent):
+            return False
+        t = event.type()
+        if t in (QtCore.QEvent.Show, QtCore.QEvent.WindowStateChange, QtCore.QEvent.StyleChange):
             QtCore.QTimer.singleShot(0, apply)
+        elif t in (QtCore.QEvent.ActivationChange, QtCore.QEvent.WindowActivate, QtCore.QEvent.WindowDeactivate,
+                   QtCore.QEvent.Resize):
+            QtCore.QTimer.singleShot(0, _rehide)
         return False
 
 
