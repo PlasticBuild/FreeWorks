@@ -337,12 +337,38 @@ class _Watch(QtCore.QObject):
 # 3D view). A window of its own does: the side pane floats over the left of the document area as a frameless
 # child window with a blur of what is under it (the 3D view runs on beneath), rounded, with a shadow, as the
 # sidebars of recent Mac apps do. Preference: Mod/FreeWorks/GlassSidebar (off by default).
-SIDEBAR_MARGIN = 8
-SIDEBAR_RADIUS = 14.0
+SIDEBAR_MARGIN = 0          # flush with the window's left edge, as a docked pane
+SIDEBAR_RADIUS = 0.0
+SIDEBAR_MIN, SIDEBAR_MAX = 180, 700
+GRIP = 6                    # px at the pane's right edge that resize it
 
 
 def glass_sidebar_wanted():
     return wanted() and paths.params().GetBool("GlassSidebar", False)
+
+
+class _Grip(QtWidgets.QWidget):
+    """The pane's right edge: dragged, it sets the pane's width (the only way the pane is resized)."""
+
+    def __init__(self, sidebar):
+        super().__init__(sidebar.dock)
+        self.sidebar = sidebar
+        self.setCursor(QtCore.Qt.SizeHorCursor)
+        self._from = None
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton:
+            self._from = (event.globalPosition().x(), self.sidebar.width)
+
+    def mouseMoveEvent(self, event):
+        if self._from is not None:
+            width = int(self._from[1] + event.globalPosition().x() - self._from[0])
+            self.sidebar.set_width(width)
+
+    def mouseReleaseEvent(self, event):
+        if self._from is not None:
+            self._from = None
+            paths.params().SetInt("GlassSidebarWidth", int(self.sidebar.width))
 
 
 class _Sidebar(QtCore.QObject):
@@ -351,7 +377,8 @@ class _Sidebar(QtCore.QObject):
         self.shell = shell
         self.mw = shell.window
         self.dock = shell.left_dock
-        self.width = max(220, self.dock.width())
+        kept = paths.params().GetInt("GlassSidebarWidth", 0)
+        self.width = min(SIDEBAR_MAX, max(SIDEBAR_MIN, kept or self.dock.width()))
         self.effect = None
         dock = self.dock
         dock.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
@@ -360,6 +387,8 @@ class _Sidebar(QtCore.QObject):
         dock.show()
         _GLASS_WINDOWS.append(dock)
         _install_clear()
+        self.grip = _Grip(self)
+        self.grip.show()
         self.mw.installEventFilter(self)
         central = self.mw.centralWidget()
         if central is not None:
@@ -374,8 +403,19 @@ class _Sidebar(QtCore.QObject):
             return
         origin = central.mapToGlobal(QtCore.QPoint(0, 0))
         m = SIDEBAR_MARGIN
-        self.dock.setGeometry(origin.x() + m, origin.y() + m, self.width, max(100, central.height() - 2 * m))
+        height = max(100, central.height() - 2 * m)
+        # a fixed size: Qt's own resizing of a floating pane (from every edge) is off; the grip sets the width
+        self.dock.setFixedSize(self.width, height)
+        self.dock.move(origin.x() + m, origin.y() + m)
         self.dock.setVisible(not self.mw.isMinimized())
+        self.grip.setGeometry(self.width - GRIP, 0, GRIP, height)
+        self.grip.raise_()
+
+    def set_width(self, width):
+        width = min(SIDEBAR_MAX, max(SIDEBAR_MIN, int(width)))
+        if width != self.width:
+            self.width = width
+            self.place()
 
     def _native(self):
         try:
@@ -386,7 +426,8 @@ class _Sidebar(QtCore.QObject):
             _send(window, "setOpaque:", False, restype=None, argtypes=[c_bool])
             _send(window, "setBackgroundColor:", _send(_class("NSColor"), "clearColor"), restype=None,
                   argtypes=[c_void_p])
-            _send(window, "setHasShadow:", True, restype=None, argtypes=[c_bool])
+            _send(window, "setHasShadow:", False, restype=None, argtypes=[c_bool])
+            _send(window, "setMovable:", False, restype=None, argtypes=[c_bool])       # docked: not dragged about
             if self.effect is None:
                 frame = _send(view, "superview")
                 effect = _send(_send(_class("NSVisualEffectView"), "alloc"), "initWithFrame:",
