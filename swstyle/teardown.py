@@ -266,6 +266,55 @@ def install():
         _log("post routine", err)
 
 
+def session_quit():
+    """macOS, connected to the main window's mainWindowClosed after the shell's own slot.
+
+    A quit that comes from macOS (Quit in the Dock, an Apple event, log out) reaches FreeCAD as a
+    session commitDataRequest. FreeCAD answers it by closing the main window, whose closeEvent
+    calls qApp->quit(); on macOS that is a second [NSApp terminate:] inside the first, and AppKit
+    calls exit() right there. The event loop never ends, so aboutToQuit, the post routines and
+    FreeCAD's own end (documents closed, parameters saved) never run, and Shiboken's static
+    destructor then walks the wrappers of widgets that are still up: a segfault in
+    recursive_invalidate at every such quit. Quit from FreeCAD's own menu or the window's close
+    button does not go through the session and ends normally.
+
+    Here, with the window closed and FreeCAD done with it, the add-on ends the way the normal
+    path does: aboutToQuit, its post routine, the documents closed (no recovery files left for
+    the next start), the parameters saved; then the process ends before exit() runs."""
+    import sys
+    if sys.platform != "darwin" or _state.get("session_quit"):
+        return
+    app = QtWidgets.QApplication.instance()
+    try:
+        if app is None or not app.isSavingSession():
+            return
+    except Exception:
+        return
+    _state["session_quit"] = True
+    import os
+    try:
+        app.aboutToQuit.emit()
+    except Exception as err:
+        _log("session aboutToQuit", err)
+        _about_to_quit()
+    _post_routine()
+    for name in list(App.listDocuments()):
+        try:
+            App.closeDocument(name)
+        except Exception as err:
+            _log("session close %s" % name, err)
+    try:
+        App.saveParameter()
+    except Exception as err:
+        _log("session parameters", err)
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(0)
+
+
 # --- scripts and checks ending FreeCAD ---------------------------------------------------------
 def exit_cleanly(code=0, wait_ms=20000):
     """Quit FreeCAD through its normal shutdown, as File > Exit does with Don't Save answered, instead

@@ -21,6 +21,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
 import time
 
 import FreeCAD as App
@@ -1906,6 +1907,9 @@ class Shell(QtCore.QObject):
             if signal is not None:
                 signal.connect(slot)
                 self._signals.append((signal, slot))
+        if sys.platform == "darwin" and getattr(mw, "mainWindowClosed", None) is not None:
+            from . import teardown      # after _closing: a quit from macOS ends here, not in exit()
+            mw.mainWindowClosed.connect(teardown.session_quit)
 
     def _leave_overlay(self):
         ""
