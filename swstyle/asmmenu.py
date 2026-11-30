@@ -1494,7 +1494,8 @@ def folder_items(folder):
         shown = any(_visible(c) for c in comps)
         off = comps and all(suppression_state(c) == "Suppressed" for c in comps)
         own = [("HideComponents", "Hide Components", lambda: folder_visibility(folder, False), bool(comps) and shown),
-               ("ShowComponents", "Show Components", lambda: folder_visibility(folder, True), bool(comps) and not shown),
+               ("ShowComponents", "Show Components", lambda: folder_visibility(folder, True),
+                any(not _visible(c) for c in comps)),
                ("SuppressFolder", "Set to Resolved" if off else "Suppress",
                 lambda: folder_suppression(folder, not off), bool(comps))]
     elif asmfolder.is_folder(folder):

@@ -321,7 +321,7 @@ def heading(target):
     if kind_of(target) == "part":
         doc = target if isinstance(target, App.Document) else App.ActiveDocument
         return "Part (%s)" % (doc.Label if doc is not None else "")
-    if kind_of(target) == "treefolder":
+    if kind_of(target) == "treefolder" or is_plain_group(target):
         return "Folder (%s)" % target.Label
     if kind_of(target) == "equations":
         return "Equations"
@@ -1128,6 +1128,101 @@ def _folder_shown_items(folder):
     return out
 
 
+GROUP_TYPES = ("App::DocumentObjectGroup", "App::Part", "App::LinkGroup")
+
+
+def is_plain_group(obj):
+    """A FreeCAD group used as a folder (App::DocumentObjectGroup, App::Part, App::LinkGroup), not a body or an
+    assembly: its rows get Show Components / Hide Components."""
+    try:
+        return obj.TypeId in GROUP_TYPES or (obj.isDerivedFrom("App::DocumentObjectGroup")
+                                             and not treefolders.is_folder(obj))
+    except Exception:
+        return False
+
+
+def _vis(obj):
+    try:
+        return bool(obj.ViewObject.Visibility)
+    except Exception:
+        return False
+
+
+def _members(group):
+    try:
+        if group.TypeId == "App::LinkGroup":
+            return [o for o in (group.ElementList or []) if o is not None]
+        return [o for o in (group.Group or []) if o is not None]
+    except Exception:
+        return []
+
+
+def group_components(group):
+    """Every component under a group, through its subgroups at any depth: the subgroups themselves and the objects
+    in them. Left out: what another object in the same group is built from (boolean inputs, sketches, the
+    tools of a cut), which stays hidden as FreeCAD hid it, and the inside of bodies and origins."""
+    out, seen, stack = [], {group.Name}, list(_members(group))
+    while stack:
+        obj = stack.pop(0)
+        if obj.Name in seen or getattr(obj, "ViewObject", None) is None:
+            continue
+        seen.add(obj.Name)
+        if obj.TypeId == "App::Origin":
+            continue
+        if is_plain_group(obj):
+            out.append(obj)
+            stack.extend(_members(obj))
+            continue
+        out.append(obj)
+    used = set()
+    for obj in out:
+        if is_plain_group(obj):
+            continue
+        for src in obj.OutList:
+            if src.Name in seen and not is_plain_group(src) and src is not obj:
+                used.add(src.Name)
+    return [o for o in out if o.Name not in used]
+
+
+def group_visible(group, on):
+    """Show Components / Hide Components on a group: the group stays shown (a hidden group hides what is in it)
+    and every component in it, at any depth, is shown or hidden. One undo step."""
+    doc = group.Document
+    picked = group_components(group)
+    names = {o.Name for o in picked}
+    # showing a group can show its members too (FreeCAD's group view provider): what is left out keeps its state
+    before = {o.Name: _vis(o) for o in _descendants(group) if o.Name not in names}
+    doc.openTransaction("Show Components" if on else "Hide Components")
+    try:
+        if on and not _vis(group):
+            group.ViewObject.Visibility = True
+        for obj in picked:
+            if _vis(obj) != on and not (is_plain_group(obj) and not on):
+                obj.ViewObject.Visibility = on
+        for name, was in before.items():
+            obj = doc.getObject(name)
+            if obj is not None and _vis(obj) != was:
+                obj.ViewObject.Visibility = was
+    finally:
+        doc.commitTransaction()
+    return True
+
+
+def _descendants(group):
+    out, seen, stack = [], {group.Name}, list(_members(group))
+    while stack:
+        obj = stack.pop(0)
+        if obj.Name in seen or getattr(obj, "ViewObject", None) is None:
+            continue
+        seen.add(obj.Name)
+        out.append(obj)
+        if is_plain_group(obj):
+            stack.extend(_members(obj))
+        else:
+            stack.extend(o for o in obj.OutList if o.Name not in seen)
+    return out
+
+
 def folder_visible(folder, on):
     objs = [o for o in _folder_shown_items(folder) if _hideable(o)]
     for o in objs:
@@ -1626,6 +1721,12 @@ def _entries(shell, target, view=None):
     add(("InvertSelection", "Invert Selection", lambda: _binding(shell, "InvertSelection"),
          _binding_ready(shell, "InvertSelection")))
     add((None, heading(target), None, False))
+    if is_plain_group(target):
+        inside = group_components(target)
+        add(("ShowComponents", "Show Components", lambda: group_visible(target, True),
+             any(not _vis(o) for o in [target] + inside)))
+        add(("HideComponents", "Hide Components", lambda: group_visible(target, False),
+             any(_vis(o) for o in inside)))
     if kind == "sketch":
 
         add(("MakeReferenceSketch", "Make Reference Sketch", lambda: make_reference_sketch(target), True))
