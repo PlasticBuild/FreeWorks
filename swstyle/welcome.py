@@ -600,9 +600,11 @@ class TipStrip(QtWidgets.QFrame):
 
     def paintEvent(self, event):
         # welcomedark-1120 (AC1): the strip's band in the current theme's AlternateBase, read at every paint
-        p = QtGui.QPainter(self)
-        p.fillRect(self.rect(), self.palette().color(QtGui.QPalette.AlternateBase))
-        p.end()
+        from . import macwelcome
+        if not macwelcome.paint_island(self):      # macOS: a rounded island, as the other sections
+            p = QtGui.QPainter(self)
+            p.fillRect(self.rect(), self.palette().color(QtGui.QPalette.AlternateBase))
+            p.end()
         super().paintEvent(event)
 
 
@@ -734,6 +736,8 @@ class WelcomeDialog(QtWidgets.QDialog):
         from . import startswitch      # startswitch-1127: the switch to the Start page, bottom right
         bottom.addWidget(startswitch.welcome_button(self))
         lay.addLayout(bottom)
+        from . import macwelcome       # macOS: title bar, tab capsule and islands as the main window's
+        macwelcome.dress(self)
 
     # ---- Home
     def _home(self):
@@ -1237,6 +1241,9 @@ def show(tab=0):
     _closer.start()
     box.tabs.setCurrentIndex(tab)
     box.show()
+    if fresh:
+        from . import macwelcome
+        macwelcome.title_bar(box)
     if fresh:
         box._grow_to_home()         # welcomefit-1121 (then _fit_screen keeps it on the screen)
         _centre(box)

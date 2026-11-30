@@ -242,6 +242,29 @@ TOOLBAR_STYLE = 4       # NSWindowToolbarStyleUnifiedCompact: the title bar of a
 LIGHTS_GAP = 14         # px from the zoom button to the logo
 
 
+def dialog_title_bar(box):
+    """A dialog's content under a transparent title bar, as the main window's (the traffic lights kept, the
+    title text hidden). Returns the title bar's height in px, 0 when nothing was done."""
+    if not wanted():
+        return 0
+    try:
+        window = _ns_window(box)
+        if not window:
+            return 0
+        mask = _send(window, "styleMask", restype=c_ulong)
+        if not mask & FULL_SIZE_CONTENT:
+            _send(window, "setStyleMask:", mask | FULL_SIZE_CONTENT, restype=None, argtypes=[c_ulong])
+        _send(window, "setTitlebarAppearsTransparent:", True, restype=None, argtypes=[c_bool])
+        _send(window, "setTitleVisibility:", TITLE_HIDDEN, restype=None, argtypes=[c_long])
+        _unified_toolbar(window)
+        _hide_title_background(window)
+        box.setAttribute(QtCore.Qt.WA_ContentsMarginsRespectsSafeArea, False)
+        return _title_height(window)
+    except Exception as error:
+        _fw_log("macwindow.py:dialog", error)
+        return 0
+
+
 def _unified_toolbar(window):
     """An empty NSToolbar in the unified compact style: AppKit then sets the title bar's height and the traffic
     lights' place with the margins a Mac app has (without one they sit a few pixels from the corner)."""
