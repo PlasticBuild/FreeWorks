@@ -888,7 +888,7 @@ if sys.platform == "darwin":
                            "Base": "#222222", "Highlight": "#3a3a3a", "HighlightedText": "#8a8a8a"})
     # Glass (macwindow.py): the panes let the blur behind the window through (#AARRGGBB)
     _GLASS_PARAM = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks")
-    if _GLASS_PARAM.GetBool("Glass", True) and _GLASS_PARAM.GetBool("UnifiedTitleBar", True) and \
+    if _GLASS_PARAM.GetBool("Glass", False) and _GLASS_PARAM.GetBool("UnifiedTitleBar", True) and \
             not _GLASS_PARAM.GetBool("Frameless", False):
         TOKENS["Dark"].update({"pane": "#9e262626", "qat": "#9e262626", "tab": "#b81e1e1e"})
         _DARK.update({"Window": "#9e262626", "Base": "#8c1e1e1e", "AlternateBase": "#8c232323"})

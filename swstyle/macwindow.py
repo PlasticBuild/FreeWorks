@@ -41,8 +41,8 @@ def wanted():
 
 
 def glass_wanted():
-    """Translucent panes over a blur of what lies behind the window (Mod/FreeWorks/Glass, on by default)."""
-    return wanted() and paths.params().GetBool("Glass", True)
+    """Translucent panes over a blur of what lies behind the window (Mod/FreeWorks/Glass, off by default: experimental)."""
+    return wanted() and paths.params().GetBool("Glass", False)
 
 
 def prepare(mw):
