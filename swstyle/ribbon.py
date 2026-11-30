@@ -834,8 +834,9 @@ class TabRow(QtWidgets.QWidget):
         h = float(self.height())
         more = self.more_rect()
         right = (more.right() + 1.0) if more is not None else spans[-1][1] / dpr
-        body = QtCore.QRectF(0.5, 1.5, max(10.0, right - 1.0), h - 3.0)
-        radius = min(body.height() / 2.0, scaled(9, self.k))     # as the ribbon's islands, not a full capsule
+        radius = min((h - 3.0) / 2.0, scaled(9, self.k))     # as the ribbon's islands, not a full capsule
+        # a peninsula from the window's left edge: the left end runs off the widget, so only the right is round
+        body = QtCore.QRectF(-radius - 2.0, 1.5, max(10.0, right - 1.0) + radius + 2.0, h - 3.0)
         p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 34) if dark else QtGui.QColor(0, 0, 0, 40), 1.0))
         p.setBrush(QtGui.QColor(58, 58, 60, 235) if dark else QtGui.QColor(244, 244, 246, 240))
         p.drawRoundedRect(body, radius, radius)
