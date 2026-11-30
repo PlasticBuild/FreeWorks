@@ -106,10 +106,30 @@ def _diagonal(obj, outer):
         return 0.0
 
 
+def _parents_shown(obj, memo):
+    """Every part or group the object sits in is shown too (a hidden App::Part hides what is in it, though each
+    object in it keeps its own Visibility)."""
+    key = (obj.Document.Name, obj.Name)
+    if key in memo:
+        return memo[key]
+    memo[key] = True            # against a cycle
+    ok = True
+    for parent in obj.InList:
+        if parent.TypeId in ("App::Part", "App::DocumentObjectGroup", "App::LinkGroup") and \
+                obj in (getattr(parent, "Group", None) or ()):
+            ok = _shown(parent) and _parents_shown(parent, memo)
+            break
+    memo[key] = ok
+    return ok
+
+
+_MEMO = {}
+
+
 def _walk(objects, outer, out, seen):
     for obj in objects:
         key = (obj.Document.Name, obj.Name)
-        if key in seen or obj.TypeId in _CONTAINERS or not _shown(obj):
+        if key in seen or obj.TypeId in _CONTAINERS or not _shown(obj) or not _parents_shown(obj, _MEMO):
             continue
         seen.add(key)
         if obj.TypeId == "App::Link":
@@ -129,6 +149,7 @@ def shown_shapes(doc):
     from . import docgen
 
     def collect():
+        _MEMO.clear()
         out = []
         _walk(doc.Objects, None, out, set())
         return out
@@ -252,6 +273,21 @@ def _render_manager():
     return view.getViewer().getSoRenderManager()
 
 
+def _model_slot(rm, view):
+    """(parent group, index) of the view providers' root in the render manager's scene: the proxy takes that
+    place while the view moves, so the lights, the background and the camera stay FreeCAD's own."""
+    from pivy import coin
+    search = coin.SoSearchAction()
+    search.setNode(view.getSceneGraph())
+    search.setSearchingAll(True)
+    search.apply(rm.getSceneGraph())
+    path = search.getPath()
+    if path is None or path.getLength() < 2:
+        return None, -1
+    parent = path.getNodeFromTail(1)
+    return parent, path.getIndexFromTail(0)
+
+
 def start():
     from . import docgen
     if _state["moving"] or not enabled() or _state["proxy"] is None:
@@ -259,17 +295,21 @@ def start():
     doc = _view_doc()
     if doc is None or doc.Name != _state["doc"] or _state["gen"] != docgen.shape_generation():
         return False
-    from pivy import coin
-    rm = _render_manager()
-    if rm is None:
+    try:
+        view = Gui.ActiveDocument.ActiveView
+        rm = _render_manager()
+        if rm is None:
+            return False
+        parent, index = _model_slot(rm, view)
+        if parent is None:
+            return False
+        model = parent.getChild(index)
+        model.ref()                     # kept alive while it is out of the scene
+        parent.replaceChild(index, _state["proxy"])
+    except Exception as error:
+        _fw_log("lodproxy.py:start", error)
         return False
-    root = rm.getSceneGraph()
-    cam = rm.getCamera()
-    proxy_root = coin.SoSeparator()
-    proxy_root.addChild(cam)
-    proxy_root.addChild(_state["proxy"])
-    _state.update(moving=True, root=root, rm=rm, proxy_root=proxy_root)
-    rm.setSceneGraph(proxy_root)
+    _state.update(moving=True, root=(parent, index, model), rm=rm)
     stats["swaps"] += 1
     return True
 
@@ -278,11 +318,14 @@ def stop():
     if not _state["moving"]:
         return
     _state["moving"] = False
-    rm, root = _state["rm"], _state["root"]
-    _state.update(rm=None, root=None, proxy_root=None)
+    slot, rm = _state["root"], _state["rm"]
+    _state.update(rm=None, root=None)
     try:
-        if rm is not None and root is not None:
-            rm.setSceneGraph(root)
+        if slot is not None:
+            parent, index, model = slot
+            parent.replaceChild(index, model)
+            model.unref()
+        if rm is not None:
             rm.scheduleRedraw()
     except Exception as error:
         _fw_log("lodproxy.py:stop", error)
