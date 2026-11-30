@@ -46,9 +46,32 @@ def glass_wanted():
 
 
 def prepare(mw):
-    """Before the window first shows: a translucent window can only be asked for then."""
-    if glass_wanted() and mw is not None and not mw.isVisible():
+    """Before the window first shows: a translucent window can only be asked for then; and the window opens
+    in the middle of its screen, as a Mac app's first window does."""
+    if mw is None or mw.isVisible():
+        return
+    if glass_wanted():
         mw.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+    if sys.platform == "darwin" and paths.params().GetBool("CenterAtLaunch", True):
+        centre(mw)
+        _state["centre_once"] = True
+
+
+def centre(mw):
+    """The window in the middle of the screen it is on (the main one at first), its size kept when it fits,
+    else nine tenths of the screen."""
+    if mw.isMaximized() or mw.isFullScreen():
+        return
+    screen = mw.screen() or QtWidgets.QApplication.primaryScreen()
+    if screen is None:
+        return
+    room = screen.availableGeometry()
+    w = min(mw.width(), int(room.width() * 0.9)) if mw.width() > 200 else int(room.width() * 0.8)
+    h = min(mw.height(), int(room.height() * 0.9)) if mw.height() > 200 else int(room.height() * 0.8)
+    mw.resize(w, h)
+    frame = mw.frameGeometry()
+    frame.moveCenter(room.center())
+    mw.move(frame.topLeft())
 
 
 class _Rect(ctypes.Structure):
@@ -277,6 +300,9 @@ class _Watch(QtCore.QObject):
         t = event.type()
         if t in (QtCore.QEvent.Show, QtCore.QEvent.WindowStateChange, QtCore.QEvent.StyleChange):
             QtCore.QTimer.singleShot(0, apply)
+            if t == QtCore.QEvent.Show and _state.pop("centre_once", False):
+                # FreeCAD puts back the last session's place while it shows the window: centred again, once
+                QtCore.QTimer.singleShot(0, lambda w=obj: centre(w))
         elif t in (QtCore.QEvent.ActivationChange, QtCore.QEvent.WindowActivate, QtCore.QEvent.WindowDeactivate,
                    QtCore.QEvent.Resize):
             QtCore.QTimer.singleShot(0, _rehide)
