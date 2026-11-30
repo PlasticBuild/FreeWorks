@@ -93,7 +93,7 @@ try:
         "User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("TabsInTitleRow", False)
 except Exception:
     TABS_IN_TITLE = False
-RIBBON_SEP_GAP = 6 if sys.platform == "darwin" else 0
+RIBBON_SEP_GAP = 9 if sys.platform == "darwin" else 0
 
 T = style.T                        # the theme's colours (T.pane, T.qat, ...), read when painting
 LOGO_RED = QtGui.QColor("#d4202a")
@@ -280,6 +280,7 @@ class RibbonPage(QtWidgets.QWidget):
             # macOS: a faint rule, as a Mac toolbar's (the bright one looked cheap there)
             tone = "line_mid" if NATIVE_MENU_BAR else ("text_disabled" if dark else "line_light")
             w = Separator(color=tone, height=self.s(70), parent=self)
+            w.blank = NATIVE_MENU_BAR     # macOS: groups are parted by room, as in a Mac toolbar, not by rules
             w.setFixedSize(self.s(2), self.s(70))
             self.items.append((w, []))
         elif kind == "large":

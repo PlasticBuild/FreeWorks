@@ -1283,7 +1283,11 @@ class Separator(QtWidgets.QWidget):
         self.color = color      # a token name or "#rrggbb"
         self.setFixedSize(3, height)
 
+    blank = False       # no line drawn: the gap alone parts the groups (the ribbon on macOS)
+
     def paintEvent(self, event):
+        if self.blank:
+            return
         painter = QtGui.QPainter(self)
         dpr = self.devicePixelRatioF()
         painter.scale(1.0 / dpr, 1.0 / dpr)
