@@ -60,6 +60,13 @@ POINT_SCALE = 96.0 / 72.0 if sys.platform == "darwin" else 1.0
 _FAMILY = []
 
 
+# The ribbon on macOS: labels at the size of a Mac toolbar's (11 px) and more room around each button; the
+# Windows sizes (12 px labels, 6 px) crowded the ribbon in San Francisco, a wider face than Segoe UI
+RIBBON_POINTS = 8.25 if sys.platform == "darwin" else 9.0
+RIBBON_PAD_LARGE = 14 if sys.platform == "darwin" else 6
+RIBBON_PAD_STACK = 8 if sys.platform == "darwin" else 0
+
+
 def pt(points):
     """A point size chosen on Windows, for this platform."""
     return points * POINT_SCALE
@@ -818,7 +825,7 @@ class CommandButton(QtWidgets.QWidget):
         self._menu_open = False
         self.setMouseTracking(True)
         self.setAttribute(Qt.WA_Hover, True)
-        self.setFont(ui_font())
+        self.setFont(ui_font(points=RIBBON_POINTS if kind in ("large", "stack", "grid") else 9.0))
         self.setToolTip(self.binding.tooltip())
         self.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
         self._lines = self.binding.cmd.caption.split("\n") if kind == "large" else [self.binding.cmd.label]
@@ -878,13 +885,13 @@ class CommandButton(QtWidgets.QWidget):
             if not self.shows_text():
                 return size(self.large_icon + s(10), s(70))
             text = max([fm.horizontalAdvance(line) for line in self._lines] + [self.large_icon + s(4)])
-            return QtCore.QSize(int(text + s(6) + 0.999), int(round(s(70))))
+            return QtCore.QSize(int(text + s(RIBBON_PAD_LARGE) + 0.999), int(round(s(70))))
         if self.kind == "stack":
             if not self.shows_text():
                 return size(s(2) + self.icon + (s(13) if self.has_arrow() else s(2)), s(23))
             text = fm.horizontalAdvance(self._lines[0])
             arrow = s(14) if self.has_arrow() else s(4)
-            return size(s(2) + self.icon + s(4) + text + arrow, s(23))
+            return size(s(2) + self.icon + s(4) + text + arrow + s(RIBBON_PAD_STACK), s(23))
         if self.kind == "grid":
             return size(s(33) if self.has_arrow() else s(24), s(23))
         if self.kind == "qat":
