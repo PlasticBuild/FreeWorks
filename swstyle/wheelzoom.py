@@ -23,6 +23,7 @@
 
 
 
+import sys
 import math
 
 import FreeCAD as App
@@ -51,7 +52,9 @@ FREECAD_STEP = 0.2
 
 
 def reverse():
-    return paths.params().GetBool(REVERSE, False)
+    # macOS scrolls "naturally" (the content follows the fingers), which turned the zoom the other way round
+    # there: reversed by default on macOS, so pushing away zooms in as in the other Mac CAD programs
+    return paths.params().GetBool(REVERSE, sys.platform == "darwin")
 
 
 def about_centre():
