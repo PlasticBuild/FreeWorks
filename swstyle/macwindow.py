@@ -52,6 +52,18 @@ def prepare(mw):
         return
     if glass_wanted():
         mw.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+        try:
+            # Qt gives a window its alpha channel only if the platform window does not exist yet (QTBUG-85714),
+            # and FreeCAD has made it by now: made again, with alpha, while it is still hidden
+            handle = mw.windowHandle()
+            if handle is not None and handle.requestedFormat().alphaBufferSize() <= 0:
+                fmt = handle.requestedFormat()
+                fmt.setAlphaBufferSize(8)
+                handle.setFormat(fmt)
+                handle.destroy()
+                handle.create()
+        except Exception as error:
+            _fw_log("macwindow.py:alpha", error)
     if sys.platform == "darwin" and paths.params().GetBool("CenterAtLaunch", True):
         centre(mw)
         _state["centre_once"] = True
