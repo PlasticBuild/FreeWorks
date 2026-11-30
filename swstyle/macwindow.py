@@ -106,18 +106,20 @@ def _glass(window, view):
     _send(window, "setBackgroundColor:", _send(_class("NSColor"), "clearColor"), restype=None, argtypes=[c_void_p])
     frame = _send(view, "superview")
     subviews = _send(frame, "subviews")
-    effect = None
+    effect = _state.get("effect")
     for i in range(_send(subviews, "count", restype=c_ulong)):
         sub = _send(subviews, "objectAtIndex:", i, argtypes=[c_ulong])
-        if lib.object_getClassName(sub).decode(errors="replace") == "NSVisualEffectView":
-            effect = sub
-            break
+        if lib.object_getClassName(sub).decode(errors="replace") == "NSVisualEffectView" and \
+                (effect is None or sub != effect.value):
+            _send(sub, "setHidden:", True, restype=None, argtypes=[c_bool])    # AppKit's own does not blur here
     if effect is None:
         bounds = _send(frame, "bounds", restype=_Rect)
         effect = _send(_send(_class("NSVisualEffectView"), "alloc"), "initWithFrame:", bounds, argtypes=[_Rect])
         _send(effect, "setAutoresizingMask:", 18, restype=None, argtypes=[c_ulong])       # width and height
         _send(frame, "addSubview:positioned:relativeTo:", effect, -1, view, restype=None,   # NSWindowBelow
               argtypes=[c_void_p, c_long, c_void_p])
+        effect = c_void_p(effect)
+        _state["effect"] = effect
     _send(effect, "setBlendingMode:", 0, restype=None, argtypes=[c_long])        # behind the window
     _send(effect, "setMaterial:", MATERIAL_SIDEBAR, restype=None, argtypes=[c_long])
     _send(effect, "setState:", 1, restype=None, argtypes=[c_long])               # active, also unfocused
