@@ -152,8 +152,21 @@ class FrameHelper(QtCore.QObject):
                     mw.setGeometry(geo)
                     mw.show()
 
+    def enable_caption(self):
+        """macOS with the title row under a transparent title bar (macwindow.py): the window is dragged from the
+        row's blank space and a double-click zooms it, as the native title bar did; the system keeps its own
+        frame, edges and resizing."""
+        self.caption_only = True
+        from . import events
+        events.register("shell", (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick,
+                                  QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonRelease), self.eventFilter)
+
+    caption_only = False
+
     def _edges(self, gp):
         mw = self.mw
+        if self.caption_only:
+            return Qt.Edges()       # the native frame resizes the window
         if not mw.isVisible() or mw.isMaximized() or mw.isFullScreen():
             return Qt.Edges()
         r = mw.frameGeometry()
@@ -1879,6 +1892,12 @@ class Shell(QtCore.QObject):
         if paths.frameless():
             self.frame.enable()
         self.topbar.qat.set_frameless_controls(self.frame.active)
+        if not self.frame.active:
+            try:
+                from . import macwindow     # macOS: one title row under a transparent title bar
+                macwindow.install(self)
+            except Exception as error:
+                App.Console.PrintLog("FreeCAD: unified title bar: %s\n" % error)
         self.topbar.qat.update_maximize_icon()
 
         for owner, name, slot in ((mw, "workbenchActivated", self._workbench_changed),

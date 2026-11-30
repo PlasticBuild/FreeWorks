@@ -25,7 +25,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import catalog, customizedlg, icons, style
+from . import catalog, customizedlg, icons, paths, style
 from .widgets import (CommandButton, FlatButton, Separator, alive, draw_arrow, glyph_caret_down,
                       glyph_caret_up, glyph_chevron_right, glyph_close, glyph_ellipsis, glyph_help, glyph_maximize, glyph_span,
                       glyph_minimize, glyph_triangle_right, popup_menu, scaled, ui_font, ui_scale)
@@ -88,6 +88,7 @@ NATIVE_MENU_BAR = sys.platform == "darwin"
 
 T = style.T                        # the theme's colours (T.pane, T.qat, ...), read when painting
 LOGO_RED = QtGui.QColor("#d4202a")
+LOGO_BLUE = QtGui.QColor("#2f6fd6")
 
 QAT_H, LINE_H, RIBBON_H, TABS_H = 33.5, 0.5, 70.5, 21.5
 
@@ -812,6 +813,10 @@ class LogoArea(QtWidgets.QWidget):
         super().__init__(parent)
         self.k = ui_scale()
         self.setFixedSize(scaled(int(LOGO_W), self.k), scaled(33, self.k))
+        if wordmark() == "FreeWorks":      # the word alone: as wide as it is, the rest of the row stays free
+            w = QtGui.QFontMetricsF(ui_font(True, 11.0)).horizontalAdvance("Free") + \
+                QtGui.QFontMetricsF(ui_font(False, 11.0)).horizontalAdvance("Works")
+            self.setFixedWidth(int(w + 16.0 * self.k))
         self.setAttribute(Qt.WA_Hover, True)
         self.setMouseTracking(True)
         self.setToolTip("Menus")
@@ -833,6 +838,10 @@ class LogoArea(QtWidgets.QWidget):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         p.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
         k = self.k
+        if wordmark() == "FreeWorks":
+            self._paint_freeworks(p, k)
+            p.end()
+            return
         if not self.app_icon.isNull():
             style.paint_icon(p, self.app_icon, QtCore.QRect(scaled(6, k), scaled(7, k), scaled(19, k), scaled(19, k)))
         bold = ui_font(True, 10.5)
@@ -852,8 +861,31 @@ class LogoArea(QtWidgets.QWidget):
         path.closeSubpath()
         p.setPen(Qt.NoPen)
         p.setBrush(c)
-        p.drawPath(path)
+        if not NATIVE_MENU_BAR:     # the arrow opens the menus beside the logo: none on macOS (its menu bar has them)
+            p.drawPath(path)
         p.end()
+
+    def _paint_freeworks(self, p, k):
+        """The FreeWorks word: Free in blue, Works in red, no icon (Mod/FreeWorks/Wordmark = FreeWorks)."""
+        bold = ui_font(True, 11.0)
+        thin = ui_font(False, 11.0)
+        x = 8.0 * k
+        y = 21.5 * k
+        p.setPen(LOGO_BLUE)
+        p.setFont(bold)
+        p.drawText(QtCore.QPointF(x, y), "Free")
+        x += QtGui.QFontMetricsF(bold).horizontalAdvance("Free")
+        p.setPen(LOGO_RED)
+        p.setFont(thin)
+        p.drawText(QtCore.QPointF(x, y), "Works")
+
+
+def wordmark():
+    """The word at the left of the title row: FreeCAD (the default, with FreeCAD's icon) or FreeWorks."""
+    try:
+        return paths.params().GetString("Wordmark", "FreeCAD")
+    except Exception:
+        return "FreeCAD"
 
 
 class MenuStrip(QtWidgets.QWidget):
@@ -1258,7 +1290,7 @@ class QatRow(QtWidgets.QWidget):
             return          # the menus are in the Mac's own menu bar (swmenus): no copy of them in the window
         if not self.menus.isVisible():
             self.menus.rebuild()
-            self.menus.move(self.logo.width() + 1, 1)
+            self.menus.move(self.lights + self.logo.width() + 1, 1)
             self.menus.resize(self.menus.sizeHint().width(), self.s(31))
             self.menus.show()
             self.menus.raise_()
@@ -1279,10 +1311,13 @@ class QatRow(QtWidgets.QWidget):
         self.relayout()
         super().resizeEvent(e)
 
+    lights = 0      # px kept free at the left for macOS's traffic lights (macwindow.py)
+
     def relayout(self):
-        x = self.s(self.LEFT)
+        self.logo.move(self.lights, 0)
+        x = self.lights + max(self.logo.width() + self.s(self.LEFT - LOGO_W), 0)   # 120 px with the FreeCAD logo
         if self.menus.isVisible() and self.menus.pinned:
-            x = self.logo.width() + 1 + self.menus.width() + self.s(6)
+            x = self.lights + self.logo.width() + 1 + self.menus.width() + self.s(6)
         right = self.width()
         for b in reversed(self.window_buttons):
             if b.isHidden() and b is not self.help:

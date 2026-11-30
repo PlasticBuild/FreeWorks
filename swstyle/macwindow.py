@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""macOS: one title row, as Safari or Xcode have.
+
+With the system frame kept (paths.frameless() is off on macOS) the window had the Mac's title bar and,
+under it, the add-on's own title row (logo, Quick Access, document name, search): two rows for one job.
+Here the window keeps its native frame (traffic lights, rounded corners, shadow, full screen, Stage
+Manager) while its content runs up under a transparent title bar; the title row makes room for the
+traffic lights and is the place the window is dragged from.
+
+Qt 6.9 has a window flag for this (Qt::ExpandedClientAreaHint); FreeCAD 1.1 ships Qt 6.8, so the
+NSWindow is set through the Objective-C runtime (ctypes, no extra package). Preference:
+Mod/FreeWorks/UnifiedTitleBar (bool, on by default on macOS).
+"""
+
+import ctypes
+import ctypes.util
+import sys
+from ctypes import c_bool, c_long, c_ulong, c_void_p
+
+import FreeCAD as App
+from PySide import QtCore, QtWidgets
+
+from . import paths
+
+FULL_SIZE_CONTENT = 1 << 15         # NSWindowStyleMaskFullSizeContentView
+TITLE_HIDDEN = 1                    # NSWindowTitleHidden
+LIGHTS_WIDTH = 76                   # px the traffic lights take at the left of the title row
+
+_state = {"objc": None, "filter": None, "shell": None}
+
+
+def _fw_log(site, err):
+    try:
+        App.Console.PrintLog("FreeCAD %s: %s\n" % (site, err))
+    except Exception:
+        return
+
+
+def wanted():
+    return sys.platform == "darwin" and not paths.frameless() and paths.params().GetBool("UnifiedTitleBar", True)
+
+
+def _objc():
+    if _state["objc"] is None:
+        lib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        lib.sel_registerName.restype = c_void_p
+        lib.sel_registerName.argtypes = [ctypes.c_char_p]
+        lib.object_getClassName.restype = ctypes.c_char_p
+        lib.object_getClassName.argtypes = [c_void_p]
+        _state["objc"] = lib
+    return _state["objc"]
+
+
+def _send(obj, sel, *args, restype=c_void_p, argtypes=()):
+    """[obj sel args]: objc_msgSend cast to the exact signature (arm64 needs it)."""
+    lib = _objc()
+    fn = ctypes.cast(lib.objc_msgSend, ctypes.CFUNCTYPE(restype, c_void_p, c_void_p, *argtypes))
+    return fn(obj, lib.sel_registerName(sel.encode()), *args)
+
+
+def _ns_window(mw):
+    view = c_void_p(int(mw.winId()))
+    return _send(view, "window")
+
+
+def _hide_title_background(window):
+    """The title bar's own background (a blurred 'scroll pocket' on macOS 26 and later) and its separator line
+    would cover the title row: hidden, the traffic lights kept."""
+    lib = _objc()
+    button = _send(window, "standardWindowButton:", 0, argtypes=[c_ulong])
+    if not button:
+        return
+    container = _send(_send(button, "superview"), "superview")
+    subviews = _send(container, "subviews")
+    for i in range(_send(subviews, "count", restype=c_ulong)):
+        view = _send(subviews, "objectAtIndex:", i, argtypes=[c_ulong])
+        name = lib.object_getClassName(view).decode(errors="replace")
+        if "BackgroundView" in name or "DecorationView" in name:
+            _send(view, "setHidden:", True, restype=None, argtypes=[c_bool])
+
+
+def apply(mw=None):
+    """Content under a transparent title bar; safe to call again (after full screen, a style change)."""
+    shell = _state["shell"]
+    mw = mw or (shell.window if shell is not None else None)
+    if mw is None or not wanted():
+        return False
+    try:
+        window = _ns_window(mw)
+        if not window:
+            return False
+        mask = _send(window, "styleMask", restype=c_ulong)
+        if not mask & FULL_SIZE_CONTENT:
+            _send(window, "setStyleMask:", mask | FULL_SIZE_CONTENT, restype=None, argtypes=[c_ulong])
+        _send(window, "setTitlebarAppearsTransparent:", True, restype=None, argtypes=[c_bool])
+        _send(window, "setTitleVisibility:", TITLE_HIDDEN, restype=None, argtypes=[c_long])
+        _hide_title_background(window)
+    except Exception as error:
+        _fw_log("macwindow.py:apply", error)
+        return False
+    # Qt keeps a top-level widget's contents out of the title bar (the safe area): ours belong there
+    mw.setAttribute(QtCore.Qt.WA_ContentsMarginsRespectsSafeArea, False)
+    mw.setContentsMargins(0, 0, 0, 0)
+    _make_room(mw)
+    return True
+
+
+def _make_room(mw):
+    """The title row's logo moves right of the traffic lights (none in full screen)."""
+    shell = _state["shell"]
+    try:
+        row = shell.topbar.qat
+    except Exception:
+        return
+    offset = 0 if mw.isFullScreen() else LIGHTS_WIDTH
+    if getattr(row, "lights", 0) != offset:
+        row.lights = offset
+        row.relayout()
+
+
+class _Watch(QtCore.QObject):
+    """Full screen and back, or a style change, can give the window Qt's own style mask again."""
+
+    def eventFilter(self, obj, event):
+        if isinstance(event, QtCore.QEvent) and event.type() in (
+                QtCore.QEvent.Show, QtCore.QEvent.WindowStateChange, QtCore.QEvent.StyleChange):
+            QtCore.QTimer.singleShot(0, apply)
+        return False
+
+
+def install(shell):
+    """Called by the shell once its title row exists (macOS, system frame kept)."""
+    if not wanted() or _state["filter"] is not None:
+        return False
+    _state["shell"] = shell
+    watch = _Watch(shell.window)
+    shell.window.installEventFilter(watch)
+    _state["filter"] = watch
+    try:
+        shell.frame.enable_caption()        # drag the window by the title row's blank space
+    except Exception as error:
+        _fw_log("macwindow.py:caption", error)
+    return apply(shell.window)
