@@ -343,9 +343,7 @@ class _StatusText(QtWidgets.QLabel):
         from PySide import QtGui
         from . import style
         self.setStyleSheet("QLabel#SWStatusMessage { color: %s; background: transparent; }" % style.tokens()["text"])
-        palette = bar.palette()
-        palette.setColor(QtGui.QPalette.WindowText, QtGui.QColor(0, 0, 0, 0))
-        bar.setPalette(palette)
+        bar.setStyleSheet((bar.styleSheet() or "") + "\nQStatusBar { color: transparent; }\n")
         bar.messageChanged.connect(self._show)
         bar.installEventFilter(self)
         self._show(bar.currentMessage())
