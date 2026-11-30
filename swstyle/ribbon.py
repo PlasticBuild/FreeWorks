@@ -1517,7 +1517,13 @@ class QatRow(QtWidgets.QWidget):
         width = min(metrics.horizontalAdvance(text) + self.s(4), room, self.s(self.DOC_MAX))
         self.document.setText(metrics.elidedText(text, Qt.ElideRight, width))
         left = x + self.s(self.DOC_GAP)
-        self.document.setGeometry(left + (room - width) // 2, 0, width, self.s(33))
+        place = left + (room - width) // 2          # the middle of the room between the buttons and the search box
+        if NATIVE_MENU_BAR:
+            # macOS: a window's title sits in the middle of the window, when the buttons leave it room there
+            centred = (self.width() - width) // 2
+            if centred >= left and centred + width <= limit - self.s(8):
+                place = centred
+        self.document.setGeometry(place, 0, width, self.s(33))
         self.document.show()
 
     def _show_more(self):
