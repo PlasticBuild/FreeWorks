@@ -317,6 +317,16 @@ def install(shell):
     if _state.pop("centre_once", False) and shell.window.isVisible():
         # the window showed before the shell was ready, and FreeCAD put back the last session's place then
         QtCore.QTimer.singleShot(0, lambda w=shell.window: centre(w))
+    try:
+        # The document area's scroll bars could show and hide in turn for ever (each pass resizing the 3D view's
+        # framebuffer): the window hung with a menu of the Mac's menu bar open. Documents fill the area, so
+        # the bars are never needed.
+        mdi = shell.window.findChild(QtWidgets.QMdiArea)
+        if mdi is not None:
+            mdi.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+            mdi.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+    except Exception as error:
+        _fw_log("macwindow.py:mdi-bars", error)
     watch = _Watch(shell.window)
     shell.window.installEventFilter(watch)
     _state["filter"] = watch
