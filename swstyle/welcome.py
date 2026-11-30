@@ -1239,6 +1239,7 @@ def show(tab=0):
     box.show()
     if fresh:
         box._grow_to_home()         # welcomefit-1121 (then _fit_screen keeps it on the screen)
+        _centre(box)
     _fit_screen(box)
     box.raise_()
     box.activateWindow()
@@ -1260,6 +1261,23 @@ def _scrolled(page):
         lay.setContentsMargins(m.left(), m.top(), max(m.right(), 10), m.bottom())
     area.setWidget(page)
     return area
+
+
+def _centre(box):
+    """A new dialog opens over the middle of the main window, or of the screen when the window is not shown
+    (it has no parent: the system put it at the screen's top-left corner on macOS)."""
+    try:
+        mw = Gui.getMainWindow()
+        if mw is not None and mw.isVisible() and not mw.isMinimized():
+            centre = mw.frameGeometry().center()
+        else:
+            screen = box.screen() or QtGui.QGuiApplication.primaryScreen()
+            centre = screen.availableGeometry().center()
+        frame = box.frameGeometry()
+        frame.moveCenter(centre)
+        box.move(frame.topLeft())
+    except Exception as _fw_err:
+        _fw_log("welcome.py:centre", _fw_err)
 
 
 def _fit_screen(box):
