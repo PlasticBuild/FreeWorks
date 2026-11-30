@@ -93,7 +93,7 @@ try:
         "User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("TabsInTitleRow", False)
 except Exception:
     TABS_IN_TITLE = False
-RIBBON_SEP_GAP = 9 if sys.platform == "darwin" else 0
+RIBBON_SEP_GAP = 15 if sys.platform == "darwin" else 0
 RIBBON_ISLANDS = sys.platform == "darwin"
 
 T = style.T                        # the theme's colours (T.pane, T.qat, ...), read when painting
@@ -228,7 +228,7 @@ class OverflowStrip(QtWidgets.QFrame):
 
 
 class RibbonPage(QtWidgets.QWidget):
-    LEFT = 10 if sys.platform == "darwin" else 3
+    LEFT = 15 if sys.platform == "darwin" else 3
     RESERVED = 26   # chevron / collapse column on the right
 
 
@@ -434,7 +434,7 @@ class RibbonPage(QtWidgets.QWidget):
 
     # macOS: each group of the ribbon sits on a rounded "island" a shade off the bar, as the toolbar groups of
     # recent Mac apps do, in place of rules between the groups
-    ISLAND_PAD = 6
+    ISLAND_PAD = 11
     ISLAND_RADIUS = 9
     islands = ()
 
@@ -468,7 +468,7 @@ class RibbonPage(QtWidgets.QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(QtGui.QColor(255, 255, 255, 16) if style.dark() else QtGui.QColor(0, 0, 0, 12))
         r = self.s(self.ISLAND_RADIUS)
-        top = self.s(2)
+        top = 0
         for a, b in self.islands:
             p.drawRoundedRect(QtCore.QRectF(a, top, b - a, self.height() - 2 * top), r, r)
         p.end()
