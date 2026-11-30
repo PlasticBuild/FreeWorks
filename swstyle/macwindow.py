@@ -385,7 +385,15 @@ class _Sidebar(QtCore.QObject):
         dock.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
         dock.setFloating(True)
         dock.setWindowFlag(QtCore.Qt.FramelessWindowHint, True)
+        dock.setAttribute(QtCore.Qt.WA_MacAlwaysShowToolWindow, True)   # not hidden when another app is in front
+        self.closed_by_app = False      # the add-on hid the pane itself (its own Hide command): left hidden
+        self._ours = False              # a hide of ours (the main window is not shown) is not that
+        dock.installEventFilter(self)
         dock.hide()         # shown with the main window, not before it (the start-up cover keeps that one unseen)
+        self._watch = QtCore.QTimer(self)
+        self._watch.setInterval(500)
+        self._watch.timeout.connect(self._keep_shown)
+        self._watch.start()
         self._wait = QtCore.QTimer(self)
         self._wait.setInterval(250)
         self._wait.timeout.connect(self._shown_yet)
@@ -406,7 +414,11 @@ class _Sidebar(QtCore.QObject):
     def place(self):
         central = self.mw.centralWidget()
         if central is None or not self._main_shown():
-            self.dock.hide()
+            self._ours = True
+            try:
+                self.dock.hide()
+            finally:
+                self._ours = False
             return
         origin = central.mapToGlobal(QtCore.QPoint(0, 0))
         m = SIDEBAR_MARGIN
@@ -423,9 +435,22 @@ class _Sidebar(QtCore.QObject):
         # a fixed size: Qt's own resizing of a floating pane (from every edge) is off; the grip sets the width
         self.dock.setFixedSize(self.width, height)
         self.dock.move(origin.x() + m, top)
-        self.dock.setVisible(self._main_shown())
+        self._ours = True
+        try:
+            self.dock.setVisible(self._main_shown() and not self.closed_by_app)
+        finally:
+            self._ours = False
         self.grip.setGeometry(self.width - GRIP, 0, GRIP, height)
         self.grip.raise_()
+
+    def _keep_shown(self):
+        """The system (another app in front, a Space change, full screen) or a re-layout can leave the pane
+        hidden while the main window shows: put back, unless the add-on hid it on purpose."""
+        if self._main_shown() and not self.closed_by_app and not self.dock.isVisible():
+            if not self.dock.isFloating():
+                self.dock.setFloating(True)
+            self.place()
+            QtCore.QTimer.singleShot(0, self._native)
 
     def _main_shown(self):
         mw = self.mw
@@ -455,6 +480,7 @@ class _Sidebar(QtCore.QObject):
                   argtypes=[c_void_p])
             _send(window, "setHasShadow:", False, restype=None, argtypes=[c_bool])
             _send(window, "setMovable:", False, restype=None, argtypes=[c_bool])       # docked: not dragged about
+            _send(window, "setHidesOnDeactivate:", False, restype=None, argtypes=[c_bool])
             if self.effect is None:
                 frame = _send(view, "superview")
                 effect = _send(_send(_class("NSVisualEffectView"), "alloc"), "initWithFrame:",
@@ -478,8 +504,16 @@ class _Sidebar(QtCore.QObject):
             _fw_log("macwindow.py:sidebar", error)
 
     def eventFilter(self, obj, event):
-        if isinstance(event, QtCore.QEvent) and event.type() in (
-                QtCore.QEvent.Move, QtCore.QEvent.Resize, QtCore.QEvent.WindowStateChange, QtCore.QEvent.Show):
+        if not isinstance(event, QtCore.QEvent):
+            return False
+        t = event.type()
+        if obj is self.dock:
+            if t == QtCore.QEvent.Hide and not self._ours and not event.spontaneous() and self._main_shown():
+                self.closed_by_app = True       # hidden by the add-on's own command
+            elif t == QtCore.QEvent.Show and not self._ours:
+                self.closed_by_app = False
+            return False
+        if t in (QtCore.QEvent.Move, QtCore.QEvent.Resize, QtCore.QEvent.WindowStateChange, QtCore.QEvent.Show):
             QtCore.QTimer.singleShot(0, self.place)
         return False
 
