@@ -50,8 +50,26 @@ def _strip_row():
         return None
 
 
+def _left_cover(host):
+    """How much of the view's left side a floating pane covers, in host pixels: macOS's glass side pane floats over
+    the 3D view, which runs under it to the window's edge. 0 when no pane lies there."""
+    cover = 0
+    try:
+        for d in host.window().findChildren(QtWidgets.QDockWidget):
+            if not (d.isFloating() and d.isVisible()):
+                continue
+            g = d.frameGeometry()
+            tl = host.mapFromGlobal(g.topLeft())
+            if tl.x() <= scaled(40) and g.width() < host.width() // 2 and tl.y() < host.height() // 2:
+                cover = max(cover, tl.x() + g.width())
+    except Exception as error:
+        _fw_log("chrome.py:left-cover", error)
+    return max(0, cover)
+
+
 class HeadsUpBar(QtWidgets.QWidget):
-    """Transparent row of view tools floating at the top centre of the 3D view."""
+    """Transparent row of view tools floating at the top centre of the 3D view (of the part a side pane floating
+    over it leaves free)."""
 
     def __init__(self, shell, parent=None, spec=None, name="SWHeadsUp"):
         super().__init__(parent)
@@ -129,7 +147,8 @@ class HeadsUpBar(QtWidgets.QWidget):
         if host is None:
             return
         width = host.width() - host.contentsMargins().right()     # a pinned Task Pane takes the right side
-        x, y = max(0, (width - self.width()) // 2), scaled(5)
+        left = min(_left_cover(host), max(0, width - self.width()))
+        x, y = left + max(0, (width - left - self.width()) // 2), scaled(5)
         g = _strip_row()
         if g is not None:
             # hudbelow-1122: under the CommandManager tabs on the view's top strip, still centred over the

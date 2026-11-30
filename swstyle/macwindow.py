@@ -467,6 +467,9 @@ class _Sidebar(QtCore.QObject):
         self.grip.setGeometry(self.width - GRIP, 0, GRIP, height)
         self.grip.raise_()
         self._attach()
+        for hud in self.mw.findChildren(QtWidgets.QWidget, "SWHeadsUp"):
+            if hasattr(hud, "place"):       # centred over the part of the view the pane leaves free
+                hud.place()
 
     def _keep_shown(self):
         """The system (another app in front, a Space change, full screen) or a re-layout can leave the pane
