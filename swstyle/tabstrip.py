@@ -204,9 +204,11 @@ def place():
         row.setParent(mw)
         row.show()
     from .widgets import scaled
-    h = scaled(21.5 + 0.5, tb.k)
-    x = 0
-    y = _work_top(sh)
+    from . import ribbon
+    capsule = getattr(ribbon, "TAB_CAPSULE", False)
+    h = scaled(ribbon.TABS_H + 0.5, tb.k)
+    x = scaled(8, tb.k) if capsule else 0           # the capsule floats: clear of the window's edge and of the ribbon
+    y = _work_top(sh) + (scaled(5, tb.k) if capsule else 0)
     reserve = scaled(60, tb.k)                       # the task pane tabs on the right stay clear
     room = mw.width() - x - reserve
     try:            # hudbelow-1122: the row stops short of the document's own buttons on the same strip

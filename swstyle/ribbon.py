@@ -101,6 +101,9 @@ LOGO_RED = QtGui.QColor("#d4202a")
 LOGO_BLUE = QtGui.QColor("#2f6fd6")
 
 QAT_H, LINE_H, RIBBON_H, TABS_H = 33.5, 0.5, 70.5, 21.5
+TAB_CAPSULE = sys.platform == "darwin"       # the CommandManager's tabs as one floating capsule (macOS)
+if TAB_CAPSULE:
+    TABS_H = 27.5
 
 SMALL_H = 26.5
 
@@ -817,7 +820,59 @@ class TabRow(QtWidgets.QWidget):
         if self._index_at(e.position()) >= 0:
             self.toggle_collapse.emit()
 
+    def _paint_capsule(self):
+        """macOS: the tabs as one floating capsule, a segmented control as the Mac draws it: the current tab a
+        lighter pill inside it, the others dimmer, no rules between them. Left aligned, as the tab row was."""
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        dpr = self.devicePixelRatioF()
+        spans = self._compute(dpr)[:self._shown]
+        if not spans:
+            p.end()
+            return
+        dark = style.dark()
+        h = float(self.height())
+        more = self.more_rect()
+        right = (more.right() + 1.0) if more is not None else spans[-1][1] / dpr
+        body = QtCore.QRectF(0.5, 1.5, max(10.0, right - 1.0), h - 3.0)
+        radius = body.height() / 2.0
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 34) if dark else QtGui.QColor(0, 0, 0, 40), 1.0))
+        p.setBrush(QtGui.QColor(58, 58, 60, 235) if dark else QtGui.QColor(244, 244, 246, 240))
+        p.drawRoundedRect(body, radius, radius)
+        p.setPen(Qt.NoPen)
+        for pos, (a, b) in enumerate(spans):
+            i = self._order[pos]
+            if i != self.current and i != self._hover:
+                continue
+            pill = QtCore.QRectF(a / dpr + 2.5, body.top() + 2.5, (b - a) / dpr - 4.0, body.height() - 5.0)
+            if i == self.current:
+                p.setBrush(QtGui.QColor(255, 255, 255, 58) if dark else QtGui.QColor(255, 255, 255, 255))
+            else:
+                p.setBrush(QtGui.QColor(255, 255, 255, 22) if dark else QtGui.QColor(0, 0, 0, 16))
+            p.drawRoundedRect(pill, pill.height() / 2.0, pill.height() / 2.0)
+        if more is not None:
+            p.setPen(T.text_dim if self._hover != -2 else T.text)
+            p.setFont(ui_font(False))
+            p.drawText(more, Qt.AlignCenter, "\u203a")
+        for pos, (a, b) in enumerate(spans):
+            i = self._order[pos]
+            title = self._labels[i] if i < len(self._labels) else self.titles[i]
+            font = ui_font(i == self.current)
+            p.setFont(font)
+            p.setPen(T.text if i == self.current else T.text_dim)
+            p.drawText(QtCore.QRectF(a / dpr, body.top(), (b - a) / dpr, body.height()), Qt.AlignCenter, title)
+        if self._dragging and self._press is not None and self._drop >= 0:
+            pos_of = {self._order[k]: k for k in range(min(len(spans), len(self._order)))}
+            k = pos_of.get(self._drop)
+            if k is not None:
+                x = (spans[k][1] if self._drop > self._press[0] else spans[k][0]) / dpr
+                p.fillRect(QtCore.QRectF(x - 1, body.top() + 4, 2, body.height() - 8), T.text)
+        p.end()
+
     def paintEvent(self, e):
+        if TAB_CAPSULE:
+            self._paint_capsule()
+            return
         p = QtGui.QPainter(self)
         dpr = self.devicePixelRatioF()
         W = px(self.width(), dpr)
