@@ -1227,6 +1227,11 @@ def init():
     except Exception as error:
         App.Console.PrintLog("FreeCAD: quit hook not set: %s\n" % error)
     try:
+        from . import perfprobe      # local diagnostic (touch <FreeWorks>/profile-now)
+        perfprobe.install()
+    except Exception as _fw_err:
+        _fw_log("startup.py:perfprobe", _fw_err)
+    try:
         from . import safeguards as _safeguards
         QtCore.QTimer.singleShot(30000, _safeguards.release)     # extapps/64: in case start-up never gets there
     except Exception as _fw_err:
