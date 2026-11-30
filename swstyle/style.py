@@ -1335,6 +1335,11 @@ def qss():
             sheet += "\n#SWLeftStack QTreeView, #SWLeftStack QTreeWidget { color: %s; }\n" % ink
     except Exception as _fw_err:
         _fw_log("style.py:tree-text", _fw_err)
+    try:
+        from . import macmenus          # macOS: pop-up menus as AppKit draws them
+        sheet += macmenus.qss()
+    except Exception as _fw_err:
+        _fw_log("style.py:mac-menus", _fw_err)
     return sheet
 
 
