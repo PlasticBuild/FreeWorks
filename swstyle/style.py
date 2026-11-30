@@ -1343,6 +1343,11 @@ def qss():
     except Exception as _fw_err:
         _fw_log("style.py:glass-lists", _fw_err)
     try:
+        from . import macwindow
+        sheet += macwindow.sidebar_qss()
+    except Exception as _fw_err:
+        _fw_log("style.py:glass-sidebar", _fw_err)
+    try:
         from . import macmenus          # macOS: pop-up menus as AppKit draws them
         sheet += macmenus.qss()
     except Exception as _fw_err:

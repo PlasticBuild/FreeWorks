@@ -123,6 +123,9 @@ def _glass(window, view):
     _send(effect, "setBlendingMode:", 0, restype=None, argtypes=[c_long])        # behind the window
     _send(effect, "setMaterial:", MATERIAL_SIDEBAR, restype=None, argtypes=[c_long])
     _send(effect, "setState:", 1, restype=None, argtypes=[c_long])               # active, also unfocused
+    shell = _state["shell"]
+    if shell is not None and shell.window not in _GLASS_WINDOWS:
+        _GLASS_WINDOWS.append(shell.window)
     _install_clear()
 
 
@@ -134,11 +137,10 @@ def _clear_first(obj, event):
     try:
         if not isinstance(obj, QtWidgets.QWidget) or obj.inherits("QOpenGLWidget"):
             return False
-        shell = _state["shell"]
-        mw = shell.window if shell is not None else None
-        if mw is None or obj.window() is not mw:
+        top = obj.window()
+        if top not in _GLASS_WINDOWS:
             return False
-        if obj is not mw:
+        if obj is not top:
             parent = obj.parentWidget()
             viewport = isinstance(parent, QtWidgets.QAbstractScrollArea) and parent.viewport() is obj
             if not (viewport or obj.autoFillBackground() or obj.testAttribute(QtCore.Qt.WA_StyledBackground)
@@ -153,6 +155,9 @@ def _clear_first(obj, event):
     except Exception as error:
         _fw_log("macwindow.py:clear", error)
     return False
+
+
+_GLASS_WINDOWS = []     # the translucent top-level widgets whose children are cleared before they paint
 
 
 def _install_clear():
@@ -327,6 +332,102 @@ class _Watch(QtCore.QObject):
         return False
 
 
+# --------------------------------------------------------------------------- the glass side pane
+# A translucent main window does not work in FreeCAD (the window is composed without alpha once it holds the
+# 3D view). A window of its own does: the side pane floats over the left of the document area as a frameless
+# child window with a blur of what is under it (the 3D view runs on beneath), rounded, with a shadow, as the
+# sidebars of recent Mac apps do. Preference: Mod/FreeWorks/GlassSidebar (off by default).
+SIDEBAR_MARGIN = 8
+SIDEBAR_RADIUS = 14.0
+
+
+def glass_sidebar_wanted():
+    return wanted() and paths.params().GetBool("GlassSidebar", False)
+
+
+class _Sidebar(QtCore.QObject):
+    def __init__(self, shell):
+        super().__init__(shell.window)
+        self.shell = shell
+        self.mw = shell.window
+        self.dock = shell.left_dock
+        self.width = max(220, self.dock.width())
+        self.effect = None
+        dock = self.dock
+        dock.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+        dock.setFloating(True)
+        dock.setWindowFlag(QtCore.Qt.FramelessWindowHint, True)
+        dock.show()
+        _GLASS_WINDOWS.append(dock)
+        _install_clear()
+        self.mw.installEventFilter(self)
+        central = self.mw.centralWidget()
+        if central is not None:
+            central.installEventFilter(self)
+        self.place()
+        QtCore.QTimer.singleShot(0, self._native)
+        QtCore.QTimer.singleShot(300, self.place)
+
+    def place(self):
+        central = self.mw.centralWidget()
+        if central is None or not self.mw.isVisible():
+            return
+        origin = central.mapToGlobal(QtCore.QPoint(0, 0))
+        m = SIDEBAR_MARGIN
+        self.dock.setGeometry(origin.x() + m, origin.y() + m, self.width, max(100, central.height() - 2 * m))
+        self.dock.setVisible(not self.mw.isMinimized())
+
+    def _native(self):
+        try:
+            view = c_void_p(int(self.dock.winId()))
+            window = _send(view, "window")
+            if not window:
+                return
+            _send(window, "setOpaque:", False, restype=None, argtypes=[c_bool])
+            _send(window, "setBackgroundColor:", _send(_class("NSColor"), "clearColor"), restype=None,
+                  argtypes=[c_void_p])
+            _send(window, "setHasShadow:", True, restype=None, argtypes=[c_bool])
+            if self.effect is None:
+                frame = _send(view, "superview")
+                effect = _send(_send(_class("NSVisualEffectView"), "alloc"), "initWithFrame:",
+                               _send(frame, "bounds", restype=_Rect), argtypes=[_Rect])
+                _send(effect, "setAutoresizingMask:", 18, restype=None, argtypes=[c_ulong])
+                _send(effect, "setBlendingMode:", 0, restype=None, argtypes=[c_long])
+                _send(effect, "setMaterial:", MATERIAL_SIDEBAR, restype=None, argtypes=[c_long])
+                _send(effect, "setState:", 1, restype=None, argtypes=[c_long])
+                _send(effect, "setWantsLayer:", True, restype=None, argtypes=[c_bool])
+                layer = _send(effect, "layer")
+                _send(layer, "setCornerRadius:", SIDEBAR_RADIUS, restype=None, argtypes=[ctypes.c_double])
+                _send(layer, "setMasksToBounds:", True, restype=None, argtypes=[c_bool])
+                _send(frame, "addSubview:positioned:relativeTo:", effect, -1, view, restype=None,
+                      argtypes=[c_void_p, c_long, c_void_p])
+                self.effect = c_void_p(effect)
+            # the pane follows the main window when it is moved
+            parent = _ns_window(self.mw)
+            if parent:
+                _send(parent, "addChildWindow:ordered:", window, 1, restype=None, argtypes=[c_void_p, c_long])
+        except Exception as error:
+            _fw_log("macwindow.py:sidebar", error)
+
+    def eventFilter(self, obj, event):
+        if isinstance(event, QtCore.QEvent) and event.type() in (
+                QtCore.QEvent.Move, QtCore.QEvent.Resize, QtCore.QEvent.WindowStateChange, QtCore.QEvent.Show):
+            QtCore.QTimer.singleShot(0, self.place)
+        return False
+
+
+def sidebar_qss():
+    """The side pane's own backgrounds give way to one faint tint over the blur."""
+    if not glass_sidebar_wanted():
+        return ""
+    return ("\nQDockWidget#SWLeftDock { background: transparent; border: none; }"
+            "\nQDockWidget#SWLeftDock > QWidget { background: rgba(28, 28, 30, 105); border-radius: %dpx; }"
+            "\n#SWLeftStack, #SWLeftStack QDockWidget, #SWLeftStack QDockWidget > QWidget { background: transparent; }"
+            "\n#SWLeftDock QAbstractScrollArea, #SWLeftDock QAbstractScrollArea > QWidget#qt_scrollarea_viewport,"
+            " #SWLeftDock QSplitter, #SWLeftDock QSplitter > QWidget { background: transparent; }\n"
+            % int(SIDEBAR_RADIUS))
+
+
 STATUS_LEFT = 14        # px from the window's edge to the status text (its bottom corners are round)
 
 
@@ -392,6 +493,11 @@ def install(shell):
             mdi.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
     except Exception as error:
         _fw_log("macwindow.py:mdi-bars", error)
+    try:
+        if glass_sidebar_wanted() and _state.get("sidebar") is None:
+            _state["sidebar"] = _Sidebar(shell)
+    except Exception as error:
+        _fw_log("macwindow.py:glass-sidebar", error)
     try:
         _status_message(shell.window.statusBar())
     except Exception as error:
