@@ -396,6 +396,7 @@ class _Sidebar(QtCore.QObject):
         self.place()
         QtCore.QTimer.singleShot(0, self._native)
         QtCore.QTimer.singleShot(300, self.place)
+        QtCore.QTimer.singleShot(1500, self.place)      # after the tab row has taken its place
 
     def place(self):
         central = self.mw.centralWidget()
