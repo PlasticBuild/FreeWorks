@@ -34,6 +34,7 @@ def _fw_log(site, err):
         return
 
 import math
+import sys
 import time
 
 import FreeCAD as App
@@ -63,6 +64,16 @@ IDLE, PRESSED, TURNING, PASSED, SWALLOW = range(5)
 
 def enabled():
     return paths.params().GetBool(PARAM, True)
+
+
+RIGHT_PARAM = "RightButtonTurn"  # bool: a right drag turns the model (default on macOS, where few mice have a middle button)
+RIGHT_START = 4.0                # px the pointer moves with the right button down before the model turns
+
+
+def right_enabled():
+    """A right drag turns the model; a right click without a drag still opens the context menu, and
+    the mouse gestures move to Alt + right drag (gestures.py)."""
+    return paths.params().GetBool(RIGHT_PARAM, sys.platform == "darwin")
 
 
 def speed():
@@ -808,3 +819,128 @@ class MiddleMouse:
             QtWidgets.QApplication.sendEvent(widget, move)
         finally:
             self._sending = False
+
+
+class RightTurn(MiddleMouse):
+    """A right drag turns the model as a middle drag does (the same pivot, speed and Turn). The press
+    is held back until the pointer moves: a right click that does not move is handed to FreeCAD as it
+    came, press, context menu and release, so the context menu opens as before. With Alt the right
+    button is left to the mouse gestures."""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.held = None             # (widget, local, global, modifiers) of the held press
+        self.menu = None             # a context menu event that came while the press was held
+
+    def _usable(self, view):
+        return view is not None and right_enabled() and wheelzoom._navigation_ok(view)
+
+    def filter(self, obj, event, view):
+        if self._sending:
+            return False
+        if isinstance(obj, QtWidgets.QAbstractScrollArea):
+            return False
+        t = event.type()
+        if t == QtCore.QEvent.ContextMenu:
+            # macOS and Linux send it with the press: kept until it is clear the press is a click
+            if self.state == PRESSED:
+                self.menu = (obj, event.pos(), event.globalPos())
+                return True
+            return self.state in (TURNING, SWALLOW)
+        if t == QtCore.QEvent.MouseButtonPress:
+            return self._right_pressed(obj, event, view)
+        if t == QtCore.QEvent.MouseMove:
+            return self._right_moved(obj, event)
+        if t == QtCore.QEvent.MouseButtonRelease:
+            return self._right_released(obj, event)
+        return False
+
+    def _right_pressed(self, obj, event, view):
+        button = event.button()
+        if button != Qt.RightButton:
+            if self.state in (PRESSED, TURNING):
+                self.swallowed.add(button)
+                if self.state == PRESSED:
+                    self.held, self.menu, self.state = None, None, SWALLOW
+                return True
+            return False
+        if self.state != IDLE:
+            self.reset()             # a release went missing
+        if event.buttons() != Qt.RightButton or (event.modifiers() & MODS) or not self._usable(view):
+            return False
+        self.held = (obj, QtCore.QPointF(event.position()), QtCore.QPointF(event.globalPosition()),
+                     event.modifiers())
+        self.press = (QtCore.QPointF(event.position()), time.monotonic())
+        self.last = QtCore.QPointF(event.position())
+        self.menu = None
+        self.kind = "turn"
+        self.state = PRESSED
+        return True
+
+    def _right_moved(self, obj, event):
+        if self.state == IDLE:
+            return False
+        pos = QtCore.QPointF(event.position())
+        if not event.buttons() & Qt.RightButton:
+            self.reset()             # the release went elsewhere
+            return False
+        if self.state == SWALLOW:
+            return True
+        if self.state == PRESSED:
+            start = self.press[0]
+            if math.hypot(pos.x() - start.x(), pos.y() - start.y()) < RIGHT_START:
+                return True
+            self.held, self.menu = None, None
+            if not self.begin(obj):
+                self.state = SWALLOW
+                return True
+        if self.state == TURNING and self.turn is not None:
+            try:
+                self.turn.step(self.last, pos)
+            except Exception as error:
+                App.Console.PrintWarning("FreeCAD: right button turn: %s\n" % error)
+                self.finish()
+                self.state = SWALLOW
+                return True
+            self.last = pos
+        return True
+
+    def _right_released(self, obj, event):
+        button = event.button()
+        if button != Qt.RightButton:
+            if button in self.swallowed:
+                self.swallowed.discard(button)
+                return True
+            return False
+        state, self.state = self.state, IDLE
+        if state == PRESSED:
+            self._replay()           # a click: FreeCAD gets the press now, then this release
+            return False
+        if state == TURNING:
+            self.finish()
+            QtCore.QTimer.singleShot(0, lambda: self._hover(obj))
+            return True
+        return state == SWALLOW
+
+    def _replay(self):
+        held, self.held = self.held, None
+        menu, self.menu = self.menu, None
+        if held is None:
+            return
+        widget, local, glob, mods = held
+        if not alive(widget):
+            return
+        press = QtGui.QMouseEvent(QtCore.QEvent.MouseButtonPress, local, glob, Qt.RightButton, Qt.RightButton, mods)
+        self._sending = True
+        try:
+            QtWidgets.QApplication.sendEvent(widget, press)
+            if menu is not None and alive(menu[0]):
+                QtWidgets.QApplication.sendEvent(menu[0], QtGui.QContextMenuEvent(
+                    QtGui.QContextMenuEvent.Mouse, menu[1], menu[2]))
+        finally:
+            self._sending = False
+
+    def reset(self):
+        super().reset()
+        self.held, self.menu = None, None
+        self.state = IDLE

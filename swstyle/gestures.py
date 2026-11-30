@@ -69,6 +69,17 @@ ON_LINE = QtGui.QColor("#3c7fb1")
 IDLE, PENDING, GESTURE, DONE = range(4)
 
 
+def _gesture_modifiers():
+    """No key for the gestures, or Alt when a right drag turns the model (middlemouse.RightTurn)."""
+    try:
+        from . import middlemouse
+        if middlemouse.right_enabled():
+            return Qt.AltModifier
+    except Exception as _fw_err:
+        _fw_log("gestures.py:modifiers", _fw_err)
+    return Qt.NoModifier
+
+
 def enabled_here():
     ""
     if not paths.params().GetBool(PARAM, True):
@@ -333,7 +344,7 @@ class Gestures(QtCore.QObject):
             if event.button() == Qt.RightButton:
                 if self.state != IDLE:
                     self._reset()      # a release went missing
-                if event.buttons() == Qt.RightButton and event.modifiers() == Qt.NoModifier \
+                if event.buttons() == Qt.RightButton and event.modifiers() == _gesture_modifiers() \
                         and self.shell.enabled and enabled_here():
                     self._press = (obj, QtCore.QPointF(event.position()), QtCore.QPointF(event.globalPosition()),
                                    event.modifiers())

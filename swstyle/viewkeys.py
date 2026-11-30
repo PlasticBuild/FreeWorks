@@ -397,6 +397,7 @@ class ViewKeys(QtCore.QObject):
         self.last = LastCommand(self)
         self.wheel = wheelzoom.WheelZoom()
         self.middle = middlemouse.MiddleMouse(self)
+        self.right = middlemouse.RightTurn(self)     # right drag turns (RightButtonTurn)
         self.mdi = self.mw.findChild(QtWidgets.QMdiArea)
         if self.mdi is not None:
             self.mdi.subWindowActivated.connect(self.attach)
@@ -433,6 +434,7 @@ class ViewKeys(QtCore.QObject):
     def remove(self):
         self.last.unhook()
         self.middle.remove()
+        self.right.remove()
         for widget in self._watched:
             if alive(widget):
                 widget.removeEventFilter(self)
@@ -544,8 +546,12 @@ class ViewKeys(QtCore.QObject):
             return self._sheet_key(event) if t in (QtCore.QEvent.ShortcutOverride, QtCore.QEvent.KeyPress) else False
         if t == QtCore.QEvent.Wheel:
             return self.shell.enabled and self.wheel.filter(obj, event, _view())
-        if t in middlemouse.MOUSE:
-            return self.shell.enabled and self.middle.filter(obj, event, _view())
+        if t in middlemouse.MOUSE or t == QtCore.QEvent.ContextMenu:
+            if not self.shell.enabled:
+                return False
+            if self.right.filter(obj, event, _view()):
+                return True
+            return t != QtCore.QEvent.ContextMenu and self.middle.filter(obj, event, _view())
         if t == QtCore.QEvent.Enter and self.shell.enabled:
             self._take_focus(obj)
             return False
