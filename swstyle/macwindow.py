@@ -113,20 +113,24 @@ def _glass(window, view):
 
 
 def _clear_first(obj, event):
-    """Qt on macOS does not clear a translucent window's dirty region before painting it: each translucent pane
-    painted over its last picture (an inactive ribbon tab, the tree's rows before a scroll showed through). The
-    region goes back to transparent first, for the window and every scroll area's viewport (they paint alone)."""
+    """Qt on macOS does not clear a translucent window's dirty region before painting it, so every widget that
+    fills its own translucent background painted over its last picture and the panes grew darker with each
+    repaint (and showed what was there before). Such a widget's region goes back to transparent first: the
+    window, scroll-area viewports, and widgets with a filled or styled background. One tint is left per pane."""
     try:
-        from PySide import QtGui
+        if not isinstance(obj, QtWidgets.QWidget) or obj.inherits("QOpenGLWidget"):
+            return False
         shell = _state["shell"]
         mw = shell.window if shell is not None else None
-        if mw is None or not isinstance(obj, QtWidgets.QWidget):
+        if mw is None or obj.window() is not mw:
             return False
         if obj is not mw:
             parent = obj.parentWidget()
-            if not isinstance(parent, QtWidgets.QAbstractScrollArea) or parent.viewport() is not obj \
-                    or obj.inherits("QOpenGLWidget") or obj.window() is not mw:
+            viewport = isinstance(parent, QtWidgets.QAbstractScrollArea) and parent.viewport() is obj
+            if not (viewport or obj.autoFillBackground() or obj.testAttribute(QtCore.Qt.WA_StyledBackground)
+                    or obj.testAttribute(QtCore.Qt.WA_OpaquePaintEvent)):
                 return False
+        from PySide import QtGui
         painter = QtGui.QPainter(obj)
         painter.setCompositionMode(QtGui.QPainter.CompositionMode_Clear)
         for rect in event.region():

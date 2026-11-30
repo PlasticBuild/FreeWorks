@@ -890,8 +890,8 @@ if sys.platform == "darwin":
     _GLASS_PARAM = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks")
     if _GLASS_PARAM.GetBool("Glass", False) and _GLASS_PARAM.GetBool("UnifiedTitleBar", True) and \
             not _GLASS_PARAM.GetBool("Frameless", False):
-        TOKENS["Dark"].update({"pane": "#9e262626", "qat": "#9e262626", "tab": "#b81e1e1e"})
-        _DARK.update({"Window": "#9e262626", "Base": "#8c1e1e1e", "AlternateBase": "#8c232323"})
+        TOKENS["Dark"].update({"pane": "#99262626", "qat": "#99262626", "tab": "#a61e1e1e"})
+        _DARK.update({"Window": "#99262626", "Base": "#801e1e1e", "AlternateBase": "#80232323"})
 _AMOLED = dict(_DARK, **{
     "Window": "#000000", "Base": "#000000", "AlternateBase": "#0e0e0e", "ToolTipBase": "#0a0a0a",
     "Button": "#161616", "Light": "#333333", "Midlight": "#242424", "Mid": "#161616", "Dark": "#0a0a0a",
