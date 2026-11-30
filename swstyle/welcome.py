@@ -451,10 +451,21 @@ class DocumentGrid(QtWidgets.QListWidget):
     def open_item(self, item):
         path = item.data(Qt.UserRole)
         if path:
-            top = self.window()
-            open_file(path)
-            if isinstance(top, WelcomeDialog):
-                top.accept()
+            _open_later(path, self.window())
+
+
+def _open_later(path, box=None):
+    """Opens the file once the click that asked for it is over, then closes the Welcome dialog.
+
+    Opening inside the list's double-click handler crashed FreeCAD (macOS, an assembly): the load processes
+    events, the Welcome closes itself when a document appears (WA_DeleteOnClose), and Qt went back into the
+    deleted list's mouseDoubleClickEvent."""
+    def run():
+        from .widgets import alive
+        open_file(path)
+        if isinstance(box, WelcomeDialog) and alive(box) and box.isVisible():
+            box.accept()
+    QtCore.QTimer.singleShot(0, run)
 
 
 def _heading(text, parent):
@@ -813,7 +824,8 @@ class WelcomeDialog(QtWidgets.QDialog):
         self.home_groups = QtWidgets.QListWidget(groups)
         self.home_groups.setObjectName("SWWelcomeDocumentGroupList")
         self.home_groups.setMaximumHeight(90)
-        self.home_groups.itemDoubleClicked.connect(lambda item: self._open_group(item.data(Qt.UserRole)))
+        self.home_groups.itemDoubleClicked.connect(      # after the click: see _open_later
+            lambda item, n=None: QtCore.QTimer.singleShot(0, lambda n=item.data(Qt.UserRole): self._open_group(n)))
         gl.addWidget(self.home_groups)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(_button("Create Document Group...", None, self._create_group, "SWWelcomeCreateDocumentGroup"))
@@ -1151,7 +1163,7 @@ class WelcomeDialog(QtWidgets.QDialog):
         bl = QtWidgets.QVBoxLayout(box)
         self.samples = QtWidgets.QListWidget(box)
         self.samples.setObjectName("SWWelcomeSamples")
-        self.samples.itemDoubleClicked.connect(lambda item: (open_file(item.data(Qt.UserRole)), self.accept()))
+        self.samples.itemDoubleClicked.connect(lambda item: _open_later(item.data(Qt.UserRole), self))
         folder = samples_dir()
         if folder:
             for name in sorted(os.listdir(folder)):
