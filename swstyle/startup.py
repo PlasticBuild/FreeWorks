@@ -1218,6 +1218,9 @@ def init():
         macwindow.prepare(mw)
         from . import macmenus          # macOS: menus as AppKit draws them (their pop-ups made translucent first)
         macmenus.install()
+        from . import lodproxy          # large models: a merged proxy drawn while the view moves
+        if lodproxy.enabled():
+            lodproxy.install()
     except Exception as _fw_err:
         _fw_log("startup.py:glass", _fw_err)
     if paths.frameless() and mw is not None and not mw.isVisible():
