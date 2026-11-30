@@ -466,6 +466,7 @@ class _Sidebar(QtCore.QObject):
             self._ours = False
         self.grip.setGeometry(self.width - GRIP, 0, GRIP, height)
         self.grip.raise_()
+        self._attach()
 
     def _keep_shown(self):
         """The system (another app in front, a Space change, full screen) or a re-layout can leave the pane
@@ -522,12 +523,27 @@ class _Sidebar(QtCore.QObject):
                 _send(frame, "addSubview:positioned:relativeTo:", effect, -1, view, restype=None,
                       argtypes=[c_void_p, c_long, c_void_p])
                 self.effect = c_void_p(effect)
-            # the pane follows the main window when it is moved
-            parent = _ns_window(self.mw)
-            if parent:
-                _send(parent, "addChildWindow:ordered:", window, 1, restype=None, argtypes=[c_void_p, c_long])
+            self._attach()
         except Exception as error:
             _fw_log("macwindow.py:sidebar", error)
+
+    def _attach(self):
+        """The pane as a child window of the main one: AppKit then moves it with the main window, in the same
+        frame, and keeps it above it. A hide takes that tie away (a child window ordered out is no longer one),
+        so this is called again after every show. True when the pane is tied."""
+        try:
+            if not self.dock.isVisible():
+                return False
+            window = _send(c_void_p(int(self.dock.winId())), "window")
+            parent = _ns_window(self.mw)
+            if not window or not parent:
+                return False
+            if _send(window, "parentWindow") != parent:
+                _send(parent, "addChildWindow:ordered:", window, 1, restype=None, argtypes=[c_void_p, c_long])
+            return True
+        except Exception as error:
+            _fw_log("macwindow.py:sidebar-attach", error)
+            return False
 
     def eventFilter(self, obj, event):
         if not isinstance(event, QtCore.QEvent):
@@ -538,6 +554,12 @@ class _Sidebar(QtCore.QObject):
                 self.closed_by_app = True       # hidden by the add-on's own command
             elif t == QtCore.QEvent.Show and not self._ours:
                 self.closed_by_app = False
+            if t == QtCore.QEvent.Show:
+                QtCore.QTimer.singleShot(0, self._attach)       # shown again: tied to the main window again
+            return False
+        if t == QtCore.QEvent.Move and obj is self.mw and self._attach():
+            # AppKit moves a child window with its parent: placing it here too, from Qt's own (later) idea of where
+            # the window is, made the pane trail the window while it was dragged
             return False
         if t in (QtCore.QEvent.Move, QtCore.QEvent.Resize, QtCore.QEvent.WindowStateChange, QtCore.QEvent.Show):
             QtCore.QTimer.singleShot(0, self.place)
