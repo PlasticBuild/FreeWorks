@@ -19,6 +19,7 @@ MIN_SHAPES = 3000       # shapes shown before a document counts as large
 MIN_SIZE = 80.0         # mm: parts smaller than this (fasteners and the like) are left out of the proxy
 SLICE_S = 0.04          # s of building per idle tick
 TICK_MS = 120
+MAX_TRIS = 2500000      # triangles in the proxy: 7 million drew at 12 frames a second on an M-series Mac
 STOP_MS = 150           # the view is still this long after the last release or wheel step: the real scene back
 
 _state = {"doc": None, "gen": None, "queue": None, "parts": {}, "proxy": None, "root": None, "rm": None,
@@ -141,7 +142,9 @@ def _start_building(doc):
     except Exception as error:
         _fw_log("lodproxy.py:shapes", error)
         return
-    queue = [] if len(shapes) < MIN_SHAPES else [(o, outer) for o, outer, d in shapes if d >= MIN_SIZE]
+    # the biggest parts first (the queue is taken from its end), until MAX_TRIS triangles are gathered
+    big = sorted((s for s in shapes if s[2] >= MIN_SIZE), key=lambda s: s[2])
+    queue = [] if len(shapes) < MIN_SHAPES else [(o, outer) for o, outer, d in big]
     _state.update(doc=doc.Name, gen=docgen.shape_generation(), queue=queue, parts={}, proxy=None)
     stats.update(built=0, tris=0, build_s=0.0)
 
@@ -160,6 +163,8 @@ def _build_slice():
             _state["parts"].setdefault(mesh[0], []).append(mesh[1:])
             stats["built"] += 1
             stats["tris"] += len(mesh[3])
+            if stats["tris"] >= MAX_TRIS:
+                del queue[:]            # the rest are the smaller parts: left out while the view moves
     stats["build_s"] += time.monotonic() - t0
     if not queue and _state["proxy"] is None and _state["parts"]:
         _state["proxy"] = _merge(_state["parts"])

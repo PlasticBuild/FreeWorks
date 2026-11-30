@@ -277,7 +277,9 @@ class RibbonPage(QtWidgets.QWidget):
                 dark = QtGui.QColor(T.pane).lightness() < 128
             except Exception:
                 dark = False
-            w = Separator(color="text_disabled" if dark else "line_light", height=self.s(70), parent=self)
+            # macOS: a faint rule, as a Mac toolbar's (the bright one looked cheap there)
+            tone = "line_mid" if NATIVE_MENU_BAR else ("text_disabled" if dark else "line_light")
+            w = Separator(color=tone, height=self.s(70), parent=self)
             w.setFixedSize(self.s(2), self.s(70))
             self.items.append((w, []))
         elif kind == "large":
@@ -1029,7 +1031,7 @@ QLineEdit#SWSearchBox:focus { border: 1px solid ${accent}; }
 
 # macOS: a search field as AppKit draws one (NSSearchField): a capsule filled a shade off the bar, no outline,
 # the accent ring when it has the focus, a thin grey magnifier
-SEARCH_H_MAC = 26
+SEARCH_H_MAC = 22
 SEARCH_QSS_MAC = """
 QLineEdit#SWSearchBox { background: ${search_fill}; border: 1px solid ${search_line}; border-radius: ${radius}px;
                         padding: 1px 8px 1px 2px; color: ${text}; selection-background-color: ${accent}; }
@@ -1359,8 +1361,11 @@ class QatRow(QtWidgets.QWidget):
         if self.menus.isVisible() and self.menus.pinned:
             x = self.lights + self.logo.width() + 1 + self.menus.width() + self.s(6)
         right = self.width()
+        if NATIVE_MENU_BAR:
+            self.help.hide()                # macOS: Help is in the menu bar; the search box keeps a margin instead
+            right -= self.s(12)
         for b in reversed(self.window_buttons):
-            if b.isHidden() and b is not self.help:
+            if b.isHidden() and (b is not self.help or NATIVE_MENU_BAR):
                 continue
             right -= b.width()
             b.move(right, 0)
@@ -1786,8 +1791,11 @@ class TopBar(QtWidgets.QWidget):
         p.fillRect(0, 0, W, qat, T.qat)
         logo = px(LOGO_W * self.k, dpr)
         p.fillRect(0, 0, logo, qat, T.pane)
-        p.fillRect(logo, 0, 1, qat, T.line_light)
-        p.fillRect(0, qat, W, line, T.line_light)
+        if NATIVE_MENU_BAR:
+            p.fillRect(0, qat, W, line, T.pane)     # macOS: the title row and the ribbon are one surface, no rules
+        else:
+            p.fillRect(logo, 0, 1, qat, T.line_light)
+            p.fillRect(0, qat, W, line, T.line_light)
         if not self.collapsed:
             p.fillRect(0, qat + line, W, px(band_h() * self.k, dpr), T.pane)
         if self.tabs_on_view:                       # the CommandManager's bottom edge over the graphics area
