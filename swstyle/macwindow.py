@@ -76,6 +76,8 @@ def _hide_title_background(window):
         view = _send(subviews, "objectAtIndex:", i, argtypes=[c_ulong])
         name = lib.object_getClassName(view).decode(errors="replace")
         if "BackgroundView" in name or "DecorationView" in name:
+            # AppKit shows them again now and then (activation, layout): their alpha it leaves alone
+            _send(view, "setAlphaValue:", 0.0, restype=None, argtypes=[ctypes.c_double])
             _send(view, "setHidden:", True, restype=None, argtypes=[c_bool])
 
 
