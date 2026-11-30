@@ -1006,6 +1006,25 @@ QLineEdit#SWSearchBox:focus { border: 1px solid ${accent}; }
 """
 
 
+# macOS: a search field as AppKit draws one (NSSearchField): a capsule filled a shade off the bar, no outline,
+# the accent ring when it has the focus, a thin grey magnifier
+SEARCH_H_MAC = 26
+SEARCH_QSS_MAC = """
+QLineEdit#SWSearchBox { background: ${search_fill}; border: 1px solid ${search_line}; border-radius: ${radius}px;
+                        padding: 1px 8px 1px 2px; color: ${text}; selection-background-color: ${accent}; }
+QLineEdit#SWSearchBox:focus { border: 2px solid ${accent}; padding: 0px 7px 0px 1px; }
+"""
+
+
+def search_qss():
+    if not NATIVE_MENU_BAR:
+        return style.fill(SEARCH_QSS)
+    dark = style.dark()
+    return style.fill(SEARCH_QSS_MAC, radius=str(scaled(SEARCH_H_MAC) // 2),
+                      search_fill="rgba(255, 255, 255, 22)" if dark else "rgba(0, 0, 0, 13)",
+                      search_line="rgba(255, 255, 255, 18)" if dark else "rgba(0, 0, 0, 20)")
+
+
 def search_icon(dpr=1.0):
     """A magnifier, drawn: FreeCAD's icon theme has none that fits a 16 px box."""
     pm = QtGui.QPixmap(int(16 * dpr), int(16 * dpr))
@@ -1043,15 +1062,15 @@ class SearchBox(QtWidgets.QLineEdit):
         self.setFont(ui_font())
         self.setPlaceholderText("Search Commands")
         self.setClearButtonEnabled(True)
-        self.setFixedSize(scaled(SEARCH_W), scaled(SEARCH_H))
-        icon = icons.family("SEARCH_COMMANDS")
+        self.setFixedSize(scaled(SEARCH_W), scaled(SEARCH_H_MAC if NATIVE_MENU_BAR else SEARCH_H))
+        icon = icons.family("SEARCH_COMMANDS") if not NATIVE_MENU_BAR else QtGui.QIcon()   # macOS: the thin lens
         self._drawn_lens = icon.isNull()
         if self._drawn_lens:
             icon = search_icon(self.devicePixelRatioF())
         self.lens = self.addAction(icon, QtWidgets.QLineEdit.LeadingPosition)
         self.lens.setToolTip("Search Help, Commands, Files and Models or Community")
         self.lens.triggered.connect(self.show_kinds)
-        self.setStyleSheet(style.fill(SEARCH_QSS))
+        self.setStyleSheet(search_qss())
         self.textEdited.connect(self._typed)
         self.returnPressed.connect(self._enter)
         self.kind = COMMANDS
@@ -1127,7 +1146,7 @@ class SearchBox(QtWidgets.QLineEdit):
 
     def retheme(self):
         """A theme change: the box's colours and the drawn magnifier follow."""
-        self.setStyleSheet(style.fill(SEARCH_QSS))
+        self.setStyleSheet(search_qss())
         if self._drawn_lens:
             self.lens.setIcon(search_icon(self.devicePixelRatioF()))
 

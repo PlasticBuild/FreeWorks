@@ -26,6 +26,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
 import json
 import os
 import string
@@ -861,6 +862,30 @@ _DARK_DISABLED = {
     "WindowText": "#8c8c8c", "Text": "#8c8c8c", "ButtonText": "#8c8c8c",
     "Base": "#424242", "Highlight": "#4a4a4a", "HighlightedText": "#9a9a9a",
 }
+
+# macOS: Dark in the system's own dark-mode colours (AppKit's window, control and separator greys, the system
+# blue for the accent and selection) in place of the Windows greys, which look washed out beside other Mac apps
+if sys.platform == "darwin":
+    TOKENS["Dark"].update({
+        "pane": "#262626", "qat": "#262626", "tab": "#1e1e1e", "tab_hover": "#2e2e2e",
+        "line": "#111111", "line_light": "#3a3a3a", "line_mid": "#444444",
+        "text": "#e8e8e8", "text_dim": "#a6a6a6", "text_disabled": "#6e6e6e",
+        "arrow": "#d0d0d0", "arrow_dim": "#8e8e8e", "arrow_disabled": "#555555",
+        "base": "#1e1e1e", "hover": "#353535", "hover_line": "#4a4a4a", "down": "#22384f", "down_line": "#2f5f99",
+        "menu_hover": "#0a84ff", "selection": "#0058d0", "accent": "#0a84ff",
+        "arrow_bg": "#2e2e2e", "arrow_line": "#444444", "grip_line": "#5a5a5a", "grip_fill": "#3a3a3a",
+        "tab_underline": "#0a84ff", "glyph": "#9aa4ae", "field_line": "#3a3a3a",
+        "field": "#1e1e1e", "field_text": "#e8e8e8", "tree_selection": "#0058d0", "menu": "#2a2a2a",
+    })
+    _DARK.update({
+        "Window": "#262626", "WindowText": "#e8e8e8", "Base": "#1e1e1e", "AlternateBase": "#232323",
+        "ToolTipBase": "#2a2a2a", "ToolTipText": "#e8e8e8", "PlaceholderText": "#7a7a7a",
+        "Text": "#e8e8e8", "Button": "#333333", "ButtonText": "#e8e8e8",
+        "Light": "#3a3a3a", "Midlight": "#303030", "Mid": "#1a1a1a", "Dark": "#111111", "Shadow": "#000000",
+        "Highlight": "#0058d0", "HighlightedText": "#ffffff", "Link": "#409cff",
+    })
+    _DARK_DISABLED.update({"WindowText": "#6e6e6e", "Text": "#6e6e6e", "ButtonText": "#6e6e6e",
+                           "Base": "#222222", "Highlight": "#3a3a3a", "HighlightedText": "#8a8a8a"})
 _AMOLED = dict(_DARK, **{
     "Window": "#000000", "Base": "#000000", "AlternateBase": "#0e0e0e", "ToolTipBase": "#0a0a0a",
     "Button": "#161616", "Light": "#333333", "Midlight": "#242424", "Mid": "#161616", "Dark": "#0a0a0a",
