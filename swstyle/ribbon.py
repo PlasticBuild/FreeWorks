@@ -87,6 +87,12 @@ Qt = QtCore.Qt
 NATIVE_MENU_BAR = sys.platform == "darwin"
 # macOS: room between the ribbon's items and around its group separators (none on Windows, as before)
 RIBBON_ITEM_GAP = 4 if sys.platform == "darwin" else 0
+# macOS: the CommandManager's tabs in the title row's free room instead of a row of their own (TabsInTitleRow)
+try:
+    TABS_IN_TITLE = sys.platform == "darwin" and App.ParamGet(
+        "User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("TabsInTitleRow", True)
+except Exception:
+    TABS_IN_TITLE = False
 RIBBON_SEP_GAP = 6 if sys.platform == "darwin" else 0
 
 T = style.T                        # the theme's colours (T.pane, T.qat, ...), read when painting
@@ -1371,7 +1377,7 @@ class QatRow(QtWidgets.QWidget):
                 limit -= self.search.width()
                 self.search.move(limit, (self.s(33) - self.search.height()) // 2)
                 limit -= self.s(8)
-            self._place_document(x, limit)
+            self._place_document(self._reserve_tabs(x, limit), limit)
             try:        # extapps94: a button shown or hidden for "nothing open" is placed again at once
                 top = getattr(self.shell, "topbar", None)
                 if top is not None and top is not self:
@@ -1405,7 +1411,7 @@ class QatRow(QtWidgets.QWidget):
         if self._hidden:
             self.more.move(x, self.s(2))
             x += self.more.width()
-        self._place_document(x, limit)
+        self._place_document(self._reserve_tabs(x, limit), limit)
 
     def _home_buttons(self, in_row):
         """Show in the Menu Bar: the quick access buttons live in this row; Show in the CommandManager: they are the
@@ -1419,6 +1425,18 @@ class QatRow(QtWidgets.QWidget):
                     b.resize(self.s(24 if b.width() < self.s(36) else 34), self.s(20))
                 else:
                     b.resize(self.s(30 if b.width() < self.s(36) else 40), self.s(30))
+
+    tabs_space = 0          # px the top bar puts its tabs in, after the quick access buttons (TABS_IN_TITLE)
+    free_span = (0, 0)      # (from, to): the row's room between the quick access buttons and the search box
+
+    def _reserve_tabs(self, x, limit):
+        """Notes the room after the quick access buttons, keeps tabs_space of it for the tabs, and returns where
+        the document's name may start."""
+        start = x + self.s(10)
+        self.free_span = (start, limit)
+        if not self.tabs_space:
+            return x
+        return min(limit, start + self.tabs_space)
 
     DOC_GAP = 14
     DOC_MAX = 260
@@ -1461,6 +1479,7 @@ class TopBar(QtWidgets.QWidget):
         self.k = ui_scale()
         self.collapsed = False
         self.tabs_on_view = False
+        self.tabs_in_title = TABS_IN_TITLE
         self.qat = QatRow(shell, self)
         self.stack = QtWidgets.QStackedWidget(self)
         self.stack.setAutoFillBackground(False)
@@ -1543,6 +1562,7 @@ class TopBar(QtWidgets.QWidget):
         for page in self.pages:
             self.stack.addWidget(page)
         self.tabs.set_titles([shown_title(p) for p in self.pages])
+        self._title_tabs_changed()
         index = 0
         for i, page in enumerate(self.pages):
             if page.title == current_title:
@@ -1555,6 +1575,7 @@ class TopBar(QtWidgets.QWidget):
         self.pages.append(page)
         self.stack.addWidget(page)
         self.tabs.set_titles([shown_title(p) for p in self.pages])
+        self._title_tabs_changed()
         self._layout_pages()
 
     def remove_page(self, page):
@@ -1565,6 +1586,7 @@ class TopBar(QtWidgets.QWidget):
             self.stack.removeWidget(page)
             park(page)
             self.tabs.set_titles([shown_title(p) for p in self.pages])
+            self._title_tabs_changed()
             if current >= len(self.pages):
                 current = len(self.pages) - 1
             self.tabs.current = -1
@@ -1593,6 +1615,7 @@ class TopBar(QtWidgets.QWidget):
         self.stack.removeWidget(page)
         self.stack.insertWidget(dst, page)
         self.tabs.set_titles([shown_title(p) for p in self.pages])
+        self._title_tabs_changed()
         self.tabs.current = self.pages.index(shown) if shown in self.pages else 0
         self.stack.setCurrentIndex(self.tabs.current)
         self.tabs.update()
@@ -1614,7 +1637,7 @@ class TopBar(QtWidgets.QWidget):
         k = self.k
         if self.property("swNoDocument"):
             return int(round(k * (QAT_H + LINE_H)))   # nothing open: the quick access row alone (nodocstate.py)
-        tabs = 0.0 if self.tabs_on_view else TABS_H + LINE_H
+        tabs = 0.0 if (self.tabs_on_view or self.tabs_in_title) else TABS_H + LINE_H
         if self.collapsed:
             return int(round(k * (QAT_H + LINE_H + tabs)))
         return int(round(k * (QAT_H + LINE_H + band_h() + LINE_H + tabs)))
@@ -1643,13 +1666,16 @@ class TopBar(QtWidgets.QWidget):
         band = int(band_h())
         self.qat.setGeometry(0, 0, w, s(33))
         self._place_qat(w)
+        own_row = not (self.tabs_on_view or self.tabs_in_title)
         if self.collapsed:
-            if not self.tabs_on_view:
+            if own_row:
                 self.tabs.setGeometry(0, s(33), w, self.height() - s(33))
         else:
             self.stack.setGeometry(0, s(34), w, s(band))
-            if not self.tabs_on_view:
+            if own_row:
                 self.tabs.setGeometry(0, s(34 + band), w, self.height() - s(34 + band))
+        if self.tabs_in_title:
+            self._tabs_into_title()
         if band >= 70:
             self.collapse_button.move(w - s(20), s(34 + 50))
             self.chevron.move(w - s(20), s(34 + 14))
@@ -1657,6 +1683,23 @@ class TopBar(QtWidgets.QWidget):
             self.collapse_button.move(w - s(20), s(34 + 5))
             self.chevron.move(w - s(38), s(34 + 5))
         self._layout_pages()
+
+    def _title_tabs_changed(self):
+        if self.tabs_in_title:
+            self._tabs_into_title()         # other tabs (a workbench or document switch): other room in the row
+
+    def _tabs_into_title(self):
+        """macOS: the tabs sit in the title row's free room, between the quick access buttons and the search box,
+        as a Mac app's toolbar holds its view switcher; the row of their own under the ribbon is not kept."""
+        need = self.tabs.natural_width()
+        if self.qat.tabs_space != need:
+            self.qat.tabs_space = need
+            self.qat.relayout()
+        start, limit = self.qat.free_span
+        height = scaled(TABS_H, self.k)
+        self.tabs.setGeometry(start, max(0, (scaled(33, self.k) - height) // 2), max(0, min(need, limit - start)), height)
+        self.tabs.raise_()
+        self.tabs.show()
 
     def _place_qat(self, w):
         """Customize > Toolbars > Quick Access Tools > Show in the CommandManager (extapps89): the quick access
