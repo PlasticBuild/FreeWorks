@@ -100,6 +100,19 @@ T = style.T                        # the theme's colours (T.pane, T.qat, ...), r
 LOGO_RED = QtGui.QColor("#d4202a")
 LOGO_BLUE = QtGui.QColor("#2f6fd6")
 
+
+def logo_colours():
+    """The wordmark's two colours for "FreeWorks": (Free, Works). The add-on's blue and red unless the preferences
+    Mod/FreeWorks/WordmarkColor1 and WordmarkColor2 name others (#rrggbb), for a look with its own icon set."""
+    out = []
+    for name, default in (("WordmarkColor1", LOGO_BLUE), ("WordmarkColor2", LOGO_RED)):
+        try:
+            colour = QtGui.QColor(paths.params().GetString(name, ""))
+        except Exception:
+            colour = QtGui.QColor()
+        out.append(colour if colour.isValid() else default)
+    return out
+
 QAT_H, LINE_H, RIBBON_H, TABS_H = 33.5, 0.5, 70.5, 21.5
 TAB_CAPSULE = sys.platform == "darwin"       # the CommandManager's tabs as one floating capsule (macOS)
 if TAB_CAPSULE:
@@ -999,11 +1012,12 @@ class LogoArea(QtWidgets.QWidget):
         # the baseline that puts the letters' cap height in the row's middle (the traffic lights and the quick
         # access icons are centred on it)
         y = (self.height() + fm.capHeight()) / 2.0
-        p.setPen(LOGO_BLUE)
+        free, works = logo_colours()
+        p.setPen(free)
         p.setFont(bold)
         p.drawText(QtCore.QPointF(x, y), "Free")
         x += QtGui.QFontMetricsF(bold).horizontalAdvance("Free")
-        p.setPen(LOGO_RED)
+        p.setPen(works)
         p.setFont(thin)
         p.drawText(QtCore.QPointF(x, y), "Works")
 
