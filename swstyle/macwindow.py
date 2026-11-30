@@ -403,10 +403,19 @@ class _Sidebar(QtCore.QObject):
             return
         origin = central.mapToGlobal(QtCore.QPoint(0, 0))
         m = SIDEBAR_MARGIN
-        height = max(100, central.height() - 2 * m)
+        top = origin.y() + m
+        bottom = origin.y() + central.height() - m
+        try:
+            # the CommandManager's tab row lies over the top of the document area: the pane starts under it
+            bar = self.shell.topbar
+            if getattr(bar, "tabs_on_view", False) and bar.tabs.isVisible():
+                top = max(top, bar.tabs.mapToGlobal(QtCore.QPoint(0, bar.tabs.height())).y())
+        except Exception as error:
+            _fw_log("macwindow.py:sidebar-tabs", error)
+        height = max(100, bottom - top)
         # a fixed size: Qt's own resizing of a floating pane (from every edge) is off; the grip sets the width
         self.dock.setFixedSize(self.width, height)
-        self.dock.move(origin.x() + m, origin.y() + m)
+        self.dock.move(origin.x() + m, top)
         self.dock.setVisible(not self.mw.isMinimized())
         self.grip.setGeometry(self.width - GRIP, 0, GRIP, height)
         self.grip.raise_()
