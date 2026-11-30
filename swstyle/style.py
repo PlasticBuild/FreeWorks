@@ -568,6 +568,13 @@ def restore_settings():
             # Gui::Application" at every close. FreeCAD draws such a name with Qt's plain QCommonStyle anyway, so
             # the entry goes instead (FreeCAD's default style).
             exists = False
+        if path == MAINWINDOW and name == THEME_SETTING and not exists:
+            # A profile that never picked a FreeCAD theme (a fresh user.cfg, as a separate launcher makes)
+            # has no Theme entry. Removing the look's one at close left the next start with no theme file,
+            # so FreeCAD asked for "parameters/Classic.yaml", found none, and filled the notification area
+            # with "Requested non-existent style parameter token" before the look could set it again.
+            # The entry only names the theme's parameter file, so it stays.
+            continue
         try:
             if exists:
                 getattr(grp, _SET[kind])(name, old)
