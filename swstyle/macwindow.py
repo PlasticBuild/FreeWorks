@@ -327,6 +327,55 @@ class _Watch(QtCore.QObject):
         return False
 
 
+STATUS_LEFT = 14        # px from the window's edge to the status text (its bottom corners are round)
+
+
+class _StatusText(QtWidgets.QLabel):
+    """Qt draws a status bar's message 6 px from its left edge, under the window's round corner on macOS, and
+    has no setting for it. The bar's own text is made invisible and this label shows the same message with a
+    margin, as wide as the room left of the bar's widgets."""
+
+    def __init__(self, bar):
+        super().__init__(bar)
+        self.bar = bar
+        self.setObjectName("SWStatusMessage")
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        from PySide import QtGui
+        from . import style
+        self.setStyleSheet("QLabel#SWStatusMessage { color: %s; background: transparent; }" % style.tokens()["text"])
+        palette = bar.palette()
+        palette.setColor(QtGui.QPalette.WindowText, QtGui.QColor(0, 0, 0, 0))
+        bar.setPalette(palette)
+        bar.messageChanged.connect(self._show)
+        bar.installEventFilter(self)
+        self._show(bar.currentMessage())
+
+    def _show(self, text):
+        self.setText(text or "")
+        self._place()
+
+    def _place(self):
+        right = self.bar.width()
+        for child in self.bar.children():
+            if isinstance(child, QtWidgets.QWidget) and child is not self and child.isVisible() \
+                    and child.width() > 0 and child.x() > STATUS_LEFT:
+                right = min(right, child.x())
+        self.setGeometry(STATUS_LEFT, 0, max(0, right - STATUS_LEFT - 6), self.bar.height())
+        self.setVisible(bool(self.text()))
+        self.raise_()
+
+    def eventFilter(self, obj, event):
+        if isinstance(event, QtCore.QEvent) and event.type() in (QtCore.QEvent.Resize, QtCore.QEvent.LayoutRequest):
+            self._place()
+        return False
+
+
+def _status_message(bar):
+    if _state.get("status") is None:
+        _state["status"] = _StatusText(bar)
+        bar.layout().setContentsMargins(0, 0, 10, 0)     # the last widget clear of the right corner
+
+
 def install(shell):
     """Called by the shell once its title row exists (macOS, system frame kept)."""
     if not wanted() or _state["filter"] is not None:
@@ -345,6 +394,10 @@ def install(shell):
             mdi.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
     except Exception as error:
         _fw_log("macwindow.py:mdi-bars", error)
+    try:
+        _status_message(shell.window.statusBar())
+    except Exception as error:
+        _fw_log("macwindow.py:status-message", error)
     watch = _Watch(shell.window)
     shell.window.installEventFilter(watch)
     _state["filter"] = watch
