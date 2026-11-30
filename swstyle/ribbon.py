@@ -87,10 +87,10 @@ Qt = QtCore.Qt
 NATIVE_MENU_BAR = sys.platform == "darwin"
 # macOS: room between the ribbon's items and around its group separators (none on Windows, as before)
 RIBBON_ITEM_GAP = 4 if sys.platform == "darwin" else 0
-# macOS: the CommandManager's tabs in the title row's free room instead of a row of their own (TabsInTitleRow)
+# the CommandManager's tabs in the title row's free room instead of a row of their own: off by default (TabsInTitleRow)
 try:
     TABS_IN_TITLE = sys.platform == "darwin" and App.ParamGet(
-        "User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("TabsInTitleRow", True)
+        "User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("TabsInTitleRow", False)
 except Exception:
     TABS_IN_TITLE = False
 RIBBON_SEP_GAP = 6 if sys.platform == "darwin" else 0
