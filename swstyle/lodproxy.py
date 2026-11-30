@@ -305,7 +305,15 @@ def start():
             return False
         model = parent.getChild(index)
         model.ref()                     # kept alive while it is out of the scene
-        parent.replaceChild(index, _state["proxy"])
+        from pivy import coin
+        stand_in = coin.SoSeparator()
+        for i in range(min(model.getNumChildren(), 6)):
+            # the add-on's scene background lives at the head of the model's root: it stays behind the proxy
+            child = model.getChild(i)
+            if child.getName().getString().startswith("SWScene"):
+                stand_in.addChild(child)
+        stand_in.addChild(_state["proxy"])
+        parent.replaceChild(index, stand_in)
     except Exception as error:
         _fw_log("lodproxy.py:start", error)
         return False
