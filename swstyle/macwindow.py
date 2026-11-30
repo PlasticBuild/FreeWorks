@@ -545,8 +545,10 @@ class _StatusText(QtWidgets.QLabel):
         self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
         from PySide import QtGui
         from . import style
-        self.setStyleSheet("QLabel#SWStatusMessage { color: %s; background: transparent; }" % style.tokens()["text"])
-        bar.setStyleSheet((bar.styleSheet() or "") + "\nQStatusBar { color: transparent; }\n")
+        # the label covers Qt's own text (a style rule did not hide it under the add-on's style sheet)
+        pane = style.tokens()["pane"]
+        self.setStyleSheet("QLabel#SWStatusMessage { color: %s; background: %s; padding-left: %dpx; }"
+                           % (style.tokens()["text"], pane if len(pane) == 7 else "#262626", STATUS_LEFT))
         bar.messageChanged.connect(self._show)
         bar.installEventFilter(self)
         self._show(bar.currentMessage())
@@ -561,7 +563,7 @@ class _StatusText(QtWidgets.QLabel):
             if isinstance(child, QtWidgets.QWidget) and child is not self and child.isVisible() \
                     and child.width() > 0 and child.x() > STATUS_LEFT:
                 right = min(right, child.x())
-        self.setGeometry(STATUS_LEFT, 0, max(0, right - STATUS_LEFT - 6), self.bar.height())
+        self.setGeometry(0, 1, max(0, right - 6), self.bar.height() - 1)
         self.setVisible(bool(self.text()))
         self.raise_()
 
