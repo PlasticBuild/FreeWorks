@@ -45,13 +45,7 @@ def info(path):
     xml = _xml(path)
     out = {"kind": "", "configurations": ["Default"], "display_states": [], "references": [], "top_level": False}
     if xml:
-        types = set(re.findall(r'<Object type="([^"]+)"', xml))
-        if any(t.startswith("TechDraw::DrawPage") for t in types):
-            out["kind"] = "drawing"
-        elif "Assembly::AssemblyObject" in types:
-            out["kind"] = "assembly"
-        elif types:
-            out["kind"] = "part"
+        out["kind"] = _kind_of_types(set(re.findall(r'<Object type="([^"]+)"', xml)))
         m = re.search(r'<Property name="Configuration" type="App::PropertyEnumeration".*?</Property>', xml, re.S)
         if m:
             names = re.findall(r'<Enum value="([^"]*)"', m.group(0))
@@ -85,6 +79,53 @@ def info(path):
 def kind(path):
     i = info(path)
     return i["kind"] if i else ""
+
+
+_quick = {}
+QUICK_LIMIT = 8 << 20       # bytes of Document.xml read at most before giving up on the object list
+
+
+def _kind_of_types(types):
+    if any(t.startswith("TechDraw::DrawPage") for t in types):
+        return "drawing"
+    if "Assembly::AssemblyObject" in types:
+        return "assembly"
+    return "part" if types else ""
+
+
+def quick_kind(path):
+    """'part', 'assembly', 'drawing' or '' for an FCStd file, as kind() says, from the object list at the top of its
+    Document.xml only: a list of recent documents asks it for every file, and kind() reads and searches the whole
+    document (megabytes for a big assembly)."""
+    try:
+        stamp = os.path.getmtime(path)
+    except OSError:
+        return ""
+    key = os.path.normcase(path)
+    hit = _quick.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    full = _cache.get(key)
+    if full is not None and full[0] == stamp:
+        out = full[1]["kind"]
+    else:
+        text, out = "", ""
+        try:
+            with zipfile.ZipFile(path) as z, z.open("Document.xml") as f:
+                while len(text) < QUICK_LIMIT:
+                    chunk = f.read(1 << 16)
+                    if not chunk:
+                        break
+                    text += chunk.decode("utf-8", "replace")
+                    end = text.find("</Objects>")
+                    if end >= 0:
+                        text = text[:end]
+                        break
+            out = _kind_of_types(set(re.findall(r'<Object type="([^"]+)"', text)))
+        except Exception as _fw_err:
+            _fw_log("fcstdinfo.py:quick_kind", _fw_err)
+    _quick[key] = (stamp, out)
+    return out
 
 
 def is_top_level(path, folder_files):

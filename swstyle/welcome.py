@@ -260,9 +260,56 @@ def _thumb(path, pinned=False):
     p.drawPixmap((side - pix.width()) // 2, (side - pix.height()) // 2, pix)
     if pinned:
         _draw_pin(p, side - int(20 * scale), int(2 * scale), int(18 * scale))
+    kind = file_kind(path)
+    if kind:
+        _draw_kind(p, kind, int(2 * scale), side - int(20 * scale), int(18 * scale))
     p.end()
     out.setDevicePixelRatio(scale)
     return out
+
+
+KIND_NAMES = {"part": "Part", "assembly": "Assembly", "drawing": "Drawing"}
+
+
+def file_kind(path):
+    """'part', 'assembly', 'drawing' for a FreeCAD document on disk, '' when it cannot be read. One file format for
+    the three: the kind is what the document holds (an Assembly object, a drawing page), as SolidWorks tells them
+    by the file's extension."""
+    if not str(path).lower().endswith(".fcstd") or not os.path.isfile(path):
+        return ""
+    try:
+        from . import fcstdinfo
+        return fcstdinfo.quick_kind(path)
+    except Exception as _fw_err:
+        _fw_log("welcome.py:file_kind", _fw_err)
+        return ""
+
+
+KIND_TAGS = {"part": "PRT", "assembly": "ASM", "drawing": "DRW"}
+
+
+def _draw_kind(p, kind, x, y, height):
+    """The document's kind in the thumbnail's lower left corner, as a short tag on a small capsule: the kind a
+    SolidWorks recent document shows with its extension (File > New's pictures for a part and an assembly look
+    alike at this size)."""
+    tag = KIND_TAGS.get(kind)
+    if not tag:
+        return
+    from . import style
+    dark = style.dark()
+    p.save()
+    font = QtGui.QFont(p.font())
+    font.setPixelSize(max(8, int(height * 0.5)))
+    font.setBold(True)
+    p.setFont(font)
+    width = QtGui.QFontMetricsF(font).horizontalAdvance(tag) + height * 0.6
+    box = QtCore.QRectF(x, y, width, height)
+    p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 70) if dark else QtGui.QColor(0, 0, 0, 60), max(1.0, height / 22.0)))
+    p.setBrush(QtGui.QColor(30, 34, 40, 230) if dark else QtGui.QColor(255, 255, 255, 235))
+    p.drawRoundedRect(box, height / 2.0, height / 2.0)
+    p.setPen(QtGui.QColor(235, 238, 242) if dark else QtGui.QColor(40, 44, 52))
+    p.drawText(box, Qt.AlignCenter, tag)
+    p.restore()
 
 
 def _page_art(path, side):
@@ -409,7 +456,8 @@ class DocumentGrid(QtWidgets.QListWidget):
         pins = pinned_files()
         for f in pins + [f for f in recent_files() if f not in pins]:
             item = QtWidgets.QListWidgetItem(QtGui.QIcon(_thumb(f, f in pins)), os.path.basename(f))
-            item.setToolTip(f if os.path.isfile(f) else f + "\n(not found)")
+            kind = KIND_NAMES.get(file_kind(f), "")
+            item.setToolTip((kind + "\n" if kind else "") + (f if os.path.isfile(f) else f + "\n(not found)"))
             item.setData(Qt.UserRole, f)
             self.addItem(item)
 
