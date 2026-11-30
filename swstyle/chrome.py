@@ -20,7 +20,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import catalog, icons, paths, style
-from .widgets import CommandButton, FlatButton, alive, popup_menu, scaled, ui_font, ui_scale
+from .widgets import CommandButton, FlatButton, alive, popup_menu, pt, scaled, ui_font, ui_scale
 
 Qt = QtCore.Qt
 
@@ -343,7 +343,7 @@ def view_font(points):
     ""
     if _has_family("Century Gothic"):
         font = QtGui.QFont("Century Gothic")
-        font.setPointSizeF(points)
+        font.setPointSizeF(pt(points))
         return font
     return ui_font(points=points)
 

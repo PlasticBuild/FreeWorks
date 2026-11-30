@@ -17,6 +17,8 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
@@ -52,9 +54,33 @@ def scaled(value, k=None):
     return int(round(value * (ui_scale() if k is None else k)))
 
 
+# The add-on's point sizes were chosen on Windows, where a point is 96/72 px. macOS draws a point as
+# one logical px, so the same 9 pt comes out a quarter smaller there: pt() gives the Windows size back.
+POINT_SCALE = 96.0 / 72.0 if sys.platform == "darwin" else 1.0
+_FAMILY = []
+
+
+def pt(points):
+    """A point size chosen on Windows, for this platform."""
+    return points * POINT_SCALE
+
+
+def ui_family():
+    """Segoe UI on Windows; the system's interface font elsewhere (San Francisco on macOS)."""
+    if not _FAMILY:
+        family = "Segoe UI"
+        if sys.platform != "win32":
+            try:
+                family = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.GeneralFont).family()
+            except Exception as _fw_err:
+                _fw_log("widgets.py:ui_family", _fw_err)
+        _FAMILY.append(family)
+    return _FAMILY[0]
+
+
 def ui_font(bold=False, points=9.0):
-    font = QtGui.QFont("Segoe UI")
-    font.setPointSizeF(points)
+    font = QtGui.QFont(ui_family())
+    font.setPointSizeF(pt(points))
     font.setBold(bold)
     return font
 
