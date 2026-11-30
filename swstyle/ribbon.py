@@ -114,7 +114,11 @@ def large_buttons():
 
 def band_h():
     ""
-    return RIBBON_H if large_buttons() else SMALL_H
+    return (RIBBON_H + 2 * ISLAND_VPAD) if large_buttons() else SMALL_H
+
+
+# macOS: room above and below the buttons inside each island of the ribbon
+ISLAND_VPAD = 6 if sys.platform == "darwin" else 0
 
 
 def shown_title(page):
@@ -249,7 +253,7 @@ class RibbonPage(QtWidgets.QWidget):
         self.built = False       # the buttons are made on the first show or layout (startup time)
         self._spec_of = {}       # cmstrip-1121: id(widget) -> its spec item (the >> strip rebuilds the hidden ones)
         self.hidden_spec = []
-        self.setFixedHeight(self.s(70))
+        self.setFixedHeight(self.s(70 + 2 * ISLAND_VPAD))
 
     def ensure_built(self):
         if self.built:
@@ -402,7 +406,8 @@ class RibbonPage(QtWidgets.QWidget):
         else:
             self._set_compact(True)
             self.mode = len(self.MODES) - 1
-        y = 0 if large else self.s(1)
+        y = self.s(ISLAND_VPAD) if large else self.s(1)
+        box_y = self.s(ISLAND_VPAD) if large else 0
         x = self.s(self.LEFT)
         self.hidden_keys = []
         self.hidden_spec = []
@@ -415,7 +420,7 @@ class RibbonPage(QtWidgets.QWidget):
             if not overflow and x + ww <= limit:
                 sep = isinstance(w, Separator)
                 w.move(x + (self.s(RIBBON_SEP_GAP) if sep else 0),
-                       y if isinstance(w, CommandButton) else 0)   # a box places its own buttons
+                       y if isinstance(w, CommandButton) else box_y)   # a box places its own buttons
                 w.show()
                 x += self._step(w)
             else:
