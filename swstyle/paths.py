@@ -14,6 +14,7 @@ def _fw_log(site, err):
         return
 
 import os
+import sys
 from pathlib import Path
 
 ADDON_DIR = Path(__file__).resolve().parent.parent
@@ -23,6 +24,13 @@ PARAM_PATH = "User parameter:BaseApp/Preferences/Mod/FreeWorks"
 def params():
     import FreeCAD as App
     return App.ParamGet(PARAM_PATH)
+
+
+def frameless():
+    """The main window without the system frame, with the add-on's own Minimize, Maximize and Close
+    buttons in the title bar. On by default on Windows only: macOS and Linux keep the system frame
+    (traffic lights on macOS, the desktop's own decorations on Linux). Preference: Frameless (bool)."""
+    return params().GetBool("Frameless", sys.platform == "win32")
 
 
 def icon_root():

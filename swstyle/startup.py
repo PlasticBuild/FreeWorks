@@ -1213,7 +1213,7 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: settings not applied at start: %s\n" % error)
     mw = Gui.getMainWindow()
-    if params.GetBool("Frameless", True) and mw is not None and not mw.isVisible():
+    if paths.frameless() and mw is not None and not mw.isVisible():
         mw.setWindowFlag(Qt.FramelessWindowHint, True)
     try:
         if params.GetBool("CoverStart", True) and mw is not None and not mw.isVisible():

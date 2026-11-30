@@ -1876,7 +1876,7 @@ class Shell(QtCore.QObject):
         except Exception as error:
             self.sketch_exit = None
             App.Console.PrintWarning("FreeCAD: exit sketch without saving is off: %s\n" % error)
-        if paths.params().GetBool("Frameless", True):
+        if paths.frameless():
             self.frame.enable()
         self.topbar.qat.set_frameless_controls(self.frame.active)
         self.topbar.qat.update_maximize_icon()
