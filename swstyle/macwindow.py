@@ -339,6 +339,7 @@ class _Watch(QtCore.QObject):
 # sidebars of recent Mac apps do. Preference: Mod/FreeWorks/GlassSidebar (off by default).
 SIDEBAR_MARGIN = 0          # flush with the window's left edge, as a docked pane
 SIDEBAR_RADIUS = 0.0
+SIDEBAR_RIGHT_RADIUS = 12.0
 SIDEBAR_MIN, SIDEBAR_MAX = 180, 700
 GRIP = 6                    # px at the pane's right edge that resize it
 
@@ -491,7 +492,9 @@ class _Sidebar(QtCore.QObject):
                 _send(effect, "setState:", 1, restype=None, argtypes=[c_long])
                 _send(effect, "setWantsLayer:", True, restype=None, argtypes=[c_bool])
                 layer = _send(effect, "layer")
-                _send(layer, "setCornerRadius:", SIDEBAR_RADIUS, restype=None, argtypes=[ctypes.c_double])
+                _send(layer, "setCornerRadius:", SIDEBAR_RIGHT_RADIUS, restype=None, argtypes=[ctypes.c_double])
+                # the right corners only (max-x, both ends): the left edge is flush with the window
+                _send(layer, "setMaskedCorners:", 2 | 8, restype=None, argtypes=[c_ulong])
                 _send(layer, "setMasksToBounds:", True, restype=None, argtypes=[c_bool])
                 _send(frame, "addSubview:positioned:relativeTo:", effect, -1, view, restype=None,
                       argtypes=[c_void_p, c_long, c_void_p])
@@ -523,11 +526,12 @@ def sidebar_qss():
     if not glass_sidebar_wanted():
         return ""
     return ("\nQDockWidget#SWLeftDock { background: transparent; border: none; }"
-            "\nQDockWidget#SWLeftDock > QWidget { background: rgba(28, 28, 30, 105); border-radius: %dpx; }"
+            "\nQDockWidget#SWLeftDock > QWidget { background: rgba(28, 28, 30, 105); border-radius: 0px;"
+            " border-top-right-radius: %dpx; border-bottom-right-radius: %dpx; }"
             "\n#SWLeftStack, #SWLeftStack QDockWidget, #SWLeftStack QDockWidget > QWidget { background: transparent; }"
             "\n#SWLeftDock QAbstractScrollArea, #SWLeftDock QAbstractScrollArea > QWidget#qt_scrollarea_viewport,"
             " #SWLeftDock QSplitter, #SWLeftDock QSplitter > QWidget { background: transparent; }\n"
-            % int(SIDEBAR_RADIUS))
+            % (int(SIDEBAR_RIGHT_RADIUS), int(SIDEBAR_RIGHT_RADIUS)))
 
 
 STATUS_LEFT = 14        # px from the window's edge to the status text (its bottom corners are round)
