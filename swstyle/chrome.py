@@ -13,6 +13,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
 import math
 
 import FreeCAD as App
@@ -659,8 +660,9 @@ class ConfirmationCorner(QtWidgets.QWidget):
 
 
 
-    CELL = 32
-    ICON = 26
+    # macOS: bigger marks (on a Retina display the 32 px cells read much smaller than SOLIDWORKS' corner)
+    CELL = 46 if sys.platform == "darwin" else 32
+    ICON = 38 if sys.platform == "darwin" else 26
     MARGIN = 4
 
     # apart across and 31 px down, both faint (about 35 % over the view) until pointed at
