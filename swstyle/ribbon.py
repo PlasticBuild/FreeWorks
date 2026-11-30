@@ -85,6 +85,9 @@ def _sweep():
 Qt = QtCore.Qt
 # macOS shows the menu bar outside the window, at the top of the screen
 NATIVE_MENU_BAR = sys.platform == "darwin"
+# macOS: room between the ribbon's items and around its group separators (none on Windows, as before)
+RIBBON_ITEM_GAP = 4 if sys.platform == "darwin" else 0
+RIBBON_SEP_GAP = 6 if sys.platform == "darwin" else 0
 
 T = style.T                        # the theme's colours (T.pane, T.qat, ...), read when painting
 LOGO_RED = QtGui.QColor("#d4202a")
@@ -343,11 +346,18 @@ class RibbonPage(QtWidgets.QWidget):
                         b.set_show_mode(CommandButton.FULL)
                 w.arrange()
 
+    def _step(self, w):
+        """The room an item takes in the row: its width, plus the gap after it (macOS: wider around the group
+        separators, as a Mac toolbar spaces its items)."""
+        if isinstance(w, Separator):
+            return w.width() + 2 * self.s(RIBBON_SEP_GAP)
+        return w.width() + self.s(RIBBON_ITEM_GAP)
+
     def needed_width(self):
-        widths = [w.width() for w, _ in self.items if not (isinstance(w, CommandButton) and w.idle())]
-        if self.items and isinstance(self.items[-1][0], Separator):
-            widths.pop()
-        return self.s(self.LEFT) + sum(widths)
+        items = [w for w, _ in self.items if not (isinstance(w, CommandButton) and w.idle())]
+        if items and isinstance(items[-1], Separator):
+            items.pop()
+        return self.s(self.LEFT) + sum(self._step(w) for w in items)
 
     def _drop_text(self, limit):
         """Takes the text off one button at a time, from the right: the small (stacked) buttons
@@ -393,9 +403,11 @@ class RibbonPage(QtWidgets.QWidget):
                 continue
             ww = w.width()
             if not overflow and x + ww <= limit:
-                w.move(x, y if isinstance(w, CommandButton) else 0)   # a box places its own buttons
+                sep = isinstance(w, Separator)
+                w.move(x + (self.s(RIBBON_SEP_GAP) if sep else 0),
+                       y if isinstance(w, CommandButton) else 0)   # a box places its own buttons
                 w.show()
-                x += ww
+                x += self._step(w)
             else:
                 overflow = True
                 w.hide()

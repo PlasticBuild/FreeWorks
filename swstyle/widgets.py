@@ -63,8 +63,8 @@ _FAMILY = []
 # The ribbon on macOS: labels at the size of a Mac toolbar's (11 px) and more room around each button; the
 # Windows sizes (12 px labels, 6 px) crowded the ribbon in San Francisco, a wider face than Segoe UI
 RIBBON_POINTS = 8.25 if sys.platform == "darwin" else 9.0
-RIBBON_PAD_LARGE = 14 if sys.platform == "darwin" else 6
-RIBBON_PAD_STACK = 8 if sys.platform == "darwin" else 0
+RIBBON_PAD_LARGE = 22 if sys.platform == "darwin" else 6
+RIBBON_PAD_STACK = 14 if sys.platform == "darwin" else 0
 
 
 def pt(points):

@@ -178,6 +178,7 @@ def apply(mw=None):
             _send(window, "setStyleMask:", mask | FULL_SIZE_CONTENT, restype=None, argtypes=[c_ulong])
         _send(window, "setTitlebarAppearsTransparent:", True, restype=None, argtypes=[c_bool])
         _send(window, "setTitleVisibility:", TITLE_HIDDEN, restype=None, argtypes=[c_long])
+        _unified_toolbar(window)
         _hide_title_background(window)
         if glass_wanted() and mw.testAttribute(QtCore.Qt.WA_TranslucentBackground):
             _glass(window, c_void_p(int(mw.winId())))
@@ -191,17 +192,69 @@ def apply(mw=None):
     return True
 
 
+TOOLBAR_STYLE = 4       # NSWindowToolbarStyleUnifiedCompact: the title bar of a Mac app with a compact toolbar
+LIGHTS_GAP = 14         # px from the zoom button to the logo
+
+
+def _unified_toolbar(window):
+    """An empty NSToolbar in the unified compact style: AppKit then sets the title bar's height and the traffic
+    lights' place with the margins a Mac app has (without one they sit a few pixels from the corner)."""
+    if _send(window, "toolbar"):
+        return
+    name = _send(_class("NSString"), "stringWithUTF8String:", b"FreeWorksTitleRow", argtypes=[ctypes.c_char_p])
+    toolbar = _send(_send(_class("NSToolbar"), "alloc"), "initWithIdentifier:", name, argtypes=[c_void_p])
+    _send(window, "setToolbar:", toolbar, restype=None, argtypes=[c_void_p])
+    _send(window, "setToolbarStyle:", TOOLBAR_STYLE, restype=None, argtypes=[c_long])
+    _send(window, "setTitlebarSeparatorStyle:", 1, restype=None, argtypes=[c_long])     # none: no line under it
+
+
+def _lights_end(window):
+    """px from the window's left edge to the right of the zoom button (the last traffic light)."""
+    button = _send(window, "standardWindowButton:", 2, argtypes=[c_ulong])
+    if not button:
+        return LIGHTS_WIDTH
+    bounds = _send(button, "bounds", restype=_Rect)
+    rect = _send(button, "convertRect:toView:", bounds, None, restype=_Rect, argtypes=[_Rect, c_void_p])
+    return int(round(rect.x + rect.w)) + LIGHTS_GAP
+
+
+def _title_height(window):
+    frame = _send(window, "frame", restype=_Rect)
+    layout = _send(window, "contentLayoutRect", restype=_Rect)
+    return int(round(frame.h - layout.h))
+
+
 def _make_room(mw):
-    """The title row's logo moves right of the traffic lights (none in full screen)."""
+    """The title row's logo moves right of the traffic lights (none in full screen), and the row sits in the
+    middle of the title bar's height, as the lights do."""
     shell = _state["shell"]
     try:
         row = shell.topbar.qat
     except Exception:
         return
-    offset = 0 if mw.isFullScreen() else LIGHTS_WIDTH
+    offset = 0
+    if not mw.isFullScreen():
+        try:
+            offset = _lights_end(_ns_window(mw))
+        except Exception as error:
+            _fw_log("macwindow.py:lights", error)
+            offset = LIGHTS_WIDTH
     if getattr(row, "lights", 0) != offset:
         row.lights = offset
         row.relayout()
+    try:
+        bar = row.parentWidget()
+        while bar is not None and not isinstance(bar, QtWidgets.QToolBar):
+            bar = bar.parentWidget()
+        if bar is not None and not mw.isFullScreen():
+            # no margin of the toolbar's own above the row (it showed as a lighter band over it); the row is
+            # moved down to the title bar's middle instead
+            top = max(0, (_title_height(_ns_window(mw)) - row.height()) // 2)
+            layout = bar.layout()
+            if layout is not None:
+                layout.setContentsMargins(0, top, 0, 0)
+    except Exception as error:
+        _fw_log("macwindow.py:row", error)
 
 
 def _rehide():
