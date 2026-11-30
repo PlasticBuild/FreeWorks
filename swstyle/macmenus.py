@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""macOS: pop-up menus (right-click, flyouts, the ribbon's drop-downs) drawn as AppKit draws its menus.
+"""macOS: pop-up menus (right-click, flyouts, the ribbon's drop-downs) and push buttons drawn as AppKit draws them.
 
 The menus were Qt's Fusion ones with the commands' coloured icons, square check boxes and full-width
 highlights: the most Windows-looking thing left on a Mac. Here they get a rounded panel, a thin outline,
@@ -35,6 +35,15 @@ QMenu::indicator { width: 14px; height: 14px; left: 7px; }
 QMenu::indicator:checked { image: url(${mm_check}); }
 QMenu::indicator:unchecked { image: none; }
 QMenu::right-arrow { image: url(${mm_chevron}); width: 8px; height: 12px; right: 9px; }
+QPushButton {
+    background: ${pb_fill}; color: ${mm_text}; border: 1px solid ${pb_line}; border-radius: 6px;
+    padding: 3px 14px; min-height: 18px; min-width: 56px; font-size: 13px; }
+QPushButton:hover { background: ${pb_hover}; }
+QPushButton:pressed, QPushButton:checked { background: ${pb_down}; }
+QPushButton:default { background: ${mm_accent}; color: #ffffff; border: 1px solid ${mm_accent}; }
+QPushButton:default:pressed { background: ${pb_accent_down}; }
+QPushButton:disabled { background: ${pb_disabled}; color: ${mm_disabled}; border: 1px solid ${pb_line}; }
+QPushButton:focus { outline: none; }
 """
 
 
@@ -56,6 +65,12 @@ def qss():
                       mm_text="#e8e8e8" if dark else "#1d1d1f",
                       mm_disabled="#6e6e6e" if dark else "#a0a0a0",
                       mm_accent="#0a84ff" if dark else "#007aff",
+                      pb_fill="#5a5a5a" if dark else "#ffffff",
+                      pb_hover="#636363" if dark else "#f7f7f7",
+                      pb_down="#747474" if dark else "#e6e6e6",
+                      pb_disabled="#3a3a3a" if dark else "#f2f2f2",
+                      pb_line="rgba(255, 255, 255, 20)" if dark else "rgba(0, 0, 0, 40)",
+                      pb_accent_down="#3a9bff" if dark else "#0062d6",
                       mm_check=path("check"), mm_chevron=path("chevron"))
 
 
