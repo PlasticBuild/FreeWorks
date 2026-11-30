@@ -297,18 +297,32 @@ def _event(obj, event):
             _state["pressed"] = True
         elif t == QE.MouseMove:
             # the middle button turns and pans the view (a left drag picks with a box or drags a component)
-            if _state["pressed"] and not _state["moving"] and event.buttons() & QtCore.Qt.MiddleButton:
+            if _state["pressed"] and not _state["moving"] and event.buttons() & _turn_buttons():
                 start()
         elif t == QE.MouseButtonRelease:
             _state["pressed"] = False
             if _state["moving"]:
                 _later_stop(STOP_MS)
-        elif t == QE.Wheel:
+        elif t in (QE.Wheel, QE.NativeGesture):     # a trackpad's scroll, pinch or rotate too
             start()
             _later_stop(400)
     except Exception as _fw_err:
         _fw_log("dynlod.py:event", _fw_err)
     return False
+
+
+def _turn_buttons():
+    """The buttons that turn or pan the view: the middle one, and the right one where a right drag turns
+    (middlemouse.RightTurn)."""
+    from PySide import QtCore
+    buttons = QtCore.Qt.MiddleButton
+    try:
+        from . import middlemouse
+        if middlemouse.right_enabled():
+            buttons = buttons | QtCore.Qt.RightButton
+    except Exception as _fw_err:
+        _fw_log("dynlod.py:buttons", _fw_err)
+    return buttons
 
 
 OPTIMIZE_COMMAND = "SWStyle_OptimizeZoomPanRotate"
@@ -367,4 +381,5 @@ def install():
         Gui.addCommand(OPTIMIZE_COMMAND, _Optimize())
     from . import events
     events.register("dynamic-level-of-detail", (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseMove,
-                                                QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.Wheel), _event)
+                                                QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.Wheel,
+                                                QtCore.QEvent.NativeGesture), _event)
