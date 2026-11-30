@@ -59,7 +59,7 @@ OUTLINE_EDGES = 64           # most edges of a face drawn in magenta
 MODS = Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier
 MOUSE = (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.MouseMove)
 
-IDLE, PRESSED, TURNING, PASSED, SWALLOW = range(5)
+IDLE, PRESSED, TURNING, PASSED, SWALLOW, RELAY = range(6)
 
 
 def enabled():
@@ -866,7 +866,17 @@ class RightTurn(MiddleMouse):
             return False
         if self.state != IDLE:
             self.reset()             # a release went missing
-        if event.buttons() != Qt.RightButton or (event.modifiers() & MODS) or not self._usable(view):
+        if event.buttons() != Qt.RightButton or not self._usable(view):
+            return False
+        mods = event.modifiers() & MODS
+        if mods in (Qt.ControlModifier, Qt.ShiftModifier):
+            # Ctrl (the Command key on macOS) pans and Shift zooms, as with the middle button: the drag is
+            # handed to FreeCAD as a middle-button drag with the same key
+            self.relay = obj
+            self._relay(QtCore.QEvent.MouseButtonPress, event, Qt.MiddleButton, Qt.MiddleButton)
+            self.state = RELAY
+            return True
+        if mods:
             return False
         self.held = (obj, QtCore.QPointF(event.position()), QtCore.QPointF(event.globalPosition()),
                      event.modifiers())
@@ -877,9 +887,29 @@ class RightTurn(MiddleMouse):
         self.state = PRESSED
         return True
 
+    def _relay(self, kind, event, button, buttons):
+        widget = self.relay
+        if widget is None or not alive(widget):
+            return
+        sent = QtGui.QMouseEvent(kind, event.position(), event.globalPosition(), button, buttons, event.modifiers())
+        self._sending = True
+        try:
+            QtWidgets.QApplication.sendEvent(widget, sent)
+        finally:
+            self._sending = False
+
+    relay = None
+
     def _right_moved(self, obj, event):
         if self.state == IDLE:
             return False
+        if self.state == RELAY:
+            if not event.buttons() & Qt.RightButton:
+                self._relay(QtCore.QEvent.MouseButtonRelease, event, Qt.MiddleButton, Qt.NoButton)
+                self.state, self.relay = IDLE, None
+                return False
+            self._relay(QtCore.QEvent.MouseMove, event, Qt.NoButton, Qt.MiddleButton)
+            return True
         pos = QtCore.QPointF(event.position())
         if not event.buttons() & Qt.RightButton:
             self.reset()             # the release went elsewhere
@@ -913,6 +943,10 @@ class RightTurn(MiddleMouse):
                 return True
             return False
         state, self.state = self.state, IDLE
+        if state == RELAY:
+            self._relay(QtCore.QEvent.MouseButtonRelease, event, Qt.MiddleButton, Qt.NoButton)
+            self.relay = None
+            return True
         if state == PRESSED:
             self._replay()           # a click: FreeCAD gets the press now, then this release
             return False
