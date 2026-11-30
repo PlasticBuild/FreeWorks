@@ -465,7 +465,7 @@ def assembly_report(doc, folder=None):
         esc(d.Label or d.Name), n, "-" if e is None else "%.2f" % e, "-" if c is None else "%.2f" % c, esc(note))
         for d, n, e, c, note in r["rows"])
     text = ["<!doctype html><html><head><meta charset='utf-8'><title>%s</title>" % esc((doc.Label or doc.Name) + " - Costing"),
-            "<style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px}table{border-collapse:collapse;margin:6px 0 18px}"
+            "<style>body{font-family:Segoe UI, .AppleSystemUIFont, Arial, sans-serif;margin:24px}table{border-collapse:collapse;margin:6px 0 18px}"
             "td,th{border:1px solid #bbb;padding:4px 10px;text-align:left}th{background:#e8eef6}</style></head><body>",
             "<h1>%s</h1><p>Costing &middot; %s</p>" % (esc(doc.Label or doc.Name), time.strftime("%Y-%m-%d %H:%M")),
             "<h2>Estimated cost per assembly: %.2f</h2>" % r["each"],
@@ -489,7 +489,7 @@ def report(doc, folder=None):
                    (esc(n), q, m, c, "excluded" if off else ("override" if ov else "")) for _k, n, q, m, c, off, ov in r["rows"])
     br = "".join("<tr><td>%s</td><td>%.2f</td></tr>" % (esc(k), v) for k, v in r["breakdown"].items())
     text = ["<!doctype html><html><head><meta charset='utf-8'><title>%s</title>" % esc((doc.Label or doc.Name) + " - Costing"),
-            "<style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px}table{border-collapse:collapse;margin:6px 0 18px}"
+            "<style>body{font-family:Segoe UI, .AppleSystemUIFont, Arial, sans-serif;margin:24px}table{border-collapse:collapse;margin:6px 0 18px}"
             "td,th{border:1px solid #bbb;padding:4px 10px;text-align:left}th{background:#e8eef6}</style></head><body>",
             "<h1>%s</h1><p>Costing &middot; %s</p>" % (esc(doc.Label or doc.Name), time.strftime("%Y-%m-%d %H:%M")),
             "<h2>Estimated cost per part: %.2f</h2>" % r["each"],

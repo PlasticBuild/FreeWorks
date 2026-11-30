@@ -925,7 +925,7 @@ class HubPanel(QtWidgets.QTextBrowser):
                          (' &nbsp;<a href="fw:sketch?%s">as a sketch</a>' % _quote(p)) if os.path.splitext(p)[1].lower() in (".dxf", ".svg") else "")
                          for p in _recent_results()) or "<li>Nothing saved lately. Save or export in the page and it shows here.</li>"
         self.setHtml("""<style>
-body{background:%s;color:%s;font-family:Segoe UI,sans-serif}
+body{background:%s;color:%s;font-family:Segoe UI, .AppleSystemUIFont, Arial, sans-serif}
 h2{margin:0 0 4px 0} .pm{border:1px solid %s;padding:8px;margin:8px 0}
 .t{background:%s;color:#fff;padding:3px 8px;font-weight:bold} a.b{text-decoration:none;color:%s}
 </style><body><h2>%s</h2><p>%s</p>

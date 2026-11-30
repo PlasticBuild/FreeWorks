@@ -637,7 +637,7 @@ def report(doc, folder=None, images=None):
             ld.append((o.Label, "Pressure", "%g %s" % (getattr(o, "FwValue", 0.0), getattr(o, "FwUnit", "MPa")), faces(o)))
     fos = s.get("min_fos")
     parts = ["<!doctype html><html><head><meta charset='utf-8'><title>%s</title>" % esc(base + " - " + STUDY_LABEL),
-             "<style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222}"
+             "<style>body{font-family:Segoe UI, .AppleSystemUIFont, Arial, sans-serif;margin:24px;color:#222}"
              "table{border-collapse:collapse;margin:6px 0 18px}td,th{border:1px solid #bbb;padding:4px 10px;"
              "text-align:left}th{background:#e8eef6}h1{color:#1f4e8c}img{max-width:720px;border:1px solid #ccc}"
              "</style></head><body>",

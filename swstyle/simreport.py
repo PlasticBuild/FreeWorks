@@ -570,7 +570,7 @@ def pictures(a, folder, stem, with_results=True):
 
 
 # --------------------------------------------------------------------------- the HTML
-CSS = ("body{font-family:Segoe UI,Arial,sans-serif;margin:32px;color:#222}h1{font-size:26px;margin:0}"
+CSS = ("body{font-family:Segoe UI, .AppleSystemUIFont, Arial, sans-serif;margin:32px;color:#222}h1{font-size:26px;margin:0}"
        "h2{font-size:18px;border-bottom:2px solid #c00;padding-bottom:3px;margin-top:28px}"
        "table{border-collapse:collapse;margin:8px 0}td,th{border:1px solid #bbb;padding:4px 8px;text-align:left;"
        "vertical-align:top}th{background:#eee}.cover td{border:none;padding:2px 12px 2px 0}img{max-width:100%}"
