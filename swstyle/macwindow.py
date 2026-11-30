@@ -314,6 +314,9 @@ def install(shell):
     if not wanted() or _state["filter"] is not None:
         return False
     _state["shell"] = shell
+    if _state.pop("centre_once", False) and shell.window.isVisible():
+        # the window showed before the shell was ready, and FreeCAD put back the last session's place then
+        QtCore.QTimer.singleShot(0, lambda w=shell.window: centre(w))
     watch = _Watch(shell.window)
     shell.window.installEventFilter(watch)
     _state["filter"] = watch
