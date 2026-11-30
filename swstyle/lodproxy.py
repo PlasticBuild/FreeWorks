@@ -210,6 +210,15 @@ def _merge(parts):
     return sep
 
 
+def _view_doc():
+    """The document of the view in front (App.ActiveDocument can be another one, opened hidden for a link)."""
+    try:
+        gdoc = Gui.ActiveDocument
+        return gdoc.Document if gdoc is not None else None
+    except Exception:
+        return App.ActiveDocument
+
+
 def _tick():
     """Idle: (re)build the proxy of the active document a slice at a time."""
     if not enabled() or _state["moving"]:
@@ -218,7 +227,7 @@ def _tick():
         from . import docgen
         if docgen.interacting():
             return
-        doc = App.ActiveDocument
+        doc = _view_doc()
         if doc is None:
             return
         if _state["doc"] != doc.Name or _state["gen"] != docgen.generation():
@@ -242,7 +251,7 @@ def start():
     from . import docgen
     if _state["moving"] or not enabled() or _state["proxy"] is None:
         return False
-    doc = App.ActiveDocument
+    doc = _view_doc()
     if doc is None or doc.Name != _state["doc"] or _state["gen"] != docgen.generation():
         return False
     from pivy import coin
