@@ -65,6 +65,7 @@ _FAMILY = []
 RIBBON_POINTS = 8.25 if sys.platform == "darwin" else 9.0
 RIBBON_PAD_LARGE = 22 if sys.platform == "darwin" else 6
 RIBBON_PAD_STACK = 14 if sys.platform == "darwin" else 0
+FRAME_RADIUS = 6 if sys.platform == "darwin" else 0     # hover / pressed marks of command buttons
 
 
 def pt(points):
@@ -1036,7 +1037,9 @@ class CommandButton(QtWidgets.QWidget):
             if self.has_arrow() and self.shape() != "large":
                 a = QtCore.QRectF(self.arrow_rect())
                 painter.setPen(hairline_pen(T.hover_line))
-                painter.drawLine(QtCore.QPointF(a.left() + 0.5, r.top()), QtCore.QPointF(a.left() + 0.5, r.bottom()))
+                inset = 4 if FRAME_RADIUS else 0        # the rule between the button and its arrow, inside the round mark
+                painter.drawLine(QtCore.QPointF(a.left() + 0.5, r.top() + inset),
+                                 QtCore.QPointF(a.left() + 0.5, r.bottom() - inset))
         mode = QtGui.QIcon.Normal if enabled else QtGui.QIcon.Disabled
         icon = self.binding.icon()
         painter.setFont(self.font())
@@ -1087,9 +1090,16 @@ class CommandButton(QtWidgets.QWidget):
     @staticmethod
     def _frame(painter, rect, fill, line):
         painter.save()
-        painter.setPen(hairline_pen(line))
-        painter.setBrush(fill)
-        painter.drawRect(rect)
+        if FRAME_RADIUS:
+            # macOS: hover and pressed marks rounded, as the ribbon's islands and a Mac toolbar's buttons are
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), FRAME_RADIUS, FRAME_RADIUS)
+        else:
+            painter.setPen(hairline_pen(line))
+            painter.setBrush(fill)
+            painter.drawRect(rect)
         painter.restore()
 
 
@@ -1126,10 +1136,20 @@ class FlatButton(QtWidgets.QAbstractButton):
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
+        fill = None
         if self.isDown() and self.down_fill is not None:
-            painter.fillRect(self.rect(), colour(self.down_fill))
+            fill = colour(self.down_fill)
         elif self.underMouse() and self.isEnabled() and self.hover_fill is not None:
-            painter.fillRect(self.rect(), colour(self.hover_fill))
+            fill = colour(self.hover_fill)
+        if fill is not None and FRAME_RADIUS:
+            painter.save()
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1), FRAME_RADIUS, FRAME_RADIUS)
+            painter.restore()
+        elif fill is not None:
+            painter.fillRect(self.rect(), fill)
         icon = self.hover_icon if (self.hover_icon is not None and self.underMouse()) else self._icon
         s = self._icon_size
         rect = QtCore.QRect((self.width() - s) // 2, (self.height() - s) // 2, s, s)

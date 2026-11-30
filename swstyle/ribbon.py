@@ -93,7 +93,7 @@ try:
         "User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("TabsInTitleRow", False)
 except Exception:
     TABS_IN_TITLE = False
-RIBBON_SEP_GAP = 13 if sys.platform == "darwin" else 0
+RIBBON_SEP_GAP = 11 if sys.platform == "darwin" else 0
 RIBBON_ISLANDS = sys.platform == "darwin"
 
 T = style.T                        # the theme's colours (T.pane, T.qat, ...), read when painting
