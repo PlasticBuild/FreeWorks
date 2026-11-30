@@ -378,7 +378,8 @@ class _Sidebar(QtCore.QObject):
         self.mw = shell.window
         self.dock = shell.left_dock
         kept = paths.params().GetInt("GlassSidebarWidth", 0)
-        self.width = min(SIDEBAR_MAX, max(SIDEBAR_MIN, kept or self.dock.width()))
+        # wide enough for the tree's names at first (the docked pane's width, 300 px at least)
+        self.width = min(SIDEBAR_MAX, max(SIDEBAR_MIN, kept or max(300, self.dock.width())))
         self.effect = None
         dock = self.dock
         dock.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
