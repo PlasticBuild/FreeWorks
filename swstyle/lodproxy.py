@@ -114,7 +114,7 @@ def _walk(objects, outer, out, seen):
         if obj.TypeId == "App::Link":
             linked = obj.getLinkedObject(True)
             if linked is not None and linked.TypeId in _CONTAINERS:
-                place = obj.getGlobalPlacement()
+                place = obj.getGlobalPlacement() if hasattr(obj, "getGlobalPlacement") else obj.Placement
                 inner = [o for o in linked.OutListRecursive if o.TypeId not in _CONTAINERS]
                 _walk(inner, place if outer is None else outer.multiply(place), out, seen)
             continue        # a link to a single shape: left to the real scene (rare in large models)
@@ -131,7 +131,7 @@ def shown_shapes(doc):
         out = []
         _walk(doc.Objects, None, out, set())
         return out
-    return docgen.cached(("lodproxy_shapes", doc.Name), collect)
+    return collect()
 
 
 def _start_building(doc):
@@ -142,7 +142,7 @@ def _start_building(doc):
         _fw_log("lodproxy.py:shapes", error)
         return
     queue = [] if len(shapes) < MIN_SHAPES else [(o, outer) for o, outer, d in shapes if d >= MIN_SIZE]
-    _state.update(doc=doc.Name, gen=docgen.generation(), queue=queue, parts={}, proxy=None)
+    _state.update(doc=doc.Name, gen=docgen.shape_generation(), queue=queue, parts={}, proxy=None)
     stats.update(built=0, tris=0, build_s=0.0)
 
 
@@ -230,7 +230,7 @@ def _tick():
         doc = _view_doc()
         if doc is None:
             return
-        if _state["doc"] != doc.Name or _state["gen"] != docgen.generation():
+        if _state["doc"] != doc.Name or _state["gen"] != docgen.shape_generation():
             _start_building(doc)
             return
         if _state["queue"] or (_state["proxy"] is None and _state["parts"]):
@@ -252,7 +252,7 @@ def start():
     if _state["moving"] or not enabled() or _state["proxy"] is None:
         return False
     doc = _view_doc()
-    if doc is None or doc.Name != _state["doc"] or _state["gen"] != docgen.generation():
+    if doc is None or doc.Name != _state["doc"] or _state["gen"] != docgen.shape_generation():
         return False
     from pivy import coin
     rm = _render_manager()

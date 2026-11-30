@@ -35,8 +35,21 @@ def _fw_log(site, err):
         return
 
 
+_SHAPE_GEN = [0]
+_SHAPE_PROPS = ("Shape", "Placement", "Visibility", "LinkedObject", "LinkPlacement", "Group")
+
+
 def bump(*_args):
     _GEN[0] += 1
+    _SHAPE_GEN[0] += 1
+
+
+def shape_generation():
+    """As generation(), but a changed property counts only when it changes what the view draws or where
+    (shape, placement, visibility, link target, group): for answers about the drawn geometry."""
+    if not _installed:
+        generation()
+    return _SHAPE_GEN[0]
 
 
 class _Observer:
@@ -54,6 +67,8 @@ class _Observer:
 
     def slotChangedObject(self, obj, prop):
         _GEN[0] += 1
+        if prop in _SHAPE_PROPS:
+            _SHAPE_GEN[0] += 1
 
 
 def install():
