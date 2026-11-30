@@ -888,7 +888,10 @@ class LogoArea(QtWidgets.QWidget):
         bold = ui_font(True, 11.0)
         thin = ui_font(False, 11.0)
         x = 8.0 * k
-        y = 21.5 * k
+        fm = QtGui.QFontMetricsF(bold)
+        # the baseline that puts the letters' cap height in the row's middle (the traffic lights and the quick
+        # access icons are centred on it)
+        y = (self.height() + fm.capHeight()) / 2.0
         p.setPen(LOGO_BLUE)
         p.setFont(bold)
         p.drawText(QtCore.QPointF(x, y), "Free")

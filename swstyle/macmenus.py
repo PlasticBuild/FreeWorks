@@ -4,7 +4,7 @@
 The menus were Qt's Fusion ones with the commands' coloured icons, square check boxes and full-width
 highlights: the most Windows-looking thing left on a Mac. Here they get a rounded panel, a thin outline,
 the system blue as a rounded highlight inset from the edges, a check mark and a chevron as AppKit draws
-them, 13 px text, and no icons (as the Mac's menus have them). The menus in the Mac's menu bar are
+them and 13 px text; the commands' icons are kept (they tell the commands apart). The menus in the Mac's menu bar are
 native already. Preference: Mod/FreeWorks/MacMenus (on by default on macOS).
 """
 
@@ -31,6 +31,7 @@ QMenu::item:disabled, QMenu#SWFlyout::item:disabled, QMenu#SWRightClickMenu::ite
     color: ${mm_disabled}; background: transparent; }
 QMenu::separator, QMenu#SWFlyout::separator, QMenu#SWRightClickMenu::separator {
     height: 1px; background: ${mm_line}; margin: 5px 14px; }
+QMenu::icon { left: 10px; }
 QMenu::indicator { width: 14px; height: 14px; left: 7px; }
 QMenu::indicator:checked { image: url(${mm_check}); }
 QMenu::indicator:unchecked { image: none; }
@@ -84,8 +85,8 @@ def _polish(obj, event):
 def install():
     if _installed or not wanted():
         return
-    app = QtWidgets.QApplication.instance()
-    app.setAttribute(QtCore.Qt.AA_DontShowIconsInMenus, True)
+    # Qt hides menu icons on macOS by default; FreeCAD's menus show them, and so do these
+    QtWidgets.QApplication.instance().setAttribute(QtCore.Qt.AA_DontShowIconsInMenus, False)
     from . import events
     events.register("macmenus-polish", (QtCore.QEvent.Polish,), _polish)
     _installed.append(True)
