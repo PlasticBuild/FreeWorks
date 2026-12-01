@@ -30,8 +30,8 @@ these folders and gives each its real-world tile size.
 | walnut | Poly Haven walnut_veneer | https://polyhaven.com/a/walnut_veneer | Jenelle van Heerden | CC0 1.0 |
 | maple | Poly Haven white_maple_veneer | https://polyhaven.com/a/white_maple_veneer | Jenelle van Heerden | CC0 1.0 |
 | plywood | Poly Haven plywood | https://polyhaven.com/a/plywood | Rob Tuytel | CC0 1.0 |
+| water | FreeWorks' own procedural ripple (`water/make.py`) | (generated) | FreeWorks contributors | CC0 1.0 |
 
 ambientCG licence: https://docs.ambientcg.com/license/ . Poly Haven licence: https://polyhaven.com/license .
 Downloaded 1 December 2026 from https://ambientcg.com/get?file=<AssetID>_1K-JPG.zip and from the 1k JPG files
 listed by https://api.polyhaven.com/files/<asset>.
-| water | FreeWorks' own procedural ripple (`water/make.py`) | (generated) | FreeWorks contributors | CC0 1.0 |
