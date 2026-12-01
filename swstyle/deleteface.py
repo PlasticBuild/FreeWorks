@@ -288,11 +288,37 @@ class DeleteFaceView:
     def claimChildren(self):
         return []
 
+    def setEdit(self, vobj, mode=0):
+        # Edit Feature / double-click: the same PropertyManager, filled from the feature, writing back to it
+        if mode != 0:
+            return None
+        Gui.Control.showDialog(DeleteFacePanel.editing(vobj.Object))
+        return True
+
+    def unsetEdit(self, vobj, mode=0):
+        Gui.Control.closeDialog()
+        return True
+
+    def doubleClicked(self, vobj):
+        Gui.ActiveDocument.setEdit(vobj.Object.Name, 0)
+        return True
+
     def dumps(self):
         return None
 
     def loads(self, state):
         return None
+
+
+def _body_of(obj):
+    """The PartDesign body a Delete Face sits in, else None (a Delete Face on a surface body)."""
+    try:
+        parent = obj.getParentGeoFeatureGroup()
+        if parent is not None and parent.TypeId == "PartDesign::Body":
+            return parent
+    except Exception as _fw_err:
+        _fw_log("deleteface.py:body of", _fw_err)
+    return next((p for p in obj.InList if p.TypeId == "PartDesign::Body"), None)
 
 
 def _body(doc):
@@ -433,11 +459,22 @@ class DeleteFacePanel:
     ""
 
 
-    def __init__(self, body, faces=(), source=None):
+    @classmethod
+    def editing(cls, obj):
+        """The page for an existing Delete Face: its faces, option and tangent fill filled in."""
+        body = _body_of(obj)
+        link = obj.Faces[0] if obj.Faces is not None else None
+        source = link if body is None else None
+        faces = [s.split(".")[-1].lstrip("?") for s in (obj.Faces[1] if obj.Faces is not None else [])]
+        return cls(body, faces, source, edit=obj)
+
+    def __init__(self, body, faces=(), source=None, edit=None):
         self.body = body
         self.source = source            # a surface body (no PartDesign tip): its faces are deleted
+        self.edit = edit                # the Delete Face being edited, None for a new one
         self.doc = body.Document if body is not None else (source.Document if source is not None else App.ActiveDocument)
         self.faces = list(faces)
+        self._views = []                # (view object, visibility) the edit changed, put back on close
         page = QtWidgets.QWidget()
         page.setWindowTitle("Selections")
         page.setProperty("swstyle_pm_title", "Delete Face")
@@ -486,6 +523,10 @@ class DeleteFacePanel:
         self.tangent.toggled.connect(lambda _on: self._preview())
 
         self.buttons[0 if body is None or body.Tip is None else 1].setChecked(True)
+        if edit is not None:
+            self.buttons[OPTIONS.index(edit.Option) if edit.Option in OPTIONS else 1].setChecked(True)
+            self.tangent.setChecked(bool(edit.TangentFill))
+            self._begin_edit()
         self.form = [page, options]
         try:
             from . import selectiontoolbar
@@ -510,7 +551,71 @@ class DeleteFacePanel:
     # selectiontoolbar.Strip talks to its panel through base / items / update() / selection_sets()
     @property
     def base(self):
-        return self.source if self.source is not None else (self.body.Tip or self.body)
+        if self.source is not None:
+            return self.source
+        if self.edit is not None and self.edit.BaseFeature is not None:
+            return self.edit.BaseFeature        # the faces are named on the part before this Delete Face
+        return self.body.Tip or self.body
+
+    # -------------------------------------------------------------- editing an existing Delete Face
+    def _begin_edit(self):
+        """One undo step for the edit, the values kept for Cancel, and the part shown as it was
+        before this Delete Face (rolled back), so the faces picked are the ones it deletes."""
+        obj = self.edit
+        self._saved = [(p, getattr(obj, p)) for p in ("Faces", "Option", "TangentFill")]
+        try:
+            if not self.doc.HasPendingTransaction:
+                self.doc.openTransaction("Edit Delete Face")
+        except Exception as _fw_err:
+            _fw_log("deleteface.py:edit transaction", _fw_err)
+        if not App.GuiUp:
+            return
+        base = self.base
+        hide = [obj]
+        if self.body is not None:
+            hide += [o for o in self.body.Group if o is not base and o.isDerivedFrom("Part::Feature")]
+        for o, on in [(o, False) for o in hide] + [(base, True)]:
+            vobj = getattr(o, "ViewObject", None)
+            if vobj is None or bool(vobj.Visibility) == on:
+                continue
+            self._views.append((vobj, vobj.Visibility))
+            vobj.Visibility = on
+
+    def _restore_views(self):
+        views, self._views = self._views, []
+        for vobj, on in reversed(views):
+            try:
+                vobj.Visibility = on
+            except Exception as _fw_err:
+                _fw_log("deleteface.py:restore views", _fw_err)
+
+    def _write_back(self, tangent):
+        """OK on an edit: the page's values on the same feature, committed as the edit's undo step."""
+        obj = self.edit
+        link = self.source if self.source is not None else (
+            obj.Faces[0] if obj.Faces is not None and obj.Faces[0] is not None else obj.BaseFeature)
+        obj.Option = self.option()
+        obj.TangentFill = bool(tangent)
+        obj.Faces = (link, list(self.faces))
+        self.doc.recompute()
+        if not obj.isValid() or obj.Shape.isNull():
+            raise RuntimeError(obj.getStatusString() or "Delete Face failed")
+        self._restore_views()
+        self.doc.commitTransaction()
+
+    def _cancel_edit(self):
+        name = self.edit.Name
+        self._restore_views()
+        self.doc.abortTransaction()
+        obj = self.doc.getObject(name)
+        if obj is not None:
+            for prop, value in self._saved:
+                try:
+                    if getattr(obj, prop) != value:
+                        setattr(obj, prop, value)
+                except Exception as error:
+                    App.Console.PrintLog("FreeCAD Delete Face: Cancel kept %s: %s\n" % (prop, error))
+        self.doc.recompute()
 
     @property
     def items(self):
@@ -664,6 +769,8 @@ class DeleteFacePanel:
             picked = free_source(self.doc.getObject(name))
             if picked is None or (self.source is not None and picked is not self.source and self.faces):
                 return
+            if self.edit is not None and picked is not self.source:
+                return          # an edit keeps its surface body (and the Delete Face itself is no source)
             self.source = picked
         face = sub.split(".")[-1]
         if face.startswith("Face"):
@@ -703,6 +810,12 @@ class DeleteFacePanel:
             except Exception as _fw_err:
                 _fw_log("deleteface.py:692", _fw_err)
             self.strip = None
+        if self.edit is not None:
+            self._restore_views()
+            try:
+                Gui.getDocument(self.doc.Name).resetEdit()
+            except Exception as _fw_err:
+                _fw_log("deleteface.py:reset edit", _fw_err)
         Gui.Control.closeDialog()
 
     def accept(self):
@@ -714,7 +827,9 @@ class DeleteFacePanel:
         self._clear_preview()
         try:
             tangent = self.option() == OPTIONS[2] and self.tangent.isChecked()
-            if self.source is not None:
+            if self.edit is not None:
+                self._write_back(tangent)
+            elif self.source is not None:
                 make_free(self.source, self.faces, self.option(), tangent)
             else:
                 make(self.body, self.faces, self.option(), tangent)
@@ -727,6 +842,8 @@ class DeleteFacePanel:
         return True
 
     def reject(self):
+        if self.edit is not None:
+            self._cancel_edit()
         self._close()
         return True
 

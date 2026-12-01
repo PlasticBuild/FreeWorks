@@ -503,33 +503,40 @@ ALIGNMENTS = ["Any", "Aligned", "Anti-Aligned", "Closest"]
 
 
 def make_mate_reference(doc, refs, name="Default"):
-    """refs: [(object, element, type, alignment)] for primary, secondary, tertiary."""
-    group = None
-    for o in doc.Objects:
-        if o.Label == "MateReferences" and o.TypeId == "App::DocumentObjectGroup":
-            group = o
-    if group is None:
-        group = doc.addObject("App::DocumentObjectGroup", "MateReferences")
-        group.Label = "MateReferences"
-    obj = doc.addObject("App::FeaturePython", "MateReference")
-    obj.Label = name
-    for i, slot in enumerate(("Primary", "Secondary", "Tertiary")):
-        obj.addProperty("App::PropertyLinkSub", slot + "Entity", slot, "Reference entity")
-        obj.addProperty("App::PropertyEnumeration", slot + "MateType", slot, "Mate type")
-        obj.addProperty("App::PropertyEnumeration", slot + "Alignment", slot, "Mate alignment")
-        setattr(obj, slot + "MateType", MATE_TYPES)
-        setattr(obj, slot + "Alignment", ALIGNMENTS)
-        if i < len(refs) and refs[i][0] is not None:
-            o, sub, kind, align = refs[i]
-            setattr(obj, slot + "Entity", (o, [sub] if sub else []))
-            setattr(obj, slot + "MateType", kind)
-            setattr(obj, slot + "Alignment", align)
-    obj.addProperty("App::PropertyString", "SWStyleKind", "Base", "")
-    obj.SWStyleKind = "MateReference"
-    if App.GuiUp:
-        obj.ViewObject.Proxy = 0
-    group.addObject(obj)
-    doc.recompute()
+    """refs: [(object, element, type, alignment)] for primary, secondary, tertiary. One undo step
+    (the folder too, when this makes it)."""
+    doc.openTransaction("Mate Reference")
+    try:
+        group = None
+        for o in doc.Objects:
+            if o.Label == "MateReferences" and o.TypeId == "App::DocumentObjectGroup":
+                group = o
+        if group is None:
+            group = doc.addObject("App::DocumentObjectGroup", "MateReferences")
+            group.Label = "MateReferences"
+        obj = doc.addObject("App::FeaturePython", "MateReference")
+        obj.Label = name
+        for i, slot in enumerate(("Primary", "Secondary", "Tertiary")):
+            obj.addProperty("App::PropertyLinkSub", slot + "Entity", slot, "Reference entity")
+            obj.addProperty("App::PropertyEnumeration", slot + "MateType", slot, "Mate type")
+            obj.addProperty("App::PropertyEnumeration", slot + "Alignment", slot, "Mate alignment")
+            setattr(obj, slot + "MateType", MATE_TYPES)
+            setattr(obj, slot + "Alignment", ALIGNMENTS)
+            if i < len(refs) and refs[i][0] is not None:
+                o, sub, kind, align = refs[i]
+                setattr(obj, slot + "Entity", (o, [sub] if sub else []))
+                setattr(obj, slot + "MateType", kind)
+                setattr(obj, slot + "Alignment", align)
+        obj.addProperty("App::PropertyString", "SWStyleKind", "Base", "")
+        obj.SWStyleKind = "MateReference"
+        if App.GuiUp:
+            obj.ViewObject.Proxy = 0
+        group.addObject(obj)
+        doc.recompute()
+    except BaseException:
+        doc.abortTransaction()
+        raise
+    doc.commitTransaction()
     return obj
 
 
@@ -777,6 +784,37 @@ MIRROR_TRANSFER = (("SolidBodies", "Solid bodies", True), ("SurfaceBodies", "Sur
                    ("SheetMetalInfo", "Sheet metal information", False))
 
 
+def _transfer_from_doc(source_doc, source, transfer):
+    """The Transfer choices read from the open part, for a mirror that can't link to its file (an
+    unsaved part, or the linked read failed): (shape, {text item: lines}, {custom property: value}),
+    the same items Insert Part takes from a file (insertpart._hidden_read / _insert)."""
+    from . import insertpart
+    bodies = [o for o in source_doc.Objects if o.TypeId == "PartDesign::Body"]
+    if bodies:
+        shapes = [b.Shape for b in bodies if not b.Shape.isNull()]
+    else:
+        shapes = [o.Shape for o in source_doc.Objects
+                  if o.isDerivedFrom("Part::Feature") and not o.InList and not o.Shape.isNull()]
+    surfaces = []
+    for s in shapes:
+        if not s.Solids:
+            surfaces += [x.copy() for x in (s.Shells or s.Faces)]
+    extras = insertpart._extras(source_doc)
+    out = [x.copy() for x in source.Shape.Solids] if transfer.get("SolidBodies", True) else []
+    if transfer.get("SurfaceBodies"):
+        out += surfaces
+    for item in insertpart.GEOMETRY:
+        if transfer.get(item):
+            out += [g.copy() for g in extras.get(item, [])]
+    if not out:
+        raise RuntimeError("The part has nothing to transfer with these Transfer choices")
+    text = {item: list(extras.get(item, [])) for item in insertpart.TEXT if transfer.get(item)}
+    meta = {}
+    if transfer.get("CustomProperties"):
+        meta = {k: v for k, v in dict(source_doc.Meta).items() if not k.startswith("Fw")}
+    return Part.makeCompound(out), text, meta
+
+
 def mirror_part(source_doc, source, normal, base=V(0, 0, 0), name=None, transfer=None):
     ""
 
@@ -800,9 +838,26 @@ def mirror_part(source_doc, source, normal, base=V(0, 0, 0), name=None, transfer
                 new.removeObject(src.Name)
             src = None
     if src is None:
+        if transfer is None:
+            shape, text, meta = source.Shape.copy(), {}, {}
+        else:
+            try:
+                shape, text, meta = _transfer_from_doc(source_doc, source, transfer)
+            except Exception:
+                App.closeDocument(new.Name)
+                raise
         src = new.addObject("Part::Feature", "Source")
-        src.Shape = source.Shape.copy()
+        src.Shape = shape
         src.Label = source.Label
+        for name, lines in text.items():     # as Insert Part lists them (its Transferred group)
+            prop = "Transferred" + name
+            src.addProperty("App::PropertyStringList", prop, "Transferred", "From the original part (%s)" % name)
+            setattr(src, prop, lines)
+            src.setEditorMode(prop, 1)
+        if meta:
+            have = dict(new.Meta)
+            have.update({k: v for k, v in meta.items() if k not in have})
+            new.Meta = have
     mir = new.addObject("Part::Mirroring", "MirrorPart")
     mir.Source = src
     mir.Normal = normal
@@ -1578,10 +1633,14 @@ if Gui is not None:
             self.lay.addRow("Reference Name", self.name)
             self.slots = []
             picks = _picked_subs("")
+            # each entity is a one-item pick box: click it to make it take the next pick, Delete or
+            # Clear Selections (right-click) empties it
+            self._clicks = _BoxClicks(self)
             for i, slot in enumerate(("Primary", "Secondary", "Tertiary")):
-                ent = QtWidgets.QLineEdit()
-                ent.setReadOnly(True)
-                ent.setStyleSheet("QLineEdit { background: #cce4f7; color: #000000; border: 1px solid #7eb4ea; }" if i == 0 else "")
+                ent = QtWidgets.QListWidget()
+                ent.setObjectName("SWMateRef" + slot)
+                ent.setMaximumHeight(26)
+                ent.setToolTip("%s reference entity: pick a face, edge or vertex" % slot)
                 kind = QtWidgets.QComboBox()
                 kind.addItems(MATE_TYPES)
                 align = QtWidgets.QComboBox()
@@ -1592,18 +1651,62 @@ if Gui is not None:
                 self.lay.addRow("Alignment", align)
                 ref = [None, ""]
                 if i < len(picks):
-                    ref[:] = [picks[i][0], picks[i][1]]
-                    ent.setText(pmboxes.sw_name("%s %s" % (picks[i][0].Label, picks[i][1].split(".")[-1])))
+                    ref[:] = self._leaf(picks[i][0], picks[i][1])
                 self.slots.append((ent, kind, align, ref))
+                pmboxes.bind(ent, lambda _row, i=i: self.clear_slot(i), lambda i=i: self.clear_slot(i))
+                ent.viewport().installEventFilter(self._clicks)
+            self.active = 0
+            self._show_slots()
+            self._next_empty()
             self.finish()
             Gui.Selection.addObserver(self)
 
-        def addSelection(self, doc, name, sub, _pos):
-            for ent, kind, align, ref in self.slots:
-                if ref[0] is None:
-                    ref[:] = [App.getDocument(doc).getObject(name), sub]
-                    ent.setText(pmboxes.sw_name("%s %s" % (ref[0].Label, sub.split(".")[-1])))
+        @staticmethod
+        def _leaf(obj, sub):
+            """[feature, element] of a preselected entity: the selection holds it from the top
+            parent ("Body", "Box.Face6"), a pick on the page arrives as ("Box", "Face6"); the
+            reference is kept the same way for both."""
+            try:
+                leaf, _parent, _name, element = obj.resolve(sub)
+                if leaf is not None and element:
+                    return [leaf, element]
+            except Exception as _fw_err:
+                _fw_log("insertextras.py:mate ref leaf", _fw_err)
+            return [obj, sub]
+
+        def _show_slots(self):
+            for i, (ent, _k, _a, ref) in enumerate(self.slots):
+                ent.clear()
+                if ref[0] is not None:
+                    ent.addItem(pmboxes.sw_name("%s %s" % (ref[0].Label, ref[1].split(".")[-1])))
+                pmboxes.mark(ent, i == self.active)
+
+        def _next_empty(self):
+            """The first empty slot from the active one on takes the next pick."""
+            for i in list(range(self.active, len(self.slots))) + list(range(self.active)):
+                if self.slots[i][3][0] is None:
+                    self.active = i
                     break
+            self._show_slots()
+
+        def activate(self, viewport):
+            for i, (ent, _k, _a, _r) in enumerate(self.slots):
+                if ent.viewport() is viewport:
+                    self.active = i
+            self._show_slots()
+
+        def clear_slot(self, i):
+            self.slots[i][3][:] = [None, ""]
+            self.active = i
+            self._show_slots()
+
+        def addSelection(self, doc, name, sub, _pos):
+            obj = App.getDocument(doc).getObject(name)
+            if obj is None:
+                return
+            # the active slot takes the pick (a filled one is replaced), then the next empty one is active
+            self.slots[self.active][3][:] = [obj, sub]
+            self._next_empty()
 
         def _done(self):
             try:
@@ -1968,14 +2071,9 @@ if Gui is not None:
             transfer = {k: cb.isChecked() for k, cb in self.transfer.items()}
             if self.break_link.isChecked() and doc.FileName:
                 transfer["BreakLink"] = True        # read once with the Transfer choices, then kept
-            if self.break_link.isChecked() and not doc.FileName:
-                new = App.newDocument("Mirror" + doc.Name)
-                o = new.addObject("Part::Feature", "MirrorPart")
-                o.Shape = src.Shape.mirror(base, normal)
-                o.Label = "Mirror" + src.Label
-                new.recompute()
-            else:
-                mirror_part(doc, src, normal, base, transfer=transfer)
+            # an unsaved part has no file to link to: mirror_part copies what the Transfer box asks
+            # for from the open part (the copy is not linked, as Break link would leave it)
+            mirror_part(doc, src, normal, base, transfer=transfer)
             Gui.SendMsgToActiveView("ViewFit")
             return True
 

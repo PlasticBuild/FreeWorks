@@ -32,6 +32,7 @@ def _fw_log(site, err):
 
 import json
 import os
+import re
 
 import FreeCAD as App
 
@@ -39,6 +40,7 @@ LIB_FEATURE = "FwLibraryFeature"
 SOURCE = "FwLibrarySource"
 LINKED = "FwLibraryLinked"
 STAMP = "FwLibraryStamp"
+CONFIG = "FwLibraryConfiguration"       # the library part's configuration the instance was made from
 UNDEF = -2000
 DIMENSIONAL = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle")
 FEATURE_VALUES = ("Length", "Length2", "Angle", "Radius", "Size", "Depth")
@@ -270,14 +272,80 @@ def _side(sk, rec, geo):
         rec["value"] = -rec["value"]
 
 
-def mark_instance(copies, name, path, linked):
+def mark_instance(copies, name, path, linked, config=None):
+    marks = [(LIB_FEATURE, "App::PropertyString", name), (SOURCE, "App::PropertyFile", path),
+             (LINKED, "App::PropertyBool", bool(linked)),
+             (STAMP, "App::PropertyFloat", os.path.getmtime(path) if os.path.exists(path) else 0.0)]
+    if config:
+        marks.append((CONFIG, "App::PropertyString", config))
     for c in copies:
-        for prop, kind, value in ((LIB_FEATURE, "App::PropertyString", name), (SOURCE, "App::PropertyFile", path),
-                                  (LINKED, "App::PropertyBool", bool(linked)),
-                                  (STAMP, "App::PropertyFloat", os.path.getmtime(path) if os.path.exists(path) else 0.0)):
+        for prop, kind, value in marks:
             if prop not in c.PropertiesList:
                 c.addProperty(kind, prop, "Library Feature", "")
             setattr(c, prop, value)
+
+
+# --------------------------------------------------------------------------- the library part's configurations
+def configurations(doc):
+    """(names, active) of a library part's configurations; (["Default"], "Default") when it has none."""
+    try:
+        from . import configmanager
+        t = configmanager.table(doc)
+    except Exception as _fw_err:
+        _fw_log("libfeature.py:configurations", _fw_err)
+        t = None
+    names = t.names() if t is not None else []
+    if not names:
+        return ["Default"], "Default"
+    active = t.active()
+    return names, active if active in names else names[0]
+
+
+def use_configuration(doc, name):
+    """Show configuration name of the library part doc, so its features carry that configuration's
+    sizes. Returns the configuration shown before (to put back), or None when nothing changed."""
+    if not name:
+        return None
+    try:
+        from . import configmanager
+        t = configmanager.table(doc)
+        if t is None or name not in t.names() or t.active() == name:
+            return None
+        before = t.active()
+        configmanager._bind(t)          # row 1 follows the shown configuration (as Configuration Manager does)
+        setattr(t.sheet, t.prop, name)
+        doc.recompute()
+        return before
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: library feature configuration %s: %s\n" % (name, error))
+        return None
+
+
+def _freeze_outside(objs, doc):
+    """The expressions of objs that read an object of the library part other than objs (its design
+    table): taken off, the value they gave kept. A copy in the part would read a design table that
+    is not there (the copied feature came out Invalid). Returns [(obj, path, expression)] to put back."""
+    inside = {o.Name for o in objs}
+    outside = set()
+    for o in doc.Objects:
+        if o.Name not in inside:
+            outside.update((o.Name, o.Label))
+    held = []
+    for o in objs:
+        for path, expr in list(o.ExpressionEngine):
+            words = set(re.findall(r"<<(.+?)>>", expr or "")) | set(re.findall(r"\b([A-Za-z_]\w*)\s*\.", expr or ""))
+            if words & outside:
+                held.append((o, path, expr))
+                o.setExpression(path, None)
+    return held
+
+
+def _thaw(held):
+    for o, path, expr in held:
+        try:
+            o.setExpression(path, expr)
+        except Exception as _fw_err:
+            _fw_log("libfeature.py:thaw", _fw_err)
 
 
 def instance_name(doc, path):
@@ -471,10 +539,13 @@ def update_linked(obj):
     from . import designlib
     path = getattr(obj, SOURCE, "")
     src, opened = designlib._source(path)
+    config = next((getattr(m, CONFIG, "") for m in members(obj) if getattr(m, CONFIG, "")), "")
+    shown_before = None
     try:
         lib_body = next((o for o in src.Objects if hasattr(o, designlib.LIB_FEATURE)), None)
         if lib_body is None:
             return 0
+        shown_before = use_configuration(src, config)        # the sizes of the configuration it was inserted from
         lib_dims = {lbl.split("@")[0] + "@" + o.Name: (key, v) for lbl, o, key, v in
                     dimensions([o for o in lib_body.Group])}
         n = 0
@@ -491,12 +562,24 @@ def update_linked(obj):
     finally:
         if opened:
             designlib._close(src, obj.Document)
+        elif shown_before:
+            use_configuration(src, shown_before)
+
+
+def _put_back(src, held, shown_before):
+    """The library part as it was before insert() read it (a part the user has open)."""
+    _thaw(held)
+    if shown_before:
+        use_configuration(src, shown_before)
+    elif held:
+        src.recompute()
 
 
 def insert(path, body, face_obj, face_name, point=None, picks=(), locating_values=None, overrides=None,
-           linked=False, dissolve_after=False, name=None):
+           linked=False, dissolve_after=False, name=None, config=None):
     """The whole insert: designlib.insert_feature, then references, locating dimensions, the
-    overridden sizes and the instance marks."""
+    overridden sizes and the instance marks. config: the library part's configuration to insert
+    (its sizes are the ones copied); None takes the one the part shows."""
     from . import designlib
     src, opened = designlib._source(path)
     lib_body = next((o for o in src.Objects if hasattr(o, designlib.LIB_FEATURE)), None)
@@ -506,12 +589,26 @@ def insert(path, body, face_obj, face_name, point=None, picks=(), locating_value
     holder = type("Lib", (), {})()
     holder.LibReferences, holder.LibLocating = json.dumps(lib_refs), json.dumps(lib_loc)
     doc = body.Document
+    # the configuration's sizes on the library features, fixed for the copy; done (and undone)
+    # outside the part's undo step, which must hold the part's changes only
+    shown_before, held = None, []
+    if lib_body is not None:
+        shown_before = use_configuration(src, config)
+        held = _freeze_outside([o for o in lib_body.Group if o.TypeId.startswith(("Sketcher::", "PartDesign::"))], src)
     doc.openTransaction("Library Feature")          # pkg245: the whole insert is one undo step
-    copies = designlib.insert_feature(path, body, face_obj, face_name, point, transaction=False)      # extapps142: the library file stays open until the step is closed (closing a document ends the step)
+    try:
+        copies = designlib.insert_feature(path, body, face_obj, face_name, point, transaction=False)      # extapps142: the library file stays open until the step is closed (closing a document ends the step)
+    except BaseException:
+        doc.abortTransaction()
+        if not opened:
+            _put_back(src, held, shown_before)
+        raise
     if not copies:
         doc.abortTransaction()
         if opened:
             designlib._close(src, doc)
+        else:
+            _put_back(src, held, shown_before)
         return None
     try:
         for c, n in zip(copies, order):
@@ -527,13 +624,15 @@ def insert(path, body, face_obj, face_name, point=None, picks=(), locating_value
                 set_dimension(dims[int(row)][1], dims[int(row)][2], float(value))
         inst = name or instance_name(doc, path)
         if not dissolve_after:
-            mark_instance(copies, inst, path, linked)
+            mark_instance(copies, inst, path, linked, config)
             make_row(copies, inst, path)
         doc.recompute()
     finally:
         doc.commitTransaction()
         if opened:
             designlib._close(src, doc)
+        else:
+            _put_back(src, held, shown_before)
     result["copies"] = copies
     result["name"] = inst
     return result
@@ -732,7 +831,7 @@ if App.GuiUp:
             self.loc = locating(lib_body) if lib_body else []
             self.dims = [(lbl, v) for lbl, _o, _k, v in dimensions(list(lib_body.Group) if lib_body else [])]
             self.data = capture(lib_body)        # libprev-fix01: the preview's copy of the library feature
-            configs = ["Default"]
+            configs, shown = configurations(src)    # the library part's own configurations (its design table)
             if opened:
                 designlib._close(src, body.Document)
             self.picks = [None] * len(self.refs)
@@ -749,7 +848,10 @@ if App.GuiUp:
             self.link = QtWidgets.QCheckBox("Link to library part")
             self.link.setObjectName("SWLibraryLink")
             self.config = QtWidgets.QComboBox()
+            self.config.setObjectName("SWLibraryConfiguration")
             self.config.addItems(configs)
+            self.config.setCurrentText(shown)
+            self.config.setEnabled(len(configs) > 1)
             gl.addRow("Name", self.name)
             gl.addRow(self.link)
             gl.addRow("Configuration", self.config)
@@ -806,6 +908,36 @@ if App.GuiUp:
             self.override.toggled.connect(self._later)
             self.link.toggled.connect(self._later)
             self.dissolve.toggled.connect(self._later)
+            self.config.currentTextChanged.connect(self._config_changed)
+            self._later()
+
+        def _config_changed(self, name):
+            """Another configuration of the library part: its sizes in the Dimensions box and the preview."""
+            from . import designlib
+            try:
+                src, opened = designlib._source(self.path)
+            except Exception as error:
+                App.Console.PrintLog("FreeCAD: library feature configuration: %s\n" % error)
+                return
+            shown_before = None
+            try:
+                lib_body = next((o for o in src.Objects if hasattr(o, designlib.LIB_FEATURE)), None)
+                if lib_body is None:
+                    return
+                shown_before = use_configuration(src, name)
+                self.dims = [(lbl, v) for lbl, _o, _k, v in dimensions(list(lib_body.Group))]
+                self.data = capture(lib_body)
+            finally:
+                if opened:
+                    designlib._close(src, self.body.Document)
+                elif shown_before:
+                    use_configuration(src, shown_before)
+            blocked = self.dim_table.blockSignals(True)
+            try:
+                for i, (_lbl, v) in enumerate(self.dims[:self.dim_table.rowCount()]):
+                    self.dim_table.setItem(i, 1, QtWidgets.QTableWidgetItem("%g" % v))
+            finally:
+                self.dim_table.blockSignals(blocked)
             self._later()
 
         def _later(self, *_args):
@@ -940,7 +1072,8 @@ if App.GuiUp:
                     except (ValueError, AttributeError) as _fw_err:
                         _fw_log("libfeature.py:677", _fw_err)
             self.result = insert(self.path, self.body, self.face[0], self.face[1], self.point, self.picks, loc, over,
-                                 self.link.isChecked(), self.dissolve.isChecked(), self.name.text().strip() or None)
+                                 self.link.isChecked(), self.dissolve.isChecked(), self.name.text().strip() or None,
+                                 self.config.currentText() if self.config.count() > 1 else None)
             Gui.Control.closeDialog()
             return True
 
