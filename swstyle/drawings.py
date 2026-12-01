@@ -311,7 +311,11 @@ def _active_page(doc, mdi, look=False):
         title = mdi.windowTitle() if mdi is not None else ""
     except Exception:
         title = ""
-    pages = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
+    try:
+        from . import docgen
+        pages = list(docgen.objects_of_type(doc, "TechDraw::DrawPage"))    # kept for the generation
+    except Exception:
+        pages = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
     try:
         import TechDrawGui
         widget = mdi.widget() if mdi is not None else None

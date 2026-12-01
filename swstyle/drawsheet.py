@@ -615,7 +615,11 @@ def zone_at(page, x, y):
 # --------------------------------------------------------------------------- Sheet Properties
 def pages(doc):
     ""
-    ps = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
+    try:
+        from . import docgen
+        ps = list(docgen.objects_of_type(doc, "TechDraw::DrawPage"))       # kept for the generation
+    except Exception:
+        ps = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
     return sorted(ps, key=lambda p: (getattr(p, "SWSheetOrder", 0) or ps.index(p) + 1, ps.index(p)))
 
 

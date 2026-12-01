@@ -1119,8 +1119,16 @@ def apply_through(doc=None, tick=False):
     else:
         docs = [App.getDocument(n) for n in App.listDocuments()]
     now = []
+    from . import docgen
     for d in docs:
-        for obj in d.Objects:
+        objects = d.Objects
+        if tick:
+            # A tick only looks for view-only changes (a body made transparent): after a document change it
+            # walks every object, else a slice of them per pass (a full walk took 120 ms on 10 000 objects)
+            key = (d.Name, on)
+            if _THROUGH_GEN.get(key) == docgen.generation():
+                objects = docgen.slice_of("through:" + d.Name, objects, THROUGH_SLICE)
+        for obj in objects:
             vo = getattr(obj, "ViewObject", None)
             if vo is None:
                 continue
@@ -1143,7 +1151,13 @@ def apply_through(doc=None, tick=False):
                 _through.discard(key)
             if key in _through:
                 now.append(obj.Name)
+        if tick:
+            _THROUGH_GEN[(d.Name, on)] = docgen.generation()    # after our own Selectable writes
     return now
+
+
+_THROUGH_GEN = {}       # (document, on) -> generation of the last full pass
+THROUGH_SLICE = 1500    # objects a tick looks at when nothing in the document changed
 
 
 def unmark(doc):
@@ -1176,6 +1190,10 @@ class _ShiftWatch(QtCore.QObject):
 def _safe_through(tick=False):
     if tick and _busy():
         return              # fh261: the 1.5 s pass waits while a file opens or rebuilds (it walked every object then)
+    if tick:
+        from . import docgen
+        if docgen.interacting():
+            return          # not during a drag or a zoom: the next tick catches up
     try:
         apply_through(tick=tick)
     except Exception as error:
