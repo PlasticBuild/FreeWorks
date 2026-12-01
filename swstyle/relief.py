@@ -11,8 +11,8 @@ set's, so it follows every recompute), under a small program that
   - perturbs the normal with the normal map (whiteout blend) and lights the result with the view's lights and
     the part's material (gl_LightSource, gl_FrontMaterial: the look the material layer set).
 The twin takes no picks, and stands aside while the part is pre-selected or selected (FreeCAD's highlight is on
-the face set under it) and, through manipulate.py, while the view is turned, panned or zoomed if the
-preference ReliefWhileMoving is off. A see-through look (water, glass) keeps FreeCAD's own faces: its twin draws
+the face set under it), and while the view is turned, panned or zoomed if the preference ReliefWhileMoving is
+off (moving(), for a caller that knows when the view moves). A see-through look (water, glass) keeps FreeCAD's own faces: its twin draws
 only the rippled glints over them.
 Findings and probe images: <FreeWorks>/research/FINDINGS.md."""
 
@@ -269,7 +269,7 @@ def show_all(on):
 
 
 def moving(on):
-    """manipulate.py: the view starts or stops moving."""
+    """The view starts or stops moving (for the add-on's view-manipulation hook)."""
     if _twins and not while_moving():
         show_all(not on)
 
