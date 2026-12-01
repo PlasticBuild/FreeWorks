@@ -610,7 +610,8 @@ class _Panel:
         """A pick of the reference's kind (an axis, a plane) goes to the reference box while it is
         empty or active; anything else adds its component."""
         for sel in Gui.Selection.getSelectionEx("", 0):
-            for sub in sel.SubElementNames:
+            # a plane or axis picked whole in the tree comes with no sub-element at all: looked at as itself
+            for sub in sel.SubElementNames or ("",):
                 found = datum(sel.Object, sub)
                 if found is not None:
                     # an origin plane or axis picked in the tree: a reference, never a component to
@@ -1255,10 +1256,14 @@ class MirrorPanel(_Panel):
 
     def take_reference(self, ref, shape):
         found = plane_of(shape)
-        if found is None or (self.comps and ref[0] in self.comps) or self.step != 0:
+        if found is None or self.step != 0:
             return False
         if user_box(self) == "comps":
             return False        # asmpkg364: Components to Mirror clicked: a flat face adds its component
+        if ref[0] in self.comps and user_box(self) != "plane" and self.plane is not None:
+            return False        # the plane is set: a face of a listed component is that component again
+        # the plane box clicked, or no plane yet: a flat face is the plane, also one of a component in the list
+        # (components picked first, then Mirror Components, then a face of one of them: the usual order)
         self.set_plane(found, "%s@%s" % (ref[1].split(".")[-1], ref[0].Label))
         return True
 

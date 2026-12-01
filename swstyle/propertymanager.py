@@ -1337,6 +1337,9 @@ def _selection_box(b):
     empties with Delete / Clear Selections (pmboxes.handles). Option lists (types, sizes, tables) are not."""
     if b.property("swpickbox"):
         return True
+    if isinstance(b, QtWidgets.QLineEdit) and b.isReadOnly() and \
+            (_OWN_STRIP in (b.styleSheet() or "") or b.property(_OWN_SHEET) is not None):
+        return True             # an assembly page's one-line pick box (Mirror plane, pattern axis...): a strip too
     if not isinstance(b, QtWidgets.QListWidget):
         return False
     sheet = b.styleSheet() or ""

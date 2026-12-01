@@ -40,8 +40,11 @@ from . import asmpath
 from . import paths
 
 Qt = QtCore.Qt
-PICK_STYLE = ("QListWidget { background: #cfe6fb; color: #000000; border: 1px solid #5a9bd5;"
+# a pick box is a white field; the one the next pick goes into (pmboxes.mark: swActive) is blue, as in SolidWorks
+# (all of them were blue, active or not: the active one could not be told, and a one-line box read as a bar)
+PICK_STYLE = ("QListWidget { background: #ffffff; color: #000000; border: 1px solid #5a9bd5;"
               " border-left: 4px solid #3399ff; }"
+              " QListWidget[swActive=\"true\"] { background: #cfe6fb; }"
               " QListWidget::item:selected, QListWidget::item:selected:!active"
               " { background: #3399ff; color: #ffffff; }")
 BEGIN_MESSAGE = ("Select a component to insert, then place it in the graphics area or hit OK to "

@@ -147,6 +147,39 @@ class FlyoutTree(QtWidgets.QWidget):
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
         self.hide()
+        try:
+            from . import events
+            events.register("flyouttree-box", (QtCore.QEvent.MouseButtonPress,), self._box_pressed)
+        except Exception as error:
+            _fw_log("flyouttree.py:box-events", error)
+
+    def _box_pressed(self, obj, event):
+        """A click in a PropertyManager's selection box opens the tree over the view, as SolidWorks does: the
+        components, planes and features it wants can be picked there."""
+        if self.expanded or not self.isVisible() or not isinstance(obj, QtWidgets.QWidget):
+            return False
+        box = obj
+        parent = obj.parentWidget()
+        if isinstance(parent, QtWidgets.QAbstractScrollArea) and obj is parent.viewport():
+            box = parent
+        try:
+            from . import propertymanager
+            if not propertymanager._selection_box(box):
+                return False
+            pane = getattr(self.shell, "left_pane", None)
+            page = pane.pages.get("Tasks") if pane is not None and alive(pane) else None
+            if page is None or not alive(page) or not page.isAncestorOf(box):
+                return False
+        except Exception as error:
+            _fw_log("flyouttree.py:box-pressed", error)
+            return False
+        QtCore.QTimer.singleShot(0, self._open_for_box)
+        return False
+
+    def _open_for_box(self):
+        if alive(self) and not self.expanded:
+            self.expand()
+            self.refresh()
 
     def retheme(self):
         """A theme or viewport change: the header and the borrowed tree take the new ink."""
@@ -495,7 +528,13 @@ class FlyoutTree(QtWidgets.QWidget):
         if host is None:
             return
         mw = self.shell.window
-        top_left = host.mapTo(mw, QtCore.QPoint(MARGIN, MARGIN + _strip()))
+        try:
+            from .chrome import _left_cover
+            cover = _left_cover(host)       # macOS: the glass side pane floats over the view's left side
+        except Exception as error:
+            _fw_log("flyouttree.py:left-cover", error)
+            cover = 0
+        top_left = host.mapTo(mw, QtCore.QPoint(cover + MARGIN, MARGIN + _strip()))
         header_h = max(self.header.sizeHint().height(), self.arrow.height())
         width = self.arrow.width() + self.header.sizeHint().width() + 4
         height = header_h
@@ -508,7 +547,7 @@ class FlyoutTree(QtWidgets.QWidget):
             # tree width: the widest item, its indentation included, and room for the scroll bar
             width = max(width, MIN_WIDTH, tree.sizeHintForColumn(0) + 14 + 24)
             height = header_h + 2 + rows * row_h + 6
-        width = min(width, max(MIN_WIDTH, int(host.width() * 0.5)))
+        width = min(width, max(MIN_WIDTH, int((host.width() - cover) * 0.5)))
         height = min(height, max(header_h, host.height() - 2 * MARGIN - 40))
         geometry = QtCore.QRect(top_left, QtCore.QSize(width, height))
         if self.geometry() != geometry:
@@ -516,6 +555,11 @@ class FlyoutTree(QtWidgets.QWidget):
 
     def remove(self):
         self.timer.stop()
+        try:
+            from . import events
+            events.unregister("flyouttree-box")
+        except Exception as error:
+            _fw_log("flyouttree.py:box-events-off", error)
         self.collapse()
         if self.page is not None and alive(self.page):
             self.page.removeEventFilter(self)
