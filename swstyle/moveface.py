@@ -255,7 +255,8 @@ class MoveFaceView:
         return True
 
     def doubleClicked(self, vobj):
-        Gui.ActiveDocument.setEdit(vobj.Object.Name)
+        # the feature's own document: FreeWorks may be working in the background, another one active
+        Gui.getDocument(vobj.Object.Document.Name).setEdit(vobj.Object.Name, 0)
         return True
 
     def dumps(self):
@@ -321,6 +322,21 @@ class MoveFacePanel:
         self.error.setStyleSheet("color: #c00000;")
         form.addRow(self.error)
         self.form = [self.box, self.params]
+        # Editing a Move Face opened no undo step, so Cancel kept the page's live changes (as thread.py's
+        # pkg241). make() holds its own "Move Face" step; an edit gets one here, and Cancel puts the
+        # values back as well in case the step was taken by something else meanwhile.
+        self._saved = [(p, getattr(obj, p)) for p in ("Mode", "Faces", "Distance", "Reverse", "Delta", "Axis", "Angle")
+                       if p in obj.PropertiesList]
+        self.new = obj.Name in _NEW
+        if not self.new:
+            # setEdit may leave FreeCAD's own (empty) "Edit <label>" step open: the page's changes
+            # went into that one, or into nothing, and no "Edit Move Face" step came out (seen
+            # in about half the runs). It goes, and the edit always gets its own step.
+            try:
+                _drop_open_edit_step(obj)
+                obj.Document.openTransaction("Edit Move Face")
+            except Exception as _fw_err:
+                _fw_log("moveface.py:edit transaction", _fw_err)
         for spin in (self.distance, self.dx, self.dy, self.dz, self.angle):
             spin.valueChanged.connect(self._changed)
         self.reverse.toggled.connect(self._changed)
@@ -431,7 +447,10 @@ class MoveFacePanel:
             Gui.Selection.removeObserver(self)
         except Exception as _fw_err:
             _fw_log("moveface.py:419", _fw_err)
-        Gui.ActiveDocument.resetEdit()
+        try:
+            Gui.getDocument(self.obj.Document.Name).resetEdit()
+        except Exception as _fw_err:
+            _fw_log("moveface.py:reset edit", _fw_err)
         Gui.Control.closeDialog()
 
     def accept(self):
@@ -447,10 +466,36 @@ class MoveFacePanel:
 
     def reject(self):
         doc = self.obj.Document
+        name, label = self.obj.Name, self.obj.Label
         doc.abortTransaction()
+        # abortTransaction leaves the application's step open when nothing changed yet: the
+        # recompute below would record into it and leave an Undo step behind (as asmfeature._abort_edit)
+        _drop_open_edit_step(None, ("Edit Move Face", "Edit " + label))
+        obj = doc.getObject(name)           # None when Cancel took back a new Move Face
+        if obj is not None:
+            for prop, value in self._saved:
+                try:
+                    if getattr(obj, prop) != value:
+                        setattr(obj, prop, value)
+                except Exception as error:
+                    App.Console.PrintLog("FreeCAD Move Face: Cancel kept %s: %s\n" % (prop, error))
         doc.recompute()
         self._close()
         return True
+
+
+def _drop_open_edit_step(obj, names=None):
+    """Abort the application's open step when it is an edit step (FreeCAD's "Edit <label>" or ours)."""
+    names = names or ("Edit " + obj.Label, "Edit Move Face")
+    try:
+        tx = App.getActiveTransaction()
+        if tx and tx[0] in names:
+            App.closeActiveTransaction(True, tx[1])
+    except Exception as _fw_err:
+        _fw_log("moveface.py:drop edit step", _fw_err)
+
+
+_NEW = set()        # Move Faces make() is opening: their page belongs to make()'s "Move Face" step
 
 
 def _body(doc):
@@ -482,7 +527,11 @@ def make(doc=None, faces=None):
             obj.Faces = (obj.BaseFeature, list(faces))
         doc.recompute()
         Gui.Selection.clearSelection()
-        Gui.ActiveDocument.setEdit(obj.Name)
+        _NEW.add(obj.Name)
+        try:
+            Gui.getDocument(doc.Name).setEdit(obj.Name, 0)
+        finally:
+            _NEW.discard(obj.Name)
     except BaseException:
         try:
             doc.abortTransaction()
