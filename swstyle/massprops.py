@@ -203,8 +203,9 @@ def body_material(obj):
     return (name, value) if name and value > 0 else (None, None)
 
 
-def set_body_material(obj, name, value=None):
-    """Gives one body its own material ("" goes back to the part's material), in one Undo step."""
+def set_body_material(obj, name, value=None, uuid=""):
+    """Gives one body its own material ("" goes back to the part's material), in one Undo step: the name and
+    density for Mass Properties, and the library material (its look) on the body."""
     if name and value is None:
         from . import material
         value = material.known_density(name)
@@ -218,6 +219,9 @@ def set_body_material(obj, name, value=None):
                 obj.addProperty(kind, prop, "Material", "The body's own material (Mass Properties)")
         setattr(obj, BODY_MATERIAL, name or "")
         setattr(obj, BODY_DENSITY, float(value or 0.0))
+        if obj.TypeId == "PartDesign::Body":
+            from . import material
+            material.give_body_card(obj, name or "", uuid)
     finally:
         doc.commitTransaction()
     return body_material(obj)

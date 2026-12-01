@@ -106,10 +106,7 @@ MATERIALS = (
     ("Nickel", ("Nickel-Generic", "Nickel")),
     ("Rubber", ("Rubber-Generic", "Rubber")),
 )
-# The look a favourite gives the part when FreeCAD has no material of that name (shape colour)
-FAVORITE_COLORS = {"PBT General Purpose": (0.92, 0.92, 0.90), "Nickel": (0.72, 0.72, 0.70),
-                   "Rubber": (0.10, 0.10, 0.10), "Brass": (0.80, 0.66, 0.30)}
-
+# (a favourite with no FreeCAD material of that name takes its look from material.LOOKS)
 
 FOLDER_KINDS = ("material", "bodies", "surfaces", "blank", "history", "sensors", "annotations", "flatfolder")
 
@@ -510,17 +507,12 @@ def set_material(doc, names, label=None):
         return True
     doc.openTransaction("Material")
     try:
+        # the bodies get the card and their look from assign (material._to_bodies: the material layer under the
+        # user's appearances, a name with no card through material.LOOKS); only loose solids are set here
         _mat.assign(doc, label, value or _mat.DEFAULT_DENSITY, getattr(m, "UUID", "") if m is not None else "")
         for o in material_targets(doc):
-            if m is not None and hasattr(o, "ShapeMaterial"):
+            if m is not None and hasattr(o, "ShapeMaterial") and o.TypeId != "PartDesign::Body":
                 o.ShapeMaterial = m
-            rgb = FAVORITE_COLORS.get(label) if m is None else None
-            vo = getattr(o, "ViewObject", None)
-            if rgb is not None and vo is not None:
-                try:
-                    vo.ShapeColor = rgb
-                except Exception as _fw_err:
-                    _fw_log("fmmenu.py:405", _fw_err)
     finally:
         doc.commitTransaction()
     doc.recompute()

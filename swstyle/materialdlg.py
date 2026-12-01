@@ -384,13 +384,28 @@ def _library_entry(folder, name, density, uuid):
                     entry["values"][key] = value
             entry["description"] = phys.get("Description", "") or getattr(mat, "Description", "") or ""
             entry["source"] = phys.get("ProductURL", "") or phys.get("StandardCode", "")
-            look = dict(mat.AppearanceProperties)
-            colour = look.get("DiffuseColor")
-            if colour:
-                entry["color"] = [float(x) for x in colour.strip("()").split(",")[:3]]
         except Exception as _fw_err:
             _fw_log("materialdlg.py:248", _fw_err)
+    colour = _look_colour(name, uuid)
+    if colour:
+        entry["color"] = colour
     return entry
+
+
+def _look_colour(name, uuid):
+    """The colour the part will show with this material (the swatch on the Appearance tab): the card's look as
+    appearance.material_look draws it (a steel card's black diffuse lifted to metal grey), else the common
+    name's own look; None when the material gives no look."""
+    try:
+        from . import appearance
+        look = appearance.material_look(material.card(name, uuid))
+        if look is not None:
+            return [float(c) for c in look.DiffuseColor[:3]]
+        if name in material.LOOKS:
+            return [float(c) for c in material.LOOKS[name][0][:3]]
+    except Exception as _fw_err:
+        _fw_log("materialdlg.py:look colour", _fw_err)
+    return None
 
 
 def entries():
@@ -416,29 +431,30 @@ def find(name):
 
 
 # --------------------------------------------------------------------------- the part
-def give_part(doc, entry, use_colour=False, hatch=None):
-    """Apply: the part gets the material (density, the rest kept on its Material row)."""
+def give_part(doc, entry, use_colour=True, hatch=None):
+    """Apply: the part gets the material (density, the rest kept on its Material row) and, with use_colour
+    (Appearance > Use material color), its look. All in one Undo step (the caller's when it has one open).
+    The look is the material layer under the user's appearances (appearance.material_layer): nothing is
+    written as a Part appearance, so removing the material, or picking another, changes the look again."""
     density = float(entry.get("values", {}).get("Density") or material.DEFAULT_DENSITY)
-    material.apply(doc, entry["name"], density, entry.get("uuid", "") or "")
-    obj = material.row(doc)
-    if obj is not None:
-        if "MaterialData" not in obj.PropertiesList:
-            obj.addProperty("App::PropertyString", "MaterialData", "Material",
-                            "The material's properties, hatch, custom data (JSON)")
-        keep = {k: v for k, v in entry.items() if k not in ("library",)}
-        if hatch is not None:
-            keep["hatch"] = hatch
-        keep["use_color"] = bool(use_colour)
-        obj.MaterialData = json.dumps(keep, sort_keys=True)
-    if use_colour and entry.get("color"):
-        try:
-            from . import appearance
-            bodies = appearance.bodies(doc)
-            if bodies:
-                rgbt = tuple(entry["color"][:3]) + (0.0,)
-                appearance.apply([appearance.Target("part", bodies[0])], rgbt)
-        except Exception as error:
-            App.Console.PrintLog("FreeCAD: material colour: %s\n" % error)
+    own = not doc.HasPendingTransaction
+    if own:
+        doc.openTransaction("Edit Material")
+    try:
+        material.assign(doc, entry["name"], density, entry.get("uuid", "") or "")
+        obj = material.row(doc)
+        if obj is not None:
+            if "MaterialData" not in obj.PropertiesList:
+                obj.addProperty("App::PropertyString", "MaterialData", "Material",
+                                "The material's properties, hatch, custom data (JSON)")
+            keep = {k: v for k, v in entry.items() if k not in ("library", "use_color")}
+            if hatch is not None:
+                keep["hatch"] = hatch
+            keep["appearance"] = bool(use_colour)
+            obj.MaterialData = json.dumps(keep, sort_keys=True)
+    finally:
+        if own:
+            doc.commitTransaction()
     doc.recompute()
 
 
@@ -456,7 +472,7 @@ def give_body(body, entry):
 
     from . import massprops
     density = float(entry.get("values", {}).get("Density") or material.DEFAULT_DENSITY)
-    massprops.set_body_material(body, entry["name"], density)
+    massprops.set_body_material(body, entry["name"], density, entry.get("uuid", "") or "")
     body.Document.recompute()
 
 
@@ -616,6 +632,10 @@ class MaterialDialog(QtWidgets.QDialog):
         lay = QtWidgets.QVBoxLayout(page)
         self.use_colour = QtWidgets.QCheckBox("Use material color", page)
         self.use_colour.setObjectName("SWMaterialUseColor")
+        # on, as SolidWorks applies a material with its appearance; Appearances the user gives stay on top
+        self.use_colour.setChecked(True)
+        self.use_colour.setToolTip("The part takes the material's appearance. Appearances you give the part, "
+                                   "its bodies, features or faces stay on top of it.")
         lay.addWidget(self.use_colour)
         self.swatch = QtWidgets.QPushButton("", page)
         self.swatch.setObjectName("SWMaterialColor")
@@ -732,9 +752,7 @@ class MaterialDialog(QtWidgets.QDialog):
         if chosen is not None:
             self.tree.setCurrentItem(chosen)
             chosen.parent().setExpanded(True)
-        data = part_data(self.doc)
-        if data:
-            self.use_colour.setChecked(bool(data.get("use_color")))
+        self.use_colour.setChecked(material.look_on(self.doc))
         self._show()
 
     def _filter(self, text):
@@ -1356,5 +1374,4 @@ def edit(doc=None, body=None):
 def apply_favorite(doc, name):
     found = find(name)
     if found is not None:
-        data = part_data(doc)
-        give_part(doc, found[2], bool(data.get("use_color")), (found[2].get("hatch") or None))
+        give_part(doc, found[2], material.look_on(doc), (found[2].get("hatch") or None))

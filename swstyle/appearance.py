@@ -289,10 +289,151 @@ def _on(points, face):
 _defaults = {}      # (doc, body) -> the body's own first material, before any appearance
 _painted = set()    # (doc, body) painted by us
 
+# The levels, bottom up: the body's own first look (_defaults), its material's look (material_layer), then the
+# user's part > body > feature > face appearances (the stored map), as in SolidWorks.
+BASIC_RENDERING = "f006c7e4-35b7-43d5-bbf9-c5d572309e6e"       # FreeCAD's Basic Rendering appearance model
+DEFAULT_MATERIAL = "7f9fd73b-50c9-41d8-b7b2-575a030c1eeb"      # FreeCAD's Default material (material.DEFAULT_UUID)
+# A metal card's look is written for a renderer with reflections: FreeCAD's steels have a black diffuse and a
+# 0.98 specular, its aluminium a 0.3 grey, and Coin, which reflects nothing, draws them black or dark grey.
+# SolidWorks shows these metals light metallic grey, so a metal card darker than METAL_DARK gets this diffuse
+# (tinted by the card's specular colour), an ambient that keeps the shaded side readable, and a softer, tighter
+# highlight than the card's (its 0.98 over a wide lobe washes the lit faces out white).
+METAL_GREY, METAL_DARK, METAL_SPECULAR, METAL_SHININESS = 0.62, 0.35, 0.5, 0.3
+
+
+def _rgb(text):
+    """(r, g, b) from a material card's colour text "(r, g, b, a)", or None."""
+    try:
+        v = [float(x) for x in str(text).strip().strip("()").split(",")]
+        return tuple(v[:3]) if len(v) >= 3 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _card_look(mat):
+    """App.Material from all six Basic Rendering values of a material card, or None when it has none."""
+    try:
+        props = dict(mat.AppearanceProperties)
+    except Exception:
+        return None
+    if not _rgb(props.get("DiffuseColor")):
+        return None
+    m = App.Material()
+    for attr in ("DiffuseColor", "AmbientColor", "SpecularColor", "EmissiveColor"):
+        rgb = _rgb(props.get(attr))
+        if rgb is not None:
+            setattr(m, attr, rgb)
+    for attr in ("Shininess", "Transparency"):
+        try:
+            if props.get(attr) not in (None, ""):
+                setattr(m, attr, max(0.0, min(1.0, float(props[attr]))))
+        except (TypeError, ValueError) as _fw_err:
+            _fw_log("appearance.py:card " + attr, _fw_err)
+    return m
+
+
+def _metal(mat):
+    """True for a metal card: in a Metal folder, or a steel / iron / aluminium (or a card made from one, such
+    as the Machining library's MildSteel, whose parent is the Steel appearance)."""
+    text = [getattr(mat, "Directory", "") or "", getattr(mat, "Name", "") or ""]
+    try:
+        if mat.Parent:
+            import Materials
+            text.append(Materials.MaterialManager().getMaterial(mat.Parent).Name)
+    except Exception as _fw_err:
+        _fw_log("appearance.py:metal parent", _fw_err)
+    text = " ".join(text).lower()
+    return any(k in text for k in ("metal", "steel", "iron", "alumin"))
+
+
+def material_look(mat):
+    """The look a library material gives a part, as App.Material, or None (no material, FreeCAD's Default, or
+    a card with no Basic Rendering appearance)."""
+    if mat is None or getattr(mat, "UUID", "") == DEFAULT_MATERIAL:
+        return None
+    m = _card_look(mat)
+    if m is None:
+        return None
+    if max(m.DiffuseColor[:3]) < METAL_DARK and _metal(mat):
+        spec = m.SpecularColor[:3]
+        top = max(spec) or 1.0
+        hue = tuple(c / top for c in spec) if max(spec) > 0.05 else (1.0, 1.0, 1.0)
+        m.DiffuseColor = tuple(METAL_GREY * h for h in hue)
+        m.AmbientColor = tuple(0.4 * METAL_GREY * h for h in hue)
+        m.SpecularColor = tuple(min(c, METAL_SPECULAR) for c in spec)
+        m.Shininess = max(float(m.Shininess), METAL_SHININESS)
+    return m
+
+
+def has_material(body):
+    """True when a body has a FreeCAD material other than Default: FreeCAD has then put that card's look on
+    the body and its features, so their screen look is no longer the body's own."""
+    try:
+        return body.TypeId == "PartDesign::Body" and \
+            getattr(getattr(body, "ShapeMaterial", None), "UUID", DEFAULT_MATERIAL) != DEFAULT_MATERIAL
+    except Exception:
+        return False
+
+
+def material_shown(body):
+    """True when the material decides the body's look: it has a FreeCAD material, or a material with a look of
+    its own and no card (a common name such as Rubber, a custom material with its colour)."""
+    return has_material(body) or material_layer(body) is not None
+
+
+def material_layer(body):
+    """The look the body's material gives it (App.Material), under the user's appearances, or None: no
+    material, Edit Material's "Use material color" off, or a material with no look."""
+    if body is None or body.TypeId != "PartDesign::Body":
+        return None
+    try:
+        from . import material
+        if not material.look_on(body.Document):
+            return None
+        look = material_look(getattr(body, "ShapeMaterial", None))
+        if look is not None:
+            return look
+        rgbt = material.fallback_look(body)
+        return _material(App.Material(), rgbt) if rgbt else None
+    except Exception as _fw_err:
+        _fw_log("appearance.py:material layer", _fw_err)
+        return None
+
+
+def _plain():
+    """FreeCAD's look of a new body with no material: its Default material's card, in the colour and
+    transparency of Options > Default appearance (View/DefaultShapeColor), as FreeCAD gives a new feature."""
+    try:
+        import Materials
+        m = _card_look(Materials.MaterialManager().getMaterial(DEFAULT_MATERIAL)) or App.Material()
+    except Exception:
+        m = App.Material()
+    try:
+        view = App.ParamGet("User parameter:BaseApp/Preferences/View")
+        packed = view.GetUnsigned("DefaultShapeColor", 0)
+        if packed:
+            m.DiffuseColor = tuple(((packed >> s) & 0xff) / 255.0 for s in (24, 16, 8))
+        m.Transparency = max(0, min(100, view.GetInt("DefaultShapeTransparency", 0))) / 100.0
+    except Exception as _fw_err:
+        _fw_log("appearance.py:plain", _fw_err)
+    return m
+
 
 def _template(body):
+    """The look under the user's appearances: the material's, else the body's own first look."""
+    look = material_layer(body)
+    if look is not None:
+        return look
+    if is_component(body):
+        # a component of a body: the look that body shows (its material's), read now, not kept from before
+        src = body_of(getattr(body, "LinkedObject", None))
+        if src is not None and src.TypeId == "PartDesign::Body":
+            return _template(src)
     key = (body.Document.Name, body.Name)
     if key not in _defaults:
+        if has_material(body):
+            # its screen look is the material's (FreeCAD put it there), not its own: never keep that one
+            return _plain()
         try:
             _defaults[key] = body.ViewObject.ShapeAppearance[0]
         except Exception:
@@ -402,8 +543,33 @@ def _thin(m, t):
     return m
 
 
+_LOOK = ("DiffuseColor", "AmbientColor", "SpecularColor", "EmissiveColor", "Shininess", "Transparency")
+
+
+def _same_looks(old, new):
+    """True when two ShapeAppearance lists draw the same (so a repaint after each recompute changes nothing)."""
+    try:
+        if len(old) != len(new):
+            return False
+        for a, b in zip(old, new):
+            for attr in _LOOK:
+                x, y = getattr(a, attr), getattr(b, attr)
+                x = tuple(x[:3]) if isinstance(x, tuple) else (x,)
+                y = tuple(y[:3]) if isinstance(y, tuple) else (y,)
+                if any(abs(float(p) - float(q)) > 1e-4 for p, q in zip(x, y)):
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _show(vo, looks):
+    if not _same_looks(vo.ShapeAppearance, looks):
+        vo.ShapeAppearance = looks
+
+
 def paint(body):
-    """Paints the tip (and the features before it) from the stored map."""
+    """Paints the tip (and the features before it) from the stored map, over the material's look."""
     if not App.GuiUp or body is None or body.ViewObject is None:
         return
     tip = body.Tip
@@ -412,22 +578,27 @@ def paint(body):
     if not _solid_feature(tip) or tip.ViewObject is None:
         return
     template = _template(body)
-    if not values and key not in _painted and PROP not in body.PropertiesList:
+    # a body with a material is painted even with no appearance of the user's: FreeCAD put the card's own look
+    # on its features (a steel's black), the material layer replaces it; a material with no card has its look
+    # only from here
+    material_on = material_shown(body)
+    if not values and key not in _painted and PROP not in body.PropertiesList and not material_on:
         return
     colours = face_colours(body)
     seen = _see_through(body)
-    tip.ViewObject.ShapeAppearance = [_thin(_material(template, c), seen) for c in colours]
+    _show(tip.ViewObject, [_thin(_material(template, c), seen) for c in colours])
     base = decode(values.get("body", ""), True) or decode(values.get("part", ""), True)
     for f in body.Group:
         if f is not tip and _solid_feature(f) and f.ViewObject is not None:
-            f.ViewObject.ShapeAppearance = [_thin(_material(template, base), seen)]
-    if values:
+            _show(f.ViewObject, [_thin(_material(template, base), seen)])
+    if values or material_on:
         _painted.add(key)
     else:
         _painted.discard(key)
     try:
         from . import appeartex
-        if appeartex.PROP in body.PropertiesList or appeartex.KEYED in body.PropertiesList:
+        if appeartex.PROP in body.PropertiesList or appeartex.KEYED in body.PropertiesList \
+                or appeartex.drawn(body) or appeartex.material_settings(body):
             appeartex.apply(body)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: appearance image: %s\n" % error)
@@ -463,7 +634,9 @@ def later(body):
 
 class _Observer:
     def slotChangedObject(self, obj, prop):
-        if prop in (PROP, "Tip") and obj.TypeId == "PartDesign::Body":
+        # ShapeMaterial: a material given from anywhere (Edit Material, the favourites, FreeCAD's own editor,
+        # an Undo) changes the material layer
+        if prop in (PROP, "Tip", "ShapeMaterial") and obj.TypeId == "PartDesign::Body":
             try:
                 if obj.Document.Restoring:
                     return      # the file holds the painted colours already: opening changes nothing
@@ -473,7 +646,7 @@ class _Observer:
 
     def slotRecomputedDocument(self, doc):
         for b in bodies(doc):
-            if PROP in b.PropertiesList:
+            if PROP in b.PropertiesList or material_shown(b) or (doc.Name, b.Name) in _painted:
                 later(b)
             else:
                 try:

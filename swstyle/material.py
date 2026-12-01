@@ -65,6 +65,38 @@ COMMON = [
     ("Woods", "Balsa", 160), ("Woods", "Pine", 500), ("Woods", "Oak", 700),
 ]
 
+# The FreeCAD library card each common name stands for. The body's ShapeMaterial gets that card, so the part shows
+# the card's appearance and nothing keeps reading a material applied before (the Material row keeps the common
+# name and its density, which Mass Properties uses). Names, not UUIDs, so a maintainer can read the choice.
+CARDS = {
+    "Plain Carbon Steel": "Steel-Generic", "AISI 1020": "Steel-C22E", "AISI 304": "Steel-X5CrNi18-10",
+    "Alloy Steel": "Steel-34CrNiMo6", "Cast Alloy Steel": "Steel-G20Mn5",
+    "Gray Cast Iron": "Steel-EN-GJL-250", "Malleable Cast Iron": "Steel-EN-GJMB-350-10",
+    "1060 Alloy": "Aluminum-Generic", "6061 Alloy": "Aluminum-6061-T6", "6063-T6": "Aluminum-Generic",
+    "7075-T6": "Aluminum-7075-T6",
+    "Brass": "Brass", "Copper": "Copper-Generic", "Ti-6Al-4V": "Ti-6Al-4V",
+    "ABS": "ABS-Generic", "ABS PC": "PC-Molded", "Acrylic (Medium-high impact)": "PMMA-Generic",
+    "Nylon 6/10": "PA6-Generic", "PP Copolymer": "PP-Generic", "PLA": "PLA-Generic", "PETG": "PET-Generic",
+    "Balsa": "Wood-Generic", "Pine": "Wood-Generic", "Oak": "Wood-Generic",
+}
+
+# The look of a common name whose card has no appearance (the bundled plastics, titanium) or that has no card:
+# (r, g, b, transparency) and an appearance.PRESETS name for the light.
+LOOKS = {
+    "Nickel": ((0.72, 0.72, 0.70, 0.0), "Metal - satin"),
+    "Ti-6Al-4V": ((0.62, 0.62, 0.64, 0.0), "Metal - satin"),
+    "ABS": ((0.92, 0.92, 0.90, 0.0), "Plastic - medium gloss"),
+    "ABS PC": ((0.90, 0.90, 0.90, 0.0), "Plastic - medium gloss"),
+    "Acrylic (Medium-high impact)": ((0.85, 0.90, 0.95, 0.4), "Plastic - high gloss"),
+    "Nylon 6/10": ((0.93, 0.92, 0.86, 0.0), "Plastic - matte"),
+    "PE High Density": ((0.95, 0.95, 0.93, 0.0), "Plastic - matte"),
+    "PP Copolymer": ((0.93, 0.93, 0.90, 0.0), "Plastic - matte"),
+    "PLA": ((0.92, 0.92, 0.92, 0.0), "Plastic - medium gloss"),
+    "PETG": ((0.88, 0.92, 0.95, 0.3), "Plastic - high gloss"),
+    "PBT General Purpose": ((0.92, 0.92, 0.90, 0.0), "Plastic - medium gloss"),
+    "Rubber": ((0.10, 0.10, 0.10, 0.0), "Rubber"),
+}
+
 
 def row(doc):
     if doc is None:
@@ -180,12 +212,16 @@ def assign(doc, name, value, uuid=""):
 
 
 def apply(doc, name, value, uuid=""):
-    """Gives the part a material ("" clears it), in one Undo step."""
-    doc.openTransaction("Edit Material")
+    """Gives the part a material ("" clears it), in one Undo step (the caller's, when it has one open: a
+    second openTransaction would commit it and split the step)."""
+    own = not doc.HasPendingTransaction
+    if own:
+        doc.openTransaction("Edit Material")
     try:
         assign(doc, name, value, uuid)
     finally:
-        doc.commitTransaction()
+        if own:
+            doc.commitTransaction()
     doc.recompute()
 
 
@@ -206,24 +242,127 @@ def _into_configuration(doc, name):
 DEFAULT_UUID = "7f9fd73b-50c9-41d8-b7b2-575a030c1eeb"     # FreeCAD's own "Default" material (a new body's)
 
 
-def _to_bodies(doc, obj):
-    mat = None
-    # no material (<not specified>): the bodies go back to FreeCAD's Default material, so nothing reads the old one
-    uuid = obj.MaterialUUID or ("" if obj.MaterialName else DEFAULT_UUID)
+_by_name = {}       # library card name -> uuid, read once per session
+
+
+def _get(uuid):
+    try:
+        import Materials
+        return Materials.MaterialManager().getMaterial(uuid)
+    except Exception:
+        return None
+
+
+def card(name, uuid=""):
+    """FreeCAD's library material for a material: its own uuid, else the card a common name stands for (CARDS),
+    else a card of that name or "<name>-Generic"; None when there is none (a custom material)."""
     if uuid:
+        mat = _get(uuid)
+        if mat is not None:
+            return mat
+    if not name:
+        return None
+    if not _by_name:
         try:
             import Materials
-            mat = Materials.MaterialManager().getMaterial(uuid)
-        except Exception:
-            mat = None
+            for u, m in Materials.MaterialManager().Materials.items():
+                # the System library first: a user's copy of a card does not stand in for FreeCAD's own
+                if m.Name not in _by_name or m.LibraryName == "System":
+                    _by_name[m.Name] = u
+        except Exception as _fw_err:
+            _fw_log("material.py:cards", _fw_err)
+    for n in (CARDS.get(name), name, name + "-Generic"):
+        if n and n in _by_name:
+            mat = _get(_by_name[n])
+            if mat is not None:
+                return mat
+    return None
+
+
+def part_data(doc):
+    """The Material row's MaterialData (Edit Material's hatch, custom values, appearance switch), {} without."""
+    obj = row(doc)
+    try:
+        import json
+        data = json.loads(getattr(obj, "MaterialData", "") or "{}") if obj is not None else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def look_on(doc):
+    """Edit Material > Appearance > "Use material color": the material gives the part its look (on unless the
+    user turned it off; older files kept a "use_color" key that only wrote a Part appearance and is ignored)."""
+    return bool(part_data(doc).get("appearance", True))
+
+
+def name_of(body):
+    """The material a body is made of: its own (Edit Material on one body), else the part's."""
+    own = getattr(body, "FwBodyMaterial", "") or ""
+    if own:
+        return own
+    obj = row(body.Document)
+    return obj.MaterialName if obj is not None else ""
+
+
+def fallback_look(body):
+    """(r, g, b, t, light...) of a body whose material card has no appearance: LOOKS for a common name, the
+    colour picked in Edit Material for a custom one; None otherwise."""
+    name = name_of(body)
+    if not name:
+        return None
+    from . import appearance
+    if name in LOOKS:
+        rgbt, preset = LOOKS[name]
+        light = dict(appearance.PRESETS).get(preset)
+        return tuple(rgbt) + (tuple(light) if light else ())
+    obj = row(body.Document)
+    if obj is not None and obj.MaterialName == name:
+        colour = part_data(body.Document).get("color")
+        if isinstance(colour, (list, tuple)) and len(colour) >= 3:
+            return tuple(float(c) for c in colour[:3]) + (0.0,)
+    return None
+
+
+def _give(body, mat):
+    """Puts a library material on a body (FreeCAD gives it to the body's features too) and has the body
+    repainted: its look follows the material, the user's appearances stay on top (appearance.paint)."""
+    if mat is None or "ShapeMaterial" not in body.PropertiesList:
+        return
+    try:
+        if getattr(body.ShapeMaterial, "UUID", None) != mat.UUID:
+            body.ShapeMaterial = mat
+    except Exception as _fw_err:
+        _fw_log("material.py:181", _fw_err)
+    if App.GuiUp:
+        try:
+            from . import appearance
+            appearance.later(body)
+        except Exception as _fw_err:
+            _fw_log("material.py:repaint", _fw_err)
+
+
+def give_body_card(body, name, uuid=""):
+    """The library material of one body's own material ("" = back to the part's), no transaction of its own."""
+    if name:
+        mat = card(name, uuid)
+    else:
+        obj = row(body.Document)
+        mat = card(obj.MaterialName, obj.MaterialUUID) if obj is not None and obj.MaterialName else None
+    _give(body, mat or _get(DEFAULT_UUID))
+
+
+def _to_bodies(doc, obj):
+    # no material (<not specified>), or one with no library card (a custom material): the bodies go back to
+    # FreeCAD's Default material, so nothing reads the old one; a body with its own material keeps it
+    mat = card(obj.MaterialName, obj.MaterialUUID) if obj.MaterialName else None
+    mat = mat or _get(DEFAULT_UUID)
     for body in doc.Objects:
         if body.TypeId != "PartDesign::Body" or "ShapeMaterial" not in body.PropertiesList:
             continue
-        try:
-            if mat is not None:
-                body.ShapeMaterial = mat
-        except Exception as _fw_err:
-            _fw_log("material.py:181", _fw_err)
+        if getattr(body, "FwBodyMaterial", ""):
+            continue
+        _give(body, mat)
 
 
 class MaterialRow:

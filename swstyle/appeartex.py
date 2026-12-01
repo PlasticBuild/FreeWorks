@@ -50,6 +50,77 @@ def settings(body):
     return out
 
 
+TEXTURE_SIZE = 100.0     # mm: one repeat of a material's image at TextureScaling 1 (the Appearance page's default)
+_material_files = {}     # digest of an embedded TextureImage -> png path
+
+
+def _material_png(props):
+    """The picture file of a material card's Texture Rendering: the embedded TextureImage (base64) saved once
+    as a png in the texture cache, else the TexturePath file; None when there is neither."""
+    data = props.get("TextureImage") or ""
+    if data:
+        import hashlib
+        key = hashlib.sha1(data.encode("ascii", "ignore")).hexdigest()[:16]    # the same file name every session
+        path = _material_files.get(key)
+        if path and os.path.exists(path):
+            return path
+        try:
+            import base64
+            image = QtGui.QImage.fromData(QtCore.QByteArray(base64.b64decode(data)))
+            if not image.isNull():
+                folder = os.path.join(App.getUserCachePath() if hasattr(App, "getUserCachePath")
+                                      else App.getUserAppDataDir(), "FreeWorks", "textures")
+                os.makedirs(folder, exist_ok=True)
+                path = os.path.join(folder, "mat_%s.png" % key)
+                image.save(path, "PNG")
+                _material_files[key] = path
+                return path
+        except Exception as _fw_err:
+            _fw_log("appeartex.py:material image", _fw_err)
+    path = props.get("TexturePath") or ""
+    return path if path and os.path.exists(path) else None
+
+
+def material_settings(body):
+    """The image settings of the body's material texture (the material level, under the user's own), or None:
+    no textured material, "Use material color" off, or a Body or Part appearance of the user's, which replaces
+    the material's whole look, its image too, as in SolidWorks. TextureScaling sets the size of one repeat
+    (TEXTURE_SIZE times it, projected on the XY plane); without it the image fits the part (Automatic)."""
+    if body is None or body.TypeId != "PartDesign::Body":
+        return None
+    try:
+        from . import appearance, material
+        if not material.look_on(body.Document):
+            return None
+        values = appearance.stored(body)
+        if "body" in values or "part" in values:
+            return None
+        props = dict(body.ShapeMaterial.AppearanceProperties)
+    except Exception:
+        return None
+    path = _material_png(props)
+    if not path:
+        return None
+    s = dict(DEFAULTS, image=path)
+    try:
+        scaling = float(props.get("TextureScaling") or 0.0)
+    except (TypeError, ValueError):
+        scaling = 0.0
+    if scaling > 0:
+        s["mapping"] = "Projection"
+        s["width"] = s["height"] = "%g" % (TEXTURE_SIZE * scaling)
+    return s
+
+
+def drawn(body):
+    """True while an image is drawn on the body (so a repaint takes it away when it has gone)."""
+    try:
+        names = {_tip(body).Name} | ({o.Name for o in body.Group} if body.TypeId == "PartDesign::Body" else set())
+        return any(k[0] == body.Document.Name and k[1] in names for k in list(_nodes) + list(_overlays))
+    except Exception:
+        return False
+
+
 def store(body, values):
     if PROP not in body.PropertiesList:
         body.addProperty("App::PropertyMap", PROP, "FreeCAD", "Appearance image, mapping and surface finish")
@@ -330,7 +401,9 @@ def apply(body):
         return False
     remove(body)
     s = settings(body)
-    if not active(body):
+    if not _on(s):
+        s = material_settings(body) or s       # the user's image on the body or part covers the material's
+    if not _on(s):
         _keyed_overlays(body, tip)
         return False
     try:
