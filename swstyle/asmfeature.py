@@ -2046,6 +2046,19 @@ def _next_label(asm, base):
 
 
 # ---------------------------------------------------------------- PropertyManager
+def _abort_edit(doc, feat):
+    """Cancel of an edit: its "Edit <label>" transaction goes. abortTransaction alone leaves the
+    application's transaction open when nothing was changed yet, and the recompute after Cancel
+    then records into it, leaving an "Edit <label>" Undo step behind."""
+    doc.abortTransaction()
+    try:
+        tx = App.getActiveTransaction()
+        if tx and tx[0] == "Edit " + feat.Label:
+            App.closeActiveTransaction(True)
+    except Exception as _fw_err:
+        _fw_log("asmfeature.py:abort edit", _fw_err)
+
+
 class CutPanel:
     def __init__(self, asm, kind, sketch=None, feat=None):
         from . import asmpm
@@ -2362,7 +2375,7 @@ class CutPanel:
     def reject(self):
         self._close()
         if self.feat is not None:
-            self.doc.abortTransaction()
+            _abort_edit(self.doc, self.feat)
             self.doc.recompute()
         Gui.Control.closeDialog()
         return True
@@ -2433,7 +2446,7 @@ class _FeaturePanel:
     def reject(self):
         self._close()
         if self.feat is not None:
-            self.doc.abortTransaction()
+            _abort_edit(self.doc, self.feat)
             self.doc.recompute()
         Gui.Control.closeDialog()
         return True
@@ -3060,16 +3073,80 @@ class WizardPositionsPanel(_FeaturePanel):
         self.auto.setObjectName("FW_AsmWizardAuto")
         self.auto.setChecked(feat.AutoSelect if feat is not None else True)
         slay.addWidget(self.auto)
+        # the components the holes cut with Auto-select off (as HolePanel / SweepPanel): clicking
+        # the box turns Auto-select off and sends the next picks there instead of adding holes
+        self.scope_list = QtWidgets.QListWidget()
+        self.scope_list.setObjectName("FW_AsmWizardScope")
+        self.scope_list.setToolTip("Selected components: the components the holes cut")
+        self.scope_list.setFixedHeight(asmpm._rows(self.scope_list, 3))
+        slay.addWidget(self.scope_list)
+        self.scope = []
+        self.picking = "points"     # where a pick goes: "points" (Hole Position) or "scope"
+        self._pick_filters = []
+        for lst, where in ((self.list, "points"), (self.scope_list, "scope")):
+            self._pick_target(lst, where)
+        self.auto.toggled.connect(self._auto_toggled)
+        _takes_over(self.scope_list, self.auto, False)
         self._error_label(lay)
         self.form = [box, sbox]
         for p in self.points:
             self.list.addItem("(%.2f, %.2f, %.2f)" % tuple(p))
+        if feat is not None and not feat.AutoSelect and kind != "Series":
+            for c in scope_of(feat, asm):
+                self._add_scope(c)
+        self._focus_pick()
         if first is not None:
             self._pick(*first)
         Gui.Selection.addObserver(self, 0)
 
+    def _pick_target(self, lst, where):
+        """A click in the box makes it the one the next picks go to (WeldPanel's From/To)."""
+        panel = self
+
+        class F(QtCore.QObject):
+            def eventFilter(self, w, e):
+                if not isinstance(e, QtCore.QEvent):
+                    return False        # a stale PySide wrapper (QLayoutItem etc.) can arrive here
+                if e.type() == QtCore.QEvent.MouseButtonPress:
+                    panel.picking = where
+                    panel._focus_pick()
+                return False
+        f = F(lst)
+        lst.installEventFilter(f)
+        lst.viewport().installEventFilter(f)
+        self._pick_filters.append(f)
+
+    def _focus_pick(self):
+        from . import asmpm
+        if self.auto.isChecked():
+            self.picking = "points"
+        self.list.setStyleSheet(asmpm.PICK_STYLE if self.picking == "points" else "")
+        self.scope_list.setStyleSheet(asmpm.PICK_STYLE if self.picking == "scope" else "")
+
+    def _auto_toggled(self, on):
+        if on:
+            self.scope_list.clear()
+            self.scope = []
+        else:
+            self.picking = "scope"      # Auto-select off: the components to cut are picked next
+        self._focus_pick()
+
+    def _add_scope(self, comp):
+        if comp is not None and comp not in self.scope:
+            self.scope.append(comp)
+            self.scope_list.addItem(comp.Label)
+
     def _pick(self, root, sub, point):
-        if root is None or not sub:
+        if root is None:
+            return
+        if self.picking == "scope" and not self.auto.isChecked():
+            ref = ac.reference(self.asm, root, sub) if sub else None
+            comp = ref[0] if ref else (root if root in ac.components(self.asm) else None)
+            self._add_scope(comp)
+            self.error.hide()
+            Gui.Selection.clearSelection()
+            return
+        if not sub:
             return
         ref = ac.reference(self.asm, root, sub)
         shape = ac.element(*ref) if ref else None
@@ -3102,6 +3179,8 @@ class WizardPositionsPanel(_FeaturePanel):
         need = holeends.needs(self.spec.get("end"))
         if need and not (self.spec.get("end_target") and self.spec.get("end_ref")):
             return self._fail("Pick the %s the hole goes up to (on the Type tab)." % ("vertex" if need == "Vertex" else "face"))
+        if not self.auto.isChecked() and not self.scope:
+            return self._fail("Pick the components to cut in Feature Scope, or use Auto-select.")
         spec = dict(self.spec)
         spec.pop("normals", None)
         if self.kind_is_wizard() and len(self.normals) == len(self.points) and \
@@ -3109,7 +3188,8 @@ class WizardPositionsPanel(_FeaturePanel):
             spec["normals"] = [[round(n.x, 9), round(n.y, 9), round(n.z, 9)] for n in self.normals]
         return self._commit({"Spec": json.dumps(spec, sort_keys=True), "Points": self.points,
                              "Normal": self.normals[0] if self.normals else self.normal, "EndCondition": "Through All" if self.spec.get("end") == "Through All" else "Blind",
-                             "AutoSelect": self.auto.isChecked(), "Tapped": self.tapped.isChecked()})
+                             "AutoSelect": self.auto.isChecked(), "Scope": list(self.scope),
+                             "Tapped": self.tapped.isChecked()})
 
 
 class _SpecBox(QtWidgets.QWidget):

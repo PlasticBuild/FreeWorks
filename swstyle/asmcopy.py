@@ -528,11 +528,14 @@ class CopyPanel:
         if missing or not (force or self._picked_any()):
             return False
         self.error.hide()
+        # left open while the copy waits for OK (as the Mate PM's pending mate): OK commits it as
+        # one step (_reset), Cancel aborts it (_drop_placed)
         self.doc.openTransaction("Copy with Mates")
         try:
             self.result = copy_with_mates(self.asm, self.comps, plan)
-        finally:
-            self.doc.commitTransaction()
+        except Exception:
+            self.doc.abortTransaction()
+            raise
         self.placed = self.result
         self.count += 1
         self.message.setText(GREEN)
@@ -542,6 +545,8 @@ class CopyPanel:
 
     def _reset(self):
         """After OK: the next copy, the same mates, new entities to pick."""
+        if self.placed is not None:
+            self.doc.commitTransaction()        # the placed copy is kept: its own Undo step
         self.placed = None
         self.message.setText(YELLOW)
         self.message.setStyleSheet("")      # back to the shared Message look
@@ -587,7 +592,33 @@ class CopyPanel:
         _refresh()
         return True
 
+    def _drop_placed(self):
+        """The copy placed but not yet confirmed with OK goes, as in SolidWorks where Cancel keeps
+        only the copies already confirmed: its open transaction is aborted. Whatever is left (the
+        transaction was closed meanwhile, e.g. by another command opening its own) is deleted."""
+        if self.placed is None:
+            return
+        doc = self.doc
+        copies, made, _problems = self.placed
+        self.placed = None
+        names = [o.Name for o in [m for m in made if m is not None] + list(copies.values())]
+        if getattr(doc, "HasPendingTransaction", False):
+            doc.abortTransaction()
+        for name in names:
+            try:
+                if doc.getObject(name) is not None:
+                    doc.removeObject(name)
+            except Exception as _fw_err:
+                _fw_log("asmcopy.py:drop placed", _fw_err)
+        self.count = max(0, self.count - 1)
+        try:
+            ac.solve(self.asm)
+        except Exception as _fw_err:
+            _fw_log("asmcopy.py:drop solve", _fw_err)
+        _refresh()
+
     def reject(self):
+        self._drop_placed()
         self._close()
         Gui.Control.closeDialog()
         return True

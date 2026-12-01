@@ -824,15 +824,43 @@ class MakePartPanel:
                  if self.list.item(i).checkState() == QtCore.Qt.Checked]
         constraint = "Project" if self.project.isChecked() else "On Block"
         Gui.Control.closeDialog()
-        for n in names:
-            c = make_part_from_block(self.asm, self.sketch, n, folder, constraint)
-            if c is not None:
-                self.made.append(c)
+        # every part made here is one Undo in the assembly (a task panel's OK is not a command, so
+        # nothing opened a transaction): the components, their ties and the in-document bodies
+        doc = self.asm.Document
+        doc.openTransaction("Make Part from Block")
+        try:
+            for n in names:
+                c = make_part_from_block(self.asm, self.sketch, n, folder, constraint)
+                if c is not None:
+                    self.made.append(c)
+            if any(c.LinkedObject is not None and c.LinkedObject.Document is doc for c in self.made):
+                _part_rows(doc)
+        except Exception:
+            doc.abortTransaction()
+            raise
+        doc.commitTransaction()
         return True
 
     def reject(self):
         Gui.Control.closeDialog()
         return True
+
+
+def _part_rows(doc):
+    """The tree rows a body brings (Material, Solid Bodies) made now, inside the Make Part step:
+    their observers would add them a moment later, outside it, and one Undo would leave them in
+    the assembly once the bodies are gone. Made already, the deferred ones find them and stop."""
+    try:
+        from . import material
+        if material.row(doc) is None:
+            material.make(doc)
+    except Exception as _fw_err:
+        _fw_log("asmtabs.py:material row", _fw_err)
+    try:
+        from . import multibody
+        multibody.sync(doc)
+    except Exception as _fw_err:
+        _fw_log("asmtabs.py:solid bodies", _fw_err)
 
 
 OPEN = []

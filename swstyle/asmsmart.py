@@ -200,8 +200,8 @@ def make_smart(asm, smart, comps, feats, auto_size=False, sizes=()):
     obj.AutoSize = bool(auto_size)
     obj.Sizes = [json.dumps({"config": c, "min": float(lo), "max": float(hi)}) for c, lo, hi in sizes or ()]
     doc.recompute()
-    if doc.FileName:
-        doc.save()
+    # not saved here: the part stays modified and is saved with the assembly (FreeCAD asks for the
+    # dependent files), as SolidWorks saves the referenced part; saving at once could not be undone
     return obj
 
 
@@ -432,8 +432,17 @@ class MakeSmartPanel(_Panel):
     def accept(self):
         if self.smart is None or not (self.comps or self.feats):
             return False
-        self.result = make_smart(self.asm, self.smart, self.comps, self.feats,
-                                 self.auto.isChecked(), self.sizes if self.auto.isChecked() else ())
+        # one undoable step in the document that changes: the smart component's own part
+        target = _target(self.smart)
+        doc = target.Document if target is not None else self.asm.Document
+        doc.openTransaction("Make Smart Component")
+        try:
+            self.result = make_smart(self.asm, self.smart, self.comps, self.feats,
+                                     self.auto.isChecked(), self.sizes if self.auto.isChecked() else ())
+        except Exception:
+            doc.abortTransaction()
+            raise
+        doc.commitTransaction()
         self._close()
         return True
 

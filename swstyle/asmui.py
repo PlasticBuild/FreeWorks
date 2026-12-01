@@ -2059,6 +2059,31 @@ def _patch_joint_edit():
 
 JOINT_MATES = {0: "Lock", 2: "Concentric", 3: "Concentric", 5: "Coincident", 6: "Parallel",
                7: "Perpendicular", 8: "Angle"}
+# FreeCAD's Slider (3) only slides: a Concentric with Lock rotation, as editable_mate reads one
+# (Cylindrical, 2, is the plain Concentric that also turns)
+JOINT_LOCKED = (3,)
+
+
+def _lock_rotation(panel):
+    """The Mate PM opened for a Slider: Lock rotation on, and kept on the Concentric the picks
+    make (the PM makes its first mate without reading the box, so it is put on right after)."""
+    box = getattr(panel, "lock_rotation", None)
+    if box is None:
+        return
+    box.setChecked(True)        # a Concentric already made from preselected picks is locked here
+    preview = panel._preview
+
+    def _preview(*args, **kwargs):
+        out = preview(*args, **kwargs)
+        joint = getattr(panel, "pending", None)
+        try:
+            if (joint is not None and box.isChecked() and ac.mate_type(joint) == "Concentric"
+                    and not getattr(joint, ac.LOCK_PROP, False)):
+                panel.choose("Concentric")      # change_mate with the box's Lock rotation
+        except Exception as _fw_err:
+            _fw_log("asmui.py:slider lock", _fw_err)
+        return out
+    panel._preview = _preview
 
 
 def _patch_joint_create():
@@ -2079,6 +2104,8 @@ def _patch_joint_create():
             Gui.Control.showDialog(panel)
             try:
                 panel.choose(JOINT_MATES[index])
+                if index in JOINT_LOCKED:
+                    _lock_rotation(panel)
             except Exception as _fw_err:
                 _fw_log("asmui.py:1548", _fw_err)
             return
