@@ -2048,7 +2048,7 @@ def _patch_joint_edit():
 
     def doubleClicked(self, vobj):
         joint = vobj.Object
-        if not getattr(joint, ac.MATE_PROP, ""):
+        if not editable_mate(joint):
             return original(self, vobj)
         return edit_mate(joint)
 
@@ -2099,6 +2099,17 @@ def _patch_joint_create():
         return isolate(self)
 
     task.updateIsolation = updateIsolation
+
+
+def editable_mate(joint):
+    """A joint the Mate PropertyManager edits: FreeWorks' own mates, and FreeCAD's joints made by its own
+    command or a script whose type it has a mate for (a Revolute is a Hinge, a Slider a Concentric with
+    Lock rotation); those got FreeCAD's joint panel, where a Hinge's limits are frame angles."""
+    if getattr(joint, ac.MATE_PROP, ""):
+        return True
+    if not (hasattr(joint, "JointType") and hasattr(joint, "Reference1")):
+        return False
+    return ac.mate_type(joint) in ac.STANDARD + ac.ADVANCED + ac.MECHANICAL
 
 
 def edit_mate(joint):

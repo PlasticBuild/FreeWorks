@@ -2874,22 +2874,30 @@ class MatePanel:
         col.addWidget(self.hinge_angle)
         self.hinge_angle_refs = []
         form = QtWidgets.QFormLayout()
+        self.hinge_form = form
         self.hinge_max, self.hinge_min = [], []
-        for label, name, value in (("Maximum:", "FW_HingeMax", 90.0), ("Minimum:", "FW_HingeMin", 0.0)):
+        # Angle: where the Hinge is now (between the Angle Selections, else FreeCAD's own angle); a typed
+        # value turns it there. Shown with Maximum and Minimum, as in SolidWorks
+        for label, name, value in (("Angle:", "FW_HingeAngleValue", 0.0), ("Maximum:", "FW_HingeMax", 90.0),
+                                   ("Minimum:", "FW_HingeMin", 0.0)):
             box = QtWidgets.QDoubleSpinBox()
             box.setObjectName(name)
             box.setRange(-360.0, 360.0)
             box.setDecimals(2)
             box.setSuffix("deg")
             box.setValue(value)
-            box.valueChanged.connect(self._hinge_limits_changed)
+            box.setKeyboardTracking(False)      # a typed value applies once entered, not per keystroke
+            box.valueChanged.connect(self._hinge_angle_changed if name == "FW_HingeAngleValue"
+                                     else self._hinge_limits_changed)
             form.addRow(label, box)
             box.setVisible(False)           # shown with Specify angle limits (not greyed)
             form.labelForField(box).setVisible(False)
             if name == "FW_HingeMax":
                 self.hinge_max = box
-            else:
+            elif name == "FW_HingeMin":
                 self.hinge_min = box
+            else:
+                self.hinge_now = box
         col.addLayout(form)
         lay.addWidget(self.hinge_box)
         self.hinge_box.hide()
@@ -2901,34 +2909,77 @@ class MatePanel:
             return None
         return (self.hinge_min.value(), self.hinge_max.value())
 
-    def _hinge_limits_changed(self, *args):
-        on = self.hinge_limits.isChecked()
-        for box in (self.hinge_max, self.hinge_min):
+    def _hinge_show(self, on):
+        """Specify angle limits shows (not greys) the Angle Selections, Angle, Maximum and Minimum."""
+        for box in (self.hinge_now, self.hinge_max, self.hinge_min):
             box.setVisible(on)
-            lab = None
-            for f in (box.parentWidget().findChildren(QtWidgets.QLabel) if box.parentWidget() is not None else []):
-                if f.buddy() is box:
-                    lab = f
+            lab = self.hinge_form.labelForField(box)
             if lab is not None:
                 lab.setVisible(on)
         self.hinge_angle_label.setVisible(on)
         self.hinge_angle.setVisible(on)
+
+    def _hinge_joint(self):
         joint = self.pending or self.editing
+        if joint is not None and ac.mate_type(joint) == "Hinge" and joint.JointType == "Revolute":
+            return joint
+        return None
+
+    def _hinge_now_show(self):
+        """The Angle field: where the Hinge is now (after a solve, a limit may have stopped it)."""
+        joint = self._hinge_joint()
+        if joint is None:
+            return
+        try:
+            now = ac.hinge_now(joint, self.hinge_angle_refs)
+        except Exception as _fw_err:
+            _fw_log("asmpm.py:_hinge_now_show", _fw_err)
+            return
+        self.hinge_now.blockSignals(True)
+        self.hinge_now.setValue(now)
+        self.hinge_now.blockSignals(False)
+
+    def _hinge_limits_changed(self, *args):
+        on = self.hinge_limits.isChecked()
+        self._hinge_show(on)
+        joint = self._hinge_joint()
         if on and 0 < len(self.hinge_angle_refs) < 2:
             return      # the limits are the angle between the Angle Selections: wait for the second face
-        if joint is not None and ac.mate_type(joint) == "Hinge" and joint.JointType == "Revolute":
+        if on and self.hinge_min.value() > self.hinge_max.value():
+            self._error_text("The Minimum angle is more than the Maximum.")
+            return      # not applied: the last good limits stay till the two agree
+        self._error(joint)
+        if joint is not None:
             ac.hinge_limits(joint, self._hinge_limit_values(), self.hinge_angle_refs or None)
-            if on and not self.hinge_angle_refs:
+            if on and not self.hinge_angle_refs and joint is self.pending:
                 return  # typed before the Angle Selections: nothing turns yet (the values are their angle)
             ac.solve(self.asm)
+            self._hinge_now_show()
+            self._error(joint)
+
+    def _hinge_angle_changed(self, value):
+        """Angle typed: the Hinge turns there about its axis (a limit stops it), the model moves now."""
+        joint = self._hinge_joint()
+        if joint is None:
+            return
+        if self.hinge_limits.isChecked() and 0 < len(self.hinge_angle_refs) < 2:
+            return      # its angle is between the Angle Selections: wait for the second face
+        ac.hinge_set_angle(self.asm, joint, value, self.hinge_angle_refs or None)
+        self._hinge_now_show()
+        self._error(joint)
 
     def _hinge_angle_pick(self, ref):
         ""
 
         comps = [r[0] for r in self.refs]
         g = ac.geometry(ac.element(*ref))
-        if ref[0] not in comps or g is None or g[0] != "plane" \
-                or any(c is ref[0] for c, _e in self.hinge_angle_refs) or len(self.hinge_angle_refs) >= 2:
+        if ref[0] not in comps or g is None or g[0] != "plane":
+            return
+        if len(self.hinge_angle_refs) >= 2:
+            # both there (an edited Hinge's): a new face starts the Angle Selections again
+            self.hinge_angle_refs = []
+            self.hinge_angle.clear()
+        if any(c is ref[0] for c, _e in self.hinge_angle_refs):
             return
         self.hinge_angle_refs.append(ref)
         kind = "".join(ch for ch in ref[1].split(".")[-1] if ch.isalpha()) or "Face"
@@ -2942,8 +2993,10 @@ class MatePanel:
         comps = [r[0] for r in self.refs]
         shape = ac.element(*ref)
         g = ac.geometry(shape)
-        if len(self.hinge_planes) == 2 and self.hinge_limits.isChecked():
-            self._hinge_angle_pick(ref)
+        if (len(self.hinge_planes) == 2 or self.editing is not None) and self.hinge_limits.isChecked():
+            self._hinge_angle_pick(ref)     # an edited Hinge keeps its Coincident faces: picks are Angle Selections
+            return
+        if self.editing is not None:
             return
         if ref[0] not in comps or g is None or g[0] != "plane" or any(c is ref[0] for c, _e in self.hinge_planes):
             return
@@ -2955,6 +3008,7 @@ class MatePanel:
             joint = self.pending or self.editing
             ac.make_hinge(self.asm, joint, self.hinge_planes, self._hinge_limit_values())
             self._show_kind()
+            self._hinge_now_show()
             self._error(joint)
 
     def _type_tab(self, index):
@@ -3486,6 +3540,7 @@ class MatePanel:
             return
         if root is None or not sub or (self.editing is not None and not getattr(self, "analysis_tab", False)
                                        and not (self.kind == "Universal Joint" and self.uj_define.isChecked())
+                                       and not (self.kind == "Hinge" and self.hinge_limits.isChecked())
                                        and self.kind != "Angle"):
             return
         ref = ac.reference(self.asm, root, sub)
@@ -3500,7 +3555,7 @@ class MatePanel:
         if self.kind == "Universal Joint" and self.uj_define.isChecked() and len(self.refs) == 2:
             self._ujoint_pick(ref)
             return
-        if self.kind == "Hinge" and len(self.refs) == 2 and self.pending is not None:
+        if self.kind == "Hinge" and len(self.refs) == 2 and (self.pending or self.editing) is not None:
             self._hinge_pick(ref)
             return
         if self.kind == "Width" and self.pending is None:
@@ -4600,25 +4655,28 @@ class MatePanel:
                 for w in (self.width_mode, self.width_value, self.width_flip):
                     w.blockSignals(False)
         if self.kind == "Hinge":
-            on = bool(getattr(joint, "EnableAngleMax", False))
-            for w, v in ((self.hinge_limits, on), (self.hinge_max, getattr(joint, "AngleMax", 90.0)),
-                         (self.hinge_min, getattr(joint, "AngleMin", 0.0))):
+            # the limits as they were typed (between the Angle Selections), not FreeCAD's frame angles
+            # they were put on: shown raw, any edit turned them a second time
+            limits = ac.hinge_limit_values(joint)
+            on = limits is not None
+            lo, hi = limits if on else (0.0, 90.0)
+            for w, v in ((self.hinge_limits, on), (self.hinge_max, hi), (self.hinge_min, lo)):
                 w.blockSignals(True)
                 if w is self.hinge_limits:
                     w.setChecked(v)
                 else:
-                    w.setValue(float(getattr(v, "Value", v)))
-                    w.setEnabled(on)
+                    w.setValue(float(v))
                 w.blockSignals(False)
             self.hinge_list.addItem("(Coincident faces of %s)" % joint.Label)
             self.hinge_angle_refs = ac.hinge_angle_refs(joint)
             self.hinge_angle.clear()
             for c, e in self.hinge_angle_refs:
                 self.hinge_angle.addItem("%s@%s" % (e, _pick_name(c.Label)))
-            self.hinge_angle_label.setVisible(on)
-            self.hinge_angle.setVisible(on)
+            self._hinge_show(on)     # the fields were hidden when the page was made
+            self._hinge_now_show()
         self.lock_rotation.blockSignals(True)
-        self.lock_rotation.setChecked(bool(getattr(joint, ac.LOCK_PROP, False)))
+        # FreeCAD's own Slider (no FreeWorks mate type) is a Concentric with Lock rotation
+        self.lock_rotation.setChecked(bool(getattr(joint, ac.LOCK_PROP, getattr(joint, "JointType", "") == "Slider")))
         self.lock_rotation.blockSignals(False)
         self._show_kind()
         self._error(joint)
@@ -4650,6 +4708,8 @@ class MatePanel:
 
     def accept(self):
         if self.editing is not None:
+            if self.kind == "Hinge" and self._hinge_joint() is not None:
+                ac.solve(self.asm)      # the model stops at the limits as OK'd, not only recomputes
             self.doc.recompute()
             self.doc.commitTransaction()
         else:

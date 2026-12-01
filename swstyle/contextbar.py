@@ -338,6 +338,15 @@ def _open(obj):
     except Exception as _fw_err:
         _fw_log("contextbar.py:refedit", _fw_err)
     try:
+        # FreeWorks' virtual mates (Limit Distance / Limit Angle, Slot, Path, Coupler, Cam) have no view
+        # provider of their own to take the double-click: they open in the Mate PropertyManager, as Edit Feature
+        from . import asmcore
+        if getattr(obj, asmcore.MATE_PROP, "") in asmcore.VIRTUAL and getattr(obj, asmcore.MATE_PROP) != "InPlace":
+            from . import asmui
+            return asmui.edit_mate(obj)
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: could not open %s: %s\n" % (obj.Label, error))
+    try:
         if hasattr(vobj, "doubleClicked") and vobj.doubleClicked():
             return True
     except Exception as error:

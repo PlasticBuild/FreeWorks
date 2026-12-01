@@ -2796,8 +2796,8 @@ def solve(asm, before=None):
     for joint in mates(asm):
         if getattr(joint, MATE_PROP, "") == "Distance Range":
             _range_clamp(asm, joint)    # a free range: a move past its end stops there
-        elif getattr(joint, MATE_PROP, "") == "Hinge":
-            _hinge_clamp(asm, joint)    # a Hinge turned past its limit stops there
+        elif _is_hinge(joint):
+            _hinge_clamp(asm, joint)    # a Hinge (or FreeCAD's own Revolute) turned past its limit stops there
         elif getattr(joint, TANGENT_FRAME, False) and getattr(joint, MATE_PROP, "") == "Tangent":
             _tangent_datum(joint)       # from where the round part is now: it stays free to roll
     sync_symmetric(asm)
@@ -2818,6 +2818,13 @@ def solve(asm, before=None):
         App.Console.PrintWarning("FreeCAD: assembly not solved: %s\n" % error)
         result = -1
     return _solved(asm, before, result)
+
+
+def _is_hinge(joint):
+    """A Hinge, or a Revolute made by FreeCAD's own command or a script (no FreeWorks mate type): its
+    limits are FreeWorks' to hold too (FreeCAD's solve leaves a Revolute past its limits where it is)."""
+    kind = getattr(joint, MATE_PROP, "")
+    return kind == "Hinge" or (not kind and getattr(joint, "JointType", "") == "Revolute")
 
 
 def _virtual_flexible(asm):
@@ -3641,7 +3648,7 @@ def range_clamp(asm):
     for joint in mates(asm):
         if getattr(joint, MATE_PROP, "") == "Distance Range":
             moved = _range_clamp(asm, joint) or moved
-        elif getattr(joint, MATE_PROP, "") == "Hinge":
+        elif _is_hinge(joint):
             moved = _hinge_clamp(asm, joint) or moved
     if moved:
         solve(asm)
@@ -3714,14 +3721,32 @@ def sync_limits(asm):
             if not hasattr(host, enable_min):
                 continue
             mine = [w for w in want if w[0] == kind]
+            own = _own_limits(host) if kind == "Angle Range" else None
+            if mine and kind == "Angle Range" and own is None:
+                # the joint's own angle limits (a Hinge's Specify angle limits) are kept aside: the Limit
+                # Angle adds to them, and they come back when it goes
+                if not hasattr(host, OWN_LIMITS_PROP):
+                    host.addProperty("App::PropertyStringList", OWN_LIMITS_PROP, "FreeCAD", "Own angle limits")
+                    host.setPropertyStatus(OWN_LIMITS_PROP, "Hidden")
+                on = bool(getattr(host, enable_min, False) and getattr(host, enable_max, False))
+                own = (on, float(getattr(host, lo)), float(getattr(host, hi)))
+                setattr(host, OWN_LIMITS_PROP, ["1" if on else "0", repr(min(own[1:])), repr(max(own[1:]))])
             if mine:
-                setattr(host, lo, max(w[2] for w in mine))
-                setattr(host, hi, min(w[3] for w in mine))
+                low, high = max(w[2] for w in mine), min(w[3] for w in mine)
+                if own is not None and own[0]:
+                    low, high = max(low, own[1]), min(high, own[2])
+                setattr(host, lo, low)
+                setattr(host, hi, high)
                 setattr(host, enable_min, True)
                 setattr(host, enable_max, True)
-            elif any(name.startswith(kind) for name in set_by):
-                setattr(host, enable_min, False)
-                setattr(host, enable_max, False)
+            elif any(name.startswith(kind) for name in set_by) or own is not None:
+                setattr(host, enable_min, bool(own and own[0]))
+                setattr(host, enable_max, bool(own and own[0]))
+                if own is not None:
+                    if own[0]:
+                        setattr(host, lo, own[1])
+                        setattr(host, hi, own[2])
+                    setattr(host, OWN_LIMITS_PROP, [])
         setattr(host, LIMITED_PROP, ["%s %s" % (k, n) for k, n, _a, _b in want])
 
 
@@ -4447,15 +4472,35 @@ def make_hinge(asm, joint, planes, limits=None):
 
 def set_limits(joint, limits):
     on = limits is not None
+    if on:
+        limits = sorted(float(v) for v in limits)      # FreeCAD's solver takes a Minimum above the Maximum as no range
+    own = _own_limits(joint)
+    if own is not None:
+        # a Limit Angle mate holds this joint's limits now (sync_limits): the Hinge's own go where they are
+        # kept for it, and sync_limits puts the two together at the next solve
+        setattr(joint, OWN_LIMITS_PROP, ["1", repr(limits[0]), repr(limits[1])] if on else ["0", "0", "0"])
     for prop in ("EnableAngleMin", "EnableAngleMax"):
         if hasattr(joint, prop):
             setattr(joint, prop, on)
     if on:
-        joint.AngleMin = float(limits[0])
-        joint.AngleMax = float(limits[1])
+        joint.AngleMin = limits[0]
+        joint.AngleMax = limits[1]
+
+
+OWN_LIMITS_PROP = "FwOwnLimits"       # a Hinge limited by a Limit Angle mate: its own limits ("on", min, max)
+
+
+def _own_limits(joint):
+    """The joint's own angle limits kept aside while a Limit Angle mate sets them: (on, min, max), else None."""
+    data = list(getattr(joint, OWN_LIMITS_PROP, []) or [])
+    if len(data) < 3:
+        return None
+    return (data[0] == "1", float(data[1]), float(data[2]))
 
 
 HINGE_ANGLE_PROP = "FwHingeAngle"     # Hinge: the Angle Selections ("component element" twice)
+HINGE_LIMITS_PROP = "FwHingeLimits"   # Hinge: the limits as typed (min, max between the Angle Selections)
+#                                       and the frame angles they were put on (min, max)
 
 
 def hinge_angle_refs(joint):
@@ -4493,6 +4538,7 @@ def hinge_limits(joint, limits, angle_refs=None):
     setattr(joint, HINGE_ANGLE_PROP, ["%s %s" % (c.Name, e) for c, e in refs])
     if limits is None or not refs:
         set_limits(joint, limits)
+        _keep_typed_limits(joint, None)
         return
     raw = hinge_angle(joint, refs)
     sign = -1.0 if raw < 0 else 1.0
@@ -4500,11 +4546,124 @@ def hinge_limits(joint, limits, angle_refs=None):
     own = _host_value("Angle Range", joint)
     ends = sorted(own + sign * (float(v) - now) for v in limits)
     set_limits(joint, (ends[0], ends[1]))
+    _keep_typed_limits(joint, (sorted(float(v) for v in limits), ends))
+
+
+def _keep_typed_limits(joint, data):
+    """The Hinge's limits as typed, with the frame angles they became. Read back (hinge_limit_values)
+    while the frame angles are still those: turning them back from FreeCAD's angle would go wrong
+    where the faces' angle passes 0 or 180 (its sense flips) or the frame angle wraps."""
+    if data is None:
+        if getattr(joint, HINGE_LIMITS_PROP, None):
+            setattr(joint, HINGE_LIMITS_PROP, [])
+        return
+    if not hasattr(joint, HINGE_LIMITS_PROP):
+        joint.addProperty("App::PropertyStringList", HINGE_LIMITS_PROP, "FreeCAD", "Hinge: limits as typed")
+        joint.setPropertyStatus(HINGE_LIMITS_PROP, "Hidden")
+    setattr(joint, HINGE_LIMITS_PROP, [repr(v) for v in list(data[0]) + list(data[1])])
+
+
+def _frame_limits(joint):
+    """(on, min, max) of the joint's own angle limits (the Hinge's own when a Limit Angle sets them)."""
+    own = _own_limits(joint)
+    if own is not None:
+        return own
+    on = bool(getattr(joint, "EnableAngleMin", False) and getattr(joint, "EnableAngleMax", False))
+    try:
+        lo, hi = float(joint.AngleMin), float(joint.AngleMax)
+    except Exception:
+        return (False, 0.0, 0.0)
+    return (on, min(lo, hi), max(lo, hi))
+
+
+def hinge_limit_values(joint):
+    """Specify angle limits as the Hinge PropertyManager shows them: (min, max) in degrees, between
+    the Angle Selections when there are some, else FreeCAD's own angle; None when off."""
+    on, lo, hi = _frame_limits(joint)
+    if not on:
+        return None
+    refs = hinge_angle_refs(joint)
+    if not refs:
+        return (lo, hi)
+    data = [float(v) for v in (getattr(joint, HINGE_LIMITS_PROP, []) or [])]
+    if len(data) == 4 and abs(data[2] - lo) < 1e-6 and abs(data[3] - hi) < 1e-6:
+        return (data[0], data[1])
+    # set elsewhere (the property editor, an older file): from the frame angles, as hinge_limits put them
+    raw = hinge_angle(joint, refs)
+    sign = -1.0 if raw < 0 else 1.0
+    own = _host_value("Angle Range", joint)
+    ends = sorted(abs(raw) + sign * (v - own) for v in (lo, hi))
+    return (ends[0], ends[1])
+
+
+def hinge_now(joint, angle_refs=None):
+    """The Hinge's angle now, in degrees: between the Angle Selections (0 to 180), else FreeCAD's own."""
+    refs = list(angle_refs or []) or hinge_angle_refs(joint)
+    if len(refs) == 2 and {c for c, _e in refs} == {joint.Reference1[0], joint.Reference2[0]}:
+        return abs(hinge_angle(joint, refs))
+    own = _host_value("Angle Range", joint)
+    on, lo, hi = _frame_limits(joint)
+    for x in (own, own + 360.0, own - 360.0):
+        if on and lo - 1e-9 <= x <= hi + 1e-9:
+            return x        # FreeCAD's angle is -180 to 180: limits past 180 show it as they count it
+    return own
+
+
+def _hinge_turn(asm, joint, turn, carry=False):
+    """Turn the Hinge by turn degrees about its axis: its second component, or its first when the second
+    is grounded (or locked to what is). carry: what is mated to the turned one turns with it, so the
+    solve after a large turn does not pull it back to them. False when neither side can turn."""
+    f1 = joint.Reference1[0].Placement.multiply(joint.Placement1)
+    z = f1.Rotation.multVec(V(0, 0, 1))
+    held = set()
+    for g in grounded(asm):
+        held |= _rigid_set(asm, g)
+    comp, other = joint.Reference2[0], joint.Reference1[0]
+    if comp in held:
+        comp, other, turn = other, comp, -turn
+    if comp in held:
+        return False
+    move = App.Placement(V(), App.Rotation(z, turn), f1.Base)
+    for c in (_carried(asm, comp, other) if carry else [comp]):
+        if c is comp or c not in held:
+            c.Placement = move.multiply(c.Placement)
+    return True
+
+
+def hinge_set_angle(asm, joint, angle, angle_refs=None):
+    """The Hinge's Angle typed in its PropertyManager: the free side turns there about the hinge axis
+    and the assembly solves (a Hinge with limits stops at the nearer one). angle as hinge_now gives it."""
+    refs = list(angle_refs or []) or hinge_angle_refs(joint)
+    own = _host_value("Angle Range", joint)
+    if len(refs) == 2 and {c for c, _e in refs} == {joint.Reference1[0], joint.Reference2[0]}:
+        raw = hinge_angle(joint, refs)
+        now = abs(raw)
+        # the faces' angle has no sense of its own: at 0 or 180 either way opens it, so take the way that
+        # stays inside the limits (the other way is the clamp's)
+        signs = [-1.0] if raw < -1e-9 else [1.0]
+        if now < 1e-9 or now > 180.0 - 1e-9:
+            signs = [1.0, -1.0]
+        turns = [s * (float(angle) - now) for s in signs]
+        on, lo, hi = _frame_limits(joint)
+        inside = [t for t in turns if not on or any(lo - 1e-9 <= own + t + k <= hi + 1e-9 for k in (0, 360, -360))]
+        turn = (inside or turns)[0]
+    else:
+        turn = (float(angle) - own + 180.0) % 360.0 - 180.0
+    if abs(turn) < 1e-12:
+        return solve(asm)
+    before = _save_placements(asm)
+    if not _hinge_turn(asm, joint, turn, carry=True):
+        return False
+    return solve(asm, before)
 
 
 def _hinge_holds(joint, tol=1e-3):
     """One axis for the two circular edges (the faces' coincidence is FreeCAD's Revolute's own),
     and the angle inside its limits when they are on."""
+    if getattr(joint, MATE_PROP, "") != "Hinge":
+        # FreeCAD's own Revolute: its references can be faces or points, not the two circular edges a
+        # Hinge is made on, and only its frames say whether it holds
+        return _frames_meet(joint, tol) and _hinge_off_by(joint) < 0.05
     try:
         a = geometry(element(joint.Reference1[0], joint.Reference1[1][0]))
         b = geometry(element(joint.Reference2[0], joint.Reference2[1][0]))
@@ -4573,16 +4732,7 @@ def _hinge_clamp(asm, joint):
     wrap = lambda x: (x + 180.0) % 360.0 - 180.0
     to_lo, to_hi = wrap(lo - own), wrap(hi - own)
     turn = to_lo if abs(to_lo) <= abs(to_hi) else to_hi
-    f1 = joint.Reference1[0].Placement.multiply(joint.Placement1)
-    z = f1.Rotation.multVec(V(0, 0, 1))
-    fixed = set(grounded(asm))
-    comp = joint.Reference2[0]
-    if comp in fixed:
-        comp, turn = joint.Reference1[0], -turn
-    if comp in fixed:
-        return False
-    comp.Placement = App.Placement(V(), App.Rotation(z, turn), f1.Base).multiply(comp.Placement)
-    return True
+    return _hinge_turn(asm, joint, turn)
 
 
 # ----------------------------------------------------------------------------- defined or not
