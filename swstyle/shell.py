@@ -1880,6 +1880,11 @@ class Shell(QtCore.QObject):
             self.frame.enable()
         self.topbar.qat.set_frameless_controls(self.frame.active)
         self.topbar.qat.update_maximize_icon()
+        try:
+            from . import centrewin         # every new window opens in the middle of the screen
+            centrewin.install()
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: windows not centred: %s\n" % error)
 
         for owner, name, slot in ((mw, "workbenchActivated", self._workbench_changed),
                                   (mw, "mainWindowClosed", self._closing)):
