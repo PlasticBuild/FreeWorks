@@ -20,6 +20,7 @@ _NAMES = {}             # name -> (types, handler)
 _FAILED = set()
 _CONSUMED = set()       # (name, QEvent.Type) logged once when a handler eats an event
 _filter = None
+ONLY = [None]           # a set of handler names while the view is manipulated (manipulate.py), else None
 
 
 class _Dispatcher(QtCore.QObject):
@@ -31,7 +32,10 @@ class _Dispatcher(QtCore.QObject):
         handlers = _BY_TYPE.get(event.type())
         if not handlers:
             return False
+        only = ONLY[0]
         for name, handler in list(handlers):
+            if only is not None and name not in only:
+                continue        # the view is being turned, panned or zoomed: only these run (manipulate.py)
             try:
                 if handler(obj, event):
                     key = (name, event.type())

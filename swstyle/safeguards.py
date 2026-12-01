@@ -211,6 +211,58 @@ def _single_shot(*args, **kwargs):
     return _orig_single(*args, **kwargs)
 
 
+# manipulate.py: the add-on's event filters as installed (target, filter), in order, and its repeating timers, so
+# that it can take them all out while the view is turned, panned or zoomed and put them back as they were
+FILTERS = []
+TIMERS = {}             # id -> QTimer started from the add-on's code (not single-shot)
+_orig_timer_start = None
+
+
+def _record(target, filter_obj):
+    try:
+        if _ours(type(filter_obj)):
+            FILTERS.append((target, filter_obj))
+    except Exception as _fw_err:
+        _fw_log("safeguards.py:record", _fw_err)
+
+
+def _forget(target, filter_obj):
+    FILTERS[:] = [(t, f) for t, f in FILTERS if not (t is target and f is filter_obj)]
+
+
+def prune():
+    """Drops the entries whose target or filter is gone."""
+    if _shiboken is None:
+        return
+    FILTERS[:] = [(t, f) for t, f in FILTERS if _shiboken.isValid(t) and _shiboken.isValid(f)]
+    for key, timer in list(TIMERS.items()):
+        if not _shiboken.isValid(timer):
+            TIMERS.pop(key, None)
+
+
+def raw_install(target, filter_obj):
+    """Qt's installEventFilter, without the guard's bookkeeping (manipulate.py puts filters back with it)."""
+    return (_orig_install or QtCore.QObject.installEventFilter)(target, filter_obj)
+
+
+def raw_remove(target, filter_obj):
+    return (_orig_remove or QtCore.QObject.removeEventFilter)(target, filter_obj)
+
+
+def _timer_start(self, *args):
+    try:
+        if (sys._getframe(1).f_globals.get("__name__", "") or "").split(".")[0] in PACKAGES and \
+                not self.isSingleShot():
+            TIMERS[id(self)] = self
+    except Exception as _fw_err:
+        _fw_log("safeguards.py:timer", _fw_err)
+    return _orig_timer_start(self, *args)
+
+
+def raw_timer_start(timer, *args):
+    return (_orig_timer_start or QtCore.QTimer.start)(timer, *args)
+
+
 def _install_event_filter(self, filter_obj, *args):
     try:
         cls = type(filter_obj)
@@ -228,7 +280,11 @@ def _install_event_filter(self, filter_obj, *args):
             return None
     except Exception as _fw_err:
         _fw_log("safeguards.py:hold", _fw_err)
-    return _orig_install(self, filter_obj, *args)
+    result = _orig_install(self, filter_obj, *args)
+    if not args:
+        _forget(self, filter_obj)           # installed again: moves to the end, as in Qt
+        _record(self, filter_obj)
+    return result
 
 
 # extapps/64: the add-on's application-wide filters asked for during start-up, installed by release() once the main
@@ -244,6 +300,7 @@ def _remove_event_filter(self, filter_obj, *args):
             return None
     except Exception as _fw_err:
         _fw_log("safeguards.py:hold-remove", _fw_err)
+    _forget(self, filter_obj)
     return _orig_remove(self, filter_obj, *args)
 
 
@@ -259,6 +316,7 @@ def release():
         try:
             if _shiboken is None or _shiboken.isValid(f):
                 _orig_install(app, f)
+                _record(app, f)
                 n += 1
         except Exception as _fw_err:
             _fw_log("safeguards.py:release", _fw_err)
@@ -287,6 +345,14 @@ def install():
         except (TypeError, AttributeError) as error:
             _orig_install = None
             App.Console.PrintLog("FreeCAD: event filter guard (install hook): %s\n" % error)
+    global _orig_timer_start
+    if _orig_timer_start is None:
+        try:
+            _orig_timer_start = QtCore.QTimer.start
+            QtCore.QTimer.start = _timer_start
+        except (TypeError, AttributeError) as error:
+            _orig_timer_start = None
+            App.Console.PrintLog("FreeCAD: timer registry: %s\n" % error)
     if _orig_single is None:
         try:
             _orig_single = QtCore.QTimer.singleShot

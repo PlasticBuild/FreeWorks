@@ -1213,6 +1213,11 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: settings not applied at start: %s\n" % error)
     mw = Gui.getMainWindow()
+    try:
+        from . import manipulate        # the add-on steps aside while the view is turned, panned or zoomed
+        manipulate.install()
+    except Exception as _fw_err:
+        _fw_log("startup.py:manipulate", _fw_err)
     if params.GetBool("Frameless", True) and mw is not None and not mw.isVisible():
         mw.setWindowFlag(Qt.FramelessWindowHint, True)
     try:
