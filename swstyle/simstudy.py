@@ -375,6 +375,8 @@ class PropsPanel:
         self.form.setWindowTitle("Study Properties")
         lay = QtWidgets.QFormLayout(self.form)
         self.edits = {}
+        self.kinds = {}         # property -> its type, which says how the field's text is turned into a value
+        self.shown = {}         # property -> the text the field opened with
         solver = self.solver
         for name, label in PROPS.get(self.kind, ()):
             if solver is None or name not in solver.PropertiesList:
@@ -394,11 +396,30 @@ class PropsPanel:
                 w.setValue(int(cur))
             else:
                 w = QtWidgets.QLineEdit(str(getattr(cur, "UserString", cur)))
+                self.shown[name] = w.text()
             self.edits[name] = w
+            self.kinds[name] = kind
             lay.addRow(label, w)
         if not self.edits:
             lay.addRow(QtWidgets.QLabel("This type of study has no options to set."))
+        # a value that cannot be set is said here, and the page stays open (it used to be a console warning only)
+        self.message = QtWidgets.QLabel("")
+        self.message.setObjectName("SWSimStudyPropsMessage")
+        self.message.setWordWrap(True)
+        self.message.hide()
+        lay.addRow(self.message)
         self.form.setProperty("swPrompt", "Set the study's options, then click OK")
+
+    def _value(self, name, text):
+        """A text field's value for property name, by the property's type. A quantity (Frequency, Time...) takes
+        the text itself, so units and the locale's decimal comma are read by FreeCAD; a plain float or integer
+        property does not take a str at all."""
+        kind = self.kinds.get(name, "")
+        if kind.startswith("App::PropertyFloat"):
+            return float(text.replace(",", "."))
+        if kind.startswith("App::PropertyInteger"):
+            return int(float(text.replace(",", ".")))
+        return text
 
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
@@ -406,6 +427,7 @@ class PropsPanel:
     def accept(self):
         doc = self.analysis.Document
         doc.openTransaction("Study Properties")
+        failed = []
         try:
             for name, w in self.edits.items():
                 if isinstance(w, QtWidgets.QComboBox):
@@ -415,15 +437,31 @@ class PropsPanel:
                 elif isinstance(w, QtWidgets.QSpinBox):
                     value = w.value()
                 else:
-                    value = w.text().strip()
+                    text = w.text().strip()
+                    # untouched: the shown text is rounded (UserString, "1,23 MHz"), and writing it back would
+                    # change the value on an OK that changed nothing
+                    if text == self.shown.get(name):
+                        continue
+                    value = text
                 try:
+                    if isinstance(value, str):
+                        value = self._value(name, value)
                     setattr(self.solver, name, value)
                 except Exception as error:
                     App.Console.PrintWarning("FreeCAD study: %s not set (%s)\n" % (name, error))
-            doc.commitTransaction()
+                    failed.append((name, error))
         except Exception:
             doc.abortTransaction()
             raise
+        if failed:
+            # all or nothing, as one OK: nothing is kept, the page stays open and says which value was refused
+            doc.abortTransaction()
+            labels = dict(PROPS.get(self.kind, ()))
+            self.message.setText("Not set: " + "; ".join("%s (%s)" % (labels.get(n, n), e) for n, e in failed))
+            self.message.show()
+            _say("Study Properties: " + self.message.text())
+            return False
+        doc.commitTransaction()
         doc.recompute()
         Gui.Control.closeDialog()
         return True

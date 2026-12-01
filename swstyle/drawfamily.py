@@ -398,8 +398,18 @@ class FamilyTablePanel(D._Panel):
             self._picks_were = None
 
     def accept(self):
+        # a failed OK keeps the page open (D._Panel.accept): it keeps its dimension picks and sheet-pick lock then,
+        # and a table that OK made and took out again is made again by the next OK
+        if D._Panel.accept(self) is False:
+            try:
+                gone = self.table is not None and self.doc.getObject(self.table.Name) is None
+            except Exception:
+                gone = True                 # the wrapper of a removed object
+            if gone:
+                self.table = None
+            return False
         self._stop()
-        return D._Panel.accept(self)
+        return True
 
     def reject(self):
         self._stop()

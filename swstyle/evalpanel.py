@@ -334,6 +334,38 @@ def _is_body(obj, sub):
         return bool(getattr(getattr(obj, "Shape", None), "Solids", None))
 
 
+def _is_face_or_body(obj, sub):
+    """A face of a solid, or a whole body (Thickness Analysis' Faces or Bodies box). An edge or vertex pick is
+    refused, so it does not stand for its whole body."""
+    return (not sub or sub.startswith("Face")) and _is_body(obj, sub)
+
+
+def _top_body(obj):
+    """The object a pick stands for in the analysis: the body round a feature, else the object itself (as
+    evalpm._thickness_targets and evaluate.visible_bodies take them)."""
+    body = obj.getParentGeoFeatureGroup() if hasattr(obj, "getParentGeoFeatureGroup") else None
+    return body if body is not None and body.isDerivedFrom("PartDesign::Body") else obj
+
+
+def _face_index(top, obj, sub):
+    """The index in top.Shape.Faces of face sub of obj (obj may be a feature inside body top), or None."""
+    try:
+        n = int(sub[4:]) - 1
+    except ValueError:
+        return None
+    if obj is top or obj is getattr(top, "Tip", None):
+        return n if 0 <= n < len(top.Shape.Faces) else None      # a body's shape is its tip's: same face order
+    try:
+        face = obj.Shape.getElement(sub)
+    except Exception:
+        return None
+    for i, g in enumerate(top.Shape.Faces):
+        if g.isSame(face) or (abs(g.Area - face.Area) < 1e-9 * max(1.0, face.Area) and
+                              (g.CenterOfMass - face.CenterOfMass).Length < 1e-6):
+            return i
+    return None
+
+
 def _is_plane(obj, sub):
     try:
         if sub.startswith("Face"):
@@ -518,7 +550,8 @@ class ThicknessPanel(EvalPanel):
     NAME = "SWStyle_ThicknessAnalysis"
     TITLE = "Thickness Analysis"
     ICON = "I3DVIEW_THICKNESS_ANALYSIS"
-    BOXES = (("bodies", "Faces or Bodies", "The bodies to analyze (none: every visible body)", _is_body),)
+    BOXES = (("bodies", "Faces or Bodies", "The faces or bodies to analyze (none: every visible body)",
+              _is_face_or_body),)
 
     def single(self, key):
         return False
@@ -528,6 +561,13 @@ class ThicknessPanel(EvalPanel):
         win = self.win
         _hide_all(win.layout_)
         win.recalc.setObjectName(PREFIX + "ThicknessCalculate")
+        # Calculate runs the page's compute (the picked faces or bodies), not the window's own, which reads the
+        # selection the page has already cleared and so measured every visible body
+        try:
+            win.recalc.clicked.disconnect()
+        except (RuntimeError, TypeError) as _fw_err:
+            _fw_log("evalpanel.py:thickness recalc", _fw_err)
+        win.recalc.clicked.connect(lambda *_: self.refresh())
         win.limit.setObjectName(PREFIX + "ThicknessLimit")
         self.resolution = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self.resolution.setObjectName(PREFIX + "ThicknessResolution")
@@ -555,11 +595,63 @@ class ThicknessPanel(EvalPanel):
             w.setVisible(thick)
 
     def compute(self):
+        only = self._picked_faces()
+        if only:
+            return self._compute_faces(only)
         if self.picks["bodies"]:
             self.select_picks("bodies")
         else:
             Gui.Selection.clearSelection()      # no pick: every visible body
         self.win.refresh()
+        Gui.Selection.clearSelection()
+
+    def _picked_faces(self):
+        """{body: set of face indices, or None for the whole body} when any pick is a face, else {} (the
+        window then analyzes the picked bodies, or every visible one, as before)."""
+        out, any_face = {}, False
+        for obj, sub in self.picks["bodies"]:
+            top = _top_body(obj)
+            if not sub:
+                out[top] = None                 # the whole body picked: all its faces
+                continue
+            i = _face_index(top, obj, sub)
+            if i is None:
+                continue
+            any_face = True
+            if top not in out:
+                out[top] = set()
+            if out[top] is not None:
+                out[top].add(i)
+        return out if any_face else {}
+
+    def _compute_faces(self, only):
+        """As the window's compute, but a body picked by its faces is measured on those faces only: the other
+        faces get no thickness (gray, outside the range) and no area in the shares and color ranges."""
+        from . import evalpm, thickness
+        win = self.win
+        old = thickness.SAMPLES
+        thickness.SAMPLES = evalpm.RESOLUTION[win.resolution.currentText()]
+        corners = win.corners.isChecked()
+        try:
+            win.walls = {}
+            for top, faces in only.items():
+                shape = top.Shape
+                solids = shape.Solids or [shape]
+                zero = evalpm._concave_faces(shape) if corners else set()
+                rows = []
+                for i, f in enumerate(shape.Faces):
+                    if faces is not None and i not in faces:
+                        rows.append((i, None, 0.0))
+                        continue
+                    solid = next((s for s in solids if any(f.isSame(g) for g in s.Faces)), solids[0])
+                    t = 0.0 if i in zero else thickness.face_thickness(solid, f, corners)
+                    rows.append((i, t, f.Area))
+                win.walls[top.Name] = (top, rows)
+            win._paint()
+        except Exception as error:
+            win.summary.setText("Could not compute: %s" % error)
+        finally:
+            thickness.SAMPLES = old
         Gui.Selection.clearSelection()
 
 

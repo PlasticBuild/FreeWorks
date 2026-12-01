@@ -2130,23 +2130,44 @@ class _Panel:
         pass
 
     def accept(self):
+        # OK is one undoable step only when all of it worked. A finish() (or the Format font / Layer step) that
+        # raised used to print a warning and commit the half-made view anyway; now what OK added is taken out
+        # again, the error shows in the Message box and the page stays open in its transaction: the user fixes the
+        # input and presses OK again, or Cancel undoes everything the page did.
+        before = set(o.Name for o in self.doc.Objects)
+        made_before = list(self.made)
         try:
             self.finish()
-        except Exception as error:
-            App.Console.PrintWarning("FreeCAD: %s: %s\n" % (self.TITLE, error))
-        try:
             _apply_format_font(self)
-        except Exception as error:
-            App.Console.PrintWarning("FreeCAD: %s font: %s\n" % (self.TITLE, error))
-        try:
             self._finish_layers()
         except Exception as error:
-            App.Console.PrintWarning("FreeCAD: %s layer: %s\n" % (self.TITLE, error))
+            App.Console.PrintWarning("FreeCAD: %s: %s\n" % (self.TITLE, error))
+            self._drop_new(before)
+            alive = set(o.Name for o in self.doc.Objects)
+            self.made[:] = [o for o in made_before if getattr(o, "Name", None) in alive]
+            self.say("%s could not be completed: %s" % (self.TITLE, error))
+            return False
         self.clicks.stop()
         self.doc.commitTransaction()
         self.doc.recompute()
         Gui.Control.closeDialog()
         return True
+
+    def _drop_new(self, before):
+        """The objects added since the names in before were taken, removed (newest first, so an annotation goes
+        before the view it hangs on): what a failed OK left half-made. Changes to older objects stay in the open
+        transaction, which Cancel undoes."""
+        for name in reversed([o.Name for o in self.doc.Objects if o.Name not in before]):
+            if self.doc.getObject(name) is None:
+                continue                    # already gone with an object removed before it
+            try:
+                self.doc.removeObject(name)
+            except Exception as _fw_err:
+                _fw_log("drawings.py:_Panel drop new", _fw_err)
+        try:
+            self.doc.recompute()
+        except Exception as _fw_err:
+            _fw_log("drawings.py:_Panel drop new recompute", _fw_err)
 
     def reject(self):
         self.clicks.stop()
@@ -2443,19 +2464,17 @@ class ModelViewPanel(_SourcePick, _Panel):
         lay.addWidget(self.preview)
         lay.addWidget(self.preview_pic)
         self.lay.addWidget(box)
-        box, lay = _group("Import options", self.page2)
-        self.import_annotations = QtWidgets.QCheckBox("Import annotations", box)
-        self.import_annotations.setObjectName("SWDrawImportAnnotations")
-        self.design_annotations = QtWidgets.QCheckBox("Design annotations", box)
-        self.design_annotations.setObjectName("SWDrawDesignAnnotations")
+        # the same Import options as Projected/Auxiliary View (Design, MBD dimension, hidden features), so dress()
+        # hands them to run_import, which keeps them on the view for its Drawing View PM
+        box = _import_group(self, "Import options", "SWDraw")
+        self.annotation_views.hide()        # no parent view to take annotations from: a new base view
+        for w in box.findChildren(QtWidgets.QLabel):
+            if w.text() == "Annotation view(s):":
+                w.hide()
+        # Model View's defaults: Design annotations under Import, items from hidden features included (what its
+        # import always did before these options were offered)
         self.design_annotations.setChecked(True)
-        # live, never greyed: turning Design annotations on turns Import annotations on
-        self.design_annotations.clicked.connect(
-            lambda *_: self.design_annotations.isChecked() and not self.import_annotations.isChecked() and
-            self.import_annotations.setChecked(True))
-        lay.addWidget(self.import_annotations)
-        lay.addWidget(self.design_annotations)
-        self.lay.addWidget(box)
+        self.include_hidden.setChecked(True)
         box, lay = _group("Options", self.page2)
         self.projected = QtWidgets.QCheckBox("Auto-start projected view", box)
         self.projected.setObjectName("SWDrawAutoProjected")
@@ -2630,9 +2649,9 @@ class ModelViewPanel(_SourcePick, _Panel):
                 DV.set_mirror(v, how)
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: Mirror view: %s\n" % error)
-        if self.import_annotations.isChecked() and self.design_annotations.isChecked():
+        if self.import_annotations.isChecked():
             self.doc.recompute()
-            import_annotations_later(self.page, v)
+        run_import(self, v)
 
     MULTI_PLACES = {"Front": (0, 0), "Top": (0, 1), "Bottom": (0, -1), "Right": (1, 0), "Left": (-1, 0),
                     "Back": (2, 0), "Isometric": (1, 1), "Trimetric": (2, 1), "Dimetric": (-1, 1)}
@@ -3076,7 +3095,9 @@ class ProjectedViewPanel(_Panel):
     def reject(self):
         if getattr(self, "keep_placing", False) and self.made:
 
-            return self.accept()
+            # (an OK that fails would keep the page open, and Esc must still close it: then it cancels)
+            if self.accept() is not False:
+                return True
         return _Panel.reject(self)
 
 
@@ -3276,9 +3297,9 @@ def end_open_pm():
     panel = SHOWN[0]
     SHOWN[:] = []
     try:
-        if getattr(panel, "made", None):
-            panel.accept()
-        else:
+        # an OK that fails keeps its page open (_Panel.accept), but here the page has to go: then it ends as Cancel,
+        # never left open with its transaction while the next PM takes the task panel
+        if not getattr(panel, "made", None) or panel.accept() is False:
             panel.reject()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: ending the open PropertyManager: %s\n" % error)
