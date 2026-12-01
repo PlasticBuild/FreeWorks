@@ -34,6 +34,12 @@ PROP = "SWAppearanceImage"
 KEYED = "SWAppearanceImages"     # a face's or a feature's own image/mapping/finish: key (appearance.key_of) -> json
 MAPPINGS = ("Automatic", "Projection", "Spherical", "Cylindrical", "Surface")
 DIRECTIONS = ("XY", "YZ", "ZX")
+# The projection of a material's library texture (mattex): along the isometric direction (1, 1, 1), so the three
+# faces of a box all get the image (a projection along an axis draws streaks on the faces parallel to it). Not
+# one of the Appearance page's DIRECTIONS: the user picks the axis planes there.
+ISO = "ISO"
+_AXES = {"XY": ((1, 0, 0), (0, 1, 0)), "YZ": ((0, 1, 0), (0, 0, 1)), "ZX": ((0, 0, 1), (1, 0, 0)),
+         ISO: ((0.70710678, -0.70710678, 0.0), (-0.40824829, -0.40824829, 0.81649658))}
 FINISHES = ("None", "Bumps", "Knurl", "Sandblast", "Rough", "Brushed", "Cast")
 DEFAULTS = {"image": "", "mapping": "Automatic", "direction": "XY", "width": "100", "height": "100",
             "angle": "0", "mirror_h": "0", "mirror_v": "0", "finish": "None", "finish_scale": "100", "bump": "",
@@ -100,7 +106,14 @@ def material_settings(body):
         return None
     path = _material_png(props)
     if not path:
-        return None
+        # no picture on the card (none of FreeCAD's bundled cards has one): the material's texture from the
+        # add-on's CC0 set, if its material has one
+        try:
+            from . import mattex
+            return mattex.settings(body)
+        except Exception as _fw_err:
+            _fw_log("appeartex.py:library texture", _fw_err)
+            return None
     s = dict(DEFAULTS, image=path)
     try:
         scaling = float(props.get("TextureScaling") or 0.0)
@@ -299,8 +312,7 @@ def _coordinate_node(s, obj):
         a = math.radians(float(s["angle"]))
     except ValueError:
         w, h, a = 100.0, 100.0, 0.0
-    axes = {"XY": ((1, 0, 0), (0, 1, 0)), "YZ": ((0, 1, 0), (0, 0, 1)), "ZX": ((0, 0, 1), (1, 0, 0))}[s["direction"]]
-    u, v = axes
+    u, v = _AXES.get(s["direction"], _AXES["XY"])
     ca, sa = math.cos(a), math.sin(a)
     su = tuple(ca * ui - sa * vi for ui, vi in zip(u, v))
     tv = tuple(sa * ui + ca * vi for ui, vi in zip(u, v))
@@ -348,6 +360,18 @@ def _shift(node, s, obj):
     node.translation.setValue(coin.SbVec2f(-dh / w, -dv / h))
 
 
+def _tile(node, s):
+    """A library texture (mattex): its plane coordinates are in mm, the texture transform makes one repeat of
+    the image its real-world tile size (the relief shader reads the same transform, gl_TextureMatrix[0])."""
+    from pivy import coin
+    try:
+        tile = float(s.get("tile") or 0.0)
+    except ValueError:
+        return
+    if tile > 0:
+        node.scaleFactor.setValue(coin.SbVec2f(1.0 / tile, 1.0 / tile))
+
+
 def remove(body):
     """Takes the drawn image off the body: off its last feature, and off a feature that was last before (a feature
     added at the end of the body becomes the tip; the one before kept the texture)."""
@@ -357,6 +381,14 @@ def remove(body):
     names = {tip.Name}
     if body.TypeId == "PartDesign::Body":
         names |= {o.Name for o in body.Group}
+    try:
+        from . import relief
+        for name in names:
+            o = tip.Document.getObject(name)
+            if o is not None:
+                relief.remove(o)
+    except Exception as _fw_err:
+        _fw_log("appeartex.py:relief-off", _fw_err)
     for key in [k for k in _nodes if k[0] == tip.Document.Name and k[1] in names]:
         root, nodes = _nodes.pop(key)
         for n in nodes:
@@ -425,6 +457,7 @@ def apply(body):
             k = 1.0
         if s["finish"] != "None" and not s["image"]:
             scale.scaleFactor.setValue(coin.SbVec2f(4.0 / k, 4.0 / k))
+        _tile(scale, s)
         _shift(scale, s, tip)
         nodes = [tex, coords, scale]
         for i, n in enumerate(nodes):
@@ -432,10 +465,27 @@ def apply(body):
         _nodes[(tip.Document.Name, tip.Name)] = (root, nodes)
         _own_faces(body, tip)
         _keyed_overlays(body, tip)
+        if s.get("library"):
+            _relief(body, tip, path)
         return True
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: appearance image not drawn: %s\n" % error)
         return False
+
+
+def _relief(body, tip, image):
+    """A library material with a normal map: its relief, lit by the view's lights, over the faces (relief.py)."""
+    try:
+        from . import mattex, relief
+        tex = mattex.lookup(body)
+        normal = mattex.normal_map(body)
+        if tex is not None and normal:
+            relief.apply(tip, image, normal, tile=tex.tile, strength=RELIEF_STRENGTH)
+    except Exception as _fw_err:
+        _fw_log("appeartex.py:relief", _fw_err)
+
+
+RELIEF_STRENGTH = 1.0
 
 
 # --------------------------------------------------------------------------- faces with their own look

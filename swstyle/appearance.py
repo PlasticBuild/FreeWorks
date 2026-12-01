@@ -586,7 +586,15 @@ def paint(body):
         return
     colours = face_colours(body)
     seen = _see_through(body)
-    _show(tip.ViewObject, [_thin(_material(template, c), seen) for c in colours])
+    textured = template
+    try:
+        # the faces under the material's texture: its colour kept (the image only darkens it), a wood photo
+        # over white (mattex.under_texture); faces with the user's colour take that colour anyway
+        from . import mattex
+        textured = mattex.under_texture(body, template)
+    except Exception as _fw_err:
+        _fw_log("appearance.py:texture look", _fw_err)
+    _show(tip.ViewObject, [_thin(_material(textured, c), seen) for c in colours])
     base = decode(values.get("body", ""), True) or decode(values.get("part", ""), True)
     for f in body.Group:
         if f is not tip and _solid_feature(f) and f.ViewObject is not None:

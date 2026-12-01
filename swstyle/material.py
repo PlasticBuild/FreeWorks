@@ -46,6 +46,7 @@ FOLDERS = [
     ("Plastics", ("Standard/Thermoplast",)),
     ("Woods", ("Standard/Wood",)),
     ("Other Non-metals", ("Standard/Glass", "Standard/Carbon", "Standard/Aggregate", "Standard")),
+    ("Fluids", ("Fluid",)),
 ]
 
 COMMON = [
@@ -61,8 +62,14 @@ COMMON = [
     ("Plastics", "ABS", 1020), ("Plastics", "ABS PC", 1070), ("Plastics", "Acrylic (Medium-high impact)", 1200),
     ("Plastics", "Nylon 6/10", 1400), ("Plastics", "PE High Density", 952), ("Plastics", "PP Copolymer", 890),
     ("Plastics", "PLA", 1240), ("Plastics", "PETG", 1270), ("Plastics", "PBT General Purpose", 1300),
-    ("Other Non-metals", "Rubber", 1000),
+    ("Plastics", "PC", 1200), ("Plastics", "POM (Acetal)", 1410), ("Plastics", "PEEK", 1300),
+    ("Plastics", "PTFE", 2200), ("Plastics", "PVC Rigid", 1400), ("Plastics", "TPU", 1200),
+    ("Other Non-metals", "Rubber", 1000), ("Other Non-metals", "Silicone Rubber", 1150),
+    ("Other Non-metals", "Carbon Fibre (CFRP)", 1550),
     ("Woods", "Balsa", 160), ("Woods", "Pine", 500), ("Woods", "Oak", 700),
+    ("Woods", "Walnut", 640), ("Woods", "Maple", 705), ("Woods", "Beech", 720), ("Woods", "Plywood", 600),
+    ("Woods", "MDF", 750), ("Woods", "Particle Board", 650),
+    ("Fluids", "Air", 1.204), ("Fluids", "Water", 998),
 ]
 
 # The FreeCAD library card each common name stands for. The body's ShapeMaterial gets that card, so the part shows
@@ -78,6 +85,11 @@ CARDS = {
     "ABS": "ABS-Generic", "ABS PC": "PC-Molded", "Acrylic (Medium-high impact)": "PMMA-Generic",
     "Nylon 6/10": "PA6-Generic", "PP Copolymer": "PP-Generic", "PLA": "PLA-Generic", "PETG": "PET-Generic",
     "Balsa": "Wood-Generic", "Pine": "Wood-Generic", "Oak": "Wood-Generic",
+    "PC": "PC-Molded", "POM (Acetal)": "POM-Copolymer-Generic", "PEEK": "PEEK-Generic", "PTFE": "PTFE-Generic",
+    "PVC Rigid": "PVC-Generic",
+    "Walnut": "Wood-Generic", "Maple": "Wood-Generic", "Beech": "Wood-Generic", "Plywood": "Wood-Generic",
+    "MDF": "MDF", "Particle Board": "ParticleBoard",     # the Machining library's cards
+    "Air": "Air", "Water": "Water",                      # the Fluid cards (no appearance: LOOKS gives theirs)
 }
 
 # The look of a common name whose card has no appearance (the bundled plastics, titanium) or that has no card:
@@ -95,6 +107,38 @@ LOOKS = {
     "PETG": ((0.88, 0.92, 0.95, 0.3), "Plastic - high gloss"),
     "PBT General Purpose": ((0.92, 0.92, 0.90, 0.0), "Plastic - medium gloss"),
     "Rubber": ((0.10, 0.10, 0.10, 0.0), "Rubber"),
+    # the names added with the surface textures (mattex), and FreeCAD's Thermoplast cards, which have no
+    # appearance: picked from the library they looked like FreeCAD's default grey
+    "PC": ((0.90, 0.90, 0.90, 0.0), "Plastic - medium gloss"),
+    "POM (Acetal)": ((0.94, 0.93, 0.89, 0.0), "Plastic - matte"),
+    "PEEK": ((0.76, 0.68, 0.58, 0.0), "Plastic - matte"),
+    "PTFE": ((0.97, 0.97, 0.96, 0.0), "Plastic - matte"),
+    "PVC Rigid": ((0.55, 0.56, 0.58, 0.0), "Plastic - matte"),
+    "TPU": ((0.16, 0.16, 0.17, 0.0), "Rubber"),
+    "Silicone Rubber": ((0.78, 0.20, 0.16, 0.0), "Rubber"),
+    "Natural Rubber": ((0.12, 0.11, 0.10, 0.0), "Rubber"),
+    "EPDM": ((0.09, 0.09, 0.09, 0.0), "Rubber"),
+    "NBR": ((0.08, 0.08, 0.08, 0.0), "Rubber"),
+    "Carbon Fibre (CFRP)": ((0.16, 0.16, 0.17, 0.0), "Plastic - medium gloss"),
+    "ABS-Generic": ((0.92, 0.92, 0.90, 0.0), "Plastic - medium gloss"),
+    "PC-Molded": ((0.90, 0.90, 0.90, 0.0), "Plastic - medium gloss"),
+    "PA6-Generic": ((0.93, 0.92, 0.86, 0.0), "Plastic - matte"),
+    "PP-Generic": ((0.93, 0.93, 0.90, 0.0), "Plastic - matte"),
+    "PET-Generic": ((0.88, 0.92, 0.95, 0.3), "Plastic - high gloss"),
+    "PLA-Generic": ((0.92, 0.92, 0.92, 0.0), "Plastic - medium gloss"),
+    "PMMA-Generic": ((0.85, 0.90, 0.95, 0.4), "Plastic - high gloss"),
+    "Acrylic-Glass-Generic": ((0.85, 0.90, 0.95, 0.4), "Plastic - high gloss"),
+    "POM-Copolymer-Generic": ((0.94, 0.93, 0.89, 0.0), "Plastic - matte"),
+    "POM-Homopolymer-Generic": ((0.94, 0.93, 0.89, 0.0), "Plastic - matte"),
+    "PTFE-Generic": ((0.97, 0.97, 0.96, 0.0), "Plastic - matte"),
+    "PVC-Generic": ((0.55, 0.56, 0.58, 0.0), "Plastic - matte"),
+    # fluids: a fluid domain must not hide the parts in it. Air almost invisible with a faint cool tint,
+    # water a clear blue with a little highlight
+    "Air": ((0.82, 0.90, 1.00, 0.9), "Plastic - matte"),
+    "Argon": ((0.82, 0.90, 1.00, 0.9), "Plastic - matte"),
+    "Nitrogen": ((0.82, 0.90, 1.00, 0.9), "Plastic - matte"),
+    "Carbon Dioxide": ((0.82, 0.90, 1.00, 0.9), "Plastic - matte"),
+    "Water": ((0.25, 0.52, 0.85, 0.6), "Plastic - high gloss"),
 }
 
 
@@ -189,7 +233,7 @@ def _library():
                 folder = title
                 break
         text = mat.PhysicalProperties.get("Density") if folder else None
-        if not text:
+        if not text or (folder == "Fluids" and mat.Name == "None"):     # FreeCAD's "None" fluid is no material
             continue
         try:
             value = App.Units.Quantity(text).getValueAs("kg/m^3").Value
