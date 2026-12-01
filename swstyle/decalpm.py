@@ -1969,7 +1969,14 @@ class DecalPanel:
             if doc.getObject(name) is not None:
                 doc.removeObject(name)
         else:
+            # the edit's step is aborted (committing the restore left an empty "Edit Decal" in
+            # Undo); restore() after it, outside any step, only makes the picture on the face again
+            # from the values the abort put back
+            doc.abortTransaction()
+            try:
+                App.closeActiveTransaction(True)
+            except Exception as _fw_err:
+                _fw_log("decalpm.py:reject", _fw_err)
             restore(self.plane, self.saved)
-            doc.commitTransaction()
         doc.recompute()
         return True

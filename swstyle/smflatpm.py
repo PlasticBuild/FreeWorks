@@ -267,6 +267,30 @@ def grain(obj):
 
 
 # ================================================================ PropertyManager
+def _display(fp, flat):
+    """The flat or the folded part shown, with the flat's bend notes and colours (as set_flat)."""
+    from . import smflatten
+    smflatten._show(fp, flat)
+    try:
+        from . import smflatdisplay
+        smflatdisplay.apply(fp)
+    except Exception as _fw_err:
+        _fw_log("smflatpm.py:display", _fw_err)
+
+
+def _show_flat(fp, flat):
+    """smflatten.set_flat inside the page's undo step (set_flat opens a step of its own)."""
+    fp.SWFlattened = flat
+    if flat:
+        fp.touch()
+        fp.Document.recompute()
+    _display(fp, flat)
+    try:
+        Gui.updateGui()
+    except Exception as _fw_err:
+        _fw_log("smflatpm.py:show_flat", _fw_err)
+
+
 def _check(name, text, on):
     b = QtWidgets.QCheckBox(text)
     b.setObjectName(name)
@@ -281,16 +305,24 @@ class Panel:
         from .smunfold import _list, _DeleteKey
         from .smbaseflange import _box
         from .smedgeflange import error_label
-        from . import smflatten
         global _LAST
         _LAST = self
         ensure(fp)
         self.fp = fp
         self.was_flat = bool(fp.SWFlattened)
-        if self.was_flat:
-            smflatten.set_flat(fp.Body, False)      # picks are made on the folded part
+        # FixedRef / ExcludeRefs too: pick() writes them with the points, and Cancel put back only
+        # the points, so the links then disagreed with them (follow() moves the points onto the links)
         self.saved = {n: getattr(fp, n) for n in ("FixedPoint", "FixedNormal", "MergeFaces", "SimplifyBends",
-                                                  "ShowSlit", "CornerTreatment", "GrainDirection", "ExcludePoints")}
+                                                  "ShowSlit", "CornerTreatment", "GrainDirection", "ExcludePoints",
+                                                  "FixedRef", "ExcludeRefs", "SWFlattened")
+                      if n in fp.PropertiesList}
+        # The page is one undo step: OK commits it, Cancel aborts it. Folding and flattening while the
+        # page is open go through _show_flat, not smflatten.set_flat: set_flat opens its own undo step,
+        # and opening one commits this page's step half-way.
+        if not fp.Document.HasPendingTransaction:
+            fp.Document.openTransaction("Edit " + TITLE)
+        if self.was_flat:
+            _show_flat(fp, False)       # picks are made on the folded part
         par = _box("Parameters")
         f = par.layout()
         f.addRow(QtWidgets.QLabel("Fixed face:"))
@@ -424,15 +456,17 @@ class Panel:
         self.error.setText(text)
         self.error.show()
 
-    def recreate_flat(self):
-        from . import smflatten
-        smflatten.set_flat(self.fp.Body, True)
-        self.fp.touch()
-        self.fp.Document.recompute()
+    def _rebuilt(self):
+        """Make the flat with the page's settings (left shown flat); False, with the reason, when it fails."""
+        _show_flat(self.fp, True)
         ok = "Invalid" not in self.fp.State and not self.fp.Shape.isNull()
         if not ok:
             self._err("The flat pattern cannot be made with these settings.")
-        smflatten.set_flat(self.fp.Body, False)
+        return ok
+
+    def recreate_flat(self):
+        ok = self._rebuilt()
+        _show_flat(self.fp, False)
         return ok
 
     # ---------------------------------------------------------------- OK / Cancel
@@ -441,19 +475,37 @@ class Panel:
             Gui.Selection.removeObserver(self)
         except Exception as _fw_err:
             _fw_log("smflatpm.py:371", _fw_err)
-        from . import smflatten
-        self.fp.touch()
-        smflatten.set_flat(self.fp.Body, self.was_flat)
-        self.fp.Document.recompute()
         Gui.Control.closeDialog()
 
     def accept(self):
+        # OK keeps the page open, with the reason, when the flat does not rebuild with these settings
+        if not self._rebuilt():
+            _show_flat(self.fp, False)
+            return False
+        if not self.was_flat:
+            _show_flat(self.fp, False)
+        self.fp.Document.commitTransaction()
         self._close()
         return True
 
     def reject(self):
+        fp, doc = self.fp, self.fp.Document
+        doc.abortTransaction()
+        try:
+            App.closeActiveTransaction(True)
+        except Exception as _fw_err:
+            _fw_log("smflatpm.py:abort", _fw_err)
+        # belt and braces, as in thread.py: should something have committed the page's step, the
+        # values still go back (only those that changed, so nothing is touched for nothing)
         for n, v in self.saved.items():
-            setattr(self.fp, n, v)
+            try:
+                if getattr(fp, n) != v:
+                    setattr(fp, n, v)
+            except Exception as _fw_err:
+                _fw_log("smflatpm.py:reject", _fw_err)
+        if "Touched" in fp.State:
+            doc.recompute()
+        _display(fp, self.was_flat)
         self._close()
         return True
 

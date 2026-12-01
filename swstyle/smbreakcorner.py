@@ -134,13 +134,21 @@ class Panel:
                     out.append(n)
         return out
 
-    def _make(self):
+    def _make(self, after=None):
+        """A new Break-Corner feature: at the body's Tip, or right after `after` (a type change while
+        editing keeps the feature's place in the tree)."""
         doc = self.base.Document
         body = next((p for p in self.base.InList if p.TypeId == "PartDesign::Body"), None) or _active_body(doc)
         text, type_id = self._kind()
-        if not doc.HasPendingTransaction:
+        # (a type change runs inside the edit's "Edit Break Corner" step: HasPendingTransaction is
+        # still False until something changes, and opening another one would rename that step)
+        if after is None and not doc.HasPendingTransaction:
             doc.openTransaction(TITLE)
-        obj = body.newObject(type_id, "BreakCorner")
+        if after is None:
+            obj = body.newObject(type_id, "BreakCorner")
+        else:
+            obj = doc.addObject(type_id, "BreakCorner")
+            body.insertObject(obj, after, True)
         obj.Base = (self.base, self._edges())
         obj.addProperty("App::PropertyStringList", "SWBreakPicks", "Sheet Metal", "Corner edges and flange faces picked")
         obj.SWBreakPicks = self.subs
@@ -151,15 +159,34 @@ class Panel:
         if self.obj is None or self.obj.TypeId == self._kind()[1]:
             self._changed()
             return
+        # A Chamfer cannot become a Fillet in place (the type is fixed), so the other kind is made
+        # right after the old one and takes over its tree place: the features after it keep it as
+        # their BaseFeature and the Tip stays on it. All inside the edit's Undo step, so Cancel
+        # brings back the old feature.
         old, doc = self.obj, self.obj.Document
         label = old.Label
         body = next((p for p in old.InList if p.TypeId == "PartDesign::Body"), None)
-        if body is not None:
-            body.removeObject(old)
+        if body is None:
+            return
+        was_tip = body.Tip is old
+        try:
+            shown = bool(old.ViewObject.Visibility)
+        except Exception:
+            shown = True
+        new = self._make(after=old)
+        for child in [o for o in old.InList if o is not new]:
+            if getattr(child, "BaseFeature", None) is old:
+                child.BaseFeature = new
+        if was_tip:
+            body.Tip = new
+        body.removeObject(old)
         doc.removeObject(old.Name)
-        self.obj = None
-        self.obj = self._make()
-        self.obj.Label = label
+        new.Label = label           # after the old one is gone, so the label is free
+        try:
+            new.ViewObject.Visibility = shown
+        except Exception as _fw_err:
+            _fw_log("smbreakcorner.py:type_changed", _fw_err)
+        self.obj = new
         self._changed()
 
     def _changed(self, *args):
@@ -342,6 +369,15 @@ class _EditWatch:
             dialog = False
         if dialog:
             Gui.Control.closeDialog()
+        try:
+            tx = App.getActiveTransaction()
+            if tx and tx[0] == "Edit " + obj.Label:
+                # FreeCAD's Edit Feature opened "Edit <label>" for its own Chamfer/Fillet panel, closed
+                # above: resetEdit would commit what that panel and setEdit changed on the way as an
+                # Undo entry of its own before the page's (OK left "Edit Break-Corner1" too). Dropped.
+                App.closeActiveTransaction(True)
+        except Exception as _fw_err:
+            _fw_log("smbreakcorner.py:edit-step", _fw_err)
         try:
             Gui.getDocument(obj.Document.Name).resetEdit()      # so a type change can replace it
         except Exception as _fw_err:

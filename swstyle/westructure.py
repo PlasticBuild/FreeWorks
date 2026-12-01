@@ -1833,13 +1833,37 @@ class SystemCommand:
 
 def _corner_page(obj):
     ""
+    # Opened once the Structure System command has returned: inside Activated the command's own
+    # transaction is still open (FreeCAD closes it when the command returns), so the page's step
+    # opened there was not a step of its own and Cancel aborted the exit with it (the Corner
+    # Management object made by leave() was deleted)
+    doc_name, name = (obj.Document.Name, obj.Name) if obj is not None else (None, None)
+    QtCore.QTimer.singleShot(0, lambda: _show_corner_page(doc_name, name))
+
+
+def _show_corner_page(doc_name, name):
     try:
         from . import wecorner
-        if obj is None or obj.Document.getObject(obj.Name) is None or Gui.Control.activeDialog():
+        doc = App.listDocuments().get(doc_name) if doc_name else None
+        obj = doc.getObject(name) if doc is not None else None
+        if obj is None or Gui.Control.activeDialog():
             return
         cm = wecorner.of_system(obj)
         if cm is not None and wecorner.corners(obj):
-            Gui.Control.showDialog(wecorner.Panel(cm))
+            # "Exit Structure System" closed first (it may still be pending), then the page writes the
+            # treatments live in its own undo step (as wecorner's setEdit opens): its Cancel puts them
+            # back, its OK is one step after the exit
+            if doc.HasPendingTransaction:
+                doc.commitTransaction()
+            cm.Document.openTransaction("Edit " + wecorner.TITLE)
+            try:
+                Gui.Control.showDialog(wecorner.Panel(cm))
+            except BaseException:
+                try:
+                    cm.Document.abortTransaction()
+                except Exception:
+                    pass
+                raise
     except Exception as _fw_err:
         _fw_log("westructure.py:1759", _fw_err)
         from . import fwtell

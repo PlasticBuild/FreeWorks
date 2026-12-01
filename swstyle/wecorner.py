@@ -1153,6 +1153,11 @@ class Panel:
             App.closeActiveTransaction(True)
         except Exception as _fw_err:
             _fw_log("wecorner.py:1146", _fw_err)
-        wemember.refresh(doc)
+        # no wemember.refresh here: the abort already puts back the trims as they were (the page
+        # rebuilt them inside its step), and rebuilding them again deletes objects that are in the
+        # Undo history, which FreeCAD records as a "Delete" step of its own after Cancel.
+        # A recompute (it deletes nothing) is enough for what the abort left touched.
+        if any("Touched" in o.State for o in doc.Objects):
+            doc.recompute()
         self._close()
         return True
