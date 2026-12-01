@@ -12,7 +12,8 @@ set's, so it follows every recompute), under a small program that
     the part's material (gl_LightSource, gl_FrontMaterial: the look the material layer set).
 The twin takes no picks, and stands aside while the part is pre-selected or selected (FreeCAD's highlight is on
 the face set under it) and, through manipulate.py, while the view is turned, panned or zoomed if the
-preference ReliefWhileMoving is off. Transparent looks (water, glass) keep FreeCAD's own faces.
+preference ReliefWhileMoving is off. A see-through look (water, glass) keeps FreeCAD's own faces: its twin draws
+only the rippled glints over them.
 Findings and probe images: <FreeWorks>/research/FINDINGS.md."""
 
 import FreeCAD as App
@@ -42,6 +43,7 @@ uniform sampler2D normalMap;
 uniform float tile;         // mm of the part per repeat of the images
 uniform float strength;     // how deep the relief reads (1 = the map as made)
 uniform float colorMix;     // 0: the material's colour alone, 1: the colour image over it
+uniform float sheen;        // 1: a see-through look (water, glass): only the rippled glints, over FreeCAD's faces
 varying vec3 vP;
 varying vec3 vObjP;
 varying vec3 vObjN;
@@ -80,6 +82,21 @@ void main() {
              + gl_LightSource[i].diffuse.rgb * base * nd
              + gl_LightSource[i].specular.rgb * gl_FrontMaterial.specular.rgb * sp;
     }
+    if (sheen > 0.5) {
+        // the faces under it are FreeCAD's own, already see-through: add the glints of the rippled surface and a
+        // little more light towards the grazing edges (the way a water surface catches the light)
+        vec3 glint = vec3(0.0);
+        for (int i = 0; i < LIGHTS; i++) {
+            vec4 lp = gl_LightSource[i].position;
+            vec3 L = lp.w == 0.0 ? normalize(lp.xyz) : normalize(lp.xyz - vP);
+            vec3 H = normalize(L + V);
+            glint += gl_LightSource[i].specular.rgb * pow(max(dot(N, H), 0.0), 60.0);
+        }
+        float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+        float a = clamp(max(max(glint.r, glint.g), glint.b) * 0.9 + rim * 0.35, 0.0, 0.85);
+        gl_FragColor = vec4(min(glint + rim * gl_FrontMaterial.diffuse.rgb, vec3(1.0)), a);
+        return;
+    }
     gl_FragColor = vec4(col, gl_FrontMaterial.diffuse.a);
 }
 """.replace("LIGHTS", str(LIGHTS))
@@ -105,15 +122,19 @@ _programs = {}           # (tile, strength, colour mix) -> one program node shar
 
 def _program(tile, strength, color_mix):
     """The program for these parameters, shared: one compile per material kind, not one per part."""
-    key = (round(tile, 4), round(strength, 4), round(color_mix, 4))
+    return _shared(tile, strength, color_mix, 0.0)
+
+
+def _shared(tile, strength, color_mix, sheen):
+    key = (round(tile, 4), round(strength, 4), round(color_mix, 4), sheen)
     prog = _programs.get(key)
     if prog is None:
-        prog = _programs[key] = _new_program(tile, strength, color_mix)
+        prog = _programs[key] = _new_program(tile, strength, color_mix, sheen)
         prog.ref()
     return prog
 
 
-def _new_program(tile, strength, color_mix):
+def _new_program(tile, strength, color_mix, sheen=0.0):
     from pivy import coin
     prog = coin.SoShaderProgram()
     vs = coin.SoVertexShader()
@@ -127,7 +148,7 @@ def _new_program(tile, strength, color_mix):
         p = coin.SoShaderParameter1i()
         p.name, p.value = name, value
         params.append(p)
-    for name, value in (("tile", tile), ("strength", strength), ("colorMix", color_mix)):
+    for name, value in (("tile", tile), ("strength", strength), ("colorMix", color_mix), ("sheen", sheen)):
         p = coin.SoShaderParameter1f()
         p.name, p.value = name, float(value)
         params.append(p)
@@ -138,7 +159,7 @@ def _new_program(tile, strength, color_mix):
     return prog
 
 
-def _twin(face_set, color, normal, tile, strength, color_mix):
+def _twin(face_set, color, normal, tile, strength, color_mix, sheen=False):
     from pivy import coin
     switch = coin.SoSwitch()
     switch.setName(NAME)
@@ -163,8 +184,8 @@ def _twin(face_set, color, normal, tile, strength, color_mix):
     faces.coordIndex.connectFrom(face_set.coordIndex)
     faces.normalIndex.connectFrom(face_set.normalIndex)
     faces.textureCoordIndex.connectFrom(face_set.textureCoordIndex)
-    for n in (pick, quality, offset, unit1, tex1, unit0, tex0,
-              _program(tile, strength, color_mix if color else 0.0), faces):
+    prog = _shared(tile, strength, color_mix if color else 0.0, 1.0 if sheen else 0.0)
+    for n in (pick, quality, offset, unit1, tex1, unit0, tex0, prog, faces):
         sep.addChild(n)
     switch.addChild(sep)
     switch.whichChild = 0
@@ -213,16 +234,17 @@ def apply(obj, color, normal, tile=50.0, strength=1.0, color_mix=1.0):
     vo = getattr(obj, "ViewObject", None)
     if vo is None:
         return False
+    sheen = False
     try:
         look = vo.ShapeAppearance[0] if vo.ShapeAppearance else None
-        if look is not None and look.Transparency > 0.05:
-            return False            # see-through looks keep FreeCAD's faces (the twin would double them)
+        # a see-through look (water) keeps FreeCAD's faces: the twin draws only the rippled glints over them
+        sheen = look is not None and look.Transparency > 0.05
     except Exception:
         pass
     twins = []
     try:
         for parent, face_set in _face_sets(vo.RootNode):
-            switch = _twin(face_set, color, normal, max(float(tile), 0.1), float(strength), float(color_mix))
+            switch = _twin(face_set, color, normal, max(float(tile), 0.1), float(strength), float(color_mix), sheen)
             parent.insertChild(switch, parent.findChild(face_set) + 1)
             parent.ref()            # kept alive while listed here, see _drop
             switch.ref()

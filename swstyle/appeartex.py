@@ -480,7 +480,7 @@ def _relief(body, tip, image):
         tex = mattex.lookup(body)
         normal = mattex.normal_map(body)
         if tex is not None and normal:
-            relief.apply(tip, image, normal, tile=tex.tile, strength=RELIEF_STRENGTH)
+            relief.apply(tip, image, normal, tile=tex.tile, strength=RELIEF_STRENGTH * getattr(tex, "depth", 1.0))
     except Exception as _fw_err:
         _fw_log("appeartex.py:relief", _fw_err)
 

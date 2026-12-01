@@ -35,10 +35,13 @@ FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources", "
 # relief: where that grey comes from, "color" (the colour map's light and dark) or "normal" (the normal map lit
 # from the upper left: the moulded grain of a textured plastic is only in its normal map, its colour map is
 # blotches that read as dirt).
-Texture = collections.namedtuple("Texture", "slug tile strength relief", defaults=("color",))
+# depth: how deep the relief shader (relief.py) reads the normal map, 1 = as made.
+Texture = collections.namedtuple("Texture", "slug tile strength relief depth", defaults=("color", 1.0))
 
-_ALUMINIUM = Texture("aluminium-brushed", 150.0, 0.45)      # fine linear brushing
-_STAINLESS = Texture("stainless-brushed", 150.0, 0.45)      # hairline brushed, a little streakier
+# Brushed metals: fine, faint lines that show in the sheen more than in the colour (a coarse, contrasted brushing
+# read as wood grain, rings on a sphere)
+_ALUMINIUM = Texture("aluminium-brushed", 50.0, 0.12, "color", 0.3)
+_STAINLESS = Texture("stainless-brushed", 60.0, 0.15, "color", 0.35)
 _STEEL = Texture("steel-machined", 200.0, 0.35)             # machined, lightly worn: faint scratches
 _CAST = Texture("cast-iron", 100.0, 0.5)                    # as-cast sand grain
 _COPPER = Texture("copper", 200.0, 0.35)
@@ -56,6 +59,8 @@ _MAPLE = Texture("maple", 300.0, None)                      # light, close-grain
 _PLYWOOD = Texture("plywood", 300.0, None)
 _PLYWOOD_EDGE = Texture("plywood-edge", 40.0, None)
 _PARTICLE = Texture("particleboard", 150.0, None)
+_WATER = Texture("water", 120.0, 0.08)                      # the add-on's own ripple (water/make.py): the relief
+                                                            # shader draws its glints over the see-through faces
 
 # Common names (material.COMMON and names a custom material often has) -> texture
 TEXTURES = {
@@ -65,6 +70,7 @@ TEXTURES = {
     "Plain Carbon Steel": _STEEL, "AISI 1020": _STEEL, "Alloy Steel": _STEEL, "Mild Steel": _STEEL,
     "Gray Cast Iron": _CAST, "Malleable Cast Iron": _CAST, "Cast Alloy Steel": _CAST, "Cast Iron": _CAST,
     "Copper": _COPPER, "Brass": _BRASS, "Ti-6Al-4V": _TITANIUM, "Titanium": _TITANIUM,
+    "Water": _WATER,
     "Carbon Fibre (CFRP)": _CFRP, "CFRP": _CFRP, "Carbon Fibre": _CFRP, "Carbon Fiber": _CFRP,
     "ABS": _TEXTURED, "ABS PC": _TEXTURED, "PC": _TEXTURED, "PVC Rigid": _TEXTURED, "Textured Plastic": _TEXTURED,
     "Nylon 6/10": _FINE, "POM (Acetal)": _FINE, "PEEK": _FINE, "PTFE": _FINE, "PBT General Purpose": _FINE,
