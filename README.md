@@ -2,6 +2,16 @@
 
 [![Donate on Ko-fi](https://img.shields.io/badge/Donate-Ko--fi-FF5E5B?style=for-the-badge)](https://ko-fi.com/plasticbuild)
 
+## FreeWorks 0.5.0 release update
+
+FreeWorks 0.5.0 is being delayed by approximately **one to two weeks** following the release of [FreeCAD 26.3](https://www.freecad.org/news/freecad-26-3-is-out/).
+
+FreeCAD 26.3 introduces features similar to some of those offered by FreeWorks. I plan to rewrite parts of FreeWorks to work natively with these new FreeCAD tools, improving integration and performance.
+
+In the meantime, for the best experience, continue using **FreeWorks 0.4.1-alpha with FreeCAD 1.1.4**. FreeWorks 0.4.1-alpha may also work with FreeCAD 26.3, but compatibility has not been tested or confirmed.
+
+Thank you for your patience and support!
+
 **0.4.1-alpha · FreeCAD 1.1.4 · Windows**
 
 **Like the SOLIDWORKS interface and want to work in FreeCAD?** FreeWorks brings a familiar commercial-CAD workflow to stock FreeCAD 1.1.4, from the first sketch through parts, assemblies, and drawings.
