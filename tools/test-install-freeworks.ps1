@@ -18,7 +18,7 @@ Set-Content -LiteralPath (Join-Path $src 'swstyle/x.py') -Value '# stub'
 $installer = Join-Path $src 'install-freeworks.ps1'
 
 $savedAppData = $env:APPDATA; $savedDir = $env:FREEWORKS_DIR
-function Run-Installer([string[]]$extra) {
+function Run-Installer([hashtable]$extra = @{}) {
     $out = & $installer -NoFreeCADQuery @extra *>&1 | Out-String
     return $out
 }
@@ -30,32 +30,32 @@ try {
     $env:APPDATA = Join-Path $scratch 'appdata'
     $env:FREEWORKS_DIR = $null
     New-Item -ItemType Directory -Force -Path (Join-Path $env:APPDATA 'FreeCAD/v1-1/Mod'), (Join-Path $env:APPDATA 'FreeCAD/v26-3') | Out-Null
-    Run-Installer @() | Out-Null
+    Run-Installer | Out-Null
     $def = Join-Path $env:APPDATA 'FreeCAD/v26-3/Mod/FreeWorks'
     Check (Test-Path (Join-Path $def 'InitGui.py')) 'default target = newest FreeCAD user folder Mod (v26-3)'
     Check (Test-Path (Join-Path $def 'swstyle/x.py')) 'subfolders copied'
     Check (-not (Test-Path (Join-Path $env:APPDATA 'FreeCAD/v1-1/Mod/FreeWorks'))) 'older v1-1 left alone'
 
     # 2. Run again: old install moved to FreeWorks-backups outside Mod, Mod holds one FreeWorks only.
-    Run-Installer @() | Out-Null
+    Run-Installer | Out-Null
     $mod = Join-Path $env:APPDATA 'FreeCAD/v26-3/Mod'
     Check (@(Get-ChildItem -LiteralPath $mod -Directory).Count -eq 1) 'reinstall keeps one folder in Mod'
     Check (@(Get-ChildItem -LiteralPath (Join-Path $env:APPDATA 'FreeCAD/v26-3/FreeWorks-backups') -Directory).Count -eq 1) 'previous install backed up outside Mod'
 
     # 3. FREEWORKS_DIR = a Mod folder anywhere (no fixed drive).
     $env:FREEWORKS_DIR = Join-Path $scratch 'custom/FreeCAD/Mod'
-    Run-Installer @() | Out-Null
+    Run-Installer | Out-Null
     Check (Test-Path (Join-Path $scratch 'custom/FreeCAD/Mod/FreeWorks/InitGui.py')) 'FREEWORKS_DIR as Mod folder'
 
     # 4. FREEWORKS_DIR = the FreeWorks folder itself.
     $env:FREEWORKS_DIR = Join-Path $scratch 'other/Mod/FreeWorks'
-    Run-Installer @() | Out-Null
+    Run-Installer | Out-Null
     Check (Test-Path (Join-Path $scratch 'other/Mod/FreeWorks/InitGui.py')) 'FREEWORKS_DIR as FreeWorks folder'
     Check (-not (Test-Path (Join-Path $scratch 'other/Mod/FreeWorks/FreeWorks'))) 'no nested FreeWorks/FreeWorks'
 
     # 5. -Target beats FREEWORKS_DIR; -DryRun changes nothing.
     $dry = Join-Path $scratch 'dry/Mod'
-    $out = Run-Installer @('-Target', $dry, '-DryRun')
+    $out = Run-Installer @{ Target = $dry; DryRun = $true }
     Check (($out -match [regex]::Escape((Join-Path $dry 'FreeWorks'))) -and -not (Test-Path $dry)) '-Target wins over FREEWORKS_DIR; dry run writes nothing'
 
     # 6. Windows: a target on a drive letter that does not exist fails with a clear message and creates nothing.
@@ -64,7 +64,7 @@ try {
         $free = [char[]]([int][char]'Q'..[int][char]'Z') | Where-Object { $used -notcontains "$_" } | Select-Object -First 1
         $env:FREEWORKS_DIR = "${free}:\FreeCAD\Mod"
         $msg = ''
-        try { Run-Installer @() | Out-Null } catch { $msg = $_.Exception.Message }
+        try { Run-Installer | Out-Null } catch { $msg = $_.Exception.Message }
         Check ($msg -match 'does not exist on this computer') "missing drive ${free}: gives a clear error ($msg)"
     }
 
@@ -72,6 +72,9 @@ try {
     $hits = Select-String -LiteralPath $installerPath -Pattern '(?<![A-Za-z%])[A-Za-z]:[\\/]' |
         Where-Object { $_.Line -notmatch '^\s*#' -and $_.Line -notmatch 'APPDATA%' }
     Check (-not $hits) ('no hard-coded drive letters' + ($(if ($hits) { ': ' + ($hits -join '; ') } else { '' })))
+}
+catch {
+    Write-Host "FAIL  unexpected error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; $fails++
 }
 finally {
     $env:APPDATA = $savedAppData; $env:FREEWORKS_DIR = $savedDir
