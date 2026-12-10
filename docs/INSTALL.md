@@ -22,7 +22,7 @@ The **0.4.0-alpha** release includes an optional Windows installer. For **0.4.1-
 
 ## Install script (Windows)
 
-From FreeWorks 0.5.1 the zip includes `install-freeworks.ps1` (for 0.5.0 RC1, download it from the 0.5.0 RC1 release page and save it next to or inside the unzipped `FreeWorks` folder). Close FreeCAD, unzip the release, open PowerShell in the unzipped `FreeWorks` folder and run:
+From FreeWorks 0.5.1 the zip includes `install-freeworks.ps1` (for an older zip, download it from the repository and save it next to or inside the unzipped `FreeWorks` folder). Close FreeCAD, unzip the release, open PowerShell in the unzipped `FreeWorks` folder and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install-freeworks.ps1
