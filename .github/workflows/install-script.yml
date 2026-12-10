@@ -1,0 +1,29 @@
+# Runs the install-script checks (tools/test-install-freeworks.ps1) on Windows, in PowerShell 7 and Windows PowerShell 5.1.
+name: Install script
+
+on:
+  pull_request:
+    paths: ["install-freeworks.ps1", "tools/test-install-freeworks.ps1", ".github/workflows/install-script.yml"]
+  push:
+    branches: [main]
+    paths: ["install-freeworks.ps1", "tools/test-install-freeworks.ps1", ".github/workflows/install-script.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            install-freeworks.ps1
+            tools/test-install-freeworks.ps1
+          sparse-checkout-cone-mode: false
+      - name: PowerShell 7
+        shell: pwsh
+        run: ./tools/test-install-freeworks.ps1
+      - name: Windows PowerShell 5.1
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-install-freeworks.ps1
