@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The Simulation study tree and the Flow Simulation analysis tree, laid out as SolidWorks does, over FreeCAD FEM.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Study tabs: a part's Simulation studies (FreeCAD FEM analyses) get their tabs at the bottom after Model, 3D Views
+  and Motion Study 1, as an assembly's do (asmstudytabs). Click a study tab: it becomes the active study and the
+  FeatureManager pane splits, the study tree below it. Click Model (or a Motion Study tab): the study tree folds
+  away and a shown result plot is taken off the model. Right-click a study tab: Copy Study, Rename, Delete, then
+  Create New Simulation Study. FreeCAD's analyses leave the FeatureManager design tree: SolidWorks lists studies
+  only under their tabs.
+- The study tree (static, frequency, buckling): "Static 1 (-Default-)", the part with its bodies and their
+  material, Connections, Fixtures, External Loads, Mesh, Results (Stress1 (-vonMises-) ...). A thermal study has
+  Thermal Loads in place of Fixtures and External Loads. Each folder and row has SolidWorks' right-click menu,
+  each entry backed by a FreeWorks or FreeCAD command (an entry FreeCAD cannot do is left out, never greyed).
+  Double-click a fixture, load, connection or mesh control: Edit Definition. Double-click a plot: show it.
+- The Flow Simulation analysis tree: a manager tab of its own (behind the pane's "..." tab) while the document has
+  a flow project: Input Data (Fluid Subdomains, Solid Materials, Boundary Conditions, Initial Conditions, Heat
+  Sources, Mesh) and Results (Surface Plots, Cut Plots, Isosurfaces, XY Plots, Point Parameters).
+"""
 
 _FW_SEEN = set()
 
@@ -46,7 +46,7 @@ ACTIVE = {}                    # document name -> name of the study whose tree i
 ASK = {"answer": None}         # checks: True / False answers the delete question
 DELETE_TEXT = "Are you sure you want to delete %s?"
 
-
+# FreeCAD type -> (folder, SolidWorks' kind name, icon key)
 FIXTURES = {"Fem::ConstraintFixed": ("Fixed", "SIM_Fixed"), "Fem::ConstraintDisplacement": ("Roller/Slider", "SIM_Roller"),
             "Fem::ConstraintPlaneRotation": ("Fixed Hinge", "SIM_Hinge"), "Fem::ConstraintSpring": ("Elastic Support", "SIM_Elastic"),
             "Fem::ConstraintRigidBody": ("Rigid", "SIM_Rigid"), "Fem::ConstraintTransform": ("Reference Geometry", "SIM_Rigid")}
@@ -145,7 +145,7 @@ def mesh_children(m):
     """A mesh's controls and boundary layers: FreeCAD 1.1 keeps them in the mesh's lists (MeshRegionList ...), not
     only in its Group (an Apply Mesh Control made no row under Mesh)."""
     out = []
-    for prop in ("Group", "MeshRegionList", "MeshBoundaryLayerList", "MeshGroupList"):
+    for prop in ("Group", "MeshRegionList", "MeshBoundaryLayerList", "MeshRefinementList", "MeshGroupList"):
         for c in list(getattr(m, prop, None) or []):
             if c is not None and c not in out:
                 out.append(c)
@@ -237,8 +237,8 @@ def _pm_kind(o):
 
 
 def load_kind(o):
-    ""
-
+    """(SolidWorks' name, icon key) of an External Load, by what the PM made (Torque and Remote Load/Mass are FEM
+    forces / rigid bodies underneath), else None."""
     k = _pm_kind(o)
     if k in PM_LOADS:
         return PM_LOADS[k]
@@ -249,8 +249,8 @@ def load_kind(o):
 
 
 def shell_entry(a, out):
-    ""
-
+    """Define Shell By Selected Faces... (SolidWorks' part menu): the Shell Definition PM, the faces picked first.
+    Only on a study whose geometry has faces outside any solid (a surface body): a solid's faces take no shell."""
     try:
         from . import simpms, simroutes
         g = simpms.target(a.Document, a)
@@ -266,8 +266,8 @@ def shell_entry(a, out):
 
 
 def draft_entry(a, out):
-    ""
-
+    """The part's Apply Draft Quality Mesh / Apply High Quality Mesh (SolidWorks swaps the words): the study's mesh
+    turns first / second order; a mesh already made goes, as it no longer matches."""
     from . import simpms
     m = simpms.gmsh_of(a)
     if m is None or "ElementOrder" not in m.PropertiesList:
@@ -292,14 +292,14 @@ def _item_text(o):
     sup = " (Suppressed)" if is_suppressed(o) else ""
     try:
         from . import simpms
-        name = simpms.study_name(o)
+        name = simpms.study_name(o)        # Fixed-1 in every study, as SolidWorks (FreeCAD's label: Fixed-001)
     except Exception:
         name = o.Label
     return name + _load_words(o) + sup
 
 
 def _load_words(o):
-    ""
+    """SolidWorks' load row: Force-1 (:Per item: -1,000 N:) for a normal force (minus: it pushes on the face)."""
     try:
         if getattr(o, "TypeId", "") != "Fem::ConstraintForce" or getattr(o, "Suppressed", False):
             return ""
@@ -317,8 +317,8 @@ def _load_words(o):
 
 
 def unrun_mark(a):
-    ""
-   # look-audit simlook-1120
+    """SolidWorks' "*" after a study's name in its tree: the study has no results yet, or was changed after its
+    last run. Empty otherwise."""   # look-audit simlook-1120
     try:
         from . import simplots
         if simplots.result(a) is None:
@@ -331,7 +331,7 @@ def unrun_mark(a):
 
 
 def study_rows(a):
-    ""
+    """The Simulation study tree of study a (static, frequency, buckling, thermal), as SolidWorks lays it out."""
     k = kind(a)
     from . import simtypes
     own = simtypes.study_rows(a, Row)          # a fatigue study's own tree
@@ -387,7 +387,7 @@ def study_rows(a):
     asmsim.connection_rows(a, conn, Row)
     for m in _meshes(a):
         mesh.obj = m
-        try:
+        try:                                   # SolidWorks: the Mesh icon gets a green check once meshed
             if m.FemMesh.NodeCount:
                 mesh.icon = "SIM_Mesh" + MESHED
         except Exception:
@@ -395,11 +395,11 @@ def study_rows(a):
         for c in mesh_children(m):
             mesh.add(Row(_item_text(c), "SIM_MeshControl" if "Region" in ftype(c) else "SIM_MeshBoundary", c, "item"))
     _result_rows(a, results)
-    if not results.rows and not _results(a):
+    if not results.rows and not _results(a):   # SolidWorks (sim-1120 read): no Results folder before a run
         root.rows.remove(results)
     from . import simreport
     done = simreport.reports(a)
-    if done:
+    if done:                                   # SolidWorks: the Report folder after the first Publish
         folder = root.add(Row("Report", "SIM_Report", None, "reports"))
         for path in done:
             folder.add(Row(os.path.splitext(os.path.basename(path))[0], "SIM_Report", None, "report", tip=path))
@@ -540,7 +540,7 @@ def _select(obj):
 
 
 # FreeCAD commands that act on a picked object: the Simulation tab and the study tree pick it for them, as
-
+# SolidWorks' tools need no picking first (catalog key -> what to pick in the active study)
 def _pipeline(a):
     found = [o for o in (a.Group if a is not None else []) if o.isDerivedFrom("Fem::FemPostPipeline")]
     return found[-1] if found else None
@@ -581,8 +581,8 @@ CONTEXT = {"SIM_PlotTools": _pipeline, "SIM_Diagnostic": _mesh, "SIM_MeshInfo": 
 
 
 def hidden_initial(a, o):
-    ""
-
+    """The initial temperature a new thermal study gets (CalculiX needs one) is not a load the user gave: SolidWorks'
+    steady-state study shows no such row. A transient study's, or one set in the Temperature PM, shows."""
     try:
         from . import simpms, simtypes
         if o.TypeId != "Fem::ConstraintInitialTemperature" or simtypes.study_type(a) != "thermomech":
@@ -821,7 +821,7 @@ def copy_study(a):
 
 
 # ------------------------------------------------------------------ Copy / Paste between studies
-
+# SolidWorks copies fixtures, loads and connectors from one study to another: drag them onto the other study's tab,
 # or Copy (Ctrl+C) and Paste (Ctrl+V) there. The copy keeps its definition and takes the next name in that study.
 CLIP = {"doc": None, "items": []}       # items: [(object name, folder kind)]
 COPY_FOLDERS = ("connections", "fixtures", "loads")
@@ -1001,7 +1001,7 @@ def active_study(doc):
 
 # --------------------------------------------------------------------------- right-click menus
 def menu_entries(row, a):
-    ""
+    """SolidWorks' right-click entries for a row: [(text, fn)] ("-" for a line). Only entries FreeCAD can do."""
     out = []
     w, o = row.what, row.obj
 
@@ -1090,7 +1090,7 @@ def menu_entries(row, a):
         key("Centrifugal...", "SIM_Centrifugal")
         key("Bearing Load...", "SIM_Bearing")
         key("Temperature...", "SIM_Temperature", study_type=True)      # only where the study takes it
-        out.append(("-", None))
+        out.append(("-", None))                 # SolidWorks 2024 (sim-1120 read): Remote Load/Mass, Distributed Mass
         key("Remote Load/Mass...", "SIM_RemoteLoad")
         key("Distributed Mass...", "SIM_DistributedMass")
         out.append(("-", None))
@@ -1112,7 +1112,7 @@ def menu_entries(row, a):
         if o is not None:
             vis = getattr(o.ViewObject, "Visibility", False)
             out.append(("Hide Mesh" if vis else "Show Mesh", lambda: set_shown([o], not vis)))
-            try:
+            try:                                 # SolidWorks' Mesh Details window (rcmenus simmeshinfo)
                 from . import simmeshinfo
                 out.append(("Details...", lambda: simmeshinfo.show(o, a)))
             except ImportError:
@@ -1123,7 +1123,7 @@ def menu_entries(row, a):
     elif w == "results":
         from . import simplots
         if simplots.result(a) is not None and kind(a) in ("static", "check"):
-
+            # SolidWorks 2024's order (plots-1120 read): Results Advisor, Solver Messages, the Define plots, the
             # lists, Compare Results, Save All Plots; Delete All Results is FreeCAD's, kept last
             from . import simresults
             key("Results Advisor...", "SIM_ResAdvisor")
@@ -1141,7 +1141,7 @@ def menu_entries(row, a):
                 pass
             except Exception as _fw_err:
                 _fw_log("simtree.py:simforce", _fw_err)
-            try:
+            try:                               # SolidWorks' List Pin/Bolt/Bearing Force..., after a run with connectors
                 from . import asmsim
                 if hasattr(asmsim, "list_forces") and any(asmsim.forces_of(c) for c in asmsim.connectors(a)):
                     out.append(("List Pin/Bolt/Bearing Force...", lambda: asmsim.list_forces(a)))
@@ -1160,11 +1160,11 @@ def menu_entries(row, a):
     elif w == "report":
         from . import simreport
         out.append(("Open", lambda: simreport.open_report(row.tip)))
-        out.append(("Publish", lambda: simreport.publish(a)))
+        out.append(("Publish", lambda: getattr(simreport, "publish_from_tree", simreport.publish)(a)))
         out.append(("-", None))
         out.append(("Delete", lambda: (simreport.forget(a, row.tip), QtCore.QTimer.singleShot(0, refresh))))
     elif w == "plot":
-
+        # SolidWorks 2024: a shown plot offers Hide and its tools; a hidden one Show and its definitions only
         from . import simplots
         on = simplots.SHOWN.get("a") is a and simplots.SHOWN.get("name") == row.plot
         if on:
@@ -1251,7 +1251,7 @@ def menu_entries(row, a):
         clip_entries(row, a, out)
     except Exception as _fw_err:
         _fw_log("simtree.py:clip", _fw_err)
-    try:
+    try:                                        # rcmenus' SolidWorks order and extra rows (simrcmenus, when there)
         from . import simrcmenus
         out = list(simrcmenus.arrange(w, out, o, a) or out)
     except ImportError:
@@ -1308,7 +1308,7 @@ def _delete_plot(a, name):
 
 
 def double_click(row, a):
-    ""
+    """SolidWorks' double-click: a plot shows; a fixture, load, connection or mesh control opens its definition."""
     if row.what == "plot":
         return show_plot(a, row.plot)
     if row.what == "report":
@@ -1330,7 +1330,7 @@ if Gui is not None:
         return _v2(path) if os.path.isfile(path) else QtGui.QIcon()
 
     def _checked(base):
-        ""
+        """base with SolidWorks' small green check at its bottom right (a meshed Mesh)."""
         pm = base.pixmap(32, 32) if not base.isNull() else QtGui.QPixmap(32, 32)
         if base.isNull():
             pm.fill(Qt.transparent)
@@ -1344,7 +1344,7 @@ if Gui is not None:
         return QtGui.QIcon(pm)
 
     class StudyTree(QtWidgets.QTreeWidget):
-        ""
+        """The rows of one study (Simulation) or project (Flow), with SolidWorks' menus and double-clicks."""
 
         def __init__(self, flow=False, parent=None):
             super().__init__(parent)
@@ -1392,7 +1392,7 @@ if Gui is not None:
 
         def event(self, e):
             # FreeCAD's Edit > Copy / Paste (Std_Copy: copies to the system clipboard with the export dialog) would
-
+            # take the keys first: in the study tree they copy the study's rows, as SolidWorks does
             try:
                 if e.type() == QtCore.QEvent.ShortcutOverride and self._clip_key(e):
                     e.accept()
@@ -1453,7 +1453,7 @@ if Gui is not None:
                 top = self._add(None, root)
                 top.setFlags(top.flags() | Qt.ItemIsEditable)
                 for it in self._items():
-
+                    # a folder that was not there before opens (SolidWorks: Results comes up open after a run)
                     if first or self._path(it) in opened or (known and self._path(it) not in known):
                         it.setExpanded(True)
                 f = top.font(0)
@@ -1521,7 +1521,7 @@ if Gui is not None:
                 else:
                     m.addAction(text).triggered.connect(lambda _=False, f=fn: self._run(f))
                 if text != "-":
-                    try:
+                    try:                                        # SolidWorks' command icons beside the rows
                         from . import simrcmenus
                         ic = simrcmenus.icon_for(text)
                         if ic is not None:
@@ -1560,7 +1560,7 @@ if Gui is not None:
                 QtCore.QTimer.singleShot(0, refresh)
 
     class StudyPane(QtWidgets.QWidget):
-        ""
+        """The lower part of the FeatureManager pane while a study tab is in front: SolidWorks' Simulation study tree."""
 
         def __init__(self, parent=None):
             super().__init__(parent)
@@ -1594,7 +1594,7 @@ if Gui is not None:
             if names != [self.pick.itemText(i) for i in range(self.pick.count())]:
                 self.pick.clear()
                 self.pick.addItems(names)
-            self.pick.setVisible(len(ps) > 1)
+            self.pick.setVisible(len(ps) > 1)          # SolidWorks shows one project: the configuration's
             self.projects = ps
             from . import addintabs
             act = addintabs._active_analysis(doc)
@@ -1737,7 +1737,7 @@ if Gui is not None:
         return doc
 
     def tab_entries(doc, a):
-        ""
+        """Right-click a study tab (a) or Model (None) of a part: SolidWorks' study tab menu."""
         out = []
         if a is not None:
             def ask_rename():
@@ -1847,7 +1847,7 @@ if Gui is not None:
                 e.ignore()
 
         def dropEvent(self, e):
-            ""
+            """A fixture, load or connector dropped on a study's tab: a copy in that study (SolidWorks)."""
             b = self._study_at(e) if _ours(e) else None
             if b is None:
                 e.ignore()
@@ -1917,7 +1917,7 @@ if Gui is not None:
         st._fw_simtree = True
 
     def _patch_featuretree():
-        ""
+        """FreeCAD's analyses leave the FeatureManager design tree: SolidWorks keeps studies under their tabs."""
         from . import fmtree
         cls = fmtree.Model
         if getattr(cls, "_fw_nostudies", False):
@@ -1945,9 +1945,9 @@ if Gui is not None:
     _TIMER = []
 
     def hide_result_pipelines(doc):
-        ""
-
-
+        """A study's FreeCAD result pipelines stay hidden: SolidWorks shows no legend until a plot is shown, and a
+        pipeline left visible (a study solved by FreeCAD's own tools, then saved) drew FreeCAD's own -0.5..+0.5 colour
+        bar over the model when the part was opened again."""
         hidden = []
         for a in [o for o in doc.Objects if is_study(o)]:
             for o in list(getattr(a, "Group", []) or []):

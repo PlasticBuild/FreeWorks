@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Tools > Blocks submenu for the sketch blocks (blocks.py has the commands)."""
 import FreeCAD as App
 import FreeCADGui as Gui
 

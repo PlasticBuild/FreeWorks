@@ -76,6 +76,51 @@ def _surface_hits(face_shape, p, d):
     return [h for h in hits if h > 1e-6]
 
 
+# Each position ends at its own depth (Mod/FreeWorks PMHoleOwnEnds): the end conditions where the
+# positions can need different depths. Up To Vertex is a plane through the vertex square to the
+# hole, the same depth for every position.
+OWN_ENDS = ("Up To Next", "Up To Surface", "Offset From Surface")
+
+
+def position_depths(hole, end, target="", offset=0.0, reverse=False):
+    """([(position, its own depth or None)], the way the holes go): where each position's hole
+    ends by itself (Up To Next, Up To Surface, Offset From Surface)."""
+    pts, n = _points(hole)
+    if not pts:
+        return [], -n
+    base = hole.BaseFeature.Shape if hole.BaseFeature is not None else None
+    d = _into(base, pts, n)
+    rows = []
+    if end == "Up To Next":
+        if base is None or base.isNull():
+            return [(p, None) for p in pts], d
+        for p in pts:
+            inside = _ray(p - d * 1e-6, d).common(base)
+            spans = sorted(((e.Vertexes[0].Point - p).dot(d), (e.Vertexes[-1].Point - p).dot(d)) for e in inside.Edges)
+            spans = [(min(a, b), max(a, b)) for a, b in spans]
+            first = [b for a, b in sorted(spans) if a < 1e-3]
+            rows.append((p, first[0] if first else None))
+        return rows, d
+    obj, sub = _target(hole.Document, target)
+    if obj is None or end not in ("Up To Surface", "Offset From Surface"):
+        return [(p, None) for p in pts], d
+    if obj.TypeId in PLANES and not sub:
+        pl = obj.getGlobalPlacement()
+        face = Part.Plane(pl.Base, pl.Rotation.multVec(V(0, 0, 1))).toShape(-FAR, FAR, -FAR, FAR)
+    else:
+        face = obj.Shape.getElement(sub) if sub else obj.Shape
+        if getattr(face, "Faces", None) and face.Faces and isinstance(face.Faces[0].Surface, Part.Plane):
+            f = face.Faces[0]
+            face = Part.Plane(f.CenterOfMass, f.normalAt(0, 0)).toShape(-FAR, FAR, -FAR, FAR)
+    for p in pts:
+        hits = _surface_hits(face, p, d)
+        reach = min(hits) if hits else None
+        if reach is not None and end == "Offset From Surface":
+            reach += offset if reverse else -offset
+        rows.append((p, reach if reach is not None and reach > 1e-6 else None))
+    return rows, d
+
+
 def depth(hole, end, target="", offset=0.0, reverse=False):
     """The depth the end condition gives the hole, or None when it can't be worked out."""
     pts, n = _points(hole)

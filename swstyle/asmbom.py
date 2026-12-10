@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Bill of Materials in an assembly (Assembly tab > Bill of Materials, Insert > Tables >
+Bill of Materials...).
 
-
-
-
-
-
-
-
-
-
+The Bill of Materials PropertyManager (Table Template, BOM Type, Part Configuration Grouping,
+Keep Missing Items, Item Numbers) makes "Bill of Materials1" in the assembly. The FeatureManager
+shows it in a Tables folder under Annotations, the table floats over the graphics area (drag its
+title to move it; Hide/Show it from the tree) and it follows the assembly: a component added,
+deleted or replaced changes the rows at the next rebuild. Double-click (Edit Feature) opens the
+PropertyManager again. The rows are kept in a spreadsheet under the feature, the same rows a
+drawing's Bill of Materials of this assembly makes (drawtables).
+"""
 
 _FW_SEEN = set()
 
@@ -125,8 +125,8 @@ def chosen_configs(bom):
 
 
 def compute_rows(bom):
-    ""
-
+    """The BOM's rows (header first) from its assembly now. With several configurations chosen,
+    SolidWorks' "<configuration>/QTY." column for each in place of QTY."""
     dt = _dt()
     asm = assembly_of_bom(bom)
     if asm is None:
@@ -506,7 +506,7 @@ def _drop_overlay(bom):
 
 # ---------------------------------------------------------------- PropertyManager
 class BomPanel:
-    ""
+    """SolidWorks' Bill of Materials PropertyManager for an assembly."""
 
     def __init__(self, asm, bom=None):
         dt = _dt()
@@ -559,7 +559,7 @@ class BomPanel:
         box, gl = group("Part Configuration Grouping")
         self.grouping = []
         for n, k in enumerate(dt.CONFIG_GROUPING):
-
+            # pkg308 (look audit AN1): SolidWorks wraps these long labels; a radio's own text does not wrap,
             # so the radio carries no text and a word-wrapped label beside it picks it on a click
             row = QtWidgets.QWidget(box)
             hl = QtWidgets.QHBoxLayout(row)

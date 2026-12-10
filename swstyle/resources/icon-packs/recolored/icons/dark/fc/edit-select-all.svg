@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:ns1="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:ns2="http://www.inkscape.org/namespaces/inkscape" xmlns:ns3="http://www.w3.org/1999/xlink" xmlns:ns5="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" width="64px" height="64px" id="svg2980" ns1:version="0.32" ns2:version="0.48.5 r10040" ns1:docname="edit-select-box.svg" ns2:output_extension="org.inkscape.output.svg.inkscape" version="1.1">
+  <defs id="defs2982">
+    <linearGradient ns2:collect="always" id="linearGradient3861">
+      <stop style="stop-color:#70a4ca;stop-opacity:1;" offset="0" id="stop3863" />
+      <stop style="stop-color:#95bbd5;stop-opacity:1" offset="1" id="stop3865" />
+    </linearGradient>
+    <linearGradient ns2:collect="always" id="linearGradient3765">
+      <stop style="stop-color:#b9c5cc;stop-opacity:1;" offset="0" id="stop3767" />
+      <stop style="stop-color:#e1e8eb;stop-opacity:1" offset="1" id="stop3769" />
+    </linearGradient>
+    <linearGradient id="linearGradient3864">
+      <stop id="stop3866" offset="0" style="stop-color:#8cc8f0;stop-opacity:1;" />
+      <stop id="stop3868" offset="1" style="stop-color:#3692e5;stop-opacity:1;" />
+    </linearGradient>
+    <ns2:perspective ns1:type="inkscape:persp3d" ns2:vp_x="0 : 32 : 1" ns2:vp_y="0 : 1000 : 0" ns2:vp_z="64 : 32 : 1" ns2:persp3d-origin="32 : 21.333333 : 1" id="perspective2988" />
+    <ns2:perspective id="perspective2872" ns2:persp3d-origin="0.5 : 0.33333333 : 1" ns2:vp_z="1 : 0.5 : 1" ns2:vp_y="0 : 1000 : 0" ns2:vp_x="0 : 0.5 : 1" ns1:type="inkscape:persp3d" />
+    <ns2:perspective id="perspective2902" ns2:persp3d-origin="0.5 : 0.33333333 : 1" ns2:vp_z="1 : 0.5 : 1" ns2:vp_y="0 : 1000 : 0" ns2:vp_x="0 : 0.5 : 1" ns1:type="inkscape:persp3d" />
+    <ns2:perspective id="perspective2902-9" ns2:persp3d-origin="0.5 : 0.33333333 : 1" ns2:vp_z="1 : 0.5 : 1" ns2:vp_y="0 : 1000 : 0" ns2:vp_x="0 : 0.5 : 1" ns1:type="inkscape:persp3d" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3765" id="linearGradient3000" gradientUnits="userSpaceOnUse" x1="35" y1="51" x2="31" y2="18" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3861" id="linearGradient3867" x1="34" y1="56" x2="24" y2="6" gradientUnits="userSpaceOnUse" />
+  </defs>
+  <ns1:namedview id="base" pagecolor="#ffffff" bordercolor="#666666" borderopacity="1.0" ns2:pageopacity="0.0" ns2:pageshadow="2" ns2:zoom="7.7781746" ns2:cx="24.010848" ns2:cy="34.648849" ns2:current-layer="layer1" showgrid="true" ns2:document-units="px" ns2:grid-bbox="true" ns2:window-width="1600" ns2:window-height="837" ns2:window-x="0" ns2:window-y="27" ns2:window-maximized="1">
+    <ns2:grid type="xygrid" id="grid2991" empspacing="2" visible="true" enabled="true" snapvisiblegridlinesonly="true" />
+  </ns1:namedview>
+  <metadata id="metadata2985">
+    <rdf:RDF>
+      <ns5:Work rdf:about="">
+        <dc:format>image/svg+xml</dc:format>
+        <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage" />
+        <dc:title />
+      </ns5:Work>
+    </rdf:RDF>
+  </metadata>
+  <g id="layer1" ns2:label="Layer 1" ns2:groupmode="layer">
+    <path style="fill:url(#linearGradient3867);stroke:#427ea9;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:6;fill-opacity:1" d="m 2.9999997,3.0000001 57.9999993,0 0,57.9999989 -57.9999993,0 z" id="rect3002" ns2:connector-curvature="0" />
+    <g id="g2996" transform="matrix(-1,0,0,1,64,0)">
+      <path ns1:nodetypes="cccccccc" ns2:connector-curvature="0" id="path3761" d="M 7,49 15,57 35,37 41,49 57,7 15,23 27,29 z" style="fill:url(#linearGradient3000);fill-opacity:1;stroke:#8596a3;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none" />
+      <path ns1:nodetypes="cccccccc" ns2:connector-curvature="0" id="path3763" d="M 9.8181818,49 30.363636,28.363636 20,23.272727 53.545455,10.454545 40.727273,44 35.636364,33.636364 15,54.181818 z" style="fill:none;stroke:#e1e8eb;stroke-width:2;stroke-linecap:butt;stroke-linejoin:miter;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none" />
+    </g>
+    <path style="fill:none;stroke:#95bbd5;stroke-width:2;stroke-linecap:round;stroke-linejoin:miter;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:6" d="M 5,5 59,5 59,59 5,59 z" id="rect3002-6" ns2:connector-curvature="0" />
+  </g>
+</svg>

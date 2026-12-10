@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A sketch entity, model edge or model face before the plane it lies on.
 
-
-
-
-
-
-
-
+SolidWorks picks the highlighted sketch line, edge or point when it lies on a shown plane: the plane is picked only
+where nothing else is under the pointer. FreeCAD's click can land on the plane's face while the highlight (the
+preselection) is on the sketch circle drawn on it, and then the whole plane is selected. This puts the click back on
+what was highlighted: when a click in the 3D view selects a datum plane as a whole while another object's edge or
+vertex is highlighted under the pointer, that edge or vertex is selected instead; inside the plane (away from its
+outline) a model face under the pointer is taken too, as SolidWorks picks a plane by its border.
+"""
 
 _FW_SEEN = set()
 
@@ -123,7 +123,7 @@ def _outline(plane):
 
 
 def _on_border(doc, plane, pnt):
-    ""
+    """True when the click is on the plane's outline, where SolidWorks picks the plane (inside it, the model)."""
     corners = _outline(plane)
     if len(corners) < 4 or pnt is None:
         return False
@@ -201,7 +201,7 @@ class _Observer:
             gdoc = Gui.getDocument(doc)
             if gdoc is not None and gdoc.getInEdit() is not None:
                 return              # a sketch or feature in edit picks its own way
-
+            # SolidWorks: inside a shown plane the model under it is picked (a face too); on its outline, the plane
             faces = not _on_border(doc, obj, pnt)
             want = _wanted(_preselection(), obj, faces)
             if want is None:

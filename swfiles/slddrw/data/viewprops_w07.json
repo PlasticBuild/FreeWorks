@@ -1,0 +1,50 @@
+{
+ "display": {
+  "fields": [
+   [
+    "moUnitComponent_c",
+    1,
+    558,
+    1
+   ],
+   [
+    "moUnitComponent_c",
+    1,
+    564,
+    1
+   ]
+  ],
+  "values": {
+   "base": [
+    "02",
+    "00"
+   ],
+   "hlr": [
+    "02",
+    "00"
+   ],
+   "hlv": [
+    "01",
+    "00"
+   ],
+   "shaded": [
+    "03",
+    "01"
+   ],
+   "wireframe": [
+    "00",
+    "00"
+   ]
+  }
+ },
+ "tangent": {
+  "fields": [],
+  "values": {
+   "base": [],
+   "hidden": [],
+   "fonted": []
+  }
+ },
+ "parts": 4,
+ "note": "drw-witness-07 (4 parts). Display style = Drawing View1's moUnitComponent_c +558 (0 wireframe, 1 HLV, 2 HLR, 3 shaded) and +564 (1 shaded). moEdgeRef_c +16 changes on every re-save by the other CAD program (W00 vs W32 HLR, same style) - not a style field, left out. Shaded with edges and tangent edges not witnessed (API calls failed): refused."
+}

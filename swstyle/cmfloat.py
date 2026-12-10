@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""SolidWorks' floating CommandManager tabs: a tab dragged down off the CommandManager's tab row
+becomes its own small window with that tab's buttons, which can be moved anywhere. Its tab
+leaves the row while it floats; closing the window (or double-clicking its title) puts the tab
+back in its place.
+"""
 
 _FW_SEEN = set()
 
@@ -118,7 +118,7 @@ class TabFloat(QtCore.QObject):
             at = min(index, len(bar.pages))
             bar.pages.insert(at, page)
             bar.stack.insertWidget(at, page)
-            bar.tabs.set_titles([p.title for p in bar.pages])
+            bar.tabs.set_titles([ribbon.shown_title(p) for p in bar.pages])
             bar.tabs.current = -1
             bar.tabs.set_current(at)
         except Exception as error:

@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:ns1="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:ns2="http://www.inkscape.org/namespaces/inkscape" xmlns:ns3="http://www.w3.org/1999/xlink" xmlns:ns5="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" width="64px" height="64px" id="svg3364" ns1:version="0.32" ns2:version="0.48.5 r10040" ns1:docname="PartDesign_Fillet.svg" ns2:output_extension="org.inkscape.output.svg.inkscape" version="1.1">
+  <defs id="defs3366">
+    <linearGradient ns2:collect="always" id="linearGradient3854">
+      <stop style="stop-color:#347dae;stop-opacity:1;" offset="0" id="stop3856" />
+      <stop style="stop-color:#458bb9;stop-opacity:1" offset="1" id="stop3858" />
+    </linearGradient>
+    <linearGradient id="linearGradient3776">
+      <stop style="stop-color:#3e9dca;stop-opacity:1;" offset="0" id="stop3778" />
+      <stop style="stop-color:#246482;stop-opacity:1;" offset="1" id="stop3780" />
+    </linearGradient>
+    <linearGradient id="linearGradient3835">
+      <stop id="stop3837" offset="0" style="stop-color:#699bc4;stop-opacity:1;" />
+      <stop id="stop3839" offset="1" style="stop-color:#89b0d0;stop-opacity:1;" />
+    </linearGradient>
+    <linearGradient id="linearGradient3827">
+      <stop style="stop-color:#1c2b36;stop-opacity:1;" offset="0" id="stop3829" />
+      <stop style="stop-color:#1c2b36;stop-opacity:0;" offset="1" id="stop3831" />
+    </linearGradient>
+    <linearGradient id="linearGradient3864">
+      <stop id="stop3866" offset="0" style="stop-color:#3e9dca;stop-opacity:1;" />
+      <stop id="stop3868" offset="1" style="stop-color:#246482;stop-opacity:1;" />
+    </linearGradient>
+    <linearGradient id="linearGradient3593">
+      <stop style="stop-color:#2caae4;stop-opacity:1;" offset="0" id="stop3595" />
+      <stop style="stop-color:#1c7dda;stop-opacity:1;" offset="1" id="stop3597" />
+    </linearGradient>
+    <ns2:perspective ns1:type="inkscape:persp3d" ns2:vp_x="-24.909091 : 16.545455 : 1" ns2:vp_y="0 : 1000 : 0" ns2:vp_z="116.36364 : 23.818182 : 1" ns2:persp3d-origin="32 : 21.333333 : 1" id="perspective3372" />
+    <radialGradient ns2:collect="always" ns3:href="#linearGradient3593-0" id="radialGradient3004-8" gradientUnits="userSpaceOnUse" gradientTransform="translate(-320.59978,-6.63068)" cx="330.63791" cy="39.962704" fx="330.63791" fy="39.962704" r="19.571428" />
+    <linearGradient id="linearGradient3593-0">
+      <stop style="stop-color:#94cbed;stop-opacity:1;" offset="0" id="stop3595-2" />
+      <stop style="stop-color:#699bc4;stop-opacity:1;" offset="1" id="stop3597-1" />
+    </linearGradient>
+    <radialGradient r="19.571428" fy="39.962704" fx="330.63791" cy="39.962704" cx="330.63791" gradientTransform="matrix(-0.93227784,0,0,1.3554421,396.33347,-27.208207)" gradientUnits="userSpaceOnUse" id="radialGradient3036" ns3:href="#linearGradient3593-0" ns2:collect="always" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3593" id="linearGradient3799" x1="5.3636365" y1="34" x2="57" y2="34" gradientUnits="userSpaceOnUse" gradientTransform="matrix(1.2844364,0,0,1.2700541,-1.1984108,-15.131825)" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3776" id="linearGradient3784" x1="24.566774" y1="12.948906" x2="17.990864" y2="28.911695" gradientUnits="userSpaceOnUse" />
+    <linearGradient gradientTransform="matrix(1.2080212,0,0,1.1944945,0.30193058,-10.822302)" ns2:collect="always" ns3:href="#linearGradient3786" id="linearGradient3792" x1="22" y1="25" x2="18" y2="38" gradientUnits="userSpaceOnUse" spreadMethod="reflect" />
+    <linearGradient ns2:collect="always" id="linearGradient3786">
+      <stop style="stop-color:#3a9bc9;stop-opacity:1" offset="0" id="stop3788" />
+      <stop style="stop-color:#2c7ba1;stop-opacity:1" offset="1" id="stop3790" />
+    </linearGradient>
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3854" id="linearGradient3860" x1="-32" y1="45" x2="-38" y2="24" gradientUnits="userSpaceOnUse" gradientTransform="matrix(1.2080212,0,0,1.1944945,101.77571,-10.822302)" />
+  </defs>
+  <ns1:namedview id="base" pagecolor="#ffffff" bordercolor="#666666" borderopacity="1.0" ns2:pageopacity="0.0" ns2:pageshadow="2" ns2:zoom="5.3637276" ns2:cx="-14.148142" ns2:cy="39.291038" ns2:current-layer="g3780" showgrid="true" ns2:document-units="px" ns2:grid-bbox="true" ns2:window-width="1600" ns2:window-height="873" ns2:window-x="0" ns2:window-y="27" ns2:window-maximized="1">
+    <ns2:grid type="xygrid" id="grid3039" empspacing="2" visible="true" enabled="true" snapvisiblegridlinesonly="true" />
+  </ns1:namedview>
+  <metadata id="metadata3369">
+    <rdf:RDF>
+      <ns5:Work rdf:about="">
+        <dc:format>image/svg+xml</dc:format>
+        <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage" />
+        <dc:title />
+        <dc:creator>
+          <ns5:Agent>
+            <dc:title>[wmayer]</dc:title>
+          </ns5:Agent>
+        </dc:creator>
+        <dc:title>PartDesign_Fillet</dc:title>
+        <dc:date>2012-09-10</dc:date>
+        <dc:relation>https://www.freecad.org/wiki/index.php?title=Artwork</dc:relation>
+        <dc:publisher>
+          <ns5:Agent>
+            <dc:title>FreeCAD</dc:title>
+          </ns5:Agent>
+        </dc:publisher>
+        <dc:identifier>FreeCAD/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_</dc:identifier>
+        <dc:rights>
+          <ns5:Agent>
+            <dc:title>FreeCAD LGPL2+</dc:title>
+          </ns5:Agent>
+        </dc:rights>
+        <ns5:license>https://www.gnu.org/copyleft/lesser.html</ns5:license>
+        <dc:contributor>
+          <ns5:Agent>
+            <dc:title>[agryson] Alexander Gryson</dc:title>
+          </ns5:Agent>
+        </dc:contributor>
+      </ns5:Work>
+    </rdf:RDF>
+  </metadata>
+  <g id="layer1" ns2:label="Layer 1" ns2:groupmode="layer">
+    <g id="g3780" transform="matrix(0.82780005,0,0,0.83717425,-0.2499405,9.0601524)">
+      <path ns1:nodetypes="ccccc" id="rect2568" d="m 3.9259975,33.373993 33.8245935,11.944945 0,14.333933 L 3.9259975,47.707927 z" style="fill:#458bb9;fill-opacity:1;fill-rule:evenodd;stroke:#2c5671;stroke-width:2.4024775;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" ns2:connector-curvature="0" />
+      <path ns1:nodetypes="ccccc" id="rect2568-6" d="m 6.3420406,36.718578 28.9925084,10.272652 0,9.317057 L 6.3420406,46.035634 z" style="fill:none;stroke:#71a6c7;stroke-width:2.4024775;stroke-linecap:butt;stroke-linejoin:miter;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" ns2:connector-curvature="0" />
+      <path style="fill:url(#linearGradient3860);fill-opacity:1;stroke:#2c5671;stroke-width:2.4024775;stroke-linecap:butt;stroke-linejoin:round;stroke-opacity:1" d="m 37.750589,59.652874 0,-14.333935 c 2e-6,-20.306407 10.872191,-28.667869 24.160424,-33.445845 l 12.080212,-4.7779785 0,33.4458465 z" id="path3066" ns2:connector-curvature="0" ns1:nodetypes="cccccc" />
+      <path style="fill:none;stroke:#458bb9;stroke-width:2.4024775;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" d="m 40.166633,55.472142 0,-12.542193 c 0,-15.528428 9.664169,-23.889889 20.838365,-28.070619 l 10.570186,-4.180732 0.302006,28.070621 z" id="path3066-3" ns2:connector-curvature="0" ns1:nodetypes="cccccc" />
+      <g transform="matrix(1.2080212,0,0,1.1944945,0.30193058,-10.822302)" id="g3009">
+        <path ns1:nodetypes="ccccc" id="path2573" d="M 35,5 61,15 51.000002,18.999999 23,9 z" style="fill:#71a6c7;fill-opacity:1;fill-rule:evenodd;stroke:#2c5671;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" ns2:connector-curvature="0" />
+        <path ns1:nodetypes="ccccc" d="M 51.000002,18.999999 C 37.000003,23.999999 31,33 31,47 L 3,37 C 3,29 9,11 23,9 z" style="fill:#3a9bc9;fill-opacity:1;fill-rule:evenodd;stroke:#1f5873;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" id="rect3347" ns2:connector-curvature="0" />
+      </g>
+      <path ns1:nodetypes="ccccc" d="M 55.3877,12.111992 C 47.41476,15.456576 36.542569,23.818037 35.334549,41.974353 L 6.3420406,31.701701 C 8.7580826,15.456576 17.214231,3.5116318 28.086421,2.3171374 z" style="fill:url(#linearGradient3792);fill-opacity:1;stroke:#3a9bc9;stroke-width:2.4024775;stroke-linecap:butt;stroke-linejoin:miter;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" id="rect3347-3" ns2:connector-curvature="0" />
+    </g>
+  </g>
+</svg>

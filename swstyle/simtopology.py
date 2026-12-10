@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Topology Study, as SolidWorks has it (New Study > Design Insight > Topology Study), on CalculiX.
 
+- The study holds the part, its material, Fixtures and External Loads as a static study does, plus Goals and
+  Constraints (Best Stiffness to Weight ratio, with a mass constraint: Reduce mass by a percentage) and Manufacturing
+  Controls (Preserved Region: the faces where loads and fixtures are applied, and faces you pick).
+- Run solves the static study again and again (CalculiX), each time giving every element of the mesh a relative mass
+  density between almost nothing and full material (the SIMP method: stiffness = density^3 x E). Each pass moves the
+  densities (optimality criteria, with a filter over neighbouring elements so no checkerboard forms) toward the
+  stiffest layout that keeps the mass asked for. Preserved elements stay full.
+- Results: Material Mass1 (-Material Mass-) shows the elements whose density is above the slider's level (Light to
+  Heavy) as a shape over the hidden part. Export Smoothed Mesh makes a smoothed mesh of that shape, kept in the
+  document.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Goals, as SolidWorks has them: Best Stiffness to Weight ratio (least compliance at the mass constraint), Minimize
+Maximum Displacement (at the mass constraint) and Minimize Mass with Displacement constraint (a limit in mm, or a factor
+of the full part's largest displacement). The displacement goals add a unit load at the node that moves most and read
+the mutual energy of each element from a third load case (F + unit) to get each element's share of that displacement.
+Manufacturing Controls: Preserved Region, Thickness Control (a minimum member thickness: the filter's reach), Demold
+Direction (no undercuts along a pull direction, or from both sides) and Symmetry (one, two or three planes)."""
 
 _FW_SEEN = set()
 
@@ -146,7 +146,7 @@ def plane_of(doc, ref):
 
 
 def control_rows(a):
-    ""
+    """The Manufacturing Controls the study uses, as SolidWorks lists them under the folder."""
     v = values(a)
     out = []
     if v.get("preserve_loads", True) or v.get("faces"):

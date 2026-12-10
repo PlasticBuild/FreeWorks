@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' referenced configuration per component: two instances of one part can show two of
+its configurations at the same time (Component Properties > Referenced configuration, the
+context toolbar's configuration list, Configure Component, Insert Components' configuration).
 
-
-
-
-
-
-
-
-
+An instance that shows the part's active configuration links the part itself. An instance that
+shows another one links a copy FreeCAD keeps of the part (App::Link copy on change, Tracking: an
+edit of the part reaches the copy). The part's top object gets an FwConfiguration property marked
+CopyOnChange, so the link carries the configuration name; the copy's configuration table shows it.
+The copy and its group stay out of the FeatureManager tree, and the part's name, BOM item,
+Open Part and same-part checks use the part itself (source())."""
 
 _FW_SEEN = set()
 
@@ -206,7 +206,7 @@ def reapply(comp):
         return False
     if want not in names(comp):
         # cfg130: the part's configuration was deleted: the instance kept its name and its old size. As
-
+        # SolidWorks, it shows the part's active configuration and says so
         src = source(comp)
         App.Console.PrintWarning("FreeCAD: %s: configuration \"%s\" of %s no longer exists; it shows \"%s\".\n"
                                  % (comp.Label, want, src.Document.Label if src is not None else "the part",

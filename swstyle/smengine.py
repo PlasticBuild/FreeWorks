@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""Engines behind the Sheet Metal and Weldments tabs. Weldments are FreeWorks' own (stock FreeCAD);
+the FrameForge add-on is optional and only adds its own tables. Sheet metal uses the SheetMetal add-on
+(installed in FreeCAD's user Mod folder); its commands are loaded here without switching to its
+workbench, so the tab's buttons work from the part as it is open."""
 
 _FW_SEEN = set()
 
@@ -53,7 +53,7 @@ def _load_sheetmetal():
         tools = importlib.import_module("SheetMetalTools")
         source = "SheetMetal add-on"
     except Exception:
-
+        # stock FreeCAD: use the engine core that ships with FreeWorks (../smcore)
         import sys
         core = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "smcore")
         if not os.path.isfile(os.path.join(core, "SheetMetalTools.py")):
@@ -128,7 +128,7 @@ _weldments = [False]
 
 
 def _load_weldments():
-    ""
+    """The Weldments tab's commands: FreeWorks' own, on stock FreeCAD."""
     if _weldments[0]:
         return True
     from . import weconnection, wecutlist, weendcap, wegusset, wemember, wepierce, westructure, wetrim, weweld

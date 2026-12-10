@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Tools > Envelope Publisher and Tools > Asset Publisher.
 
+Envelope Publisher (assemblies): copies components of the top-level assembly into one of its
+subassemblies as envelopes (reference-only, out of the BOM and mass properties), at the same place,
+so the subassembly can be worked on with its surroundings. The PropertyManager has Envelope
+Components (picks, or Select by Box: what touches the target's box), Target Assembly and Update
+published envelopes, which puts the copies back where their sources are now.
 
-
-
-
-
-
-
-
-
-
-
+Asset Publisher (parts and assemblies): publishes the model as an asset: an asset name, the
+mounting (the model's mate references, which mate it when it is inserted) and connection points
+(picked vertices, points or coordinate systems). The result is a Published Asset feature in the
+model's tree.
+"""
 
 _FW_SEEN = set()
 
@@ -133,7 +133,7 @@ class _Picks(QtWidgets.QListWidget):
 
 
 class EnvelopePublisherPanel:
-    ""
+    """SolidWorks' Envelope Publisher PropertyManager."""
 
     def __init__(self, asm):
         self.asm, self.doc = asm, asm.Document
@@ -375,8 +375,8 @@ def publish_asset(doc, name, mounting, points, feature=None):
 
 
 class AssetPublisherPanel:
-    ""
-
+    """SolidWorks' Asset Publisher PropertyManager: Asset name, Geometric Mounting (mate
+    references) and Connection Points."""
 
     def __init__(self, doc, feature=None):
         from . import asmrefgeom
@@ -435,8 +435,8 @@ class AssetPublisherPanel:
         OPEN.append(self)
 
     def _mate_reference(self):
-        ""
-
+        """Mate references are made with their own PropertyManager: close this one first, as
+        SolidWorks asks you to define them before publishing."""
         self.note.setText("Make the mate reference (Insert > Reference Geometry > Mate Reference), "
                           "then open Asset Publisher again.")
         self.reject()

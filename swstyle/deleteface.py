@@ -197,6 +197,16 @@ def delete_faces(base, faces, option, tangent=False):
             return sewn
         except Exception:
             return shell
+    if len(faces) == 1 and len(base.Solids) == 1 and len(base.Faces) == 8:
+        from swfiles.delete_patch import close, cylinder_data, delete_face, stock_cap
+
+        cylinders = [item for item in base.Faces if cylinder_data(item) is not None]
+        if (len(cylinders) == 2 and all(close(item.BoundBox.ZLength, base.BoundBox.ZLength) for item in cylinders)
+                and sum(isinstance(item.Surface, Part.Plane) for item in base.Faces) == 6):
+            face = faces[0]
+            if any(item.isSame(face) for item in cylinders) or (
+                    tangent and stock_cap(base, face) and len(face.Wires) == 3):
+                return delete_face(base, face, 3 if tangent else 2)
     # Delete and Fill
     fills = fill_faces(boundary_loops(keep), keep, tangent)
     sewn = Part.Compound(keep + fills)
@@ -577,7 +587,7 @@ class DeleteFacePanel:
         if node is None:
             return
         try:
-            Gui.ActiveDocument.ActiveView.getSceneGraph().removeChild(node)
+            from . import scenedetach; scenedetach.detach_later(Gui.ActiveDocument.ActiveView.getSceneGraph(), node)   # issue #17: not mid-traversal
         except Exception as _fw_err:
             _fw_log("deleteface.py:570", _fw_err)
 

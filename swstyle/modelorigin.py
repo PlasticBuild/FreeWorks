@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' model origin: two short grey arrows at the part's or assembly's origin (blue while
+the origin is picked) when View > Hide/Show > Origins is on, instead of FreeCAD's origin dot.
 
-
-
-
-
-
+Drawn the way sketchorigin.py draws the red sketch origin: a screen-sized pair of arrows along the
+origin's X and Y, checked every 200 ms so they keep their size as the view zooms and follow the
+pick. One pair per shown origin (a body's and the document's). FreeCAD's own origin features stay
+as they are, so they can still be picked. Mod/FreeWorks ModelOriginArrows false switches it off."""
 
 _FW_SEEN = set()
 
@@ -161,7 +161,7 @@ class ModelOrigin(QtCore.QObject):
         root.addChild(depth)
         from .sketchorigin import glyph_points, glyph_shapes
         for pl, px, picked in items:
-
+            # the same glyph as the sketch origin, as SolidWorks draws both: long Y, short X, filled heads
             points = [pl.multVec(App.Vector(x, y, 0)) for x, y in glyph_points(k * px)]
             sep = coin.SoSeparator()
             colour = coin.SoBaseColor()

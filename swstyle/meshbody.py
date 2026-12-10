@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Features > Convert to Mesh Body.
 
-
-
-
-
-
+A PropertyManager in place of FreeCAD's mesher dialog: pick the bodies, keep the originals or
+not, and set the mesh refinement from Coarse to Fine (or the maximum distance and angle under
+Advanced). The new mesh body shows at once and follows the settings; the check keeps it, the
+cross takes it back.
+"""
 
 _FW_SEEN = set()
 
@@ -144,7 +144,7 @@ if Gui is not None:
             if shape is None or shape.isNull() or not (shape.Solids or shape.Faces) or obj in self.meshes:
                 return False
             if obj in self.sources:
-                self.sources.remove(obj)
+                self.sources.remove(obj)       # a second pick takes it out, as in SolidWorks
             else:
                 self.sources.append(obj)
             self.list.clear()
@@ -224,7 +224,7 @@ if Gui is not None:
                 return False
             for src in self.sources:
                 try:
-                    src.ViewObject.Visibility = False
+                    src.ViewObject.Visibility = False      # SolidWorks hides the original body
                 except Exception as _fw_err:
                     _fw_log("meshbody.py:228", _fw_err)
             if not self.keep.isChecked():

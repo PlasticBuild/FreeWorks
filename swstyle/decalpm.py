@@ -1,29 +1,29 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Decals PropertyManager, on the picture-plane decals Edit Decal makes (insertextras).
 
+Three tabs, as in SolidWorks:
 
+- Image: the decal's preview, Image file path with Browse..., Save Decal... (a .fwdecal file
+  the Task Pane's Decals folder lists), and the Mask Image group: No mask, Image mask file (white
+  shows the decal, black hides it), Selective color mask (the colours picked are left out) and
+  Use decal image alpha channel.
+- Mapping: Selected Geometry (the face the decal is on; pick another to move it), Mapping type
+  (Label, Projection, Spherical, Cylindrical; on a flat face Spherical and Cylindrical lie as
+  Label does; on a curved face Label and Cylindrical wrap round a cylinder or cone, Spherical round
+  a sphere, and Projection casts the picture along its direction), Projection direction, Horizontal and Vertical location, then Size/Orientation:
+  Fixed aspect ratio, Fit width to selection, Fit height to selection, Width, Height, Rotation,
+  Mirror horizontally, Mirror vertically.
+- Illumination: Use underlying appearance's illumination properties, or the decal's own
+  Transparent amount.
 
+The decal's settings are kept on its picture plane; the picture it shows (mirrored and masked)
+is made in FreeCAD's cache folder from the original image, so the original is never changed.
+OK keeps the changes, Cancel puts back what was there (a new decal goes away).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The Task Pane's Decals folder lists FreeWorks' own decals (drawn here, no outside pictures)
+and the ones saved with Save Decal...; double-click puts one on the picked face, or drag
+it onto a face. On a curved face the picture is draped over the face itself (drape()).
+"""
 
 _FW_SEEN = set()
 
@@ -235,7 +235,7 @@ def place(plane):
     return True
 
 
-
+# ---- the decal follows its face (SolidWorks: a decal stays mapped to its face when the part changes)
 
 def _sig_shape(obj):
     """The shape a decal's face is remembered in: a component's (link's) shape without the component's
@@ -329,7 +329,7 @@ class _Watch:
             QtCore.QTimer.singleShot(0, lambda: redrape(name))
 
     def slotChangedObject(self, obj, prop):
-
+        # SolidWorks: a decal hides and shows with the part it is on
         if prop != "Visibility" or getattr(obj, "TypeId", "") == "Image::ImagePlane":
             return
         try:
@@ -360,9 +360,9 @@ class _Watch:
             _drapes.pop(key, None)
 
 
-
+# hidedecals-1126: View > Hide / Show > Decals (SolidWorks): every decal hidden or shown at once, without losing which
 # decals were hidden by hand. A decal hidden by this toggle is marked DecalHiddenByView; turning Decals on shows only those
-
+# (and only where their part is shown). The setting is kept (Mod/FreeWorks ViewDecals) and applied to files as they open.
 VIEW_DECALS = "ViewDecals"
 
 
@@ -539,7 +539,7 @@ def _show_on_face(plane, shown):
     _show_clipped(plane, shown)
 
 
-
+# ---- curved faces: the picture draped over the face (SolidWorks wraps a decal round a can or ball)
 
 def curved(face):
     try:
@@ -595,7 +595,7 @@ class _Wrap:
             self.side = self.axis.cross(self.ref)
             self.lat0 = math.asin(max(-1.0, min(1.0, r.dot(self.axis))))
         elif mapping == "Label" and kind not in ("Part::GeomPlane",) and self._chart(face):
-            self.kind = "surface"
+            self.kind = "surface"     # set up by _chart: SolidWorks' Label lies along the face, unstretched
         else:
             self.dir = _direction(plane, face) if mapping == "Projection" else self.n0
             self.dir = V(self.dir).normalize()
@@ -606,7 +606,7 @@ class _Wrap:
             self.side = self.up.cross(self.dir)
 
     # decal-freeform-1126: Label on a freeform face (B-spline, revolved, swept, torus): the picture is laid out by
-
+    # length along the face (an arc-length chart over the face's u/v), as SolidWorks wraps a label; a projection would
     # stretch it on the steep parts and leave the far slopes bare.
     CHART_N = 64
 
@@ -725,7 +725,7 @@ class _Wrap:
             ang = math.atan2(r.dot(self.side), r.dot(self.ref))
             return ang * self.radius * math.cos(self.lat0), (lat - self.lat0) * self.radius, ang
         if n is not None and n.dot(self.dir) <= 0.02:
-            return None
+            return None     # facing away from the projection: SolidWorks leaves it bare
         d = p - self.mid
         return d.dot(self.side), d.dot(self.up), 0.0
 
@@ -998,8 +998,8 @@ _clips = {}         # (document, plane) -> (what the cut picture was made from, 
 
 
 def _clipped(plane, src):
-    ""
-
+    """SolidWorks draws a decal only on its face: the picture with what lies off the face (past its
+    edges, over its holes) made see-through. The picture itself when the face holds all of it."""
     face = face_of(plane)
     image = QtGui.QImage(src)
     if face is None or image.isNull():
@@ -1352,11 +1352,11 @@ def _redraw_drawings(plane):
 
 
 class DecalHandle:
-    ""
-
-
-
-
+    """The decal's handles on the face while the Decals PropertyManager is open (SolidWorks: drag the decal
+    to move it, a corner to size it, the knob over its top edge to turn it). A box round the decal, drawn over
+    the part, with three handles: the middle moves it (Mapping: horizontal / vertical location), the corner
+    sizes it (width and height, keeping the shape when Fixed aspect ratio is on) and the knob turns it
+    (Rotation). Each drag goes through the PropertyManager's own boxes, so OK / Cancel and Undo keep it."""
 
     NAME = "SWDecalHandles"
 
@@ -1367,7 +1367,7 @@ class DecalHandle:
         self.root = coin.SoAnnotation()     # drawn last: over the decal's own see-through picture
         self.root.setName(self.NAME)
         depth = coin.SoDepthBuffer()
-        depth.test = False
+        depth.test = False              # always in sight, drawn over the part as SolidWorks does
         self.root.addChild(depth)
         self.xf = coin.SoTransform()
         self.root.addChild(self.xf)
@@ -1757,7 +1757,7 @@ class DecalPanel:
         self.geometry.clear()
         if p.DecalOf is not None and p.DecalFace:
             self.geometry.addItem("%s@%s" % (p.DecalFace, p.DecalOf.Label))
-
+        # as SolidWorks: a setting shows only when it applies (no greyed-out fields)
         projection = self.mapping.currentText() == "Projection"
         if hasattr(self.mapping_form, "setRowVisible"):
             self.mapping_form.setRowVisible(self.projection, projection)

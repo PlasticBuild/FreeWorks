@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Multi Radius Fillet: every picked edge (or face, or loop) keeps a radius of its
+own, all made in one fillet so the corners where they meet blend.
 
-
-
-
-
-
-
+FreeCAD's PartDesign Fillet has one radius, so a multi radius fillet is a
+PartDesign::FeaturePython of its own (same tree place, icon and page as Fillet1). Its solid is
+made by OpenCascade's fillet with a radius per edge, the one FreeCAD's Part Fillet uses, run in
+a hidden scratch document.
+"""
 
 _FW_SEEN = set()
 
@@ -47,9 +47,9 @@ def _same_edge(a, b):
 
 
 def sharp_edges(shape, face):
-    ""
-
-
+    """The edges a picked face rounds (SolidWorks): its edges where the next face meets it at an
+    angle. A smooth edge (a flat wall running tangent into a rounded corner, a cylinder's seam)
+    has nothing to round; OpenCascade refused the whole fillet over it (Triple Clamp, 25:00)."""
     import Part
     out = []
     for e in face.Edges:
@@ -186,7 +186,7 @@ def multi_fillet(shape, pairs):
     try:
         return per_edge(shape, "Fillet", [(i, r, r) for i, r in pairs])
     except RuntimeError:
-
+        # SolidWorks makes some that OpenCascade refuses: an overflowing fillet (Default picks
         # Keep surface / Keep edge), three or more edges into one corner (filletrescue.py)
         from . import filletrescue
         try:
@@ -248,9 +248,9 @@ def _pass(shape, found):
 
 
 def _healed(shape):
-    ""
-
-
+    """shape, or a fixed copy when OpenCascade's check finds it broken (a body's base feature
+    copied from an imported part came back "Unorientable" and refused every fillet; SolidWorks
+    heals such a body on import)."""
     try:
         if shape.isValid():
             return shape
@@ -264,10 +264,10 @@ def _healed(shape):
 
 
 def in_passes(shape, pairs):
-    ""
-
-
-
+    """OpenCascade refuses some sets of edges in one go that it rounds a few chains at a time
+    (an alloy wheel's hub circles; SolidWorks makes them as one fillet). The chains are halved
+    until each part works, every part on the result of the last. Returns (shape, passes); raises
+    naming the edges it cannot round, alone or after the others."""
     radius = dict(pairs)
     chains = [[(_mid(shape.Edges[i - 1]), radius[i], i) for i in c] for c in _chains(shape, [i for i, r in pairs])]
     state = {"shape": _healed(shape), "passes": 0, "bad": []}

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Document Properties > Sheet Metal (and Sheet Metal MBD) on the Flat-Pattern, as SolidWorks shows them.
 
-
-
-
-
-
-
-
-
+Flat pattern colors: Bend Lines - Up Direction / Down Direction / Hems colour each bend line by the way
+its bend goes (seen from the fixed face), Form Features colours the edges of forming tool marks,
+Model Edges the flat's own edges, Flat Pattern Sketch Color the sketches drawn on the flat, Bounding
+Box the bounding box. Bend notes: "UP  90°  R 1" at each bend line (Display sheet metal bend notes,
+Bend note style Above / Below / With Leader / Inline; MBD Bend line notes Show/Hide, Bend direction
+Up/Down or Arrow, Bend angle, Inner radius). Show fixed face tints the fixed face, Show grain
+direction draws the grain arrow.
+"""
 
 _FW_SEEN = set()
 
@@ -297,7 +297,7 @@ def notes(fp):
     return out
 
 
-NOTE_INK = (0.1, 0.1, 0.1)
+NOTE_INK = (0.1, 0.1, 0.1)          # on a light viewport, as SolidWorks
 NOTE_INK_DARK = (0.82, 0.82, 0.82)  # off the part on a dark viewport, or on a dark face
 _ink_hooked = False
 
@@ -336,9 +336,9 @@ def _ground(fp, at):
 
 
 def note_ink(fp=None, at=None):
-    ""
-
-
+    """Bend-note ink. SolidWorks writes the notes dark on the flat face, in every theme (Look audit
+    BB40: grey notes on the pale face could not be read in Dark). A note off the part (With Leader)
+    stands on the viewport: dark there on a light viewport, light grey on a dark one."""
     try:
         ground = _ground(fp, at)
         if ground is not None:
@@ -396,7 +396,7 @@ def _notes(fp, doc):
         if a.ViewObject is not None:
             a.ViewObject.Visibility = fp.ViewObject.Visibility if fp.ViewObject is not None else True
             try:
-
+                # SolidWorks draws bend notes dark on the flat face; one off the part follows the viewport
                 _hook_ink()
                 ink = note_ink(fp, at)
                 if "TextColor" in a.ViewObject.PropertiesList and tuple(a.ViewObject.TextColor)[:3] != ink:

@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Length fields in the part's unit, on every page.
 
+SolidWorks shows every length, area and volume box of a PropertyManager in the document's unit (Document
+Properties > Units): 0.394 in for a 10 mm default in an inch part, and a bare number typed there is in inches.
+Many add-on pages make their boxes in millimetres (a plain QDoubleSpinBox with the suffix " mm"). This module goes
+over the open page and gives each such box the part's unit for what it shows and what is typed; its value stays in
+millimetres, so the page's own code (value(), setValue(), valueChanged, ranges) is unchanged.
 
-
-
-
-
-
-
-
-
-
+A box made by FreeCAD itself (a Gui::QuantitySpinBox follows the schema already), a box the page already shows in
+the part's unit (evaluate.unit_spin), slicer boxes (printing is in millimetres) and boxes marked "fw_keep_mm" are
+left as they are. Angles stay in degrees, as SolidWorks' default.
+"""
 
 _FW_SEEN = set()
 
@@ -98,8 +98,8 @@ _TERM = re.compile(r"(\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)(\s*[A-Za-zµ\"'°]+)?")
 
 
 def bare_terms(text, sym):
-    ""
-
+    """A typed sum with the part's unit on its bare terms, as SolidWorks reads it in an inch part: "10+5mm" is
+    10 in + 5 mm; a bare factor stays a number ("2*1in" is two inches)."""
     out, last = [], 0
     for m in _TERM.finditer(text):
         out.append(text[last:m.end()])
@@ -151,7 +151,7 @@ def convert(box, doc=None):
         box.setProperty("fw_length_power", state["power"] if state["on"] else 0)
 
     def shown_decimals():
-
+        # Document Properties > Units > Length decimals, as SolidWorks shows every length box (10.00 mm, 0.39 in)
         return length_decimals()
 
     def text_from_value(v):
@@ -262,8 +262,8 @@ def angle_decimals(doc=None):
 
 
 def _shown(v, dec):
-    ""
-
+    """The value written to the document's decimals, rounded half up as SolidWorks shows it: a typed 12.125
+    reads 12.13mm (Python's own rounding wrote 12.12) while the model keeps 12.125."""
     from decimal import Decimal, ROUND_HALF_UP
     try:
         d = Decimal(repr(float(v))).quantize(Decimal(1).scaleb(-int(dec)), rounding=ROUND_HALF_UP)

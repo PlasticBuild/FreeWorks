@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Routing, piping and tubing (Tools > Routing).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Routing Tools > Create Connection Point: on a fitting's (or any part's) round edge, a
+  connection point (CPoint1) at its centre, pointing out of the part, with the route type, the
+  port diameter and a Port ID. Kept in the part, and seen in every assembly it is used in.
+- Piping / Tubing > Start at Point, Auto Route, Edit Route: the Route Properties
+  PropertyManager. Pick the start and end connection points (or their round edges); Auto Route
+  draws an orthogonal route between them with a stub out of each port, Alternate Path tries the
+  other orders of the legs. Pipe: straight pipe and elbows of the elbow radius; Tube: one tube
+  bent at the bend radius. Outside diameter and wall thickness give the hollow section.
+  OK makes Route1 (Pipe1 / Tube1) in the assembly; it follows the components when they move.
+- Electrical and User Defined Route (step 2): the same PropertyManager with those route types.
+  Connection points of type Clip are route points the route passes through (Route Through Clips),
+  in the order picked. An electrical route carries wires (asmelec: Edit Wires, the wire library,
+  From-To lists, Flatten Route); its diameter is the bundle's calculated diameter.
+"""
 
 _FW_SEEN = set()
 
@@ -132,7 +132,7 @@ class ConnectionPoint:
 
 
 class _MarkerView:
-    ""
+    """A small arrow in the 3D view (connection points, as SolidWorks draws them)."""
 
     def __init__(self, vobj):
         vobj.Proxy = self
@@ -362,7 +362,7 @@ def route_solid(pts, od, wall, radius):
 
 
 def pieces(route):
-    ""
+    """The route's parts as SolidWorks lists them: pipe lengths and elbows, or one tube."""
     pts = [V(p) for p in route.Points]
     wire, bends = centreline(pts, float(route.BendRadius))
     if wire is None:
@@ -543,8 +543,8 @@ class _Panel:
 
 
 class ConnectionPointPanel(_Panel):
-    ""
-
+    """SolidWorks' Connection Point PropertyManager: Selections (a round edge), Parameters (type,
+    Port ID, diameter), Reverse direction."""
 
     def __init__(self, doc):
         self.doc = doc
@@ -568,7 +568,7 @@ class ConnectionPointPanel(_Panel):
         fl = QtWidgets.QFormLayout(box)
         self.kind = QtWidgets.QComboBox(box)
         self.kind.setObjectName("SWCPointType")
-        for k in KINDS:
+        for k in KINDS:                         # SolidWorks' names shown, the stored type kept
             self.kind.addItem(KIND_NAMES.get(k, k), k)
         fl.addRow("Type:", self.kind)
         self.port = QtWidgets.QLineEdit(box)
@@ -633,8 +633,8 @@ class ConnectionPointPanel(_Panel):
 
 
 class RoutePanel(_Panel):
-    ""
-
+    """SolidWorks' Route Properties / Auto Route PropertyManager: piping, tubing, electrical and
+    user defined routes."""
 
     def __init__(self, asm, kind="Pipe", route=None):
         self.asm, self.doc, self.route = asm, asm.Document, route

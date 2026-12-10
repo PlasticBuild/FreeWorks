@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""SolidWorks part commands with no FreeCAD button: Invert Selection (right-click), Delete Hole and
+Radiate Surface (Insert > Surface), Save Bodies (Insert > Features) and Add Comment (right-click >
+Comment).
+"""
 
 _FW_SEEN = set()
 
@@ -70,8 +70,8 @@ def invert_selection():
 
 # ------------------------------------------------------------------ Delete Hole
 class DeleteHole:
-    ""
-
+    """SolidWorks' Delete Hole: the surface body with the picked holes filled. A picked hole edge fills that
+    hole only; a picked face fills all of its holes. The rest of the surface body stays."""
 
     def __init__(self, obj):
         obj.Proxy = self
@@ -199,7 +199,7 @@ def blend_curve():
     Gui.runCommand("Surface_BlendCurve", 0)
     doc.recompute()
     for src, _ in picks:
-
+        # SolidWorks consumes the surface body it edits
         if not src.Shape.Solids and src.ViewObject is not None:
             src.ViewObject.Visibility = False
     doc.commitTransaction()
@@ -249,7 +249,7 @@ def _linked_edges(links):
 
 
 def _away(edge, out, solids):
-    ""
+    """out, or -out when out runs over the part (SolidWorks radiates away from the part's faces)."""
     if not solids:
         return out
     import Part
@@ -273,7 +273,7 @@ def radiate(edges, distance, normal=App.Vector(0, 0, 1), solids=None):
     for group in Part.sortEdges(edges):
         wire = Part.Wire(group)
         if wire.findPlane() is not None:
-
+            # sharp corners (join 2), like SolidWorks' radiate faces meeting at the corners
             res = wire.makeOffset2D(distance, 2, True, not wire.isClosed(), False)
             faces += res.Faces
             continue
@@ -357,8 +357,8 @@ def radiate_surface(distance=10.0):
 
 # ------------------------------------------------------------------ Add Comment
 def set_comment(obj, text):
-    ""
-
+    """SolidWorks' feature comment: kept in a Comment property and shown as the tree's
+    description (Label2)."""
     if "Comment" not in obj.PropertiesList:
         obj.addProperty("App::PropertyString", "Comment", "Comment", "Comment on this item")
     obj.Comment = text
@@ -439,8 +439,8 @@ _UNLINKED = set()        # ids of bodies saved with Consume cut bodies on (saved
 
 
 def _link_source(b):
-    ""
-
+    """(PartDesign Body, solid name, index) a saved body follows, or None (SolidWorks' Save Bodies makes derived
+    parts: each new part keeps a link to its body in the original part and follows it on rebuild)."""
     b = getattr(b, "source_row", b)
     if id(b) in _UNLINKED:
         return None
@@ -484,9 +484,9 @@ def _linked_body(doc, b, source):
 
 
 class SaveBodiesPage:
-    ""
-
-
+    """SolidWorks' Save Bodies PropertyManager in the task pane: Resulting Parts (a file path per
+    body, ticked bodies are saved), Hide bodies, Consume cut bodies and Create Assembly, with OK
+    and Cancel (it was a modal dialog)."""
 
     def __init__(self):
         from .evaluate import _solids_of
@@ -636,8 +636,8 @@ class _SolidRow:
 
 
 def _save_rows(doc, objects):
-    ""
-
+    """SolidWorks lists every solid body: a PartDesign Body with several solids gives a row per solid,
+    named as in the Solid Bodies folder."""
     out = []
     try:
         from . import multibody as MB
@@ -790,7 +790,7 @@ def install():
     if _installed:
         return
     try:
-        from . import comments
+        from . import comments      # SolidWorks' Comment window and Comments folder
         comments.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: comments: %s\n" % error)

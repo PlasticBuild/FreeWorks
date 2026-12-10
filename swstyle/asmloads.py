@@ -1,14 +1,14 @@
-""
+"""SolidWorks' Spring, Damper and Force in a Basic Motion / Motion Analysis study.
 
-
-
-
-
-
-
-
-
-
+The loads are kept on the study (json in FwLoads) and act in asmphysics.simulate:
+- Linear Spring: between a point on a component and a point on another (fixed) one,
+  F = k * (length - free length) ^ exponent, with an optional damper on the same line.
+- Torsional Spring: on a component turning on its mate, T = k * (angle - free angle).
+- Linear Damper: F = c * (rate of change of length) ^ exponent.
+- Force / Torque: Action only, constant, on a point of a component, its direction turning with the
+  component (a face's normal, or an edge's direction), Reverse Direction.
+Points are stored in the component's own coordinates, so they follow it.
+"""
 
 _FW_SEEN = set()
 
@@ -63,8 +63,8 @@ def loads(sim):
 
 
 def updated(asm, rows):
-    ""
-
+    """Springs with Update to model changes take the endpoints' distance now as their free length
+    (SolidWorks reads it from the model when the study is calculated)."""
     doc = asm.Document
     out = []
     for r in rows:
@@ -115,7 +115,7 @@ def local_dir(comp, d):
 
 
 # ---------------------------------------------------------------- spring display
-COIL = {"coil_d": 20.0, "coils": 10, "wire": 2.0}
+COIL = {"coil_d": 20.0, "coils": 10, "wire": 2.0}      # SolidWorks' Display defaults (mm, count, mm)
 DRAWN = {}      # doc name -> (view, SoSeparator)
 
 
@@ -142,7 +142,7 @@ def spring_points(row, comps, steps=24):
     r = float(row.get("coil_d", COIL["coil_d"])) / 2.0
     n = max(1, int(row.get("coils", COIL["coils"])))
     import math
-    lead = length * 0.06
+    lead = length * 0.06        # straight ends, as SolidWorks draws them
     pts = [a, a + axis * lead]
     total = n * steps
     for k in range(total + 1):
@@ -154,8 +154,8 @@ def spring_points(row, comps, steps=24):
 
 
 def draw_springs(asm, sim):
-    ""
-
+    """The study's linear springs drawn in the graphics area as coils (SolidWorks' Display group:
+    coil diameter, number of coils, wire diameter as the line's weight)."""
     if not App.GuiUp:
         return
     try:
@@ -175,7 +175,7 @@ def draw_springs(asm, sim):
         old = DRAWN.get(doc.Name)
         if old is not None:
             try:
-                old[0].getSceneGraph().removeChild(old[1])
+                from . import scenedetach; scenedetach.detach_later(old[0].getSceneGraph(), old[1])
             except Exception as _fw_err:
                 _fw_log("asmloads.py:151", _fw_err)
             DRAWN.pop(doc.Name, None)
@@ -215,7 +215,7 @@ def draw_springs(asm, sim):
 def clear_springs():
     for name, (view, sep) in list(DRAWN.items()):
         try:
-            view.getSceneGraph().removeChild(sep)
+            from . import scenedetach; scenedetach.detach_later(view.getSceneGraph(), sep)
         except Exception as _fw_err:
             _fw_log("asmloads.py:191", _fw_err)
         DRAWN.pop(name, None)
@@ -268,10 +268,10 @@ _FUNC_CACHE = {}
 
 
 def force_at(r, t):
-    ""
-
-
-
+    """A Force/Torque's value at time t (N or N*mm), by its function as SolidWorks' Force Function:
+    Constant; Step (initial value to final value between the start and end times, SolidWorks' smooth STEP);
+    Harmonic (average + amplitude sin(360 frequency t + phase)); Segments, Data Points or Expression
+    (the Function Builder)."""
     fn = r.get("function") or "Constant"
     if fn == "Step":
         t0, t1 = float(r.get("t0", 0.0)), float(r.get("t1", 1.0))
@@ -447,7 +447,7 @@ def contact_mu(r):
     return float(r.get("mu", 0.0))
 
 
-STATIC_V = 0.1
+STATIC_V = 0.1      # mm/s (or rad/s): below this the static coefficient holds (SolidWorks' static friction velocity)
 
 
 def contact_static(r):
@@ -609,7 +609,7 @@ class _Panel:
         except Exception as _fw_err:
             _fw_log("asmloads.py:542", _fw_err)
         Gui.Control.closeDialog()
-
+        # asmpkg360: SolidWorks drops the PM's picks when it closes (the next Spring's pick of the same face
         # was not taken: it was still selected)
         Gui.Selection.clearSelection()
         try:
@@ -639,8 +639,8 @@ class _Panel:
 
 
 class SpringPanel(_Panel):
-    ""
-
+    """SolidWorks' Spring PM: Linear Spring / Torsional Spring, the two spring endpoints (or the
+    turning component), the exponent, spring constant, free length; Damper with its constant."""
 
     def __init__(self, asm, sim, row=None):
         from . import asmpm
@@ -651,7 +651,7 @@ class SpringPanel(_Panel):
         self.kind.setObjectName("FW_SpringType")
         self.kind.addItems(SPRINGS)
         lay.addWidget(self.kind)
-        from . import asmlook
+        from . import asmlook     # SolidWorks: Linear Spring / Torsional Spring as buttons
         self.kind_buttons = asmlook.type_buttons(self.kind, lay)
         par, play = asmpm._box("Spring Parameters")
         self.pick_list = self._picks(play, "FW_SpringEnds")
@@ -665,7 +665,7 @@ class SpringPanel(_Panel):
         form.addRow("Spring constant:", self.k)
         form.addRow("Free length:", self.free)
         play.addLayout(form)
-
+        # SolidWorks: Update to model changes: the free length follows the endpoints' distance when
         # the study is calculated (the box is hidden then, not greyed: the length it takes is shown)
         self.update_on = QtWidgets.QCheckBox("Update to model changes")
         self.update_on.setObjectName("FW_SpringUpdate")
@@ -691,7 +691,7 @@ class SpringPanel(_Panel):
         self._damp_form = dform2
         self._damper_shown(False)           # shown with Damper (not greyed)
         self.damper.toggled.connect(self._damper_shown)
-        disp, ylay = asmpm._box("Display")
+        disp, ylay = asmpm._box("Display")       # SolidWorks: how the spring is drawn
         dform = QtWidgets.QFormLayout()
         self.coil_d = self._num("FW_SpringCoilDiameter", 0.1, 1e4, COIL["coil_d"], " mm", 2)
         self.coils = QtWidgets.QSpinBox()
@@ -755,7 +755,7 @@ class SpringPanel(_Panel):
             if not lin and self.update_on.isChecked():
                 self.update_on.setChecked(False)
         if hasattr(self, "disp"):
-            self.disp.setVisible(lin)
+            self.disp.setVisible(lin)        # FreeWorks draws linear springs only
 
     def add_pick(self, comp, point, direction=None, label=""):
         need = 2 if self.kind.currentText() == SPRINGS[0] else 1
@@ -765,7 +765,7 @@ class SpringPanel(_Panel):
         self.points.append((comp.Name, local(comp, point)))
         self.pick_list.addItem("%s@%s" % (label, comp.Label) if label else comp.Label)
         if need == 2 and len(self.points) == 2 and not self.row:
-            self.free.setValue(self.length())
+            self.free.setValue(self.length())            # SolidWorks fills the current length
         if hasattr(self, "update_on") and self.update_on.isChecked():
             self._update_shown(True)
         return len(self.points)
@@ -802,7 +802,7 @@ class SpringPanel(_Panel):
 
 
 class DamperPanel(_Panel):
-    ""
+    """SolidWorks' Damper PM: Linear Damper between two points, exponent, damping constant."""
 
     def __init__(self, asm, sim, row=None):
         from . import asmpm
@@ -859,9 +859,9 @@ class DamperPanel(_Panel):
 
 
 class ForcePanel(_Panel):
-    ""
-
-
+    """SolidWorks' Force/Torque PM: Type Force or Torque, Direction Action only, the point of
+    action and the direction (a face's normal, an edge), Reverse Direction, and the Force Function:
+    Constant, Step, Harmonic, or Segments / Data Points / Expression in the Function Builder."""
 
     def __init__(self, asm, sim, row=None):
         from . import asmpm
@@ -935,7 +935,7 @@ class ForcePanel(_Panel):
         self._observe()
 
     def _function_shown(self):
-        ""
+        """The fields of the picked Force Function (SolidWorks shows only those)."""
         fn = self.function.currentText()
         unit = " N*mm" if self.torque_r.isChecked() else " N"
         for w in (self.value, self.value0, self.average):
@@ -957,7 +957,7 @@ class ForcePanel(_Panel):
             self.func_text.setText(asmfunction.summary(self.func) if ok else "Edit the function to set it.")
 
     def _function_picked(self, *_a):
-        ""
+        """Picking Segments, Data Points or Expression opens the Function Builder, as in SolidWorks."""
         self._function_shown()
         if self.function.currentText() in BUILDER_FUNCTIONS and not (
                 self.func and self.func.get("kind") == self.function.currentText()):
@@ -1035,10 +1035,10 @@ class ForcePanel(_Panel):
 
 
 class ContactPanel(_Panel):
-    ""
-
-
-
+    """SolidWorks' Contact PM (Basic Motion): Contact Type Solid Bodies (the components that
+    touch, every pair among them) or Curves (two edges); Material (two materials give the
+    friction), Friction (dynamic friction coefficient), Elastic Properties: Coefficient of
+    Restitution (1 bounces back fully, 0 stops)."""
 
     def __init__(self, asm, sim, row=None):
         from . import asmpm, asmphysics
@@ -1080,7 +1080,7 @@ class ContactPanel(_Panel):
         self.mu = self._num("FW_ContactMu", 0.0, 5.0, 0.25, "", 3)
         form.addRow("Dynamic friction coefficient:", self.mu)
         flay.addLayout(form)
-        self.static = QtWidgets.QCheckBox("Static friction")
+        self.static = QtWidgets.QCheckBox("Static friction")       # SolidWorks: static coefficient at rest
         self.static.setObjectName("FW_ContactStatic")
         flay.addWidget(self.static)
         sform = QtWidgets.QFormLayout()
@@ -1134,7 +1134,7 @@ class ContactPanel(_Panel):
 
     def _materials(self, *_a):
         on = self.material.isChecked()
-
+        # no greyed controls: each shows when it applies (SolidWorks greys them)
         self.mat1.setVisible(on)
         self.mat2.setVisible(on)
         fr = self.friction.isChecked() and not on

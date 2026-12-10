@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Jog (Sheet Metal tab): two bends from one sketch line, offsetting the sheet.
 
+The bend line is a sketch on a face of the sheet, as for Sketched Bend. The Jog PropertyManager
+follows SolidWorks' groups:
+- Selections: the Fixed face (the side that stays put), Use default radius / Radius.
+- Jog Offset: Blind with the offset (10 mm) and Reverse direction; the dimension is the Outside
+  offset, the Inside offset or the Overall dimension; Fix projected length (on) keeps the part's
+  length by adding the material the jog uses.
+- Jog Position: Bend Centerline, Material Inside, Material Outside, Bend Outside (first bend).
+- Jog Angle (90 deg) and Custom Bend Allowance.
 
-
-
-
-
-
-
-
-
-
-
-
+The jog is one feature (Jog1, Jog2...) made of two folds by the SheetMetal add-on's smFold: the
+first on the sketch line, the second on the bent flange at the distance that gives the offset.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -436,7 +436,7 @@ class Panel:
         self.face.setMaximumHeight(40)
         self.face.setToolTip("Fixed face: the side of the sheet that stays where it is")
         pmboxes.mark(self.face, True)
-
+        # Delete / Clear Selections: the fixed face goes, the box waits pink for the next one (SolidWorks)
         pmboxes.bind(self.face, remove=lambda row: self._drop_face(), clear=self._drop_face)
         f.addRow(self.face)
         self.default_radius = QtWidgets.QCheckBox("Use default radius")
@@ -457,7 +457,7 @@ class Panel:
         self.reverse.setObjectName("SWSMJogReverse")
         self.reverse.setToolTip("Reverse Direction")
         from . import pmvalues
-        self.reverse.setIcon(pmvalues.reverse_icon())
+        self.reverse.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.reverse.setChecked(bool(obj.Reverse) if obj else False)
         self.end = QtWidgets.QComboBox()
         self.end.setObjectName("SWSMJogEnd")

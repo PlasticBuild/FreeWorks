@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Where OpenCascade refuses a fillet that SolidWorks makes, the other ways FreeWorks tries.
 
+SolidWorks rounds some edge sets that OpenCascade's fillet refuses ("BRep_API: command not
+done"). Before it gives up, a FreeWorks fillet tries, in turn:
 
+- Overflow (Overflow type Default): a fillet wider than the face beside it. SolidWorks' Default
+  picks Keep surface or Keep edge by itself; here the overflowing edges are made by the
+  profile fillet (conicfillet.py) with Keep surface, then Keep edge, the other edges by
+  OpenCascade's own fillet.
+- Corners: where three or more of the edges meet at one vertex (a pyramid's apex, a cross of
+  ribs), the corner is cut back a little way along each edge, the edges are rounded up to the
+  cut, and the corner is closed by a patch tangent to the fillets round it (a setback corner,
+  as SolidWorks' own vertex blend).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+rescue(shape, pairs) returns (shape, how) or raises RuntimeError. pairs: [(1-based edge index
+in shape, radius)].
+"""
 
 _FW_SEEN = set()
 
@@ -236,9 +236,9 @@ def rescue(shape, pairs):
 
 
 def constant(base, edges, r, keep=True):
-    ""
-
-
+    """One radius on edges of base the SolidWorks way: OpenCascade's own fillet first; where it
+    refuses (or comes back wrong), a feature in its reach taken off and put back (Keep features)
+    or left off, then the rescues above, then a few edges at a time."""
     from . import multiradius, setbackfillet
     try:
         out = base.makeFillet(r, edges)

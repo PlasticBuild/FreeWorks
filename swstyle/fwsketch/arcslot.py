@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Centerpoint Arc Slot (FreeCAD's arc slot, "Arc ends"), its "Flat ends" variant and
+SolidWorks' 3 Point Arc Slot on stock FreeCAD (DrawSketchHandlerArcSlot.h with package 30's
+three point method).
 
-
-
-
-
-
-
-
-
+Arc ends / flat ends: click the centre, a start point (the radius), an end point (the arc's
+sweep, angle snapping from the centre), then the width. Three point: click the arc's start, its
+end, a point on the arc (which picks the side and the bulge), then the width. Arc ends: an outer
+arc, two half-circle caps and an inner arc, all tangent, the arcs about one centre. Flat ends: the
+arc, two radial lines and an inner arc. The clicks' relations go to the centre and the caps'
+centres (arc ends, three point) or the arc's ends (flat ends); the point on the arc gets none."""
 
 import math
 
@@ -155,8 +155,8 @@ def drop_redundant(sketch, since):
 
 
 def add_centre_arc(sketch, pieces, first, add_geometry=None, since=None):
-    ""
-
+    """SolidWorks' construction centre arc of an arc slot: round the slot's centre, from one cap
+    centre to the other (tester SK7-06: no curved centerline). Returns its geo id, or None."""
     add_geometry = add_geometry or (lambda g, c: sketch.addGeometry(g, c))
     _, c, outer, a0, a1 = pieces[0]
     r = pieces[1][2]

@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' MBD tab (the annotations and publishing next to MBD Dimensions), on mbd.py's 3D
+annotations.
 
+    Reference Dimension, Note, Surface Finish, Weld Symbol    3D annotations on the model
+    Capture 3D View, 3D Views pane                            named views: camera, the annotations
+                                                              shown, the configuration
+    Dynamic Annotation Views                                  annotations only in the view they were
+                                                              made in (Detailing row of the same name)
+    Section View                                              the part's Section View
+    Publish to 3D PDF, 3D PDF Template Editor                 a PDF of the 3D views with the title
+                                                              block and the annotation list (a rough
+                                                              match: pictures of each view)
+    Publish STEP 242                                          STEP AP242 export
+    3D PMI Compare                                            the annotations of two parts side by side
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+On the MBD Dimensions tab: Copy Scheme (a configuration's annotations copied to others; each one
+shows only in its configuration) and Auto Pair Tolerance (a hole pattern sized and positioned from
+the datums in one step).
+"""
 
 _FW_SEEN = set()
 
@@ -81,7 +81,7 @@ def surface_finish(doc, ref, symbol="Machining required", roughness="3.2", metho
     return mbd.make(doc, "SurfaceFinish", [ref], text, 0.0, 0.0, 0.0)
 
 
-
+# SolidWorks' Surface Finish PropertyManager, Symbol Layout (ANSI), top to bottom
 SF_FIELDS = (("max", "Maximum roughness"), ("min", "Minimum roughness"),
              ("allowance", "Material removal allowance"), ("method", "Production method/treatment"),
              ("sampling", "Sampling length"), ("other", "Other roughness values"),
@@ -91,9 +91,9 @@ SF_LAY = (("", "None"), ("=", "Parallel"), ("⟂", "Perpendicular"), ("X", "Angu
 
 
 def surface_finish_text(symbol, fields, lay="", all_around=False):
-    ""
-
-
+    """The symbol's text as SolidWorks lays it out: the production method over the line, the roughness
+    (maximum over minimum) at the symbol, the removal allowance before it, the lay direction after it,
+    and sampling length, other values and spacing under the line."""
     f = {k: str(fields.get(k, "") or "").strip() for k, _label in SF_FIELDS}
     sym = ("○" if all_around else "") + SURFACE.get(symbol, "√")
     rough = f["max"] + ("/" + f["min"] if f["min"] else "")
@@ -103,7 +103,7 @@ def surface_finish_text(symbol, fields, lay="", all_around=False):
 
 
 def surface_finish_sw(doc, ref, symbol="Machining required", fields=None, lay="", all_around=False):
-    ""
+    """A surface finish symbol from the SolidWorks-style page (Symbol, Symbol Layout)."""
     obj = mbd.make(doc, "SurfaceFinish", [ref], surface_finish_text(symbol, fields or {}, lay, all_around), 0.0, 0.0, 0.0)
     try:
         if "SurfaceSymbol" not in obj.PropertiesList:
@@ -575,8 +575,8 @@ if Gui is not None:
         return e
 
     class _SFPage:
-        ""
-
+        """SolidWorks' Surface Finish groups under the pick: Symbol (Basic, Machining Required,
+        Machining Prohibited, All Around) and Symbol Layout (the roughness values and the lay)."""
 
         def __init__(self):
             self.symbol = QtWidgets.QWidget()
@@ -597,7 +597,7 @@ if Gui is not None:
                 self.buttons.addButton(b)
                 row.addWidget(b)
                 if name == "Machining required":
-                    b.setChecked(True)
+                    b.setChecked(True)          # SolidWorks' first pick for a machined part
             self.around = QtWidgets.QToolButton(self.symbol)
             self.around.setText("○")
             self.around.setToolTip("All Around")
@@ -622,7 +622,7 @@ if Gui is not None:
                 self.lay.addItem(("%s  %s" % (sym, name)).strip(), sym)
             form.addRow("Lay direction:", self.lay)
             self.groups = [self.symbol, self.layout_page]
-            self.last = None
+            self.last = None            # the symbol placed last: the page's values follow onto it (SolidWorks edits it live)
             self.buttons.buttonClicked.connect(lambda _b: self.follow())
             self.around.toggled.connect(lambda _on: self.follow())
             for e in self.fields.values():
@@ -701,7 +701,7 @@ if Gui is not None:
             pm = mbd.PickPM(title, need, run, extra, hint)
             groups = getattr(pm.extra, "groups", None)
             if groups:
-                pm.form = [pm.form] + list(groups)
+                pm.form = [pm.form] + list(groups)      # SolidWorks' groups under the pick (Surface Finish)
             Gui.Control.showDialog(pm)
 
     class _Simple:
@@ -890,7 +890,7 @@ if Gui is not None:
         for name, (text, tip, run, active) in COMMANDS.items():
             if name not in have:
                 Gui.addCommand(name, _Simple(text, tip, run, active))
-        try:
+        try:        # cmsweep-1119: Dynamic Annotation Views shows pressed while it is on, as SolidWorks
             from . import checkstate
             checkstate.register("SWStyle_MBDDynamicViews", lambda: bool(_doc() is not None and dynamic_views(_doc())))
         except Exception as _fw_err:
@@ -912,9 +912,9 @@ KEYS = (("MBD_RefDim", "Smart Dimension", "SWStyle_MBDReferenceDimension", "Smar
         ("MBD_CopyScheme", "Copy Scheme", "SWStyle_MBDCopyScheme", "Copy\nScheme"),
         ("MBD_AutoPair", "Auto Pair Tolerance", "SWStyle_MBDAutoPair", "Auto Pair\nTolerance"))
 
-
+# SolidWorks' MBD tab, button for button. Left out: Tables (FreeCAD's tables live on drawing sheets, not in the 3D
 # model), Exploded View (a part has none; an assembly's MBD tab comes from asmtabs) and Publish to eDrawings (no
-
+# eDrawings writer); each would be a dead button. Ours beyond SolidWorks' sit in flyouts: 3D Views under Capture 3D
 # View, General Profile Tolerance under Geometric Tolerance, Auto Pair and Delete All under Show Tolerance Status.
 TAB = ("MBD", (
     ("large", "MBD_Auto", None), ("large", "MBD_Location", None), ("large", "MBD_Size", None),
@@ -932,3 +932,19 @@ TAB = ("MBD", (
     ("large", "MBD_PDFTemplate", None), ("large", "MBD_PDF", None), ("large", "MBD_STEP", None),
     ("large", "MBD_Compare", None),
 ))
+
+
+try:        # Balloon in parts and assemblies (off by default: mbdballoon, Balloons3D)
+    import sys as _fw_sys
+    from . import mbdballoon as _fw_mbdballoon
+    _fw_mbdballoon.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("mbdtab.py:mbdballoon install", _fw_err)
+
+
+try:        # Note, Surface Finish, Weld Symbol on assembly components (off by default: mbdasmrefs, AssemblyAnnotations)
+    import sys as _fw_sys
+    from . import mbdasmrefs as _fw_mbdasmrefs
+    _fw_mbdasmrefs.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("mbdtab.py:mbdasmrefs install", _fw_err)

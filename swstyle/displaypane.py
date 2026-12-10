@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Display Pane: the columns the >> button at the top right of the FeatureManager opens
+beside the tree, one cell per row:
 
+- Hide/Show: bodies, sketches, planes, axes, points (an open or a closed eye);
+- Display Mode: bodies and the part (Wireframe, Shaded With Edges, Shaded, Default);
+- Appearance: the part, bodies and features (the colour they show; a click opens Appearances);
+- Transparency: bodies and the part (see-through 75 %, or not).
 
-
-
-
-
-
-
-
-
+The pane sits in the tree's right margin (the tree's rows get narrower) and follows its rows. Its button
+is SolidWorks 2024's ">" at the right end of the manager tabs ("<" while the pane is open), shown
+while the FeatureManager is."""
 
 _FW_SEEN = set()
 
@@ -33,7 +33,7 @@ Qt = QtCore.Qt
 CELL = 20            # px per column
 COLUMNS = ("hide", "mode", "appearance", "transparency")
 TIPS = {"hide": "Hide/Show", "mode": "Display Mode", "appearance": "Appearance", "transparency": "Transparency"}
-
+# SolidWorks' display modes FreeCAD draws per object (Hidden Lines Visible/Removed are view-wide there)
 MODES = (("Wireframe", "Wireframe"), ("Shaded With Edges", "Flat Lines"), ("Shaded", "Shaded"),
          ("Default", None))
 DATUMS = ("App::Plane", "PartDesign::Plane", "App::Line", "PartDesign::Line", "App::Point", "PartDesign::Point",
@@ -54,8 +54,8 @@ def _solid_feature(obj):
 
 
 def _curve(obj):
-    ""
-
+    """A curve row (Helix/Spiral, a composite curve, a curve through points): SolidWorks gives it the
+    Hide/Show eye, as View > Hide/Show > Curves counts it (viewtypes' Curves test)."""
     try:
         from . import viewtypes
         return bool(viewtypes.TYPES["Curves"][2](obj))
@@ -72,8 +72,8 @@ def _solid_row(obj):
 
 
 class _Many(object):
-    ""
-
+    """Several bodies standing for the part row (no single Body: Part solids, a STEP import, two
+    Bodies): reads come from the first, a change goes to every one, as SolidWorks' part row does."""
 
     def __init__(self, items):
         self.items = list(items)
@@ -144,7 +144,7 @@ def _part_row_object(fm):
 
 
 def cells(view, node):
-    ""
+    """{column: (object it acts on, appearance level)} for a row of the SolidWorks tree."""
     fm = view.fm
     if node is None or node.link:
         return {}
@@ -154,7 +154,7 @@ def cells(view, node):
         if obj is None:
             return {}
         if fm.flat is None:
-
+            # SolidWorks' part row: Display Mode, Appearance, Transparency (no Hide/Show)
             return {"mode": (obj, None), "appearance": (obj, level), "transparency": (obj, None)}
     if obj is None:
         return {}
@@ -173,11 +173,11 @@ def cells(view, node):
         level = level or "body"
         out = {"hide": (obj, None), "mode": (obj, None), "appearance": (obj, level), "transparency": (obj, None)}
         if level == "part":
-            del out["hide"]
+            del out["hide"]          # SolidWorks has no Hide/Show on the part row
     elif t == "Sketcher::SketchObject" or t in DATUMS or _curve(obj):
         out = {"hide": (obj, None)}
     elif _solid_feature(obj) or _loose_root(obj):
-
+        # a Part solid's row is its feature row (an import's "Imported1" in SolidWorks): its appearance
         out = {"appearance": (obj, "feature")}
     return out
 
@@ -382,7 +382,7 @@ class Pane(QtWidgets.QWidget):
         head.setAlphaF(0.55)
         hh = self.header_needed()
         p.drawLine(0, hh - 1, self.width(), hh - 1)
-
+        # all four headings, as SolidWorks 2024 (its ">" sits in the manager tabs' row); only where the button
         # has to sit in the heading strip itself (no tab row) is the last heading under it
         under = getattr(self.view, "_dp_button_in_strip", False)
         for c, column in enumerate(COLUMNS[:-1] if under else COLUMNS):
@@ -493,8 +493,8 @@ class Pane(QtWidgets.QWidget):
         event.accept()
 
     def _right_click(self, event):
-        ""
-
+        """SolidWorks' Appearance cell, right-clicked: Edit Appearance, and Remove Appearance when the row
+        carries one of its own."""
         index, column = self.cell_at(event.position())
         got = cells(self.view, self.view.fm.node(index)).get(column) if index is not None else None
         if column != "appearance" or got is None:
@@ -581,7 +581,7 @@ def place_button(view):
     pane, button = view._display_pane
     header = _tab_header(view)
     if header is not None:
-
+        # SolidWorks 2024: ">" at the right end of the tab row, level with the tabs
         if button.parent() is not header:
             button.setParent(header)
         k = getattr(header, "k", 1.0)
@@ -620,7 +620,7 @@ class _Resize(QtCore.QObject):
 
 
 def attach(view):
-    ""
+    """Give a FeatureTree its Display Pane (closed, as SolidWorks starts)."""
     if getattr(view, "_display_pane", None) is not None:
         return
     pane = Pane(view)

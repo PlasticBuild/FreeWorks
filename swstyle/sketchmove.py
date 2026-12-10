@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Move, Copy and Rotate Entities PropertyManagers.
 
-
-
-
-
-
-
-
-
-
-
+Entities to Move/Copy/Rotate: the picked sketch entities. "Keep relations":
+off (SolidWorks' default) breaks the relations and dimensions that tie the
+entities to the rest of the sketch, so they really go where they are sent; on
+keeps them and lets the sketch follow. Move and Copy take From/To (pick a base
+point, then the point to send it to) or X/Y (the distances); Rotate takes a
+centre (pick a point, or Centre X/Y: SolidWorks' "Rotate Point Defined") and
+an angle. Every change shows at once; Repeat sends the entities the same
+distance again (Copy: one more copy). The check keeps it, one Undo; the cross
+takes it back.
+"""
 
 _FW_SEEN = set()
 
@@ -24,17 +24,21 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import math
+
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 from PySide import QtCore, QtWidgets
-from . import unitbox
+from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 from .widgets import alive
 from . import geomkeep
 
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchMove"
+GENERAL = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"
+FOLLOW_KEY = "FwMoveKeepFollows"     # off: only Coincident ends follow (fix302); the solver settles the rest
 _POSITION_DIMENSIONS = ("DistanceX", "DistanceY")
 
 
@@ -42,7 +46,25 @@ def _params():
     return App.ParamGet(PARAMS)
 
 
+def rotate_follows_pointer():
+    """Rotate Entities: once the centre is in, the entities turn with the pointer and a click sets the
+    angle (SOLIDWORKS: set Angle, or drag in the graphics area). Off by default: User parameter
+    .../Sketcher/General, FwRotateFollowPointer."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(
+            "FwRotateFollowPointer", False)
+    except Exception:
+        return False
+
+
 def _refs(c):
+    if c.Type in ("Group", "Text"):
+        try:
+            from .fwsketch import groups263
+            if groups263.carry_on():
+                return groups263.refs(c)        # 26.3: every entity of the group, not only the first three
+        except Exception as _fw_err:
+            _fw_log("sketchmove.py:group refs", _fw_err)
     return [x for x in (c.First, c.Second, c.Third) if x is not None and x > -2000]
 
 
@@ -137,7 +159,7 @@ def _turned_relations(items, placement, point):
         out.append((c, driving, name))
     # the lines that were level or plumb keep their angles to each other: the first one is the
     # reference, the others are Parallel or Perpendicular to it, so a rotated rectangle stays a
-
+    # rectangle (edit review 11-19 owner call; SolidWorks keeps the shape and turns it)
     seen = []
     for geo, t in level:
         if any(g == geo for g, _t in seen):
@@ -192,7 +214,108 @@ def move(sketch, entities, placement, keep_relations=False):
     sketch.Geometry = geos
     _add_relations(sketch, turned)
     _follow_ties(sketch, new, ties)
+    if keep_relations and follows():
+        _settle_outside(sketch, list(new))
     sketch.solve()
+
+
+def follows():
+    try:
+        return App.ParamGet(GENERAL).GetBool(FOLLOW_KEY, False)
+    except Exception:
+        return False
+
+
+def _settle_outside(sketch, entities):
+    """SolidWorks: with Keep relations the moved (or rotated) entities go exactly where they are sent and
+    the rest of the sketch follows them through the kept relations and dimensions (On, Tangent, Parallel,
+    a dimension to an unpicked point...). Without this the solver met them halfway: a rectangle On an
+    outside line, moved 20 mm, stopped at 5 mm and tilted the line. Every point of the moved entities is
+    held by temporary horizontal and vertical distances from the origin while the sketch solves; a hold
+    the relations already give is dropped; if the rest cannot follow (fully defined, fixed), the holds
+    all go and the solver settles it as before. Returns True when the moved entities stayed put."""
+    import Sketcher
+    from . import stretch
+    geos = sketch.Geometry
+    start = geomkeep.read(sketch)
+    count = len(sketch.Constraints)
+    same = {}                                    # point: the points Coincident with it
+    for c in sketch.Constraints:
+        if c.Type == "Coincident" and c.First is not None and c.Second is not None:
+            a, b = (c.First, c.FirstPos), (c.Second, c.SecondPos)
+            same.setdefault(a, set()).add(b)
+            same.setdefault(b, set()).add(a)
+    done = set()
+    holds = []
+    for g in entities:
+        if not 0 <= g < len(geos):
+            continue
+        for pos in stretch._points_of(geos[g]):
+            if (g, pos) in done:
+                continue                         # one hold per point: two on a shared corner are redundant
+            stack = [(g, pos)]
+            while stack:
+                q = stack.pop()
+                if q not in done:
+                    done.add(q)
+                    stack.extend(same.get(q, ()))
+            p = sketch.getPoint(g, pos)
+            for kind, value in (("DistanceX", p.x), ("DistanceY", p.y)):
+                holds.append(Sketcher.Constraint(kind, -1, 1, g, pos, value))
+        if dimtools._kind(geos[g]) == "circle":
+            # a circle is held by its centre alone: its size could give way instead of the rest following
+            holds.append(Sketcher.Constraint("Radius", g, geos[g].Radius))
+    # read every point first and add the holds in one go: each add solves, and a solve with only some
+    # of them in pulled the rest back halfway before they were read
+    if holds:
+        try:
+            sketch.addConstraint(holds)
+        except Exception as _fw_err:
+            _fw_log("sketchmove.py:hold", _fw_err)
+    temp = list(range(count, len(sketch.Constraints)))
+    blocked = {c.First for c in sketch.Constraints if c.Type == "Block" and c.First is not None and c.First >= 0}
+    locked = {g: _ends(geos[g]) for g in blocked if 0 <= g < len(geos)}
+    ok = False
+    try:
+        for _round in range(min(len(temp) + 1, 80)):    # a huge pick: settled as before past 80 solves
+            result = sketch.solve()
+            redundant = {i - 1 for i in sketch.RedundantConstraints}
+            conflicting = {i - 1 for i in sketch.ConflictingConstraints}
+            if result == 0 and not redundant and not conflicting:
+                settled = geomkeep.read(sketch)
+                # a Blocked (Fix) entity never follows: FreeCAD's solver let one slide here
+                ok = all(_same(_ends(settled[g]), e) for g, e in locked.items())
+                break
+            if conflicting:
+                break                            # the rest cannot follow
+            drop = [i for i in temp if i in redundant]
+            if not drop:
+                break
+            # one at a time: of two holds that say the same, dropping both leaves the point free
+            for i in drop[-1:]:
+                sketch.delConstraint(i)
+                temp = [t - (t > i) for t in temp if t != i]
+    finally:
+        for i in sorted(temp, reverse=True):
+            try:
+                sketch.delConstraint(i)
+            except Exception as _fw_err:
+                _fw_log("sketchmove.py:unhold", _fw_err)
+    if ok:
+        # a delete re-solves from the geometry before the holds: the settled one goes back in
+        sketch.Geometry = settled
+    else:
+        sketch.Geometry = start
+    return ok
+
+
+def _ends(geo):
+    return [getattr(geo, n, None) for n in ("StartPoint", "EndPoint", "Center")] + \
+        [App.Vector(geo.X, geo.Y, 0) if hasattr(geo, "X") else None]
+
+
+def _same(a, b):
+    return all((x is None) == (y is None) and (x is None or (x - y).Length < 1e-7) for x, y in zip(a, b))
 
 
 def _outside_ties(sketch, entities):
@@ -211,8 +334,8 @@ def _outside_ties(sketch, entities):
 
 
 def _follow_ties(sketch, new, ties):
-    ""
-
+    """fix302: Keep relations on: an entity tied to the moved ones follows them (SolidWorks), instead of
+    the solver pulling the moved entities back towards it (a 30 mm rectangle became a 50 mm one)."""
     if not ties:
         return
     geos = geomkeep.read(sketch)
@@ -245,12 +368,12 @@ def _follow_ties(sketch, new, ties):
 
 
 def copy(sketch, entities, placement, keep_relations=False):
-    ""
-
-
-
-
-
+    """Adds moved copies of entities; returns {original: copy}. As SolidWorks' Copy Entities (fix310,
+    coordinator 11-27, replaces 11-19): the relations among the copied entities always come along (SW
+    Help: clearing Keep relations breaks only relations between selected and unselected items); with
+    keep_relations the copy also keeps its relations to the rest of the sketch, but only those that move
+    the copy: one that would move an unpicked entity (a fixed or fully defined neighbour never moves) is
+    left out."""
     C = dimtools._constraint
     from .fwsketch import helpers as _helpers
     entities = _helpers.with_helpers(sketch, entities)
@@ -260,6 +383,17 @@ def copy(sketch, entities, placement, keep_relations=False):
     cons = []
     outside = []
     for c in list(sketch.Constraints):
+        if c.Type in ("Group", "Text"):
+            try:
+                from .fwsketch import groups263
+                if groups263.carry_on():
+                    # 26.3 Text / Group: the copy's letters stay one text (only when the whole group is copied)
+                    carried = groups263.carry(c, mapping)
+                    if carried is not None:
+                        cons.append((carried, True, ""))
+                    continue
+            except Exception as _fw_err:
+                _fw_log("sketchmove.py:group carry", _fw_err)
         refs = _refs(c)
         if not refs or not any(r in mapping for r in refs) or c.Type in ("InternalAlignment", "Block"):
             continue
@@ -567,9 +701,9 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
 
 
 class _FreeClick(QtCore.QObject):
-    ""
-
-
+    """SolidWorks takes the From/To points and the rotation centre anywhere in the graphics area,
+    not only on sketch points: a click on empty space (or on a line) gives the point under the
+    pointer. While the page waits for the To point, the entities follow the pointer."""
 
     def __init__(self, page):
         super().__init__()
@@ -719,7 +853,7 @@ class MovePage(_EntitiesPage):
 
     def _mode(self, *args):
         ft = self.from_to.isChecked()
-
+        # SolidWorks swaps the boxes: ΔX/ΔY only with X/Y (no greyed boxes under From/To)
         for box in (self.dx, self.dy):
             box.setEnabled(True)
             box.setVisible(not ft)
@@ -739,7 +873,7 @@ class MovePage(_EntitiesPage):
         else:
             self.points.setText("From (%s, %s) to (%s, %s)" % tuple(_num(v) for v in (
                 self._base_point.x, self._base_point.y, self._to_point.x, self._to_point.y)))
-
+        # no empty line between From/To and X/Y (the SolidWorks page has them together)
         self.points.setVisible(bool(self.points.text()))
 
     def wants_point(self):
@@ -792,7 +926,7 @@ class CopyPage(MovePage):
 
     def build(self):
         super().build()
-
+        # SolidWorks' Copy (fix310): the relations among the copied entities always come along; on, also
         # those to the rest of the sketch that move only the copy
         self.keep.setToolTip("On: the copy also keeps its relations to the rest of the sketch that move only the copy. "
                              "Off: only the relations among the copied entities are copied")
@@ -810,7 +944,7 @@ class RotatePage(_EntitiesPage):
         self.centre_note.setWordWrap(True)
         g.content.addWidget(self.centre_note)
         form = QtWidgets.QFormLayout()
-
+        # fix277: SolidWorks' Rotate has Center of rotation (picked) and Angle only, the Angle
         # starting at 0 (16-minute guide 8:20); the centre boxes stay as hidden holders
         self.cx = self.number(g, 0.0, " mm", -1e6, 1e6, "Center X")
         self.cy = self.number(g, 0.0, " mm", -1e6, 1e6, "Center Y")
@@ -822,9 +956,42 @@ class RotatePage(_EntitiesPage):
         self._centre_picked = False
         for box in (self.cx, self.cy):           # a typed centre counts as picked
             box.valueChanged.connect(self._typed_point)
+        self._turn_ref = None        # pointer direction (degrees) less the angle when the turning started
+        self._turn_set = False       # the angle is set (a click, or typed): the pointer no longer turns
+        self._turning = False        # the angle box is being set by the pointer
+        self.angle.valueChanged.connect(self._angle_typed)
+
+    def _follows(self):
+        return rotate_follows_pointer() and bool(self.entities) and self._centre_picked and not self._turn_set
 
     def wants_point(self):
-        return bool(self.entities) and not self._centre_picked
+        return bool(self.entities) and (not self._centre_picked or self._follows())
+
+    def _angle_typed(self, *args):
+        if not self._turning and not self._filling and self._centre_picked:
+            self._turn_set = True
+
+    def _pointer_angle(self, point):
+        return math.degrees(math.atan2(point.y - self.cy.value(), point.x - self.cx.value()))
+
+    def follow(self, point):
+        """After the centre: the entities turn with the pointer (whole degrees) until a click."""
+        if not self._follows():
+            return
+        if math.hypot(point.x - self.cx.value(), point.y - self.cy.value()) < 1e-6:
+            return
+        a = self._pointer_angle(point)
+        if self._turn_ref is None:
+            self._turn_ref = a - self.angle.value()
+            return
+        turn = float(round((a - self._turn_ref + 180.0) % 360.0 - 180.0))
+        if abs(turn - self.angle.value()) < 1e-9:
+            return
+        self._turning = True
+        try:
+            self.angle.setValue(turn)
+        finally:
+            self._turning = False
 
     def ready(self):
         # no preview about the origin before the centre is in (tester SK9-12: a live 90 degree
@@ -838,6 +1005,12 @@ class RotatePage(_EntitiesPage):
             self.changed()
 
     def point_picked(self, point, item):
+        if self._centre_picked:
+            # the click that ends the turning (option on): the angle where the pointer is
+            self.follow(point)
+            self._turn_set = True
+            self.changed()
+            return
         self._centre_picked = True
         self._filling = True
         self.cx.setValue(point.x)
@@ -845,7 +1018,7 @@ class RotatePage(_EntitiesPage):
         self._filling = False
         self.centre_note.setText("Rotate Point Defined")
         self.changed()
-
+        # fix277: the Angle takes the keys next, its value selected, as in SolidWorks
         QtCore.QTimer.singleShot(0, self._angle_focus)
 
     def _angle_focus(self):
@@ -945,8 +1118,8 @@ def scale_in_place(sketch, geos, centre, factor):
 
 
 def scale(sketch, entities, centre, factor, copies=0):
-    ""
-
+    """SolidWorks' Scale Entities: the entities scale about centre; with copies, that many scaled
+    copies are added instead (the n-th at factor**n) and the originals stay."""
     if copies <= 0:
         break_outside_relations(sketch, entities)
         scale_in_place(sketch, list(entities), centre, factor)
@@ -974,9 +1147,9 @@ def scale(sketch, entities, centre, factor, copies=0):
 
 
 class ScalePage(_EntitiesPage):
-    ""
-
-
+    """SolidWorks' Scale PropertyManager: Entities to Scale; Scale about (pick a point, or type it),
+    Scale Factor, Copy and Number of copies (tester SK9-13: the ribbon opened stock Scale, with no
+    factor field)."""
     TITLE = "Scale"
     VERB = "Scale"
     ICON = "SKETCH_SCALE_ENTITIES"
@@ -985,7 +1158,7 @@ class ScalePage(_EntitiesPage):
 
     def build(self):
         super().build()
-        self.keep.hide()
+        self.keep.hide()                 # SolidWorks' Scale has no Keep relations
         self.repeat.hide()
 
     def parameters(self, g):

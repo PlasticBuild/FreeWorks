@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Customizing the CommandManager while Customize is open, as in SolidWorks:
 
+- drag a button from Customize > Commands onto a CommandManager tab: it is added where it is let go (before the
+  button under the pointer, or after it on its right half); drag a button along its own tab to move it (cmorder-1121)
+- drag a button off the CommandManager (and drop it anywhere that is not the CommandManager): it is taken off
+- right-click a tab: Add Tab > Empty Tab, or a copy of any SolidWorks toolbar; Copy Tab > the other document
+  types; Rename Tab... on every tab (a stock tab keeps its title inside, CMName.<title> holds the name shown);
+  Delete Tab (a stock tab is hidden instead, and the tab list brings it back)
 
-
-
-
-
-
-
-
-
-
-
-
+While the box is open a click on a CommandManager button does not run it (it is picked up instead).
+Kept in the Customize parameters: CMTabs (added tabs), CMTab.<title> (their buttons),
+CMExtra.<title> / CMRemoved.<title> (buttons added to or taken off a stock tab), CMPlace.<title> (where a button
+was put on a stock tab: "key>before", before "" = at the end).
+"""
 
 _FW_SEEN = set()
 
@@ -69,7 +69,7 @@ def doc_kind():
 
 
 def tab_kind(title):
-    ""
+    """SolidWorks keeps an added tab with the document type it was added in ('' = every type: older tabs)."""
     return _cz()._p().GetString("CMTabKind." + title, "")
 
 
@@ -377,7 +377,7 @@ def page_keys(shell, title):
 
 
 def copy_tab(shell, title, kind):
-    ""
+    """SolidWorks' Copy Tab: the tab and its buttons, added to another document type's CommandManager."""
     if kind not in dict(KIND_NAMES):
         return None
     keys = page_keys(shell, title)
@@ -564,7 +564,7 @@ class Filter(QtCore.QObject):
             drag = QtGui.QDrag(b)
             drag.setMimeData(data)
             if drag.exec(Qt.CopyAction | Qt.MoveAction) == Qt.IgnoreAction:
-                from . import chromemenus
+                from . import chromemenus      # dropped off the row: SolidWorks takes it off
                 chromemenus.remove_hud_button(self.shell, key)
             return
         if page is None or not key:
@@ -581,7 +581,7 @@ class Filter(QtCore.QObject):
         title = page.title
         result = drag.exec(Qt.CopyAction | Qt.MoveAction)
         if result == Qt.IgnoreAction:
-
+            # dropped off the CommandManager: SolidWorks takes the button off the tab
             remove_key(self.shell, title, key)
 
 

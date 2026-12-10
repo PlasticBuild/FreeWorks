@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Segment Mesh Body PropertyManager, with SolidWorks 2025's additions.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Mesh Body: the mesh to segment (a mesh object, or an imported graphics body).
+- Segmentation: Detail (how sharp a bend splits the mesh into regions) and Deviation (how far a
+  region may stray from the shape it is matched to). Each region is matched to a plane, a
+  cylinder or a sphere; a region none fits is Unrecognized.
+- Legend (2025): each kind with its colour and count; the mesh is drawn in those colours.
+- Facet Shape (2025): pick a shape (Plane / Cylinder / Sphere) and click a facet: the facets around
+  it that fit that shape become one segment of that kind, so an unrecognized region can be fixed
+  by hand.
+- Convert to standard BREP (2025): when every segment is recognized, OK makes a solid body in
+  place of the mesh: each segment one true plane, cylinder or sphere, bounded by the lines, arcs
+  and curves where it meets its neighbours. A mesh whose segments do not close up keeps its
+  facets (planar segments merged).
+"""
 
 _FW_SEEN = set()
 
@@ -351,9 +351,9 @@ def exact_or_facets(mesh, segments, tolerance=0.05):
 
 
 def to_exact_brep(mesh, segments, tolerance=0.05):
-    ""
-
-
+    """SolidWorks 2025's Convert to standard BREP: each recognized segment becomes one analytic face
+    (plane, cylinder, sphere) bounded by the curves where it meets its neighbours, and the faces
+    are sewn into a solid. None when the segments do not close up into a valid body."""
     import Part
     d = data(mesh)
     owner = {}

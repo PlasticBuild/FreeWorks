@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Boundary Surface. The button ran FreeCAD's Surface workbench commands, which
+take one kind of input each: GeomFill takes 2 to 4 edges that close a loop, and Sections takes
+curves in one direction.
 
+SolidWorks: pick curves for Direction 1 and, if you like, curves for Direction 2 that cross
+them. The surface passes through every curve.
+- Direction 1 only: the surface is lofted through the curves in the order picked.
+- Both directions: the curves form a net, and the surface passes through all of them (a Gordon
+  surface: the loft of the Direction 1 curves plus the loft of the Direction 2 curves, less the
+  surface through the points where they cross). With two curves each way this is the classic
+  Coons patch.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Here it is a Part feature of its own (outside bodies, like FreeWorks' other surfaces). A pick is
+one curve: an edge, or a whole sketch (its connected edges as one curve). Curves are matched by
+length along them, so each may be any mix of lines, arcs and splines. The net surface is a
+B-spline through a dense grid of points on the net, so it meets its curves to within a few
+thousandths of a millimetre on the bench; a Direction 1 loft meets them exactly.
+"""
 
 _FW_SEEN = set()
 
@@ -148,8 +148,8 @@ def _linear(values, params, t):
 
 
 def _influenced(values, params, t, mode):
-    ""
-
+    """SolidWorks' Direction curves influence: Global (one spline through every curve), To Next
+    Curve / Sharp / Edge (each curve reaches only its neighbours), Linear (straight between)."""
     values = [V(x) for x in values]
     if len(values) <= 2 or mode == "Global":
         return None
@@ -264,7 +264,7 @@ OPTIONS = (("StartTangent", "App::PropertyEnumeration", "Tangent type at the fir
 
 
 def ensure_options(obj):
-    ""
+    """SolidWorks' Direction 1 tangent options and Options and Preview, added to older features."""
     have = obj.PropertiesList
     for name, kind, tip in OPTIONS:
         if name in have and kind == "App::PropertyEnumeration":
@@ -414,7 +414,7 @@ def _end_section(obj, end, wire, nxt, pick):
 
 
 def sections(wires, obj=None):
-    ""
+    """The Direction 1 wires with SolidWorks' end tangency sections added at the ends."""
     wires = list(wires)
     if obj is None or len(wires) < 2 or "StartTangent" not in obj.PropertiesList:
         return wires
@@ -496,10 +496,10 @@ def _ways(obj, end, wire, other, pts):
 
 
 def _held(wires, obj, m=40):
-    ""
-
-
-
+    """Two Direction 1 curves with a tangent type at an end (no draft): SolidWorks holds the surface
+    to the way exactly all along the curve (Tangency To Face: tangent to the face at every point of
+    the edge). Built as a cubic across the two curves whose inner rows of poles are the curve points
+    pushed along the way at each point by the tangent length. None: not this case."""
     if obj is None or len(wires) != 2 or closed(obj) or "StartTangent" not in obj.PropertiesList:
         return None
     kinds = [str(getattr(obj, e + "Tangent")) for e in ("Start", "End")]
@@ -610,7 +610,7 @@ def net(first, second, grid=GRID, trim1=True, trim2=True, influence1="Global", i
     Vc = Vv if n > 1 else [Vv[1]]
     us = [k / (grid - 1.0) for k in range(grid)]
     vs = us
-
+    # SolidWorks' Trim by direction: on, the surface ends at the outer crossing curves; off, it
     # runs on to the ends of the curves that reach past them (the crossings carried on)
     if not trim1 and m > 1:
         U, t1, us = _untrimmed(U, t1, _overhang(t1))
@@ -800,7 +800,7 @@ def _sketch_edge_at(doc, point, own=None):
 
 
 class Panel:
-    ""
+    """Direction 1 and Direction 2 boxes, each a list of curves with Up/Down, as in SolidWorks."""
 
     def __init__(self, obj):
         _open["panel"] = self
@@ -817,7 +817,7 @@ class Panel:
             box.setMaximumHeight(90)
             box.setToolTip("Curves in order: edges, or a whole sketch as one curve")
             box.installEventFilter(self._focus(key))
-
+            # SolidWorks: the Move Up / Move Down arrows sit left of the curve box
             row = QtWidgets.QHBoxLayout()
             arrows = QtWidgets.QVBoxLayout()
             style = QtWidgets.QApplication.style()
@@ -875,7 +875,7 @@ class Panel:
         self.preview.setChecked(True)
         self.preview.toggled.connect(lambda on: setattr(obj.ViewObject, "Visibility", on))
         olay.addWidget(self.preview)
-
+        # SolidWorks' Drag sketch / Undo sketch drag: move a 3D-placed sketch profile in the view
         # with the preview following (dragsketch.SketchDrag on each picked sketch)
         self.drags = []
         drag_row = QtWidgets.QHBoxLayout()
@@ -915,8 +915,8 @@ class Panel:
         Gui.Selection.addObserver(self)
 
     def _tangent_rows(self, page, lay):
-        ""
-
+        """Tangent Type, Draft angle and Tangent length for the curve picked in the Direction 1
+        list (SolidWorks shows them for the first and last curve)."""
         self.tangent_widget = QtWidgets.QWidget(page)
         form = QtWidgets.QFormLayout(self.tangent_widget)
         form.setContentsMargins(0, 0, 0, 0)
@@ -973,7 +973,7 @@ class Panel:
             self.length.setValue(float(getattr(obj, end + "Length")))
             kind = self.tangent.currentText()
             on = kind != "None"
-            flare = kind in ("Direction Vector", "Normal To Profile")
+            flare = kind in ("Direction Vector", "Normal To Profile")     # SolidWorks: no draft for face tangency
             vector = kind == "Direction Vector"
             self.direction.clear()
             link = getattr(obj, end + "Direction", None)
@@ -999,7 +999,7 @@ class Panel:
         obj = self.obj
         setattr(obj, end + "Tangent", self.tangent.currentText())
         if self.tangent.currentText() == "Direction Vector" and not getattr(obj, end + "Direction", None):
-            self.active = "Direction"
+            self.active = "Direction"          # the next pick is the vector, as in SolidWorks
         setattr(obj, end + "Draft", self.draft.value())
         setattr(obj, end + "Length", self.length.value())
         obj.Document.recompute()
@@ -1118,7 +1118,7 @@ class Panel:
             if element and not element.startswith("Edge"):
                 return
             if not element and holder.TypeId in _DATUMS:
-
+                # SolidWorks filters the curve boxes to curves: a click on a sketch lying on a
                 # shown plane is the sketch's edge under the pointer, never the plane
                 holder, element = _sketch_edge_at(doc, getattr(self, "_point", None), self.obj)
                 if holder is None:
@@ -1175,7 +1175,7 @@ class Panel:
         self._show()
 
     def _undo_drag(self):
-        ""
+        """SolidWorks' Undo sketch drag: the last drag first, whichever sketch it moved."""
         if self.drag_log:
             d = self.drag_log.pop()
             d.undo()
@@ -1248,7 +1248,7 @@ def make(doc=None, first=(), second=(), edit=True):
     obj = doc.addObject("Part::FeaturePython", "BoundarySurface")
     BoundarySurface(obj)
     ensure_options(obj)
-    obj.TrimDirection1 = obj.TrimDirection2 = False
+    obj.TrimDirection1 = obj.TrimDirection2 = False      # SolidWorks starts with Trim off
     if App.GuiUp and obj.ViewObject is not None:
         View(obj.ViewObject)
     obj.Label = naming.next_label(doc, TITLE)

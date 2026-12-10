@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks-style start of a sketch.
 
+In SolidWorks, Sketch with nothing selected shows the three default planes and
+waits: the next click on a plane or a flat face starts the sketch there and
+turns the view to look straight at it; a click on an existing sketch edits it.
+FreeCAD instead opens a list of planes and accepts only those. This module
+puts up the SolidWorks "Edit Sketch" panel, draws the Front, Top and Right
+planes the SolidWorks way (see-through, sized to the part, orange under the
+mouse), and hands the first valid pick to PartDesign_NewSketch, which attaches
+the sketch and turns the view normal to it.
 
-
-
-
-
-
-
-
-
-
-
-
-
+A new sketch left with nothing in it is not kept, as in SolidWorks: when its edit ends (Exit
+Sketch, the red X, Esc) and it has no geometry, no external references, no relations and nothing
+built on it, it is deleted in its own undo step.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -41,8 +41,8 @@ NATIVE = "PartDesign_NewSketch"
 PLANES = {"App::Plane", "PartDesign::Plane"}
 SKETCH = "Sketcher::SketchObject"
 
-
-
+# SolidWorks plane name, FreeCAD origin role, in-plane axes (u, v). FreeCAD's
+# Z points up, so its XY plane is the one SolidWorks calls Top.
 DEFAULT_PLANES = (
     ("Front Plane", "XZ_Plane", (0, 2)),
     ("Top Plane", "XY_Plane", (0, 1)),
@@ -57,13 +57,13 @@ _active = None
 
 
 # Sketch tools that draw: clicked with no sketch open they ask for a plane or
-
+# face first, as in SolidWorks (fillet/chamfer need existing geometry).
 DRAW_EXCLUDE = {"Sketcher_CreateFillet", "Sketcher_CreateChamfer"}
-
+# SolidWorks' Extrude/Revolve started with nothing selected (1000-hour recordings, batch 4)
 FEATURE_MESSAGE = ("Select:\n"
                    "1) A plane or a planar face on which to sketch the feature cross-section.\n"
                    "2) An existing sketch to use for the feature.")
-
+# features that wait for a sketch the SolidWorks way: (PropertyManager title, icon)
 FEATURES = {
     "PartDesign_Pad": ("Boss-Extrude", "FEATURES_EXTRUDE_BOSS"),
     "PartDesign_Pocket": ("Cut-Extrude", "FEATURES_EXTRUDE_CUT"),
@@ -80,7 +80,7 @@ def handles(native):
     return native == NATIVE
 
 
-
+# FreeWorks' own Python sketch tools (pysketch) that edit what is drawn rather than draw
 FREEWORKS_NOT_DRAWN = ("FreeWorks_Trim", "FreeWorks_Extend", "FreeWorks_Split", "FreeWorks_Fillet", "FreeWorks_Chamfer", "FreeWorks_Offset",
                        "FreeWorks_Mirror", "FreeWorks_Convert", "FreeWorks_Sketch")
 
@@ -102,7 +102,7 @@ def is_draw_tool(native):
         return False
     if native.startswith(("FreeWorks_Draw", "FreeWorks_TDX_")):
         return False            # drawing commands (sheet tools, BOM, Note, tables, Drawing Tools): no part sketch
-
+        # (case 1625: BIM View, FreeWorks_TDX_ArchView, made a Body as if it were a sketch tool)
     if native.startswith("FreeWorks_"):
         return not native.startswith(FREEWORKS_NOT_DRAWN)
     return native.startswith("Sketcher_Create")
@@ -152,10 +152,10 @@ def run_draw(native):
 
 
 def run_feature(native):
-    ""
-
-
-
+    """Extrude, Cut, Revolve... with nothing picked and no sketch open: SolidWorks' PropertyManager
+    shows the three planes and waits. A plane or flat face starts a sketch there and the feature
+    follows once the sketch is closed with something in it; an existing sketch starts the feature
+    on it. Returns True when handled here."""
     if native not in FEATURES or App.ActiveDocument is None:
         return False
     try:
@@ -168,7 +168,7 @@ def run_feature(native):
     except Exception:
         return False
     if selection:
-
+        # SolidWorks with a plane or a flat face picked first: the feature opens a sketch on it
         # and follows when the sketch closes (FreeCAD would take the whole face as the profile:
         # ChatGPT 2A02, E12 mounting hole). Anything else picked is FreeCAD's own start.
         entry = selection[-1]
@@ -261,7 +261,7 @@ def run(native):
         if Gui.Selection.getSelectionEx():
             if not _only_curved_faces():
                 return False  # Something picked first: FreeCAD starts on it directly.
-
+            # A curved face picked first: SolidWorks keeps the Edit Sketch box open and waits
             # for a plane or planar face (no "No planar support" error box).
             Gui.Selection.clearSelection()
     except Exception:
@@ -376,9 +376,9 @@ _BEFORE = {}                # document -> its objects before that body was made
 
 
 def discard(doc, name):
-    ""
-
-
+    """Delete a sketch nothing was drawn in (undoable), and the body made for it when that is
+    empty now (pkg432: Smart Dimension started in an assembly or a drawing, then Esc, left a new
+    Body with its Origin behind; SolidWorks leaves nothing)."""
     obj = doc.getObject(name)
     bodies = [p.Name for p in obj.InList if p.TypeId == "PartDesign::Body"] if obj is not None else []
     _discard_sketch(doc, name)
@@ -438,7 +438,7 @@ def _discard_sketch(doc, name):
     obj = doc.getObject(name)
     if obj is None:
         return
-
+    # SolidWorks: an empty sketch closed leaves nothing. Throwing it away with a step of its own left
     # two steps (make, delete) and Ctrl+Z brought the empty sketch back: when the newest step is the
     # one that made it (taking it back leaves everything else as it is), that step is taken back.
     try:
@@ -470,7 +470,7 @@ def _blank(sketch):
         return False
     if any(getattr(o, "SWSketch", None) is sketch for o in sketch.Document.Objects
            if o.TypeId == "Image::ImagePlane"):
-        return False
+        return False                    # a Sketch Picture is in it (kept, as SolidWorks)
     return all(parent.TypeId == "PartDesign::Body" for parent in sketch.InList)
 
 
@@ -528,7 +528,7 @@ class _EmptySketches:
         else:
             self.fresh.discard((doc_name, name))   # it has content: a real sketch from now on
             if feature and not Gui.Control.activeDialog():
-                _feature_on(sketch, feature)
+                _feature_on(sketch, feature)       # SolidWorks goes on with the feature
 
 
 _empty = None
@@ -617,9 +617,9 @@ class PlanePicker:
         self._frame_planes()
 
     def _frame_planes(self):
-        ""
-
-
+        """A new, empty part opens zoomed in on the origin, so the planes ran off every edge of the view
+        and it looked blank: SolidWorks shows the three planes whole to click. Zoom to them when the part
+        has no solid yet (a part with a model keeps its view)."""
         try:
             shape = self.body.Shape
             if not shape.isNull() and shape.Volume > 1e-9:
@@ -771,12 +771,12 @@ class PlanePicker:
 
 
 class PlaneOverlay:
-    ""
+    """Front, Top and Right planes drawn and picked the SolidWorks way.
 
-
-
-
-
+    The planes are Coin nodes that FreeCAD's own picking ignores; a click is
+    tested against them here and against the model under the mouse, and the
+    nearer one wins, so a face in front of a plane still gets picked.
+    """
 
     def __init__(self, body, on_pick):
         self.body = body
@@ -860,7 +860,7 @@ class PlaneOverlay:
         line.numVertices.setValue(5)
         sep.addChild(line)
         if name:
-
+            # SolidWorks writes each plane's name by its corner ("Front Plane", "Top Plane", "Right Plane")
             label = coin.SoSeparator()
             move = coin.SoTranslation()
             move.translation.setValue(*corners[3])
@@ -983,7 +983,7 @@ class PlaneOverlay:
                 _fw_log("sketchstart.py:855", _fw_err)
         self.callbacks = []
         try:
-            self.view.getSceneGraph().removeChild(self.root)
+            from . import scenedetach; scenedetach.detach_later(self.view.getSceneGraph(), self.root)
         except Exception as _fw_err:
             _fw_log("sketchstart.py:860", _fw_err)
         QtWidgets.QToolTip.hideText()

@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sensor PropertyManager (Add Sensor, Edit Sensor), one for one for a part.
 
+- Sensor Type: Simulation Data, Mass Properties, Dimension, Measurement, Interference Detection,
+  Costing Data.
+- Properties:
+  - Mass Properties: the property (Mass, Volume, Surface Area, Density, Center of Mass X / Y / Z,
+    Bounding Box Length / Width / Height) and the bodies to watch (none = every body).
+  - Dimension: the dimension watched (the part's dimensions by their SolidWorks names, D1@Sketch1).
+  - Measurement: the entities measured and which result (Distance, Diameter, Angle...).
+  - Interference Detection: the bodies checked; the value is the overlapping volume.
+  - Simulation Data: Max von Mises stress, Max displacement or Min factor of safety, read from the
+    part's FEM results (FreeCAD's FEM workbench). With no study run yet the sensor alerts "no study".
+  - Costing Data: Material cost = mass x cost per kg. The cost per kg is the custom property
+    "Cost per kg" (or CostPerKg), else the value typed here. With no cost the sensor alerts.
+- Alert: on or off, with SolidWorks' rules (Is greater than, Is less than, Is exactly, Is not
+  greater than, Is not less than, Is not exactly, Is between, Is not between) and the limits.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The sensor (evaluate2.Sensor) is checked after every rebuild; out of its limits its row in the
+Sensors folder gets the warning mark and the Report view a message.
+"""
 
 _FW_SEEN = set()
 
@@ -117,7 +117,7 @@ def mass_value(obj):
     from . import evaluate2
     from .evaluate import visible_bodies
     bodies = list(obj.Bodies) or [b for b in visible_bodies(obj.Document) if b != obj]
-    density = _density(obj.Document)
+    density = _density(obj.Document)        # the part's material now (SolidWorks), not the one at creation
     if obj.Property == "Density":
         return density
     if obj.Property in ("Mass", "Center of Mass X", "Center of Mass Y", "Center of Mass Z"):
@@ -245,8 +245,8 @@ def value(obj):
 
 
 def display_scale(doc, kind, prop):
-    ""
-
+    """(factor, unit) taking a sensor's stored value (mm, mm^2, mm^3, kg, kg/mm^3) to the part's own units,
+    as SolidWorks shows a sensor and takes its limits (MMGS: grams, not kilograms)."""
     try:
         from . import massprops
         length, mm, _l, mass, g, _m = massprops.SYSTEMS[massprops.unit_system()]
@@ -324,7 +324,7 @@ class SensorPanel:
         self.per.setToolTip("Used when the part has no \"Cost per kg\" custom property")
         self.picks = QtWidgets.QListWidget()
         self.picks.setObjectName("SWSensorEntities")
-        self.picks.setProperty("swpickbox", True)
+        self.picks.setProperty("swpickbox", True)     # a selection box: its SolidWorks colour strip (every-PM pass)
         self.picks.setFixedHeight(70)
         self.picks.setStyleSheet("QListWidget { background: #cce4f7; }")
         self.picks.setToolTip("Bodies (Mass Properties, Interference Detection) or entities (Measurement): "
@@ -663,7 +663,7 @@ def alert_text(obj):
 
 
 def notify(doc):
-    ""
+    """SolidWorks' sensor alert: a balloon by the FeatureManager tree when a sensor goes into alert."""
     texts = []
     for o in list(getattr(doc, "Objects", [])):
         if not is_sensor(o):
@@ -748,3 +748,11 @@ def watch():
     if _watch is None:
         _watch = _Watch()
         App.addDocumentObserver(_watch)
+
+
+try:        # sensors in an assembly: Mass Properties, Interference Detection, Proximity (off by default: sensorasm)
+    import sys as _fw_sys
+    from . import sensorasm as _fw_sensorasm
+    _fw_sensorasm.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("sensorpm.py:sensorasm install", _fw_err)

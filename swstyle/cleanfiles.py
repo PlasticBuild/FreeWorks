@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Saved parts open clean in FreeCAD without FreeWorks.
 
-
-
-
-
-
-
-
+A Python feature stores its class (swstyle.multibody.SolidBodyRow, swstyle.simplefeature...) in
+the file, and FreeCAD without the add-on then reports "blocked import of module swstyle..." for
+each one. So while a document saves, every FreeWorks class is taken off its object and written
+as plain text instead (FreeWorksClass / FreeWorksView properties); right after the save, and when
+FreeWorks opens the file again, the classes go back on. Without FreeWorks the file opens with no
+warnings: the saved shapes show and the objects simply do not rebuild.
+"""
 
 _FW_SEEN = set()
 
@@ -93,7 +93,7 @@ _held = {}       # document name -> [(object, app proxy or None, view proxy or N
 
 
 def strip(doc):
-    ""
+    """Takes the FreeWorks classes off every object, for the save."""
     held = []
     for obj in doc.Objects:
         proxy = getattr(obj, "Proxy", None) if "Proxy" in obj.PropertiesList else None
@@ -126,8 +126,8 @@ HIDDEN_KEY = "FreeWorksHidden"
 
 
 def _note_hidden(doc):
-    ""
-
+    """restorefix-1126: FreeCAD shows a class-less Python feature again when a file opens, so the FreeWorks objects the user hid
+    are listed in the document Meta for the save and hidden again by the open."""
     try:
         hidden = [o.Name for o in doc.Objects
                   if getattr(o, "ViewObject", None) is not None and (APP_PROP in o.PropertiesList or VIEW_PROP in o.PropertiesList)
@@ -185,7 +185,7 @@ def put_back(doc):
 
 
 def restore(doc):
-    ""
+    """A file FreeWorks saved: makes each object's class again from its plain-text note."""
     views = []
     for obj in doc.Objects:
         props = obj.PropertiesList

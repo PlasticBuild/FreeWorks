@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Repair Missing References for Fillet and Chamfer (SolidWorks 2022+).
 
-
-
-
-
-
-
-
-
+When a fillet or chamfer is made (its PropertyManager's OK), each edge and face it uses is
+remembered by its geometry: the edge's middle point, direction and length, the face's centre,
+normal and area (property FwRefGeometry). When the part before it changes and an item no longer
+names that geometry (it is gone, or its name now points at another edge), the PropertyManager
+lists it as a missing reference and shows Repair: each missing item is replaced by the edge or
+face of the part now nearest in place, direction and size; those that have no match stay listed
+so they can be picked again.
+"""
 
 _FW_SEEN = set()
 

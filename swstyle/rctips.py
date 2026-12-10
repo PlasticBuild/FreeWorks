@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""One-line descriptions in the status bar while the pointer is on a right-click menu item, as
+SolidWorks shows them. The text comes from, in order: the item's own status tip, the FreeCAD /
+FreeWorks command behind it (swCommand), the add-on's catalog entry of the same name, the table
+below (our own words), a few patterns ("Edit X", "Hide X", "X..."). FW_RC_TIPS=<file> logs the
+items left without one (checks only)."""
 
 _FW_SEEN = set()
 

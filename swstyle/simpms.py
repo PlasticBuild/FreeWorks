@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Simulation's Fixtures and External Loads PropertyManagers for a study, on FreeCAD FEM (CalculiX).
 
+- Fixtures: Standard (Fixed Geometry, Roller/Slider, Fixed Hinge) and Advanced (Use Reference Geometry, On Flat
+  Faces), the faces held, and for the Advanced kinds the Translations (each direction held at a value or left free).
+  Fixed Geometry is FreeCAD's Fixed; Roller/Slider and On Flat Faces hold the faces along their normal (a
+  Displacement); Fixed Hinge lets a round face turn about its own axis only (a Rigid Body on the face); Use Reference
+  Geometry holds the faces along a plane's or an edge's directions (a Displacement). FreeCAD's Displacement and Rigid
+  Body work along X, Y and Z: a face or reference square to them is needed, and the PM says so for any other.
+- Force: the faces, Normal or Selected direction (an edge, face or plane), units, value, Reverse direction, Per item or
+  Total (SimulationXpress' Force PM, for any study).
+- Pressure: the faces, units, value, Reverse direction.
+- Gravity: the reference (a plane or face: along its normal, or an edge), units, value (9.81 m/s^2), Reverse direction.
+- Mesh: Mesh Density (Coarse ... Fine, Reset), Mesh Parameters (Standard mesh: global size;
+  Curvature-based mesh: max and min element size, min number of elements in a circle), units, Advanced (Draft Quality
+  Mesh: first-order elements), Options (Save settings without meshing, Run (solve) the analysis), on Gmsh.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Each PM adds its fixture or load to the active study, named as SolidWorks names them (Fixed-1, Roller/Slider-1,
+Fixed Hinge-1, Reference Geometry-1, On Flat Faces-1, Force-1, Pressure-1, Gravity-1) and keeps what it was given, so
+a second Edit Definition opens the same PM filled in.
+"""
 
 _FW_SEEN = set()
 
@@ -52,18 +52,18 @@ LABELS = {"Fixed Geometry": "Fixed", "Roller/Slider": "Roller/Slider", "Fixed Hi
           "Use Reference Geometry": "Reference Geometry", "On Flat Faces": "On Flat Faces", "Symmetry": "Symmetry",
           "Cyclic Symmetry": "Cyclic Symmetry", "On Cylindrical Faces": "On Cylindrical Faces",
           "On Spherical Faces": "On Spherical Faces"}
-
+# the three Translations rows of each Advanced type (SolidWorks' names); the types not listed take no values
 DIRECTIONS = {"Use Reference Geometry": ("Along Dir 1", "Along Dir 2", "Normal"),
               "On Flat Faces": ("Along Dir 1", "Along Dir 2", "Normal"),
               "On Cylindrical Faces": ("Radial", "Circumferential", "Axial"),
               "On Spherical Faces": ("Radial", "Latitude", "Longitude")}
-SYMBOL_SIZE = 100
+SYMBOL_SIZE = 100          # SolidWorks' Symbol Settings: size 20 ... 500, 100 = the default
 LENGTH_UNITS = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4, "ft": 304.8}
 
 
 def inch_part(doc=None):
-    ""
-
+    """True when the part works in inches (its unit system): the PMs open in SolidWorks' English (IPS) units
+    (lbf, psi, in), the same units the plots and the run report use there."""
     try:
         from . import addintabs
         a = active_study(doc or App.ActiveDocument)
@@ -171,7 +171,7 @@ def kept(o):
         k = json.loads(getattr(o, KEEP, "") or "{}")
     except ValueError:
         return {}
-    if k.get("kind") == "Circular Symmetry":
+    if k.get("kind") == "Circular Symmetry":            # saved before SolidWorks' name was used
         k["kind"] = "Cyclic Symmetry"
     return k
 
@@ -184,14 +184,14 @@ def _label(a, base):
     return "%s-%d" % (base, n)
 
 
-
+# SolidWorks numbers each study's rows on their own (Fixed-1 in every study); FreeCAD keeps labels unique in the
 # document, so a second study's Fixed-1 is labelled Fixed-001. The study's own name is kept beside FreeCAD's label
 # ("Fixed-1|Fixed-001") and shown while the label is still the one FreeCAD gave; a rename shows the user's label.
 STUDY_NAME = "FwStudyName"
 
 
 def study_name(o):
-    ""
+    """The row name SolidWorks shows for o in its study."""
     label = getattr(o, "Label", "") or ""
     want, _sep, auto = (getattr(o, STUDY_NAME, "") or "").partition("|")
     return want if want and auto == label else label
@@ -219,7 +219,7 @@ def _swap(a, old, new):
     _set_label(new, label)
 
 
-
+# SolidWorks' symbol colours: fixtures green, external loads purple (Symbol Settings can still change them)
 SYMBOL_COLOUR = {"Fem::ConstraintFixed": (0.0, 0.62, 0.0), "Fem::ConstraintDisplacement": (0.0, 0.62, 0.0),
                  "Fem::ConstraintForce": (0.58, 0.0, 0.62), "Fem::ConstraintPressure": (0.58, 0.0, 0.62),
                  "Fem::ConstraintBearing": (0.58, 0.0, 0.62)}
@@ -315,12 +315,12 @@ def _sectors(obj, side1, side2, axis_ref):
 
 def add_fixture(doc, a, obj, faces, kind="Fixed Geometry", translations=None, unit="mm", ref=None, edit=None,
                 faces2=None, color=None, size=None):
-    ""
-
-
-
-
-    if kind == "Circular Symmetry":
+    """A fixture of SolidWorks' kind on obj's faces in study a. translations: three values in unit, None for a
+    direction left free (Use Reference Geometry / On Flat Faces: Dir 1, Dir 2, Normal of ref = (object, sub) or of
+    the faces; On Cylindrical Faces: Radial, Circumferential, Axial; On Spherical Faces: Radial, Latitude, Longitude).
+    Cyclic Symmetry: faces = side 1, faces2 = side 2, ref = the axis. color (r, g, b 0..1) and size (20 ... 500,
+    SolidWorks' Symbol Settings) dress the symbol."""
+    if kind == "Circular Symmetry":                     # the name before SolidWorks' was used
         kind = "Cyclic Symmetry"
     import ObjectsFem
     if kind not in STANDARD + ADVANCED:
@@ -447,7 +447,7 @@ def add_fixture(doc, a, obj, faces, kind="Fixed Geometry", translations=None, un
         if kind not in ("Cyclic Symmetry", "On Cylindrical Faces", "On Spherical Faces"):
             o.References = [(obj, list(faces))]
             _add(a, o, LABELS[kind], edit)
-    symbol(o, color if color is not None else FIXTURE_COLOR, size)
+    symbol(o, color if color is not None else FIXTURE_COLOR, size)      # SolidWorks draws fixtures green
     _keep(o, kind=kind, translations=list(translations) if translations else None, unit=unit,
           ref=[ref[0].Name, ref[1]] if ref else None, faces2=list(faces2) if faces2 else None,
           helpers=helpers or None, color=list(color) if color else None, size=size)
@@ -456,10 +456,10 @@ def add_fixture(doc, a, obj, faces, kind="Fixed Geometry", translations=None, un
 
 
 def cyclic_inp(fea, analysis):
-    ""
-
-
-
+    """Cyclic Symmetry before CalculiX runs: a node of a sector's dependent cut face takes its motion from the
+    matching node of the other cut face, so it must carry no fixture of its own ("in cascade: the DOF ... "). The
+    fixtures are the same on every sector (SolidWorks asks that too), so dropping those nodes from the fixtures'
+    node sets keeps them held through the tie."""
     import Part
     ties = [o for o in (analysis.Group if analysis is not None else [])
             if getattr(getattr(o, "Proxy", None), "Type", "") == "Fem::ConstraintTie" and getattr(o, "CyclicSymmetry", False)
@@ -538,7 +538,7 @@ FIXTURE_COLOR = (0.0, 160 / 255.0, 0.0)       # the fixture symbols' green (Symb
 
 
 def symbol(o, color=None, size=None):
-    ""
+    """Symbol Settings: the symbol's colour and size (SolidWorks: 20 ... 500, 100 = FreeCAD's own size)."""
     if size is not None and "Scale" in o.PropertiesList:
         try:
             o.Scale = max(20, min(500, int(size))) / 100.0
@@ -555,9 +555,9 @@ def symbol(o, color=None, size=None):
 
 
 def add_split(doc, a, tool):
-    ""
-
-
+    """The Fixture / Load PMs' Split tab: the study's part split along a plane or a sketch's profiles (SolidWorks'
+    split line), kept as one piece whose faces end at the split (a CompSolid), so a fixture or load can take a part of
+    a face. The study's mesh then uses the split part, and its fixtures and loads move onto the matching faces."""
     import Part
     from BOPTools import SplitAPI
     if tool is None:
@@ -663,7 +663,7 @@ def add_force(doc, a, obj, faces, value, unit="N", direction=None, reverse=False
     return o
 
 
-
+# the Pressure PM's units, in SolidWorks' order (to MPa); "MPa" is kept for pressures saved before
 PRESSURE_UNITS = {"N/m^2": 1e-6, "psi": 1 / 145.0377, "kgf/cm^2": 1 / 10.19716, "N/mm^2 (MPa)": 1.0,
                   "ksi": 1000.0 / 145.0377}
 PRESSURE_ALIASES = {"MPa": "N/mm^2 (MPa)"}
@@ -744,7 +744,7 @@ def add_gravity(doc, a, ref, value=9.81, unit="m/s^2", reverse=False, edit=None)
 
 # --------------------------------------------------------------------------- the other External Loads
 TORQUE_UNITS = {"N.m": 1000.0, "N.mm": 1.0, "lbf.in": 112.9848, "lbf.ft": 1355.818, "kgf.cm": 98.0665}   # to N*mm
-
+# the Force/Torque PM's unit system combo (SolidWorks: SI, English (IPS), Metric (G)) and the unit each one shows
 UNIT_SYSTEMS = ("SI", "English (IPS)", "Metric (G)")
 SYSTEM_FORCE = {"SI": "N", "English (IPS)": "lbf", "Metric (G)": "kgf"}
 SYSTEM_TORQUE = {"SI": "N.m", "English (IPS)": "lbf.in", "Metric (G)": "kgf.cm"}
@@ -798,8 +798,8 @@ def _carrier(doc, a, obj, faces, name, label, edit):
 
 
 def add_torque(doc, a, obj, faces, value, unit="N.m", axis=None, reverse=False, edit=None):
-    ""
-
+    """Torque about an axis, spread over the faces as tangential forces growing with the radius (SolidWorks'
+    distributed torque; the faces stay free to deform)."""
     if not faces:
         raise SetupError("Pick the faces the torque acts on.")
     base, ax = axis_of(axis, (obj, list(faces)))
@@ -813,8 +813,8 @@ def add_torque(doc, a, obj, faces, value, unit="N.m", axis=None, reverse=False, 
 
 
 def add_bearing(doc, a, obj, faces, value, unit="N", direction=None, distribution="Sinusoidal", reverse=False, edit=None):
-    ""
-
+    """Bearing Load: a radial push over the half of the round faces the load points at, Sinusoidal or Parabolic
+    across that half, adding up to the force (SolidWorks' bearing load on a shaft or a housing)."""
     if not faces:
         raise SetupError("Pick the round faces the bearing pushes on.")
     if direction is None:
@@ -1279,7 +1279,7 @@ def gmsh_of(a):
 
 
 def default_size(shape):
-    ""
+    """SolidWorks' default global element size for the part (the middle of the density slider)."""
     return max(shape.BoundBox.DiagonalLength / 25.0, 0.5)
 
 
@@ -1320,13 +1320,13 @@ def _gmsh(a, m):
 
 def set_mesh(a, kind="Standard", size=None, tolerance=None, max_size=None, min_size=None, circle=8, draft=False,
              unit="mm", mesh_now=True, run=False, jacobian="16 points", trials=False, warn=True, transition=False):
-    ""
-
-
-
-
-
-
+    """Mesh PM: Standard (global size, tolerance) or Curvature-based (max and min element size, min number of
+    elements in a circle); Draft Quality Mesh (first-order elements); Advanced: Jacobian points (where a curved
+    element's Jacobian is checked: a mesh with distorted elements is refused, as SolidWorks does), Automatic trials
+    for solid (a failed mesh is tried again with the size 0.8 times smaller, up to three times); mesh now (unless
+    Save settings without meshing), then Run (solve) the analysis. warn (Issue warning for distorted elements): off
+    skips the Jacobian check. transition (Standard's Automatic transition): finer elements where the part curves
+    (Gmsh's size from curvature, 8 per circle, under the global size). Returns the mesh."""
     m = gmsh_of(a)
     if m is None:
         raise SetupError("The study has no mesh to set up (it was made without one).")
@@ -1392,7 +1392,7 @@ def study_results(a):
 
 
 def drop_results(a):
-    ""
+    """Remeshing deletes the study's results, as in SolidWorks (they belong to the old mesh): the plots shown go too."""
     try:
         from . import simplots
         simplots.clear()
@@ -1480,9 +1480,9 @@ if Gui is not None:
             Gui.Selection.addObserver(self)
 
         def _mesh_unpickable(self):
-            ""
-
-
+            """A shown mesh lies on the part's faces and could take the click (a PartDesign body under its mesh: the
+            pick found the mesh, so "Pick the faces the force acts on." and no face). While the PM is open the mesh
+            stays in sight but clicks go through it to the faces, as SolidWorks picks the faces under its mesh."""
             self._unpickable = []
             for o in (self.a.Group if self.a is not None else []):
                 try:
@@ -1501,7 +1501,7 @@ if Gui is not None:
                     _fw_log("simpms.py:pickable", _fw_err)
             self._unpickable = []
 
-
+        # ---- what SolidWorks draws while the PM is open: the picked faces highlighted, the load's arrows
         PREVIEW_FACE = (0.35, 0.6, 1.0)
         ARROW = (0.55, 0.1, 0.75)                   # the load symbols' purple
 
@@ -1645,7 +1645,7 @@ if Gui is not None:
             super().__init__(doc, edit)
             k = kept(edit) if edit is not None else {}
             kind = k.get("kind", kind)
-
+            # SolidWorks: an Example picture of the chosen type (no message box), then the type buttons
             msg = sx._box("Example", "TOOLS_SENSOR", self.PM)
             self.example = QtWidgets.QLabel()
             self.example.setObjectName("SWSimFixExample")
@@ -1700,7 +1700,7 @@ if Gui is not None:
                 tl.addRow(on, v)
                 self.trans.append((on, v))
             self.tr_box = tr
-
+            # Symbol Settings (SolidWorks: Edit Color..., Symbol size 20 ... 500)
             sym = sx._box("Symbol Settings")
             sy = QtWidgets.QFormLayout(sym)
             self.color = tuple(k["color"]) if k.get("color") else None
@@ -1714,7 +1714,7 @@ if Gui is not None:
             self.size.setValue(int(k.get("size") or SYMBOL_SIZE))
             sy.addRow("Symbol size:", self.size)
             self._show_color()
-
+            # the Type and Split tabs at the top of the PM, as SolidWorks
             tabs = QtWidgets.QWidget()
             tabs.setProperty("swstyle_no_box_header", True)
             tb = QtWidgets.QVBoxLayout(tabs)
@@ -1775,8 +1775,8 @@ if Gui is not None:
             QtCore.QTimer.singleShot(400, lambda: self.accordion.watch() if self._open() else None)
 
         def _titles(self, k):
-            ""
-
+            """SolidWorks: "Standard (Fixed Geometry)", "Advanced(Use Reference Geometry)"; the faces list goes into
+            the box of the chosen type."""
             adv = k in ADVANCED
             _retitle(self.std, "Standard (%s)" % k if not adv else "Standard")
             _retitle(self.adv, "Advanced(%s)" % k if adv else "Advanced")
@@ -1796,7 +1796,7 @@ if Gui is not None:
             if hasattr(self, "accordion"):
                 self._titles(k)
             if not self._split_tab():
-
+                # SolidWorks shows the reference box and Translations for the Advanced types only (no greyed boxes)
                 ref = k in ("Use Reference Geometry", "Cyclic Symmetry")
                 self.ref.setVisible(ref)
                 self.faces2.setVisible(k == "Cyclic Symmetry")
@@ -1914,9 +1914,9 @@ if Gui is not None:
             super().__init__(doc, edit)
             k = kept(edit) if edit is not None else {}
             torque = torque or k.get("kind") == "Torque"
-            box = sx._box("Force/Torque", None, self.PM)
+            box = sx._box("Force/Torque", None, self.PM)      # SolidWorks: no message box, the group comes first
             form = QtWidgets.QFormLayout(box)
-
+            # SolidWorks: the Force and Torque picture buttons at the top of the group
             self.is_force = _type_button("Force", "SWSimLoadForce")
             self.is_torque = _type_button("Torque", "SWSimLoadTorque")
             form.addRow(_button_grid([self.is_force, self.is_torque], 2))
@@ -1947,7 +1947,7 @@ if Gui is not None:
             self.per_item.setObjectName("SWSimForcePerItem")
             self.total = QtWidgets.QRadioButton("Total")
             self.total.setObjectName("SWSimForceTotal")
-            self.per_item.setChecked(True)
+            self.per_item.setChecked(True)             # SolidWorks' default; shown once two or more faces are picked
             form.addRow(self.faces)
             row = QtWidgets.QHBoxLayout()
             row.addWidget(self.normal)
@@ -1982,7 +1982,7 @@ if Gui is not None:
                     self._activate(self.faces)
             self.normal.toggled.connect(_dir)
             self._dir = _dir
-
+            # SolidWorks: the box just shown takes the next pick (an edge picked right after choosing Selected
             # direction goes in the Direction box)
             self.selected.toggled.connect(lambda on: self._activate(self.direction) if on and not self.direction.count() else None)
             self.normal.toggled.connect(lambda *_: self.preview())
@@ -2017,7 +2017,7 @@ if Gui is not None:
         def _picked(self, name, sub):
             last = (sub or "").split(".")[-1]
             if self.current is self.faces and last.startswith(("Edge", "Vertex")):
-
+                # SolidWorks refuses a normal force or torque on these with a message box and keeps the PM open (sim
                 # read, Loads); a force along a selected direction on edges or vertices is not made here either
                 try:
                     Gui.Selection.clearSelection()
@@ -2031,8 +2031,8 @@ if Gui is not None:
             super()._picked(name, sub)
 
         def _arrows(self):
-            ""
-
+            """The force's arrows on the picked faces, pointing the way it acts (into the face for Normal, as
+            SolidWorks draws it; Reverse direction turns them)."""
             if self.is_torque.isChecked():
                 return []
             out = []
@@ -2066,7 +2066,7 @@ if Gui is not None:
             return self._units().get(self.unit.currentText(), "N")
 
         def _suffix(self):
-
+            # SolidWorks writes the value bare: its unit is the Unit system above (SI: N, N.m); the tip names it
             self.value.setSuffix("")
             self.value.setToolTip("%s (%s)" % ("Torque" if self.is_torque.isChecked() else "Force", self._unit()))
 
@@ -2082,7 +2082,7 @@ if Gui is not None:
             self._suffix()
 
         def _amount(self):
-
+            # Per item / Total: SolidWorks greys them until two or more faces are picked; here they show then
             many = self.faces.count() >= 2 and not self.is_torque.isChecked()
             for w in self.amount_row:
                 w.setVisible(many)
@@ -2122,8 +2122,8 @@ if Gui is not None:
                              self.per_item.isChecked() and len(self.faces.values()) > 1, self.edit)
 
     class PressurePM(_PM):
-        ""
-
+        """Pressure (SolidWorks): Type (Normal to selected face / Use reference geometry, with the faces and, for
+        the latter, the reference), Pressure Value (units, value, Reverse direction)."""
         PM = "Pressure"
 
         def __init__(self, doc, edit=None):
@@ -2701,8 +2701,8 @@ if Gui is not None:
         return pm
 
     def _type_button(name, key, size=34):
-        ""
-
+        """A picture button of a type (SolidWorks' Fixture and Force/Torque PMs): checkable, its name in the
+        tooltip (and text, for the PM's own code)."""
         from PySide import QtGui
         b = QtWidgets.QToolButton()
         b.setObjectName(key)
@@ -2731,7 +2731,7 @@ if Gui is not None:
         return g
 
     def _retitle(w, text):
-        ""
+        """A PM box's title, changed while it is open (SolidWorks: "Advanced(Use Reference Geometry)")."""
         w.setWindowTitle(text)
         g = _group_of(w)
         for lab in (g.findChildren(QtWidgets.QWidget) if g is not None else []):
@@ -2758,9 +2758,9 @@ if Gui is not None:
             QtCore.QTimer.singleShot(350, lambda: _fold(w, open_, tries - 1))
 
     class _Accordion(QtCore.QObject):
-        ""
-
-
+        """Two PM boxes of which one is open at a time (SolidWorks' Fixture PM: opening Advanced by its title folds
+        Standard and back). It watches the two titles' clicks only, so the page's own layout passes and the fold
+        memory do not trip it."""
 
         def __init__(self, first, second):
             super().__init__(first)
@@ -2811,8 +2811,8 @@ if Gui is not None:
             return False
 
     def _bodies(a):
-        ""
-
+        """The study's bodies as SolidWorks lists them in the Mesh Quality tab: an assembly's components, else the
+        part."""
         try:
             from . import asmsim
             if asmsim.is_assembly_study(a):
@@ -2829,11 +2829,11 @@ if Gui is not None:
         return [o.Label] if o is not None else []
 
     class MeshPM(_PM):
-        ""
-
-
-
-
+        """Mesh: tabs Definition | Mesh Quality (SolidWorks 2024). Definition: Mesh Density (slider, Reset, Issue
+        warning for distorted elements), Mesh Parameters (ticked in its title: Curvature-based or Standard, units,
+        sizes, Standard's Tolerance and Automatic transition; unticked, the slider's Standard size is used), Advanced
+        (Jacobian Points), Options (Save settings without meshing, Run (solve) the analysis). Mesh Quality: the
+        bodies in High or Draft."""
         PM = "Mesh"
 
         def __init__(self, doc, edit=None):
@@ -3007,7 +3007,7 @@ if Gui is not None:
             from . import safe_later as _sl; _sl.later(0, lambda: self._open() and self._tab(self.tabs.currentIndex()), self, "tabs")
 
         def _unit_changed(self, unit):
-            ""
+            """The sizes shown in the new unit (SolidWorks converts them, the mesh stays the same)."""
             k = LENGTH_UNITS.get(self._shown_unit, 1.0) / LENGTH_UNITS.get(unit, 1.0)
             self._shown_unit = unit
             for w in (self.size, self.tol, self.max_size, self.min_size):
@@ -3075,7 +3075,7 @@ if Gui is not None:
                 self._density(self.slider.value())
             drop = False
             if not self.save_only.isChecked() and study_results(self.a) and self.mesh.FemMesh.NodeCount:
-
+                # SolidWorks asks before Create Mesh on a study that has results: they go with the old mesh
                 ask = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "Simulation",
                                             "Remeshing will delete the results for study: %s." % self.a.Label,
                                             QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel, Gui.getMainWindow())

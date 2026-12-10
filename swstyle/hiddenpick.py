@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""hiddenpick-1127 (View/display): hidden edges light up and can be picked in Hidden Lines Visible.
 
+SolidWorks' System Options > Selection > "Allow selection in wireframe and HLV modes" (on by default)
+lets the pointer reach an edge drawn dashed behind the model: it lights up orange when the pointer is
+on it and a click picks it. FreeCAD picks what is in front, so in Hidden Lines Visible the face in
+front lit up and got the pick (vd209, 11-27). "Allow selection in HLR and shaded modes" (off by
+default) does the same in Hidden Lines Removed and the shaded styles, where the edge is not drawn.
 
-
-
-
-
-
-
-
-
-
-
-
+Here the edge nearest the pointer, within the pick radius (View PickRadius), is looked for among the
+edges hlv draws (projected and bucketed in a screen grid once per camera; pointer moves are looked at
+once per DELAY ms, at the last position); when the model hides it at that spot, it is the one hovered: drawn in the Dynamic
+Highlight colour (dashed where hidden, by hlv's highlight), the face's hover outline is held back, and
+a left click picks it (a press that turns into a drag goes back to FreeCAD; Ctrl turns it on or off; with a PropertyManager open a click adds, otherwise it
+replaces the picks, as a click does). A visible edge or face near the pointer is left to FreeCAD."""
 
 _FW_SEEN = set()
 

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Document Properties > Weldments, doing what they say:
 
+- Rename cut list folders with Description property value: each cut list item is named by its
+  DESCRIPTION (e.g. "TUBE, SQUARE 40 X 40 X 4(3)") instead of Cut-List-Item1(3).
+- Assign custom properties: Description, Length, Angle 1, Angle 2: a property that is off stays empty
+  on the cut list items (and in the cut list table and summary).
+- Create derived configurations: inserting the Weldment adds the derived configurations
+  <parent><As Machined> and <parent><As Welded> under the active configuration, as SolidWorks does.
 
-
-
-
-
-
-
-
-
+The values are the part's own (Document Properties are kept in the file, optionspages.doc_value).
+"""
 
 _FW_SEEN = set()
 
@@ -72,7 +72,7 @@ def on_new_weldment(doc):
         if t is None:
             return []
         if not had:
-
+            # SolidWorks makes the derived configurations without a design table: the table that holds
             # them stays out of the tree (Insert > Tables > Design Table brings it back)
             try:
                 from . import cmflows

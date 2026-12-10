@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Smart Dimension on stock FreeCAD: the port of DrawSketchHandlerDimension (CommandConstraints.cpp)
+with the FreeWorks packages 06 (a cancelled value box keeps the dimension; over-defining = driven),
+11 (the part's edges and corners can be picked, highlighted under the pointer), 12 (two picks make
+the dimension, the next click places it wherever it lands; the Modify box) and 12b (the "Make
+Dimension Driven?" question).
 
-
-
-
-
-
-
-
-
-
-
-
+Picks come from FreeCAD's own preselection (the mouse moves pass through to it while this tool
+runs); a click with nothing of the sketch under the pointer takes the part's corner or edge within
+the snap radius, through an external reference. The dimension exists in the sketch from the moment
+the picks make one, inside an open "Dimension" transaction, and follows the pointer (the label
+distance and position as ViewProviderSketch::moveConstraint computes them); M cycles the kinds a
+pick set offers. The placing click commits, asks about an over-defining dimension and opens the
+Modify box."""
 
 _FW_SEEN = set()
 
@@ -38,6 +38,7 @@ from PySide import QtCore, QtGui, QtWidgets
 from . import inference as I
 from . import snap as S
 from . import model as M
+from . import modelpick
 from . import geom
 from . import toolbase as TB
 from .toolbase import SketchTool, param_bool, continuous_mode
@@ -55,6 +56,25 @@ NO_SPECIAL, LINE_OR_POINTS_DISTANCE, BLOCK = range(3)      # SpecialConstraint
 UNDEF = I.GEO_UNDEF
 CONFUSION = 1e-7
 DIMENSIONAL = MB.DIMENSIONAL
+RIGHT_CLICK_LOCK = "FwDimRightClickLock"   # General group, off by default
+
+
+def right_click_lock_on():
+    """SOLIDWORKS Locking Dimensions: while a linear dimension is being placed, a right-click
+    locks its orientation (horizontal, vertical or aligned); an angle keeps the angle it shows
+    (its quadrant). The text then moves freely and a click places it. Off by default
+    (User parameter .../Sketcher/General, FwDimRightClickLock; Options > Sketch)."""
+    return param_bool(TB.GENERAL_GROUP, RIGHT_CLICK_LOCK, False)
+
+
+CONCENTRIC_DISTANCE = "FwDimConcentricCircles"   # General group, off by default
+
+
+def concentric_distance_on():
+    """SOLIDWORKS: Smart Dimension on two concentric circles or arcs gives the radial distance
+    between them (the difference of the radii). Off by default (User parameter
+    .../Sketcher/General, FwDimConcentricCircles; Options > Sketch)."""
+    return param_bool(TB.GENERAL_GROUP, CONCENTRIC_DISTANCE, False)
 
 
 
@@ -67,8 +87,7 @@ def _relation_glyph(sketch, sub):
     return c.Type not in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle", "Weight")
 
 class Pick:
-    """One picked element: a sketch point (pos != NONE) or curve; model = (model geo, pos) when it
-    is the part's corner or edge, referenced through external geometry."""
+    """A sketch point or curve, with the original model target for an automatic reference."""
     __slots__ = ("geo", "pos", "name", "model", "shift", "at")
 
     def __init__(self, geo, pos, name, model=None):
@@ -187,9 +206,9 @@ def _cross(a, b):
 
 
 def angle_for_pointer(sketch, geo1, geo2, p):
-    ""
-
-
+    """SolidWorks' angle placement: the angle between two lines in the quadrant the pointer is in,
+    as (geo, pos, geo, pos, angle) for FreeCAD's Angle (measured counterclockwise from the first
+    line's direction away from pos to the second's); None for parallel lines."""
     g1, g2 = geometry_of(sketch, geo1), geometry_of(sketch, geo2)
     if not is_line(g1) or not is_line(g2):
         return None
@@ -269,7 +288,7 @@ def distance_type_for(pnt1, pnt2, pos):
     inside_y = min_y < y < max_y
     if inside_x != inside_y:
         kind = "DistanceX" if inside_x else "DistanceY"
-
+        # fix291-v2 (Triple Clamp detail B): over or beside a slanted line, SolidWorks gives its aligned length
         # while the pointer is out square to it, and the horizontal / vertical one while it is out straight up
         # or down / to the side: whichever way is nearer the pointer's way out from the middle.
         # FreeCAD's box rule alone made a DistanceX square below a 22 deg line.
@@ -287,7 +306,7 @@ def distance_type_for(pnt1, pnt2, pos):
                 return "Distance"
         return kind
     if not inside_x and not inside_y:
-
+        # fix303 (Interface gasket, slot Y from hole): out past a corner of a slanted pair, SolidWorks gives the
         # dimension whose way out is nearest the pointer's way out from the middle: to the side the vertical
         # one, straight up or down the horizontal one, square to the pair the aligned one.
         dx, dy = pnt2[0] - pnt1[0], pnt2[1] - pnt1[1]
@@ -482,8 +501,8 @@ def preselected(sketch):
 
 
 def same_place(sketch, geo1, pos1, geo2, pos2):
-    ""
-
+    """True for two points that lie in one place: a distance of 0 between them leaves FreeCAD's
+    solver failing on every later change (a driven 0 too), and SolidWorks makes no dimension."""
     if pos1 == I.NONE or pos2 == I.NONE:
         return False
     try:
@@ -493,9 +512,9 @@ def same_place(sketch, geo1, pos1, geo2, pos2):
 
 
 def element_under(sketch, p, radius, skip=()):
-    ""
-
-
+    """The sketch point or curve within radius of p (sketch coordinates) as a Pick: what lies
+    under a dimension's label that follows the pointer (SolidWorks picks through the label of
+    the dimension being made)."""
     at = V(p[0], p[1], 0)
     best = None
     try:
@@ -536,8 +555,8 @@ def outline(g):
 
 # --- the tool -------------------------------------------------------------------------------------
 def _close_tool_page():
-    ""
-
+    """The page of the tool Smart Dimension replaced (Polygon, Rectangle...) goes, as in SolidWorks:
+    Smart Dimension shows its Dimension PropertyManager once a dimension is placed or picked."""
     try:
         from .. import nativepms, sketchtoolpm
         page = sketchtoolpm.current()
@@ -548,8 +567,8 @@ def _close_tool_page():
 
 
 def _close_dimension_page():
-    ""
-
+    """SolidWorks: Esc that ends Smart Dimension also closes the Dimension PM of the dimension just
+    placed (keeping it), so no OK is needed (PC workflow pass 11-12, step 2)."""
     try:
         from .. import sketchtoolpm, dimensionpm
         page = sketchtoolpm.current()
@@ -573,12 +592,16 @@ class DimensionTool(SketchTool):
         self.over_defining = []      # of those, the ones made driven because they would over-define
         self.last_pos = (0.0, 0.0)
         self.pixel = 0.0
-        self.hover = None            # (model geo, pos) highlighted under the pointer
+        self.hover = None            # the model hit or projected snap under the pointer
+        self.model_highlight = None
+        self.hover_pending = False
         self.open = False            # a transaction of ours is open
+        self._finalizing = False
         self.initial = list(initial)
         self.placed = []             # (type, value, driving) per placed dimension, for tests
         self.events = []             # for tests
         self.forced = None           # fix285: "DistanceX" / "DistanceY": Horizontal / Vertical Dimension
+        self.orient_lock = None      # right-click lock: the picks it was made for (None: not locked)
 
     def icon_name(self):
         return "Sketcher_Crosshair"
@@ -600,7 +623,7 @@ class DimensionTool(SketchTool):
         if self.initial:
             # fix294: a line picked before Smart Dimension: the dimension is made once the command has
             # returned. Made inside it, FreeCAD committed it as "Add length constraint" with the command,
-
+            # so Esc could not drop it; SolidWorks' dimension follows the pointer until the click
             QtCore.QTimer.singleShot(0, self._initial_later)
         else:
             self.handle_initial_selection()
@@ -618,9 +641,14 @@ class DimensionTool(SketchTool):
 
     def end(self):
         self.clear_hover()
-        if self.open:
-            self.abort()
-        super().end()
+        if self.model_highlight is not None:
+            self.model_highlight.remove()
+            self.model_highlight = None
+        try:
+            if self.open:
+                self.abort()
+        finally:
+            super().end()       # crash hunt 12-10: always, so a closed document never leaves this tool "running"
         try:
             self.sketch.solve()
         except Exception as _fw_err:
@@ -650,11 +678,7 @@ class DimensionTool(SketchTool):
             raise
 
     def ensure_open(self, name="Dimension"):
-        """Our transaction, open for sure. begin() opens it inside the command's Activated, and when
-        the tool was started from a button (Command::invoke, also Gui.runCommand) FreeCAD closes
-        the active transaction as Activated returns; the tool then believed it was still open and a
-        later Escape could not take a picked part edge's reference back (found 2026-10-30 with real
-        toolbar clicks)."""
+        """Reopen the preview transaction if FreeCAD closed it explicitly."""
         if self.open:
             try:
                 active = App.getActiveTransaction()
@@ -669,8 +693,11 @@ class DimensionTool(SketchTool):
         # abortCommand: close FreeCAD's active transaction too, even when nothing was changed yet,
         # otherwise the next change anywhere (a recompute) opens a "Dimension" undo step on its own
         if self.open:
-            self.doc.abortTransaction()
             self.open = False
+            try:
+                self.doc.abortTransaction()
+            except Exception as _fw_err:        # the document closed under the tool (crash hunt 12-10)
+                _fw_log("fwsketch/dimension.py:abort", _fw_err)
         try:
             App.closeActiveTransaction(True)
         except Exception as _fw_err:
@@ -712,6 +739,7 @@ class DimensionTool(SketchTool):
         self.over_defining = []
         self.special = NO_SPECIAL
         self.mode = FIRST
+        self.orient_lock = None
         for k in KINDS:
             self.picks[k] = []
         if self.scene is not None:
@@ -723,11 +751,15 @@ class DimensionTool(SketchTool):
 
     # --- events ----------------------------------------------------------------------------------
     def _filter(self, obj, event):
+        if self._finalizing or MB.editor_open():
+            return False
         from . import dimdrag
         answer = dimdrag.filter(self, obj, event)   # package 36: dimension drags, drag to nothing
         if answer is not None:
             return answer
         t = event.type()
+        if obj is self.viewport and t == QtCore.QEvent.Leave:
+            self.clear_hover()
         if (obj is self.viewport or obj is self.quarter) and t == QtCore.QEvent.MouseMove:
             if self._other_down or TB.other_buttons(event):
                 return False
@@ -742,11 +774,12 @@ class DimensionTool(SketchTool):
         if self._press is None:
             return
         self._press = None
-        p, px = self.pointer()
+        pixel = self.view.getCursorPos()
+        p = self.plane_point(*pixel)
         if p is None:
             return
-        self.pixel = px
-        self.release(p)
+        self.pixel = self.pixel_size(*pixel)
+        self.release(p, model_pos=pixel)
 
     def _key(self, key):
         if key == QtCore.Qt.Key_Escape:
@@ -780,17 +813,51 @@ class DimensionTool(SketchTool):
         if self.aborted():
             self.reset_tool()
             return
-        self.show_model_hover(p, px)
-        if self.special == LINE_OR_POINTS_DISTANCE:
+        if not self.hover_pending:
+            self.hover_pending = True
+            QtCore.QTimer.singleShot(0, self.show_model_hover)
+        if self.special == LINE_OR_POINTS_DISTANCE and not self.orientation_locked():
             self.update_distance_type(p)
-        if getattr(self, "angle_lines", None) and self.indexes:
+        if getattr(self, "angle_lines", None) and self.indexes and not self.orientation_locked():
             self.update_angle_quadrant(p)
         if getattr(self, "diam_watch", None) and self.indexes and self.mode == FIRST:
-
+            # the pointer crossed the centerline: distance <-> diameter (SolidWorks)
             now = any(self.across_centerline(c_, g_, q_, p) for c_, g_, q_ in self.diam_watch)
             if now != getattr(self, "diam_now", False):
                 self.make_constraint(p)
         self.move_constraints(p)
+
+    # --- right-click lock --------------------------------------------------------------------------
+    def _pick_key(self):
+        return tuple((k, q.name, q.geo, q.pos) for k in KINDS for q in self.picks[k])
+
+    def orientation_locked(self):
+        """The lock holds only for the dimension it was made on: new picks or a placed dimension end it."""
+        return self.orient_lock is not None and bool(self.indexes) and self.orient_lock == self._pick_key()
+
+    def lock_orientation(self):
+        """Right-click while a linear or angle dimension is being placed (option on): lock its
+        orientation or quadrant. True when the click was used for that; otherwise the usual right-click runs."""
+        if not right_click_lock_on() or not self.indexes or self.orientation_locked():
+            return False
+        try:
+            kind = self.sketch.Constraints[self.indexes[-1]].Type
+        except Exception:
+            return False
+        if kind == "Angle":
+            if not getattr(self, "angle_lines", None):
+                return False
+        elif kind not in ("Distance", "DistanceX", "DistanceY") or self.special != LINE_OR_POINTS_DISTANCE:
+            return False
+        self.orient_lock = self._pick_key()
+        self.events.append(("orient-lock", kind))
+        return True
+
+    def _context_click(self):
+        if self.lock_orientation():
+            self._press = None
+            return
+        super()._context_click()
 
     # --- picking -----------------------------------------------------------------------------------
     def pick_count(self):
@@ -808,20 +875,52 @@ class DimensionTool(SketchTool):
     def snap_radius(self):
         return max(1, App.ParamGet(SNAP_GROUP).GetInt("SnapRadius", 5)) * self.pixel
 
-    def pick_model(self, p):
+    def _model_edge(self, model_pos):
+        if model_pos is None or not modelpick.wanted():
+            return None
+        return modelpick.element_under(self.view, self.sketch, model_pos, edges_only=True)
+
+    def _model_candidate(self, p, model_pos):
+        hit = self._model_edge(model_pos)
+        if hit is not None:
+            obj, sub = hit
+            pos = I.START if sub.startswith("Vertex") else I.NONE
+            return obj, M.ModelElement(sub, None), pos
+        if self.pixel > 0.0:
+            found = model_element_at(self.snapper, p, self.snap_radius())
+            if found is not None:
+                geo, pos = found
+                obj, element = self.snapper.model_targets()[S.MODEL_BASE - geo]
+                return obj, element, pos
+        return None
+
+    def _resolve_model(self, target):
+        resolved = self.snapper.resolve_model_target(*target)
+        if resolved is None:
+            return None
+        geo, pos = resolved
+        geometry = geometry_of(self.sketch, geo)
+        if geometry is None:
+            return None
+        if isinstance(geometry, Part.Point):
+            pos = I.START
+        if kind_of(self.sketch, geo, pos) is None:
+            return None
+        return geo, pos
+
+    def pick_model(self, p, model_pos=None):
         """The part's corner or edge under the pointer as a pick through a reference; (pick, the
         reference is new)."""
-        if not self.pixel > 0.0:
-            return None, False
-        found = model_element_at(self.snapper, p, self.snap_radius())
+        found = self._model_candidate(p, model_pos)
         if found is None:
             return None, False
-        before = len(self.sketch.ExternalGeo)
-        resolved = self.snapper.resolve_model_reference(found[0], found[1])
+        before = self.sketch.ExternalGeometry, len(self.doc.Objects)
+        resolved = self._resolve_model(found)
+        new_reference = before != (self.sketch.ExternalGeometry, len(self.doc.Objects))
         if resolved is None:
-            return None, False
+            return None, new_reference
         geo, pos = resolved
-        return Pick(geo, pos, self.reference_name(geo, pos), found), len(self.sketch.ExternalGeo) > before
+        return Pick(geo, pos, self.reference_name(geo, pos), found), new_reference
 
     def reference_name(self, geo, pos):
         if pos == I.NONE:
@@ -853,7 +952,7 @@ class DimensionTool(SketchTool):
             kept = []
             for pick in self.picks[k]:
                 if pick.model is not None:
-                    resolved = self.snapper.resolve_model_reference(pick.model[0], pick.model[1])
+                    resolved = self._resolve_model(pick.model)
                     if resolved is None:
                         continue
                     pick.geo, pick.pos = resolved
@@ -866,7 +965,7 @@ class DimensionTool(SketchTool):
                 kept.append(pick)
             self.picks[k] = kept
 
-    def release(self, p, forced_pick=None):
+    def release(self, p, forced_pick=None, *, model_pos=None):
         """releaseButton: a pick, an unpick, the placing click, or a click on nothing.
         forced_pick (dragdim-1127): the element pressed at the start of a click-drag, picked as if clicked."""
         self.ensure_open()
@@ -886,19 +985,24 @@ class DimensionTool(SketchTool):
                     # the label of the dimension being made is under the pointer: pick through it
                     pick = element_under(self.sketch, p, max(px * 8.0, 1e-6))
                 else:
-
+                    # SolidWorks: a dimension's extension line stops short of its point, so the
                     # point it starts from stays pickable (FreeCAD preselects the dimension there)
                     under = element_under(self.sketch, p, max(px * 6.0, 1e-6))
                     if under is not None and under.name.startswith("Vertex"):
                         pick = under
                     elif under is not None and under.name.startswith("Edge") and _relation_glyph(self.sketch, subs[0]):
-
+                        # a relation glyph drawn on the entity (Equal on a polygon side): SolidWorks
                         # keeps the entity pickable there (PC diag150b V8)
                         pick = under
         if pick is None:
-            pick, new_reference = self.pick_model(p)
+            pick, new_reference = self.pick_model(p, model_pos)
         self.clear_hover()
         if pick is None:
+            if new_reference:
+                self.restart("Dimension")
+                if not self.empty():
+                    self.make_constraint(p)
+                return
             try:
                 self.events.append(("miss", list(Gui.Selection.getPreselection().SubElementNames)))
             except Exception:
@@ -944,8 +1048,8 @@ class DimensionTool(SketchTool):
                 _fw_log("fwsketch/dimension.py:883", _fw_err)
 
     def arc_other_end(self, pick):
-        ""
-
+        """An arc and one of its ends are picked and the pointer is on its other end: SolidWorks
+        takes that third pick and dimensions the arc's length."""
         pts, cir = self.picks[POINT], self.picks[CIRCLE]
         if pick is None or len(pts) != 1 or len(cir) != 1 or self.pick_count() != 2:
             return False
@@ -964,8 +1068,8 @@ class DimensionTool(SketchTool):
         return geo
 
     def arc_three_points(self, pick):
-        ""
-
+        """Two of an arc's centre and ends are picked and the pointer is on the third: SolidWorks
+        takes it as a third pick and dimensions the arc's angle (dimension review 2, owner call 1)."""
         pts = self.picks[POINT]
         if pick is None or len(pts) != 2 or self.pick_count() != 2:
             return False
@@ -976,7 +1080,7 @@ class DimensionTool(SketchTool):
             return
         self.events.append(("initial", list(self.initial)))
         if len(self.initial) > 2:
-
+            # SolidWorks' Smart Dimension takes at most two picked entities; more (a whole rectangle
             # picked) starts it empty, never FreeCAD's Equal chain over the picked lines
             self.initial = []
             Gui.Selection.clearSelection()
@@ -1010,16 +1114,27 @@ class DimensionTool(SketchTool):
                 self.picks[k] = []
 
     # --- the part under the pointer (11) ---------------------------------------------------------------
-    def show_model_hover(self, p, px):
+    def show_model_hover(self):
+        if not self.hover_pending or TB.active() is not self or self.scene is None:
+            return
+        self.hover_pending = False
+        pixel = self.view.getCursorPos()
+        p, px = self.plane_point(*pixel), self.pixel_size(*pixel)
         on_sketch = preselected(self.sketch) is not None
-        found = None
-        if not on_sketch and px > 0.0 and self.snapper.p.model:
+        hit = self._model_edge(pixel) if not on_sketch else None
+        found = hit
+        if found is None and not on_sketch and p is not None and px > 0.0 and self.snapper.p.model:
             found = model_element_at(self.snapper, p, max(1, App.ParamGet(SNAP_GROUP).GetInt("SnapRadius", 5)) * px)
         if found == self.hover:
             return
+        self.clear_hover()
         self.hover = found
-        if found is None or self.scene is None:
-            self.clear_hover()
+        if hit is not None:
+            if self.model_highlight is None:
+                self.model_highlight = modelpick.Highlight(self.view)
+            self.model_highlight.show(*modelpick.element_points(*hit))
+            return
+        if found is None:
             return
         g = self.snapper.geometry(found[0])
         if found[1] != I.NONE:
@@ -1032,6 +1147,9 @@ class DimensionTool(SketchTool):
 
     def clear_hover(self):
         self.hover = None
+        self.hover_pending = False
+        if self.model_highlight is not None:
+            self.model_highlight.clear()
         if self.scene is not None:
             self.scene.points("hover", [])
             self.scene.lines("hover", [])
@@ -1086,7 +1204,7 @@ class DimensionTool(SketchTool):
                     allowed = self.cts_3circle()
         elif n_e:
             if n_e == 1 and n_s == 0:
-                allowed = True
+                allowed = self.cts_1ellipse(p)
             elif n_s == 0:
                 allowed = self.cts_2ellipse()
         return allowed
@@ -1148,7 +1266,7 @@ class DimensionTool(SketchTool):
         allowed = False
         arc = self._arc_of_points(pts)
         if arc is not None and self.mode == FIRST:
-
+            # an arc's centre and both ends: its angle, as SolidWorks
             self.restart("Add angle constraint")
             self.create_arc_angle(arc, pts[-1].at)
             return True
@@ -1216,7 +1334,7 @@ class DimensionTool(SketchTool):
         return False
 
     def cts_2point_1circle(self, p):
-        ""
+        """SolidWorks: an arc and then both its ends dimension the arc's length."""
         pts, c = self.picks[POINT], self.picks[CIRCLE][0]
         ends = {(q.geo, q.pos) for q in pts}
         if self.mode == FIRST and ends == {(c.geo, I.START), (c.geo, I.END)} \
@@ -1329,8 +1447,10 @@ class DimensionTool(SketchTool):
                 # Shift at both: edge to edge, each side its near (Min) or far (Max) edge
                 self.create_distance(a.geo, a.pos, b.geo, b.pos, p)
                 self.circle_sides(a, b)
+            elif concentric_distance_on() and same_place(self.sketch, a.geo, I.MID, b.geo, I.MID):
+                self.create_distance(a.geo, I.NONE, b.geo, I.NONE, p)   # SolidWorks: the gap between them
             else:
-                self.create_centre_distance(a.geo, I.MID, b.geo, I.MID, p)
+                self.create_centre_distance(a.geo, I.MID, b.geo, I.MID, p)   # SolidWorks: centre to centre
             allowed = True
         if self.mode == SECOND:
             self.restart("Add concentric and length constraint")
@@ -1354,6 +1474,37 @@ class DimensionTool(SketchTool):
             return True
         return False
 
+    def cts_1ellipse(self, p):
+        pick = self.picks[ELLIPSE][0]
+        if pick.geo < 0 or self.forced or not isinstance(geometry_of(self.sketch, pick.geo), Part.Ellipse):
+            return True  # Other conics can still be picked for a two-curve relation.
+        self.restart("Dimension ellipse axis")
+        sk = self.sketch
+        ellipse = sk.Geometry[pick.geo]
+        major = True  # A preselected curve has no click position.
+        if pick.at is not None:
+            delta = V(*pick.at, 0) - ellipse.Center
+            major = (abs(delta.dot(ellipse.XAxis)) / ellipse.MajorRadius >=
+                     abs(delta.dot(ellipse.YAxis)) / ellipse.MinorRadius)
+        if self.mode == SECOND:
+            major = not major
+            self.mode = RESET
+        role = "EllipseMajorDiameter" if major else "EllipseMinorDiameter"
+        # Native Sketcher owns the link between the ellipse and its full diameter line.
+        # Looking it up by owner and role also handles restored and reordered geometry.
+        facades = sk.GeometryFacadeList
+        axis = next((c.First for c in sk.Constraints if c.Type == "InternalAlignment" and
+                     c.Second == pick.geo and 0 <= c.First < len(facades) and facades[c.First].InternalType == role), None)
+        if axis is None:
+            start = 0.0 if major else math.pi / 2
+            line = Part.LineSegment(ellipse.value(start), ellipse.value(start + math.pi))
+            axis = sk.addGeometry(line, True)
+            sk.addConstraint(Sketcher.Constraint("InternalAlignment:" + role, axis, pick.geo))
+        length = 2 * (ellipse.MajorRadius if major else ellipse.MinorRadius)
+        sk.addConstraint(Sketcher.Constraint("Distance", axis, length))
+        self.finish_dimension(pick.geo, UNDEF, p)
+        return True
+
     def cts_2ellipse(self):
         es = self.picks[ELLIPSE]
         types = {type(geometry_of(self.sketch, e.geo)) for e in es}
@@ -1374,7 +1525,7 @@ class DimensionTool(SketchTool):
         if geo1 == geo2 or (pos1 != I.NONE and pos2 != I.NONE):
             self.special = LINE_OR_POINTS_DISTANCE
         if same_place(self.sketch, geo1, pos1, geo2, pos2):
-            return
+            return      # two points in one place (a point on the origin): no dimension, as SolidWorks
         made = distance_value(self.sketch, geo1, pos1, geo2, pos2)
         if made is None or abs(made[0]) < 1e-7:
             return      # a point on the curve, or touching curves: no 0 dimension (as same_place)
@@ -1387,13 +1538,13 @@ class DimensionTool(SketchTool):
         p1, p2 = self.sketch.getPoint(geo1, pos1), self.sketch.getPoint(geo2, pos2)
         if (p2 - p1).Length < 1e-7:
             return
-        self.special = LINE_OR_POINTS_DISTANCE
+        self.special = LINE_OR_POINTS_DISTANCE     # Horizontal / Vertical / Aligned by the pointer, as SolidWorks
         self.sketch.addConstraint(Sketcher.Constraint("Distance", geo1, pos1, geo2, pos2, (p2 - p1).Length))
         self.finish_dimension(geo1, geo2, p)
 
     def circle_sides(self, a, b):
-        ""
-
+        """Two circles picked with Shift: SolidWorks' First and Second Arc Condition, Max for a
+        circle picked on its side away from the other, Min (the edge distance kept) otherwise."""
         sk = self.sketch
         if not self.indexes:
             return
@@ -1415,9 +1566,9 @@ class DimensionTool(SketchTool):
                 App.Console.PrintWarning("FreeCAD: arc Max: %s\n" % error)
 
     def create_arc_distance(self, other, c, p):
-        ""
-
-
+        """SolidWorks' dimension to an arc or circle: from its centre (Arc Condition Center); with
+        Shift held at the arc's pick, to its near edge (Min) or far edge (Max) by which side of the
+        centre the arc was picked on."""
         sk = self.sketch
         g = geometry_of(sk, c.geo)
         if not c.shift:
@@ -1450,7 +1601,7 @@ class DimensionTool(SketchTool):
                 App.Console.PrintWarning("FreeCAD: arc Max: %s\n" % error)
 
     def update_angle_quadrant(self, p):
-        ""
+        """The angle follows the pointer round the lines' crossing (SolidWorks)."""
         sk = self.sketch
         index = self.indexes[-1]
         try:
@@ -1545,9 +1696,9 @@ class DimensionTool(SketchTool):
         self.angle_lines = (geo1, geo2)
 
     def across_centerline(self, cl, geo, pos, p):
-        ""
-
-
+        """SolidWorks' linear diameter: a dimension between a centerline and a point or a line
+        beside it, with the pointer taken over to the centerline's other side, is the diameter
+        (twice the distance), as on a revolve profile."""
         if cl < 0 or geo == cl:
             return False
         try:
@@ -1743,7 +1894,7 @@ class DimensionTool(SketchTool):
             return
         if self.forced and len(lns) == 1 and len(pts) == 1:
             # fix286: Horizontal / Vertical Dimension on a line and a point measures the horizontal /
-
+            # vertical gap between them (SolidWorks), taken from the line end nearer the point
             q = point_of(sk, pts[0].geo, pts[0].pos)
             a, b = point_of(sk, lns[0].geo, I.START), point_of(sk, lns[0].geo, I.END)
             end = I.START if math.hypot(q[0] - a[0], q[1] - a[1]) <= math.hypot(q[0] - b[0], q[1] - b[1]) else I.END
@@ -1785,8 +1936,16 @@ class DimensionTool(SketchTool):
 
     # --- the placing click ------------------------------------------------------------------------------
     def finalize(self):
-        """finalizeCommand: settle an over-defining dimension (12b), keep the dimension (06),
-        the Modify box (12), then the next one or the end."""
+        """Place the current dimension once, even if its dialog runs a nested event loop."""
+        if self._finalizing or MB.editor_open():
+            return
+        self._finalizing = True
+        try:
+            self._finalize()
+        finally:
+            self._finalizing = False
+
+    def _finalize(self):
         sk = self.sketch
         if self.aborted():
             self.reset_tool()
@@ -1841,9 +2000,9 @@ class DimensionTool(SketchTool):
 
 
 def start_dimension(forced=None):
-    ""
-
-
+    """Smart Dimension on the sketch being edited; picked elements of the sketch come along.
+    forced "DistanceX" / "DistanceY" (fix285): SolidWorks' Horizontal / Vertical Dimension, the same
+    tool (dimension follows the pointer, the click places it, the Modify box) with only that distance."""
     gdoc, sketch = TB.edited_sketch()
     names = []
     try:

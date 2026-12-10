@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Edit menu entries that FreeCAD has no command for.
 
-
-
-
-
-
-
-
+- Roll to Previous, Roll to End: the rollback bar moves back to where it was, or to the end;
+- Suppress / Unsuppress / Unsuppress with Dependents > This Configuration, All Configurations,
+  Specified Configurations...;
+- Excel Design Table > Edit Table, Edit Table in New Window: the part's design table sheet;
+- Flip Normal: turns a surface body's faces round (a Flip Normal feature on the body);
+- Appearance > Sketch/Curve Color...: the line colour of the picked sketches and curves.
+"""
 
 _FW_SEEN = set()
 
@@ -76,7 +76,7 @@ def roll(name):
 
 # --------------------------------------------------------------------- suppress per configuration
 def _with(objs, on, dependents):
-    ""
+    """The features a Suppress / Unsuppress of objs touches (SolidWorks' parent/child rules)."""
     from . import suppress
     every = []
     for obj in objs:
@@ -92,7 +92,7 @@ def suppress_in(objs, on, scope, dependents=False):
     from . import configs, suppress
     targets = _with(objs, on, dependents)
     if scope == "this" and _configs_none(targets):
-
+        # no configurations yet: a plain Suppress, as SolidWorks does in a part with one configuration
         if on:
             return suppress.suppress(objs)
         return suppress.unsuppress(objs, dependents)

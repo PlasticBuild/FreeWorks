@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' 3D Sketch on stock FreeCAD (Insert > 3D Sketch, the Sketch tab's Sketch flyout, the
+Weldments tab).
 
+FreeCAD has no 3D sketch, so FreeWorks keeps one as its own object (3DSketch1 in the tree, a
+Part 2D-object so it can live in a Body and drive Sweep paths and Structural Members): points,
+lines, splines and sketch points in space with SolidWorks' 3D relations (sketch3dsolve.py).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Editing it is SolidWorks' way: Sketch tab tools (Line, Centerline, Midpoint Line, Spline, Point,
+Circle, Centerpoint Arc, 3 Point Arc, Corner and Center Rectangle, Smart Dimension) draw on the
+active sketch plane, which goes through the last point placed; Tab
+switches the plane XY > YZ > ZX, shown by the plane handle at the pointer. Clicks snap to the
+sketch's points, lines and midpoints, the origin and the corners, edges and faces of the model,
+and add the matching relations (Coincident, Midpoint, Along X/Y/Z when a line follows an axis
+of the plane); Ctrl draws without snaps or relations. Pick entities to see and add relations in
+the PropertyManager, drag points and lines, Delete removes. Exit Sketch (or Insert > 3D Sketch
+again) leaves the sketch. Every change is one undo step."""
 from . import editobj
 
 _FW_SEEN = set()
@@ -129,8 +129,14 @@ def ref_point(doc, rel):
     if o is None or not hasattr(o, "Shape"):
         return None
     try:
+        if "#Q" in element:
+            # a quadrant point of a model circle (Quadrant Quick Snap, FwQuickSnaps3DQuadrant)
+            name_, k = element.split("#Q")
+            c = o.Shape.getElement(name_).Curve
+            q = quadrant_points((c.Center.x, c.Center.y, c.Center.z), c.Radius, (c.Axis.x, c.Axis.y, c.Axis.z))[int(k)]
+            return q
         if element.endswith("#Mid"):
-
+            # the middle of a model edge (SolidWorks' Midpoint inference on the model)
             e = o.Shape.getElement(element[:-4])
             p = e.valueAt(0.5 * (e.FirstParameter + e.LastParameter))
             return (p.x, p.y, p.z)
@@ -269,11 +275,11 @@ def freedom(doc, pts, rels):
 
 
 def spline_edge(points, closed=False, tangents=(None, None), handles=None, continuity=True):
-    ""
-
-
-
-
+    """The spline through the points; tangents: directions it leaves its first and last point along
+    (Tangent relations), else None; handles: {position in points: (direction, weight, back weight)} of the
+    tangent handles someone set (then a C1 spline with those tangents and weights, as the 2D spline's);
+    continuity: SolidWorks' Maintain internal continuity (the free points' tangents solved for no break in
+    curvature), else the free points keep the plain spline's tangents."""
     import Part
     vecs = [App.Vector(*p) for p in points]
     if closed and len(vecs) > 2 and vecs[0].distanceToPoint(vecs[-1]) < 1e-9:
@@ -310,11 +316,11 @@ def _c2_tangents():
 
 
 def hermite_spline(vecs, closed, natural, handles, continuity=True):
-    ""
-
-
-
-
+    """A cubic B-spline through vecs (chord-length knots, interior multiplicity 2), tangent at each set
+    handle along its direction, leaving with its weight and arriving with its back weight (SolidWorks'
+    Tangent Weighting 1 and 2; poles at a point plus or minus weight x chord / 3 along it, as the 2D
+    spline's). The free points: with continuity, tangents solved for no break in curvature (Maintain
+    internal continuity), else natural's direction at weight 1."""
     import Part
     n = len(vecs)
     spans = n if closed else n - 1
@@ -381,7 +387,7 @@ def hermite_spline(vecs, closed, natural, handles, continuity=True):
 
 
 def spline_style(ent, rels):
-    ""
+    """SolidWorks' Style Spline (or generic spline): spline ent's points are its control vertices."""
     a, b = ent.points[0], ent.points[-1]
     return any(r.kind in ("SplineStyle", "SplineGeneric") and r.points == [a, b] for r in rels)
 
@@ -442,7 +448,7 @@ def _basis(knots, mults, d, u):
 
 
 def spline_continuity(ent, rels):
-    ""
+    """SolidWorks' Maintain internal continuity of spline ent: on unless a SplineLoose a b says off."""
     a, b = ent.points[0], ent.points[-1]
     return not any(r.kind == "SplineLoose" and r.points == [a, b] for r in rels)
 
@@ -588,8 +594,8 @@ def _model_face(name, element):
 
 
 def surface_spline_edge(points, ref, closed=False):
-    ""
-
+    """SolidWorks' Spline on Surface: the spline through the points made in the face's own parameters, so
+    all of it lies on the face (not only its points); None when the face is gone."""
     import Part
     face = _model_face(*ref)
     if face is None or len(points) < 2:
@@ -616,9 +622,9 @@ def spline_surface(ent, rels):
 
 
 def offset_on_surface(face, edge, distance, geodesic=True, side=1.0, samples=16, steps=12):
-    ""
-
-
+    """Points of edge offset across face by distance (SolidWorks' Offset on Surface): each sample walks
+    across the face square to the edge, re-landing on the face each step; Geodesic measures along the face,
+    Euclidean in a straight line from the edge."""
     surf = face.Surface
     out = []
     a, b = edge.FirstParameter, edge.LastParameter
@@ -803,13 +809,13 @@ def _packed(name, default):
 
 
 def colours():
-    ""
-
+    """SolidWorks' sketch colours from the view parameters the look sets: under defined blue,
+    fully defined black, construction, picked, highlighted, relation glyphs."""
     return {"under": _packed("EditedEdgeColor", (0.0, 0.0, 1.0)),
             "full": _packed("FullyConstrainedColor", (0.0, 0.0, 0.0)),
             "construction": _packed("ConstructionColor", (0.6, 0.6, 0.6)),
-            "selected": (0.1, 0.72, 1.0),
-            "hover": (1.0, 0.5, 0.0),
+            "selected": (0.1, 0.72, 1.0),      # SolidWorks' picked sketch entity: light blue
+            "hover": (1.0, 0.5, 0.0),          # SolidWorks' dynamic highlight: orange
             "conflict": _packed("OverDefinedColor", (0.84, 0.89, 0.05)),
             "relation": (0.12, 0.55, 0.15),
             "dimension": _packed("ConstrainedDimColor", (0.0, 0.0, 0.0)),
@@ -915,6 +921,128 @@ def end_session(obj=None):
         return
     _session = None
     s.stop()
+
+
+QUADRANT_OPTION = "FwQuickSnaps3DQuadrant"
+
+
+def quadrant_3d_on():
+    """Sketcher/Snap FwQuickSnaps3DQuadrant, off by default: the 3D sketch Quick Snaps offer Quadrant."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(QUADRANT_OPTION, False)
+    except Exception:
+        return False
+
+
+INTERSECTION_OPTION = "FwQuickSnaps3DIntersection"
+
+
+def intersection_3d_on():
+    """Sketcher/Snap FwQuickSnaps3DIntersection, off by default: the 3D sketch Quick Snaps offer Intersection."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(INTERSECTION_OPTION, False)
+    except Exception:
+        return False
+
+
+TANPERPPAR_OPTION = "FwQuickSnaps3DTanPerpPar"
+
+
+def tanperppar_3d_on():
+    """Sketcher/Snap FwQuickSnaps3DTanPerpPar, off by default: the 3D sketch Quick Snaps offer Tangent,
+    Perpendicular and Parallel."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(TANPERPPAR_OPTION, False)
+    except Exception:
+        return False
+
+
+ANGLE_OPTION = "FwQuickSnaps3DAngle"
+
+
+def angle_3d_on():
+    """Sketcher/Snap FwQuickSnaps3DAngle, off by default: the 3D sketch Quick Snaps offer Angle."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(ANGLE_OPTION, False)
+    except Exception:
+        return False
+
+
+def snap_angle_step():
+    """The snap angle (degrees) of System Options > Relations/Snaps (Sketcher/Snap SnapAngle, 45)."""
+    try:
+        a = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetFloat("SnapAngle", 45.0)
+    except Exception:
+        a = 45.0
+    return a if 0.01 <= a <= 90.0 else 45.0
+
+
+LENGTH_OPTION = "FwQuickSnaps3DLength"
+
+
+def length_3d_on():
+    """Sketcher/Snap FwQuickSnaps3DLength, off by default: the 3D sketch Quick Snaps offer Length."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(LENGTH_OPTION, False)
+    except Exception:
+        return False
+
+
+def snap_length_step():
+    """The length step (mm): the sketch grid's minor spacing (Sketcher/General GridSize, 10 mm)."""
+    try:
+        text = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetString("GridSize", "10 mm")
+        step = float(App.Units.Quantity(text).getValueAs("mm"))
+    except Exception:
+        step = 10.0
+    return step if step > 1e-6 else 10.0
+
+
+ONSPLINE_OPTION = "FwSnap3DOnSpline"
+
+
+def on_spline_3d_on():
+    """Sketcher/Snap FwSnap3DOnSpline, off by default: 3D sketch points snap onto the sketch's splines (Coincident)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(ONSPLINE_OPTION, False)
+    except Exception:
+        return False
+
+
+ARC_MIDPOINT_OPTION = "FwSnap3DArcMidpoint"
+
+
+def arc_midpoint_3d_on():
+    """Sketcher/Snap FwSnap3DArcMidpoint, off by default: 3D sketch points snap to the middle of the sketch's arcs."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(ARC_MIDPOINT_OPTION, False)
+    except Exception:
+        return False
+
+
+def quadrant_points(c, r, n):
+    """The four quadrant points of a circle (centre c, radius r, normal n): along the two world axes that
+    lie most in its plane (a circle drawn on XY has them at +X, +Y, -X, -Y), each made exactly in-plane."""
+    nn = _len(n)
+    if nn < 1e-12:
+        return []
+    n = _mul(n, 1.0 / nn)
+    axes = sorted(((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), key=lambda a: abs(_dot(a, n)))[:2]
+    u = _sub(axes[0], _mul(n, _dot(axes[0], n)))
+    u = _mul(u, 1.0 / _len(u))
+    v = (n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0])
+    return [_add(c, _mul(d, r)) for d in (u, v, _mul(u, -1.0), _mul(v, -1.0))]
+
+
+QUICK_MODEL_OPTION = "FwQuickSnaps3DModel"
+
+
+def quick_snaps_model_on():
+    """Sketcher/Snap FwQuickSnaps3DModel, off by default: 3D sketch Quick Snaps also snap to the model."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(QUICK_MODEL_OPTION, False)
+    except Exception:
+        return False
 
 
 def _axis_along(d, axes):
@@ -1031,7 +1159,7 @@ if GUI:
             self.ink = _load_ink(obj)  # Pen Sketch ink not yet converted: [[(x, y, z), ...], ...]
             self.ink_picked = set()   # ink strokes picked with the Pen's Select
             self.ruler = None         # the Pen's Ruler: (a, b)
-            self.fresh_spline = None
+            self.fresh_spline = None  # the spline just drawn: its handles show (SolidWorks), until a pick
 
         # ------------------------------------------------------------- life
         def start(self):
@@ -1147,7 +1275,8 @@ if GUI:
             if solve_first:
                 pts, ok = solve(self.doc, pts, rels)
             if self.quick_snap is not None and self.tool is not None:
-                self.quick_snap = None
+                self.quick_snap = None    # a Quick Snap lasts for one entity (SolidWorks)
+                self._par_ref = None
             self.doc.openTransaction(name)
             self._writing = True
             try:
@@ -1255,7 +1384,7 @@ if GUI:
             return PLANE_AXES.get(name, PLANE_AXES["XY"])
 
         def sketch_planes(self):
-            ""
+            """{name: entity index} of the sketch's own planes (Plane1, Plane2 ...: SolidWorks' Plane)."""
             out = {}
             for k, e in enumerate(self.ents):
                 if e.kind == "Q":
@@ -1282,8 +1411,8 @@ if GUI:
             return (0.0, 0.0, 0.0)
 
         def leave_plane(self):
-            ""
-
+            """Back off a sketch plane (Plane1...) to the base planes (XY), as a double-click in empty space
+            does in SolidWorks."""
             self.plane = "XY"
             self.status("Sketch plane: XY (Tab changes it)")
             if self.tool is not None:
@@ -1486,7 +1615,31 @@ if GUI:
                     mid = _mul(_add(a, b), 0.5)
                     if self._screen_dist(mid, x, y) < tol:
                         return Snap(mid, relation=("Midpoint", e.points[0], e.points[1]), label="Midpoint")
-                model = self.model_snap(x, y) if qs is None else None
+                if qs in (None, "Midpoint") and arc_midpoint_3d_on():
+                    # SolidWorks' Midpoint snap works on arcs too: the point goes to the arc's middle, Midpoint
+                    for e in self.ents:
+                        if e.kind != "A" or any(i in exclude_points for i in e.points):
+                            continue
+                        try:
+                            rd = _round_of(e, self.pts, self.rels)
+                            mid = _at_angle(rd, rd[5] / 2.0)
+                        except Exception as _fw_err:
+                            _fw_log("sketch3d.py:arc midpoint snap", _fw_err)
+                            continue
+                        if self._screen_dist(mid, x, y) < tol:
+                            return Snap(mid, relation=("ArcMidpoint", tuple(e.points), tuple(rd[4])), label="Midpoint")
+                if qs == "Quadrant" and quadrant_3d_on():
+                    return self._quadrant_snap(x, y, exclude_points) or Snap(self.on_plane(x, y, anchor), free=True)
+                if qs == "Length" and length_3d_on():
+                    return self._length_snap(x, y, anchor, prev) or Snap(self.on_plane(x, y, anchor), free=True)
+                if qs == "Angle" and angle_3d_on():
+                    return self._angle_snap(x, y, anchor, prev) or Snap(self.on_plane(x, y, anchor), free=True)
+                if qs in ("Tangent", "Perpendicular", "Parallel") and tanperppar_3d_on():
+                    return self._tpp_snap(qs, x, y, anchor, prev, exclude_points) or \
+                        Snap(self.on_plane(x, y, anchor), free=True)
+                if qs == "Intersection" and intersection_3d_on():
+                    return self._intersection_snap(x, y, exclude_points) or Snap(self.on_plane(x, y, anchor), free=True)
+                model = self.model_snap(x, y) if qs is None else self._quick_model_snap(qs, x, y)
                 if model is not None and model.relation is not None and model.relation[0] == "AtRef":
                     return model          # a corner of the model
                 for k, e in enumerate(self.ents):
@@ -1506,6 +1659,10 @@ if GUI:
                     if on is not None:
                         return Snap(on, relation=("OnArc", e.points[0], e.points[1], arc_normal(e, self.rels)),
                                     label="Coincident")
+                if qs in (None, "Nearest") and on_spline_3d_on():
+                    on = self._on_spline(x, y, tol, exclude_points)
+                    if on is not None:
+                        return on
             q = self.on_plane(x, y, anchor)
             if prev is not None and not plain and qs in (None, "HV"):
                 best = None
@@ -1513,7 +1670,7 @@ if GUI:
                     rel = AXIS_RELATION.get(tuple(int(round(c)) if abs(abs(c) - round(abs(c))) < 1e-9 else 9
                                                   for c in u))
                     if rel is None:
-
+                        # a slanted plane: SolidWorks' Horizontal / Vertical on it
                         if self.on_sketch_plane() is not None:
                             rel = ("PlaneH", "PlaneV")[j]
                         elif self.on_custom():
@@ -1536,9 +1693,9 @@ if GUI:
                         and not plain else "")
 
         def _aligned(self, c, prev, exclude_points, x, y, tol):
-            ""
-
-
+            """SolidWorks' inference from the sketch's points while a line follows an axis: where the
+            pointer comes level with a point (along the axis), the end lines up with it exactly (a
+            frame closes square). Returns (point, (sketch point, point) or None)."""
             u = _sub(c, prev)
             n = _len(u)
             if n < 1e-9:
@@ -1583,6 +1740,11 @@ if GUI:
         def axis_relation(self, kind, a, b):
             """The relation a snap's axis gives the line a b: Along X/Y/Z, or Horizontal/Vertical on a
             sketch plane (following it) or on a slanted model plane."""
+            if isinstance(kind, tuple):
+                # Tangent / Perpendicular / Parallel Quick Snaps (FwQuickSnaps3DTanPerpPar)
+                if kind[0] == "Tangent":
+                    return S.Relation("Tangent", [kind[1], kind[2], a, b], list(kind[3]))
+                return S.Relation(kind[0], [a, b, kind[1], kind[2]])
             if kind in ("PlaneH", "PlaneV") and self.on_sketch_plane() is not None:
                 return S.Relation(kind, [a, b] + self.ents[self.on_sketch_plane()].points[:3])
             if kind in ("AlongDirH", "AlongDirV"):
@@ -1603,17 +1765,349 @@ if GUI:
             t = max(0.0, min(1.0, t))
             return _add(a, _mul(u, t))
 
-        def _woken_snap(self, x, y):
-            ""
+        def _quadrant_snap(self, x, y, exclude_points=()):
+            """Quadrant Quick Snap (FwQuickSnaps3DQuadrant): over a sketch circle or arc, the nearest of its
+            quadrant points that lies on it (On the circle); over a model circle or arc edge, its quadrant
+            point (related to the model point). None when no circle is under the pointer."""
+            tol = self.px()
+            best = None
+            for e in self.ents:
+                if e.kind not in ("C", "A") or e.points[0] in exclude_points:
+                    continue
+                if self._on_round(e, x, y, tol) is None:
+                    continue
+                c, r = self.pts[e.points[0]], _len(_sub(self.pts[e.points[1]], self.pts[e.points[0]]))
+                n = arc_normal(e, self.rels)
+                line = self.polyline(e)
+                for q in quadrant_points(c, r, n):
+                    if e.kind == "A" and min(_len(_sub(q, p)) for p in line) > max(r * 0.06, 1e-6):
+                        continue        # not on the arc's sweep
+                    d = self._screen_dist(q, x, y)
+                    if best is None or d < best[0]:
+                        best = (d, Snap(q, relation=("OnArc", e.points[0], e.points[1], n), label="Quadrant"))
+            if best is not None:
+                return best[1]
+            got = self._edge_under(x, y)
+            if got is None:
+                return None
+            o, name, edge = got
+            if type(edge.Curve).__name__ != "Circle":
+                return None
+            cu = edge.Curve
+            qs = quadrant_points((cu.Center.x, cu.Center.y, cu.Center.z), cu.Radius, (cu.Axis.x, cu.Axis.y, cu.Axis.z))
+            import Part
+            for k, q in enumerate(qs):
+                if not edge.isClosed() and edge.distToShape(Part.Vertex(App.Vector(*q)))[0] > 1e-6:
+                    continue
+                d = self._screen_dist(q, x, y)
+                if best is None or d < best[0]:
+                    best = (d, Snap(q, relation=("AtRef", o.Name, "%s#Q%d" % (name, k)), label="Quadrant"))
+            return best[1] if best is not None else None
 
+        def _length_snap(self, x, y, anchor, prev):
+            """Length Quick Snap (FwQuickSnaps3DLength): the line from prev keeps the pointer's direction on the
+            sketch plane in use, its length rounded to the grid step (SolidWorks: increments set by the grid,
+            the grid need not show). Snap only: no relation. None without a previous point."""
+            if prev is None:
+                return None
+            q = self.on_plane(x, y, anchor)
+            d = _sub(q, prev)
+            length = _len(d)
+            if length < 1e-9:
+                return None
+            step = snap_length_step()
+            want = max(step, round(length / step) * step)
+            p = _add(prev, _mul(d, want / length))
+            return Snap(p, guide=(prev, p), label=_fmt(want), free=True)
+
+        def _angle_snap(self, x, y, anchor, prev):
+            """Angle Quick Snap (FwQuickSnaps3DAngle): the line from prev turns in steps of the snap angle on
+            the sketch plane in use, measured from its first axis; its end goes where the pointer comes along
+            that direction. Snap only, as SolidWorks: no relation (the point still sits on the plane). None
+            without a previous point."""
+            if prev is None:
+                return None
+            n, (u, v) = self.axes()
+            q = self.on_plane(x, y, anchor)
+            d = _sub(q, prev)
+            du, dv = _dot(d, u), _dot(d, v)
+            if math.hypot(du, dv) < 1e-9:
+                return None
+            step = math.radians(snap_angle_step())
+            ang = round(math.atan2(dv, du) / step) * step
+            w = _add(_mul(u, math.cos(ang)), _mul(v, math.sin(ang)))
+            t = self._ray_param(prev, w, x, y)
+            if t is None or t <= 1e-9:
+                t = _dot(d, w)
+            if t <= 1e-9:
+                return None
+            p = _add(prev, _mul(w, t))
+            deg = math.degrees(ang) % 360.0
+            return Snap(p, guide=(prev, p), label="%g\u00b0" % round(deg, 2), free=True)
+
+        def _on_spline(self, x, y, tol, exclude_points=()):
+            """FwSnap3DOnSpline: the point of a sketch spline under the pointer (closest to the view ray), with
+            SolidWorks' Coincident to the spline (OnSpline: it stays on the spline when the spline's points
+            move). Only plain splines (no end tangents, handles or style: their curve is the plain one the
+            relation solves on). None when no spline is under the pointer."""
+            import Part
+            best = None
+            for e in self.ents:
+                if e.kind != "S" or len(e.points) < 3 or any(i in exclude_points for i in e.points):
+                    continue
+                line = self.polyline(e)
+                d = min((self._seg_dist(a, b, x, y)[0] for a, b in zip(line[:-1], line[1:])), default=None)
+                if d is None or d >= tol or (best is not None and d >= best[0]):
+                    continue
+                pts = [self.pts[i] for i in e.points]
+                closed = len(e.points) > 3 and e.points[0] == e.points[-1]
+                try:
+                    vecs = [App.Vector(*p) for p in (pts[:-1] if closed else pts)]
+                    plain = Part.BSplineCurve()
+                    plain.interpolate(vecs, PeriodicFlag=closed)
+                    drawn = entity_edges(e, self.pts, self.rels)
+                    if not drawn:
+                        continue
+                    edge = drawn[0]
+                    if any(edge.distToShape(Part.Vertex(plain.value(plain.FirstParameter + f *
+                            (plain.LastParameter - plain.FirstParameter))))[0] > 1e-6 for f in (0.13, 0.37, 0.61, 0.89)):
+                        continue        # a spline with tangents/handles/style: not the plain curve
+                    ro, rd = self.ray(x, y)
+                    ray = Part.LineSegment(App.Vector(*_add(ro, _mul(rd, -1e5))), App.Vector(*_add(ro, _mul(rd, 1e5))))
+                    q = plain.toShape().distToShape(ray.toShape())[1][0][0]
+                except Exception as _fw_err:
+                    _fw_log("sketch3d.py:on_spline", _fw_err)
+                    continue
+                best = (d, Snap((q.x, q.y, q.z), relation=("OnSpline", tuple(e.points)), label="Coincident"))
+            return best[1] if best is not None else None
+
+        def _ray_param(self, p0, u, x, y):
+            """t of the point p0 + t u closest to the view ray at pixel (x, y), else None."""
+            o, d = self.ray(x, y)
+            uu, dd, ud = _dot(u, u), _dot(d, d), _dot(u, d)
+            den = uu * dd - ud * ud
+            if abs(den) < 1e-12 or uu < 1e-12:
+                return None
+            w = _sub(p0, o)
+            return (ud * _dot(w, d) - dd * _dot(w, u)) / den
+
+        def _tpp_snap(self, qs, x, y, anchor, prev, exclude_points=()):
+            """Tangent / Perpendicular / Parallel Quick Snaps (FwQuickSnaps3DTanPerpPar) for the line being drawn
+            from prev (SolidWorks): Tangent: over a circle or arc whose plane holds prev, the end goes to the
+            tangent point (On it, the line Tangent); Perpendicular: over a line, the end goes to the foot of
+            the perpendicular from prev (On it, the lines Perpendicular); Parallel: pass over a line to pick
+            it, then the end runs parallel to it from prev (the lines Parallel). None: nothing to snap to."""
+            if prev is None:
+                return None
+            tol = self.px()
+            size = max([1.0] + [abs(c) for p in self.pts for c in p])
+            eps = 1e-6 * size
+            if qs == "Tangent":
+                best = None
+                for e in self.ents:
+                    if e.kind not in ("C", "A") or e.points[0] in exclude_points:
+                        continue
+                    c, rim = self.pts[e.points[0]], self.pts[e.points[1]]
+                    r = _len(_sub(rim, c))
+                    n = arc_normal(e, self.rels)
+                    w = _sub(prev, c)
+                    if r < eps or abs(_dot(w, n)) > eps or _len(w) <= r + eps:
+                        continue        # prev off the circle's plane, or inside it: no tangent
+                    dist = _len(w)
+                    w = _mul(w, 1.0 / dist)
+                    v = _cross(n, w)
+                    ca, sa = r / dist, math.sqrt(max(0.0, 1.0 - (r / dist) ** 2))
+                    near_curve = self._on_round(e, x, y, tol) is not None
+                    line = self.polyline(e) if e.kind == "A" else None
+                    for sgn in (1.0, -1.0):
+                        t = _add(c, _add(_mul(w, r * ca), _mul(v, sgn * r * sa)))
+                        if line is not None and min(_len(_sub(t, p)) for p in line) > max(r * 0.06, eps):
+                            continue    # not on the arc's sweep
+                        d = self._screen_dist(t, x, y)
+                        if not near_curve and d >= tol:
+                            continue
+                        if best is None or d < best[0]:
+                            best = (d, Snap(t, relation=("OnArc", e.points[0], e.points[1], n),
+                                            axis=("Tangent", e.points[0], e.points[1], tuple(n)),
+                                            guide=(prev, t), label="Tangent"))
+                return best[1] if best is not None else None
+            if qs == "Perpendicular":
+                best = None
+                for e in self.ents:
+                    if e.kind != "L" or all(i in exclude_points for i in e.points):
+                        continue
+                    a, b = self.pts[e.points[0]], self.pts[e.points[1]]
+                    d, _ = self._seg_dist(a, b, x, y)
+                    if d >= tol:
+                        continue
+                    u = _sub(b, a)
+                    uu = _dot(u, u)
+                    if uu < eps * eps:
+                        continue
+                    t = _dot(_sub(prev, a), u) / uu
+                    f = _add(a, _mul(u, t))
+                    if _len(_sub(f, prev)) < eps or not (-1e-9 <= t <= 1 + 1e-9):
+                        continue        # prev on the line, or the foot off the segment
+                    if best is None or d < best[0]:
+                        best = (d, Snap(f, relation=("OnLine", e.points[0], e.points[1]),
+                                        axis=("Perpendicular", e.points[0], e.points[1]),
+                                        guide=(prev, f), label="Perpendicular"))
+                return best[1] if best is not None else None
+            # Parallel: the line passed over is the reference (until the Quick Snap ends)
+            for e in self.ents:
+                if e.kind != "L" or all(i in exclude_points for i in e.points):
+                    continue
+                a, b = self.pts[e.points[0]], self.pts[e.points[1]]
+                if self._seg_dist(a, b, x, y)[0] < tol and _len(_cross(_sub(b, a), _sub(prev, a))) > eps * _len(_sub(b, a)):
+                    self._par_ref = (e.points[0], e.points[1])
+                    break
+            ref = getattr(self, "_par_ref", None)
+            if ref is None or max(ref) >= len(self.pts):
+                return None
+            a, b = self.pts[ref[0]], self.pts[ref[1]]
+            u = _sub(b, a)
+            if _len(u) < eps:
+                return None
+            t = self._ray_param(prev, u, x, y)
+            if t is None or abs(t) * _len(u) < eps:
+                return None
+            q = _add(prev, _mul(u, t))
+            return Snap(q, axis=("Parallel", ref[0], ref[1]), guide=(prev, q), label="Parallel", free=True)
+
+        def _intersection_snap(self, x, y, exclude_points=()):
+            """Intersection Quick Snap (FwQuickSnaps3DIntersection): the nearest point under the pointer where
+            two lines, circles or arcs of the sketch really meet in space; the new point is On both. An end
+            already there is used as it is. None when no crossing is near the pointer. With
+            FwQuickSnaps3DModel on too, also where one of them meets the model edge under the pointer (On the
+            sketch entity and On the edge), as SolidWorks' Intersection snap does with model edges."""
+            tol = self.px()
+            size = max([1.0] + [abs(c) for p in self.pts for c in p])
+            best = None
+            model = None
+            if quick_snaps_model_on():
+                try:
+                    model = self._edge_under(x, y)
+                except Exception as _fw_err:
+                    _fw_log("sketch3d.py:intersection_snap model", _fw_err)
+            for k, e in enumerate(self.ents):
+                if e.kind not in ("L", "C", "A"):
+                    continue
+                if all(i in exclude_points for i in e.points[:2]):
+                    continue
+                if e.kind == "L":
+                    mine = (lambda i, a=e.points[0], b=e.points[1]: S.Relation("OnLine", [i, a, b]))
+                else:
+                    n = arc_normal(e, self.rels)
+                    mine = (lambda i, e=e, n=n: S.Relation("OnArc", [e.points[0], e.points[1], i], list(n)))
+                try:
+                    cuts = _crossings(self, k, 1e-6 * size)
+                except Exception as _fw_err:
+                    _fw_log("sketch3d.py:intersection_snap", _fw_err)
+                    continue
+                for _param, p, make in cuts:
+                    d = self._screen_dist(p, x, y)
+                    if d < tol and (best is None or d < best[0]):
+                        best = (d, p, (mine, make))
+                if model is not None:
+                    o, name, edge = model
+                    try:
+                        drawn = entity_edges(e, self.pts, self.rels)
+                        dist, pairs, _info = edge.distToShape(drawn[0]) if drawn else (1.0, [], [])
+                    except Exception as _fw_err:
+                        _fw_log("sketch3d.py:intersection_snap edge", _fw_err)
+                        continue
+                    if dist > 1e-6 * size:
+                        continue
+                    make = (lambda i, o=o.Name, name=name: model_relation(self.doc, "OnEdge", i, o, name))
+                    for a, _b in pairs:
+                        p = (a.x, a.y, a.z)
+                        d = self._screen_dist(p, x, y)
+                        if d < tol and (best is None or d < best[0]):
+                            best = (d, p, (mine, make))
+            if best is None:
+                return None
+            p = best[1]
+            for i, q in enumerate(self.pts):
+                if i not in exclude_points and _len(_sub(q, p)) < 1e-6 * size:
+                    return Snap(q, point=i, label="Intersection")
+            return Snap(p, relation=("Crossing", best[2]), label="Intersection")
+
+        def _edge_under(self, x, y):
+            """(object, edge name, edge) of the model edge under the pointer, or of the face edge within the
+            snap distance of it, else None."""
+            try:
+                info = self.view.getObjectInfo((int(x), int(y)))
+            except Exception:
+                info = None
+            if not info or info.get("Object") in (None, self.obj.Name):
+                return None
+            o = self.doc.getObject(info["Object"])
+            comp = info.get("Component", "") or ""
+            if o is None or not hasattr(o, "Shape"):
+                return None
+            try:
+                if comp.startswith("Edge"):
+                    return o, comp, o.Shape.getElement(comp)
+                if comp.startswith("Face"):
+                    near = self._face_edge_snap(o, comp, info, x, y)
+                    if near is not None:
+                        name = near.relation[2]
+                        return o, name, o.Shape.getElement(name)
+            except Exception as _fw_err:
+                _fw_log("sketch3d.py:edge_under", _fw_err)
+            return None
+
+        def _quick_model_snap(self, qs, x, y):
+            """Option FwQuickSnaps3DModel (off by default): SolidWorks' Quick Snaps work on the model too.
+            Over a model edge, Point goes to its nearer end, Midpoint to its middle, Center Point to a
+            circle's or arc's centre, Nearest onto the edge. Off: a Quick Snap ignores the model (as before)."""
+            if not quick_snaps_model_on() or qs not in ("Point", "Midpoint", "CenterPoint", "Nearest"):
+                return None
+            got = self._edge_under(x, y)
+            if got is None:
+                return None
+            o, name, e = got
+            try:
+                if qs == "CenterPoint":
+                    if type(e.Curve).__name__ != "Circle":
+                        return None
+                    c = e.Curve.Center
+                    return Snap((c.x, c.y, c.z), relation=("AtRef", o.Name, name), label="Coincident")
+                if qs == "Midpoint":
+                    if e.isClosed() or e.Length < 1e-9:
+                        return None
+                    m = e.valueAt(0.5 * (e.FirstParameter + e.LastParameter))
+                    return Snap((m.x, m.y, m.z), relation=("AtRef", o.Name, name + "#Mid"), label="Midpoint")
+                if qs == "Point":
+                    best = None
+                    for v in e.Vertexes:
+                        q = (v.Point.x, v.Point.y, v.Point.z)
+                        d = self._screen_dist(q, x, y)
+                        if best is None or d < best[0]:
+                            best = (d, q, v)
+                    vn = self._vertex_name(o.Shape, best[2]) if best is not None else None
+                    return Snap(best[1], relation=("AtRef", o.Name, vn), label="Coincident") if vn else None
+                # Nearest: the point of the edge closest to the view ray
+                import Part
+                ro, rd = self.ray(x, y)
+                ray = Part.LineSegment(App.Vector(*_add(ro, _mul(rd, -1e5))), App.Vector(*_add(ro, _mul(rd, 1e5))))
+                q = e.distToShape(ray.toShape())[1][0][0]
+                return Snap((q.x, q.y, q.z), relation=("OnEdge", o.Name, name), label="Coincident")
+            except Exception as _fw_err:
+                _fw_log("sketch3d.py:quick_model_snap", _fw_err)
+                return None
+
+        def _woken_snap(self, x, y):
+            """The centre of a model circle the pointer passed over (SolidWorks wakes it), when the
+            pointer is on it."""
             for (name, ename), c in reversed(list(getattr(self, "_woken", {}).items())):
                 if self._screen_dist(c, x, y) < self.px():
                     return Snap(c, relation=("AtRef", name, ename), label="Coincident")
             return None
 
         def _model_edge_snap(self, o, comp, x, y):
-            ""
-
+            """SolidWorks' inferences on the model near the pointer: the corners of the face or edge under
+            it, the middle of its edges, and (woken by passing over a circular edge) a circle's centre."""
             try:
                 sh = o.Shape
                 if comp.startswith("Face"):
@@ -1701,8 +2195,8 @@ if GUI:
             return None
 
         def _face_edge_snap(self, o, comp, info, x, y):
-            ""
-
+            """The pointer on a face but within the snap distance of one of its edges: On Edge there, as
+            SolidWorks (the edge lights up before the face does)."""
             try:
                 sh = o.Shape
                 face = sh.getElement(comp)
@@ -1887,7 +2381,7 @@ if GUI:
             colour.rgb.setValue(*c)
             font = coin.SoFont()
             font.size = size
-            font.name = "Arial"
+            font.name = "Arial"       # SolidWorks' pointer text, not the default fixed-width font
             t = coin.SoText2()
             t.string = text
             for n in (tr, colour, font, t):
@@ -1899,8 +2393,8 @@ if GUI:
             self.redraw()
 
         def _combs(self, g):
-            ""
-
+            """SolidWorks' curvature comb on the splines that show it: a tooth square to the spline at
+            each sample, as long as the curvature there, and the line joining the teeth."""
             for k in sorted(self.curvature):
                 if k >= len(self.ents) or self.ents[k].kind != "S":
                     continue
@@ -1999,7 +2493,7 @@ if GUI:
                     continue
                 e = self.ents[k]
                 if k in styled:
-
+                    # a picked Style Spline shows its control polygon, as in SolidWorks
                     self._lines(g, [[self.pts[i] for i in e.points]], (0.45, 0.45, 0.45), 1.0, 0x0F0F)
                 elif k in self.polygon:
                     poly = self.control_polygon(k)
@@ -2219,8 +2713,8 @@ if GUI:
             return None
 
         def _origin_triad(self, g):
-            ""
-
+            """SolidWorks' 3D sketch origin: three short axes at the origin, X red, Y green, Z blue, named,
+            the same size on screen whatever the zoom."""
             try:
                 sp = self.to_screen((0.0, 0.0, 0.0))
                 if sp is None:
@@ -2238,8 +2732,8 @@ if GUI:
                 self._text(g, _mul(axis, size * 1.15), name, colour)
 
         def _handle(self):
-            ""
-
+            """SolidWorks' plane handle at the pointer: the active sketch plane as a small square
+            with its two axes in their colours (X red, Y green, Z blue)."""
             p = self.cursor_pos
             if p is None or self.tool is None:
                 return
@@ -2291,8 +2785,8 @@ if GUI:
                   ("Parallel", "Parallel"), ("Horizontal", "Horizontal"), ("Vertical", "Vertical"))
 
         def _badges(self, label):
-            ""
-
+            """SolidWorks shows the relation about to be added as a yellow tile on the pencil pointer, not
+            as a word: the relation words go to the pointer, the rest (the length) stays as text."""
             glyphs = []
             rest = (label or "").strip()
             changed = True
@@ -2319,7 +2813,7 @@ if GUI:
             return rest
 
         def _plane_tag(self, parent, col):
-            ""
+            """SolidWorks' pencil pointer names the sketch plane it draws on (XY, YZ, ZX) beside it."""
             if self.tool is None or self.cursor_pos is None or not getattr(self.tool, "PLANE_TAG", True):
                 return
             try:
@@ -2409,8 +2903,8 @@ if GUI:
             self.write("Delete", pts, ents, rels, solve_first=False)
 
         def add_relation(self, rel):
-            ""
-
+            """Adds a relation picked in the PropertyManager; refuses (with SolidWorks' reason) one
+            that the sketch already holds or cannot hold."""
             new = list(rel) if isinstance(rel, (list, tuple)) else [rel]
             rels, X = list(self.rels), S.flat(self.pts)
             for r in new:
@@ -2529,8 +3023,8 @@ if GUI:
                     for j in range(n + 1)]
 
         def _sketcher_triad(self, g):
-            ""
-
+            """SolidWorks' Sketcher Triad at the picked entities: an arrow per axis (drag: move along it), a
+            ring per axis (drag: turn about it), the centre (drag: move freely)."""
             got = self.triad_frame()
             if got is None:
                 return
@@ -2608,9 +3102,9 @@ if GUI:
         HANDLE_GRAB_PX = 8.0
 
         def handle_lines(self):
-            ""
-
-
+            """The tangent handles shown: one at each point of each picked spline (SolidWorks shows them
+            when the spline is picked, and right after it is drawn). [(entity, position, point, unit
+            direction, weight, set, front length, back length)]."""
             picked = {i for k, i in self.selection if k == "E"}
             points = {i for k, i in self.selection if k == "P"}
             drag = (self._drag or {}).get("handle")
@@ -2742,9 +3236,9 @@ if GUI:
             return None
 
         def reverse_end_tangent(self, k=None, pos=None):
-            ""
-
-
+            """SolidWorks' Flip Endpoint Tangent (2025; Reverse Endpoint Tangent before): the picked spline end
+            leaves the other way (its handle
+            flipped; a free end gets a handle the other way). False when a relation holds the tangent."""
             if k is None:
                 end = self.picked_spline_end()
                 if end is None:
@@ -2768,7 +3262,7 @@ if GUI:
             return True
 
         def set_continuity(self, k, on):
-            ""
+            """SolidWorks' Maintain internal continuity on spline k (on: no SplineLoose)."""
             e = self.ents[k]
             a, b = e.points[0], e.points[-1]
             rels = [r for r in self.rels if not (r.kind == "SplineLoose" and r.points == [a, b])]
@@ -2789,8 +3283,8 @@ if GUI:
             return any(r.kind == "SplineProportional" and r.points == [e.points[0], e.points[-1]] for r in self.rels)
 
         def proportional_targets(self, moving, targets):
-            ""
-
+            """Proportional splines: where their inner points go when an end goes to targets[end] (the
+            spline turned and scaled about its other end, as SolidWorks)."""
             out = {}
             for r in self.rels:
                 if r.kind != "SplineProportional":
@@ -2843,7 +3337,7 @@ if GUI:
             d = self._drag
             if "handle" in d:
                 # a handle diamond: direction from the point to the pointer, weight its distance / 36 px; with
-
+                # Alt (SolidWorks) only that side's weight changes, the other side keeps its own
                 k, pos, side = d["handle"]
                 e = self.ents[k]
                 p = self.pts[e.points[pos]]
@@ -2877,7 +3371,7 @@ if GUI:
             pts, ok = solve(self.doc, d["pts"], self.rels, extra=extra)
             if not ok:
                 # the relations do not let it go there: put it there and let the relations pull it back
-
+                # the least they can (it slides along what it may still do, as in SolidWorks)
                 start = list(d["pts"])
                 for m, v in zip(d["moving"], targets):
                     start[m] = v
@@ -2930,7 +3424,7 @@ if GUI:
         KEYS = None
 
         def _claims(self, key):
-
+            # Esc always: FreeCAD would leave edit mode on it (on the key's release), SolidWorks never
             # leaves a sketch on Esc
             if key in (QtCore.Qt.Key_Tab, QtCore.Qt.Key_Escape):
                 return True
@@ -2996,7 +3490,7 @@ if GUI:
                     grab = self.handle_at(x, y) if self.tool is not None and self.fresh_spline is not None \
                         and t == QtCore.QEvent.MouseButtonPress and getattr(self.tool, "through", None) == [] else None
                     if grab is not None:
-
+                        # the just-drawn spline's handle while the Spline tool waits: drag it (SolidWorks)
                         self._press = {"at": gp, "dragged": False, "item": ("H", grab)}
                         return True
                     if self.tool is not None:
@@ -3023,10 +3517,10 @@ if GUI:
                         return True
                     if t == QtCore.QEvent.MouseButtonDblClick and hit is not None and hit[0] == "E" \
                             and self.ents[hit[1]].kind == "Q":
-                        self.activate_plane(hit[1])
+                        self.activate_plane(hit[1])      # SolidWorks: double-click a plane to sketch on it
                         return True
                     if t == QtCore.QEvent.MouseButtonDblClick and hit is None and self.on_sketch_plane() is not None:
-                        self.leave_plane()
+                        self.leave_plane()               # SolidWorks: a double-click in space leaves the plane
                         return True
                     if hit is None:
                         if not (event.modifiers() & QtCore.Qt.ControlModifier):
@@ -3100,7 +3594,7 @@ if GUI:
             self._held.add(key)
             if key == QtCore.Qt.Key_Tab:
                 if isinstance(self.tool, DimensionTool) and self.tool.takes_tab():
-                    self.tool.next_type()
+                    self.tool.next_type()          # SolidWorks: Tab goes round Absolute, Along X, Y, Z
                     return True
                 self.next_plane()
                 return True
@@ -3145,8 +3639,8 @@ if GUI:
             return [h for _, h in out]
 
         def select_other(self, x, y):
-            ""
-
+            """SolidWorks' Select Other: a list of what is under the pointer; picking one selects it. Returns
+            the menu (shown at the pointer)."""
             from . import sketch3dpm
             menu = QtWidgets.QMenu(Gui.getMainWindow())
             menu.setObjectName("SW3DSelectOther")
@@ -3304,15 +3798,15 @@ if GUI:
             return None
 
         def _context_menu(self, event, full=False, at=None):
-            ""
-
-
-
-
-
-
-
-
+            """SolidWorks' right-click menu in a 3D sketch (read 2026-11-02). Two icon rows: on an entity the
+            relations it can take (Make Along X/Y/Z, Make Fixed), then Select Other, Construction Geometry,
+            Zoom to Selection, Smart Dimension, Exit Sketch. On an entity: Select Chain, Selection Tools,
+            Zoom/Pan/Rotate, Recent Commands, Sketch Entities; Relations: Display/Delete Relations; Selected
+            Entity (its name): Delete, Show Sketcher Triad, Sketch Tools. In empty space: Selection Tools,
+            Zoom/Pan/Rotate, Recent Commands, Sketch Entities; Relations: Display/Delete Relations, Sketch
+            Tools, Show Sketcher Triad. A chevron at the bottom opens the full menu (Contour Select Tool, Set
+            Current View As, 3D Sketch On Plane, Relations/Snaps Options, Customize Menu); Customize Menu hides
+            entries, as in SolidWorks."""
             menu = QtWidgets.QMenu(Gui.getMainWindow())
             menu.setObjectName("SW3DSketchContextMenu")
             menu.setProperty("swFull", bool(full))
@@ -3373,7 +3867,7 @@ if GUI:
                                   ("Fix", "Make Fixed")):
                     if kind in offer:
                         icon_action(top, sketch3dpm.relation_icon(kind), tip, lambda r=offer[kind]: self._add_offered(r))
-
+            # SolidWorks 2024: Preview Sketch Dimension ends the top line, on an entity and in empty space
             try:
                 from . import rcextras
                 prev = icon_action(top, rcextras._icon(rcextras.T_PREVIEW, "SKETCH_PREVIEW_DIMENSION"),
@@ -3392,7 +3886,7 @@ if GUI:
                              lambda ls=lines: self.toggle_construction(ls))
             cg.setEnabled(bool(lines))
             block = icon_action(bar, _row_icon("MakeBlock", "Make Block"), "Make Block", lambda: None)
-            block.setEnabled(False)
+            block.setEnabled(False)       # SolidWorks makes blocks from 2D sketch entities only
             block.setToolTip("Make Block: blocks are made in 2D sketches")
             block.setStatusTip("Makes a new block")
             icon_action(bar, "zoom-selection", "Zoom to Selection", lambda: Gui.runCommand("Std_ViewFitSelection"))
@@ -3534,12 +4028,12 @@ if GUI:
                           ("HV", "Along X/Y/Z Snap"))
 
         def _tool_menu(self, event, full=False, at=None):
-            ""
-
-
-
-
-
+            """SolidWorks' right-click menu while the 3D Line or Spline runs (read 2026-11-03): the tool keeps
+            going. Icon rows: Make Along X/Y/Z (Line) and Make Fixed for the entity being drawn, Preview Sketch
+            Dimension; Select Other, Construction Geometry, Make Block, Zoom to Selection, Replace Entity,
+            Smart Dimension, Exit Sketch (Spline: Extruded Boss/Base); the Line's length under them. Menu: Select (ends the tool), Sketch
+            Entities, Recent Commands; Selected Entity: Quick Snaps; the chevron adds Relations/Snaps
+            Options... and Customize Menu."""
             tool = self.tool
             menu = QtWidgets.QMenu(Gui.getMainWindow())
             menu.setObjectName("SW3DSketchToolMenu")
@@ -3613,7 +4107,7 @@ if GUI:
             cg.setChecked(bool(tool.construction))
             block = icon_action(bar, _row_icon("MakeBlock", "Make Block"), "Make Block", lambda: None,
                                 "Makes a new block")
-            block.setEnabled(False)
+            block.setEnabled(False)       # SolidWorks makes blocks from 2D sketch entities only
             icon_action(bar, "zoom-selection", "Zoom to Selection", lambda: Gui.runCommand("Std_ViewFitSelection"))
             icon_action(bar, "Sketcher_SwitchVirtualSpace", "Replace Entity", lambda: start_tool("replace"))
             icon_action(bar, "Constraint_Dimension", "Smart Dimension", lambda: start_tool("dimension"))
@@ -3622,7 +4116,7 @@ if GUI:
                 icon_action(bar, "PartDesign_Pad", "Extruded Boss/Base",
                             lambda: (tool.end(), _extrude_sketch(self.obj)))
             if isinstance(tool, LineTool) and tool.chain and tool.prev() is not None and self.cursor_pos is not None:
-
+                # SolidWorks: the line's length so far under the icon rows
                 readout = QtWidgets.QLabel(_fmt(_len(_sub(self.cursor_pos, tool.prev()))), rows)
                 readout.setObjectName("SW3DToolMenuLength")
                 readout.setContentsMargins(4, 2, 4, 2)
@@ -3647,7 +4141,20 @@ if GUI:
             snaps = sub_item("QuickSnaps", "Quick Snaps")
             if snaps is not None:
                 snaps.setObjectName("SW3DQuickSnaps")
-                for key, label in self.QUICK_SNAPS_3D:
+                quick = list(self.QUICK_SNAPS_3D)
+                if quadrant_3d_on():
+                    quick.insert(3, ("Quadrant", "Quadrant Snap"))
+                if intersection_3d_on():
+                    quick.insert(quick.index(("Nearest", "Nearest Snap")), ("Intersection", "Intersection Snap"))
+                if length_3d_on():
+                    quick.append(("Length", "Length Snap"))
+                if angle_3d_on():
+                    quick.append(("Angle", "Angle Snap"))
+                if tanperppar_3d_on():
+                    at = quick.index(("HV", "Along X/Y/Z Snap"))
+                    quick[at:at] = [("Tangent", "Tangent Snap"), ("Perpendicular", "Perpendicular Snap"),
+                                    ("Parallel", "Parallel Snap")]
+                for key, label in quick:
                     act = snaps.addAction(label)
                     act.setCheckable(True)
                     act.setChecked(self.quick_snap == key)
@@ -3680,6 +4187,7 @@ if GUI:
         def set_quick_snap(self, key):
             """Quick Snaps: only that kind of snap for the next entity (again: all snaps back)."""
             self.quick_snap = None if self.quick_snap == key else key
+            self._par_ref = None          # Parallel Quick Snap: a new pick of its reference line
             if self.tool is not None:
                 self.tool.move(*self.cursor())
 
@@ -3781,7 +4289,7 @@ def _menu_hidden():
 
 
 def _customize_menu(entries, run=True):
-    ""
+    """SolidWorks' Customize Menu for the 3D sketch's right-click menu: untick what it should not show."""
     try:
         from . import fmmenu
         box = fmmenu.CustomizeDialog("sketch3d", entries)
@@ -3981,7 +4489,7 @@ def _relations_snaps_options():
 
 
 def _row_icon(key, label):
-    ""
+    """A catalog command's own icon (the look's icon pack), else FreeWorks' stand-in."""
     try:
         from . import shell as shell_module
         icon = shell_module.shell().binding(key).icon()
@@ -4003,7 +4511,7 @@ def _command_icon(name):
         return QtGui.QIcon(":/icons/%s.svg" % name)
 
 
-
+# relation glyphs drawn in the sketch, SolidWorks' squares as the 2D sketch draws them (fwsketch.glyphs):
 # kind: (glyph, where), where a point index in the relation, the middle of two, or a list of those
 # (a glyph on each entity); "ends" a Curve Length's two entities
 GLYPHS = {"AlongX": ("SW_AlongX", (0, 1)), "AlongY": ("SW_AlongY", (0, 1)), "AlongZ": ("SW_AlongZ", (0, 1)),
@@ -4337,9 +4845,9 @@ def _line_pair_relations(rels, a, b, pieces):
 
 
 def trim_entity(s, k, x, y, keep=False):
-    ""
-
-
+    """(points, entities, relations) after trimming the piece of entity k under the pointer back to the
+    closest crossings (the whole entity when nothing crosses it), else None. keep: the trimmed piece
+    stays as construction geometry (SolidWorks' Keep trimmed entities as construction geometry)."""
     e = s.ents[k]
     if e.kind not in ("L", "C", "A", "S"):
         return None
@@ -4506,10 +5014,10 @@ def convert_edges(s, picks, construction=False):
 
 
 def _join_corners(lines):
-    ""
-
-
-
+    """SolidWorks' Offset on Surface joins the offsets of edges that meet at a corner of the face:
+    each straight offset is cut back (or run on) to where it meets its neighbour's. lines: [face,
+    source edge, start, end] (edited in place); two offsets join when their source edges share a
+    vertex and the offset lines cross."""
     def meet(a0, a1, b0, b1):
         u, v, w = a1 - a0, b1 - b0, a0 - b0
         uu, uv, vv, uw, vw = u.dot(u), u.dot(v), v.dot(v), u.dot(w), v.dot(w)
@@ -4619,7 +5127,7 @@ def _equation(text, var="t"):
 
 
 def equation_points_3d(exprs, t1, t2, samples=49):
-    ""
+    """SolidWorks' Parametric Equation Driven Curve in a 3D sketch: the points x(t), y(t), z(t) from t1 to t2."""
     if not t2 > t1:
         raise ValueError("t2 must be larger than t1")
     fx, fy, fz = (_equation(e) for e in exprs)
@@ -4631,8 +5139,8 @@ def equation_points_3d(exprs, t1, t2, samples=49):
 
 
 def equation_curve(s, exprs, t1, t2, construction=False, locks=(True, True)):
-    ""
-
+    """(points, entities, relations) with the equation's spline added; every point Fix (the curve is driven
+    by its equation, fully defined as in SolidWorks), except an end whose t is unlocked (free to drag)."""
     got = equation_points_3d(exprs, t1, t2)
     closed = _len(_sub(got[0], got[-1])) < 1e-7
     if closed:
@@ -4678,7 +5186,7 @@ def pick_shape(doc, name, sub, size=1000.0):
 
 
 def intersection_edges(doc, picks):
-    ""
+    """The edges where the picked faces, planes and bodies meet (each pair), SolidWorks' Intersection Curve."""
     shapes = [x for x in (pick_shape(doc, n, sub) for n, sub in picks) if x is not None]
     out = []
     for i in range(len(shapes)):
@@ -4691,9 +5199,9 @@ def intersection_edges(doc, picks):
 
 
 def face_curve_edges(face, mode="Mesh", n1=5, n2=5, pos=(50.0, 50.0), dir1=True, dir2=True, ignore_holes=False):
-    ""
-
-
+    """SolidWorks' Face Curves on a face: Mesh (n1 and n2 iso-parameter curves spread evenly across it)
+    or Position (one each way at pos, percent of the face's parameter range); Ignore holes keeps the curves
+    whole across holes."""
     import Part
     u0, u1, v0, v1 = face.ParameterRange
     surf = face.Surface
@@ -4819,7 +5327,7 @@ def fillet_geometry(pts, ents, p, radius):
 
 
 def virtual_sharps_on():
-    ""
+    """System Options > Sketch > Line length measured between virtual sharps in 3d (SolidWorks' default on)."""
     try:
         from .fwsketch import sysopts
         v = sysopts.VIRTUAL_SHARPS_3D
@@ -4867,7 +5375,7 @@ def sharp_end(pts, ents, e, q):
 
 
 def measured_length(pts, ents, e):
-    ""
+    """A 3D line's length as SolidWorks shows it: between virtual sharps when the option is on."""
     a, b = ents[e].points[:2]
     if not virtual_sharps_on():
         return _len(_sub(pts[b], pts[a]))
@@ -4875,10 +5383,10 @@ def measured_length(pts, ents, e):
 
 
 def fillet_corners(s, corners, radius, keep=True, each=False):
-    ""
-
-
-
+    """((points, entities, relations), corners that failed) after SolidWorks' Sketch Fillet in space:
+    each corner's two lines are cut back and joined by a tangent arc (Tangent to each line). The first arc gets the Radius dimension and the others Equal to it,
+    unless each one is dimensioned. A corner with relations or dimensions stays as a construction point
+    on both lines (Keep constrained corners: SolidWorks' virtual sharp)."""
     pts, ents, rels = list(s.pts), list(s.ents), list(s.rels)
     failed, first = [], None
     carried = S.ALONG + S.TWO_LINE + ("Angle",)
@@ -4947,9 +5455,9 @@ def chamfer_geometry(pts, ents, p, d1, d2=None, angle=None):
 
 
 def chamfer_corners(s, corners, d1, d2=None, angle=None):
-    ""
-
-
+    """((points, entities, relations), corners that failed) after SolidWorks' Sketch Chamfer in space: each
+    corner's two lines are cut back and joined by a line. A corner held by relations or dimensions stays as a
+    construction point on both lines (SolidWorks' virtual sharp)."""
     pts, ents, rels = list(s.pts), list(s.ents), list(s.rels)
     failed = []
     carried = S.ALONG + S.TWO_LINE + ("Angle",)
@@ -5159,9 +5667,9 @@ def split_entity(s, k, q, second=None):
 
 
 def segment_entity(s, k, count, mode="points"):
-    ""
-
-
+    """(points, entities, relations) after SolidWorks' Segment on entity k, else a reason (str). Sketch
+    points: count - 1 points spread evenly on a line or arc (count on a circle), each On it; Sketch
+    segments: the entity cut into count equal pieces (a line's pieces Collinear and Equal)."""
     e = s.ents[k]
     count = int(count)
     if count < 2:
@@ -5244,8 +5752,8 @@ def _chain_order(ents, items):
 
 
 def fit_points(s, items, tolerance=0.01, closed=False):
-    ""
-
+    """The through points of SolidWorks' Fit Spline over a chain of lines, arcs and splines: the chain's
+    corners, then the sample farthest from the spline added until it is within the tolerance (at most 60)."""
     chain = _chain_order(s.ents, items)
     if chain is None:
         return None
@@ -5325,9 +5833,9 @@ def fit_spline(s, items, tolerance=0.01, closed=False, delete=True, construction
 
 
 def jog_line(s, k, at, width, depth, flip=False, normal=(0.0, 0.0, 1.0)):
-    ""
-
-
+    """(points, entities, relations) with SolidWorks' Jog Line put into line k at the point nearest at:
+    the line cut either side by width / 2 and the gap bridged by three sides, depth out from it on the
+    plane with the normal (Flip side: the other way), else a reason."""
     e = s.ents[k]
     if e.kind != "L":
         return "Pick a line."
@@ -5360,8 +5868,8 @@ def jog_line(s, k, at, width, depth, flip=False, normal=(0.0, 0.0, 1.0)):
 
 
 def repair_sketch(s, gap=None):
-    ""
-
+    """((points, entities, relations), [what was fixed]) after SolidWorks' Repair Sketch: points closer than
+    the gap are merged, entities of no length and entities lying twice on one another go."""
     size = max([1.0] + [abs(c) for p in s.pts for c in p])
     gap = 1e-4 * size if gap is None else gap
     pts, ents, rels = list(s.pts), list(s.ents), list(s.rels)
@@ -5407,9 +5915,9 @@ LINE_ONLY = S.ALONG + LINE_OWN + S.TWO_LINE + ("Angle", "Collinear", "Distance",
 
 
 def replace_entity(s, old, new, construction=False):
-    ""
-
-
+    """(points, entities, relations) after SolidWorks' Replace Entity, else a reason: entity old's relations,
+    dimensions and the entities joined to its points go to the nearest points of entity new; those that
+    cannot apply to it (an Along X on an arc) go. old is deleted, or kept as construction geometry."""
     if old == new:
         return "Pick a different entity to replace it with."
     eo, en = s.ents[old], s.ents[new]
@@ -5513,9 +6021,9 @@ def entities_subset(s, items):
 
 
 def sketch_from_selections():
-    ""
-
-
+    """SolidWorks' Create Sketch from Selections. In a 3D sketch: the picked entities copied into a new 3D sketch.
+    In a 2D sketch being edited: the picked geometry copied into a new sketch on the same plane. The sketch
+    being edited stays open. Returns the new sketch, else None."""
     doc = App.ActiveDocument
     s = session()
     if s is not None:
@@ -5625,8 +6133,8 @@ def spline_marks(edge, samples=400):
 
 
 def simplify_points(s, k, tolerance):
-    ""
-
+    """SolidWorks' Simplify Spline: the fewest through points (ends kept) whose spline stays within the
+    tolerance of spline k."""
     e = s.ents[k]
     edge = entity_edges(e, s.pts, s.rels)[0]
     samples = [tuple(v) for v in edge.discretize(Number=120)]
@@ -5749,7 +6257,7 @@ def sketch_plane_frame(pts, ent):
     return a, n, u, _cross(n, u)
 
 
-
+# the relation buttons each kind of Plane reference has (SolidWorks' Plane PropertyManager in a 3D sketch)
 PLANE_RELATIONS = {"P": ("Coincident",), "L": ("Coincident", "Parallel", "Perpendicular"),
                    "M": ("Coincident", "Parallel", "Perpendicular", "Distance", "Angle")}
 
@@ -5762,15 +6270,15 @@ def default_plane_relations(refs):
 
 
 def make_sketch_plane(s, refs, size=None, how=None):
-    ""
-
-
-
-
-
-
-
-
+    """(points, entities, relations) with a new sketch plane (SolidWorks' Plane in a 3D sketch), else a
+    reason. refs: ("P", point index), ("L", line entity) and ("M", (object, element)) for a model plane or
+    flat face, in pick order; how: each reference's (relation, value, flip), default_plane_relations when
+    None. Coincident points (a Coincident line gives its two ends): three make the plane through them; two
+    the plane through them, free to turn about them; one or none the plane through it (else the origin)
+    along the sketch plane in use, free to turn. A model plane: Coincident (on it), Parallel (through the
+    point), Perpendicular (through the points), Distance (offset by value, flip: the other side), Angle (about
+    the line of two points, at value degrees). A line: Parallel (the plane runs along it), Perpendicular
+    (the line is its normal)."""
     pts, ents, rels = list(s.pts), list(s.ents), list(s.rels)
     base_how = default_plane_relations(refs)
     how = [h if h is not None else d for h, d in zip(list(how or []) + [None] * len(refs), base_how)]
@@ -6011,6 +6519,15 @@ if GUI:
                     rels.append(S.Relation("AtRef", [i], list(sn.pos), (sn.relation[1], sn.relation[2])))
                 elif kind == "OnArc":
                     rels.append(S.Relation("OnArc", [sn.relation[1], sn.relation[2], i], list(sn.relation[3])))
+                elif kind == "ArcMidpoint":
+                    rels.append(S.Relation("ArcMidpoint", [i] + list(sn.relation[1]), list(sn.relation[2])))
+                elif kind == "OnSpline":
+                    rels.append(S.Relation("OnSpline", [i] + list(sn.relation[1])))
+                elif kind == "Crossing":
+                    for make in sn.relation[1]:
+                        r = make(i)
+                        if r is not None:
+                            rels.append(r)
                 elif kind in S.MODEL:
                     rels.append(model_relation(self.s.doc, kind, i, sn.relation[1], sn.relation[2]))
                 else:
@@ -6024,7 +6541,7 @@ if GUI:
             return i
 
     class LineTool(Tool):
-        RUNNING_MENU = True
+        RUNNING_MENU = True       # SolidWorks: a right-click opens the menu, the chain keeps going
         TITLE = "Line"
         CURSOR = "Sketcher_Pointer_Create_Lineset"
         HINT = "3D Line: click the start, then each next point; double-click or Esc ends (right-click: the menu, " \
@@ -6090,7 +6607,7 @@ if GUI:
             elif sn.axis is not None and not self.plain():
                 rels.append(self.s.axis_relation(sn.axis, a, b))
             elif not self.plain() and (sn.point is not None or (sn.relation or ("",))[0] == "AtRef"):
-
+                # onto a point that lies along an axis of the plane (closing a frame): SolidWorks adds the
                 # Along X/Y/Z with the Coincident
                 along = _axis_along(_sub(pts[b], pts[a]), self.s.axes()[1])
                 if along is not None:
@@ -6103,7 +6620,7 @@ if GUI:
             self.chain[-1] = a
             self.chain.append(b)
             if closes or (sn.point is not None and len(s.entities_of_point(b)) > 1):
-
+                # back on the chain's start, or onto another entity's point: the chain ends (SolidWorks)
                 self.chain = []
 
         def _midpoint_click(self, sn, pts, ents, rels):
@@ -6141,7 +6658,7 @@ if GUI:
             return (self.chain[-1],) if self.chain and self.chain[-1] is not None else ()
 
         def release(self, x, y, dragged):
-
+            # press, drag and release from the first point: the release ends the line (SolidWorks)
             if dragged and len(self.chain) == 1:
                 self.move(x, y)
                 self.click(self.last)
@@ -6161,7 +6678,7 @@ if GUI:
                 self.end()
 
     class SplineTool(Tool):
-        RUNNING_MENU = True
+        RUNNING_MENU = True       # SolidWorks: a right-click opens the menu, the spline keeps going
         TITLE = "Spline"
         CURSOR = "Sketcher_Pointer_Create_BSpline"
         HINT = "3D Spline: click the points it goes through; double-click, right-click or Esc ends it, a click " \
@@ -6218,7 +6735,7 @@ if GUI:
                 rels.append(S.Relation("Fix", [idx[0]], list(pts[idx[0]])))
                 self.fix_first = False
             s.write("Spline", pts, ents, rels)
-            s.fresh_spline = len(s.ents) - 1
+            s.fresh_spline = len(s.ents) - 1          # its handles show straight away, as in SolidWorks
             s.redraw()
 
         def double_click(self, x, y):
@@ -6239,8 +6756,8 @@ if GUI:
             super().end()
 
     class StyleSplineTool(SplineTool):
-        ""
-
+        """SolidWorks' Style Spline in a 3D sketch: click the control vertices; the curve is one Bezier span
+        over them (its ends on the first and last vertex). Double-click, right-click or Esc ends it."""
         TITLE = "Style Spline"
         HINT = "Style Spline: click the control vertices; double-click, right-click or Esc ends it. Tab changes " \
                "the sketch plane."
@@ -6365,11 +6882,11 @@ if GUI:
             return None
 
     class PenTool(Tool):
-        ""
-
-
-
-
+        """Pen Sketch / Pen Tools in a 3D sketch (SolidWorks: Draw, Eraser, Select, Ruler live, Protractor
+        greyed). Draw: press, drag and let go to lay ink on the sketch plane; it stays ink (kept in the sketch)
+        until Convert to Shape or Convert to Entities. Eraser: drag over ink to rub it out. Select: click ink to
+        pick it (the converts take the picked ink, else all). Ruler: drag to lay a straight edge; ink drawn
+        along it comes out straight. Esc ends."""
         TITLE = "Pen Sketch"
         CURSOR = "Sketcher_Pointer_Create_BSpline"
         HINT = "Pen Sketch: draw ink with the left mouse button (or a pen) on the %(plane)s plane; Convert to " \
@@ -6496,7 +7013,7 @@ if GUI:
                "an arc (diameter, radius), a point and a plane or flat face of the model (the distance square to " \
                "it) or a line and one (the angle to it)."
 
-
+        # SolidWorks' 3D distance types: Tab while placing a distance goes round them
         DIM_TYPES = ("Absolute", "Along X", "Along Y", "Along Z")
 
         def __init__(self, session, construction=False):
@@ -6673,7 +7190,7 @@ if GUI:
                 c, d = s.ents[hit[1]].points[:2]
                 ang = _line_angle(s.pts, a, b, c, d)
                 if ang < 1e-3 or ang > 180 - 1e-3:
-
+                    # two parallel lines: the distance between them, as SolidWorks
                     rel = S.Relation("LineDistance", [c, a, b], [self._line_gap(c, a, b)])
                 else:
                     rel = S.Relation("Angle", [a, b, c, d], [ang])
@@ -6763,9 +7280,9 @@ if GUI:
             return Snap(self.s.on_plane(x, y, c), free=True)
 
         def place_arc_end(self, sn, pts, rels):
-            ""
-
-
+            """An arc end snapped to an existing point shares that point, exactly as a line's end does
+            (SolidWorks merges the two ends: nothing is listed, the entities move together). K101b gave
+            the arc its own point and a listed Coincident, so arcs and lines behaved differently."""
             return self.place(sn, pts, rels)
 
         def draw(self, sn):
@@ -7082,10 +7599,10 @@ if GUI:
                 self.end()
 
     class RectangleTool(CircleTool):
-        ""
-
-
-
+        """SolidWorks' five rectangles on the sketch plane: Corner, Center, 3 Point Corner, 3 Point Center and
+        Parallelogram. Sides of a corner or center rectangle go Along the plane's axes (Parallel and
+        Perpendicular on a model plane); Add construction lines draws diagonals (From Corners) or the
+        lines between the sides' middles (From Midpoints)."""
         TITLE = "Corner Rectangle"
         CURSOR = "Sketcher_Pointer_Create_Box"
         HINT = "3D Corner Rectangle: click one corner, then the opposite one, on the sketch plane " \
@@ -7096,7 +7613,7 @@ if GUI:
         def __init__(self, session, construction=False):
             super().__init__(session, construction)
             centred = self.MODE in ("center", "3center")
-            self.lines = centred
+            self.lines = centred              # Add construction lines (on for the centre ones, as in SolidWorks)
             self.lines_from = "From Corners"
 
         def move(self, x, y):
@@ -7365,8 +7882,8 @@ if GUI:
             return got
 
     class IntersectionTool(Tool):
-        ""
-
+        """SolidWorks' Intersection Curve: where the picked faces, planes and bodies meet becomes 3D sketch
+        entities (not tied to the model)."""
         TITLE = "Intersection Curve"
         CURSOR = "Sketcher_Pointer_External"
         HINT = "Intersection Curve: click two or more faces or planes of the model (a plane and a body, two faces...), " \
@@ -7441,8 +7958,8 @@ if GUI:
             return None
 
     class FaceCurvesTool(IntersectionTool):
-        ""
-
+        """SolidWorks' Face Curves into the 3D sketch: iso-parameter curves across the picked face, a mesh of
+        them or one each way at a position."""
         TITLE = "Face Curves"
         HINT = "Face Curves: click a face of the model; Mesh (how many each way) or Position, then OK (Enter)."
 
@@ -7502,8 +8019,8 @@ if GUI:
             return None
 
     class SplineOnSurfaceTool(SplineTool):
-        ""
-
+        """SolidWorks' Spline on Surface: click points on one face of the model; the spline goes through them
+        and lies on the face all along (each point On Surface)."""
         TITLE = "Spline on Surface"
         HINT = "Spline on Surface: click points on a face of the model; double-click or Esc ends it (right-click: " \
                "the menu)."
@@ -7518,13 +8035,13 @@ if GUI:
             if r is not None and r[0] in ("OnSurface", "OnPlane") and str(r[2]).startswith("Face"):
                 return (r[1], r[2])
             # fwsketch fix65: a click that snaps to an edge or vertex of the face (a cylinder's seam, the
-
+            # face's boundary) is still on the face, as in SolidWorks
             if r is not None and r[0] in ("OnEdge", "AtRef") and (str(r[2]).startswith("Edge") or str(r[2]).startswith("Vertex")):
                 return self._face_with(r[1], str(r[2]))
             return None
 
         def move(self, x, y):
-
+            # the face under the pointer wins over other sketches' entities in front of it (SolidWorks)
             super().move(x, y)
             if self._face_of(self.last) is None:
                 m = self._face_under(x, y)
@@ -7605,7 +8122,7 @@ if GUI:
             s.write("Spline on Surface", pts, ents, rels)
 
     class EquationCurveTool(IntersectionTool):
-        ""
+        """SolidWorks' Equation Driven Curve in a 3D sketch: Parametric only, x(t), y(t), z(t) from t1 to t2."""
         TITLE = "Equation Driven Curve"
         CURSOR = "Sketcher_Pointer_Create_BSpline"
         HINT = "Equation Driven Curve: type x(t), y(t), z(t) and t1, t2, then OK (Enter)."
@@ -7644,8 +8161,8 @@ if GUI:
             return None
 
     class OffsetOnSurfaceTool(IntersectionTool):
-        ""
-
+        """SolidWorks' Offset on Surface: the picked model edges (a face: its edges) offset across the face by
+        the distance, Geodesic (along the face) or Euclidean (straight), Reverse for the other side."""
         TITLE = "Offset on Surface"
         HINT = "Offset on Surface: click edges of a face (or the face), set the distance, then OK (Enter)."
 
@@ -8106,8 +8623,8 @@ if GUI:
             pass
 
     class SegmentTool(Tool):
-        ""
-
+        """SolidWorks' Segment in a 3D sketch: pick a line, arc, circle or spline, set Sketch points or Sketch
+        segments and the Number of Instances, then OK."""
         TITLE = "Segment"
         CURSOR = "Sketcher_Pointer_Create_Point"
         HINT = "Segment: pick a line, arc, circle or spline, set the number of instances, then OK."
@@ -8189,8 +8706,8 @@ if GUI:
             return None
 
     class FitSplineTool(Tool):
-        ""
-
+        """SolidWorks' Fit Spline in a 3D sketch: pick a chain of lines, arcs or splines, then OK: one spline
+        follows them within the Tolerance."""
         TITLE = "Fit Spline"
         CURSOR = "Sketcher_Pointer_Create_BSpline"
         HINT = "Fit Spline: pick lines, arcs or splines that join end to end, then OK."
@@ -8254,8 +8771,8 @@ if GUI:
             return None
 
     class JogLineTool(Tool):
-        ""
-
+        """SolidWorks' Jog Line in a 3D sketch: click a line where the jog goes; Width, Depth and Flip side on
+        the page; the jog stands out on the active sketch plane. OK keeps it."""
         TITLE = "Jog Line"
         CURSOR = "Sketcher_Pointer_Create_Lineset"
         HINT = "Jog Line: click the line where the jog goes, set the width and depth, then OK."
@@ -8320,8 +8837,8 @@ if GUI:
             return None
 
     class ReplaceTool(Tool):
-        ""
-
+        """SolidWorks' Replace Entity in a 3D sketch: pick the entity to replace, then the one that replaces it,
+        then OK. Its relations and the entities joined to it go to the new one."""
         TITLE = "Replace Entity"
         CURSOR = "Sketcher_Pointer_Create_Lineset"
         HINT = "Replace Entity: pick the entity to replace, then the entity that replaces it, then OK."
@@ -8408,8 +8925,8 @@ if GUI:
             pass
 
     class SimplifySplineTool(Tool):
-        ""
-
+        """SolidWorks' Simplify Spline in a 3D sketch: the picked spline with fewer points, within the
+        Tolerance; the preview shows the new spline. OK keeps it."""
         TITLE = "Simplify Spline"
         CURSOR = "Sketcher_Pointer_Create_BSpline"
         HINT = "Simplify Spline: pick a spline, set the tolerance, then OK."
@@ -8623,7 +9140,7 @@ if GUI:
             self.end()
 
         def repeat(self):
-            ""
+            """SolidWorks' Repeat: the X/Y/Z move (copy) once more."""
             if self.mode == "X/Y/Z":
                 return self.apply()
             return "Repeat %ss by the X/Y/Z distances." % self.VERB.lower()
@@ -8662,9 +9179,9 @@ if GUI:
                "X, Y and Z and OK."
 
     class RotateTool(MoveTool):
-        ""
-
-
+        """SolidWorks' 3D Rotate: the entities in Entities to Rotate turned about the Rotation Reference (a
+        linear entity: a sketch line or a straight model edge) by the Angle. Keep relations off: they come
+        loose from the rest."""
         TITLE = "Rotate"
         VERB = "Rotate"
         HINT = "3D Rotate: click the entities to rotate, then click in Rotation Reference and pick a line or a " \
@@ -8675,7 +9192,7 @@ if GUI:
             self.mode = "Rotate"
             self.axis = None              # (point, unit direction, name) of the Rotation Reference
             self.angle = 0.0
-
+            # with entities picked first, the next pick goes to Rotation Reference (as SolidWorks' boxes)
             self.active = "reference" if self.items else "entities"
 
         def anchor(self):
@@ -8789,8 +9306,8 @@ if GUI:
             return None
 
     class SketchPlaneTool(Tool):
-        ""
-
+        """SolidWorks' Plane in a 3D sketch: a sketch plane through the picked references (sketch points or
+        lines, a plane or flat face of the model), drawn on once made; Tab and a double-click reach it."""
         TITLE = "Plane"
         CURSOR = "Sketcher_Pointer_Create_Point"
         HINT = "Plane: pick up to three references (sketch points or lines, a plane or flat face of the model), " \
@@ -8966,7 +9483,8 @@ def _ribbon(on):
                 if b.binding.cmd.key in ("Sketch", "Exit3DSketch", "ExitSketch"):
                     if b.binding.cmd.key != target:
                         sh.rebind(b, target)
-                        b._lines = sh.binding(target).cmd.caption.split("\n")
+                        from .i18n import command_label
+                        b._lines = command_label(sh.binding(target).cmd, large=True).split("\n")
                         b.flyout_keys = () if on else ("Sketch", "Sketch3D", "EditSketch")
                         b.resize(b.sizeHint())
                         b.update()
@@ -9031,6 +9549,43 @@ def new_sketch_on_plane(obj=None, sub=""):
     return s.obj
 
 
+LEAVES_2D = ("FreeWorks_Sketch3D", "FreeWorks_Sketch3DOnPlane", "FreeWorks_Sketch3DSplineOnSurface",
+             "FreeWorks_Sketch3DOffsetOnSurface")
+
+
+def _sketch2d_plane():
+    """(object, element) the 2D sketch being edited is attached to, when that is a plane or flat face."""
+    try:
+        sk = Gui.ActiveDocument.getInEdit().Object
+        for obj, subs in (getattr(sk, "AttachmentSupport", None) or []):
+            for sub in (subs or ("",)):
+                if is_plane_pick(obj, sub):
+                    return obj, sub
+    except Exception as _fw_err:
+        _fw_log("sketch3d.py:_sketch2d_plane", _fw_err)
+    return None
+
+
+def _leave_sketch2d():
+    """These 3D sketch buttons stay live in a 2D sketch (NO DEAD CONTROLS): the click closes the 2D sketch,
+    keeping what was drawn (as its Exit Sketch), and the 3D sketch starts from the model. True once it is closed."""
+    try:
+        Gui.runCommand("Sketcher_LeaveSketch", 0)
+    except Exception as _fw_err:
+        _fw_log("sketch3d.py:_leave_sketch2d", _fw_err)
+    try:
+        from PySide import QtWidgets
+        QtWidgets.QApplication.processEvents()
+    except Exception:
+        pass
+    if sketch2d_in_edit():
+        try:
+            Gui.ActiveDocument.resetEdit()
+        except Exception as _fw_err:
+            _fw_log("sketch3d.py:_leave_sketch2d reset", _fw_err)
+    return not sketch2d_in_edit()
+
+
 def _model_view():
     try:    # the active window is a 3D model view (not a drawing sheet or a text page)
         return hasattr(Gui.ActiveDocument.ActiveView, "graphicsView")
@@ -9039,8 +9594,8 @@ def _model_view():
 
 
 def new_sketch():
-    ""
-
+    """Insert > 3D Sketch: a new 3D sketch (3DSketch1) opened for editing; picked again while one
+    is edited, it closes it (SolidWorks' toggle)."""
     if editing() is not None:
         exit_sketch()
         return None
@@ -9077,9 +9632,9 @@ def exit_sketch():
         end_session(obj)
 
 
-
-
-
+# Command names start FreeWorks_Sketch: the add-on's featureflow treats other FreeWorks_* commands as
+# drawing tools that need a plane first (sketchstart.FREEWORKS_NOT_DRAWN).
+# which FreeWorks sketch command does what in a 3D sketch; the others are greyed there
 DELEGATED = {"FreeWorks_Line": "line", "FreeWorks_Centerline": "centerline", "FreeWorks_Spline": "spline",
              "FreeWorks_SmartDimension": "dimension", "FreeWorks_Point": "point", "FreeWorks_Circle": "circle",
              "FreeWorks_CenterArc": "centerarc", "FreeWorks_ThreePointArc": "arc3",
@@ -9090,7 +9645,7 @@ DELEGATED = {"FreeWorks_Line": "line", "FreeWorks_Centerline": "centerline", "Fr
              # the Rectangle flyout's own fwsketch tools went first on these buttons: their 3D tools as before
              "FreeWorks_3PointCornerRectangle": "rect3corner", "FreeWorks_3PointCenterRectangle": "rect3center",
              "FreeWorks_Parallelogram": "parallelogram"}
-
+# not in SolidWorks' 3D sketch (its Sketch tab greys them there): Slots, Polygon, Ellipse, Text, Offset Entities,
 # the sketch patterns; they stay greyed
 # the add-on's own (not fwsketch) commands that act in a 3D sketch: their command class is wrapped
 OTHER_3D = {("convertentities", "ConvertCommand"): lambda cmd: "convert",
@@ -9139,8 +9694,8 @@ def _wrap_other_commands():
 
 
 class _Hook:
-    ""
-
+    """fwsketch.commands.HOOKS entry: in a 3D sketch the Sketch tab's Line, Centerline, Spline and
+    Smart Dimension draw in 3D; the rest of the FreeWorks sketch tools are greyed there."""
 
     def claims(self, name):
         if editing() is None:
@@ -9190,13 +9745,13 @@ class _Command:
 
     def IsActive(self):
         if self.name == "FreeWorks_Sketch3D":
-            return _model_view() and not sketch2d_in_edit()
+            return _model_view()      # in a 2D sketch too: the click leaves it first (NO DEAD CONTROLS)
         if self.name in ("FreeWorks_Sketch3DExit", "FreeWorks_Sketch3DPlane"):
             return editing() is not None
         if self.name == "FreeWorks_Sketch3DOnPlane":
-            return _model_view() and not sketch2d_in_edit() and picked_plane() is not None
+            return _model_view() and (sketch2d_in_edit() or picked_plane() is not None)
         if self.name in ("FreeWorks_Sketch3DSplineOnSurface", "FreeWorks_Sketch3DOffsetOnSurface"):
-            return _model_view() and not sketch2d_in_edit()
+            return _model_view()
         if self.name == "FreeWorks_Sketch3DInsertSplinePoint":
             if editing() is not None:
                 return any(e.kind == "S" for e in session().ents) if session() is not None else False
@@ -9207,7 +9762,7 @@ class _Command:
         if self.name == "FreeWorks_Sketch3DIntersectionCurve":
             if sketch2d_in_edit():
                 if "SWStyle_IntersectionCurve2D" in Gui.listCommands():
-                    return True
+                    return True                # the SolidWorks PM takes the picks after the tool (fwsketch fix58)
                 try:
                     return bool(Gui.Command.get("Sketcher_Intersection").isActive())
                 except Exception:
@@ -9221,6 +9776,16 @@ class _Command:
             return False
 
     def Activated(self):
+        if self.name in LEAVES_2D and sketch2d_in_edit():
+            plane = _sketch2d_plane()
+            if not _leave_sketch2d():
+                return
+            if self.name == "FreeWorks_Sketch3DOnPlane":
+                if plane is not None:
+                    new_sketch_on_plane(*plane)
+                else:
+                    new_sketch()
+                return
         if self.name == "FreeWorks_Sketch3D":
             new_sketch()
         elif self.name == "FreeWorks_Sketch3DExit":
@@ -9236,7 +9801,7 @@ class _Command:
                 Gui.runCommand(_insert_spline_point_2d())
         elif self.name in ("FreeWorks_Sketch3DSplineOnSurface", "FreeWorks_Sketch3DOffsetOnSurface"):
             if editing() is None:
-                new_sketch()
+                new_sketch()           # SolidWorks: these start a 3D sketch when none is open
             if editing() is not None:
                 start_tool("splineonsurface" if "Spline" in self.name else "offsetonsurface")
         elif self.name == "FreeWorks_Sketch3DIntersectionCurve":
@@ -9245,7 +9810,7 @@ class _Command:
                                else "Sketcher_Intersection")
                 return
             if editing() is None:
-                new_sketch()
+                new_sketch()           # SolidWorks: with no sketch open it starts a 3D sketch for the curve
             if editing() is not None:
                 start_tool("intersection")
         elif editing() is not None:
@@ -9254,7 +9819,7 @@ class _Command:
             Gui.runCommand("Sketcher_CreatePoint")
 
 
-
+# Sketch tools that SolidWorks keeps live in a 3D sketch and the catalog runs FreeCAD's 2D command for: our
 # command goes first on the button; it starts the 3D tool in a 3D sketch and FreeCAD's command elsewhere
 SKETCH_TOOLS_3D = {"FreeWorks_Sketch3DChamfer": ("SketchChamfer", "chamfer", "Sketcher_CreateChamfer", "Sketch Chamfer",
                                                  "Chamfers the corner where two sketch lines meet."),
@@ -9336,7 +9901,7 @@ class _ToolCommand:
         """FreeCAD's (or the add-on's 2D) command this one stands in for outside a 3D sketch."""
         names = self.native if isinstance(self.native, tuple) else (self.native,)
         have = Gui.listCommands()
-
+        # the button's own 2D command first (FreeWorks_Extend, SWStyle_SketchChamfer, SWStyle_RepairSketch...):
         # with FreeCAD's fixed here the 2D button ran stock Extend / Chamfer / Validate (fwsketch-fix47)
         try:
             from . import catalog
@@ -9368,12 +9933,12 @@ class _ToolCommand:
             if self.tool in ("!tostyle", "!tospline"):
                 return s is not None and s.picked_spline(self.tool == "!tospline") is not None
             if self.tool == "!align":
-                return True
+                return True            # SolidWorks keeps Align > Sketch live in a 3D sketch
             if self.tool == "!togeneric":
                 return s is not None and any(kind == "E" and s.ents[i].kind == "S" and
                                              not spline_generic(s.ents[i], s.rels) for kind, i in s.selection)
             if self.tool in ("simplifyspline", ) or (self.tool or "").startswith(":"):
-
+                # SolidWorks greys the Spline Tools until a spline is picked
                 return s is not None and any(kind == "E" and s.ents[i].kind == "S" for kind, i in s.selection)
             return True
         try:
@@ -9521,7 +10086,7 @@ class _SelectionCommand:
 
 
 def _insert_spline_point_2d():
-    ""
+    """The 2D Insert Spline Point: the FreeWorks spline's own when it is there, else FreeCAD's Insert knot."""
     return "FreeWorks_InsertSplinePoint" if "FreeWorks_InsertSplinePoint" in Gui.listCommands() \
         else "Sketcher_BSplineInsertKnot"
 
@@ -9530,7 +10095,7 @@ _registered = False
 
 
 def register():
-    ""
+    """Adds the commands and the hook into the FreeWorks sketch tools (call once from start-up)."""
     global _registered
     if _registered or not GUI:
         return
@@ -9545,7 +10110,7 @@ def register():
             Gui.addCommand(name, _SelectionCommand(name))
     _put_on_buttons()
     for module in ("twodto3d", "pentools"):
-
+        # SolidWorks' 2D to 3D and Pen Tools (2D sketch tools; greyed in a 3D sketch)
         try:
             import importlib
             importlib.import_module("." + module, __package__).register()

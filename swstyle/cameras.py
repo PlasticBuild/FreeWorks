@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' cameras (View > Lights and Cameras > Add Camera, and Camera View): a camera kept in
+the part, and the view seen through it.
 
-
-
-
-
-
-
-
-
+Add Camera makes a Camera object from the current view: where the eye is, the point it looks at
+and its field of view, which are its properties to edit afterwards. It shows as a small pyramid
+pointing where it looks. Camera View (with a camera picked, or the only one there is) looks
+through it, in perspective; Camera View again goes back to the view as it was. In Camera View the
+camera follows the view as it is turned, moved or zoomed, unless its Lock camera position except
+when editing is on.
+"""
 
 _FW_SEEN = set()
 
@@ -63,6 +63,11 @@ class CameraObject:
         apex = obj.Position
         edges = [Part.LineSegment(apex, c).toShape() for c in corners]
         edges += [Part.LineSegment(corners[i], corners[(i + 1) % 4]).toShape() for i in range(4)]
+        try:
+            from . import camdof        # camdof-050: the three depth-of-field planes
+            edges += camdof.plane_edges(obj, d, side, up)
+        except Exception as _fw_err:
+            _fw_log("cameras.py:dofplanes", _fw_err)
         obj.Shape = Part.Compound(edges)
 
     def dumps(self):
@@ -102,7 +107,7 @@ class CameraView:
         return None
 
 
-
+# SolidWorks' standard lenses (35 mm film, 24 mm high): the vertical angle each one sees
 LENSES = (("24mm", 24.0), ("35mm", 35.0), ("50mm", 50.0), ("85mm", 85.0), ("135mm", 135.0))
 CUSTOM = "Custom angle"
 
@@ -147,7 +152,7 @@ def add_camera(doc, view=None):
         CameraView(obj.ViewObject)
         obj.ViewObject.LineColor = (0.2, 0.2, 0.2)
         try:
-            obj.ViewObject.ShowInTree = False
+            obj.ViewObject.ShowInTree = False     # SolidWorks keeps cameras in the DisplayManager only
         except Exception as _fw_err:
             _fw_log("cameras.py:107", _fw_err)
     if view is not None:
@@ -174,7 +179,7 @@ def add_camera(doc, view=None):
 
 
 def _lonlat(d):
-    ""
+    """Longitude/Latitude (degrees) of the point at d from the target, as SolidWorks gives them."""
     n = d.Length or 1.0
     return math.degrees(math.atan2(d.x, -d.y)), math.degrees(math.asin(max(-1.0, min(1.0, d.z / n))))
 
@@ -195,12 +200,12 @@ def _picked_point(doc, obj, sub, pnt):
 
 
 class CameraPanel:
-    ""
-
-
-
-
-
+    """SolidWorks' Camera PropertyManager: Camera Type (Aimed at target / Floating, Show numeric
+    controls, Lock camera position except when editing), Target Point (Target by selection),
+    Camera Position (Position by selection; Spherical or Cartesian), Camera Rotation (Roll) and
+    Field of View (Perspective, standard lenses, angle, distance to the target and height of the
+    view rectangle). The view looks through the camera while the PropertyManager is open; OK keeps
+    it, Cancel puts it back (a new camera goes)."""
 
     def __init__(self, obj, new=False):
         from PySide import QtWidgets
@@ -368,6 +373,13 @@ class CameraPanel:
             fg.addWidget(QtWidgets.QLabel(label), 2 + r, 0)
             fg.addWidget(box, 2 + r, 1)
         lay.addWidget(fov)
+        self.dof, self.dof_start = None, None
+        try:
+            from . import camdof        # camdof-050: SolidWorks' Depth of Field group (switch on)
+            self.dof_start = camdof.snapshot(obj)
+            camdof.section(self, lay)
+        except Exception as _fw_err:
+            _fw_log("cameras.py:dof", _fw_err)
         lay.addStretch(1)
         self.form = form
         self._show_numbers(self.numeric.isChecked())
@@ -376,9 +388,10 @@ class CameraPanel:
 
     # ---------------------------------------------------------------- by selection
     def _by_selection(self, prop, on):
-        other = "Position" if prop == "Target" else "Target"
         if on:
-            self.by_sel[other].setChecked(False)
+            for other, box in self.by_sel.items():     # one by-selection box at a time
+                if other != prop:
+                    box.setChecked(False)
             self.picking = prop
             Gui.Selection.clearSelection()
             if self not in _OBSERVERS:
@@ -396,7 +409,11 @@ class CameraPanel:
             prop = self.picking
             label = App.getDocument(doc).getObject(obj).Label
             from . import pmboxes
-            self.picked[prop].setText(pmboxes.sw_name("%s of %s" % (sub.split(".")[-1], label) if sub else label))
+            self.picked[prop].setText(pmboxes.sw_name("%s of %s" % (sub.split(".")[-1], label) if sub else label))      # pick-450: SolidWorks' Face<1>
+            if prop == "Focus":
+                from . import camdof
+                camdof.picked_point(self, point)
+                return
             self._set_boxes(prop, point)
             self.changed(prop)
         except Exception as _fw_err:
@@ -526,6 +543,11 @@ class CameraPanel:
             self.obj.Position, self.obj.Target, self.obj.FieldOfView = p, t, f
             self.obj.Perspective, self.obj.Roll = persp, r
             self.obj.Floating, self.obj.LockPosition = floating, lock
+            try:
+                from . import camdof
+                camdof.restore(self.obj, self.dof_start)
+            except Exception as _fw_err:
+                _fw_log("cameras.py:dofback", _fw_err)
             doc.recompute()
         self._close()
         return True
@@ -536,7 +558,7 @@ _OBSERVERS = []
 
 
 def _numeric():
-    ""
+    """Show numeric controls: off at first, as in SolidWorks; then as last left."""
     from .viewextras import PARAMS
     return App.ParamGet(PARAMS).GetBool("CameraNumericControls", False)
 
@@ -566,9 +588,19 @@ def _same(a, b):
     return a is not None and b is not None and len(a) == len(b) and all(abs(x - y) < 1e-4 * max(1.0, abs(x)) for x, y in zip(a, b))
 
 
-def _follow(view):
-    ""
+def _view_open(view, doc_name):
+    """The 3D window is still one of its document's windows (closing a window leaves the Python view behind)."""
+    try:
+        gdoc = Gui.getDocument(doc_name)
+        views = gdoc.mdiViewsOfType("Gui::View3DInventor") if gdoc is not None else []
+    except Exception:
+        return False
+    return any(v is view or v == view for v in views)
 
+
+def _follow(view):
+    """In Camera View, the camera follows the view as it turns, moves or zooms (SolidWorks), unless
+    Lock camera position is on and its PropertyManager is not open: then the view goes back."""
     from pivy import coin
     key = id(view)
     entry = _looking.get(key)
@@ -576,7 +608,13 @@ def _follow(view):
         return
     doc_name, cam_name, last = entry
     doc = App.listDocuments().get(doc_name)
-    obj = doc.getObject(cam_name) if doc is not None else None
+    if doc is None or not _view_open(view, doc_name):
+        # crash hunt 12-10: the part (or this window) closed. Reading the closed window's camera crashed FreeCAD
+        # (segfault in getCameraNode) once a new part reused its memory, so stop before touching the view.
+        _looking.pop(key, None)
+        _saved.pop(key, None)
+        return
+    obj = doc.getObject(cam_name)
     try:
         now = _view_state(view)
     except Exception:
@@ -684,7 +722,7 @@ class _Add:
             doc.abortTransaction()
             raise
         try:
-            edit_camera(obj, new=True)
+            edit_camera(obj, new=True)        # SolidWorks opens the Camera PropertyManager on the new camera
         except Exception as error:
             doc.commitTransaction()
             App.Console.PrintWarning("FreeCAD: Camera PropertyManager: %s\n" % error)

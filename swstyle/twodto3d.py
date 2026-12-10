@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Tools > Sketch Tools > 2D to 3D, for a 2D sketch.
 
-
-
-
-
-
-
-
-
-
+Draw the views of a part in one sketch (front, and a top view above it, a right view to its right,
+and so on, third angle as SolidWorks' default), pick the entities of one view and click its 2D to 3D
+command: the view turns into its place round the front view. A FreeCAD sketch is flat, so each
+turned view becomes its own sketch ("<sketch> Top" ...), attached to the first sketch, the entities
+moved out of it. Auxiliary: pick the view's entities and, last, the line it folds about (the line
+stays). Front on a turned view puts its entities back in the first sketch where they were drawn.
+Extrude... and Cut...: the picked closed entities (all of the sketch when none is picked) are
+extruded or cut as Extruded Boss/Base and Extruded Cut do.
+"""
 
 _FW_SEEN = set()
 
@@ -276,7 +276,7 @@ class _Command:
 
     def IsActive(self):
         if _sketch3d() is not None:
-
+            # SolidWorks in a 3D sketch: the views greyed, Extrude... and Cut... live
             return self.view in ("Extrude", "Cut")
         sketch = _sketch()
         if sketch is None:

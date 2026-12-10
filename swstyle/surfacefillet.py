@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Fillet on surface bodies (the Fillet button of the Surfaces tab).
 
-
-
-
-
-
-
-
-
+Fillet Type, as in SolidWorks for surfaces:
+- Constant Size: rounds edges between faces of a surface body;
+- Face Fillet: rounds between two surfaces. Surfaces that share an edge are rounded along it.
+  Surfaces that cross are first cut where they cross; of each, the bigger piece is kept, or the
+  other one with Reverse, as SolidWorks' arrows pick the side. The two then become one rounded
+  surface body.
+The picked surface bodies are hidden, as SolidWorks takes them into the fillet.
+"""
 
 _FW_SEEN = set()
 
@@ -400,7 +400,7 @@ class Panel:
                 flip.toggled.connect(self._changed)
                 ilay.addWidget(flip)
                 self.reverse[key] = flip
-
+        # SolidWorks' Fillet PM keeps the radius in its own Fillet Parameters box, under Items To Fillet
         params = QtWidgets.QWidget()
         params.setWindowTitle("Fillet Parameters")
         play = QtWidgets.QVBoxLayout(params)
@@ -542,7 +542,7 @@ class Panel:
         self._show()
 
     def _drop(self, key, row):
-        ""
+        """Delete in a box: that edge (or the face set) goes out, as in SolidWorks."""
         if self.busy or row < 0:
             return
         self._begin()
@@ -678,13 +678,13 @@ class Command:
             from . import surfacefilletpm
             if surfacefilletpm.enabled() and not faces and (edges or not _solid_model()):
                 # surface edges picked, or a part of surfaces only: the Fillet PropertyManager itself,
-
+                # building on the surface (SolidWorks: one Fillet for solids and surfaces)
                 surfacefilletpm.open_new(edges=edges)
                 return
         except Exception as _fw_err:
             _fw_log("surfacefillet.py:full-pm", _fw_err)
         if not edges and not faces and _solid_model():
-
+            # SolidWorks' Surfaces tab Fillet is the same Fillet PropertyManager as on Features (Manual /
             # FilletXpert, the four Fillet Types, Items To Fillet...; look audit AA3): with no surface
             # picked in a part that has a solid, that page opens. Surface edges or faces picked (or a
             # part of surfaces only) open the surface fillet, which rounds surface bodies.

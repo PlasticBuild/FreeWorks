@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' value fields in the PropertyManager, on every page.
 
+- The wheel, the arrows and the Up/Down keys step by the System Options increment (optionsextras);
+  with Ctrl the step is ten times that (Qt already does it), with Alt a tenth of it (SolidWorks'
+  "Alt divides the increment by 10"): this module adds the Alt case.
+- Units and arithmetic typed into a field: FreeCAD's quantity boxes already take "10in", "10 in",
+  "10+5" and "2*5mm+1in"; FreeWorks' own pages use plain QDoubleSpinBox fields, which refused
+  them. Here every plain field takes the same text (evaluated as a FreeCAD quantity in the
+  field's unit) on Enter or when the focus leaves.
+- "=" at the start of a field starts an equation, as in SolidWorks: the field keeps the text and
+  a list drops down with the part's Global Variables (Tools > Equations), the functions and the
+  constants; a click or Enter on an entry puts its "name" into the text; Enter on the field links
+  the value to the equation (a FreeCAD expression on the property) and the field shows the result
+  with "Σ" in front, as SolidWorks shows a dimension driven by an equation. FreeCAD's own formula
+  dialog no longer opens for "=".
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+install(view) is idempotent; propertymanager runs it on every refresh of the panel.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -105,8 +105,8 @@ def _factor(box):
 
 
 def _terms(box, text):
-    ""
-
+    """A sum typed in a box shown in the part's unit: its bare terms in that unit ("10+5mm" in an inch part is
+    10 in + 5 mm, as SolidWorks reads it); else the text as typed."""
     if _factor(box) == 1.0 or box.property("fw_length_power") != 1:
         return text
     try:
@@ -201,7 +201,7 @@ def _num(v):
 
 
 def _range_text(box, value):
-    ""
+    """SolidWorks' tooltip for a number outside the field's range (pkg126), else None."""
     try:
         low, high = float(box.minimum()), float(box.maximum())
     except Exception:
@@ -243,8 +243,8 @@ def _edited_object():
 
 
 def binding(box):
-    ""
-
+    """(object, property) the field drives: FreeCAD's panels by field name, FreeWorks' pages
+    (simplefeature) by their field table; None when unknown."""
     name = box.objectName()
     dialog = Gui.Control.activeDialog()
     panel = dialog if dialog else None
@@ -296,14 +296,14 @@ PENDING_VALUE = "sweqpendingvalue"
 
 
 def _names_something(text):
-    ""
-
+    """True when the equation names a variable or a dimension ("R1", "D1@Sketch1"): only then does
+    it link; "=10*2" is just its value, as in SolidWorks."""
     return '"' in text
 
 
 def _equation_value(box, text):
-    ""
-
+    """The value (in the box's own unit) of an equation typed in a field: Global Variables and
+    dimensions by their SolidWorks names, numbers in the part's unit."""
     if not _names_something(text):
         return value_for(box, text)
     doc = App.ActiveDocument
@@ -353,8 +353,8 @@ def pending(box):
 
 
 def link_pending(box, obj, prop):
-    ""
-
+    """On OK: the page's feature gets the typed equation on prop (it follows the variable, Σ).
+    A value typed over a linked field takes the link off, as SolidWorks does."""
     text = pending(box)
     if text:
         expr = equations.to_freecad(obj.Document, text, target=(obj, prop))
@@ -372,7 +372,7 @@ def link_pending(box, obj, prop):
 
 
 def show_pending_of(box, obj, prop):
-    ""
+    """An edited feature's equation on prop comes back in the field (Σ, tooltip), as SolidWorks shows it."""
     for path, expr in (obj.ExpressionEngine or []):
         if path.lstrip(".") == prop:
             try:
@@ -386,7 +386,7 @@ def show_pending_of(box, obj, prop):
 
 
 def equation_of(box):
-    ""
+    """The SolidWorks equation a field's property carries, or ""."""
     bound = binding(box)
     if bound is None:
         return ""
@@ -461,7 +461,7 @@ class _Choices(QtWidgets.QListWidget):
         self.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.itemClicked.connect(lambda item: field.pick(item))
-        self.setMouseTracking(True)
+        self.setMouseTracking(True)         # hovering the Units row opens its sub-list (SolidWorks)
         self.itemEntered.connect(lambda item: field.pick(item) if item.data(Qt.UserRole) == "\x01" else None)
         # the list lives on the main window: it goes with its field, or it stayed up over the next
         # page after OK closed this one with a number still being typed (and ate the next click)
@@ -574,7 +574,7 @@ class Field(QtCore.QObject):
         if not _out_of_range(self.box, value):
             pmmessage.valid(self.box)
 
-
+    # ---- while a number is typed: unit suggestions and the check mark (SolidWorks 2026)
     def _kind(self):
         unit = "mm" if self.quantity else _unit(self.box)
         if self.quantity:
@@ -617,7 +617,7 @@ class Field(QtCore.QObject):
         if self.popup is None:
             self.popup = _Choices(self)
         self.popup.clear()
-
+        # SolidWorks (SW read 18): one row, "Units >", whose sub-list appends the unit; no ready-made "30mm, 30in" rows
         more = QtWidgets.QListWidgetItem("Units  \u25b8")
         more.setData(Qt.UserRole, "\x01")
         self.popup.addItem(more)
@@ -649,7 +649,7 @@ class Field(QtCore.QObject):
         self._menu = menu
         popup = self.popup
         if popup is not None and _alive(popup) and popup.isVisible() and popup.count():
-
+            # the sub-list opens to the right of the Units row, which stays up (SolidWorks)
             rect = popup.visualItemRect(popup.item(popup.count() - 1))
             popup.setCurrentRow(popup.count() - 1)
             menu.popup(popup.viewport().mapToGlobal(QtCore.QPoint(rect.right() + 2, rect.top())))
@@ -815,7 +815,7 @@ class Field(QtCore.QObject):
         self.popup.setCurrentRow(rows[max(0, min(len(rows) - 1, i))])
 
     def _link(self, tab=False):
-        ""
+        """Enter (or Tab) on "=...": the equation is linked; Tab then moves on as in SolidWorks."""
         text = self.edit.text().strip()
         if text.startswith(MARK.strip()):
             text = text[1:].strip()
@@ -824,7 +824,7 @@ class Field(QtCore.QObject):
             return False
         if binding(self.box) is None:
             # a field with no property behind it yet (the page makes its feature on OK): the equation's
-
+            # value is taken, as SolidWorks takes "=10*2" in any PM field; one that names a Global
             # Variable ("R1") is kept for the page, which links its feature to it on OK (Σ)
             try:
                 value = _equation_value(self.box, text[1:])
@@ -856,7 +856,7 @@ class Field(QtCore.QObject):
         return not tab
 
     def show_result(self, value):
-        ""
+        """The field shows the equation's result with Σ in front (SolidWorks' linked dimension)."""
         _set_value(self.box, value)
         if self.edit is not None:
             self.edit.setText(MARK + self.edit.text())
@@ -937,12 +937,12 @@ class Field(QtCore.QObject):
                         self.hide_list()
                         return True
                 if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_Escape):
-                    self.done_typing()
+                    self.done_typing()      # SolidWorks: the list and the check mark go on Enter
                 if key in (Qt.Key_Return, Qt.Key_Enter) and not self.quantity and self._take_text():
                     self.box.editingFinished.emit()
                     return True
                 if key in (Qt.Key_Tab, Qt.Key_Backtab) and not self.quantity and self._take_text():
-                    self.box.editingFinished.emit()
+                    self.box.editingFinished.emit()     # SolidWorks: Tab takes "0.5in" too
                     return False                        # and the focus goes on
         if kind == QtCore.QEvent.FocusOut and watched is self.box and not self.quantity and not self.shown() \
                 and not self.equation:
@@ -969,8 +969,8 @@ _reverse = {}
 
 
 def reverse_icon():
-    ""
-
+    """SolidWorks' Reverse Direction button picture: the icon pack's when it has one, else two
+    arrows drawn here (one up, one down) in the look's blue."""
     icon = _reverse.get("icon")
     if icon is not None:
         return icon
@@ -1006,7 +1006,7 @@ def install(view):
             continue
         box.setProperty(DONE, True)
         if isinstance(box, QtWidgets.QSpinBox):
-            _watch_count(box)
+            _watch_count(box)           # whole numbers: only SolidWorks' range message (pkg126)
             continue
         Field(box)
 

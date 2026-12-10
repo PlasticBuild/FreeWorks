@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
-
-
-
+"""SolidWorks' Sketch Picture in a 2D sketch (Tools > Sketch Tools > Sketch Picture): pick an image
+file and it lies on the sketch plane with its lower left corner at the sketch origin, and the Sketch
+Picture PropertyManager opens: Properties (Origin X / Y, Angle, Width, Height, Lock aspect ratio,
+Flip horizontal, Flip vertical, Enable scale tool: click two points of the picture and type how far
+apart they are) and Transparency (None, From file, Full image with a slider, User defined: a picked
+colour made see-through within a matching tolerance). The PM's Autotrace button goes on to
+SolidWorks' Autotrace page, which traces the outlines of a colour of the picture into sketch lines.
+The picture is a FreeCAD image plane kept with the sketch; with it picked, Sketch Picture opens its
+page again. Outside a sketch the command runs FreeCAD's Load Image."""
 
 _FW_SEEN = set()
 
@@ -34,7 +34,7 @@ from .widgets import alive
 COMMAND = "SWStyle_SketchPicture"
 NATIVE = "Std_ViewLoadImage"
 FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.svg)"
-DPI = 96.0
+DPI = 96.0       # an image's pixels as SolidWorks sizes a sketch picture: at the screen's 96 per inch
 
 
 def default_size(path):
@@ -82,8 +82,8 @@ def source_file(picture):
 
 
 def _keep_source(picture):
-    ""
-
+    """A copy of the picture's own file in FreeWorks' picture folder, kept as SWSource (the
+    document keeps only the file it shows, and drops it when another is shown)."""
     src = getattr(picture, "SWSource", "")
     if src and os.path.isfile(src):
         return src
@@ -113,9 +113,9 @@ def colour_distance(a, b):
 
 
 def keyed_image(path, colour, tolerance, transparency, flatten=False):
-    ""
-
-
+    """A copy of the image file at path with colour (r, g, b), and those within tolerance (0-100) of
+    it, see-through by transparency (0-100); flatten drops the file's own transparency (SolidWorks'
+    None). Returns the copy's path."""
     img = QtGui.QImage(path).convertToFormat(QtGui.QImage.Format_ARGB32)
     alpha = int(round(255 * (1.0 - transparency / 100.0)))
     for y in range(img.height()):
@@ -132,9 +132,9 @@ def keyed_image(path, colour, tolerance, transparency, flatten=False):
 
 
 def set_transparency(picture, mode, value=0, colour=None, tolerance=10.0):
-    ""
-
-
+    """SolidWorks' Transparency: None (the file's own transparency dropped), From file (as the file
+    has it), Full image (value 0-100 for the whole picture) or User defined (colour within tolerance
+    see-through by value)."""
     src = _keep_source(picture)
     if "SWTransparencyMode" not in picture.PropertiesList:
         picture.addProperty("App::PropertyString", "SWTransparencyMode", "Sketch Picture", "Transparency")
@@ -211,8 +211,8 @@ def inside_polygon(x, y, poly):
 
 
 def colour_mask(img, colour, tolerance, box=None, polygon=None):
-    ""
-
+    """{(x, y)} of the pixels within tolerance of colour (and inside box (x0, y0, x1, y1), and the polygon:
+    SolidWorks' Select Polygon)."""
     if polygon:
         box = (min(p[0] for p in polygon), min(p[1] for p in polygon),
                max(p[0] for p in polygon), max(p[1] for p in polygon))
@@ -355,8 +355,8 @@ def add_loops(sketch, loops):
 
 
 def hidden_link(picture, sketch=None):
-    ""
-
+    """The picture's link to its sketch, hidden (App::PropertyLinkHidden): with a plain link,
+    deleting the sketch asked about the picture "that might break" (SolidWorks deletes both)."""
     sketch = sketch if sketch is not None else getattr(picture, "SWSketch", None)
     if "SWSketch" in picture.PropertiesList and picture.getTypeIdOfProperty("SWSketch") != "App::PropertyLinkHidden":
         picture.removeProperty("SWSketch")
@@ -390,8 +390,8 @@ def to_local(x0, y0, angle_deg, p):
 
 
 def hit(state, p, tol):
-    ""
-
+    """What a press at sketch point p grabs, as SolidWorks' sketch picture handles: a corner or side
+    handle (hx, hy) resizes, the picture itself moves, None when p misses it. state = X, Y, Angle, W, H."""
     x0, y0, ang, w, h = state
     x, y = to_local(x0, y0, ang, p)
     best = None
@@ -459,7 +459,7 @@ class SketchPicturePage(sketchtoolpm.ToolPage):
             form.addRow(label, b)
             self.fields[key] = b
         g.content.addLayout(form)
-        self.scale_tool = QtWidgets.QCheckBox("Enable scale tool", g.body)
+        self.scale_tool = QtWidgets.QCheckBox("Enable scale tool", g.body)     # SolidWorks' order: scale tool,
         self.scale_tool.setObjectName("SWSketchPictureScaleTool")              # lock aspect ratio, then the flips
         self.scale_tool.setToolTip("Click two points of the picture, then type how far apart they really are")
         self.scale_tool.toggled.connect(self._scale_mode)
@@ -586,8 +586,8 @@ class SketchPicturePage(sketchtoolpm.ToolPage):
 
     # ---------------------------------------------------------------- scale tool
     def _watch_view(self):
-        ""
-
+        """Watches the 3D view while the page is open: drags move and resize the picture (SolidWorks'
+        handles), and with Enable scale tool on, clicks pick the two points."""
         from . import sketchtoolpm as STP
         if self.view is not None:
             return
@@ -767,12 +767,12 @@ Qt = QtCore.Qt
 
 
 class AutotracePage(sketchtoolpm.ToolPage):
-    ""
-
-
-
-
-
+    """SolidWorks' Autotrace PropertyManager (the Sketch Picture PM's Next): Selection Tools (Select
+    Color: click the picture to pick the colour to trace; Select Rectangle: two clicks bound the
+    area traced), Trace Settings (Color tolerance, Begin Trace, Apply, Clear) and Adjustments
+    (Identification tolerance, Gap tolerance: smallest area traced). Begin Trace draws the
+    outlines as sketch lines to look at; Apply keeps them and lets another colour be traced; Clear
+    takes back the lines not applied; the check keeps them, the cross takes back all the page did."""
     TITLE = "Autotrace"
     PIXMAP = "Std_ViewLoadImage"
     TRANSACTION = "Autotrace"
@@ -796,7 +796,7 @@ class AutotracePage(sketchtoolpm.ToolPage):
         self.pick_poly.setObjectName("SWAutotraceSelectPolygon")
         self.pick_poly.setToolTip("Click the corners of the area; click the first corner again to close it")
         self.pick_colour.setChecked(True)
-        g.content.addWidget(self.pick_rect)
+        g.content.addWidget(self.pick_rect)        # SolidWorks' order: Rectangle, Polygon, Color
         g.content.addWidget(self.pick_poly)
         g.content.addWidget(self.pick_colour)
         self.polygon = None
@@ -1021,7 +1021,7 @@ class SketchPictureCommand:
         if contextbar.sketch_in_edit() is not None:
             return True
         if App.ActiveDocument is None:
-            return False
+            return False                # SolidWorks greys it with no document open
         try:
             return bool(Gui.Command.get(NATIVE).isActive())
         except Exception:
@@ -1064,9 +1064,9 @@ _HAS_PICTURES = {}        # document name -> it has (or had) an Image::ImagePlan
 
 
 class _FollowSketch:
-    ""
-
-
+    """SolidWorks: a sketch picture is part of its sketch. It moves when the sketch (or what holds
+    it) moves, hides and shows with it, and goes when the sketch is deleted. An App document
+    observer (never a Gui one with slotChangedObject: that breaks FEM meshing)."""
 
     def __init__(self):
         self.busy = False

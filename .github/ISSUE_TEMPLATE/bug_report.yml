@@ -1,0 +1,51 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: input
+    id: freecad
+    attributes:
+      label: FreeCAD version
+      description: Help > About > Copy to clipboard, or just the version number.
+      placeholder: "26.3.0"
+    validations:
+      required: true
+  - type: input
+    id: addon
+    attributes:
+      label: FreeWorks version
+      placeholder: "0.5.0-rc1"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and graphics card
+      placeholder: "Windows 11, NVIDIA RTX 3060"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead
+      description: Screenshots help. You can paste or drag images here.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Report view lines
+      description: View > Panels > Report view; switch on Log messages, repeat the step, and paste lines with errors or starting with "FreeWorks". This box is formatted as code automatically.
+      render: text

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""Search Commands: the names the audit (item 291) found no command for. Each is a small command with that name that runs the
+FreeWorks command that does the job (a rough match where FreeCAD has no exact one), active when the target is, in the same
+place in the index as any other command. Greyed with a hint where nothing in FreeCAD does it (Flow Simulation)."""
 
 _FW_SEEN = set()
 

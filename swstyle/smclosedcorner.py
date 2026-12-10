@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Closed Corner (Sheet Metal tab > Corners).
 
+Pick the end face of a flange at an open corner: the flange it runs into is found (Faces to Match)
+and both are extended or trimmed to close the corner, as in SolidWorks:
+- Corner type: Butt (each flange stops a gap short of the other's inside face, the outside corner
+  stays open, as SolidWorks 2024 does), Overlap (the picked flange runs over the other's end),
+  Underlap (the other flange runs over the picked flange's end).
+- Gap distance between the two flanges; Overlap/underlap ratio: how far across the other flange's
+  thickness the covering flange runs (1 = all the way).
+- Open bend region: only the flat walls close, the bend ends stay open. On by default (SolidWorks has
+  it off): with the bend ends closed too, the two bends' corner pieces overlap in the flat, so Flatten
+  and Unfold cannot lay the part flat.
+- Coplanar faces: faces in the plane of a picked face that touch it are extended with it.
+- Narrow corner (with Open bend region off): the bend ends close up to the gap distance. Off, the gap
+  between the bend ends is wider by the inside bend radius, as large radii need.
+- Auto propagation: the faces to match are found from the faces to extend; off, pick them yourself.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The geometry is FreeWorks' own (the SheetMetal add-on has no closed corner): each flange end is swept
+along the flange to a limit plane, and the material past the limit plane is cut away.
+"""
 
 _FW_SEEN = set()
 
@@ -314,10 +314,10 @@ class SWClosedCorner:
 
 
 def _on_part(shape, source, p):
-    ""
-
-
-
+    """The face of shape (the trimmed shape the corner is built on) in the plane of source's face holding p
+    and nearest p. The picks follow the part's own faces through an edit before the corner (a longer base
+    flange moves the far flanges), and a point kept on a flange's end face can then sit where the trimmed
+    shape has no material (beside a side bend): its face there is still the one picked, as in SolidWorks."""
     if source is None:
         return None
     on = next((f for f in source.Faces if _plane(f) and f.isInside(p, 1e-5, True)), None)
@@ -536,7 +536,7 @@ class Panel:
         else:
             for n in self.obj.FacesToMatch:
                 self.match.addItem(n)
-
+        # SolidWorks shows Faces to match (and its label) with Auto propagation on too, filled with the faces it
         # found (PM thread pkg349b; drawings-land281 had hidden the label with the box)
 
     # ---------------------------------------------------------------- picks

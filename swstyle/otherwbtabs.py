@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Workbenches added from the Addon Manager (SubD, Fasteners, ...) as CommandManager tabs (owbtabs-1122).
 
-
-
-
-
-
-
-
-
+SolidWorks shows a third-party add-in as a CommandManager tab of its own, turned on and off in Tools > Add-Ins.
+Here every installed workbench that the add-on has no tab or Add-Ins button for gets that: a tab named like the
+workbench, with an "All <name> Tools" button first (a menu of every command, by toolbar) and then one button per
+command of its toolbars. The FreeWorks look stays: no workbench switch is shown. The workbench's commands are made
+the first time its tab is shown (FreeCAD only makes them when the workbench starts: a quick start and back, as the
+other add-in tabs do); the toolbar list is kept, so the buttons are there from the next start on. Tools > Add-Ins >
+Other Add-ins > Active takes the tab away or brings it back.
+"""
 
 _FW_SEEN = set()
 
@@ -215,8 +215,8 @@ def off_titles():
 
 
 def rescan():
-    ""
-
+    """Tabs for workbenches that registered after the add-on started: FreeCAD loads Mod folders in name order, so
+    one named after "FreeWorks" (SubD...) is not in the list yet when install() first looks. True when a tab came."""
     added = False
     for wb, title in others().items():
         if wb in _TABS:

@@ -501,6 +501,8 @@ class _Observer:
 def after_load(name, fn, tries=200):
     """fn(doc) once the document name has finished loading (FreeCAD 1.1 gives Python observers
     no slotFinishRestoreDocument). Used by the observers that need the loaded file."""
+    if not App.GuiUp:
+        return
     from PySide import QtCore
 
     def go(left=tries):

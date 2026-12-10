@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Chamfer in a weldment: chamfers the edges of structural members, as SolidWorks does.
 
-
-
-
-
-
-
+The members are separate bodies, not features of a PartDesign Body, so FreeCAD's Chamfer cannot
+reach their edges. Chamfer1 here is a weldment chain feature (like Trim/Extend and Cut-Extrude):
+each picked edge is kept as its member and a point on it, found again when the members rebuild.
+Chamfer Type Angle Distance (SolidWorks' default: a distance and 45 degrees) or Distance Distance (Equal
+distance, or two), with Flip direction.
+"""
 
 _FW_SEEN = set()
 
@@ -148,7 +148,7 @@ class ChamferBody:
         try:
             obj.Shape = shape.makeChamfer(d1, edges) if abs(d2 - d1) < 1e-9 else shape.makeChamfer(d1, d2, edges)
         except Exception as error:
-
+            # SolidWorks keeps the body and flags the feature: the member stays as it was
             obj.Failed = True
             obj.Shape = shape.copy()
             App.Console.PrintWarning("%s: %s\n" % (ch.Label, error))
@@ -278,7 +278,7 @@ class Panel:
             obj.Document.openTransaction(TITLE)
         self.form = QtWidgets.QWidget()
         self.form.setWindowTitle(TITLE)
-        self.form.setProperty("swstyle_pm_title", TITLE if new else obj.Label)
+        self.form.setProperty("swstyle_pm_title", TITLE if new else obj.Label)     # SolidWorks: "Chamfer" new, its name when edited
         self.form.setProperty("swstyle_pm_icon", "FEATURES_CHAMFER")
         lay = QtWidgets.QVBoxLayout(self.form)
         box = QtWidgets.QGroupBox("Items To Chamfer", self.form)
@@ -426,7 +426,7 @@ class Panel:
         doc.abortTransaction()
         # The abort put the members back as they were. Rebuilding them anyway (wemember.refresh)
         # removed and remade the trim objects outside any step, which FreeCAD kept as a separate
-
+        # "Delete" Undo step after Cancel (PM undo sweep, weldments). SolidWorks: Cancel leaves no
         # Undo step. Rebuild only when the abort left something to recompute.
         stale = []
         for o in doc.Objects:

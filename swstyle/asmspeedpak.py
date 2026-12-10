@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' SpeedPak and graphics components in an assembly.
 
+Add SpeedPak (a component's right-click menu) opens SolidWorks' SpeedPak PropertyManager: Faces to
+include, Bodies to include and the Quick include slider. The component is then shown from one light
+copy of its part or subassembly, a single body instead of the whole feature tree (the "SpeedPak").
+With nothing included every face stays pickable, so its mates hold; with faces or bodies included,
+only those can be picked and mated, the rest is graphics only, as in SolidWorks. The part or
+subassembly file is not changed. Remove SpeedPak gives the component its own part back.
 
+Update SpeedPak (the Assembly tab): every SpeedPak in the assembly is made again from its part,
+for parts changed since (SolidWorks' out of date SpeedPaks).
 
+Display Graphics Components (the Assembly tab, a check): shows or hides the graphics-only
+components: SpeedPak components and mesh components (STL, OBJ...).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+As SolidWorks also:
+- Mass properties of a SpeedPak component are its part's (the SpeedPak keeps them), and bills of
+  materials list the part itself (one row with its other instances), not "SpeedPak".
+- View > Display > Display SpeedPak Graphics Circle (Alt+S): a circle round the pointer in the
+  graphics area; while it is on, every face of a SpeedPak can be picked and mated, and faces
+  mated that way are kept in the SpeedPak (added to its Faces to include) when it goes off."""
 
 _FW_SEEN = set()
 
@@ -43,10 +43,10 @@ SP_PROP = "FwSpeedPakOf"          # the SpeedPak's own part (or subassembly)
 STAMP_PROP = "FwSpeedPakStamp"    # what the part looked like when the SpeedPak was made
 FACES_PROP = "FwSpeedPakFaces"    # Faces to include (indexes into the part's faces)
 BODIES_PROP = "FwSpeedPakBodies"  # Bodies to include (indexes into the part's solids)
-EXFACES_PROP = "FwSpeedPakExcludeFaces"
-EXBODIES_PROP = "FwSpeedPakExcludeBodies"
+EXFACES_PROP = "FwSpeedPakExcludeFaces"     # SolidWorks 2025: Faces to exclude
+EXBODIES_PROP = "FwSpeedPakExcludeBodies"   # SolidWorks 2025: Bodies to exclude
 GRAPHICS_PROP = "FwSpeedPakGraphics"   # the whole look, drawn but not pickable, when some are included
-NO_GHOST_PROP = "FwSpeedPakNoGhost"
+NO_GHOST_PROP = "FwSpeedPakNoGhost"     # SolidWorks' Remove ghost: the graphics-only rest not drawn
 HIDDEN_PROP = "FwGraphicsHidden"  # a graphics component hidden by Display Graphics Components
 STATE = {"display": True}
 
@@ -107,8 +107,8 @@ def excluded_faces(graphics, ex_faces=(), ex_bodies=()):
 
 
 def included_shape(target, graphics, faces=(), bodies=(), ex_faces=(), ex_bodies=()):
-    ""
-
+    """What can be picked on the SpeedPak: every face (nothing included), else the included faces
+    and bodies only; excluded faces and bodies (SolidWorks 2025) are never pickable."""
     import Part
     faces, bodies = list(faces or ()), list(bodies or ())
     ex_faces, ex_bodies = list(ex_faces or ()), list(ex_bodies or ())
@@ -317,7 +317,7 @@ def included(sp):
 
 
 def _graphics_node(shape):
-    ""
+    """The shape drawn, but never picked (SolidWorks' graphics-only SpeedPak geometry)."""
     from pivy import coin
     sep = coin.SoSeparator()
     style = coin.SoPickStyle()
@@ -357,7 +357,7 @@ class ViewProviderSpeedPak:
             return
         if self.node is not None:
             try:
-                root.removeChild(self.node)
+                from . import scenedetach; scenedetach.detach_later(root, self.node)
             except Exception as _fw_err:
                 _fw_log("asmspeedpak.py:350", _fw_err)
             self.node = None
@@ -394,7 +394,7 @@ except Exception:   # pragma: no cover
 
 
 class SpeedPakPanel:
-    ""
+    """SolidWorks' SpeedPak PM: Include (Faces to include, Bodies to include, Quick include)."""
 
     def __init__(self, comp):
         from . import asmpm
@@ -429,7 +429,7 @@ class SpeedPakPanel:
                                 "Include nothing to keep every face.")
         note.setWordWrap(True)
         lay.addWidget(note)
-
+        # SolidWorks 2025: Exclude, with the included / excluded marks in the graphics area
         exbox, exlay = asmpm._box("Exclude", "SpeedPakExclude")
         exbox.setObjectName("FW_SpeedPakExclude")
         self.exclude_mode = QtWidgets.QCheckBox("Pick to exclude")
@@ -456,7 +456,7 @@ class SpeedPakPanel:
                                   "are graphics only.")
         exnote.setWordWrap(True)
         exlay.addWidget(exnote)
-
+        # SolidWorks' Options: Remove ghost (the rest of the part, graphics only, is not drawn).
         # Shown once something is included: with nothing included there is no ghost
         obox, olay = asmpm._box("Options", "SpeedPakOptions")
         obox.setObjectName("FW_SpeedPakOptions")
@@ -643,7 +643,7 @@ def clear_marks(marks):
     if not marks:
         return
     try:
-        marks[0].removeChild(marks[1])
+        from . import scenedetach; scenedetach.detach_later(marks[0], marks[1])
     except Exception as _fw_err:
         _fw_log("asmspeedpak.py:623", _fw_err)
 

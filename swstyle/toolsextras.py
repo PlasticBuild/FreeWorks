@@ -1,20 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Entries of SolidWorks' Tools menu that FreeWorks had nothing behind:
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Sketch Settings > Automatic Solve: off, a sketch's 3D result waits for Rebuild (FreeCAD's
+  Sketcher "auto update" switch, the closest it has).
+- Find/Modify > Simplify: SolidWorks' Simplify utility. Finds the fillets, chamfers and holes or
+  cuts smaller than a size and suppresses the ones ticked (Unsuppress brings them back).
+- Format Painter: in a sketch, the picked dimension's display goes onto the next dimensions picked;
+  outside one, the Format Painter PropertyManager: Source (a 3D annotation, a face or a feature)
+  and Destination (the ones to paint, each painted as it is picked): an annotation's tolerance
+  and precision go onto other annotations, a face's or feature's appearance onto other faces,
+  features or bodies.
+- Macro > New..., Edit..., Stop: a new macro file opened in the editor, a macro file opened in
+  the editor, recording stopped.
+- Save/Restore Settings...: SolidWorks' Copy Settings Wizard. Saves every FreeCAD and FreeWorks
+  setting (options, toolbars, keys, menus) to a file, or reads them back from one.
+  settingsmacro-050: SolidWorks' Toolbar layout row has a choice under it, "All toolbars" or "Macro
+  toolbar only" ("Toolbar layout (All toolbars or Macro toolbar only)": SolidWorks blog, "Revisiting Your
+  SolidWorks Copy Settings", 2013). Macro toolbar only keeps the macro buttons made with New Macro Button
+  (Customize/MacroButtons) and the buttons added to the Macro toolbar (Customize/ToolbarExtra.Macro), and
+  leaves every other toolbar as it is, on Save, Restore and Reset alike. Off by default:
+  Mod/FreeWorks/SettingsMacroToolbarOnly (bool; the next time the wizard opens).
+"""
 
 _FW_SEEN = set()
 
@@ -53,7 +59,7 @@ class AutomaticSolve:
                 "ToolTip": "On: the part follows each change in the sketch at once. Off: it waits for Rebuild."}
 
     def IsActive(self):
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
     def Activated(self, checked=None):
         on = (not automatic_solve()) if checked is None else bool(checked)
@@ -169,7 +175,7 @@ class SimplifyDialog(QtWidgets.QDialog):
         self.find()
 
     def _default(self):
-        ""
+        """SolidWorks starts at a small share of the part's size."""
         try:
             sizes = [o.Shape.BoundBox.DiagonalLength for o in self.doc.Objects
                      if o.TypeId == "PartDesign::Body" and not o.Shape.isNull()]
@@ -209,7 +215,7 @@ class Simplify:
         return doc is not None and any(o.TypeId == "PartDesign::Body" for o in doc.Objects)
 
     def Activated(self):
-        try:
+        try:        # one Simplify for parts and assemblies, as SolidWorks: the factor window (simplify.py)
             from . import simplify
             simplify.open_simplify(App.ActiveDocument)
         except Exception:
@@ -354,7 +360,7 @@ def paint(src, dst):
 
 
 class FormatPainterPM:
-    ""
+    """SolidWorks' Format Painter PropertyManager: Source, Destination (painted as picked)."""
 
     def __init__(self, doc):
         self.doc = doc
@@ -506,8 +512,8 @@ class MacroEdit:
 
 
 class MacroRun:
-    ""
-
+    """SolidWorks' Tools > Macro > Run: a file box (Run Macro) and the macro runs (extapps91). FreeCAD's own macro
+    list stays under Macro > Macros."""
 
     def GetResources(self):
         return {"MenuText": "Run...", "ToolTip": "Runs a macro file."}
@@ -609,9 +615,9 @@ def _wrote_macro(since):
 
 # --------------------------------------------------------------------- Save/Restore Settings
 BASE = "User parameter:BaseApp"
-
+# SolidWorks' Copy Settings Wizard rows: what each one keeps, as (group path, entry name) -> bool
 CATEGORIES = ("System Options", "Toolbar layout", "Keyboard shortcuts", "Mouse gestures", "Menu customization")
-
+# (SolidWorks' Saved views row is not here: FreeWorks keeps named views in each document)
 _FW = ("Preferences", "Mod", "FreeWorks")
 
 
@@ -644,15 +650,40 @@ def _category(path, name):
     return None
 
 
-def _prune(root, keep):
-    """Drops the entries (and emptied groups) whose row is not in keep."""
+MACRO_SWITCH = "SettingsMacroToolbarOnly"
+MACRO_ENTRIES = ("MacroButtons", "ToolbarExtra.Macro")
+
+
+def macro_choice():
+    """settingsmacro-050: the wizard offers All toolbars / Macro toolbar only under Toolbar layout."""
+    try:
+        return App.ParamGet(PREFS + "/Mod/FreeWorks").GetBool(MACRO_SWITCH, False)
+    except Exception:
+        return False
+
+
+def _macro_toolbar(path, name):
+    """The Macro toolbar's own settings: the macro buttons and the buttons added to the Macro toolbar."""
+    return tuple(path)[:3] == ("Preferences", "Mod", "SolidWorksStyle") and name in MACRO_ENTRIES
+
+
+def _kept(path, name, keep, macro_only=False):
+    cat = _category(path, name)
+    if cat not in keep:
+        return False
+    return not (macro_only and cat == "Toolbar layout" and not _macro_toolbar(path, name))
+
+
+def _prune(root, keep, macro_only=False):
+    """Drops the entries (and emptied groups) whose row is not in keep (macro_only: of Toolbar layout only
+    the Macro toolbar's entries stay)."""
     def walk(group, path):
         for child in list(group):
             if child.tag == "FCParamGroup":
                 walk(child, path + [child.get("Name")])
-                if len(child) == 0 and _category(path + [child.get("Name")], "") not in keep:
+                if len(child) == 0 and (_category(path + [child.get("Name")], "") not in keep or macro_only):
                     group.remove(child)
-            elif _category(path, child.get("Name")) not in keep:
+            elif not _kept(path, child.get("Name"), keep, macro_only):
                 group.remove(child)
     for top in root.iter("FCParamGroup"):
         if top.get("Name") == "Root":
@@ -660,25 +691,25 @@ def _prune(root, keep):
             break
 
 
-def save_settings(path, keep=CATEGORIES):
+def save_settings(path, keep=CATEGORIES, macro_only=False):
     import tempfile
     import xml.etree.ElementTree as ET
     tmp = os.path.join(tempfile.mkdtemp(prefix="freeworks-settings-"), "all.FCParam")
     App.ParamGet(BASE).Export(tmp)
     tree = ET.parse(tmp)
-    _prune(tree.getroot(), set(keep))
+    _prune(tree.getroot(), set(keep), macro_only)
     tree.write(path, encoding="UTF-8", xml_declaration=True)
 
 
-def restore_settings(path, keep=CATEGORIES):
+def restore_settings(path, keep=CATEGORIES, macro_only=False):
     import xml.etree.ElementTree as ET
     tree = ET.parse(path)
     root = tree.getroot()
     if not any(g.get("Name") == "Root" for g in root.iter("FCParamGroup")):
         App.ParamGet(PREFS).Import(path)       # a file saved by the older box (Preferences only)
         return
-    _prune(root, set(keep))
-    _drop_missing(root, set(keep))
+    _prune(root, set(keep), macro_only)
+    _drop_missing(root, set(keep), macro_only)
     _apply(root)
 
 
@@ -699,7 +730,7 @@ def _entries(root):
     return out
 
 
-def _drop_missing(root, keep):
+def _drop_missing(root, keep, macro_only=False):
     """Restore puts the kept rows back as they were saved: an entry set since then that the file
     does not have (a setting changed away from its default) goes, so the default comes back."""
     import tempfile
@@ -707,7 +738,7 @@ def _drop_missing(root, keep):
     tmp = os.path.join(tempfile.mkdtemp(prefix="freeworks-settings-"), "now.FCParam")
     App.ParamGet(BASE).Export(tmp)
     now = ET.parse(tmp).getroot()
-    _prune(now, keep)
+    _prune(now, keep, macro_only)
     _remove(_entries(now) - _entries(root))
 
 
@@ -745,17 +776,17 @@ def _remove(entries):
                 _fw_log("toolsextras.py:657", _fw_err)
 
 
-def reset_settings(keep=CATEGORIES, backup=None):
-    ""
-
+def reset_settings(keep=CATEGORIES, backup=None, macro_only=False):
+    """SolidWorks' Reset Settings: the kept rows go back to their defaults (each setting is removed, so
+    its owner's default applies), after a backup file when one is given."""
     import tempfile
     import xml.etree.ElementTree as ET
     if backup:
-        save_settings(backup, keep)
+        save_settings(backup, keep, macro_only)
     tmp = os.path.join(tempfile.mkdtemp(prefix="freeworks-settings-"), "now.FCParam")
     App.ParamGet(BASE).Export(tmp)
     now = ET.parse(tmp).getroot()
-    _prune(now, set(keep))
+    _prune(now, set(keep), macro_only)
     _remove(_entries(now))
 
 
@@ -763,9 +794,9 @@ SETTINGS_FILTER = "Settings (*.FCParam)"
 
 
 class SettingsDialog(QtWidgets.QDialog):
-    ""
-
-
+    """SolidWorks' Copy Settings Wizard. Page 1: Save Settings, Restore Settings or Reset Settings.
+    Page 2: the file (or the backup), and the settings to copy (System options, Toolbar layout, Keyboard
+    shortcuts, Mouse gestures, Menu customization). < Back, Next >, Finish, Cancel, Help."""
 
     def __init__(self):
         super().__init__(_mw())
@@ -828,6 +859,8 @@ class SettingsDialog(QtWidgets.QDialog):
             c.setChecked(True)
             gl.addWidget(c)
             self.rows[name] = c
+            if name == "Toolbar layout" and macro_choice():
+                self._macro_rows(group, gl, c)
         sl.addWidget(group)
         self.note = QtWidgets.QLabel("", second)
         self.note.setObjectName("SWSettingsNote")
@@ -858,6 +891,30 @@ class SettingsDialog(QtWidgets.QDialog):
         cancel.clicked.connect(self.reject)
         helpb.clicked.connect(self._help)
         self.go(0)
+
+    def _macro_rows(self, group, gl, toolbar_box):
+        """settingsmacro-050: All toolbars / Macro toolbar only under Toolbar layout, shown while it is ticked."""
+        sub = QtWidgets.QWidget(group)
+        sub.setObjectName("SWSettingsToolbarScope")
+        h = QtWidgets.QVBoxLayout(sub)
+        h.setContentsMargins(22, 0, 0, 0)
+        h.setSpacing(0)
+        self.toolbar_all = QtWidgets.QRadioButton("All toolbars", sub)
+        self.toolbar_all.setObjectName("SWSettingsAllToolbars")
+        self.toolbar_macro = QtWidgets.QRadioButton("Macro toolbar only", sub)
+        self.toolbar_macro.setObjectName("SWSettingsMacroToolbarOnly")
+        self.toolbar_macro.setToolTip("Only the macro buttons and the Macro toolbar's buttons; the other toolbars "
+                                      "are left as they are")
+        self.toolbar_all.setChecked(True)
+        h.addWidget(self.toolbar_all)
+        h.addWidget(self.toolbar_macro)
+        gl.addWidget(sub)
+        toolbar_box.toggled.connect(sub.setVisible)       # no greyed rows: the choice shows with its row
+        sub.setVisible(toolbar_box.isChecked())
+
+    def macro_only(self):
+        box = getattr(self, "toolbar_macro", None)
+        return bool(box is not None and box.isChecked() and self.rows["Toolbar layout"].isChecked())
 
     def _path_row(self, on):
         """The file box and Browse show only while a file is wanted (extapps91: not greyed)."""
@@ -917,15 +974,16 @@ class SettingsDialog(QtWidgets.QDialog):
             self.note.setText("Pick at least one kind of setting.")
             return
         try:
+            macro = self.macro_only()
             if mode == "save":
-                save_settings(path, self.chosen())
+                save_settings(path, self.chosen(), macro)
             elif mode == "restore":
                 if not os.path.exists(path):
                     self.note.setText("There is no such file.")
                     return
                 if self.backup.isChecked():
-                    save_settings(self._backup_path(path), self.chosen())
-                restore_settings(path, self.chosen())
+                    save_settings(self._backup_path(path), self.chosen(), macro)
+                restore_settings(path, self.chosen(), macro)
                 QtWidgets.QMessageBox.information(self, "Copy Settings Wizard",
                                                   "The settings are restored. Restart FreeCAD to see all of them.")
             else:
@@ -933,7 +991,7 @@ class SettingsDialog(QtWidgets.QDialog):
                         self, "Copy Settings Wizard", "Set the ticked settings back to their defaults?",
                         QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
                     return
-                reset_settings(self.chosen(), path if self.backup.isChecked() and path else None)
+                reset_settings(self.chosen(), path if self.backup.isChecked() and path else None, macro)
                 QtWidgets.QMessageBox.information(self, "Copy Settings Wizard",
                                                   "The settings are reset. Restart FreeCAD to see all of them.")
         except Exception as error:
@@ -1160,7 +1218,7 @@ def set_addins(rows):
 
 
 class AddInsDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Add-Ins box: each add-in with Active and Start Up check boxes."""
 
     def __init__(self):
         super().__init__(_mw())
@@ -1226,7 +1284,7 @@ class AddIns:
         return True
 
     def Activated(self):
-
+        # SolidWorks' layout (addins.py: FreeWorks Add-ins / Other Add-ins, Last Load Time); this simpler
         # box stays only as the fallback
         try:
             from . import addins
@@ -1259,8 +1317,8 @@ def register():
 
 
 def _register_states():
-    ""
-
+    """Tick boxes for the menus' on/off entries whose commands have no checkable QAction (SolidWorks
+    shows them pressed when on): Automatic Solve, the View Settings switches, the pen settings."""
     from . import checkstate
     checkstate.register("SWStyle_AutomaticSolve", automatic_solve)
     try:

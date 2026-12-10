@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
-
+"""FreeCAD commands for the Python sketch tools, so toolbar buttons and the add-on's
+CommandManager can start them: FreeWorks_Line, FreeWorks_CornerRectangle, FreeWorks_CenterRectangle,
+FreeWorks_Circle, FreeWorks_PerimeterCircle, FreeWorks_CenterArc, FreeWorks_ThreePointArc,
+FreeWorks_TangentArc, FreeWorks_Spline, FreeWorks_StyleSpline, ... (the spline tools in
+splinecommands.py). Each is live whenever a document is open: with no sketch being edited it asks for a plane or face and opens one first (sketchfirst); running one ends the
+running FreeWorks tool first (toolbase.begin does). Call register() once from the add-on's
+InitGui; it is harmless to call twice."""
 
 _FW_SEEN = set()
 
@@ -56,7 +56,7 @@ COMMANDS = {
     "FreeWorks_SmartDimension": ("Smart Dimension", "Dimensions what you pick: a line, two lines, a point and a "
                                  "line, a circle, two points, an edge of the part; the next click places it",
                                  "Constraint_Dimension", lambda: tool.start_dimension()),
-
+    # fix285: Horizontal / Vertical Dimension as SolidWorks' (pick, place, Modify box), not the stock
     # commands that asked the value in FreeCAD's Insert Length dialog at the first pick
     "FreeWorks_HorizontalDimension": ("Horizontal Dimension", "Dimensions the horizontal distance between two points "
                                       "or along a line; the next click places it",
@@ -144,7 +144,7 @@ class _Command:
         hook, claim = _hook(self.name)
         if hook is not None:
             return claim
-
+        # live outside a sketch too, as SolidWorks: run, the tool asks for a plane or face first
         now = _time.monotonic()
         if now - _LIVE[0] > 0.02:       # one answer for the ~40 tools of one update pass (extapps/61)
             _LIVE[0], _LIVE[1] = now, bool(sketch_in_edit() or sketchfirst.can_start())
@@ -167,7 +167,7 @@ class _Command:
 
 
 class _ToggleSnaps:
-    ""
+    """FreeWorks_ToggleSketchSnaps: SolidWorks' F3, sketch snaps on or off (snap.toggle_snaps)."""
 
     def GetResources(self):
         # fix290 (look audit BB37): "Snap_Lock" is Draft's icon, there only once Draft has loaded ("Cannot
@@ -206,9 +206,9 @@ def patched_sketcher():
 
 
 def wanted():
-    ""
-
-
+    """Whether the Python tools should take the buttons: Mod/FreeWorks PythonSketchTools when set,
+    else yes on stock FreeCAD and no on the patched build (it keeps its C++ tools until the
+    Python ones match, Decision 33)."""
     import FreeCAD as App
     grp = App.ParamGet(SWITCH)
     if grp.GetBool("PythonSketchToolsSet", False):
@@ -229,12 +229,12 @@ def register(force=False):
     if "FreeWorks_ToggleSketchSnaps" not in Gui.listCommands():
         Gui.addCommand("FreeWorks_ToggleSketchSnaps", _ToggleSnaps())
     from . import curvelength, dimedit, dragwatch, glyphs, modelpick, overdefined, splinehandles
-    glyphs.install()
+    glyphs.install()     # SolidWorks' square relation glyphs, before FreeCAD draws one
     dragwatch.start()    # drag to connect goes with the tools
     from . import toolbase
     toolbase._watch_steps()   # Undo under a running tool; a stale selection after Undo
     try:
-
+        # fix230 (look audit K5): SolidWorks draws Exit Sketch pressed while the sketch is open
         from .. import checkstate
         checkstate.register("Sketcher_LeaveSketch", lambda: bool(sketch_in_edit()))
         from .. import sketch3d as _s3d
@@ -252,7 +252,7 @@ def register(force=False):
     dimedit.start()      # double-click on a dimension: the Modify box
     try:
         from . import pointtriad
-        pointtriad.start()
+        pointtriad.start()   # double-click on a spline point: the triad on it (SolidWorks 2025)
     except Exception as error:
         import FreeCAD as App
         App.Console.PrintLog("FreeCAD: spline point triad: %s\n" % error)
@@ -263,6 +263,18 @@ def register(force=False):
         import FreeCAD as App
         App.Console.PrintLog("FreeCAD: relation groups: %s\n" % error)
     modelpick.start()    # part edges and corners can be picked in a sketch
+    try:
+        from . import split as _split
+        _split.start_delete_watch()   # Delete on a split point combines its entities (FwSplitPointDeleteJoins)
+    except Exception as error:
+        import FreeCAD as App
+        App.Console.PrintLog("FreeCAD: split point delete: %s\n" % error)
+    try:
+        from . import constructionpick as _cp
+        _cp.install()        # Construction Geometry with nothing picked says what to do first (FwConstructionNeedsPick)
+    except Exception as error:
+        import FreeCAD as App
+        App.Console.PrintLog("FreeCAD: construction pick: %s\n" % error)
     curvelength.start()  # Equal Curve Length's lines follow their arcs (stock stand-in)
     splinehandles.start()  # a picked spline shows its tangent handles
     try:
@@ -272,7 +284,7 @@ def register(force=False):
         import FreeCAD
         FreeCAD.Console.PrintWarning("FreeCAD: sketch selection colour: %s\n" % error)
     from . import ctrlcopy
-    ctrlcopy.start()
+    ctrlcopy.start()       # Ctrl-drag of sketch entities copies them (SolidWorks)
     from . import virtualsharps
     virtualsharps.start()  # virtual sharps in the Document Properties > Virtual Sharps style
     from . import bigsketch
@@ -280,13 +292,13 @@ def register(force=False):
     from . import exprkeep
     exprkeep.start()       # expressions on dimensions follow them when constraints are deleted
     try:
-        from .. import intersectioncurve
+        from .. import intersectioncurve     # SolidWorks' 2D Intersection Curve PM (fix58)
         intersectioncurve.register()
     except Exception as error:
         import FreeCAD
         FreeCAD.Console.PrintWarning("FreeCAD: Intersection Curve not added: %s\n" % error)
     try:
-        from .. import sketchplane
+        from .. import sketchplane          # SolidWorks' Edit Sketch Plane PM (fix63)
         sketchplane.register()
     except Exception as error:
         import FreeCAD

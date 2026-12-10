@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Two assembly-only Options > FeatureManager settings, the SolidWorks way.
 
-
-
-
-
-
-
+- Allow component files to be renamed from FeatureManager tree (off by default): a component
+  renamed in the tree (PartB<1> -> Bracket<1>) renames its part file too, Bracket.FCStd beside the
+  old one, when the assembly is next saved; the other instances follow. Off, a rename changes the
+  component's name only and the file keeps its name.
+- Enable preview of hidden components (on by default): with the pointer over a hidden component's
+  row in the tree, the component shows see-through in the graphics area until the pointer leaves."""
 
 _FW_SEEN = set()
 
@@ -27,6 +27,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 PAGE = "FeatureManager"
 RENAME = "Allow component files to be renamed from FeatureManager tree"
@@ -93,10 +94,10 @@ def _relink(link):
 
 
 def _follow_open(part_doc, asm_doc):
-    ""
-
-
-
+    """rn149: the other open documents that use the renamed part (its drawing, another assembly) follow
+    it and are marked to save, as SolidWorks updates the references of the open documents and asks to
+    save them. Before, an open drawing of the part kept the old file name in its file and closed without
+    a question, so it showed the old part when opened again."""
     for other in list(App.listDocuments().values()):
         if other is part_doc or other is asm_doc:
             continue
@@ -141,8 +142,8 @@ def _mark(name):
 
 
 def apply_renames(asm_doc):
-    ""
-
+    """Before the assembly saves: each pending part file saved under its new name (the old file
+    stays, as SolidWorks leaves the old one on disk), every instance renamed."""
     todo = PENDING.pop(asm_doc.Name, {})
     done = []
     asm = ac.assembly_of(asm_doc)
@@ -255,7 +256,7 @@ class _Hover(QtCore.QObject):
         vo = getattr(comp, "ViewObject", None)
         if vo is None or vo.Visibility or not preview_on():
             return
-        saved = (getattr(vo, "OverrideMaterial", None), getattr(vo, "ShapeMaterial", None))
+        saved = (getattr(vo, "OverrideMaterial", None), linkmat.get(vo))
         try:
             vo.Visibility = True
             if hasattr(vo, "OverrideMaterial"):
@@ -273,7 +274,7 @@ class _Hover(QtCore.QObject):
         try:
             vo = comp.ViewObject
             if mat is not None:
-                vo.ShapeMaterial = mat
+                linkmat.put(vo, mat)
             if override is not None:
                 vo.OverrideMaterial = override
             vo.Visibility = False

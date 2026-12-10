@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""What every FreeWorks sketch tool shares on stock FreeCAD.
 
+A tool takes the left button and pointer moves in the 3D view away from FreeCAD's sketcher with
+a Qt event filter on the view (middle button, wheel and other buttons pass through, so the view
+still pans, turns and zooms), snaps the pointer with snap.Snapper, draws its own preview,
+inference lines and markers (scene.Scene), shows the relations about to be added as glyphs on
+the pointer (cursor.ToolCursor) and writes geometry and relations with the SketchObject API,
+one undo step per element.
 
+Mouse, as SolidWorks (patch 08): click-click places points; a press, drag and release from the
+tool's first point places the next point at the release. A press and release closer than the
+drag distance stay a click. Esc ends the tool (Mod/Sketcher EscapeEndsTool, default on; off =
+FreeCAD: Esc works like a right click). A right click cancels what is being drawn, and ends the
+tool when nothing is (DrawSketchDefaultHandler rightButtonOrEsc). Ctrl suppresses inference,
+Shift snaps lengths and arc angles (snap.py).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Subclasses implement: icon_name(), is_first_state(), on_move(decision) -> suggestions for the
+pointer glyphs, on_click(decision), and may override after_click_drag(), on_key(key),
+cancel_current() and reset()."""
 
 _FW_SEEN = set()
 
@@ -61,6 +61,7 @@ class _EditEnd:
         QtCore.QTimer.singleShot(0, self._check)
 
     def _check(self):
+        global _active
         tool = _active
         if tool is None:
             return
@@ -69,6 +70,8 @@ class _EditEnd:
                 tool.end()
         except Exception as _fw_err:
             _fw_log("fwsketch/toolbase.py: edit end", _fw_err)
+            if _active is tool:
+                _active = None      # crash hunt 12-10: its document is gone; the next tool starts clean
 
 
 _edit_watch = [None]
@@ -123,9 +126,9 @@ def _stepped(doc):
 
 
 def _prune_selection(doc_name):
-    ""
-
-
+    """Undo took entities away that were selected: FreeCAD keeps their names selected, and the next
+    Delete then fails ("Not able to delete geometries" in the Report view). SolidWorks has nothing
+    selected after such an Undo: the selection is cleared when it names something that is gone."""
     try:
         try:
             _gdoc, sketch = edited_sketch()
@@ -202,9 +205,9 @@ def preselected_subs(sketch):
 
 
 def prune_unused_references(sketch, before):
-    ""
-
-
+    """A model edge referenced for an automatic relation the solver then refused: the reference
+    goes again (SolidWorks keeps no copy of an edge no relation uses). before: ExternalGeo count
+    before the references were made; nothing is done when none was added."""
     try:
         if len(sketch.ExternalGeo) > before:
             from . import references
@@ -214,8 +217,8 @@ def prune_unused_references(sketch, before):
 
 
 def automatic_relations():
-    ""
-
+    """SolidWorks' Tools > Sketch Settings > Automatic Relations (FreeCAD's Auto constraints): off,
+    the tools still snap and show their inferences, but add no relation of their own."""
     try:
         gdoc = Gui.ActiveDocument
         vp = gdoc.getInEdit() if gdoc is not None else None
@@ -235,8 +238,8 @@ def _digit(key):
 
 
 class ValuesBox(QtCore.QObject):
-    ""
-
+    """SolidWorks' on-screen numeric input: one box per value beside the pointer; Tab goes to the
+    next, Enter keeps them, Esc closes only the boxes."""
     accepted = QtCore.Signal(object)
     cancelled = QtCore.Signal()
 
@@ -365,9 +368,9 @@ def show_cursor_coords():
 
 
 def length_unit():
-    ""
-
-
+    """(mm per unit, symbol) of the document's length unit, the one the status bar shows: inches in an
+    IPS part. FreeCAD's US customary schema changes unit with the size (thou below a tenth of an inch,
+    yards above a yard); SolidWorks keeps the document unit, so take the unit of one inch."""
     try:
         _text, factor, unit = App.Units.schemaTranslate(App.Units.Quantity(25.4, App.Units.Length), App.Units.getSchema())
         if factor > 0 and unit:
@@ -391,8 +394,8 @@ def _trim(text):
 
 
 def fmt_length(value, decimals=None):
-    ""
-
+    """A length as SolidWorks' pointer readout shows it: the document's decimals with the trailing
+    zeros dropped and no unit ("23.14", "30.8", "25"), in the document's unit."""
     factor, _unit = length_unit()
     return _trim("%.*f" % (_decimals() if decimals is None else decimals, value / factor))
 
@@ -522,9 +525,9 @@ class SketchTool(QtCore.QObject, ViewMath):
             self.scene.clear()
 
     def after_undo(self):
-        ""
-
-
+        """Undo or Redo ran while the tool is up: the element being drawn is dropped and the tool
+        waits for its first point again (SolidWorks: Ctrl+Z takes the last entity back and the tool
+        stays, with no rubber band)."""
         self._press = None
         self._dragged = False
         try:
@@ -544,10 +547,15 @@ class SketchTool(QtCore.QObject, ViewMath):
     def begin(self):
         global _active
         if _active is not None:
-            _active.end()
+            try:
+                _active.end()
+            except Exception as _fw_err:
+                # crash hunt 12-10: a tool whose document closed under it must not block the next tool
+                _fw_log("fwsketch/toolbase.py: stale tool end", _fw_err)
+            _active = None
         else:
             # a stock Sketcher tool still running (its own toolbar button, continuous mode): end it
-
+            # first, as SolidWorks swaps tools, while no FreeWorks filter is up yet; its page's Esc
             # later would otherwise end this new tool at once (fix158)
             try:
                 from .. import nativepms
@@ -644,7 +652,7 @@ class SketchTool(QtCore.QObject, ViewMath):
             return True     # a typed number goes to the on-screen numeric input (fix65)
         return key in self.TOOL_KEYS
 
-
+    # --- SolidWorks' on-screen numeric input (fix65), for tools that give numeric_spec() ---------
     def numeric_spec(self):
         """None, or (labels, place) for the step being drawn: place(values) gives the sketch point
         the typed values stand for (a value left empty: None, the pointer's)."""
@@ -691,8 +699,8 @@ class SketchTool(QtCore.QObject, ViewMath):
         sweep of an arc typed past 180 degrees)."""
 
     def typed_dimensions(self, geos, typed):
-        ""
-
+        """[Sketcher constraints] for the values typed for the entity just written (geos: its
+        geometry ids); SolidWorks keeps a typed value as a dimension."""
         return []
 
     def _typed_values(self, place, values, keys=None):
@@ -764,7 +772,7 @@ class SketchTool(QtCore.QObject, ViewMath):
             if t in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease) and isinstance(event, QtGui.QKeyEvent) \
                     and event.key() in (QtCore.Qt.Key_Control, QtCore.Qt.Key_Shift) and not event.isAutoRepeat():
                 # Ctrl or Shift with the focus outside the view (the PC, 11-08 step 4): the hover
-
+                # is replayed at once, so the glyphs and the snap show the key as SolidWorks does
                 QtCore.QTimer.singleShot(0, self._move)
                 return False
             if t in (QtCore.QEvent.ShortcutOverride, QtCore.QEvent.KeyPress) and isinstance(event, QtGui.QKeyEvent) \
@@ -824,7 +832,7 @@ class SketchTool(QtCore.QObject, ViewMath):
         return False
 
     def on_double_click(self):
-        ""
+        """A double-click's second press; True when the tool used it (Line: SolidWorks' End Chain)."""
         return False
 
     @staticmethod
@@ -886,8 +894,8 @@ class SketchTool(QtCore.QObject, ViewMath):
         self._dragged = False
 
     def _context_click(self):
-        ""
-
+        """A real right-click (not Escape): SolidWorks' right-click menu, owned by swstyle.rcmenus
+        (tool_menu(tool) returns True when it showed one); otherwise the old _right_click."""
         try:
             from swstyle import rcmenus
             if rcmenus.tool_menu(self):
@@ -985,8 +993,8 @@ class SketchTool(QtCore.QObject, ViewMath):
     ON_CURVE = (S.SKETCH_CURVE, S.MIDPOINT, S.QUADRANT, S.TANGENT_POINT, S.NORMAL_POINT, S.INTERSECTION)
 
     def _hovered_curves(self, d):
-        ""
-
+        """The entity (or both, at a crossing) the pointer snaps onto, outlined in the preselection
+        colour, as SolidWorks lights up the edge under the pointer while sketching (tester EX502)."""
         if d is None or d.winner not in self.ON_CURVE or S.inference_suppressed():
             return []
         out = []
@@ -1074,7 +1082,7 @@ class SketchTool(QtCore.QObject, ViewMath):
         n0 = len(self.sketch.Constraints)
         added = R.add_without_redundancy(self.sketch, pending, avoid_redundant=True)
         try:
-
+            # On edge at a circular arc's middle: SolidWorks' Midpoint, held by a hidden helper (review 1119)
             from . import helpers
             helpers.lock_new_arc_midpoints(self.sketch, suggestions, geo, pos, n0)
         except Exception as _fw_err:
@@ -1104,10 +1112,10 @@ def edited_sketch():
 
 
 def _dynamic_mirror_preview(sketch, polylines, construction, points):
-    ""
-
-
-
+    """SolidWorks' Dynamic Mirror Entities shows the mirrored copy live while you sketch: with it
+    on for this sketch, the preview also gets its mirror image about the picked line, and so do the
+    entities the tool has already made but Dynamic Mirror has not copied yet (it copies them when
+    the tool is done with them). None when Dynamic Mirror is off."""
     try:
         from .. import dimcommands as DC
         dm = DC._dynamic_mirror

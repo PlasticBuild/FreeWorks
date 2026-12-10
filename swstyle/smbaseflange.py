@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Base Flange/Tab on the SheetMetal add-on's base wall (SheetMetalBaseCmd.SMBaseBend).
 
+Started with a sketch picked, or from inside a sketch, the Base Flange PropertyManager opens on
+that sketch. With nothing picked it asks for a plane or flat face, opens a sketch there and opens
+the PropertyManager when the sketch is closed, as SolidWorks does.
 
+An open profile is thickened and pulled out by Direction 1 (Blind, Up To Vertex, Up To Surface, Offset From
+Surface or Mid Plane, as SolidWorks; the Up To kinds take their depth from the picked vertex, face or plane), with the bend
+radius at its corners; a closed profile makes a flat plate of the sheet thickness. The Sheet Metal
+Parameters, Bend Allowance and Auto Relief values are kept on the feature (group "Sheet Metal") for
+the flanges and the flat pattern made after it, and the last ones used start the next Base Flange.
 
-
-
-
-
-
-
-
-
-
-
-
-
+Direction 2 extends an open profile the other way by D2. Sheet Metal Gauges takes the thickness, the bend
+radius (one of the gauge's radii) and the K-Factor from a gauge table (smgauge), each overridable; Sheet
+Metal Parameters From Material picks the gauge table from the part's material.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -42,7 +42,7 @@ PARAMS = paths.PARAM_PATH + "/SheetMetal"
 END_CONDITIONS = ("Blind", "Up To Vertex", "Up To Surface", "Offset From Surface", "Mid Plane")
 END_CONDITIONS2 = ("Blind", "Up To Vertex", "Up To Surface", "Offset From Surface")     # Direction 2: no Mid Plane
 UP_TO = ("Up To Vertex", "Up To Surface", "Offset From Surface")
-
+# SolidWorks 2026: where the flange starts (as Boss-Extrude's From)
 FROM = ("Sketch Plane", "Offset", "Vertex", "Surface/Face/Plane")
 PICK_VERTEX = "Select a vertex to end the flange at."
 PICK_FACE = "Select a face or plane to end the flange at."
@@ -191,9 +191,9 @@ def reach(fp, link, offset=0.0):
 
 
 def start_shift(fp):
-    ""
-
-
+    """From (SolidWorks 2026): how far along the sketch normal the flange starts. Sketch Plane 0; Offset the
+    distance (Reverse the other way); Vertex / Surface/Face/Plane the picked vertex's, face's or plane's
+    distance from the sketch plane."""
     mode = getattr(fp, "SWFrom", "Sketch Plane")
     if mode == "Offset":
         d = float(getattr(fp, "SWFromOffset", 0.0))
@@ -232,7 +232,7 @@ def make(sketch):
         obj.SWGaugeTable = p.GetString("GaugeTable", "")
         obj.Label = naming.next_label(doc, LABEL)
         if _part_thickness(obj) is not None and not _is_open(sketch):
-
+            # PATCH-MERGE (PM thread, pkg146): SolidWorks' Tab, a closed sketch on a sheet metal part, in the
             # sheet's plane and thickness, merged into it (Merge result) or a body of its own
             obj.Label = naming.next_label(doc, "Tab")
         try:
@@ -241,7 +241,7 @@ def make(sketch):
             _fw_log("smbaseflange.py:220", _fw_err)
         doc.recompute()
         if body is not None and smflatten.flat_pattern(body) is None:
-
+            # SolidWorks shows Sheet-Metal, Cut list(1) and Flat-Pattern from the first Base Flange: made here,
             # inside the Base Flange's own transaction, so one Undo takes them all (and Cancel too)
             try:
                 smflatten.ensure(body)
@@ -264,10 +264,10 @@ def _merge_prop(obj):
 
 
 def _with_part(fp):
-    ""
-
-
-
+    """PATCH-MERGE (PM thread, pkg146): a second Base Flange or a Tab keeps the part's sheet. Before, the
+    body ended in the new flange's solid alone and the part's sheet was lost. A closed sketch (a Tab) is
+    put in the sheet's thickness and merged (SolidWorks' Merge result); otherwise, or unmerged, it is a
+    body of its own, as SolidWorks makes."""
     import Part
     base = getattr(fp, "BaseFeature", None)
     try:
@@ -386,7 +386,7 @@ class Panel:
         self.offset_label = QtWidgets.QLabel("Offset")
         self.reverse = QtWidgets.QCheckBox("Reverse Direction")
         from . import pmvalues
-        self.reverse.setIcon(pmvalues.reverse_icon())
+        self.reverse.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.reverse.setObjectName("SWSMReverse")
         self.reverse.setChecked(bool(obj.Reverse))
         self.depth = _spin("SWSMDepth", obj.Length.Value, 0.01, 100000.0)
@@ -458,7 +458,7 @@ class Panel:
             self.thickness.setValue(self.part_thickness)
             obj.Thickness = self.part_thickness
             self.thickness.setEnabled(False)
-        self.merge = QtWidgets.QCheckBox("Merge result")
+        self.merge = QtWidgets.QCheckBox("Merge result")      # PATCH-MERGE (PM thread, pkg146): SolidWorks' Tab option
         self.merge.setObjectName("SWSMMergeResult")
         self.merge.setToolTip("Merges the tab with the sheet; off, it is a body of its own")
         self.merge.setChecked(_merge_prop(obj) if self.part_thickness is not None else True)
@@ -471,7 +471,7 @@ class Panel:
         self.merge.toggled.connect(merge_changed)
         self.flip = QtWidgets.QCheckBox("Reverse direction")
         from . import pmvalues
-        self.flip.setIcon(pmvalues.reverse_icon())
+        self.flip.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.flip.setObjectName("SWSMThicknessReverse")
         self.flip.setToolTip("Puts the thickness on the other side of the sketch")
         self.flip.setChecked(obj.BendSide == "Inside" if self.open_profile else bool(obj.Reverse))
@@ -525,7 +525,7 @@ class Panel:
         self._fill_tables()
         self.value_labels = {"K-Factor": QtWidgets.QLabel("K"), "Bend Allowance": QtWidgets.QLabel("BA"),
                              "Bend Deduction": QtWidgets.QLabel("BD")}
-
+        # SolidWorks: the group's title is a check box; unticked, the bends use the sheet metal defaults
         self.use_allowance = QtWidgets.QCheckBox("Bend Allowance")
         self.use_allowance.setObjectName("SWSMUseAllowance")
         self.use_allowance.setChecked(bool(getattr(obj, "SWUseBendAllowance", True)))
@@ -566,7 +566,7 @@ class Panel:
         params.layout().addRow(self.error)
 
         if self.part_thickness is not None:
-
+            # SolidWorks shows only the parameters for a second Base Flange (and its depth when open)
             boxes = ([start, d1] if self.open_profile else []) + [params]
         else:
             boxes = [material, gauges, params, allowance, relief]
@@ -576,12 +576,12 @@ class Panel:
         boxes[0].setProperty("swstyle_pm_icon", "SheetMetal_AddBase")
         self.form = boxes
         self._all_boxes = [start, d1, d2, material, gauges, params, allowance, relief]   # unshown ones keep their fields alive
-
+        # the first Base Flange sets the part's bend radius for every later flange, so SolidWorks shows R1
         # for a closed profile (a flat plate) too; a second Base Flange only bends when its profile is open
         shown = self.open_profile or self.part_thickness is None
         self.radius.setVisible(shown)
         self.radius_label.setVisible(shown)
-        self.symmetric.setVisible(not self.open_profile)
+        self.symmetric.setVisible(not self.open_profile)    # SolidWorks 2024: a flat plate only
         for w in (self.depth, self.thickness, self.radius, self.kfactor, self.ba, self.bd, self.ratio, self.depth2,
                   self.offset, self.offset2, self.from_offset):
             w.valueChanged.connect(self._changed)
@@ -611,7 +611,7 @@ class Panel:
 
     # ------------------------------------------------------------ Up To end conditions
     def _ref_box(self, name, link):
-        ""
+        """The pink box an Up To end condition's vertex / face goes in (as SolidWorks)."""
         if not hasattr(self, "_refs"):
             self._refs = _RefFocus(self)
         w = QtWidgets.QListWidget()
@@ -864,8 +864,8 @@ class Panel:
         return table
 
     def _use_toggled(self, *args, changed=True):
-        ""
-
+        """Bend Allowance / Auto Relief title boxes: unticked, the group's rows go (never greyed) and the
+        sheet metal defaults (Options, or the gauge table's K-Factor) apply, as SolidWorks."""
         p = _params()
         self.busy = True
         if not self.use_allowance.isChecked():
@@ -932,7 +932,7 @@ class Panel:
             obj.Reverse = self.flip.isChecked() and not obj.MidPlane
         obj.Thickness = self.thickness.value()
         if self.open_profile or self.part_thickness is None:
-            obj.Radius = self.radius.value()
+            obj.Radius = self.radius.value()       # a tab's R too: the part's default for the flanges after (SW)
         _follow_k(obj, float(obj.SWKFactor), self.kfactor.value())
         obj.SWKFactor = self.kfactor.value()
         obj.SWBendAllowanceType = self.allowance.currentText()
@@ -945,7 +945,7 @@ class Panel:
         obj.SWUseBendAllowance = self.use_allowance.isChecked()
         obj.SWUseAutoRelief = self.use_relief.isChecked()
         obj.Document.recompute()
-        self.busy = True
+        self.busy = True            # an Up To depth shows in D1 / D2 as SolidWorks' readout
         if obj.SWEndCondition in UP_TO and getattr(obj, "SWDepth1", None) is not None:
             self.depth.setValue(obj.SWDepth1)
         if obj.SWDirection2 and obj.SWEndCondition2 in UP_TO:
@@ -999,7 +999,7 @@ class Panel:
         doc = self.obj.Document
         body = _body_of(self.obj)
         if self.new and body is not None:
-            smflatten.ensure(body)
+            smflatten.ensure(body)      # SolidWorks adds Flat-Pattern1 with the first Base Flange
         doc.commitTransaction()
         p = _params()
         p.SetFloat("Thickness", self.thickness.value())
@@ -1098,8 +1098,8 @@ def _watch():
 
 
 def _take_sketches(picker, then):
-    ""
-
+    """pkg459: SolidWorks (as Boss-Extrude here): an existing sketch picked on the "Select: ... 2) An existing
+    sketch" page is the feature's sketch at once. The plane picker would open it for editing instead."""
     own = picker.picked
 
     def picked():
@@ -1129,7 +1129,7 @@ def _pick_plane(doc, then=None, title=TITLE, icon="SheetMetal_AddBase", message=
             Gui.ActiveDocument.ActiveView.setActiveObject("pdbody", body)
         except Exception as _fw_err:
             _fw_log("smbaseflange.py:1028", _fw_err)
-
+    # SolidWorks: a plane or a flat face picked first is used straight away (the sketch opens on it)
     keep = False
     try:
         sel = Gui.Selection.getSelectionEx()
@@ -1266,8 +1266,8 @@ def _up_to(fp):
 
 
 class _KWatch:
-    ""
-
+    """SolidWorks: the part's K-Factor changed anywhere (Property View, an equation, a design table or a
+    configuration), not only in this PropertyManager: the flanges without a Custom Bend Allowance follow it."""
     def __init__(self):
         self.old = {}
 
@@ -1290,9 +1290,9 @@ class _KWatch:
 
 
     def slotCreatedObject(self, obj):
-        ""
-
-
+        """SolidWorks shows Sheet-Metal, Cut list(1) and Flat-Pattern (suppressed) from the part's first
+        Base Flange, however it was made: this PropertyManager adds them on OK, a Base Flange made another
+        way (the SheetMetal workbench's own command, a macro) gets them here once its body holds it."""
         try:
             doc = obj.Document
             if getattr(doc, "Restoring", False) or getattr(doc, "Transacting", False) \
@@ -1323,7 +1323,7 @@ def _first_sheet(docname, name):
             doc.openTransaction("Sheet Metal Folders")
         try:
             if obj.Label.startswith("BaseBend"):
-                obj.Label = naming.next_label(doc, LABEL)
+                obj.Label = naming.next_label(doc, LABEL)       # SolidWorks' name, Base-Flange1, as make() gives
             smflatten.ensure(body)
         finally:
             if own:

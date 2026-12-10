@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Flat-Pattern and Flatten (Sheet Metal tab).
 
+A sheet metal part gets a Flat-Pattern1 feature when its first Base Flange is made. It sits last
+in the tree and stays greyed (hidden, not computed) while the part is folded. Flatten shows the
+part flat: the Flat-Pattern is computed from the last feature with the SheetMetal add-on's
+unfolder, the folded body is hidden, and the bend lines and the bounding box show as dash-dot
+lines (Bend-Lines1, Bounding-Box1 under the Flat-Pattern). Flatten again, or Exit Flatten,
+folds it back. While flat, the sheet metal features grey out except Corners, as in SolidWorks.
 
-
-
-
-
-
-
-
-
-
-
-
+The fixed face is the Base Flange's face on its sketch plane (SolidWorks' default fixed face), or
+the fixed face picked in Convert to Sheet Metal / Insert Bends. The bend allowance is that
+feature's Bend Allowance setting (K-Factor, Bend Allowance, Bend Deduction or Bend Table), turned into a
+K-Factor by smbendtable.k_of.
+"""
 
 _FW_SEEN = set()
 
@@ -111,7 +111,7 @@ def fixed_face(base, tip):
         return None
     if sketch is not None and _open_profile(sketch):
         # an open profile is thickened and pulled out of the sketch plane: the faces on that plane are the
-
+        # thin end faces, which the unfolder cannot start from (invalid thickness). As SolidWorks, the
         # sheet's biggest flat wall (square to the sketch plane) stays fixed.
         normal = plane.Rotation.multVec(App.Vector(0, 0, 1))
         walls = [f for f in faces if abs(f.normalAt(0, 0).dot(normal)) < 1e-6]
@@ -154,9 +154,9 @@ class _Part:
 
 
 def _without_welds(body, tip):
-    ""
-
-
+    """As in SolidWorks, welded corners and sheet metal gussets are left out of the flat pattern; formed
+    features and stamps are taken out too, so the sheet unfolds, and so are the chamfered edges Insert Bends
+    kept."""
     from . import smformingtool, smgusset, smweldedcorner
     shape = tip.Shape
     if any(smweldedcorner.is_welded_corner(o) for o in body.Group):
@@ -176,8 +176,8 @@ def _without_welds(body, tip):
 
 # ---------------------------------------------------------------- bounding box
 def _bounding_box(face, grain=None):
-    ""
-
+    """SolidWorks' Bounding-Box: the smallest rectangle around the flat face lined up with its
+    longest straight edge (with the grain direction when there is one)."""
     normal = face.normalAt(0, 0)
     lines = [e for e in face.OuterWire.Edges if e.Curve.TypeId == "Part::GeomLine"]
     g = grain - normal * grain.dot(normal) if grain is not None else None
@@ -231,8 +231,8 @@ def custom_bends(body, k):
 
 
 class _custom_k:
-    ""
-
+    """SolidWorks: a flange's Custom Bend Allowance overrides the part's K-Factor for its own bends
+    in the flat pattern. The unfolder asks each bend node for its K: those bends get their own."""
 
     def __init__(self, body, k, shape):
         self.bends = custom_bends(body, k) if body is not None else []
@@ -420,7 +420,7 @@ class ViewProviderFlatPattern:
 
     def setupContextMenu(self, vobj, menu):
         fp = vobj.Object
-        f = menu.addAction("Unflatten" if fp.SWFlattened else "Flatten")
+        f = menu.addAction("Unflatten" if fp.SWFlattened else "Flatten")      # SolidWorks: first item
         f.triggered.connect(lambda: set_flat(fp.Body, not fp.SWFlattened))
         e = menu.addAction("Edit Feature")
         e.triggered.connect(lambda: Gui.ActiveDocument.setEdit(vobj.Object.Name, 0))
@@ -505,8 +505,8 @@ def ensure(body):
 
 
 def _show(fp, flat):
-    ""
-
+    """Flatten shows the flat and its children, Exit Flatten hides them. The Bounding-Box stays hidden, as
+    in SolidWorks, until it is shown; once shown it shows again with the next Flatten."""
     body = fp.Body
     try:
         box = getattr(fp, "BoundingBox", None)
@@ -587,7 +587,7 @@ class ExitCommand:
 
 
 def blocked():
-    ""
+    """Sheet metal features grey out while the part is flat, or rolled back by No Bends (SolidWorks)."""
     try:
         from . import smnobends
         return is_flat() or smnobends.blocked()

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: SolidWorks' Selection Filter toolbar (F5) on drawing sheets.
 
-
-
-
-
-
+The add-on's selection filters (selfilter, the Interface thread's module) gate only picks made in a 3D
+view. SolidWorks filters drawing picks too: view edges, vertices and faces, dimensions and hole callouts,
+notes and balloons, surface finish, geometric tolerances, datum features and targets, weld symbols, blocks,
+center marks, centerlines and dowel pins. This module wraps selfilter at run time (selfilter is not
+changed): picks on a TechDraw sheet count, and the drawing's objects get their SolidWorks kinds."""
 
 _FW_SEEN = set()
 
@@ -22,7 +22,7 @@ def _fw_log(site, err):
 import FreeCAD as App
 import FreeCADGui as Gui
 
-
+# SWAnnotation (FreeWorks' drawing annotation kinds) -> selfilter kind
 ANNOT_KINDS = {
     "Note": "note", "MarkupNote": "note", "Balloon": "note", "StackedBalloon": "note", "MultiJogLeader": "note",
     "LocationLabel": "note", "SurfaceFinish": "surface_finish", "GeometricTolerance": "gtol", "GTol": "gtol",
@@ -56,7 +56,7 @@ def drawing_kinds(obj, sub):
             return {"vertex"}
         if name.startswith("Face"):
             return {"face"}
-        return {"any"}
+        return {"any"}           # a click on the view's frame picks the view: SolidWorks lets that through
     return {"any"}
 
 
@@ -98,9 +98,9 @@ def install():
 
 
 # --------------------------------------------------------------------------- picking through annotation squares
-
+# FreeWorks' SVG annotations (balloons, notes, symbols with their leaders) are TechDraw symbols: TechDraw picks
 # a symbol anywhere in its square, which reaches far past what it draws (a balloon's leader makes it a square
-
+# as wide as the leader is long). SolidWorks picks an annotation only on what it draws. A click on a symbol's
 # square but off its lines picks what is under it instead: the view edge there, else the view. The press itself
 # is left to TechDraw (looking at the sheet's items while it takes the press loses its pick); the pick is put
 # right once the click is over.

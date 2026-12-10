@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2025: double-click a spline point in a sketch and the triad appears on it; drag an
+arm to move the point along the sketch's X or Y (a ruler beside the arm snaps to its marks), one
+Undo step, Escape puts the point back. A click anywhere else, or leaving the sketch, takes the
+triad away. The triad is sketchtriad's (the one on a picked sketch), here on one point.
 
-
-
-
-
-
-
+    start() / stop()       the double-click watcher (fwsketch commands start it with dimedit)
+    show(sketch, geo, pos) the triad on that point (tests)
+"""
 
 _FW_SEEN = set()
 
@@ -46,7 +46,7 @@ def _drop_step(doc):
 
 
 def spline_point(sketch, geo, pos):
-    ""
+    """True for a spline point: a knot point held on a FreeWorks spline, or an open spline's end."""
     from . import splineedit as E
     try:
         owner = E.spline_of(sketch, geo)

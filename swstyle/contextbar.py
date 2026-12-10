@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks context toolbar: the row of commands that pops up next to the
+pointer after a pick.
 
+Pick a face, edge, plane, feature or sketch, in the 3D view or in the
+FeatureManager tree, and SolidWorks offers the commands for it right there:
+Edit Feature, Edit Sketch, Hide, Appearance, Sketch, Normal To, Zoom to
+Selection... The bar starts see-through, turns solid as the pointer comes
+closer and fades away as the pointer moves off. A key, the wheel, a click
+elsewhere or a new selection ends it.
 
+Inside a sketch the bar offers the relations that fit the picked geometry:
+Make Horizontal for a line, Tangent for a line and an arc, Coincident for a
+point and a curve, Equal and Parallel for two lines, and so on.
 
+A right-click first picks what is under the pointer, as in SolidWorks, and
+the same commands then head FreeCAD's shortcut menu as a row of buttons.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Edit Feature opens the feature that made the picked face or edge, not the
+last feature of the body. FreeCAD's topological naming keeps every element's
+history, so on a plate with holes the top face edits the Pad and the wall of
+a hole edits the Pocket, as in SolidWorks. Files without that history fall
+back to comparing the geometry with each earlier feature.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -171,7 +171,7 @@ def _created_here(name):
 
 
 def owner_feature(obj, sub):
-    ""
+    """The feature that made the picked element: SolidWorks' Edit Feature target."""
     if not sub or not _solid_feature(obj):
         return obj
     try:
@@ -323,11 +323,11 @@ def _open(obj):
     try:
         from . import equations
         if equations.is_sheet(obj):
-            equations.show(obj.Document)
+            equations.show(obj.Document)    # SolidWorks: the Equations folder opens the Equations box
             return True
         from . import treevirtual
         if treevirtual.is_sensor(obj):
-            treevirtual.edit_sensor(obj)
+            treevirtual.edit_sensor(obj)    # SolidWorks' Edit Sensor
             return True
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Equations not opened: %s\n" % error)
@@ -335,6 +335,11 @@ def _open(obj):
         from . import refedit
         if refedit.edit(obj):
             return True
+        if obj.TypeId == "PartDesign::FeaturePython":
+            from swfiles.native_pattern_mirror import is_pattern_mirror
+            if is_pattern_mirror(obj):
+                from . import pmtakeover
+                return pmtakeover.open_edit(obj)
     except Exception as _fw_err:
         _fw_log("contextbar.py:refedit", _fw_err)
     try:
@@ -524,7 +529,7 @@ def run_key(shell, key):
 
 # Pop-up toolbar relations added the way the Properties panel adds them: checked first, and
 # what the new relation makes redundant (Horizontal on the second of two lines made
-
+# collinear) goes, so the sketch does not turn over defined where SolidWorks stays blue.
 _CHECKED_RELATIONS = {
     "RelHorizontal": "Horizontal", "RelVertical": "Vertical", "RelCollinear": "Collinear",
     "RelParallel": "Parallel", "RelPerpendicular": "Perpendicular", "RelEqual": "Equal",
@@ -570,8 +575,8 @@ def _sketch_picks():
 
 
 def _restore_picks(picks):
-    ""
-
+    """FreeCAD's relation commands clear the selection; SolidWorks keeps the entities picked
+    after Add Relation, so the next Esc only clears them and stays in the sketch."""
     if Gui.Selection.getSelectionEx("", 0):
         return
     for doc, name, sub in picks:
@@ -600,7 +605,9 @@ def _command_entry(shell, key, detail=""):
             icon = relationspm.relation_icon("Coradial" if key == "RelCoradial" else "Equal Curvature")
         except Exception as _fw_err:
             _fw_log("contextbar.py:coradial", _fw_err)
-    return Entry(key, cmd.label, icon, _tip(cmd.label, detail or (cmd.tip or "")),
+    from .i18n import command_label, tr
+    label = command_label(cmd)
+    return Entry(key, label, icon, _tip(label, detail or tr(cmd.tip or "")),
                  lambda shell=shell, key=key: run_key(shell, key))
 
 
@@ -615,7 +622,10 @@ def part_entries(shell, obj, sub):
         entry = None
         if key == "EditFeature":
             if editable(owner):
-                entry = Entry(key, "Edit Feature", _feature_icon(owner), _tip("Edit Feature", owner.Label),
+                icon = QtGui.QIcon() if icons.stock() else icons.family("FW_EditFeature")
+                if icon.isNull():
+                    icon = _feature_icon(owner)
+                entry = Entry(key, "Edit Feature", icon, _tip("Edit Feature", owner.Label),
                               lambda owner=owner: edit_feature(owner), freezebar.can_edit(owner))
         elif key == "EditFeatureSketch":
             if sketch is not None:
@@ -700,7 +710,7 @@ def _external_is_line(sketch, index):
 
 
 def relation_keys(items):
-    ""
+    """SolidWorks' relations for the picked sketch geometry, as catalog keys."""
     if not items:
         return []
     kinds = [k for k, _ in items]
@@ -795,7 +805,7 @@ def drop_existing(keys, items, existing):
 def sketch_entries(shell, sketch, subs):
     items = sketch_items(sketch, subs)
     if items is None:
-
+        # a relation's glyph picked: a dangling one offers Auto Repair (SolidWorks 2025)
         return [e for e in (_command_entry(shell, k) for k in dangling_keys(sketch, subs)) if e is not None]
     try:
         existing = existing_relations(sketch)
@@ -823,7 +833,7 @@ def curvature_keys(sketch, items):
 
 
 def dangling_keys(sketch, subs):
-    ""
+    """A dangling relation or entity picked: SolidWorks 2025 offers Auto Repair on the context toolbar."""
     try:
         from . import relationspm
         return ["AutoRepairRelation"] if relationspm.picked_dangling(sketch, subs) else []
@@ -832,14 +842,14 @@ def dangling_keys(sketch, subs):
 
 
 def spline_end_keys(sketch, subs):
-    ""
+    """A spline's end picked alone: SolidWorks offers Reverse Endpoint Tangent."""
     if len(subs) != 1 or not subs[0].startswith("Vertex"):
         return []
     try:
         geo_id, pos = sketch.getGeoVertexIndex(int(subs[0][6:]) - 1)
         if geo_id >= 0 and pos in (1, 2) and sketch.Geometry[geo_id].TypeId == "Part::GeomBSplineCurve":
             return ["ReverseEndpointTangent"]
-
+        # SolidWorks 2025 SP1 Flip Endpoint Tangent: a tangent arc's end too
         if geo_id >= 0 and pos in (1, 2) and sketch.Geometry[geo_id].TypeId == "Part::GeomArcOfCircle" and any(
                 c.Type == "Tangent" and ((c.First, c.FirstPos) == (geo_id, pos) or (c.Second, c.SecondPos) == (geo_id, pos))
                 for c in sketch.Constraints):
@@ -872,7 +882,7 @@ def entries_for_selection(shell):
     if len(p) != 1:
         if dialog_open():
             return "part", []
-
+        # SolidWorks' pick bars carry no Select Other (screen read 2 D1/D2): Hide and Zoom for a multi-pick
         return "part", [e for e in (_command_entry(shell, key) for key in ("HideSelection", "ZoomSelection"))
                         if e is not None]
     if dialog_open():
@@ -895,7 +905,7 @@ def under_pointer():
         return None
     if pre is None or not getattr(pre, "ObjectName", ""):
         # a face under the pointer has its preselection cleared by the face hover (no fill, the
-
+        # SolidWorks way); the face it outlines is the one under the pointer
         try:
             from . import shell
             hover = getattr(shell.shell(), "face_hover", None)
@@ -915,10 +925,10 @@ def _leaf(name, sub):
 
 
 def select_on_right_click(shell, item):
-    ""
-
-
-
+    """A right-click picks the item under the pointer first, as SolidWorks does, so that the
+    shortcut menu and its toolbar are about it. An item that is already part of the selection
+    keeps the whole selection. Not inside a sketch (the sketcher picks on the press itself), and
+    not while a dialog or a tool takes picks: that would hand it a reference by mistake."""
     if item is None or sketch_in_edit() is not None or dialog_open() or tool_running(shell):
         return False
     doc, name, sub = item
@@ -937,7 +947,7 @@ class Button(FlatButton):
         super().__init__(entry.icon, entry.tip, BUTTON, ICON, parent)
         self.entry = entry
         # the description in the status bar while the pointer is on it ("Adds a merge relation to
-
+        # the selection(s)."), as SolidWorks shows it
         detail = (entry.tip or "").split("<br>", 1)
         if len(detail) == 2 and detail[1]:
             self.setStatusTip(detail[1])
@@ -998,9 +1008,9 @@ class Bar(QtWidgets.QWidget):
 
 
 class MenuRow(QtWidgets.QWidget):
-    ""
-
-
+    """The same buttons as a row at the top of a shortcut menu, where SolidWorks shows the
+    context toolbar after a right-click. A widget inside the menu, so it takes clicks while the
+    menu holds the mouse."""
 
     chosen = QtCore.Signal(object)
 
@@ -1013,7 +1023,7 @@ class MenuRow(QtWidgets.QWidget):
         self.buttons = []
         for entry in entries:
             b = (getattr(entry, "make", None) or Button)(entry, self)
-
+            # SolidWorks' icon box over a shortcut menu: small 16 px pictures, close together (shots/15, 16)
             b._icon_size = max(1, int(round(MENU_ICON * b.k)))
             b.setFixedSize(int(round(getattr(b, "row_width", lambda w: w)(MENU_BUTTON[0]) * b.k)),
                            int(round(MENU_BUTTON[1] * b.k)))
@@ -1162,7 +1172,7 @@ class ContextBar(QtCore.QObject):
                 if tree.metaObject().className() == "Gui::TreeWidget":
                     targets.append((tree.viewport(), True))
             for tree in self.mw.findChildren(QtWidgets.QTreeView, "SWFeatureTree"):
-                targets.append((tree.viewport(), True))
+                targets.append((tree.viewport(), True))     # the SolidWorks-ordered tree (fmtree)
         self._attach_count += 1
         for widget, is_tree in targets:
             if widget is None or widget in self._watched:
@@ -1257,13 +1267,23 @@ class ContextBar(QtCore.QObject):
             return
         self._right = None
         QtCore.QTimer.singleShot(0, self._disarm_menu)
+        extra = []
+        try:            # sketchextrude-050: SolidWorks 2017+ offers Extrude on a right-click in a sketch
+            from . import sketchextrude
+            extra = sketchextrude.entries(self.shell, sketch_in_edit())
+        except Exception as _fw_err:
+            _fw_log("contextbar.py:sketchextrude", _fw_err)
         if not on_item:
-            return     # a right-click on empty space: FreeCAD's menu only
+            if extra:
+                self.add_row(menu, extra)
+            return     # a right-click on empty space: FreeCAD's menu only (or the sketch's Extrude)
         try:
             mode, entries = entries_for_selection(self.shell)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: shortcut menu toolbar: %s\n" % error)
             return
+        if mode == "sketch":
+            entries = list(entries) + extra
         if entries:
             self.add_row(menu, entries)
 
@@ -1280,7 +1300,7 @@ class ContextBar(QtCore.QObject):
             menu.insertSeparator(first)
         menu.setProperty("swContextRow", True)
         menu.resize(menu.sizeHint())
-
+        # SolidWorks shows the toolbar above the menu: the menu's own items stay where they were.
         grown = menu.height() - before.height()
         top = before.y() - grown
         screen = menu.screen().availableGeometry() if menu.screen() is not None else None
@@ -1396,7 +1416,7 @@ class ContextBar(QtCore.QObject):
                 self.dismiss()
                 return
         elif self.mode != "drawing" and dialog_open():
-
+            # (a click on a drawing view opens its Drawing View PropertyManager; SolidWorks keeps
             # the view's context toolbar up with it, read 3 RC2)
             self.dismiss()
             return

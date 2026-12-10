@@ -1,35 +1,35 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""An Inspection tab for drawings, as SolidWorks' Inspection add-in brings one (rough match, own wording).
 
+The add-in turns a drawing into an inspection report: every dimension becomes a numbered characteristic
+(balloon), with its nominal value and limits; the inspector types what was measured and the report says
+Pass or Fail, and goes to Excel. Here:
 
+- Create Inspection Project: numbers the sheet's characteristics (dimensions and hole callouts, notes, geometric
+  tolerances, surface finish and weld symbols; datums when the template says so) row by row or column by column
+  from the template's start number, and opens the report. The project is kept in the document (doc.Meta
+  "FreeWorksInspection", JSON).
+- Template Editor (Inspection Template): what is extracted, the numbering (start, Horizontal or Vertical), the
+  balloon shape, the default tolerance (one +/- or by the number of decimals, X.X, X.XX ...), and the default
+  classification and inspection method of a new characteristic. Save as Default keeps it for new projects.
+- Edit Inspection Project: the characteristics in order; Move Up / Move Down / Renumber, Remove (it stays out on
+  Update), Add Characteristic (the annotations picked on the sheet, removed ones too), and each one's
+  Classification (Incidental, Minor, Major, Critical), Operation and Inspection Method.
+- Update Inspection Project: numbers new characteristics on, drops deleted ones, keeps what was typed.
+- Balloon Characteristics: a numbered balloon next to every dimension (the drawing's own balloons, so they
+  move, edit and print like any balloon); Remove Balloons takes them away again.
+- Inspection Report: the table. Item, Zone (the sheet zone, columns 1, 2 ... from the left, rows A, B ... from the
+  top), Type, Requirement, Nominal, Lower, Upper, Measured, Result, Classification, Method, Notes. The limits come
+  from the dimension's tolerance (Symmetric, Bilateral, Limit); a dimension without a tolerance takes the
+  template's default. A geometric tolerance or a surface finish is checked against its value (0 to the value);
+  a note or a weld takes Pass or Fail typed in. Measured and Notes are typed in; Result follows. A click on a
+  row selects the characteristic.
+- Export to Excel (.xlsx, no other software needed), to CSV, and the ballooned sheet to PDF.
+- Delete Inspection Project: the sheet's project and its balloons go.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The tab shows on drawings only (SolidWorks' Inspection works from the drawing), after Evaluate; Tools > Add-Ins
+lists it and takes it away. Every button works with no project yet: it makes one first.
+"""
 
 _FW_SEEN = set()
 
@@ -803,8 +803,8 @@ def delete_project(doc, page):
 
 if Gui is not None:
     class TemplateEditor(QtWidgets.QDialog):
-        ""
-
+        """SolidWorks' Inspection Template Editor, as one box: extraction, numbering, balloons, default tolerance,
+        classification and method. OK sets this sheet's project; Save as Default keeps it for new projects."""
 
         def __init__(self, doc, page):
             super().__init__(Gui.getMainWindow())
@@ -912,8 +912,8 @@ if Gui is not None:
             return data
 
     class EditProject(QtWidgets.QDialog):
-        ""
-
+        """SolidWorks' Edit Inspection Project: the characteristics, their order, classification, operation and
+        inspection method; Add Characteristic and Remove."""
 
         def __init__(self, doc, page):
             super().__init__(Gui.getMainWindow())

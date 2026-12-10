@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menus on the window chrome.
 
+- A CommandManager tab: Tabs > (every tab with a tick; untick hides the tab), Use Large Buttons with
+  Text, Show Description (the tooltips' description line), Customize CommandManager... (tabmenu-1121)
+- The CommandManager buttons, the quick access row, any toolbar or the status bar: Enable
+  CommandManager | Toolbars > (two columns, a tick on each shown toolbar) | Customize..., the
+  first and last greyed with no document (SolidWorks 2024 read, rcmenus/swread/live/chrome.md).
+- The heads-up View toolbar: each of its buttons with a tick; unticked buttons are not shown.
+- The Task Pane tabs or its title row: Customize (SolidWorks shows nothing else).
+- The PropertyManager title: its buttons (OK, Cancel...), Keep Visible (the pin), Help.
 
-
-
-
-
-
-
-
-
-
-
-
+The FeatureManager blank area keeps fmmenu's own menu. Hidden tabs and heads-up buttons are kept
+in the add-on's parameters (Customize group) so they come back the same after a restart.
+"""
 
 _FW_SEEN = set()
 
@@ -46,7 +46,7 @@ T_CUSTOMIZE_CM = "Customize CommandManager..."
 T_CUSTOMIZE = "Customize..."
 T_CM = "Enable CommandManager"
 T_TOOLBARS = "Toolbars"
-NO_DOC_GREY = ("Structure System", "View (Heads-Up)")
+NO_DOC_GREY = ("Structure System", "View (Heads-Up)")     # greyed in SolidWorks' Toolbars list with no document
 
 LAST = [None]       # the menu shown last (checks)
 
@@ -81,8 +81,8 @@ def large_buttons():
 
 # --------------------------------------------------------------------------- the CommandManager
 def _catalog_titles():
-    ""
-
+    """Every part tab the Tabs menu lists, shown or hidden: the ones hidden by default (Direct Editing, Mold
+    Tools...) too, so they can be ticked back on (SolidWorks lists every tab)."""
     from . import catalog
     out = [t for t, _spec in catalog.TABS]
     try:
@@ -112,7 +112,7 @@ def set_tab_shown(shell, title, on):
             pool = [p.title for p in getattr(getattr(shell, "topbar", None), "pages", [])]
         shown = [t for t in pool if t not in hidden and t not in off and t != title]
         if not shown:
-            return False
+            return False            # SolidWorks keeps at least one tab
         hidden.append(title)
     _set_list(HIDDEN_TABS, hidden)
     try:
@@ -243,7 +243,7 @@ def rcmenus_shell():
 
 
 def _doc_tabs_kind():
-    ""
+    """cmmenu-1126: "assembly", "drawing" or "part": SolidWorks' Tabs > lists that document type's tabs."""
     try:
         from . import asmtabs
         if asmtabs._assembly_active():
@@ -343,10 +343,10 @@ def refresh_tooltips():
 
 
 def tabs_menu(shell):
-    ""
-
-
-
+    """cmmenu-1126: SolidWorks 2024 (swreads-1119/flyouts-1120/tabs-menu.jpg): a tab's right-click is the
+    CommandManager's menu: Enable CommandManager, Use Large Buttons with Text | Tabs >, Toolbars > |
+    Customize... (no Show Description, no Customize CommandManager...); while Customize is open the tab
+    items (Add Tab, Copy Tab, Rename Tab..., Delete Tab) follow."""
     menu = toolbars_menu(shell)
     menu.setObjectName("SWToolMenu_CommandManagerTabs")
     try:
@@ -359,8 +359,8 @@ def tabs_menu(shell):
 
 
 def _tabs_menu_1121(shell):          # cmmenu-1126: the tabmenu-1121 layout, kept for reference only
-    ""
-
+    """SolidWorks' right-click on a CommandManager tab (tabmenu-1121): Tabs >, Use Large Buttons with Text,
+    Show Description | Customize CommandManager... (the Customize mode's tab items between, while it is open)."""
     menu = QtWidgets.QMenu(shell.window)
     menu.setObjectName("SWToolMenu_CommandManagerTabs")
     tabs = menu.addMenu(T_TABS)
@@ -373,7 +373,7 @@ def _tabs_menu_1121(shell):          # cmmenu-1126: the tabmenu-1121 layout, kep
     top = getattr(shell, "topbar", None)
     for p in (top.pages if top is not None else []):
         if p.title not in _catalog_titles() and p.title not in _cm_hidden_titles():
-
+            # a tab another part of FreeWorks adds (assembly, native toolbars): shown while it is there
             _check(tabs, _label(p.title), True, lambda on, page=p: (not on) and _drop_page(shell, page))
     _check(menu, T_LARGE, large_buttons(), lambda on: set_large_buttons(shell, on), "SWToolMenu_TabLargeButtons")
     _check(menu, T_DESCRIPTION, show_description(), set_show_description, "SWToolMenu_TabShowDescription")
@@ -432,7 +432,7 @@ def set_command_manager_shown(shell, on):
     top = getattr(shell, "topbar", None)
     if top is None:
         return
-
+    # the quick access row stays: only the tabs and their buttons go, as SolidWorks
     for w in (top.tabs, top.stack, top.chevron, top.collapse_button):
         if alive(w):
             w.setVisible(on)
@@ -465,8 +465,8 @@ class _ToolbarRow(QtWidgets.QCheckBox):
 
 
 def toolbar_rows(shell):
-    ""
-
+    """(name, shown, enabled) for SolidWorks' Toolbars list: every toolbar of the add-on, in
+    alphabetical order as SolidWorks lists them (read of SolidWorks 2024, chrome.md A3)."""
     from . import swtoolbars
     has_doc = App.ActiveDocument is not None
     names = sorted((title for title, _keys in swtoolbars.TOOLBARS), key=lambda t: t.lower())
@@ -474,7 +474,7 @@ def toolbar_rows(shell):
 
 
 def _fill_toolbar_columns(shell, menu):
-    ""
+    """SolidWorks' Toolbars submenu: the toolbars in two columns, a tick on each shown one."""
     from . import swtoolbars
     rows = toolbar_rows(shell)
     widget = QtWidgets.QWidget(menu)
@@ -501,9 +501,9 @@ def _fill_toolbar_columns(shell, menu):
 
 
 def toolbars_menu(shell):
-    ""
-
-
+    """Right-click on the CommandManager buttons, the quick access row, a toolbar or the status
+    bar, as SolidWorks 2024: Enable CommandManager | Toolbars > | Customize... (the first and
+    last greyed with no document; read chrome.md A3/A5)."""
     menu = QtWidgets.QMenu(shell.window)
     menu.setObjectName("SWToolMenu_Toolbars")
     has_doc = App.ActiveDocument is not None
@@ -562,7 +562,7 @@ def hud_extras():
 
 
 def _sync_hud_extras(shell, hud):
-    ""
+    """The added commands as buttons at the row's end (SolidWorks' heads-up toolbar takes them)."""
     from . import catalog
     from .widgets import CommandButton
     want = [k for k in hud_extras() if k in catalog.BY_KEY]
@@ -667,7 +667,7 @@ def _task_tabs(shell):
 
 
 def task_pane_menu(shell):
-    ""
+    """Right-click on a Task Pane tab: SolidWorks 2024 shows one entry, Customize (read chrome.md A9)."""
     menu = QtWidgets.QMenu(shell.window)
     menu.setObjectName("SWToolMenu_TaskPane")
     _plain(menu, "Customize", lambda: _customize(shell))

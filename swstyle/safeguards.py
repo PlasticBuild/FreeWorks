@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""One guard for every FreeWorks event filter: never run one on a deleted Qt object.
 
+FreeWorks installs about 210 event filters. When a part or a drawing closes, Qt can still deliver an
+event (a timer's repaint, a hover leave) to a filter whose own widget, or the watched widget, is
+already deleted on the C++ side; Python code that then touches it reads freed memory and FreeCAD
+crashes (Features 11-13: QWidget::window <- isActiveWindow <- palette <- initPainter, from a PySide
+eventFilter, after a part closed; Drawings' close-while-hovering crash had the same shape).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+install() wraps the eventFilter of every FreeWorks class (one already loaded, and any class whose
+object is later handed to installEventFilter), so that the filter:
+- does nothing when the filter or the watched object is no longer valid (shiboken.isValid),
+- does nothing when the watched widget's window chain has a deleted widget in it,
+- treats a RuntimeError ("Internal C++ object already deleted") as "not handled",
+- does nothing when what it is given is not an event (PySide 6 sometimes passes a QWidgetItem).
+The filters' own code is left as it is.
+"""
 
 _FW_SEEN = set()
 
@@ -173,7 +173,7 @@ def _ours(cls):
 
 
 def guard_loaded():
-    ""
+    """Wrap the filters of the FreeWorks classes loaded now. Returns how many were wrapped."""
     n = 0
     for name, mod in list(sys.modules.items()):
         if mod is None or name.split(".")[0] not in PACKAGES:
@@ -194,9 +194,9 @@ _orig_single = None
 
 
 def _single_shot(*args, **kwargs):
-    ""
-
-
+    """QTimer.singleShot(ms, obj.method) from FreeWorks code: obj is made the timer's context, so
+    Qt drops the call when obj is deleted before the timer fires (a widget's own delayed work after
+    its PropertyManager, part or drawing closed). Other forms and other callers are left as they are."""
     try:
         if len(args) == 2 and not kwargs and isinstance(args[0], int):
             fn = args[1]
@@ -267,8 +267,8 @@ def release():
 
 
 def install():
-    ""
-
+    """At start-up: the event filter guard (classes loaded later get it when their filter is
+    installed) and the timer context for FreeWorks' singleShot(ms, obj.method) calls."""
     global _orig_install, _orig_single, _orig_remove, HOLD
     # a switch to start without the guard (PC check 11-14: a crash at 125 % while Dark was applied from
     # the Python console showed the guard's frame; this tells whether the guard is part of it)

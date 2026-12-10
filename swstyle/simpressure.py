@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Pressure Vessel Design study, as SolidWorks has it (New Study > Specialized Simulation > Pressure Vessel Design).
 
-
-
-
-
-
-
-
-
+- The study holds no part setup of its own: its Setup combines the results of static studies of the part that share
+  one mesh, either as a Linear combination (each study's results times its factor, added) or as SRSS (the square root
+  of the sum of the squares of the factored results, component by component).
+- Run runs the static studies that have no result yet, then writes the combined result into the study. Stress,
+  Displacement and Strain plots show it as for a static study.
+- Stress Linearization (right-click a Stress plot, Linearize): pick two locations across the wall. The stresses along
+  that line are split, component by component, into membrane (the mean), bending (the linear part) and peak (what
+  is left), as pressure vessel codes ask, with the principal stresses and the stress intensity of each."""
 
 _FW_SEEN = set()
 
@@ -82,7 +82,7 @@ def new_study(doc, name):
 
 
 def candidates(doc):
-    ""
+    """The static studies a Pressure Vessel Design study can combine (SolidWorks: static studies of the part)."""
     from . import simtypes
     return [o for o in doc.Objects if o.TypeId == "Fem::FemAnalysis" and getattr(o, simtypes.TYPE, "") != KIND
             and simtypes.study_type(o) == "static"]
@@ -205,9 +205,9 @@ def _settings(m):
 
 
 def _remesh_alike(first, st, progress=None):
-    ""
-
-
+    """Gmsh can mesh the same part with the same settings a few nodes apart; SolidWorks' meshes of such studies are
+    the same. A study meshed with the first study's settings takes the first study's mesh and runs again. Studies
+    meshed with other settings are left as they are (False)."""
     from . import addintabs
     m0, m1 = _mesh_of(first), _mesh_of(st)
     if m0 is None or m1 is None or m0 is m1 or _settings(m0) != _settings(m1) or not m0.FemMesh.Nodes:
@@ -228,8 +228,8 @@ _SKIP_NAMES = {"Label", "Label2", "Visibility", "Group", "ExpressionEngine", "Pr
 
 
 def _inputs(st):
-    ""
-
+    """A fingerprint of what a study solves: its fixtures, loads, material, mesh and solver settings, and the size of
+    the part it meshes (not its results). A changed fingerprint marks the study out of date, as SolidWorks does."""
     import hashlib
     from . import simplots
     parts = []
@@ -411,8 +411,8 @@ def _principal(s):
 
 
 def linearize(a, start, end, store=True):
-    ""
-
+    """Stress Linearization along the line start -> end (mm): {"length", "rows": {row: {column: MPa}}} with
+    SolidWorks' rows (Membrane, Bending, Membrane + Bending, Peak and Total at each end)."""
     import numpy as np
     res = result(a)
     if res is None:
@@ -447,8 +447,8 @@ def last_linearization(a):
 
 # --------------------------------------------------------------------------- the tree
 def study_rows(a, Row):
-    ""
-
+    """SolidWorks' tree (interface read swread/READ-LIST-1119.md, part 4): the study, a single Setup row, and Results
+    once it has run. Setup's tooltip says how it combines which studies."""
     from . import simtree
     root = Row("%s (-%s-)" % (a.Label, simtree.config_name(a.Document)), "SIM_PressureVessel", a, "study")
     tip = "%s: %s" % (method_word(a), ", ".join("%s x %g" % (st.Label, f) for st, f in studies(a)) or "no study yet")
@@ -715,7 +715,7 @@ if Gui is not None:
     NO_STUDY = "You need one or more static studies of the part to combine. Make a static study first."
 
     def open_setup(a):
-        if not candidates(a.Document):
+        if not candidates(a.Document):          # SolidWorks says so in a message, not an empty PM
             QtWidgets.QMessageBox.information(Gui.getMainWindow(), "Pressure Vessel Design", NO_STUDY)
             return None
         return _show(SetupPM(a))

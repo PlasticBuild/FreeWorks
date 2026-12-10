@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' 3D Views tab (MBD): views of the model captured under a name, shown as pictures.
 
+Capture 3D View keeps the camera and which bodies and features are shown, under "3D View1", "3D View2"...
+in the document (doc.Meta SW3DViews, saved with the file). The tab lists them with a picture each;
+a double-click opens the view (camera and visibility as captured). Right-click a view: Open, Update View
+(the current view replaces it), Rename, Delete; the empty area: Capture 3D View.
 
-
-
-
-
-
-
+The tab is a pane under the graphics area (View > 3D Views, or the SWStyle_3DViews command).
+"""
 
 _FW_SEEN = set()
 
@@ -84,7 +84,7 @@ def _picture(doc, name):
 
 
 def capture(name=None, doc=None):
-    ""
+    """SolidWorks' Capture 3D View: the current view under a new name. The name."""
     doc = doc or _doc()
     v = _view()
     if doc is None or v is None:

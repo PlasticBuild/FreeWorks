@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Drawings of assemblies, as SolidWorks:
 
+- Model View and the Drawing View PM: Reference Configuration lists the assembly's configurations,
+  Display State its display states, and "Show in exploded or model break state" shows the
+  view exploded (a list picks the exploded view when there are several). The view keeps what it
+  was made with: it is not changed by showing another configuration, display state or the
+  exploded/collapsed state in the assembly window.
+- Hide / Show components in a view (the view's own hidden list; the assembly is not changed).
+- Balloons and Auto Balloon take their item numbers from the Bill of Materials: the sheet's BOM
+  for that view, else the assembly's own BOM, else the BOM's numbering in assembly order.
+  On an exploded view they point at the components where the view shows them.
 
+How: such a view draws a "view model" (FwDrawingViewModel, in the drawing) instead of the
+assembly. It is a compound of the components as that configuration / display state / exploded
+view shows them (with the explode line sketches), rebuilt when the drawing rebuilds; another
+configuration than the assembly's active one is read when the view is made or changed (the
+assembly shows that configuration for a moment, then its own again).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The drawing code that asks a view for its model (drawviews.source_shapes) gets the assembly back
+for a view model, so BOMs, Model Items, balloons, the View Palette and Open assembly work as on
+any assembly view; section / detail / break views made from such a view draw the same model.
+"""
 
 _FW_SEEN = set()
 
@@ -162,7 +162,7 @@ class ViewProviderViewModel:
     def attach(self, vobj):
         self.Object = vobj.Object
         try:
-            vobj.ShowInTree = False
+            vobj.ShowInTree = False     # SolidWorks' drawing tree has no such row (the views name the assembly)
         except Exception as _fw_err:
             _fw_log("asmdrawing.py:166", _fw_err)
 
@@ -430,7 +430,7 @@ def _mark(v, vm):
 
 
 def hide_components(view, comps, hide=True):
-    ""
+    """Hide / Show Components in this view (SolidWorks' view right-click): the assembly is not changed."""
     vm = model_of(view)
     names = list(vm.HiddenComponents) if vm is not None else []
     for c in comps:
@@ -652,7 +652,7 @@ def _page_of(view):
 
 
 def bom_numbers(view):
-    ""
+    """{part number: item number} the view's balloons use (SolidWorks: the BOM's ITEM NO.)."""
     from . import drawtables
     asm = assembly_of_view(view)
     if asm is None:
@@ -693,7 +693,7 @@ def bom_numbers(view):
     for r in rows[1:]:
         if len(r) > 1 and r[1] and r[1] not in out:
             out[drawtables.unstrike(r[1]) if hasattr(drawtables, "unstrike") else r[1]] = r[0]
-
+    # by identity: the rows of a part's configurations all read its bare part number (SolidWorks)
     for key, item in ident.items():
         if key not in out:          # only the configurations' own identities: a shown part number keeps its row
             out[key] = item
@@ -897,7 +897,7 @@ def _fill_assembly(panel, doc, asm, config=None, state=None, exploded=None):
 
 
 def _config_changed(panel, doc):
-    ""
+    """SolidWorks: another Reference Configuration shows that configuration's own display state."""
     names, cur = display_states(doc, panel.config.currentText().replace(" <Link to parent>", ""))
     if cur in names:
         panel.display_state.blockSignals(True)
@@ -1009,9 +1009,9 @@ def _patch_view_pm():
         linked = DS.parent_of(v) is not None or v.TypeId in (
             "TechDraw::DrawViewSection", "TechDraw::DrawViewDetail", "TechDraw::DrawComplexSection")
         if linked:
-
+            # SolidWorks: a projected / section / detail view follows its parent's configuration
             self.config.setItemText(self.config.currentIndex(), self.config.currentText() + " <Link to parent>")
-
+            # pkg308 (look audit AN3): shown as SolidWorks shows it, not greyed (greyed is hidden: an empty
             # group); the one entry is the parent's configuration, so the combo can't pick another
             cur = self.config.currentText()
             self.config.blockSignals(True)

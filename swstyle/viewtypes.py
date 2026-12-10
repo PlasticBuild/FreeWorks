@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Hide/Show Items by type (View > Hide/Show, Heads-up View > Hide/Show Items):
+View Planes, View Axes, View Origins, View Coordinate Systems, View Points, View Sketches,
+View Curves, View Primary Planes, View Center of Mass, View Bounding Box, Temporary Axes and
+Hide All Types (t_hide_all_types.htm, BUTTONS.md B5); from the SolidWorks 2024 View > Hide/Show menu
+also Bodies, All Annotations, Grid, Dimension Names and Sketch Planes.
 
-
-
-
-
-
-
-
-
-
+Each type command is a check-box toggle over every object of that type in the active document.
+Hide All Types hides them all (bodies stay) and puts back what was shown when pressed again.
+Grid and Dimension Names are switches over the Sketcher settings; Temporary Axes and Sketch Planes
+are drawn into the view, not kept in the document.
+"""
 
 _FW_SEEN = set()
 
@@ -51,7 +51,7 @@ TYPES = {
                      lambda o: type(getattr(o, "Proxy", None)).__name__ == "CenterOfMass"),
     "BoundingBox": ("View Bounding Box", "Shows or hides the Bounding Box.",
                     lambda o: type(getattr(o, "Proxy", None)).__name__ == "BoundingBox"),
-
+    # sheet metal and weldments (SolidWorks 2024 View > Hide/Show > Bend Lines, Weld Bead)
     "BendLines": ("Bend Lines", "Shows or hides the bend lines of the flat pattern.",
                   lambda o: any(getattr(p, "BendLines", None) is o for p in o.InList)),
     "WeldBead": ("Weld Bead", "Shows or hides all weld beads.",
@@ -60,8 +60,8 @@ TYPES = {
 
 
 def _is_body(o):
-    ""
-
+    """A solid or surface body as SolidWorks counts them: a Part Design Body, or a top-level Part
+    feature with faces that no other shape uses (a Boolean's tools are not bodies of their own)."""
     if o.TypeId == "PartDesign::Body":
         return True
     if not o.isDerivedFrom("Part::Feature") or o.isDerivedFrom("Part::Part2DObject"):
@@ -137,12 +137,12 @@ def is_visible(o):
     return origin is None or origin.ViewObject is None or bool(origin.ViewObject.Visibility)
 
 
-
+# SolidWorks keeps each Hide/Show type as a setting of the document: the button stays pressed (or not) in a
 # part with no item of that type, and items made later follow it. Kept in the document's Meta (saved with it).
 FLAG = "FreeWorksHideShow:"
 
 
-DEFAULT_OFF = ("Planes", "PrimaryPlanes", "Axes", "Origins")
+DEFAULT_OFF = ("Planes", "PrimaryPlanes", "Axes", "Origins")   # SolidWorks: reference geometry hidden in a new part
 
 
 def flag(key, doc=None):
@@ -183,9 +183,9 @@ KEPT = "FreeWorksHideShowKept:"     # + type: what showed when the type was turn
 
 
 def _keep(key, objs, doc):
-    ""
-
-
+    """Turned off: remember which items of the type showed and which there were, so turning it on again
+    brings back only those (SolidWorks' Hide/Show types are display filters: an item hidden on its own
+    stays hidden) and the ones made meanwhile. Kept in the document's Meta (saved with it)."""
     import json
     doc = doc or App.ActiveDocument
     if doc is None:
@@ -314,7 +314,7 @@ class _TemporaryAxes:
         col.rgb.setValue(0.25, 0.25, 0.25)
         style = coin.SoDrawStyle()
         style.lineWidth.setValue(1.0)
-        style.linePattern.setValue(0xF0FF)
+        style.linePattern.setValue(0xF0FF)     # centreline dash, like SolidWorks' axis
         sep.addChild(col)
         sep.addChild(style)
         for line in self.axes():
@@ -344,8 +344,8 @@ TEMP_AXES = _TemporaryAxes()
 
 
 class _SketchPlanes(_TemporaryAxes):
-    ""
-
+    """View > Hide/Show > Sketch Planes: the plane of every sketch, drawn as a see-through square
+    around its geometry like SolidWorks' plane outline (not kept in the document)."""
 
     MARGIN = 0.2    # of the sketch size, on each side
     MIN_HALF = 25.0     # mm, for an empty or very small sketch
@@ -439,7 +439,7 @@ def grid_shown(doc=None):
 
 
 def set_grid(on, doc=None):
-    ""
+    """SolidWorks' grid is a document setting: every sketch shows it or none does."""
     App.ParamGet(_SKETCHER + "/General").SetBool("ShowGrid", bool(on))
     for sk in _sketches(doc):
         vo = getattr(sk, "ViewObject", None)
@@ -567,8 +567,8 @@ _installed = False
 
 
 class _FollowFlags:
-    ""
-
+    """An item made while its type is hidden (View Points off, then a new point) is hidden too, as in
+    SolidWorks. Only documents that hold a hidden type are looked at."""
 
     def __init__(self):
         self.pending = {}          # doc name -> object names
@@ -626,7 +626,7 @@ def install():
         if Gui.Command.get(name) is None:
             Gui.addCommand(name, make())
         checkstate.register(name, _STATE[name])
-
+    # SolidWorks' look in the graphics area: silhouette edges on round faces, the grey origin arrows
     for module in ("silhouette", "modelorigin"):
         try:
             import importlib

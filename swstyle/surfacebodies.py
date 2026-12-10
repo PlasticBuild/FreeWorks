@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Surface Bodies folder.
 
+SolidWorks: a part with surface bodies shows "Surface Bodies(n)" at the top of the tree, above Solid
+Bodies. It lists each surface body as it is now, named after the feature that last made or changed
+it: Surface-Extrude1 and Surface-Loft1, then after Trim Surface only Surface-Trim1, after Knit only
+Surface-Knit1. A body's row hides and shows it, and selects it. Thicken and Cut with Surface use a
+surface but keep it (it stays in the folder, usually hidden); Knit, Trim, Extend, Untrim, a surface
+Fillet or Chamfer and Delete Face take the surfaces they change.
 
-
-
-
-
-
-
-
-
-
+FreeWorks' surface features are document objects with a shape of faces and no solid. The folder and
+its rows are plain FeaturePython rows that only hold the list: they never need a rebuild.
+"""
 
 _FW_SEEN = set()
 

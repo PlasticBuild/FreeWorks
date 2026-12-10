@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: SolidWorks' Hide Dimension Line / Hide Extension Line on a drawing dimension.
 
+TechDraw 1.1 draws a dimension's dimension line and extension lines as one path, and has no property to hide
+either. The choice is kept on the dimension (SWHideDimLine / SWHideExtLine, "1" when hidden) and applied to
+what TechDraw draws: the hidden segments are taken out of the dimension's line path (and the arrowheads go with a
+hidden dimension line). It goes again when the dimension (or its view) recomputes, on selection, and on a slow
+timer that runs only while some dimension hides a line. (Not the scene's changed signal: with anything connected
+to it, Qt measures every TechDraw item as it is added, and a big assembly view drew 6x slower.)
+The dimension right-click (the right-click thread's drawmenu.dimension_items) gets the two items at run time.
+Insert Model Items keeps a sketch dimension's Hide Dimension Line (the sketch flag FWDimDisplay "<name>:HideDimLine").
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Break Lines (the Dimension PM's Leaders tab, SWBreakLines "1", SWBreakGap "" = the document's gap): the dimension's
+straight lines get a gap where other dimensions' dimension and extension lines cross them (Document Properties >
+Dimensions > Break dimension/extension lines: Gap, Break around dimension arrows only). The geometry is dimbreak's.
+SolidWorks 2026: the lines also break around other dimensions' text (the text box and the gap around it), and the
+breaks follow when a dimension moves (the redraw runs again on its change).
+"""
 
 _FW_SEEN = set()
 
@@ -44,6 +44,113 @@ ARROW_TYPE = 65545         # QGIArrow
 _TIMER = []                # the slow fallback timer (runs while some dimension hides a line)
 _BUSY = [False]
 _PENDING = [False]
+
+# Line styles (the Dimension PM's Leaders tab, as SOLIDWORKS: Leader/Dimension Line Style and Extension Line Style):
+# a dimension's dimension line and extension lines drawn dashed, phantom, chain, center or stitch. TechDraw draws a
+# dimension's lines solid only, so the drawn path is cut into dashes here, as Break Lines cuts it (the same redraw:
+# on change, recompute, selection and the slow timer). SWDimLineStyle / SWExtLineStyle, "" = Solid.
+# Off: the styles are neither shown in the PM nor drawn.
+DIM_LINE_STYLES = False
+DIM_STYLE, EXT_STYLE = "SWDimLineStyle", "SWExtLineStyle"
+LINE_STYLES = ("Solid", "Dashed", "Phantom", "Chain", "Center", "Stitch")
+DASH_MM = {"Solid": (), "Dashed": (2.0, 1.0), "Phantom": (6.0, 1.0, 1.0, 1.0, 1.0, 1.0), "Chain": (6.0, 1.0, 1.0, 1.0),
+           "Center": (8.0, 1.5, 1.5, 1.5), "Stitch": (0.6, 0.6)}      # drawpmparts.DASHES, in sheet mm
+REZ = 10.0                 # TechDraw's scene units per sheet mm
+
+# Shapers: other modules that redraw a dimension's lines in this same pass (drawradleader: bent leader length,
+# Foreshortened, second outside arrow). Each has wants(dim) -> bool and shape(dim, item, path_item, segs, arrows)
+# -> segs; it gets TechDraw's sub-paths, before Hide, line styles and Break Lines, and may move the arrowheads.
+SHAPERS = []
+
+
+def _shaped(o):
+    return any(_wants(s, o) for s in SHAPERS)
+
+
+def line_style(dim, which):
+    """The dimension's Solid / Dashed / ... for DIM_STYLE or EXT_STYLE (Solid while the switch is off)."""
+    if not DIM_LINE_STYLES:
+        return "Solid"
+    v = getattr(dim, which, "") or "Solid"
+    return v if v in DASH_MM else "Solid"
+
+
+def set_line_style(dim, which, style):
+    if which not in dim.PropertiesList:
+        dim.addProperty("App::PropertyString", which, "FreeCAD",
+                        "Leader/Dimension Line Style" if which == DIM_STYLE else "Extension Line Style")
+    setattr(dim, which, "" if style == "Solid" else style)
+    try:
+        dim.touch()                     # TechDraw draws it again (solid), then the style is cut in
+    except Exception as _fw_err:
+        _fw_log("drawdimlines.py:line style", _fw_err)
+
+
+def _cubic(p0, p1, p2, p3, n=16):
+    out = []
+    for k in range(1, n + 1):
+        t = k / float(n)
+        u = 1 - t
+        out.append((u ** 3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t ** 3 * p3[0],
+                    u ** 3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t ** 3 * p3[1]))
+    return out
+
+
+def polyline(seg):
+    """A sub-path's points, its curves flattened."""
+    pts = []
+    i = 0
+    while i < len(seg):
+        t, x, y = seg[i]
+        if t == 2 and i + 2 < len(seg) and pts:
+            pts += _cubic(pts[-1], (x, y), (seg[i + 1][1], seg[i + 1][2]), (seg[i + 2][1], seg[i + 2][2]))
+            i += 3
+            continue
+        pts.append((x, y))
+        i += 1
+    return pts
+
+
+def dash(seg, pattern):
+    """The sub-path seg cut into dashes of pattern (on, off, on, off... in path units): a list of sub-paths. The
+    pattern runs on along the whole sub-path, round its bends."""
+    if not pattern or sum(pattern) <= 0:
+        return [seg]
+    pts = polyline(seg)
+    out, cur = [], None
+    k, left = 0, pattern[0]
+    for a, b in zip(pts, pts[1:]):
+        L = math.hypot(b[0] - a[0], b[1] - a[1])
+        pos = 0.0
+        while L - pos > 1e-9:
+            step = min(left, L - pos)
+            p0 = (a[0] + (b[0] - a[0]) * pos / L, a[1] + (b[1] - a[1]) * pos / L)
+            pos += step
+            p1 = (a[0] + (b[0] - a[0]) * pos / L, a[1] + (b[1] - a[1]) * pos / L)
+            if k % 2 == 0:                          # a dash: drawn
+                if cur is None:
+                    cur = [(0, p0[0], p0[1])]
+                cur.append((1, p1[0], p1[1]))
+            left -= step
+            if left <= 1e-9:
+                if k % 2 == 0 and cur is not None:
+                    out.append(cur)
+                    cur = None
+                k = (k + 1) % len(pattern)
+                left = pattern[k]
+    if cur is not None and len(cur) > 1:
+        out.append(cur)
+    return out
+
+
+def styled(segs, tips, dim_style, ext_style, rez=REZ):
+    """segs with the dimension line sub-paths in dim_style and the extension lines in ext_style."""
+    out = []
+    for seg in segs:
+        style = dim_style if _is_dim_line(seg, tips) else ext_style
+        pat = tuple(v * rez for v in DASH_MM.get(style, ()))
+        out.extend(dash(seg, pat) if pat else [seg])
+    return out
 
 
 def hidden(dim, which):
@@ -136,9 +243,13 @@ def _scenes():
     return out
 
 
+def _styled_dim(o):
+    return line_style(o, DIM_STYLE) != "Solid" or line_style(o, EXT_STYLE) != "Solid"
+
+
 def _dims(doc):
     return [o for o in doc.Objects if o.TypeId == "TechDraw::DrawViewDimension"
-            and (hidden(o, DIM_LINE) or hidden(o, EXT_LINE) or breaks(o))]
+            and (hidden(o, DIM_LINE) or hidden(o, EXT_LINE) or breaks(o) or _styled_dim(o) or _shaped(o))]
 
 
 def breaks(dim):
@@ -329,14 +440,16 @@ def apply_all():
     _BUSY[0] = True
     n = 0
     try:
-        want, alldims = {}, set()
+        want, alldims, objs = {}, set(), {}
         for doc in App.listDocuments().values():
             for o in doc.Objects:
                 if o.TypeId == "TechDraw::DrawViewDimension":
                     alldims.add(o.Name)
             for o in _dims(doc):
+                objs[o.Name] = o
                 want[o.Name] = (hidden(o, DIM_LINE), hidden(o, EXT_LINE), breaks(o),
-                                break_gap(o) if breaks(o) else 0.0, _arrows_only(o) if breaks(o) else False)
+                                break_gap(o) if breaks(o) else 0.0, _arrows_only(o) if breaks(o) else False,
+                                line_style(o, DIM_STYLE), line_style(o, EXT_STYLE))
         _keep_timer(bool(want))
         if not want:
             return 0
@@ -365,22 +478,41 @@ def apply_all():
                 name = it.data(1)
                 if name not in want or it.childItems() is None:
                     continue
-                hd, he, br, gap, arrows_only = want[name]
+                hd, he, br, gap, arrows_only, ds, es = want[name]
+                dashed = ds != "Solid" or es != "Solid"
+                shapers = [s for s in SHAPERS if _wants(s, objs[name])]
                 kids = it.childItems()
                 arrows = [c for c in kids if c.type() == ARROW_TYPE]
                 tips = [(c.pos().x(), c.pos().y()) for c in arrows]
                 for c in kids:
                     if c.type() != PATH_TYPE:
                         continue
-                    if not br:
+                    if not br and not dashed and not shapers:
                         p = filter_path(c.path(), tips, hd, he)
                         if p is not None:
                             c.setPath(p)
                             n += 1
                         continue
                     raw = _raw(name, c)
-                    segs = [seg for seg in raw if not ((_is_dim_line(seg, tips) and hd) or
+                    shaped = raw
+                    for s in shapers:
+                        try:
+                            shaped = s.shape(objs[name], it, c, shaped, arrows)
+                        except Exception as _fw_err:
+                            _fw_log("drawdimlines.py:shaper", _fw_err)
+                    if shapers:
+                        tips = [(a.pos().x(), a.pos().y()) for a in arrows]     # a shaper may move them
+                    segs = [seg for seg in shaped if not ((_is_dim_line(seg, tips) and hd) or
                                                       (not _is_dim_line(seg, tips) and he))]
+                    if dashed:
+                        segs = styled(segs, tips, ds, es)
+                    if not br:
+                        new = _build(segs)
+                        if _signature(new) != _signature(c.path()) or new.elementCount() != c.path().elementCount():
+                            c.setPath(new)
+                            n += 1
+                        _RAW[name] = (raw, _signature(c.path()))
+                        continue
                     src = cut_arrows if arrows_only else cut_lines
                     cutters = []
                     for other, lines in src.items():
@@ -390,7 +522,7 @@ def apply_all():
                             cutters.append((c.mapFromScene(QtCore.QPointF(*a)).toTuple(),
                                             c.mapFromScene(QtCore.QPointF(*b)).toTuple()))
                     broken = break_subpaths([list(x) for x in segs], cutters, gap * 10.0)
-                    if not arrows_only:
+                    if not arrows_only:          # SolidWorks 2026: around the other dimensions' text too
                         rects = []
                         for other, boxes in cut_text.items():
                             if other == name:
@@ -411,6 +543,14 @@ def apply_all():
     finally:
         _BUSY[0] = False
     return n
+
+
+def _wants(s, o):
+    try:
+        return bool(s.wants(o))
+    except Exception as _fw_err:
+        _fw_log("drawdimlines.py:shaper wants", _fw_err)
+        return False
 
 
 def _later(*_):
@@ -459,7 +599,8 @@ class _SelObserver:
     def _go(self, doc, obj):
         try:
             o = App.getDocument(doc).getObject(obj)
-            if o is not None and o.TypeId == "TechDraw::DrawViewDimension" and (hidden(o, DIM_LINE) or hidden(o, EXT_LINE) or breaks(o)):
+            if o is not None and o.TypeId == "TechDraw::DrawViewDimension" and (hidden(o, DIM_LINE) or hidden(o, EXT_LINE) or breaks(o)
+                                                                                or _styled_dim(o)):
                 _later()
         except Exception as _fw_err:
             _fw_log("drawdimlines.py:464", _fw_err)
@@ -494,9 +635,9 @@ def text_box(dim):
 
 
 def on_line(drawmenu, dim):
-    ""
-
-
+    """True when the right-click (drawmenu's last point) is off the dimension's text, i.e. on its dimension
+    line, extension lines or arrows (SolidWorks offers Hide Dimension/Extension Line only there). Worked out
+    from the document, not the scene (wrapping TechDraw's scene items can delete them)."""
     try:
         gv, pos = drawmenu._LAST.get("view"), drawmenu._LAST.get("pos")
         if gv is None or pos is None:
@@ -521,7 +662,7 @@ def _wrap_menu():
     def dimension_items(dim):
         out = items0(dim)
         if not on_line(drawmenu, dim):
-            return out
+            return out                  # SolidWorks: only a right-click on the dimension's lines offers them
         try:
             extra = [rcmenus.action("HideDimensionLine",
                                     "Show Dimension Line" if hidden(dim, DIM_LINE) else "Hide Dimension Line",
@@ -554,7 +695,7 @@ class _Observer:
     def slotRecomputedObject(self, obj):
         try:
             if obj.TypeId == "TechDraw::DrawViewDimension" and (hidden(obj, DIM_LINE) or hidden(obj, EXT_LINE)
-                                                                or breaks(obj)):
+                                                                or breaks(obj) or _styled_dim(obj)):
                 _later()
         except Exception as _fw_err:
             _fw_log("drawdimlines.py:558", _fw_err)

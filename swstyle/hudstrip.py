@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' heads-up Display Style and View Settings flyouts: a strip of icon buttons down from the
+button, each named in its tooltip, the one in use pressed (the style the view is drawn in; the View
+Settings that are on). They were text lists, and View Settings had no pictures at all.
 
-
-
-
-
-
-
+View Settings has its name beside each button (SolidWorks 2024 live read, 11-20: icon and text rows);
+Display Style stays icons only. A click on a button or its name runs it and closes the strip, as
+SolidWorks does; Esc or a click outside closes it too. The heads-up Display Style button keeps showing the style in use (widgets.STYLE_BUTTONS).
+"""
 
 _FW_SEEN = set()
 
@@ -32,7 +32,8 @@ class _Name(QtWidgets.QLabel):
     """A row's name: a click on it is a click on its button."""
 
     def __init__(self, button, parent):
-        super().__init__(button.binding.cmd.label, parent)
+        from .i18n import command_label
+        super().__init__(command_label(button.binding.cmd), parent)
         self.button = button
         self.setObjectName("SWHudStripName_" + button.binding.cmd.key)
         self.setContentsMargins(4, 0, 8, 0)
@@ -63,7 +64,8 @@ class Strip(QtWidgets.QWidget):
             b.setFixedSize(BUTTON, BUTTON)
             b.binding.resolve()
             b.binding.update_state()
-            b.setToolTip(b.binding.cmd.label)
+            from .i18n import command_label
+            b.setToolTip(command_label(b.binding.cmd))
             b.installEventFilter(self)
             if named:
                 row = QtWidgets.QHBoxLayout()
@@ -88,7 +90,7 @@ def fill_flyout(shell, menu, keys):
     act.setDefaultWidget(strip)
     menu.addAction(act)
     width = strip.sizeHint().width() + 2
-
+    # as narrow as the strip, like SolidWorks' (FlyoutMenu sizes itself for text rows on show)
     menu._fit = lambda: (menu.setMinimumWidth(width), menu.setMaximumWidth(width))
     menu.setProperty("swHudStrip", True)
     menu.strip = strip

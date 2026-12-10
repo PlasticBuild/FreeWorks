@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks drawing commands not in the other drawing modules: Spell Checker (Annotation tab, Tools),
+Automatic Border (Sheet Format tab, while editing the sheet format) and the Markup tab (Draw, Markup Note,
+Eraser, Zoom to Markup, Markup Options).
 
-
-
-
-
+Spell Checker word list: drawwords.txt.gz next to this file (English word frequency list from pyspellchecker,
+MIT licence, see drawwords-LICENSE.txt), plus drawing words, plus the user's own words (Add)."""
 
 _FW_SEEN = set()
 
@@ -73,8 +73,8 @@ WORD = re.compile(r"[A-Za-z][A-Za-z']*")
 
 
 def text_items(page):
-    ""
-
+    """[(object, field, text)] of the sheet's text a spelling check reads: notes and other FreeWorks
+    annotations with text, TechDraw text annotations, dimension text."""
     out = []
     for o in page.Views:
         t = getattr(o, "SWText", None)
@@ -305,8 +305,9 @@ def _html(s):
 
 # =========================================================================== Automatic Border
 def border_svg(w, h, rows=4, cols=8, margins=(10.0, 10.0, 10.0, 10.0), thickness=0.7, zone_line=0.35,
-               tick=5.0, text=3.5, letters_rows=True, start="Bottom right"):
-    """The sheet's border with zone ticks and labels, as an SVG the size of the sheet (mm)."""
+               tick=5.0, text=3.5, letters_rows=True, start="Bottom right", cuts=None):
+    """The sheet's border with zone ticks and labels, as an SVG the size of the sheet (mm). cuts: the zone edges
+    (column edges left to right, row edges bottom to top, sheet mm, y up) when they are not even."""
     top, bottom, left, right = margins
     x0, y0, x1, y1 = left, top, w - right, h - bottom
     out = ['<rect x="%g" y="%g" width="%g" height="%g" fill="none" stroke="#000" stroke-width="%g"/>'
@@ -316,37 +317,54 @@ def border_svg(w, h, rows=4, cols=8, margins=(10.0, 10.0, 10.0, 10.0), thickness
                % (ix0, iy0, ix1 - ix0, iy1 - iy0, zone_line))
     from_right = "right" in start.lower()
     from_bottom = "bottom" in start.lower()
+    shared = _zones_shared()
 
     def label(i, n, letters):
+        if shared:                          # the zone references' letters (I, O, Q left out)
+            from . import drawsheet
+            return drawsheet.zone_label(i, letters)
         return chr(ord("A") + i) if letters else str(i + 1)
 
+    if cuts:
+        xs = [min(max(x, ix0), ix1) for x in cuts[0]]
+        ys = [min(max(h - y, iy0), iy1) for y in reversed(cuts[1])]       # svg y down: top row first
+        cols, rows = len(xs) - 1, len(ys) - 1
+    else:
+        xs = [ix0 + (ix1 - ix0) * i / max(1, cols) for i in range(cols + 1)]
+        ys = [iy0 + (iy1 - iy0) * j / max(1, rows) for j in range(rows + 1)]
     font = 'font-family="osifont, Arial" font-size="%g" text-anchor="middle"' % text
-    dx = (ix1 - ix0) / max(1, cols)
     for i in range(cols):
         if i:
-            x = ix0 + i * dx
+            x = xs[i]
             for ya, yb in ((y0, iy0), (iy1, y1)):
                 out.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="#000" stroke-width="%g"/>'
                            % (x, ya, x, yb, zone_line))
         k = cols - 1 - i if from_right else i
         t = label(k, cols, not letters_rows)
-        cx = ix0 + (i + 0.5) * dx
+        cx = (xs[i] + xs[i + 1]) / 2.0
         for cy in ((y0 + iy0) / 2.0, (iy1 + y1) / 2.0):
             out.append('<text x="%g" y="%g" %s>%s</text>' % (cx, cy + text * 0.35, font, t))
-    dy = (iy1 - iy0) / max(1, rows)
     for j in range(rows):
         if j:
-            y = iy0 + j * dy
+            y = ys[j]
             for xa, xb in ((x0, ix0), (ix1, x1)):
                 out.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="#000" stroke-width="%g"/>'
                            % (xa, y, xb, y, zone_line))
         k = rows - 1 - j if from_bottom else j
         t = label(k, rows, letters_rows)
-        cy = iy0 + (j + 0.5) * dy
+        cy = (ys[j] + ys[j + 1]) / 2.0
         for cx in ((x0 + ix0) / 2.0, (ix1 + x1) / 2.0):
             out.append('<text x="%g" y="%g" %s>%s</text>' % (cx, cy + text * 0.35, font, t))
     return ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="0 0 %g %g">%s</svg>'
             % (w, h, w, h, "".join(out)))
+
+
+def _zones_shared():
+    try:
+        from . import drawsheet
+        return bool(drawsheet.ZONES_SHARED)
+    except Exception:
+        return False
 
 
 def borders_of(page):
@@ -372,6 +390,12 @@ def automatic_border(page, **kw):
     s.SWAnnotation = "AutoBorder"
     s.addProperty("App::PropertyString", "SWBorderZones", "FreeCAD", "rows x columns")
     s.SWBorderZones = "%dx%d" % (kw.get("rows", 4), kw.get("cols", 8))
+    if _zones_shared() and not kw.get("cuts"):          # the border's zones are the sheet's (Zone Parameters)
+        try:
+            from . import drawsheet
+            drawsheet.store_border_zones(page, kw)
+        except Exception as _fw_err:
+            _fw_log("drawmarkup.py:border zones", _fw_err)
     try:
         s.LockPosition = True
     except Exception as _fw_err:
@@ -435,12 +459,33 @@ class AutomaticBorderPanel(D._Panel):
         f.addRow("Text height", self.text)
         lay.addLayout(f)
         self.lay.addWidget(box)
+        if _zones_shared():
+            self._from_zones()
         self.delete = QtWidgets.QPushButton("Delete Border", self.form)
         self.delete.setObjectName("SWBorderDelete")
         self.delete.setEnabled(bool(borders_of(self.page)))
         self.delete.clicked.connect(self.delete_border)
         self.lay.addWidget(self.delete)
         self.deleted = False
+
+    def _from_zones(self):
+        """The PM opens on the sheet's zones (Sheet Properties > Zone Parameters), as SolidWorks shares them."""
+        try:
+            from . import drawsheet
+            o = drawsheet.border_options(self.page)
+        except Exception as _fw_err:
+            _fw_log("drawmarkup.py:zones in", _fw_err)
+            return
+        self.rows.setValue(int(o["rows"]))
+        self.cols.setValue(int(o["cols"]))
+        self.letters.setCurrentIndex(0 if o.get("letters_rows", True) else 1)
+        self.start.setCurrentText(o.get("start", "Bottom right"))
+        for s, v in zip(self.margins, o["margins"]):
+            s.setValue(float(v))
+        for s, k in ((self.thick, "thickness"), (self.zone_line, "zone_line"), (self.tick, "tick"),
+                     (self.text, "text")):
+            if k in o:
+                s.setValue(float(o[k]))
 
     def options(self):
         return dict(rows=int(self.rows.value()), cols=int(self.cols.value()),
@@ -751,7 +796,7 @@ COMMANDS = {
                                   "Draws markups with a finger or pen on a touch screen (a touch draws, as Draw)."),
 }
 
-MARKUP_ON = []
+MARKUP_ON = []          # [True] while Markup is on (SolidWorks greys the tab's other tools until then)
 TAB_TOOLS = ("FreeWorks_DrawMarkupColor", "FreeWorks_DrawMarkupDraw", "FreeWorks_DrawMarkupEraser",
              "FreeWorks_DrawMarkupSelect", "FreeWorks_DrawMarkupTouch", "FreeWorks_DrawMarkupNote")
 

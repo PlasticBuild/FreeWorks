@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Material row in the FeatureManager tree.
 
+A SolidWorks part shows "Material <not specified>" in its tree. Right-click > Edit Material
+opens the material list; after Apply the row shows the material's name and Mass Properties uses
+its density (1000 kg/m^3 while none is set).
 
-
-
-
-
-
-
-
+Here the row is a small document object, made with the part's first Body and saved with the
+part. Picking a material also sets each Body's ShapeMaterial when the material comes from
+FreeCAD's own library, so FreeCAD's tools see it too.
+"""
 
 _FW_SEEN = set()
 
@@ -35,7 +35,7 @@ NAME = "Material"
 NOT_SPECIFIED = "Material <not specified>"
 DEFAULT_DENSITY = 1000.0   # kg/m^3
 
-
+# SolidWorks' folder names, and where FreeCAD keeps the same kind of material.
 FOLDERS = [
     ("Steel", ("Standard/Metal/Steel",)),
     ("Iron", ("Standard/Metal/Iron",)),
@@ -47,7 +47,7 @@ FOLDERS = [
     ("Woods", ("Standard/Wood",)),
     ("Other Non-metals", ("Standard/Glass", "Standard/Carbon", "Standard/Aggregate", "Standard")),
 ]
-
+# Common materials by the names SolidWorks users know, with their usual densities (kg/m^3).
 COMMON = [
     ("Steel", "Plain Carbon Steel", 7800), ("Steel", "AISI 1020", 7900), ("Steel", "AISI 304", 8000),
     ("Steel", "Alloy Steel", 7700),
@@ -76,7 +76,7 @@ def row(doc):
 
 
 def known_density(name):
-    ""
+    """kg/m^3 of a material SolidWorks users know by name (Brass 8500), or None."""
     for _folder, n, value in COMMON:
         if n.lower() == (name or "").lower():
             return float(value)
@@ -93,10 +93,10 @@ def library_density(mat):
 
 
 def current(doc):
-    ""
+    """(density in kg/m^3, material name) of the part's material, or (None, None).
 
-
-
+    The Material row decides; a part saved with only a Body ShapeMaterial (older FreeWorks, or
+    FreeCAD's own material tool) uses that material's density, or the known one for its name."""
     obj = row(doc)
     if obj is not None and obj.MaterialName:
         return float(obj.Density), obj.MaterialName
@@ -190,9 +190,9 @@ def apply(doc, name, value, uuid=""):
 
 
 def _into_configuration(doc, name):
-    ""
-
-
+    """A material set per configuration (Configure Material): Edit Material changes the shown
+    configuration's material, as in SolidWorks. Without this the next Show Configuration put the old one
+    back (matcfg_check)."""
     try:
         from . import configmanager as cm, configs, configtable as ct
         t = cm.table(doc)
@@ -353,8 +353,8 @@ def make(doc):
 
 
 class MaterialDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Material dialog: folders of materials on the left, the pick's properties on
+    the right, Apply and Close."""
 
     def __init__(self, doc, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -496,7 +496,7 @@ def _busy(doc, again):
 
 
 def _new_document(doc_name):
-    ""
+    """A new, empty part gets the row first, so it sits above the Body as in SolidWorks."""
     try:
         doc = App.getDocument(doc_name)
     except Exception:
@@ -533,6 +533,6 @@ _observer = None
 
 def install():
     global _observer
-    if _observer is None:
+    if App.GuiUp and _observer is None:
         _observer = _Observer()
         App.addDocumentObserver(_observer)

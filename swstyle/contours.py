@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Selected Contours box on Extrude, Cut, Revolve and Revolved Cut.
 
+SolidWorks: the feature's PropertyManager ends with a Selected Contours box. With it open, a
+click inside an area bounded by sketch geometry picks that region (Sketch7-Region<1>), and a
+click on a sketch entity picks the closed contour it belongs to (Sketch7-Contour<1>); the
+feature is then made from the picked regions and contours only. When the sketch can't make a
+feature as it is (overlapping or crossing geometry), the box opens by itself, waiting for picks.
 
+FreeCAD makes a feature from the whole sketch. Here the picks are kept on a hidden 2D object
+right after the sketch in the body ("Selected Contours"): it remakes the picked faces from the
+sketch on every recompute (a region is kept as a point inside it, a contour as one of its
+edges), and the feature's profile is that object. With no picks the profile is the sketch again.
+While the box is open the sketch shows and the picked areas are shaded.
 
-
-
-
-
-
-
-
-
-
-
+FreeCAD 26.3+ (Mod/FreeWorks NativeExtrudeFrom, off until the PC check shows the same solids): Extrude /
+Cut From Offset, and From Surface/Face/Plane on a plane parallel to the sketch, are kept in the Pad /
+Pocket's own Start (StartType, StartOffset, StartReference): no hidden profile object, and FreeCAD's
+own file. The rest (Vertex, a sloped or curved face, Thin, picks) keeps the profile object.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -43,7 +48,7 @@ LIST = "SWStyle_SelectedContoursList"
 TITLE = "Selected Contours"
 HINT = ("Pick a sketch entity for its closed contour, or pick inside an area bounded by "
         "sketch geometry for a region.")
-SHADE = (0.93, 0.62, 0.5)
+SHADE = (0.93, 0.62, 0.5)        # the picked areas, as SolidWorks shades them
 
 
 # ---- regions of a sketch ------------------------------------------------------------------
@@ -81,8 +86,8 @@ def _local(sketch):
 
 
 def _external_edges(sketch):
-    ""
-
+    """The sketch's external (projected model) edges, in its own plane. SolidWorks' converted
+    model edges are sketch lines and bound regions; FreeCAD keeps them as external geometry."""
     out = []
     try:
         for geo in list(sketch.ExternalGeo)[2:]:        # the first two are the sketch's own axes
@@ -123,7 +128,7 @@ def regions(sketch):
 
 
 def crossing(sketch):
-    ""
+    """True when sketch geometry crosses or overlaps (SolidWorks then asks for contours)."""
     edges = _local(sketch).Edges
     if len(edges) < 2:
         return False
@@ -148,9 +153,9 @@ def _element_map(sketch):
 
 
 def stable_edge(sketch, edge_name):
-    ""
-
-
+    """A contour pick's key that stays with its entity when the sketch is edited: g<id>, the
+    entity's geometry id from the sketch's element map (EdgeN renumbers when an entity before it
+    is deleted, SolidWorks keeps the contour). EdgeN itself when the sketch has no map."""
     for mapped, element in _element_map(sketch).items():
         if element == edge_name and mapped.endswith(";SKT") and mapped[0] == "g" and "v" not in mapped:
             return mapped[:-4]
@@ -165,9 +170,9 @@ def edge_name(sketch, key):
 
 
 def contour_of(sketch, edge_name_or_key, open_ok=False):
-    ""
-
-
+    """The closed wire of the sketch (local) holding that edge, or None. open_ok: an open chain
+    counts too (SolidWorks takes an open contour for a Thin Feature: Triple Clamp's 3 mm slot cut
+    from one line, Mid-Plane)."""
     shape = _local(sketch)
     name = edge_name(sketch, edge_name_or_key)
     if not name:
@@ -316,9 +321,9 @@ def _straight_band(wire, d, left):
 
 
 def _rounded(wire, radius, left_d, right_d):
-    ""
-
-
+    """SolidWorks' Auto-fillet corners: an open chain of lines with a round at each corner, the
+    round's inside radius `radius` (the chain is the wall's one edge or its middle, so the round on
+    the chain is wider by the wall on the inside of the bend). Arcs and lines in one line stay."""
     edges = wire.OrderedEdges if hasattr(wire, "OrderedEdges") else wire.Edges
     if radius <= 0 or len(edges) < 2 or any(not isinstance(e.Curve, Part.Line) for e in edges):
         return wire
@@ -404,7 +409,7 @@ def thin_faces(wires, kind, t1, t2, reverse, part="wall", fillet=0.0):
 
 
 def _from_distance(sketch, opts):
-    ""
+    """How far along the sketch's normal the feature starts (SolidWorks' From)."""
     mode = getattr(opts, "From", "") or "Sketch Plane"
     if mode == "Offset":
         return float(opts.FromOffset)
@@ -429,10 +434,10 @@ def _from_distance(sketch, opts):
 
 
 def _from_face(sketch, opts, shape=None):
-    ""
-
-
-
+    """From Surface/Face/Plane on a face that is not a plane parallel to the sketch (a sloped plane,
+    a curved face): the face, in global coordinates; None when the start is a plain distance.
+    SolidWorks starts the feature on such a face too: each point of the profile starts where the
+    face is above it, and the far end is the face moved by the depth."""
     if (getattr(opts, "From", "") or "") != "Surface/Face/Plane":
         return None
     if shape is None:
@@ -640,7 +645,7 @@ class SelectedContours:
             return
         part = None
         if getattr(obj, "Thin", False) and getattr(obj, "CapEnds", False):
-
+            # Cap ends only where SolidWorks offers it (a first, base extrude): anywhere else the stored
             # tick must not turn the thin wall into the whole outer area (alloy wheel ring, real-use pass)
             users = [o for o in obj.InList if getattr(o, "Profile", None) and o.Profile[0] == obj]
             if users and not any(caps_allowed(u) for u in users):
@@ -781,7 +786,7 @@ def cavity_of(feature):
 
 
 def caps_allowed(feature):
-    ""
+    """SolidWorks shows Cap ends on a thin base extrude with a closed profile only."""
     if feature.TypeId != "PartDesign::Pad" or getattr(feature, "BaseFeature", None) is not None:
         return False
     sketch = sketch_of(feature)
@@ -926,8 +931,179 @@ class _Plain:
 
 
 def settings(feature):
-    """The feature's profile object, or the plain settings when it has none."""
-    return helper_of(feature) or _Plain()
+    """The feature's profile object, FreeCAD 26.3's own Start, or the plain settings."""
+    return helper_of(feature) or _native_settings(feature) or _Plain()
+
+
+# ---- FreeCAD 26.3+: From in the Pad / Pocket's own Start ----------------------------------
+
+NATIVE_FROM = "NativeExtrudeFrom"
+FW_PREFS = "User parameter:BaseApp/Preferences/Mod/FreeWorks"
+SW_OFFSET = "SWFromOffset"
+START_MODES = ("Profile plane", "Offset", "Reference")
+START_ROWS = ("labelStart", "startMode", "labelStartOffset", "startOffsetEdit", "labelStartReference",
+              "lineStartReference", "buttonStartReference")
+
+
+def native_from_on(feature=None):
+    """FreeCAD 26.3+, a Pad or Pocket with its own Start, and Mod/FreeWorks NativeExtrudeFrom."""
+    try:
+        if tuple(int(x) for x in App.Version()[:2]) < (26, 3):
+            return False
+        if feature is not None and (feature.TypeId not in ("PartDesign::Pad", "PartDesign::Pocket")
+                                    or "StartType" not in feature.PropertiesList):
+            return False
+        return App.ParamGet(FW_PREFS).GetBool(NATIVE_FROM, False)
+    except Exception:
+        return False
+
+
+def start_sign(feature, sketch):
+    """+1 when FreeCAD's Start offset goes the sketch's normal way, -1 when it goes the other way: it
+    follows the feature's direction (a Pocket's points into the sketch; Reversed turns it round),
+    SolidWorks' From offset follows the sketch."""
+    n = sketch.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
+    d = V(feature.Direction)
+    if d.Length > 1e-12:
+        s = 1.0 if d.dot(n) >= 0 else -1.0
+    else:
+        s = -1.0 if feature.TypeId == "PartDesign::Pocket" else 1.0
+    return -s if feature.Reversed else s
+
+
+def _parallel_plane(sketch, ref):
+    """ref is a flat face or plane parallel to the sketch (where FreeCAD's Reference start is exactly
+    SolidWorks' From Surface/Face/Plane)."""
+    if not ref or ref[0] is None:
+        return False
+    obj, subs = ref
+    sub = subs[0] if subs else ""
+    try:
+        shape = Part.getShape(obj, sub, needSubElement=True) if sub else Part.getShape(obj)
+    except Exception:
+        return False
+    if not shape.Faces:
+        return False
+    face = shape.Faces[0]
+    if face.Surface.TypeId != "Part::GeomPlane":
+        return False
+    n = sketch.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
+    u, v = face.Surface.parameter(face.CenterOfMass)
+    return abs(abs(face.normalAt(u, v).dot(n)) - 1.0) <= 1e-6
+
+
+def native_plan(merged, sketch):
+    """"Offset", "Reference" or None: whether FreeCAD's own Start can carry these settings."""
+    if merged.get("Picks") or merged.get("Thin"):
+        return None
+    mode = merged.get("From") or "Sketch Plane"
+    if mode == "Offset":
+        return "Offset"
+    if mode == "Surface/Face/Plane" and _parallel_plane(sketch, merged.get("FromRef")):
+        return "Reference"
+    return None
+
+
+def _native_settings(feature):
+    """FreeCAD 26.3's Start read as SolidWorks' From (None: no native From)."""
+    if not native_from_on(feature) or feature.StartType not in ("Offset", "Reference"):
+        return None
+    p = _Plain()
+    if feature.StartType == "Offset":
+        p.From = "Offset"
+        if SW_OFFSET in feature.PropertiesList:
+            p.FromOffset = float(getattr(feature, SW_OFFSET))
+        else:
+            sketch = sketch_of(feature)
+            p.FromOffset = float(feature.StartOffset) * (start_sign(feature, sketch) if sketch is not None else 1.0)
+    else:
+        p.From = "Surface/Face/Plane"
+        ref = feature.StartReference
+        p.FromRef = (ref[0], list(ref[1]) or [""]) if ref and ref[0] is not None else None
+    return p
+
+
+def _set_start(feature, sketch, plan, merged):
+    """Writes FreeCAD's own Start (plan None: back to the profile plane)."""
+    if plan is None:
+        if feature.StartType != "Profile plane":
+            feature.StartType = "Profile plane"
+        feature.StartReference = None
+        feature.StartOffset = 0.0
+        if SW_OFFSET in feature.PropertiesList:
+            setattr(feature, SW_OFFSET, 0.0)
+        return
+    if plan == "Offset":
+        off = float(merged.get("FromOffset") or 0.0)
+        if SW_OFFSET not in feature.PropertiesList:
+            feature.addProperty("App::PropertyFloat", SW_OFFSET, "Start", "From offset kept for the Extrude page (along the sketch's normal)")
+            try:
+                feature.setEditorMode(SW_OFFSET, 2)
+            except Exception as _fw_err:
+                _fw_log("contours.py:sw offset mode", _fw_err)
+        setattr(feature, SW_OFFSET, off)
+        feature.StartReference = None
+        feature.StartType = "Offset"
+        feature.StartOffset = off * start_sign(feature, sketch)
+    else:
+        obj, subs = merged["FromRef"]
+        sub = subs[0] if subs else ""
+        feature.StartReference = (obj, [sub]) if sub else (obj, [])
+        feature.StartOffset = 0.0
+        feature.StartType = "Reference"
+        if SW_OFFSET in feature.PropertiesList:
+            setattr(feature, SW_OFFSET, 0.0)
+
+
+def resign_start(feature):
+    """Reverse Direction on the extrude: FreeCAD's Start offset turns with it, SolidWorks' From does not."""
+    sketch = sketch_of(feature)
+    if sketch is None or not native_from_on(feature) or feature.StartType != "Offset" \
+            or SW_OFFSET not in feature.PropertiesList:
+        return False
+    want = float(getattr(feature, SW_OFFSET)) * start_sign(feature, sketch)
+    if abs(float(feature.StartOffset) - want) > 1e-9:
+        feature.StartOffset = want
+        return True
+    return False
+
+
+def push_start_widgets(view, feature):
+    """FreeCAD 26.3's panel writes its own Start rows on OK: they must say what the feature says."""
+    mode = view.findChild(QtWidgets.QComboBox, "startMode")
+    if mode is None:
+        return
+    i = START_MODES.index(feature.StartType) if feature.StartType in START_MODES else 0
+    edit = view.findChild(QtWidgets.QAbstractSpinBox, "startOffsetEdit")
+    if edit is not None:
+        edit.setProperty("rawValue", float(feature.StartOffset))
+    line = view.findChild(QtWidgets.QLineEdit, "lineStartReference")
+    if line is not None:
+        ref = feature.StartReference
+        if ref and ref[0] is not None:
+            sub = ref[1][0] if ref[1] else ""
+            line.setProperty("FeatureName", ref[0].Name)
+            line.setProperty("FaceName", sub)
+            line.setText("%s:%s" % (ref[0].Label, sub) if sub else ref[0].Label)
+        else:
+            line.setProperty("FeatureName", None)
+            line.setProperty("FaceName", None)
+            line.clear()
+    if mode.currentIndex() != i:
+        mode.setCurrentIndex(i)
+
+
+def hide_start_rows(view, feature):
+    """SolidWorks has one From box: FreeCAD 26.3's own Start rows go (kept when they hold a start the
+    From box does not show, i.e. native From switched off on a feature that has one)."""
+    if "StartType" not in feature.PropertiesList:
+        return
+    if feature.StartType != "Profile plane" and not native_from_on(feature):
+        return
+    for name in START_ROWS:
+        w = view.findChild(QtWidgets.QWidget, name)
+        if w is not None and not w.isHidden():
+            w.hide()
 
 
 def set_options(feature, **values):
@@ -943,6 +1119,21 @@ def set_options(feature, **values):
         # a contour picked as EdgeN is kept by its entity (g<id>), so it stays put when the sketch is edited
         values["Picks"] = [("C:" + stable_edge(sketch, p[2:])) if p.startswith("C:Edge") else p
                            for p in values.pop("picks")]
+    if native_from_on(feature):
+        # FreeCAD 26.3+: From in the feature's own Start where FreeCAD does exactly the same
+        cur = settings(feature)
+        merged = {k: getattr(cur, k, None) for k in ("Picks", "From", "FromOffset", "FromRef", "Thin", "FlipSide")}
+        merged.update({k: v for k, v in values.items() if k in merged})
+        plan = native_plan(merged, sketch)
+        if plan is not None:
+            _set_start(feature, sketch, plan, merged)
+            values.update(From="Sketch Plane", FromOffset=0.0, FromRef=None)     # no From left on a profile object
+        else:
+            if feature.StartType != "Profile plane":
+                for k in ("From", "FromOffset", "FromRef"):     # the profile object takes the From over
+                    values.setdefault(k, merged[k])
+            _set_start(feature, sketch, None, merged)
+        helper = helper_of(feature)
     current = {k: getattr(settings(feature), k, False) for k in ("Picks", "From", "Thin", "FlipSide")}
     current.update({k: v for k, v in values.items() if k in current})
     wanted = bool(current["Picks"]) or (current["From"] or "Sketch Plane") != "Sketch Plane" or \
@@ -1082,7 +1273,7 @@ class Contours(QtCore.QObject):
         self.header.setChecked(bool(self.picks or waiting))
         self.opened(self.header.isChecked())
         if not self.header.isChecked() and _no_body(feature) and App.GuiUp:
-
+            # SolidWorks keeps the sketch drawn while the feature can't be made (an open profile):
             # FreeCAD hides it, and with no preview the view went blank (tester run 3)
             self.sketch_was = sketch.ViewObject.Visibility
             sketch.ViewObject.Visibility = True
@@ -1247,7 +1438,7 @@ class Contours(QtCore.QObject):
         pick = None
         info = self.view.getObjectInfo((int(pos[0]), int(pos[1])))
         if info and info.get("Object") == sketch.Name and str(info.get("Component", "")).startswith("Edge"):
-
+            # an open line is a contour only for a Thin Feature (SolidWorks); otherwise a click near it
             # picks the region under the pointer
             if contour_of(sketch, info["Component"], open_ok=self._thin_on()) is not None:
                 pick = "C:" + stable_edge(sketch, info["Component"])
@@ -1281,7 +1472,7 @@ class Contours(QtCore.QObject):
         if self.overlay is not None:
             view, node = self.overlay
             try:
-                view.getSceneGraph().removeChild(node)
+                from . import scenedetach; scenedetach.detach_later(view.getSceneGraph(), node)
             except Exception as _fw_err:
                 _fw_log("contours.py:1081", _fw_err)
             self.overlay = None
@@ -1387,7 +1578,29 @@ class _Part(QtCore.QObject):
 
 
 class FromBox(_Part):
-    ""
+    """SolidWorks' From box at the top of Extrude: where the feature starts."""
+
+    def change(self, **values):
+        super().change(**values)
+        self._native_rows()
+
+    def _native_rows(self):
+        """FreeCAD 26.3: its own Start rows follow the feature (its OK writes them) and stay hidden."""
+        feature = self.feature()
+        if feature is None or "StartType" not in feature.PropertiesList:
+            return
+        try:
+            view = self.box.window()
+            push_start_widgets(view, feature)
+            hide_start_rows(view, feature)
+        except RuntimeError as _fw_err:
+            _fw_log("contours.py:start rows", _fw_err)
+
+    def _reversed(self, *args):
+        feature = self.feature()
+        if feature is not None and "StartType" in feature.PropertiesList and resign_start(feature):
+            self._native_rows()
+            feature.Document.recompute()
 
     def __init__(self, host, feature):
         super().__init__(host, feature)
@@ -1434,6 +1647,11 @@ class FromBox(_Part):
         self.flip.toggled.connect(self.offset_changed)
         self.box.destroyed.connect(lambda *a, s=self: s._unlisten())
         self.layout_for()
+        if "StartType" in feature.PropertiesList:      # FreeCAD 26.3+
+            rev = host.window().findChild(QtWidgets.QCheckBox, "checkBoxReversed")
+            if rev is not None:
+                rev.toggled.connect(lambda on, s=self: QtCore.QTimer.singleShot(0, s._reversed))
+            QtCore.QTimer.singleShot(0, self._native_rows)
 
     def note(self, text):
         try:
@@ -1446,7 +1664,7 @@ class FromBox(_Part):
         if ref and ref[0] is not None:
             sub = ref[1][0] if ref[1] and ref[1][0] else ""
             from . import pmboxes
-            self.ref.setText(pmboxes.sw_name(("%s of %s" % (sub, ref[0].Label)) if sub else ref[0].Label))
+            self.ref.setText(pmboxes.sw_name(("%s of %s" % (sub, ref[0].Label)) if sub else ref[0].Label))      # pick-450: SolidWorks' Face<1>
         else:
             self.ref.clear()
 
@@ -1460,12 +1678,12 @@ class FromBox(_Part):
             self._listen()
         else:
             # filled (or not a picking mode): view clicks go to the next box, Selected Contours
-
+            # (SW 15:40, Triple Clamp: the region clicks after the From face replaced the face)
             self._unlisten()
         self.note(self.msg.text() if self.msg.text() else "")
 
     def eventFilter(self, obj, event):
-
+        # SolidWorks: the From box is a selection box: a click in it makes it the active one again
         try:
             if obj is self.ref and event.type() in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.FocusIn):
                 if self.mode.currentText() in ("Surface/Face/Plane", "Vertex"):
@@ -1559,8 +1777,8 @@ def _alive_widget(widget):
 
 
 def _thin_label(feature, thin):
-    ""
-
+    """SolidWorks names a thin extrude Boss-Extrude-Thin1 / Cut-Extrude-Thin1 (and back when it is
+    unticked); a name the user typed is kept."""
     import re
     try:
         from . import naming
@@ -1592,7 +1810,7 @@ def _open_only(feature):
 
 
 class ThinBox(_Part):
-    ""
+    """SolidWorks' Thin Feature box: a wall along the profile instead of its area."""
 
     def __init__(self, host, feature):
         super().__init__(host, feature)
@@ -1643,7 +1861,7 @@ class ThinBox(_Part):
         self.capt_label = QtWidgets.QLabel("Cap Thickness", self.body)
         cap_form.addRow(self.capt_label, self.capt)
         inner.addLayout(cap_form)
-
+        # SolidWorks: Auto-fillet corners and its Fillet Radius, for the wall of an open profile
         self.rounds_ok = _open_only(feature) and getattr(feature, "TypeId", "") == "PartDesign::Pad"
         self.rounds = QtWidgets.QCheckBox("Auto-fillet corners", self.body)
         self.rounds.setObjectName(THIN_BOX + "AutoFillet")
@@ -1666,7 +1884,7 @@ class ThinBox(_Part):
         self.radius.valueChanged.connect(self.changed)
         self.layout_for()
         if not opts.Thin and _open_only(feature):
-
+            # SolidWorks: an extrude or cut of an open sketch is a thin feature, Thin Feature ticked
             from . import safe_later as _sl; _sl.later(0, lambda: self.on.setChecked(True) if _alive_widget(self.on) else None, self, "on")
 
     def layout_for(self):

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A sketch dimension changed and changed back gives the sketch it had, as in SolidWorks.
 
+In an under-defined sketch FreeCAD's solver shares a dimension change between the ends of what it
+dimensions. Take a free quadrilateral whose bottom is 220: at 242 both ends move out by 11. Back
+at 220, the solver starts from the 242 shape and lands on a different 220 shape, and the part
+changes. SolidWorks gives back the sketch as it was.
 
-
-
-
-
-
-
-
-
+This keeps a short history of each sketch's dimension changes: the dimensions before the change,
+and the geometry before and after it. When the dimensions come back to a set they had, and
+nothing in the sketch moved since (no drag, no new geometry), the geometry they had is put back.
+It holds the same constraints, so the solver keeps it."""
 
 _FW_SEEN = set()
 

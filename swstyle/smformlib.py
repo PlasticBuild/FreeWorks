@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks' own forming tools, standing in for the forming tools folder of SolidWorks' Design Library.
 
-
-
-
-
-
-
+SolidWorks ships louvers, lances, embosses and ribs ready to drop on a sheet metal face. FreeWorks builds its own
+(made here from simple solids, no SolidWorks files) the first time the Form Tool Feature needs them, saves them as
+parts in the user's FreeWorks folder ("Design Library/forming tools"), and opens them hidden so the Forming tool
+list offers them next to any forming tool part the user has open. A tool part can be opened and changed like any
+other; it is only built again when its file is missing.
+"""
 import os
 
 import FreeCAD as App
@@ -64,12 +64,12 @@ def _flange():
 
 
 TOOLS = (("dimple", _dimple), ("flange", _flange), ("lance", _lance), ("louver", _louver), ("rib", _rib))
-
+# extapps108: SolidWorks keeps its forming tools in category folders (embosses, extruded flanges, lances, louvers, ribs)
 CATEGORY = {"dimple": "embosses", "flange": "extruded flanges", "lance": "lances", "louver": "louvers", "rib": "ribs"}
 
 
 def tool_path(name):
-    ""
+    """The tool's part file in its category folder; a file an older FreeWorks left in the forming tools folder itself moves there."""
     root = folder()
     dest = os.path.join(root, CATEGORY.get(name, ""), name + ".FCStd")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -114,8 +114,8 @@ def build(name, maker, path):
 
 
 def ensure_files():
-    ""
-
+    """The forming tool parts on disk (built once, closed again), so the Design Library's forming tools
+    folder lists them as SolidWorks' does."""
     made = []
     open_files = {_key(d.FileName) for d in App.listDocuments().values() if d.FileName}
     for name, maker in TOOLS:
@@ -159,7 +159,7 @@ def tools():
                     except Exception as _fw_err:
                         App.Console.PrintLog("FreeCAD: forming tool classes: %s\n" % _fw_err)
                     if not _usable(doc):
-
+                        # a file left by an older FreeWorks whose tool no longer loads: make it again
                         App.Console.PrintLog("FreeCAD: forming tool %s rebuilt\n" % name)
                         App.closeDocument(doc.Name)
                         doc = build(name, maker, path)

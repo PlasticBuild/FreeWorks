@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' sketch dimensioning tools that FreeCAD has no command for.
 
+Fully Define Sketch adds the relations the drawn geometry already shows
+(Horizontal, Vertical, Collinear, Perpendicular, Parallel, Midpoint,
+Coincident, Tangent, Concentric, Equal), then dimensions until nothing is free:
+circle diameters and arc radii first, then every point's horizontal and
+vertical position from a datum (the sketch origin unless another point is
+picked), as baseline, chain or ordinate dimensions. Values are the geometry's
+own, so nothing moves.
 
+Each relation or dimension is tried before it is kept: one that leaves the
+degrees of freedom where they were, or that over-defines the sketch, is taken
+out again. The sketch's history gets one entry, so a single Undo takes it all
+back.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD words: relations are constraints, the origin is the sketch's root
+point (GeoId -1, PosId 1), H_Axis and V_Axis are GeoIds -1 and -2.
+"""
 
 _FW_SEEN = set()
 
@@ -826,9 +826,136 @@ def _leftovers(sketch, sk):
     return added
 
 
-def _place_labels(sketch, sk, placed, h_side, v_side):
-    ""
+ELLIPSE_OPTION = "FwFullyDefineEllipses"      # Sketcher/General, off by default
 
+
+def ellipses_on():
+    """Fully Define Sketch also defines ellipses and partial ellipses as SOLIDWORKS does: the major
+    axis Horizontal or Vertical (an angle when it is neither), the major and minor axis lengths. Off by
+    default (User parameter .../Sketcher/General, FwFullyDefineEllipses; Options > Sketch)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(ELLIPSE_OPTION, False)
+    except Exception:
+        return False
+
+
+def _ellipse_axes(sketch, g):
+    """(major, minor) axis line ids of ellipse g, its internal geometry shown first when hidden."""
+    def found():
+        lines = [c.First for c in sketch.Constraints
+                 if c.Type == "InternalAlignment" and c.Second == g and 0 <= c.First < len(sketch.Geometry)
+                 and sketch.Geometry[c.First].TypeId == "Part::GeomLineSegment"]
+        return lines if len(lines) == 2 else None
+    lines = found()
+    if lines is None:
+        try:
+            sketch.exposeInternalGeometry(g)
+        except Exception as _fw_err:
+            _fw_log("dimtools.py:ellipse axes", _fw_err)
+            return None
+        lines = found()
+    if lines is None:
+        return None
+    lines.sort(key=lambda i: -sketch.Geometry[i].length())
+    return lines[0], lines[1]
+
+
+def _ellipse_dimensions(sketch, sk):
+    """Fully Define for ellipses (FwFullyDefineEllipses): what positions and sizes leave free."""
+    added = []
+    if not ellipses_on():
+        return added
+    for g, kind in enumerate(sk.kinds):
+        if kind not in ("ellipse", "conic_arc") or not sk.wanted(g):
+            continue
+        if sketch.Geometry[g].TypeId not in ("Part::GeomEllipse", "Part::GeomArcOfEllipse"):
+            continue
+        sketch.solve()
+        if sketch.DoF <= 0:
+            break
+        axes = _ellipse_axes(sketch, g)
+        if axes is None:
+            continue
+        sketch.solve()
+        major, minor = axes
+        a = sketch.Geometry[major]
+        d = a.EndPoint - a.StartPoint
+        tries = []
+        if abs(d.y) <= 1e-7 * max(1.0, d.Length):
+            tries.append(_constraint("Horizontal", major))
+        elif abs(d.x) <= 1e-7 * max(1.0, d.Length):
+            tries.append(_constraint("Vertical", major))
+        else:
+            tries.append(_constraint("Angle", major, math.atan2(d.y, d.x)))
+        tries.append(_constraint("Distance", major, a.length()))
+        tries.append(_constraint("Distance", minor, sketch.Geometry[minor].length()))
+        for c in tries:
+            index = attempt(sketch, c, sketch.DoF)
+            if index is not None:
+                added.append(index)
+    return added
+
+
+SPLINE_OPTION = "FwFullyDefineSplines"      # Sketcher/General, off by default
+
+
+def splines_on():
+    """Fully Define Sketch also defines splines as SOLIDWORKS does (it dimensions the spline handles and
+    fixes their weights): every control point's weight is fixed and the points left free get horizontal
+    and vertical dimensions from the origin. Off by default (User parameter .../Sketcher/General,
+    FwFullyDefineSplines; Options > Sketch)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(SPLINE_OPTION, False)
+    except Exception:
+        return False
+
+
+def _spline_poles(sketch, g):
+    """The control point circles of spline g in pole order, its internal geometry shown first."""
+    def found():
+        return [c.First for c in sketch.Constraints
+                if c.Type == "InternalAlignment" and c.Second == g and 0 <= c.First < len(sketch.Geometry)
+                and sketch.Geometry[c.First].TypeId == "Part::GeomCircle"]
+    poles = found()
+    if not poles:
+        try:
+            sketch.exposeInternalGeometry(g)
+        except Exception as _fw_err:
+            _fw_log("dimtools.py:spline poles", _fw_err)
+            return []
+        poles = found()
+    return poles
+
+
+def _spline_dimensions(sketch, sk):
+    """Fully Define for splines (FwFullyDefineSplines): weights, then the control points' places."""
+    added = []
+    if not splines_on():
+        return added
+    for g, kind in enumerate(sk.kinds):
+        if kind != "spline" or not sk.wanted(g):
+            continue
+        sketch.solve()
+        if sketch.DoF <= 0:
+            break
+        poles = _spline_poles(sketch, g)
+        sketch.solve()
+        for i in poles:
+            index = attempt(sketch, _constraint("Weight", i, sketch.Geometry[i].Radius), sketch.DoF)
+            if index is not None:
+                added.append(index)
+        for i in poles:
+            c = sketch.Geometry[i].Center
+            for kind_xy, value in (("DistanceX", c.x), ("DistanceY", c.y)):
+                index = attempt(sketch, _constraint(kind_xy, i, 3, value), sketch.DoF)
+                if index is not None:
+                    added.append(index)
+    return added
+
+
+def _place_labels(sketch, sk, placed, h_side, v_side):
+    """Stacks the position dimensions outside the sketch, nearest first, as SolidWorks does:
+    horizontal ones above or below, vertical ones right or left."""
     size, (x0, x1, y0, y1) = sk.size()
     gap = max(size * 0.08, 2.0)
     count = {"x": 0, "y": 0}
@@ -860,6 +987,8 @@ def add_dimensions(sketch, sk, h_scheme="Baseline", v_scheme="Baseline", h_datum
     added += _position_dimensions(sketch, sk, "x", h_scheme, h_datum, None, placed)
     added += _position_dimensions(sketch, sk, "y", v_scheme, v_datum, None, placed)
     added += _leftovers(sketch, sk)
+    added += _ellipse_dimensions(sketch, sk)
+    added += _spline_dimensions(sketch, sk)
     _place_labels(sketch, sk, placed, h_side, v_side)
     return added
 
@@ -867,8 +996,8 @@ def add_dimensions(sketch, sk, h_scheme="Baseline", v_scheme="Baseline", h_datum
 # --------------------------------------------------------------------------- the whole run
 def fully_define(sketch, relations=RELATIONS, dimensions=True, entities=None, h_scheme="Baseline",
                  v_scheme="Baseline", h_datum=ORIGIN, v_datum=ORIGIN, h_side=1, v_side=1):
-    ""
-
+    """SolidWorks' Calculate. Returns a dict: relations {name: count}, dimensions (count), dof (left),
+    over (True when the sketch was over-defined to begin with: nothing is added then)."""
     result = {"relations": {}, "dimensions": 0, "dof": None, "over": False}
     dof, bad = state(sketch)
     if bad:

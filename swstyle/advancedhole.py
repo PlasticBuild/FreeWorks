@@ -1,38 +1,40 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Advanced Hole: one hole made of a stack of elements.
 
+SolidWorks: Insert > Features > Advanced Hole. Pick the near-side face; the Near Side and Far
+Side element stacks list Counterbore, Countersink, Straight, Straight Tap and Tapered elements,
+each with its own diameter and depth; Positions are sketch points on the face.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The PropertyManager shows SolidWorks' Near Side and Far Side element lists: Insert Element is a
+flyout of the element types, each element row is edited in Element Specification (standard,
+size, diameter, end condition, depth or angle), and the Far Side check turns the far stack on.
+The lists are stored as a short text, one element per line, near side first:
+    Counterbore 11 6.5
+    Straight 6.6 through
+    Countersink 12 90
+A line "far" switches to the far-side stack (those elements are cut from the other side, the
+first one at the far face). Each element is: kind, diameter, then depth (mm, or "through") or
+the angle for a countersink. Instead of a diameter an element can name a standard and a size, as
+SolidWorks' element list does from the Hole Wizard tables (holedata.py):
+    Counterbore ISO M6            the head of an M6 socket head cap screw
+    Straight ISO M6 through       its Normal clearance hole
+    Tap ISO M6 12                 the tap drill, 12 deep
+    Countersink ANSI-Inch 1/4     an 82 degree flat head countersink
+"""
 import math
+from copy import copy
 
 import FreeCAD as App
 import Part
 
 from . import simplefeature as sf
+from .i18n import tr
 from .simplefeature import Field
 
 V = App.Vector
 KINDS = ("counterbore", "countersink", "straight", "tapered", "tap", "cone")   # longer names first
 DEFAULT = "Counterbore 11 6.5\nStraight 6.6 through"
-FIT_NAMES = ("Close", "Normal", "Loose")
+FIT_NAMES = ("Close", "Normal", "Loose")      # SolidWorks' Fit (holedata.FITS)
 
 
 def parse(text):
@@ -58,7 +60,7 @@ def parse(text):
         if standard is not None and len(words) > 2:
             rest = words[3:]
             fit = "Normal"
-            if rest and rest[0].capitalize() in FIT_NAMES:
+            if rest and rest[0].capitalize() in FIT_NAMES:      # SolidWorks' Fit: Close / Normal / Loose
                 fit = rest[0].capitalize()
                 rest = rest[1:]
             diameter, value = from_standard(kind, standard, words[2].replace("_", " "), fit)
@@ -89,8 +91,8 @@ def _standard(word):
 
 
 def from_standard(kind, standard, size, fit="Normal"):
-    ""
-
+    """(diameter, depth or angle) of an element from the Hole Wizard tables; fit is SolidWorks'
+    Close / Normal / Loose (clearance holes, counterbores and countersinks)."""
     from . import holedata
     if kind == "counterbore":
         t = holedata.types("Counterbore", standard)[0]
@@ -226,7 +228,7 @@ def element(type_name="Straight", standard=None, size="", diameter=6.6, amount=N
 
 
 def has_fit(row):
-    ""
+    """SolidWorks shows Fit for a clearance hole, a counterbore and a countersink from a standard."""
     return bool(row.get("standard")) and row["type"] in ("Straight", "Counterbore", "Countersink")
 
 
@@ -315,11 +317,11 @@ except ImportError:      # bench without a GUI
 
 
 class Panel(sf.Panel):
-    ""
-
+    """SolidWorks' Advanced Hole page: Near Side and Far Side element flyout lists and the
+    Element Specification of the active element, in place of the Elements text."""
 
     def addSelection(self, doc, name, sub, point):
-
+        # pkg468: SolidWorks' Positions: with the Positions box active, each click on the part puts a hole
         # centre there (on the near side face's plane), as the Hole Wizard's Positions tab
         if getattr(self, "active", None) == "Positions" and point is not None and sub and \
                 sub.split(".")[-1].startswith("Face"):
@@ -339,10 +341,17 @@ class Panel(sf.Panel):
         obj.PositionPoints = list(obj.PositionPoints) + [point]
         try:
             Gui.Selection.clearSelection()
-            Gui.getMainWindow().statusBar().showMessage("%d hole position(s): click for another, or OK" % len(obj.PositionPoints), 6000)
+            Gui.getMainWindow().statusBar().showMessage(tr("%d hole position(s): click for another, or OK") % len(obj.PositionPoints), 6000)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: advanced hole position: %r\n" % (error,))
         self._changed()
+
+    def _add(self, form, field):
+        # The shared specification also defines properties on the saved feature.
+        display = copy(field)
+        display.label = tr("Elements" if field.name == "Elements" else field.label)
+        display.tip = tr(field.tip) if field.tip else ""
+        super()._add(form, display)
 
     def __init__(self, obj):
         super().__init__(obj)
@@ -360,9 +369,9 @@ class Panel(sf.Panel):
         far_box = QtWidgets.QWidget()
         far_box.setWindowTitle("Far Side")
         far_layout = QtWidgets.QFormLayout(far_box)
-        self.far_on = QtWidgets.QCheckBox("Far Side")
+        self.far_on = QtWidgets.QCheckBox(tr("Far Side"))
         self.far_on.setObjectName("SWAdvancedHole_FarSide")
-        self.far_on.setToolTip("Adds elements cut from the far side of the part")
+        self.far_on.setToolTip(tr("Adds elements cut from the far side of the part"))
         self.far_on.setChecked(bool(self.far))
         self.far_on.toggled.connect(self._far_toggled)
         far_layout.addRow(self.far_on)
@@ -374,34 +383,45 @@ class Panel(sf.Panel):
         boxes = self.form if isinstance(self.form, list) else [self.form]
         at = next((i for i, b in enumerate(boxes) if b.windowTitle() == "Near Side"), 0) + 1
         boxes[at:at] = [far_box, spec_box]
+        for box in boxes:
+            box.setWindowTitle(tr(box.windowTitle()))
         self.form = boxes
         self._fill()
+        try:
+            from . import advfav       # advfav-050: SolidWorks' Favorite group (switch)
+            advfav.install(self)
+        except Exception as _fw_err:
+            App.Console.PrintLog("FreeCAD advancedhole.py:advfav: %s\n" % (_fw_err,))
+        try:
+            from . import advcallout   # advcallout-050: Hole Callout group, Customize Callout (switch)
+            advcallout.install(self)
+        except Exception as _fw_err:
+            App.Console.PrintLog("FreeCAD advancedhole.py:advcallout: %s\n" % (_fw_err,))
 
     # ---- the lists
     def _side_box(self, layout, side):
         lst = QtWidgets.QListWidget()
         lst.setObjectName("SWAdvancedHole_%sList" % side.title())
-        lst.setToolTip(("Near Side" if side == "near" else "Far Side") +
-                       " elements, from the face into the part. Click one to edit it.")
+        lst.setToolTip(tr("Elements from the face into the part. Select one to edit it."))
         lst.setMaximumHeight(96)
         lst.currentRowChanged.connect(lambda row, s=side: self._pick_row(s, row))
         layout.addRow(lst)
         row = QtWidgets.QHBoxLayout()
         add = QtWidgets.QToolButton()
         add.setObjectName("SWAdvancedHole_%sInsert" % side.title())
-        add.setText("Insert Element")
-        add.setToolTip("Insert element below active element")
+        add.setText(tr("Insert Element"))
+        add.setToolTip(tr("Insert element below active element"))
         add.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         menu = QtWidgets.QMenu(add)
         for type_name in TYPES:
-            action = menu.addAction(type_name)
+            action = menu.addAction(tr(type_name))
             action.setObjectName("SWAdvancedHole_%sInsert_%s" % (side.title(), type_name.replace(" ", "")))
             action.triggered.connect(lambda checked=False, s=side, t=type_name: self.insert(s, t))
         add.setMenu(menu)
         delete = QtWidgets.QToolButton()
         delete.setObjectName("SWAdvancedHole_%sDelete" % side.title())
-        delete.setText("Delete Element")
-        delete.setToolTip("Delete active element")
+        delete.setText(tr("Delete Element"))
+        delete.setToolTip(tr("Delete active element"))
         delete.clicked.connect(lambda checked=False, s=side: self.delete(s))
         row.addWidget(add)
         row.addWidget(delete)
@@ -437,7 +457,7 @@ class Panel(sf.Panel):
         if self.side != side or not (0 <= self.current < len(stack)):
             return
         if side == "near" and len(stack) == 1:
-            self.error.setText("The near side keeps at least one element")
+            self.error.setText(tr("The near side keeps at least one element"))
             self.error.setVisible(True)
             return
         del stack[self.current]
@@ -472,16 +492,23 @@ class Panel(sf.Panel):
     def _spec_box(self, layout):
         self.e_type = QtWidgets.QComboBox()
         self.e_type.setObjectName("SWAdvancedHole_Type")
-        self.e_type.addItems(TYPES)
+        for kind in TYPES:
+            self.e_type.addItem(tr(kind), kind)
         self.e_standard = QtWidgets.QComboBox()
         self.e_standard.setObjectName("SWAdvancedHole_Standard")
         from . import holedata
-        self.e_standard.addItems([CUSTOM] + list(holedata.STANDARDS))
+        self.e_standard.addItem(tr(CUSTOM), CUSTOM)
+        for standard in holedata.STANDARDS:
+            self.e_standard.addItem(standard, standard)
         self.e_size = QtWidgets.QComboBox()
         self.e_size.setObjectName("SWAdvancedHole_Size")
         self.e_fit = QtWidgets.QComboBox()
         self.e_fit.setObjectName("SWAdvancedHole_Fit")
-        self.e_fit.addItems(list(FIT_NAMES))
+        for fit in FIT_NAMES:
+            # Bare "Close" translates as a window command in many native locales.
+            source = fit + " fit"
+            caption = tr(source)
+            self.e_fit.addItem(fit if caption == source else caption, fit)
         self.e_diameter = QtWidgets.QDoubleSpinBox()
         self.e_diameter.setObjectName("SWAdvancedHole_Diameter")
         self.e_diameter.setRange(0.01, 10000.0)
@@ -489,18 +516,19 @@ class Panel(sf.Panel):
         self.e_diameter.setSuffix(" mm")
         self.e_end = QtWidgets.QComboBox()
         self.e_end.setObjectName("SWAdvancedHole_End")
-        self.e_end.addItems(["Blind", "Through All"])
+        for end in ("Blind", "Through All"):
+            self.e_end.addItem(tr(end), end)
         self.e_amount = QtWidgets.QDoubleSpinBox()
         self.e_amount.setObjectName("SWAdvancedHole_Depth")
         self.e_amount.setRange(0.01, 10000.0)
         self.e_amount.setDecimals(3)
-        layout.addRow("Element Type", self.e_type)
-        layout.addRow("Standard", self.e_standard)
-        layout.addRow("Size", self.e_size)
-        layout.addRow("Fit", self.e_fit)
-        layout.addRow("Diameter", self.e_diameter)
-        layout.addRow("End Condition", self.e_end)
-        layout.addRow("Depth", self.e_amount)
+        layout.addRow(tr("Element Type"), self.e_type)
+        layout.addRow(tr("Standard"), self.e_standard)
+        layout.addRow(tr("Size"), self.e_size)
+        layout.addRow(tr("Fit"), self.e_fit)
+        layout.addRow(tr("Diameter"), self.e_diameter)
+        layout.addRow(tr("End Condition"), self.e_end)
+        layout.addRow(tr("Depth"), self.e_amount)
         self.e_layout = layout
         self.e_type.currentIndexChanged.connect(lambda *a: self._edit("type"))
         self.e_standard.currentIndexChanged.connect(lambda *a: self._edit("standard"))
@@ -523,22 +551,23 @@ class Panel(sf.Panel):
             return
         self._filling = True
         try:
-            self.e_type.setCurrentText(row["type"])
-            self.e_standard.setCurrentText(row["standard"] or CUSTOM)
+            self.e_type.setCurrentIndex(self.e_type.findData(row["type"]))
+            self.e_standard.setCurrentIndex(self.e_standard.findData(row["standard"] or CUSTOM))
             self.e_size.clear()
             if row["standard"]:
                 self.e_size.addItems(sizes(row["type"], row["standard"]))
                 self.e_size.setCurrentText(row["size"])
             self.e_size.setEnabled(bool(row["standard"]))
-            self.e_fit.setCurrentText(row.get("fit", "Normal"))
+            self.e_fit.setCurrentIndex(self.e_fit.findData(row.get("fit", "Normal")))
             self.e_fit.setEnabled(has_fit(row))
             self.e_diameter.setValue(row["diameter"])
             self.e_diameter.setEnabled(not row["standard"])
             sink = row["type"] == "Countersink"
             self.e_end.setVisible(not sink)
             self.e_layout.labelForField(self.e_end).setVisible(not sink)
-            self.e_end.setCurrentText("Through All" if row["amount"] is None and not sink else "Blind")
-            self.e_layout.labelForField(self.e_amount).setText("Angle" if sink else "Depth")
+            end = "Through All" if row["amount"] is None and not sink else "Blind"
+            self.e_end.setCurrentIndex(self.e_end.findData(end))
+            self.e_layout.labelForField(self.e_amount).setText(tr("Angle" if sink else "Depth"))
             self.e_amount.setSuffix(" \u00b0" if sink else " mm")
             self.e_amount.setVisible(sink or row["amount"] is not None)
             self.e_layout.labelForField(self.e_amount).setVisible(sink or row["amount"] is not None)
@@ -554,14 +583,14 @@ class Panel(sf.Panel):
         if row is None:
             return
         if what == "type":
-            row["type"] = self.e_type.currentText()
+            row["type"] = self.e_type.currentData()
             row["standard"], row["size"] = None, ""
             if row["type"] == "Countersink":
                 row["amount"] = 90.0
             elif row["amount"] is not None and row["amount"] > 60:
                 row["amount"] = 5.0
         elif what == "standard":
-            standard = self.e_standard.currentText()
+            standard = self.e_standard.currentData()
             if standard == CUSTOM:
                 row["standard"], row["size"] = None, ""
             else:
@@ -573,13 +602,18 @@ class Panel(sf.Panel):
             if self.e_size.currentText():
                 row.update(with_size(row, row["standard"], self.e_size.currentText()))
         elif what == "fit":
-            row["fit"] = self.e_fit.currentText()
+            row["fit"] = self.e_fit.currentData()
             if row["standard"] and row["size"]:
                 row.update(with_size(row, row["standard"], row["size"]))
         elif what == "diameter":
             row["diameter"] = self.e_diameter.value()
         elif what == "end":
-            row["amount"] = None if self.e_end.currentText() == "Through All" else (self.e_amount.value() or 5.0)
+            if self.e_end.currentData() == "Through All":
+                row["blind_depth"] = row["amount"]
+                row["amount"] = None
+            else:
+                # The shared spin box may still show another element's depth or countersink angle.
+                row["amount"] = row.get("blind_depth", 5.0)
         elif what == "amount":
             row["amount"] = self.e_amount.value()
         self._write()
@@ -619,9 +653,9 @@ def _row_text(row):
     if row["type"] == "Countersink":
         end = "%s\u00b0" % _number(row["amount"] if row["amount"] is not None else 90.0)
     else:
-        end = "Through All" if row["amount"] is None else "%s deep" % _number(row["amount"])
+        end = tr("Through All") if row["amount"] is None else tr("%s deep") % _number(row["amount"])
     size = ("%s %s" % (row["standard"], row["size"])) if row["standard"] else "\u00d8%s" % _number(row["diameter"])
-    return "%s  %s  %s" % (row["type"], size, end)
+    return "%s  %s  %s" % (tr(row["type"]), size, end)
 
 
 ADVANCED_HOLE = sf.Spec(
@@ -639,4 +673,9 @@ ADVANCED_HOLE = sf.Spec(
 
 
 def register():
+    for name in ("advends", "advcallout"):     # advends-050 / advcallout-050: end conditions, drawing callouts (switches)
+        try:
+            __import__(__package__ + "." + name, fromlist=["extend"]).extend(ADVANCED_HOLE)
+        except Exception as _fw_err:
+            App.Console.PrintLog("FreeCAD advancedhole.py:%s: %s\n" % (name, _fw_err))
     sf.register(ADVANCED_HOLE)

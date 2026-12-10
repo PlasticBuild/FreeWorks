@@ -1,4 +1,4 @@
-
+# FreeWorks: the rest of SolidWorks' drawing Sketch tab on stock FreeCAD TechDraw.
 """Midpoint Line, Sketch Fillet / Sketch Chamfer, Trim Entities, Convert Entities, Offset Entities, Mirror Entities,
 Linear / Circular Sketch Pattern, Move / Copy / Rotate / Scale Entities, Display/Delete Relations, Add Relation and
 Quick Snaps, working on the drawing sketch entities drawsketch records in a view (SWSketchEntities: kind|tags|points
@@ -273,8 +273,8 @@ def selected():
 
 
 def explode(view, index):
-    ""
-
+    """A rectangle, polygon, slot or ellipse becomes its lines (SolidWorks sketches them as lines): the new
+    indices."""
     kind, _t, pts = SK.entities(view)[index]
     if kind not in RING_KINDS:
         return [index]
@@ -625,9 +625,9 @@ def offset_entity(kind, pts, d):
 
 # --------------------------------------------------------------------------- relations
 def relations(view):
-    ""
-
-
+    """SolidWorks' sketch relations of the view's drawing sketch: [(name, [entity indices], key)]. Horizontal and
+    Vertical lines, Coincident ends, Concentric circles and arcs, and the relations added with Add Relation; the
+    ones deleted in Display/Delete Relations are left out."""
     ents = SK.entities(view)
     off = set(getattr(view, "SWSketchRelationsOff", []) or [])
     out = []
@@ -667,7 +667,7 @@ def relations(view):
         if len(idx) == len(keys.split("~")) and r not in off:
             added.append((name, idx, r))
     # a relation added with Add Relation that the geometry also shows (Horizontal on the line it made
-
+    # horizontal) is listed once, as SolidWorks lists it
     out = [o for o in out if not any(o[0] == a[0] and sorted(o[1]) == sorted(a[1]) for a in added)]
     return out + added
 
@@ -834,6 +834,69 @@ def _sheet_snap_points(page):
     return out
 
 
+# Quick Snaps onto the drawing views' own (model) edges, as SOLIDWORKS's sketch tools in a drawing snap to view
+# edges: their end points, midpoints, centres and quadrants, and Nearest / Perpendicular / Tangent onto them.
+# Off: only the drawing sketch's own entities are snapped to.
+VIEW_EDGE_SNAPS = False
+
+
+def edge_snaps(desc):
+    """(snap points [(kind, (x, y))], prims) of view edges given as ("line", a, b) or ("circle", centre, radius,
+    full, ends) in one coordinate system; prims as prims() makes them ("L", a, b) / ("C", centre, r)."""
+    pts, prs = [], []
+    for d in desc:
+        if d[0] == "line":
+            a, b = d[1], d[2]
+            if _d(a, b) <= EPS:
+                continue
+            pts += [("Point", a), ("Point", b), ("Midpoint", ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2))]
+            prs.append(("L", a, b))
+        elif d[0] == "circle":
+            c, r, full, ends = d[1], d[2], d[3], d[4]
+            pts.append(("Center Point", c))
+            if full:
+                for q in range(4):
+                    a = math.radians(90 * q)
+                    pts.append(("Quadrant", (c[0] + r * math.cos(a), c[1] + r * math.sin(a))))
+                prs.append(("C", c, r))
+            pts += [("Point", e) for e in ends]
+    return pts, prs
+
+
+def _view_edges(page):
+    """(snap points, prims) of every model view's visible edges, in sheet mm."""
+    pts, prs = [], []
+    try:
+        from . import drawannot as DA
+    except Exception:
+        return pts, prs
+    for v in D.views_of(page):
+        if not v.isDerivedFrom("TechDraw::DrawViewPart") or not getattr(v, "Visibility", True):
+            continue
+        k = DV.view_scale(v)
+        desc = []
+        for _i, e in DA.edges(v):
+            try:
+                c = e.Curve
+                kind = type(c).__name__
+                ends = [to_sheet(v, (x.Point.x, x.Point.y)) for x in e.Vertexes]
+                if kind in ("Line", "LineSegment") and len(ends) >= 2:
+                    desc.append(("line", ends[0], ends[-1]))
+                elif kind == "Circle":
+                    full = e.isClosed() or len(ends) < 2
+                    desc.append(("circle", to_sheet(v, (c.Center.x, c.Center.y)), c.Radius * k, full,
+                                 [] if full else [ends[0], ends[-1]]))
+                elif len(ends) >= 2:
+                    desc.append(("ends", ends))
+            except Exception as _fw_err:
+                _fw_log("drawsketchedit.py:view edges", _fw_err)
+        got_p, got_r = edge_snaps([d for d in desc if d[0] != "ends"])
+        got_p += [("Point", q) for d in desc if d[0] == "ends" for q in (d[1][0], d[1][-1])]
+        pts += got_p
+        prs += got_r
+    return pts, prs
+
+
 def snap(page, p, last=None, on=None):
     """Quick Snaps: the sheet point p moves to the nearest sketch point of a snap type that is on (Point, Center
     Point, Midpoint, Quadrant, Intersection), else onto a line or circle (Nearest, Tangent, Perpendicular,
@@ -842,12 +905,14 @@ def snap(page, p, last=None, on=None):
     on = SNAP_ON if on is None else on
     best = None
     spts = _sheet_snap_points(page)
+    view_pts, view_prs = _view_edges(page) if VIEW_EDGE_SNAPS else ([], [])
+    spts = spts + view_pts
     for kind, q in spts:
         if on.get(kind) and _d(p, q) <= SNAP_MM and (best is None or _d(p, q) < best[0]):
             best = (_d(p, q), q, kind)
     if best:
         return best[1], best[2]
-    pr_s = _sheet_prims(page)
+    pr_s = _sheet_prims(page) + view_prs
     if last is not None:
         for pr in pr_s:
             if pr[0] == "L" and on.get("Perpendicular"):
@@ -932,7 +997,7 @@ def _len_step(q, last, on):
 
 
 def sketch_panel_open():
-    ""
+    """The open PropertyManager is a drawing sketch tool (Quick Snaps is live only then, as SolidWorks)."""
     p = getattr(SK, "CURRENT", None)
     if p is None or not Gui.Control.activeDialog():
         return None
@@ -1253,7 +1318,7 @@ class OffsetPanel(_EditPanel):
             crow.addWidget(b)
         self.caps.button(0).setChecked(True)
         lay.addLayout(crow)
-        lay.addWidget(QtWidgets.QLabel("Construction geometry:", box))
+        lay.addWidget(QtWidgets.QLabel("Construction geometry:", box))     # SolidWorks: the label, then the two
         self.base_cons = QtWidgets.QCheckBox("Base geometry", box)
         self.base_cons.setObjectName("SWOffsetBaseConstruction")
         self.off_cons = QtWidgets.QCheckBox("Offset geometry", box)
@@ -1709,7 +1774,7 @@ class RelationsPanel(_EditPanel):
         row.addWidget(self.delete)
         row.addWidget(self.delete_all)
         lay.addLayout(row)
-
+        # SolidWorks' Suppressed is only for relations to models, which a sheet sketch has none of: no dead box
         self.lay.addWidget(box)
         box, lay = D._group("Entities", self.form)
         self.ents = QtWidgets.QListWidget(box)
@@ -1934,7 +1999,7 @@ class _Command(SK._Command):
         if self.name == "FreeWorks_DrawConvertEntities":
             return picked_model_edges()[0] is not None
         if self.name in NEEDS_SELECTION:
-            return bool(selected())
+            return bool(selected())     # SolidWorks greys Move Entities until sketch entities are picked
         return True
 
     def Activated(self):

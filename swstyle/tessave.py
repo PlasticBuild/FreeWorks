@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Document Properties > Image Quality > Save tessellation with part document.
 
+FreeCAD keeps only the exact shapes in a .FCStd and makes the display again when a file opens. With the row
+on, FreeWorks adds the part's display mesh to the file when it is saved, as SolidWorks keeps its tessellation:
+two extra entries in the zip, FreeWorks/tessellation.json (an index) and FreeWorks/tessellation.bin (float32
+vertices, uint32 triangles). Stock FreeCAD ignores entries it does not know, and its next save leaves them out,
+so a file saved without FreeWorks simply has no saved tessellation.
 
+The mesh is written to a copy of the file that replaces the file only once the copy reads back whole.
 
-
-
-
-
-
-
-
-
+Readers: read(path) gives the meshes without opening the document, render(path, ...) draws them to a QImage
+(any yaw and pitch), and PreviewWidget shows a file's saved model and turns it with the mouse."""
 
 _FW_SEEN = set()
 

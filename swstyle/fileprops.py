@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' File > Properties: the Summary Information box with its three tabs.
 
-
-
-
-
-
-
-
-
-
-
+- Summary: Author, Keywords, Comments, Title and Subject, plus Created, Last saved and Last saved by
+  (read only). Author, Comments, Company and the dates are FreeCAD's own document properties; Title,
+  Subject and Keywords are kept in the document.
+- Custom: the part's custom properties (customprops.py).
+- Configuration Specific: (SolidWorks 2026) a weldment part's cut list properties, item by item, under the
+  configuration's own; a property's Value can link one ("LENGTH@@@Cut-List-Item1@Part1").
+  "Applies to" picks a configuration (the ConfigurationManager's list, or
+  Default); its own properties are kept in the document per configuration, and a property here wins
+  over the Custom one of the same name in that configuration (value(doc, name, config)).
+"""
 
 _FW_SEEN = set()
 
@@ -94,7 +94,7 @@ def _config_scopes(config):
 
 
 def config_renamed(doc, old, new):
-    ""
+    """fp96: a renamed configuration keeps its own properties and their units, as in SolidWorks."""
     if doc is None or not old or not new or old == new:
         return
     meta = dict(doc.Meta or {})
@@ -133,7 +133,7 @@ def copy_config(doc, src, dst):
 
 
 def value(doc, name, config=None):
-    ""
+    """A property's value as SolidWorks reads it: the configuration's own, else the custom one."""
     config = config or active_configuration(doc)
     for n, kind, v in read_config(doc, config):
         if n == name:
@@ -145,8 +145,8 @@ def value(doc, name, config=None):
 
 
 def lookup(doc, name, config=None):
-    ""
-
+    """value() for drawings and BOMs: the name in any case (SolidWorks' property names are not case
+    sensitive), config a name the part may not have (then its active configuration). None when unset."""
     if doc is None:
         return None
     names = configurations(doc)
@@ -201,8 +201,8 @@ def saved_with(doc):
 
 
 def long_date(text):
-    ""
-
+    """FreeCAD's ISO date ("2026-11-13T19:18:53+00:00") as SW shows it: local long date and time
+    ("Friday, November 13, 2026 7:18:53 PM"). Text that is not a date ("Unknown") gives blank."""
     import datetime
     raw = str(text or "").strip()
     try:
@@ -240,7 +240,7 @@ class ConfigEditor(customprops.Editor):
         self.pending = {}       # {configuration: (rows, units)} typed, not yet written (OK writes, Cancel drops)
 
     def keep(self):
-        ""
+        """The shown configuration's rows, held until OK (SolidWorks: Cancel keeps nothing)."""
         if self.doc is not None:
             self.pending[self.config] = (self.rows(), self.unit_map())
 
@@ -293,7 +293,7 @@ class FilePropertiesDialog(QtWidgets.QDialog):
         super().__init__(parent or Gui.getMainWindow())
         self.doc = doc or App.ActiveDocument
         self.setObjectName("SWFileProperties")
-        self.setWindowTitle("Properties")
+        self.setWindowTitle("Properties")      # extapps90: SolidWorks 2024's title
         self.resize(640, 440)
         lay = QtWidgets.QVBoxLayout(self)
         self.tabs = QtWidgets.QTabWidget()
@@ -304,7 +304,7 @@ class FilePropertiesDialog(QtWidgets.QDialog):
         form = QtWidgets.QFormLayout(page)
         s = summary(self.doc)
         self.fields = {}
-
+        # SolidWorks' Summary tab: no Company (FreeCAD's Company stays in the document's properties)
         for k in ("Author", "Keywords", "Comments", "Title", "Subject"):
             w = QtWidgets.QPlainTextEdit(s[k]) if k == "Comments" else QtWidgets.QLineEdit(s[k])
             if k == "Comments":
@@ -313,7 +313,7 @@ class FilePropertiesDialog(QtWidgets.QDialog):
             self.fields[k] = w
             form.addRow(k + ":", w)
         saved = bool(getattr(self.doc, "FileName", ""))
-
+        # extapps90: SolidWorks' Statistics group: Created, Last Saved, Last Saved By, Last Saved With
         stats = QtWidgets.QGroupBox("Statistics")
         stats.setObjectName("SWSummaryStatistics")
         sform = QtWidgets.QFormLayout(stats)
@@ -321,7 +321,7 @@ class FilePropertiesDialog(QtWidgets.QDialog):
             if k == "Created":
                 text = long_date(s[k])
             elif not saved:
-                text = ""
+                text = ""                   # SW: blank until the document is first saved
             elif k == "Last saved with":
                 text = saved_with(self.doc)
             else:
@@ -334,12 +334,12 @@ class FilePropertiesDialog(QtWidgets.QDialog):
         # Custom
         self.custom = customprops.Editor()
         self.custom.load(self.doc)
-        self.custom.apply_btn.hide()
+        self.custom.apply_btn.hide()        # SolidWorks' box: OK applies every tab (no Apply on the tab)
         self.tabs.addTab(self.custom, "Custom")
         # Configuration Specific
         cfg = QtWidgets.QWidget()
         cl = QtWidgets.QVBoxLayout(cfg)
-
+        # extapps90: SolidWorks' tab has the configurations as a list on its left, the grid on its right
         split = QtWidgets.QHBoxLayout()
         self.applies = _ConfigList()
         self.applies.setObjectName("SWConfigList")
@@ -355,7 +355,7 @@ class FilePropertiesDialog(QtWidgets.QDialog):
         right = QtWidgets.QVBoxLayout()
         right.addWidget(self.config, 1)
         split.addLayout(right, 1)
-
+        # SolidWorks 2026: the part's cut list properties, item by item, with the configuration's properties
         items = customprops.cut_list_items(self.doc)
         self.cut_list = QtWidgets.QTableWidget(0, 3)
         self.cut_list.setObjectName("SWConfigCutListProperties")
@@ -371,21 +371,21 @@ class FilePropertiesDialog(QtWidgets.QDialog):
         else:
             self.cut_list.hide()
         self.applies.currentTextChanged.connect(self._config_changed)
-
+        # fp96: a drawing has no configurations: SolidWorks' drawing Properties have no such tab
         self.is_drawing = any(o.TypeId == "TechDraw::DrawPage" for o in getattr(self.doc, "Objects", []))
         if self.is_drawing:
             cfg.hide()
             tab = 1 if tab == 2 else (tab - 1 if tab > 2 else tab)
         else:
-            self.tabs.addTab(cfg, "Configuration Specific")
-
+            self.tabs.addTab(cfg, "Configuration Specific")      # SolidWorks 2024: Summary, Custom, Configuration Specific, Properties Summary
+        # SolidWorks: BOM quantity and Edit List on both grids (the two drop-downs are the one part setting)
         self.config.bom_label.show()
         self.config.bom_qty.show()
         self._sync_bom()
         self.custom.bom_qty.currentIndexChanged.connect(lambda *_: self._sync_bom(self.custom, self.config))
         self.config.bom_qty.currentIndexChanged.connect(lambda *_: self._sync_bom(self.config, self.custom))
         # Properties Summary: every property of the file, custom and per configuration, evaluated
-
+        # extapps90: SolidWorks' layout: the property names in a list on the left, and for the one picked its
         # Configuration Name | Type | Value / Text Expression | Evaluated Value on the right
         sumpage = QtWidgets.QWidget()
         sl = QtWidgets.QHBoxLayout(sumpage)
@@ -406,7 +406,7 @@ class FilePropertiesDialog(QtWidgets.QDialog):
         self.tabs.currentChanged.connect(lambda i: i == self.tabs.indexOf(sumpage) and self._fill_summary())
         self.tabs.setCurrentIndex(tab)
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
-                                             | QtWidgets.QDialogButtonBox.Help)
+                                             | QtWidgets.QDialogButtonBox.Help)    # filemenu-1119: SW's Help
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         buttons.helpRequested.connect(self._help)
@@ -520,7 +520,7 @@ _OPEN = []
 def show(doc=None, tab=0):
     box = FilePropertiesDialog(doc, tab=tab)
     _OPEN[:] = [box]
-
+    # fh263: modal, as SolidWorks' File > Properties: the model, the tree and the menus wait until OK or Cancel (a
     # document closed or a configuration deleted under the open box left it writing to a deleted document)
     box.setWindowModality(QtCore.Qt.ApplicationModal)
     box.show()

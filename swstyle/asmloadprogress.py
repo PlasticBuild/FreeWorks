@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' open progress for large assemblies: what the open is doing, with the time it took.
 
-
-
-
-
-
-
-
-
-
-
+While an assembly opens, SolidWorks shows the stage (reading the file, loading the components,
+rebuilding) and the time so far; at the end it says how long the open took. Here, an assembly
+open that takes longer than SHOW_AFTER seconds gets a small window over FreeCAD with:
+- Reading <file>: the objects read so far
+- Loading components: the part files opened so far (out of the last open's count)
+- Rebuilding and display
+- the time so far, and each stage's time when it is done
+When the open is done the window shows the total for a moment and the status bar keeps it
+("Opened Big in 4.8 s: reading 1.0 s, components 3.7 s, display 0.1 s"). FreeCAD reads a file
+without giving the screen a turn, so the window paints itself on each step it sees."""
 
 _FW_SEEN = set()
 
@@ -38,6 +38,28 @@ STAGES = ("Reading", "Loading components", "Rebuilding and display")
 S = {"on": None}        # the open going on now
 last = {}               # the last finished open: name, total, stages, files (for the checks)
 OPENS = {}              # document name -> its open (as last): Performance Evaluation's open time
+FILE_TIMES = {}         # normcase file path -> seconds its last read took (Assembly Visualization's Open Time)
+_READING = {}           # document name -> when its read started (its creation)
+
+
+def _read_done(now=None):
+    """The documents being read are done: FreeCAD reads the files of an open one after the other
+    (the assembly, then each part it links to), so a read ends when the next file's document is made
+    or the open is over. Each time goes to FILE_TIMES under the file's path."""
+    now = now or time.perf_counter()
+    for name, t0 in list(_READING.items()):
+        _READING.pop(name, None)
+        try:
+            path = App.getDocument(name).FileName
+            if path:
+                FILE_TIMES[os.path.normcase(os.path.abspath(path))] = now - t0
+        except Exception as _fw_err:
+            _fw_log("asmloadprogress.py:read_done", _fw_err)
+
+
+def file_time(path):
+    """Seconds the last read of the file took in this session (SolidWorks' SW-Open Time), else None."""
+    return FILE_TIMES.get(os.path.normcase(os.path.abspath(path))) if path else None
 
 
 def _p():
@@ -215,6 +237,7 @@ def finish():
         QtCore.QTimer.singleShot(50, finish)
         return
     S["on"] = None
+    _read_done()
     try:
         App.getDocument(s.doc)
     except Exception:
@@ -267,6 +290,9 @@ def finish():
 
 class _Watch:
     def slotCreatedDocument(self, doc):
+        now = time.perf_counter()
+        _read_done(now)
+        _READING[doc.Name] = now
         s = S["on"]
         if s is not None and time.time() - s.t0 > 600:
             S["on"] = s = None          # never finished (no screen turn came): start over

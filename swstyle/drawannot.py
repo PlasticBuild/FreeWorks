@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' drawing annotations on TechDraw: Center Mark, Centerline, Model Items and Hole Callout.
 
+- Center Mark: click circles in a view. Single, Linear (the marks joined by a connection line) or Circular
+  (joined by a circle through the centres); Mark size, Extended lines; Auto Insert For all holes.
+- Centerline: click two straight edges of a view; the centerline runs half-way between them, past their ends.
+- Model Items: the dimensions of the model's sketches (lengths, distances, radii, diameters), each put in the views
+  that look square at its sketch, on the lines and points it measures; Eliminate duplicates.
+- Hole Callout: click a hole's circle; a diameter callout with THRU or its depth.
 
-
-
-
-
-
-
-
-
-
+View geometry (getEdgeByIndex, getVertexByIndex, cosmetic lines) is in the view's own coordinates: model units,
+centred on the model, y up. A click maps to it with drawviews.to_geometry.
+"""
 
 _FW_SEEN = set()
 
@@ -38,7 +38,7 @@ from . import drawlive as DL
 V = App.Vector
 CENTER_STYLE = 4      # TechDraw line style: dash-dot (center line)
 PHANTOM_STYLE = 5     # TechDraw line style: dash-dot-dot (phantom: datum plane traces)
-THIN_WEIGHT = 0.18
+THIN_WEIGHT = 0.18    # SolidWorks: centre marks and centerlines in the Thin line (0.0071in), not the outline's weight
 
 
 # --------------------------------------------------------------------------- view geometry
@@ -82,8 +82,8 @@ def circles(view):
 
 
 def round_edges(view):
-    ""
-
+    """The view's circles and arcs sorted as SolidWorks' Auto Insert sorts them: "holes" (full circles),
+    "slots" (pairs of half circles of one radius, a slot's ends) and "fillets" (the other arcs)."""
     full, halves, arcs = [], [], []
     groups = []                    # TechDraw may split one arc in pieces: pieces of one circle go together
     for i, e in edges(view):
@@ -252,10 +252,10 @@ SOLID_STYLE = 1
 
 
 def center_mark(view, centre, radius, size=2.5, extended=None, gap=1.5, angle=0.0, font=None):
-    ""
-
-
-
+    """A center mark: a cross of mark size at the centre; with extended lines (SolidWorks' default, Document
+    Properties > Centerlines/Center Marks) a gap of mark size, then a line out past the rim on each side (sheet
+    mm). angle (degrees) turns the cross (SolidWorks' Angle); font False draws it solid (Centerline font: on for
+    ISO and the others, off for ANSI, as SolidWorks' templates). None: the drawing's defaults."""
     if extended is None or font is None:
         page = None
         try:
@@ -315,8 +315,8 @@ def _remember_mark(view, tags, centre, radius, size, extended, gap, angle, font)
 
 
 def has_center_mark(view, centre):
-    ""
-
+    """True when the circle at centre (view coordinates) already has a center mark (an auto one too): SolidWorks
+    puts one mark on a hole, a second click does not add another (drawings-land281)."""
     try:
         d, x, y = D.view_frame(view)
         p = _model_centre(view) + x * centre.x + y * centre.y
@@ -334,9 +334,9 @@ def has_center_mark(view, centre):
 
 
 def drop_center_mark(view, centre):
-    ""
-
-
+    """Remove the center mark on the circle at centre (view coordinates), so the Center Mark PM can draw it again
+    with its settings: SolidWorks' PM edits the mark a hole already has (an auto one too) instead of adding a
+    second (drawings-land282). True when one was removed."""
     try:
         d, x, y = D.view_frame(view)
         p = _model_centre(view) + x * centre.x + y * centre.y
@@ -363,8 +363,8 @@ def drop_center_mark(view, centre):
 
 
 def follow_center_marks(view):
-    ""
-
+    """Center marks follow their holes after a model change (SolidWorks): each mark's model point is projected
+    again, onto the circle of its radius nearest it; a mark that moved is drawn again there."""
     _BATCH[0] += 1                       # the model centre found once for all the marks (35 ms each on a big view)
     try:
         return _follow_center_marks(view)
@@ -460,7 +460,7 @@ def marked(view, centre):
 class CenterMarkPanel(D._Panel):
     TITLE = "Center Mark"
     LAYER = True
-    GROUP_ORDER = ("Auto Insert", "Manual Insert Options", "Display Attributes", "Angle", "Layer")
+    GROUP_ORDER = ("Auto Insert", "Manual Insert Options", "Display Attributes", "Angle", "Layer")   # as SolidWorks
     PIXMAP = "TechDraw_ExtensionCircleCenterLines"
 
     def build(self):
@@ -483,7 +483,7 @@ class CenterMarkPanel(D._Panel):
         self.connect.setObjectName("SWCenterMarkConnect")
         self.connect.setChecked(True)
         lay.addWidget(self.connect)
-
+        # SolidWorks' Circular center mark: Circular lines, Radial lines, Base center mark
         self.circ_lines = QtWidgets.QCheckBox("Circular lines", box)
         self.circ_lines.setObjectName("SWCenterMarkCircularLines")
         self.circ_lines.setChecked(True)
@@ -536,7 +536,7 @@ class CenterMarkPanel(D._Panel):
         self.font.setObjectName("SWCenterMarkFont")
         self.font.setChecked(True)
         lay.addWidget(self.font)
-
+        # SolidWorks: Use document defaults (on) takes Mark size and Extended lines from Document Properties
         self.docdef = QtWidgets.QCheckBox("Use document defaults", box)
         self.docdef.setObjectName("SWCenterMarkDocDefaults")
         lay.insertWidget(0, self.docdef)
@@ -574,9 +574,9 @@ class CenterMarkPanel(D._Panel):
                     self.font.isChecked())
         if made.get(key) == settings:
             return False            # already drawn with these settings on this page
-        made[key] = settings
+        made[key] = settings        # a new Mark size / angle then a click again: the mark takes them (SolidWorks)
         if has_center_mark(view, centre):
-
+            # SolidWorks: the PM's settings go to the mark the hole already has; never a second mark
             drop_center_mark(view, centre)
             self.say("Center mark updated.")
         center_mark(view, centre, radius, self.size.value(), self.extended.isChecked(),
@@ -654,7 +654,7 @@ class CenterMarkPanel(D._Panel):
                     pair = (view.Name, round(c1.x, 6), round(c1.y, 6), round(c2.x, 6), round(c2.y, 6))
                     if pair not in joined:              # For all slots ticked again: not a second line
                         joined.add(pair)
-                        connection_line(view, c1, c2)
+                        connection_line(view, c1, c2)    # a slot's center marks joined, as SolidWorks
                 else:
                     self.mark(view, item[1], item[2])
         self.doc.recompute()
@@ -689,9 +689,9 @@ def auto_centerlines(view, over=None):
 
 
 def _auto_centerlines(view, over=None):
-    ""
-
-
+    """SolidWorks' Centerline Auto Insert (Select View): a centerline along the axis of every cylindrical or conical
+    face that the view sees from the side (end-on ones get center marks instead), over sheet mm past the ends.
+    Faces on one axis (a counterbore and its hole, a stepped shaft) share one centerline over all of them."""
     over = CENTERLINE_OVER[0] if over is None else over
     k = DV.view_scale(view)
     tags = []
@@ -828,12 +828,14 @@ def set_text(dim, text):
         dim.Arbitrary = False
 
 
-def dimension(page, view, kind, refs, at=None, fmt=None):
+def dimension(page, view, kind, refs, at=None, fmt=None, *, refs3d=()):
     """A TechDraw dimension of kind (Distance, DistanceX, DistanceY, Radius, Diameter) on view's refs."""
     doc = page.Document
     dim = doc.addObject("TechDraw::DrawViewDimension", "Dimension")
     dim.Type = kind
     dim.MeasureType = "Projected"
+    if refs3d:
+        dim.References3D = refs3d
     dim.References2D = [(view, r) for r in refs]
     if fmt:
         set_text(dim, fmt)
@@ -894,8 +896,8 @@ def _geo_point(sk, gi, pos):
 
 
 def model_sketches(view, hidden=True):
-    ""
-
+    """The model's sketches; hidden=False leaves out the sketches of hidden features (SolidWorks' Include
+    items from hidden features off)."""
     out = []
     for o in DV.source_shapes(view):
         doc = o.Document
@@ -914,8 +916,8 @@ def model_sketches(view, hidden=True):
 
 
 def part_of_hole(view, c, r, others):
-    ""
-
+    """True for a circle that is the counterbore / countersink rim of a hole whose drill circle (a smaller
+    circle on its centre, of the same hole feature) is among others: SolidWorks calls such a hole out once."""
     smaller = [rr for q, rr in others if abs(q.x - c.x) < 1e-6 and abs(q.y - c.y) < 1e-6 and rr < r - 1e-6]
     if not smaller:
         return False
@@ -932,8 +934,8 @@ def part_of_hole(view, c, r, others):
 
 
 def hole_callouts(page, views, eliminate_duplicates=True):
-    ""
-
+    """Model Items' Hole callouts: a callout on each hole size seen end on in a view (SolidWorks: once per
+    hole size with Eliminate duplicates on)."""
     made, seen = [], set()
     for view in views:
         k = DV.view_scale(view)
@@ -952,7 +954,7 @@ def hole_callouts(page, views, eliminate_duplicates=True):
             if text == "\u2300%.2w" and not _is_hole_circle(view, c, r):
                 continue
             if text == "\u2300%.2w" and _not_hole(view, c, r):
-                continue
+                continue                                # a boss or shaft seen end on: SolidWorks gives it no callout
             seen.add(key)
             same = sum(1 for q, rr in done if abs(rr - r) < 1e-6)
             text = callout_text(view, c, r, 2, True)    # "4X" in front, as the Hole Callout tool
@@ -1024,6 +1026,47 @@ def _standard(page):
     return std or "ANSI"
 
 
+# SolidWorks section views show a cosmetic thread as the cut leaves it: a thread the cut opens is drawn with solid
+# thin lines (the hatch already stops at the modelled minor diameter), a thread wholly in the removed part is gone,
+# and a hole thread wholly behind the cut, which is hidden, is not shown (section views show no hidden lines).
+# Off (as shipped): a section view draws its threads as any other view does.
+SECTION_THREADS = False
+
+
+def section_plane(view):
+    """(origin, normal) of a plain section view's cutting plane (the kept material lies opposite the normal), or
+    None for any other view (aligned and offset sections included)."""
+    if getattr(view, "TypeId", "") != "TechDraw::DrawViewSection":
+        return None
+    try:
+        n = D._unit(V(view.SectionNormal))
+        o = V(view.SectionOrigin)
+    except Exception:
+        return None
+    if n.Length < 1e-9:
+        return None
+    return o, n
+
+
+def section_thread(view, c, ax, R, L, inside):
+    """How the section view shows a cosmetic thread (start c, unit-free axis ax, outer radius R, length L):
+    None when the view is no plain section (draw it as before), False when the section does not show it, or the
+    line style to draw it with (1, solid)."""
+    plane = section_plane(view)
+    if plane is None:
+        return None
+    o, n = plane
+    a = D._unit(V(ax))
+    s0, s1 = (V(c) - o).dot(n), (V(c) + a * L - o).dot(n)
+    rim = abs(R) * math.sqrt(max(0.0, 1.0 - a.dot(n) ** 2))
+    lo, hi = min(s0, s1) - rim, max(s0, s1) + rim
+    if lo > -1e-9:
+        return False                            # all of it in the part the cut takes away
+    if hi < 1e-9:
+        return False if inside else 1           # behind the cut: a hole's thread is hidden, a shaft's is seen
+    return 1                                    # the cut opens it
+
+
 def cosmetic_threads(page, views, only=None):
     """Model Items' Cosmetic threads: each cosmetic thread of the model in the views. Seen end on, a thin circle
     at the thread's other diameter (minor on a shaft, major in a hole); seen from the side, the two thread lines
@@ -1046,12 +1089,18 @@ def cosmetic_threads(page, views, only=None):
                 continue
             tags = []
             style = 2 if inside else 1                   # TechDraw: 1 continuous, 2 dashed (hidden)
+            if SECTION_THREADS:
+                seen = section_thread(view, c, ax, R, L, inside)
+                if seen is False:
+                    continue
+                if seen:
+                    style = seen
             try:
                 if abs(abs(ax.dot(d)) - 1) < 1e-6:
                     g = _project(view, c)
                     tag = None
                     if _standard(page) != "ANSI":
-
+                        # ISO 6410, as SolidWorks draws it for ISO, DIN, JIS, BSI, GOST and GB: a thin 3/4 circle,
                         # its open quarter at the upper right (drawings-land275)
                         tag = view.makeCosmeticCircleArc(V(g.x, g.y, 0), ro, 90.0, 360.0)
                     if not tag:
@@ -1076,8 +1125,8 @@ def cosmetic_threads(page, views, only=None):
 
 
 def plane_traces(page, views):
-    ""
-
+    """Model Items' Planes: each datum plane of the model that a view sees edge-on, as a phantom line across the
+    view (SolidWorks shows the plane as a line with its name)."""
     made = []
     for view in views:
         d, x, y = D.view_frame(view)
@@ -1272,9 +1321,9 @@ def _plane_on(view, face):
 
 
 def pmi_dimension(page, view, o):
-    ""
-
-
+    """SolidWorks' Model Items > Tolerance dimensions: a part's own 3D size or location dimension as a drawing
+    dimension with its tolerance (a Diameter on a hole seen end on, a horizontal or vertical distance from a face
+    seen edge on to a hole centre or another face). None: this view cannot show it that way (it stays a note)."""
     els = _pmi_elements(o)
     k = DV.view_scale(view)
     if o.Kind in ("Size", "BasicSize", "Pattern"):
@@ -1341,7 +1390,7 @@ def pmi_items(page, views, kinds, eliminate_duplicates=True):
         best = next((v for v in shows if _sees(v, o)), shows[0] if shows else None)
         if best is None:
             continue
-        if o.Kind in PMI_DIMENSIONS:
+        if o.Kind in PMI_DIMENSIONS:              # a drawing dimension with its tolerance, as SolidWorks inserts it
             dim = None
             for v in [best] + [v for v in shows if v is not best]:
                 try:
@@ -1365,7 +1414,7 @@ def pmi_items(page, views, kinds, eliminate_duplicates=True):
         placed.append((best, at))
         kind, text = o.Kind, o.Text or ""
         if kind == "SurfaceFinish":
-
+            # SolidWorks brings a model's surface finish in as the drawing's own symbol (editable in its PM)
             sym, value, f = _finish_of(o)
             body, reach = finish_svg(sym, value, at, tip, minimum=f.get("min", ""), method=f.get("method", ""),
                                      allowance=f.get("allowance", ""), sampling=f.get("sampling", ""),
@@ -1404,8 +1453,8 @@ def pmi_items(page, views, kinds, eliminate_duplicates=True):
 
 
 def _off_view(view, at, margin=10.0):
-    ""
-
+    """An inserted annotation that would sit on the view's lines goes just above the view, its leader still on the
+    face (SolidWorks places model annotations off the view)."""
     try:
         from . import drawviews as DV
         x0, y0, x1, y1 = DV.view_box(view)          # on the sheet
@@ -1423,8 +1472,8 @@ def _off_view(view, at, margin=10.0):
 
 
 def _clear_of(at, placed, gap=12.0):
-    ""
-
+    """at moved up until it is clear of the annotations already placed on that view (SolidWorks never puts two
+    inserted annotations on top of each other)."""
     x, y = at
     for _ in range(40):
         if all(math.hypot(x - p[1][0], y - p[1][1]) >= gap for p in placed):
@@ -1434,7 +1483,7 @@ def _clear_of(at, placed, gap=12.0):
 
 
 def _finish_of(o):
-    ""
+    """(SolidWorks symbol name, maximum roughness, other Symbol Layout fields) of a model's surface finish."""
     names = {"Basic": "Basic", "Machining required": "Machining Required",
              "Machining prohibited": "Machining Prohibited"}
     sym = names.get(str(getattr(o, "SurfaceSymbol", "") or ""), "")
@@ -1497,10 +1546,10 @@ def model_notes(page, views, eliminate_duplicates=True):
 
 
 def model_weld_svg(bead, at, tip):
-    ""
-
-
-
+    """A weld bead's own weld symbol as SolidWorks draws it from Model Items: a reference line with the weld glyph,
+    its size on the left and length-pitch on the right, the arrow side below the line, the other side above, and
+    the leader from the line's nearer end to the bead (sheet metal run 11-27: it read "3 FILLET" as a plain note).
+    ("", 0) when the bead's symbol cannot be read."""
     try:
         import json
         from . import weweld
@@ -1594,8 +1643,8 @@ def model_welds(page, views, eliminate_duplicates=True):
 
 
 def drop_lost_weld_symbols(doc):
-    ""
-
+    """SolidWorks: a weld symbol that came from the model (Model Items > Welds) goes when its weld bead is deleted.
+    Only when the bead's part is open (a closed part says nothing). Returns the symbols taken away."""
     gone = []
     syms = [o for o in doc.Objects if str(getattr(o, "SWModelItemKey", "")).startswith("weld:")]
     if not syms:
@@ -1876,15 +1925,15 @@ def component_sketches(view, comps, hidden=True):
 
 def model_items(page, views=None, eliminate_duplicates=True, marked=True, not_marked=False, hidden=True,
                 sketch_placement=False, source="Entire model", components=None):
-    ""
-
-
-
-
+    """Model Items: the model's sketch dimensions into the views square to their sketches. marked: driving
+    dimensions (SolidWorks' Marked for drawing), not_marked: reference ones; hidden: from hidden features too;
+    sketch_placement: where the sketch shows them. source (assembly views): "Entire model" also brings in the
+    components' dimensions, "Only assembly" the assembly's own, "Selected component" those of components.
+    Returns the dimensions."""
     sections = set()
     if not views:
         views = [v for v in D.views_of(page) if v.TypeId in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem")]
-
+        # SolidWorks' Import items into all views: section views too, after the others, for what only they show
         # (an assembly's inner parts); what a view already has is not repeated there
         secs = [v for v in D.views_of(page) if v.TypeId == "TechDraw::DrawViewSection"]
         sections = {v.Name for v in secs}
@@ -1901,6 +1950,8 @@ def model_items(page, views=None, eliminate_duplicates=True, marked=True, not_ma
         if source in ("Entire model", "Selected component", "Selected feature"):
             sketches += component_sketches(view, components if source == "Selected component" else None, hidden)
         for sk in sketches:
+            if not _sketch_ok(sk):
+                continue
             n = sk.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
             if abs(abs(n.dot(d)) - 1) > 1e-6:
                 continue
@@ -1960,7 +2011,7 @@ def model_items(page, views=None, eliminate_duplicates=True, marked=True, not_ma
                 page.Document.recompute()
         except Exception as _fw_err:
             _fw_log("drawannot.py:model items rows", _fw_err)
-        try:
+        try:                    # SolidWorks places the inserted texts clear of each other and of the view
             from . import drawdimtools
             if drawdimtools.spread_texts(made):
                 page.Document.recompute()
@@ -1970,9 +2021,9 @@ def model_items(page, views=None, eliminate_duplicates=True, marked=True, not_ma
 
 
 def tidy_round_items(made, margin=8.0, gap=6.0):
-    ""
-
-
+    """SolidWorks' Model Items puts diameter and radius texts in a tidy row off the view (above it for the holes
+    in its upper half, below for the rest), each a little right of its hole, short leaders, the texts side by
+    side, not on the view among the lines. Returns how many moved."""
     from . import drawdimtools as DT, drawdimlines as DL
     rows = {}
     for d in made:
@@ -2021,6 +2072,96 @@ def _sketch_display(sk, ci, c, dim):
 
 DEPTH_FEATURES = ("PartDesign::Pad", "PartDesign::Pocket")
 
+# Model Items, Source = Selected feature: the edge clicked in a view picks the model feature that made it, and only
+# that feature's dimensions come into the view (its sketch's, its depth, its pattern spacing, its fillet radius), as
+# SolidWorks does. Off (as shipped): a click in a view brings in the whole model's dimensions there, as before.
+FEATURE_PICK = False
+
+_ONLY_FEATURES = []         # while a picked feature's items come in: [the set of features]
+
+
+def _feature_ok(f):
+    return not _ONLY_FEATURES or f in _ONLY_FEATURES[0]
+
+
+def _sketch_ok(sk):
+    """A sketch's dimensions come in when no feature is picked, or when a picked feature uses the sketch."""
+    if not _ONLY_FEATURES:
+        return True
+    real = getattr(sk, "_sk", sk)
+    return any(u in _ONLY_FEATURES[0] for u in (getattr(real, "InList", None) or ()))
+
+
+def _seg_dist(g, a, b):
+    """2D distance from point g to the segment a-b (x, y only)."""
+    dx, dy = b.x - a.x, b.y - a.y
+    L2 = dx * dx + dy * dy
+    u = 0.0 if L2 <= 1e-18 else max(0.0, min(1.0, ((g.x - a.x) * dx + (g.y - a.y) * dy) / L2))
+    px, py = a.x + u * dx - g.x, a.y + u * dy - g.y
+    return (px * px + py * py) ** 0.5
+
+
+def feature_edges(f):
+    """The 3D edges the model feature f made, in global coordinates as lists of points: its added or cut shape
+    (pad, pocket, hole, revolve, pattern), else the edges it rounds or bevels (fillet, chamfer)."""
+    shapes = []
+    sub = getattr(f, "AddSubShape", None)
+    try:
+        if sub is not None and not sub.isNull() and sub.Edges:
+            shapes.append(sub)
+    except Exception as _fw_err:
+        _fw_log("drawannot.py:feature_edges sub", _fw_err)
+    if not shapes:
+        base = getattr(f, "Base", None)
+        if isinstance(base, (tuple, list)) and len(base) == 2 and base[0] is not None:
+            for n in base[1] or ():
+                try:
+                    shapes.append(base[0].Shape.getElement(n))
+                except Exception:
+                    continue
+    pl = None
+    for u in getattr(f, "InList", None) or ():
+        if getattr(u, "TypeId", "") == "PartDesign::Body":
+            try:
+                pl = u.getGlobalPlacement()
+            except Exception:
+                pl = getattr(u, "Placement", None)
+            break
+    out = []
+    for s in shapes:
+        for e in s.Edges:
+            try:
+                pts = e.discretize(Number=16)
+            except Exception:
+                continue
+            out.append([pl.multVec(p) if pl is not None else p for p in pts])
+    return out
+
+
+def feature_at(view, g, tol, project=None):
+    """The model feature whose edge, drawn in view, is nearest view geometry point g within tol (a later feature
+    wins a tie: its cut is the edge you see), else None. Part views only."""
+    project = project or _project
+    srcs = DV.source_shapes(view)
+    if not srcs:
+        return None
+    best = None
+    for i, f in enumerate(srcs[0].Document.Objects):
+        try:
+            if not f.isDerivedFrom("PartDesign::Feature") or getattr(f, "Suppressed", False):
+                continue
+        except Exception:
+            continue
+        for pts in feature_edges(f):
+            q = [project(view, p) for p in pts]
+            dist = min((_seg_dist(g, a, b) for a, b in zip(q, q[1:])), default=None) if len(q) > 1 else \
+                (_seg_dist(g, q[0], q[0]) if q else None)
+            if dist is None or dist > tol:
+                continue
+            if best is None or dist < best[0] - 1e-6 or (abs(dist - best[0]) <= 1e-6 and i > best[1]):
+                best = (dist, i, f)
+    return best[2] if best else None
+
 
 def _parts_shown(page):
     """The part dimensions the drawing already shows, by part ((document, sketch or feature, constraint or
@@ -2045,9 +2186,9 @@ def _mark_part(dim, same):
 
 
 def _feature_items(page, views, seen, eliminate_duplicates, hidden, components=True):
-    ""
-
-
+    """Model Items' feature dimensions: an extrusion's depth (Pad / Pocket Length, Length2), once in the drawing, in
+    the first view that shows it from the side (SolidWorks' D1@Boss-Extrude1); in an assembly view the components'
+    too (D1@Boss-Extrude1@Base<1>)."""
     made, done = [], set()
     once = _parts_shown(page) if eliminate_duplicates else set()
     for view in views:
@@ -2060,6 +2201,8 @@ def _feature_items(page, views, seen, eliminate_duplicates, hidden, components=T
             real = getattr(sk, "_sk", sk)
             comp = getattr(sk, "_comp", None)
             for f in real.InList:
+                if not _feature_ok(f):
+                    continue
                 if f.TypeId not in DEPTH_FEATURES or getattr(f, "Profile", None) is None:
                     continue
                 prof = f.Profile[0] if isinstance(f.Profile, (list, tuple)) else f.Profile
@@ -2093,10 +2236,10 @@ def _feature_items(page, views, seen, eliminate_duplicates, hidden, components=T
 
 
 def _stack_parallel(dims):
-    ""
-
-
-
+    """Model Items' across (or up) dimensions on the same side of a view whose dimension lines fall on top of
+    each other (a plate's 15 and a pin's 30 both left of the front view) stacked as SolidWorks places them: the
+    shortest nearest the view, each next one the Offset between dimensions further out. Dimensions already
+    clear of each other stay. Returns how many moved."""
     from . import drawdimtools as DT
     fm, bw = DT.offsets()
     groups = {}
@@ -2119,7 +2262,7 @@ def _stack_parallel(dims):
         pos = [float(d.Y) if o == "h" else float(d.X) for d in ds]
         crowded = any(abs(a - b) < bw * 0.75 for i, a in enumerate(pos) for b in pos[i + 1:])
         lo, hi = (y0, y1) if o == "h" else (x0, x1)
-        inside = any(lo < q < hi for q in pos)
+        inside = any(lo < q < hi for q in pos)      # SolidWorks puts model items off the view, never across it
         if not crowded and not inside:
             continue
         ds.sort(key=lambda d: abs(DT.value(d)))
@@ -2134,8 +2277,8 @@ def _stack_parallel(dims):
 
 
 def _feature_sizes(doc):
-    ""
-
+    """(feature, key, value, prefix) of the feature sizes SolidWorks' Model Items brings in besides sketch
+    dimensions: a shell's thickness and a circular-profile sweep's diameter (the mug's 3 and \u230010)."""
     out = []
     for f in doc.Objects:
         try:
@@ -2217,6 +2360,8 @@ def _size_items(page, views, seen, eliminate_duplicates):
             continue
         k = DV.view_scale(view)
         for f, key, value, prefix in _feature_sizes(srcs[0].Document):
+            if not _feature_ok(f):
+                continue
             if value <= 0 or (key in seen):
                 continue
             pts = _gap_points(view, value)
@@ -2263,8 +2408,8 @@ def _size_items(page, views, seen, eliminate_duplicates):
 
 
 def _fillet_items(page, views, seen, eliminate_duplicates):
-    ""
-
+    """Model Items' fillet radius (SolidWorks' D1@Fillet1): an R dimension on one of the fillet's arcs, in the
+    first view that shows one, once per fillet."""
     made, done = [], set()
     for view in views:
         srcs = DV.source_shapes(view)
@@ -2273,6 +2418,8 @@ def _fillet_items(page, views, seen, eliminate_duplicates):
         rounds = None
         k = DV.view_scale(view)
         for f in srcs[0].Document.Objects:
+            if not _feature_ok(f):
+                continue
             if f.TypeId != "PartDesign::Fillet" or f.Name in done:
                 continue
             key = "feature:%s.Radius" % f.Name
@@ -2306,7 +2453,7 @@ def _fillet_items(page, views, seen, eliminate_duplicates):
 
 
 def pattern_spacing(f):
-    ""
+    """A linear pattern's spacing in direction 1 (SolidWorks' D1@LPattern1), else None."""
     try:
         if getattr(f, "SWStyleKind", "") == "LinearPattern":
             return float(f.Spacing1)
@@ -2332,6 +2479,8 @@ def _pattern_items(page, views, seen, eliminate_duplicates):
         rounds = circles(view)
         k = DV.view_scale(view)
         for f in srcs[0].Document.Objects:
+            if not _feature_ok(f):
+                continue
             sp = pattern_spacing(f)
             key = "feature:%s.Spacing" % f.Name
             if sp is None or sp <= 1e-9 or key in done or (eliminate_duplicates and key in seen):
@@ -2411,7 +2560,7 @@ def _depth_item(page, view, f, sk, L, second, verts, d, x, y):
             x0, y0, x1, y1 = DV.view_box(view)
             px, py = D.view_position(view)
             mx, my = (q1.x + q2.x) / 2 * k, (q1.y + q2.y) / 2 * k
-
+            # off the view, on the side the depth is on (as SolidWorks places D1 of an extrusion)
             if kind == "DistanceY":
                 at = ((x1 - px) + 8.0, my) if mx >= 0 else ((x0 - px) - 8.0, my)
             elif kind == "DistanceX":
@@ -2480,14 +2629,14 @@ def _one_item(page, view, sk, c, verts, x, y):
         kind = "DistanceX"
     r1, r2 = _vertex_near(view, q1, verts), _vertex_near(view, q2, verts)
     if (r1 is None or r2 is None) and kind in ("DistanceX", "DistanceY"):
-
+        # the sketch point is gone from the model (a fillet or chamfer rounded the corner): SolidWorks still
         # shows the dimension; a horizontal / vertical one measures the same from any point in line with it
         r1 = r1 or _vertex_in_line(q1, verts, kind)
         r2 = r2 or _vertex_in_line(q2, verts, kind)
     tags = []
     if (r1 is None) != (r2 is None) and _on_revolve_axis(sk, p1 if r1 is None else p2):
         # a revolved part's sketch dimension from its axis (the mug's radius 40): the axis has no point in the
-
+        # view, so a point of ours marks it there, as SolidWorks shows the dimension to the centreline
         q = q1 if r1 is None else q2
         try:
             tags.append(view.makeCosmeticVertex(V(q.x, q.y, 0)))
@@ -2523,9 +2672,9 @@ def _on_revolve_axis(sk, p):
 
 
 def move_dimension(dim, target, at=None, copy=False):
-    ""
-
-
+    """SolidWorks: Shift+drag moves a dimension into another view, Ctrl+drag copies it. A model dimension is
+    made again from its part sketch in target; any other dimension when target shows the model the same way
+    (its edges and points are the same there). at: sheet point for its text. Returns the new dimension or None."""
     from . import drawselect as DS
     refs = list(dim.References2D or [])
     if not refs:
@@ -2622,10 +2771,10 @@ class ModelItemsPanel(D._Panel):
         box, lay = D._group("Source/Destination", self.form)
         self.source = QtWidgets.QComboBox(box)
         self.source.setObjectName("SWModelItemsSource")
-
+        # SolidWorks lists Selected component and Only assembly on an assembly drawing only
         self.source.addItems(["Entire model", "Selected feature", "Selected component", "Only assembly"]
                              if _sheet_has_assembly(self.page) else ["Entire model", "Selected feature"])
-
+        # SolidWorks starts a fresh install on Entire model, then remembers the last pick
         last = App.ParamGet(MODEL_ITEMS_PARAM).GetString("Source", "Entire model")
         self.source.setCurrentText(last if self.source.findText(last) >= 0 else "Entire model")
         self.source.currentTextChanged.connect(
@@ -2633,7 +2782,7 @@ class ModelItemsPanel(D._Panel):
         lay.addWidget(self.source)
         self.dest = QtWidgets.QListWidget(box)                # Destination view(s)
         self.dest.setObjectName("SWModelItemsDestination")
-        self.dest.setProperty("swpickbox", True)
+        self.dest.setProperty("swpickbox", True)     # a selection box: its SolidWorks colour strip (every-PM pass)
         self.dest.setMaximumHeight(56)
         self.dest.setStyleSheet("QListWidget { background: #d6ecff; }")
         self.dest.setToolTip("Destination view(s): click views on the sheet")
@@ -2700,8 +2849,8 @@ class ModelItemsPanel(D._Panel):
         DL.row(self.dest, self.source.currentText() in ("Entire model", "Only assembly"))
 
     def sheet_click(self, p):
-        ""
-
+        """Selected feature / Selected component: a click in a view brings that view's (component's) model items
+        in at once (SolidWorks). Entire model with Import into all views off: a click adds a destination view."""
         src = self.source.currentText()
         v = DV.view_at(self.page, p)
         if v is None:
@@ -2715,6 +2864,17 @@ class ModelItemsPanel(D._Panel):
             self.say("Destination: %s. Click more views, or OK." % ", ".join(x.Label for x in self.dest_views))
             return True
         comps = None
+        if src == "Selected feature" and FEATURE_PICK:
+            gx, gy = DV.to_geometry(v, p)[:2]
+            f = feature_at(v, V(gx, gy, 0), 3.0 / max(float(DV.view_scale(v)), 1e-9))
+            if f is None:
+                self.say("Click an edge of a feature in a drawing view.")
+                return True
+            got = self.bring_in_feature(v, f)
+            self.made += got
+            self.picked_any = True
+            self.say("%d items of %s inserted into %s. Select another feature, or OK." % (len(got), f.Label, v.Label))
+            return True
         if src == "Selected component":
             gx, gy = DV.to_geometry(v, p)[:2]
             comp = component_at(v, V(gx, gy, 0))
@@ -2747,6 +2907,22 @@ class ModelItemsPanel(D._Panel):
         if self.source.currentText() in ("Selected feature", "Selected component"):
             return
         self.made = self.bring_in(self.views())
+
+    def bring_in_feature(self, view, f):
+        """FEATURE_PICK: the picked feature's dimensions into view (the Dimensions box's Marked / Not marked)."""
+        b = self.dim_boxes
+        if not (b["SWModelItemsMarked"].isChecked() or b["SWModelItemsNotMarked"].isChecked()):
+            return []
+        _ONLY_FEATURES[:] = [{f}]
+        try:
+            made = model_items(self.page, [view], self.dups.isChecked(), b["SWModelItemsMarked"].isChecked(),
+                               b["SWModelItemsNotMarked"].isChecked(), self.hidden.isChecked(),
+                               self.placement.isChecked(), "Selected feature", None)
+        finally:
+            _ONLY_FEATURES[:] = []
+        part_styled(made)
+        self.doc.recompute()
+        return made
 
     def bring_in(self, views, components=None):
         made = []
@@ -2831,8 +3007,8 @@ def _places(n):
 
 
 def part_styled(made):
-    ""
-
+    """SolidWorks: model dimensions brought into a drawing start from the part's dimension style (its Document
+    Properties > Dimensions precision and dual display, features' docstyle), when the part has one set."""
     try:
         from . import docstyle, drawdimpm
     except Exception:
@@ -2867,7 +3043,7 @@ def wizard_hole(view, centre, radius):
     c3 = DV.model_centre(view) + x * centre.x + y * centre.y
     for o in _model_objects(view):
         # PartDesign Holes, and the Hole Wizard's own features (slots, legacy holes) that keep its choices;
-
+        # a pattern / mirror of a hole: its copies are that hole (SolidWorks calls them out with it, "2X")
         src = o
         if o.TypeId in PATTERNS:
             src = next((h for h in getattr(o, "Originals", []) or []
@@ -2962,9 +3138,9 @@ def wizard_callout(view, centre, radius):
 
 
 def thread_callout(hole):
-    ""
-
-
+    """A PartDesign::Hole made outside the Hole Wizard, called out as SolidWorks does: the drill line
+    "⌀5.00 THRU ALL" (or "↧ 12.00"), a thread "M6x1.0 - 6H THRU ALL", a counterbore "⌴ ⌀11.00 ↧ 6.40" or a
+    countersink "⌵ ⌀12.00 X 90°". None for a plain hole (the model's own depth then)."""
     if getattr(hole, "TypeId", "") != "PartDesign::Hole":
         return None
     cut = str(getattr(hole, "HoleCutType", "None") or "None")
@@ -3087,14 +3263,14 @@ def _hole_text(view, centre, radius):
 
 
 class SideHole:
-    ""
-
+    """A hole seen from its side (a section or side view, SolidWorks 2020: hole callouts in section views): the
+    model's cylinder face behind two parallel silhouette lines of the view."""
 
     def __init__(self, face, shape, radius, edges):
         self.face, self.shape, self.radius, self.edges = face, shape, radius, edges
 
     def text(self, digits=2, view=None):
-
+        # SolidWorks calls out a Hole Wizard hole in a section view as in the top view (its whole callout)
         wiz = self.wizard_text(view) if view is not None else None
         if wiz:
             return wiz
@@ -3232,7 +3408,7 @@ PRECISIONS = (".1", ".12", ".123", ".1234")
 
 
 def apply_tolerance(dim, kind, upper=0.0, lower=0.0):
-    ""
+    """SolidWorks' Tolerance/Precision on a TechDraw dimension."""
     if "SWTolerance" not in dim.PropertiesList:
         dim.addProperty("App::PropertyString", "SWTolerance", "FreeCAD", "tolerance type")
     dim.SWTolerance = kind
@@ -3257,7 +3433,7 @@ def callout_text(view, centre, radius, digits=2, count=False):
     own = hole_text(view, centre, radius)
     text = own.replace("%.2w", "%%.%dw" % digits)
     if not wizard_callout(view, centre, radius):
-
+        # a plain hole's depth at the callout's precision, as its diameter (SolidWorks: "⌀8.00 ↧ 10.00")
         text = re.sub(r"↧ (\d+(?:\.\d+)?)", lambda m: "↧ %.*f" % (digits, float(m.group(1))), text)
     if count and not re.match(r"\d+X ", text):      # the Hole Wizard's callout has its own count
         same = []
@@ -3284,12 +3460,12 @@ def mark_callout(dim, digits=2, count=False):
         vo = dim.ViewObject
         if dim.Type == "Diameter" and vo is not None and "RenderingExtent" in vo.PropertiesList and \
                 vo.RenderingExtent not in ("Confined", "Minimal"):
-            vo.RenderingExtent = "Confined"
+            vo.RenderingExtent = "Confined"     # a callout's leader ends at its arrow on the hole (SolidWorks), not
     except Exception as _fw_err:                # on to the centre (Reduced) or across to a second arrow (Normal)
         _fw_log("drawannot.py:mark_callout", _fw_err)
 
 
-
+# SolidWorks' Callout Variables: names in the callout text that stand for the hole's values
 CALLOUT_VARIABLES = (("<NUM_INST>", "Number of instances (nX)"), ("<MOD-DIAM>", "Diameter symbol"),
                      ("<HOLE-DIAM>", "Hole diameter"), ("<MOD-DEPTH>", "Depth symbol"),
                      ("<HOLE-DEPTH>", "Hole depth"), ("<THRU>", "THRU (a through hole)"),
@@ -3298,6 +3474,13 @@ CALLOUT_VARIABLES = (("<NUM_INST>", "Number of instances (nX)"), ("<MOD-DIAM>", 
                      ("<THREAD>", "Thread (M6x1 - 6H)"), ("<HOLE-TEXT>", "The whole callout as made"))
 _VAR = re.compile(r"<(NUM_INST|MOD-DIAM|HOLE-DIAM|MOD-DEPTH|HOLE-DEPTH|THRU|CBORE-DIAM|CBORE-DEPTH|CSK-DIAM|CSK-ANGLE|"
                   r"THREAD|HOLE-TEXT)>")
+
+
+# <THREAD> of a hole callout: metric with or without a pitch (M6, M6x1.0, M6x1.0 - 6H) and inch UN / pipe threads
+# (1/4-20 UNC-2B, #10-24 UNC, 1/8-27 NPT). Was metric with a pitch only.
+THREAD_RE = (r"(\bM[\d.]+(?:\s*[x×X]\s*[\d.]+)?(?:\s*-\s*\w+)?"
+             r"|(?:#\d+|\b\d+(?: +\d+)?/\d+|\b\d+(?:\.\d+)?)\s*-\s*\d+(?:\.\d+)?\s*"
+             r"(?:UN(?:EF|C|F|S|J|R)?|NPTF?|NPSM?|BSP[PT]?)(?:\s*-\s*\d[AB])?)")
 
 
 def callout_values(view, centre, radius, digits=2):
@@ -3312,7 +3495,7 @@ def callout_values(view, centre, radius, digits=2):
     d = re.search(r"↧\s*([\d.]+)", first)
     vals["<HOLE-DEPTH>"] = d.group(1) if d else ""
     vals["<MOD-DEPTH>"] = "↧" if d else ""          # the depth symbol goes with a depth
-    t = re.search(r"(M[\d.]+x[\d.]+(?:\s*-\s*\w+)?)", plain)
+    t = re.search(THREAD_RE, plain)
     vals["<THREAD>"] = t.group(1) if t else ""
     for ln in lines[1:]:
         cb = re.search(r"⌴\s*⌀\s*([\d.]+)(?:\s*↧\s*([\d.]+))?", ln)
@@ -3386,8 +3569,8 @@ _CALLOUT_SIG = {}
 
 
 def refresh_hole_callouts(doc):
-    ""
-
+    """SolidWorks: a placed hole callout follows its hole (M8 made M10 updates the callout). A callout whose text
+    the user typed over is left alone. Returns the callouts changed."""
     changed = []
     for dim in doc.Objects:
         if not getattr(dim, "SWHoleCallout", False) or dim.TypeId != "TechDraw::DrawViewDimension":
@@ -3438,7 +3621,7 @@ class HoleCalloutPanel(D._Panel):
     def build(self):
         from . import drawpmparts as PP
         self.say("Click the edge of a hole in a view, then click where the callout goes.")
-        PP.style_group(self)
+        PP.style_group(self)        # SolidWorks' hole callout PM is its Dimension PM: Style at the top
         box, lay = D._group("Tolerance/Precision", self.form)
         grid = QtWidgets.QGridLayout()
         self.tol_type = QtWidgets.QComboBox(box)
@@ -3470,7 +3653,7 @@ class HoleCalloutPanel(D._Panel):
         self.count.setObjectName("SWHoleCount")
         self.count.setChecked(True)
         lay.addWidget(self.count)
-
+        # SolidWorks: the callout's text, editable (text typed over it no longer follows the hole)
         self.text = QtWidgets.QPlainTextEdit(box)
         self.text.setObjectName("SWHoleText")
         self.text.setMaximumHeight(56)
@@ -3508,8 +3691,8 @@ class HoleCalloutPanel(D._Panel):
         self.refs = {}
 
     def tol_shown(self, kind):
-        ""
-
+        """SolidWorks shows the variations only for the tolerance types that use them: Bilateral both, Symmetric
+        the one."""
         for w, on in ((self.tol_max, kind in ("Bilateral", "Symmetric")), (self.tol_min, kind == "Bilateral")):
             w.setVisible(on)
             if self._tol_rows.get(w) is not None:
@@ -3625,7 +3808,7 @@ class HoleCalloutPanel(D._Panel):
 
 
 # --------------------------------------------------------------------------- symbols drawn as SVG
-TEXT_SIZE = 3.5
+TEXT_SIZE = 3.5          # mm, SolidWorks' ANSI note height
 STROKE = 0.25
 
 
@@ -3790,8 +3973,8 @@ def _line_width(line, size=TEXT_SIZE):
 
 
 def _framed_line(line, x, y, size, font, look):
-    ""
-
+    """SVG of a note line starting at x (baseline y) with its |cell|cell| runs drawn as feature control frame /
+    datum feature boxes, as SolidWorks draws a symbol inserted in a note."""
     out = []
     for kind, v in _pieces(line):
         if kind == "text":
@@ -3840,7 +4023,7 @@ NOTE_SYMBOLS = (("Diameter", "\u2300"), ("Degree", "\u00b0"), ("Plus/Minus", "\u
                 ("Greater or equal", "\u2265"), ("Spherical diameter", "S\u2300"), ("Radius", "R"),
                 ("Arc length", "\u2322"), ("Slope", "\u2333"), ("Conical taper", "\u2332"),
                 ("Copyright", "\u00a9"), ("Registered", "\u00ae"), ("Trademark", "\u2122"))
-
+# The Symbol Library (Note > Add Symbol): categories as SolidWorks lists them, each symbol a name and its text
 SYMBOL_LIBRARY = (
     ("Modifying Symbols", NOTE_SYMBOLS),
     ("Geometric Tolerance", (("Straightness", "\u23e4"), ("Flatness", "\u23e5"), ("Circularity", "\u25cb"),
@@ -3970,9 +4153,9 @@ def note_svg(text, at, tip=None, arrow="Filled arrow", size=TEXT_SIZE, align="Le
              font="osifont, Arial", upper=False, wrap=0.0, leader_style="Bent", attach="Nearest", pad=1.5,
              border_size="Tight Fit", border_user=10.0, link=False, leader_dash="", leader_width=0.0, look="",
              jogs=()):
-    ""
-
-
+    """A note: SolidWorks' Text Format (Left/Center/Right/Fit text, angle, font, All uppercase, Wordwrap width),
+    Border (shape, size, padding), Leader (Straight/Bent/Underlined, attached left, right or nearest; line style
+    and thickness) and a hyperlink look (blue, underlined)."""
     if upper:
         try:
             from . import drawdocprops
@@ -4050,7 +4233,7 @@ def note_svg(text, at, tip=None, arrow="Filled arrow", size=TEXT_SIZE, align="Le
         body.append(lead)
     reach = _Reach(max(fw, fh) / 2 * (1.6 if border != "None" else 1.0) + pad + _reach(at, tip))
     # the note's own extent on each axis (look audit DW-3: the square of the leader's length made the hover and
-
+    # selection frame a huge box running off the sheet; SolidWorks outlines the text and the leader)
     k = 1.6 if border != "None" else 1.0
     hx, hy = fw / 2 * k + pad, fh / 2 * k + pad
     if angle:
@@ -4069,9 +4252,9 @@ def note_svg(text, at, tip=None, arrow="Filled arrow", size=TEXT_SIZE, align="Le
 
 
 def attached_documents(page, tip):
-    ""
-
-
+    """(the model document of the view under tip, the document of the component under tip) for a note's
+    Link to Property: SolidWorks' "Model in view to which the annotation is attached" and "Component to which
+    the annotation is attached"."""
     if tip is None:
         return None, None
     view = DV.view_at(page, tip)
@@ -4102,21 +4285,21 @@ LINK_SOURCES = {"Current document": "PRP", "Model in view": "PRPSHEET",
 LINK_KEYS = ["Label", "CreatedBy", "Company", "Comment", "LastModifiedBy", "CreationDate", "LastModifiedDate", "License"]
 
 
-
-
+# The system properties as FreeWorks shows and inserts them (FW-...). Sheet formats and notes from elsewhere may name
+# them $PRP:"SW-...": both read the same value.
 SYSTEM_PROPS = ("FW-Author", "FW-Comments", "FW-Created Date", "FW-File Name", "FW-Folder Name", "FW-Keywords",
                 "FW-Last Saved By", "FW-Last Saved Date", "FW-Long Date", "FW-Short Date", "FW-Subject", "FW-Title")
 SHEET_PROPS = ("FW-Current Sheet", "FW-Sheet Name", "FW-Sheet Scale", "FW-Template Size", "FW-Total Sheets")
 
 
 def _aliases(out):
-    ""
+    """Each "SW-x" value also under "FW-x" (the name FreeWorks lists)."""
     out.update({"FW-" + k[3:]: v for k, v in list(out.items()) if k.startswith("SW-")})
     return out
 
 
 def _date(text, long=False):
-    ""
+    """FreeCAD's ISO date text (or now) as SolidWorks shows it: short 11/12/2026, long Thursday, November 12, 2026."""
     import datetime as _dt
     t = None
     if text:
@@ -4131,8 +4314,8 @@ def _date(text, long=False):
 
 
 def system_properties(doc):
-    ""
-
+    """SolidWorks' system properties of a document ($PRP:"SW-Author" ...): File > Properties' Summary, the file's
+    name and folder, its dates, and today's date (SW-Short Date / SW-Long Date)."""
     import os as _os
     if doc is None:
         return {}
@@ -4157,8 +4340,8 @@ def system_properties(doc):
 
 
 def property_names(doc, sheet=False):
-    ""
-
+    """The names the Link to Property box lists: the document's properties, its custom properties, then
+    SolidWorks' system properties (and the sheet's, for the drawing itself)."""
     names = list(LINK_KEYS)
     if doc is None:
         return names
@@ -4183,9 +4366,9 @@ def property_names(doc, sheet=False):
 
 
 class LinkPropertyDialog(QtWidgets.QDialog):
-    ""
-
-
+    """SolidWorks' Link to Property: Use custom properties from Current document / Model found here (the view
+    specified in Sheet Properties, or the view the annotation is attached to) / Component to which the annotation
+    is attached; Property name."""
 
     def __init__(self, page, tip=None, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -4216,7 +4399,7 @@ class LinkPropertyDialog(QtWidgets.QDialog):
         self.name.setEditable(True)
         row.addWidget(self.name, 1)
         lay.addLayout(row)
-
+        # SolidWorks 2024: the box can stay open to link one property after another (Keep Visible pushpin)
         self.on_pick = None
         self.keep = QtWidgets.QToolButton(self)
         self.keep.setObjectName("SWLinkKeepVisible")
@@ -4319,7 +4502,7 @@ def resolve_properties(page, text, tip=None):
             from . import customprops          # File > Properties' custom properties, by their names
             for n, kind, v in customprops.read(doc):
                 out[n] = str(customprops.evaluate(doc, kind, v, config))   # the view's configuration's mass, dimensions
-
+            # SolidWorks' part template links Material to "SW-Material@Part": a part with no Material property of
             # its own shows its material (or Material <not specified>); a Material the user typed stays
             if not any(str(k).lower() == "material" for k in out) and any(
                     o.TypeId == "PartDesign::Body" or getattr(getattr(o, "Proxy", None), "Type", None) ==
@@ -4329,7 +4512,7 @@ def resolve_properties(page, text, tip=None):
         except Exception as _fw_err:
             _fw_log("drawannot.py:3285", _fw_err)
         try:
-            out.update(system_properties(doc))
+            out.update(system_properties(doc))  # SW-Author, SW-File Name, SW-Short Date ...
         except Exception as _fw_err:
             _fw_log("drawannot.py:3289", _fw_err)
         return out
@@ -4338,7 +4521,7 @@ def resolve_properties(page, text, tip=None):
     mdoc, mconfig = model_configuration(page)
     model = props(mdoc, mconfig)
     try:
-        from . import fileprops
+        from . import fileprops             # SolidWorks: the view's configuration's own properties win
         model.update(fileprops.config_values(mdoc, mconfig))
     except Exception as _fw_err:
         _fw_log("drawannot.py:prpsheet-config", _fw_err)
@@ -4350,7 +4533,7 @@ def resolve_properties(page, text, tip=None):
             return v.strip().rstrip("0").rstrip(".")
         return v
     def get(d, name):
-        ""
+        """SolidWorks' property names are not case sensitive ($PRPSHEET:"description" reads Description)."""
         if name in d:
             return d[name]
         low = name.lower()
@@ -4365,8 +4548,8 @@ def resolve_properties(page, text, tip=None):
 
 
 def sheet_properties(page):
-    ""
-
+    """SolidWorks' sheet properties for title blocks: SW-Sheet Name, SW-Sheet Scale, SW-Current Sheet,
+    SW-Total Sheets, SW-File Name, SW-Title."""
     out = {}
     try:
         from . import drawsheet
@@ -4388,7 +4571,7 @@ def sheet_properties(page):
         out["SW-Title"] = system_properties(page.Document)["SW-Title"]
     except Exception as _fw_err:
         _fw_log("drawannot.py:3333", _fw_err)
-    try:
+    try:                                        # SolidWorks: the sheet format's size name (or W x H)
         from . import drawsheet
         name = drawsheet.describe(drawsheet.page_template_path(page))
         if not name or name.lower().endswith(".svg"):
@@ -4463,7 +4646,7 @@ def model_document(page):
     return None
 
 
-
+# SolidWorks' balloon Style list, in its order (live read tables296 §6); "Flag" (older drawings) is Flag - Five Sided
 BALLOON_SHAPES = ("None", "Circular", "Triangle", "Hexagon", "Box", "Diamond", "Pentagon", "Circular Split Line",
                   "Flag - Five Sided", "Flag - Triangle", "Underline", "Square", "Square Circle", "Inspection")
 BALLOON_SIZES = ("Tight Fit", "1 Character", "2 Characters", "3 Characters", "4 Characters", "5 Characters",
@@ -4477,8 +4660,8 @@ def _qty_text(n, denote):
 
 def balloon_svg(text, at, tip, shape="Circular", size=TEXT_SIZE, fit="2 Characters", lower="", pad=1.5,
                 user=10.0, qty="", qty_place="Right"):
-    ""
-
+    """A balloon: SolidWorks' style, size (characters, Tight Fit or User Defined diameter), padding, split lower
+    text, and the Quantity group's text beside it (left, right, top or bottom)."""
     chars = int(fit[0]) if fit[:1].isdigit() else len(text) or 1
     r = max(2.5, _text_width("0" * max(chars, 1), size) / 2 + pad)
     if fit == "Tight Fit":
@@ -4550,7 +4733,7 @@ ROUGH_SYMBOLS = ("Basic", "Machining Required", "Machining Prohibited")
 
 
 LAYS = [("None", ""), ("Circular", "C"), ("Crossed", "X"), ("Multi-Directional", "M"), ("Parallel", "="),
-        ("Perpendicular", "\u27c2"), ("Radial", "R"), ("Particulate", "P")]
+        ("Perpendicular", "\u27c2"), ("Radial", "R"), ("Particulate", "P")]      # SolidWorks' list order
 
 
 FINISH_STANDARDS = ("ISO 1302", "ISO 21920-1")
@@ -4583,8 +4766,8 @@ def iso21920_lines(req, upper, lower):
 def finish_svg(kind, value, at, tip=None, minimum="", method="", allowance="", sampling="", lay="None",
                around=False, angle=0.0, other="", spacing="", arrow="Filled arrow", leader="Leader", iso21920=None,
                jogs=()):
-    ""
-
+    """Surface finish: the check-mark symbol (a bar for machining required, a circle for prohibited) with Ra, and
+    SolidWorks' other fields: minimum roughness, production method, machining allowance, sampling length, lay."""
     h = 6.0
     s = TEXT_SIZE * 0.8
     long_bar = bool(method or sampling)
@@ -4677,7 +4860,7 @@ def symbol_leader(tx, ty, sx, sy, arrow="Filled arrow", bent=False, jogs=()):
     return "".join(out)
 
 
-
+# SolidWorks' order (its Tolerance popup's symbol grid, row by row)
 GTOL = [("Straightness", "⏤"), ("Flatness", "⏥"), ("Circularity", "○"), ("Cylindricity", "⌭"),
         ("Profile of a line", "⌒"), ("Profile of a surface", "⌓"), ("Parallelism", "∥"),
         ("Perpendicularity", "⟂"), ("Angularity", "∠"), ("Circular runout", "↗"),
@@ -4705,10 +4888,10 @@ def gtol_cells(symbol, diameter, tol, material, datums, tol2="", diameter2=False
 
 def gtol_svg(cells, at, tip=None, second=None, angle=0.0, leader="Leader", arrow="Filled arrow", jogs=(),
              leader_dash="", leader_width=0.0, frame_dash="", frame_width=0.0):
-    ""
-
-
-
+    """A feature control frame; second, a composite frame's lower row (sharing the symbol cell). angle turns the
+    frame (SolidWorks' Angle); leader "Bent Leader" leaves the frame with a short horizontal shoulder; jogs, the
+    Multi-jog Leader's points (sheet mm). leader_* and frame_*: the PM's Leader Style and Frame Style (line
+    style dash pattern, thickness in mm) when Use document display is off."""
     size = TEXT_SIZE
     h = size * 2.0
     frame, anchor = STROKE, "Closest"
@@ -4987,10 +5170,10 @@ class _AnnotPanel(D._Panel):
     SYMBOL_LEADERS = ("Leader", "Multi-jog Leader", "No Leader", "Auto Leader")
 
     def symbol_leaders(self, prefix, shapes=("Straight", "Bent")):
-        ""
-
-
-
+        """SolidWorks' Leader group of a symbol PM (Surface Finish, Geometric Tolerance): Leader, Multi-jog Leader,
+        No Leader (picked), Auto Leader; then Straight or Bent; then the arrow style. Picking Straight or Bent
+        while there is no leader turns Leader on. Buttons are named prefix + Leader, MultijogLeader, NoLeader,
+        AutoLeader, StraightLeader, BentLeader."""
         self.leader_group(default=False, arrows=True)
         lbox = self.lay.itemAt(self.lay.count() - 1).widget()
         ll = lbox.layout()
@@ -5024,7 +5207,7 @@ class _AnnotPanel(D._Panel):
         self.leader_kind.buttonClicked.connect(lambda b: self._shapes_shown())
         self.leader_shape.buttonClicked.connect(lambda b: self._shape_picked())
         self.leader.toggled.connect(self._leader_box)
-        self.leader.hide()
+        self.leader.hide()          # the leader type buttons are the Leader control, as SolidWorks (no extra box)
         self._shapes_shown()
 
     def leader_type(self):
@@ -5037,7 +5220,7 @@ class _AnnotPanel(D._Panel):
         return "Bent Leader" if b is not None and b.text() == "Bent" else "Leader"
 
     def _shapes_shown(self):
-        ""
+        """SolidWorks greys Straight / Bent and the arrow style while No Leader is pressed: here they hide."""
         on = self.leader_type() != "No Leader"
         for b in self.leader_shape.buttons():
             b.setVisible(on)
@@ -5091,8 +5274,8 @@ class _AnnotPanel(D._Panel):
             self._shapes_shown()
 
     def jog_click(self, p):
-        ""
-
+        """Multi-jog Leader: click the tip, click each jog, then click the last point again where the symbol goes
+        (SolidWorks: double-click). Returns True when the click was taken."""
         if getattr(self, "leader_kind", None) is None or self.leader_type() != "Multi-jog Leader":
             self._jogs = []
             return False
@@ -5159,8 +5342,8 @@ def _svg_image(svg, w, h):
 
 
 def note_ghost(panel, p):
-    ""
-
+    """SolidWorks carries the note on the pointer while it is placed: the note as it will be (text, border,
+    and the leader from its tip once the tip is clicked), drawn faint where it would go. p None: it goes."""
     clicks = getattr(panel, "clicks", None)
     view = getattr(clicks, "view", None)
     scene = view.scene() if view is not None else None
@@ -5254,8 +5437,8 @@ def _number_from(lines, i):
 
 
 def note_numbering(edit, how="toggle"):
-    ""
-
+    """SolidWorks' note Numbering: the picked lines numbered 1. 2. 3. (again: numbering taken off);
+    Restart Numbering: from 1 at the cursor's line on; Continue Numbering: on from the numbered lines above."""
     lines = _lines(edit)
     a, b = _block_range(edit)
     if how == "toggle":
@@ -5323,9 +5506,9 @@ def paragraph_apply(panel, edit, align, indent):
 
 
 def note_menu(panel, edit):
-    ""
-
-
+    """The right-click menu of the note text box, as SolidWorks': Undo / Cut, Copy, Paste, Delete / Restart
+    Numbering, Continue Numbering, Numbering / Font..., Paragraph Properties / Select All / Right to left reading
+    order."""
     m = QtWidgets.QMenu(edit)
     m.setObjectName("SWNoteTextMenu")
     has_sel = edit.textCursor().hasSelection()
@@ -5488,7 +5671,7 @@ class NotePanel(_AnnotPanel):
             "Click the edge of a hole in a view: its callout goes into the note.")))
         self.painter.toggled.connect(lambda on: on and (self.hole_button.setChecked(False), self.say(
             "Click a note on the sheet: its format is copied to this note.")))
-
+        # SolidWorks' rows: Insert Hyperlink, Link to Property, Add Symbol, Lock/Unlock Note; then Insert Geometric
         # Tolerance, Insert Surface Finish Symbol, Insert Datum Feature (FreeCAD keeps Hole Callout, Format Painter)
         for b in (self.link_button, self.prop_button, self.symbol_button, self.lock):
             row.addWidget(b)
@@ -5519,11 +5702,11 @@ class NotePanel(_AnnotPanel):
             b.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
             self.leader_kind.addButton(b, n)
             row.addWidget(b, n // 2, n % 2)
-            b.setChecked(name == "Auto Leader")
+            b.setChecked(name == "Auto Leader")     # SolidWorks: a note started on the model gets a leader
         self.leader.setChecked(True)                # (Auto Leader); one started on the empty sheet has none
         self.leader_kind.buttonClicked.connect(self.pick_leader)
         self.leader.toggled.connect(self._leader_toggled)
-        self.leader.hide()
+        self.leader.hide()          # the leader type buttons are the Leader control, as SolidWorks (no extra box)
         ll.insertLayout(0, row)
         row = QtWidgets.QHBoxLayout()
         self.leader_style = QtWidgets.QButtonGroup(lbox)
@@ -5692,7 +5875,7 @@ class NotePanel(_AnnotPanel):
         if self.painter.isChecked():
             return self._pick_format(p)
         if self.leader_type() == "Multi-jog Leader":
-
+            # SolidWorks: click the leader's tip, click each jog, double-click (here: click the last point
             # again) where the note goes
             pts = self.__dict__.setdefault("_jog_clicks", [])
             if pts and math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) < 1.5 and len(pts) >= 2:
@@ -5940,7 +6123,7 @@ class NotePanel(_AnnotPanel):
         self.last = s
         self._show_xy()
         self._empty[s.Name] = not self.text.toPlainText().strip()
-
+        # SolidWorks: the click opens the note for typing; here the keys go to the Text box, which writes the note
         QtCore.QTimer.singleShot(0, self._type_here)
         return s
 
@@ -6007,8 +6190,8 @@ class NotePanel(_AnnotPanel):
         self.retext()
 
     def link_property(self):
-        ""
-
+        """Link to Property (SolidWorks' dialog): the property of the current document, of the model found in the
+        sheet's view or in the view the note is attached to, or of the component it is attached to."""
         from . import drawpmparts as PP
         pick = PP.ASK.pop("property", None)
         if pick is None:
@@ -6058,7 +6241,7 @@ class NotePanel(_AnnotPanel):
 
     def finish(self):
         from . import drawpmparts as PP
-
+        # a note clicked in but never typed is left out, as SolidWorks drops an empty note
         for name, empty in list(self._empty.items()):
             o = self.doc.getObject(name)
             if empty and o is not None:
@@ -6075,7 +6258,7 @@ NOTE_EDIT = []      # the Note PM opened on a picked note
 
 
 def edit_note(s, page=None):
-    ""
+    """SolidWorks: picking a note on the sheet opens the Note PM on it (text, format, Parameters X / Y)."""
     import json
     if page is None:
         page = next((o for o in s.InList if o.TypeId == "TechDraw::DrawPage"), None) or D.active_page()
@@ -6104,14 +6287,14 @@ class BalloonPanel(_AnnotPanel):
     TITLE = "Balloon"
     PIXMAP = "TechDraw_Balloon"
     AGAIN = "Balloon placed. Click an edge for the next one, or OK."
-    SHAPES = BALLOON_SHAPES
+    SHAPES = BALLOON_SHAPES     # SolidWorks' list order (Circular picked)
 
     def build(self):
         from . import drawpmparts as PP
         self.say("If you need to order balloons sequentially, a Bill of Materials is required.\n"
                  "To insert flag notes in balloons, select Flag Note Bank.\n"
                  "Click on the part in a view, then where the balloon goes.")
-
+        # SolidWorks: Flag Note Bank (folded group, first): the balloon shows a flag note of the sheet's bank
         self.flag_box = QtWidgets.QGroupBox("Flag Note Bank", self.form)
         self.flag_box.setObjectName("SWBalloonFlagBank")
         self.flag_box.setCheckable(True)
@@ -6137,7 +6320,7 @@ class BalloonPanel(_AnnotPanel):
         lay.addWidget(self.shape)
         self.kind = QtWidgets.QComboBox(box)
         self.kind.setObjectName("SWBalloonText")
-
+        # SolidWorks' Balloon text list (Component Reference and Spool reference have no source here)
         self.kind.addItems(["Text", "Item Number", "Quantity", "Custom Properties", "Part Number (BOM)", "File Name"])
         self.kind.setCurrentText("Item Number")
         self.fit = QtWidgets.QComboBox(box)
@@ -6179,7 +6362,7 @@ class BalloonPanel(_AnnotPanel):
         self.lower_label = lay.itemAt(lay.indexOf(self.lower_kind) - 1).widget()
 
         def reshow(*_):
-
+            # only what the settings use shows (SolidWorks): the text or property name for Text / Custom Property,
             # the lower text for a split balloon
             split = self.shape.currentText() == "Circular Split Line"
             self.custom.setVisible(self.kind.currentText() in ("Text", "Custom Property", "Custom Properties"))
@@ -6353,7 +6536,7 @@ def _balloon_text(view, item, kind, custom, comp=None):
         kind = "Custom Property"
     if kind in ("Custom Property", "File Name"):
         # the model's property (custom: its name) or its file name, as the BOM's PART NUMBER; on an assembly
-
+        # the ballooned component's own (SolidWorks), not the assembly's
         src = DV.source_shapes(view)
         doc = src[0].Document if src else None
         base = _component_object(view, comp)
@@ -6377,8 +6560,8 @@ def _balloon_text(view, item, kind, custom, comp=None):
 
 
 def cut_list_number(page, view, p):
-    ""
-
+    """SolidWorks' cut list balloon: on a weldment view with a Weldment Cut List table, the balloon shows the
+    ITEM NO. of the body under the click (identical bodies share one), else None."""
     shapes = DV.source_shapes(view)
     tables = [o for o in page.Document.Objects if getattr(o, "SWTable", "") == "CutList"]
     if not tables:
@@ -6424,9 +6607,9 @@ def cut_list_number(page, view, p):
 def make_balloon(page, view, tip, at, shape="Circular", text=None, fit="2 Characters", kind="Item Number",
                  custom="", lower_kind="Quantity", lower_custom="", pad=1.5, user=10.0, qty=None, component=None,
                  cut_item=None):
-    ""
-
-
+    """qty: None, or (placement, denotation, override value or "") for the Quantity group. component: the
+    assembly component's name the balloon is for (Auto Balloon): it keeps that component's item number, as
+    SolidWorks' balloons stay attached to their component, wherever its leader ends."""
     own = item_of_component(view, component) if component else None
     if own:
         item, comp = own, component
@@ -6465,8 +6648,123 @@ def make_balloon(page, view, tip, at, shape="Circular", text=None, fit="2 Charac
     if qtext:
         b.addProperty("App::PropertyString", "SWBalloonQuantity", "FreeCAD", "quantity text beside it")
         b.SWBalloonQuantity = qtext
+    if BALLOON_TEXT_REFRESH:
+        # what each text shows, so refresh_balloon_texts can make it again when the BOM changes
+        for prop, value in (("SWBalloonTextKind", kind if text == item or text == _balloon_text(
+                                view, item, kind, custom, comp) else "Text"),
+                            ("SWBalloonTextCustom", custom),
+                            ("SWBalloonLowerKind", lower_kind if shape == "Circular Split Line" else ""),
+                            ("SWBalloonLowerCustom", lower_custom if shape == "Circular Split Line" else ""),
+                            ("SWBalloonQtyDenote", qty[1] if qty else ""),
+                            ("SWBalloonQtyValue", (qty[2] or "") if qty else "")):
+            b.addProperty("App::PropertyString", prop, "FreeCAD", "balloon text source")
+            b.setPropertyStatus(prop, ["Hidden"])
+            setattr(b, prop, str(value))
     join_magnetic(line, b)
     return b
+
+
+# Balloon texts that come from the BOM (upper or split-line lower text: Quantity, Part Number (BOM), Custom
+# Property, File Name; the quantity beside the balloon) made again when the BOM or the assembly changes, as
+# SOLIDWORKS keeps them. Off: only Item Number balloons follow (refresh_balloons).
+BALLOON_TEXT_REFRESH = False
+_TEXT_RE = re.compile(r"(<text\b[^>]*>)(.*?)(</text>)", re.S)
+LIVE_KINDS = ("Item Number", "Quantity", "Part Number (BOM)", "Custom Property", "Custom Properties", "File Name")
+
+
+def balloon_text_slots(symbol, shape, has_qty):
+    """{"upper"/"lower"/"qty": index of its <text> in the balloon's svg}, else None when the svg is not laid out
+    as balloon_svg makes it."""
+    n = len(_TEXT_RE.findall(symbol or ""))
+    want = (2 if shape == "Circular Split Line" else 1) + (1 if has_qty else 0)
+    if n != want:
+        return None
+    slots = {"upper": 0}
+    if shape == "Circular Split Line":
+        slots["lower"] = 1
+    if has_qty:
+        slots["qty"] = n - 1
+    return slots
+
+
+def set_balloon_texts(symbol, texts):
+    """symbol with its <text> number i holding texts[i] (escaped), the others as they are."""
+    count = [-1]
+
+    def one(m):
+        count[0] += 1
+        if count[0] in texts:
+            return m.group(1) + _esc(texts[count[0]]) + m.group(3)
+        return m.group(0)
+    return _TEXT_RE.sub(one, symbol)
+
+
+def balloon_text_changes(b, item, text_of, qty_of):
+    """{text index: new text} of balloon b for BOM item number item (text_of(kind, custom) gives a kind's text,
+    qty_of() the item's quantity), and the property values to keep with them; ({}, {}) when nothing changed."""
+    upper_kind, lower_kind = getattr(b, "SWBalloonTextKind", ""), getattr(b, "SWBalloonLowerKind", "")
+    denote, fixed = getattr(b, "SWBalloonQtyDenote", ""), getattr(b, "SWBalloonQtyValue", "")
+    qty_now = getattr(b, "SWBalloonQuantity", "") or ""
+    slots = balloon_text_slots(b.Symbol, getattr(b, "SWBalloonShape", ""), bool(qty_now))
+    if slots is None:
+        return {}, {}
+    shown = [m.group(2) for m in _TEXT_RE.finditer(b.Symbol)]
+
+    def mine(slot, prop):
+        """The text in that slot is still the one kept in prop (not edited some other way)."""
+        return shown[slots[slot]] == _esc(getattr(b, prop, "") or "")
+    new, props = {}, {}
+    if upper_kind in LIVE_KINDS and upper_kind != "Item Number":      # Item Number: refresh_balloons' own job
+        text = text_of(upper_kind, getattr(b, "SWBalloonTextCustom", ""))
+        if text and text != getattr(b, "SWItem", "") and mine("upper", "SWItem"):
+            new[slots["upper"]], props["SWItem"] = text, text
+    if "lower" in slots and lower_kind in LIVE_KINDS:
+        lower = item if lower_kind == "Item Number" else text_of(lower_kind, getattr(b, "SWBalloonLowerCustom", ""))
+        if lower is not None and lower != getattr(b, "SWBalloonLower", "") and mine("lower", "SWBalloonLower"):
+            new[slots["lower"]], props["SWBalloonLower"] = lower, lower
+    if "qty" in slots and denote and not fixed:
+        qtext = _qty_text(qty_of(), denote)
+        if qtext != qty_now and mine("qty", "SWBalloonQuantity"):
+            new[slots["qty"]], props["SWBalloonQuantity"] = qtext, qtext
+    return new, props
+
+
+def refresh_balloon_texts(doc, page=None):
+    """The balloons whose texts come from the BOM, their texts made again (only those that changed). Returns the
+    balloons changed."""
+    changed = []
+    if not BALLOON_TEXT_REFRESH:
+        return changed
+    for b in list(doc.Objects):
+        if getattr(b, "SWAnnotation", "") != "Balloon" or "SWBalloonTextKind" not in b.PropertiesList:
+            continue
+        if page is not None and b not in page.Views:
+            continue
+        view = doc.getObject(getattr(b, "SWView", "") or "")
+        tip = balloon_tip(b)
+        if view is None or tip is None:
+            continue
+        cname = getattr(b, "SWBalloonComponent", "") or ""
+        if cname and _component_gone(view, cname):
+            continue                        # drawmaint paints it; its texts stay as they were
+        try:
+            own = item_of_component(view, cname)
+            item, comp = (own, cname) if own else item_number(view, tip)
+            if not item or comp is None:
+                continue
+            new, props = balloon_text_changes(
+                b, item, lambda kind, custom: _balloon_text(view, item, kind, custom, comp),
+                lambda: quantity(view, item))
+        except Exception as _fw_err:
+            _fw_log("drawannot.py:refresh_balloon_texts", _fw_err)
+            continue
+        if not new:
+            continue
+        b.Symbol = set_balloon_texts(b.Symbol, new)
+        for k, v in props.items():
+            setattr(b, k, v)
+        changed.append(b)
+    return changed
 
 
 def balloon_tip(b):
@@ -6536,8 +6834,8 @@ def _component_gone(view, name):
 
 
 def refresh_balloons(doc, page=None):
-    ""
-
+    """SolidWorks' balloons follow the BOM: an Item Number balloon whose part now has another item number
+    (Sort..., renumbered, item number edited) shows the new one. Returns the balloons changed."""
     changed, gone = [], []
     for b in list(doc.Objects):
         if getattr(b, "SWAnnotation", "") != "Balloon" or getattr(b, "SWBalloonKind", "") != "Item Number":
@@ -6550,7 +6848,7 @@ def refresh_balloons(doc, page=None):
             continue
         cname = getattr(b, "SWBalloonComponent", "") or ""
         if cname and _component_gone(view, cname):
-            gone.append(cname)
+            gone.append(cname)              # SolidWorks: a deleted component's balloon dangles with its item
             continue                        # number (drawmaint paints it); it never takes another part's
         try:
             own = item_of_component(view, cname)
@@ -6569,6 +6867,10 @@ def refresh_balloons(doc, page=None):
             b.Symbol = b.Symbol.replace(key, ">%s</text>" % _esc(item), 1)
             b.SWItem = item
             changed.append(b)
+    try:
+        changed += [b for b in refresh_balloon_texts(doc, page) if b not in changed]
+    except Exception as _fw_err:
+        _fw_log("drawannot.py:refresh texts", _fw_err)
     if changed:
         doc.recompute()
     return changed
@@ -6589,7 +6891,7 @@ def auto_balloon(page, view, layout="Square", shape="Circular", ignore_multiple=
     in_assembly = bool(comps)
     weld, wkeys = {}, []
     if not comps and len(shapes) > 1:
-
+        # a weldment view: one balloon per cut list item (SolidWorks), the bodies keyed as the cut list groups them
         try:
             from . import wecutlist
             for key, _props, body in wecutlist.entries(shapes[0].Document):
@@ -6630,7 +6932,7 @@ def auto_balloon(page, view, layout="Square", shape="Circular", ignore_multiple=
             return _project0(view, p)
         q = view.projectPoint(p) - view.projectPoint(centre)
         return V(q.x, q.y, 0)
-
+    # SolidWorks: Auto Balloon again on a ballooned view adds balloons only for the items that have none
     have = [o for o in page.Document.Objects if getattr(o, "SWAnnotation", "") == "Balloon" and
             getattr(o, "SWView", "") == view.Name]
     have_items = {str(getattr(o, "SWItem", "")) for o in have} - {""}
@@ -6672,7 +6974,7 @@ def auto_balloon(page, view, layout="Square", shape="Circular", ignore_multiple=
                                                  (_project(view, pt) for pt in pts)])
         own = None
         if comp.Name in weld:
-
+            # SolidWorks balloons each cut list item once, with its own number: the leader ends on a point of
             # this body that shows (its box centre can sit behind another member, whose number a pick there gives)
             own = str(wkeys.index(weld[comp.Name]) + 1)
             got = cut_list_number(page, view, tip)
@@ -6836,7 +7138,7 @@ def number_items(page, view, balloons, places, layout, start=None, step=None, se
         if "SWBomIdent" in bom.PropertiesList:
             bom.SWBomIdent = json.dumps(ident)
         bom.SWBomStart, bom.SWBomStep = start, step
-        bom.SWBomFixedNumbers = True
+        bom.SWBomFixedNumbers = True            # SolidWorks: the order picked here stays
         if item is not None:
             from . import drawtableedit as DTE
             DTE.sort_table(bom, [(rs[0][item], True)], keep_numbers=True)
@@ -6868,11 +7170,11 @@ def _spread_row(want, lo, hi, pitch):
 
 
 def balloon_places(tips, layout, box, off=12.0, pitch=10.0):
-    ""
-
-
-
-
+    """Auto Balloon: where each balloon goes for its leader tip (sheet mm), as SolidWorks lays them out. Top /
+    Bottom: a row above / below the view, the balloons in the left-to-right order of their parts (no leaders
+    crossing); Left / Right: a column, bottom to top; Square: on a box round the view, each out from the view's
+    centre through its part, slid along its side to stay a balloon apart; Circular: on a circle, likewise kept
+    apart round it."""
     a, b, c, e = box
     n = len(tips)
     at = [None] * n
@@ -6976,9 +7278,9 @@ def _tip_points(comp, most=48):
 
 
 def _visible_tip(view, comp, tip, others):
-    ""
-
-
+    """Where the balloon of comp ends: its own tip when a pick there gives comp, else the first point of comp
+    that is seen in the view (a part inside another, an excavator's cylinder rod in its tube: SolidWorks attaches
+    to a face of that component that shows). The balloon then reads comp's item number."""
     want = getattr(getattr(comp, "LinkedObject", None), "Name", None) or comp.Name
 
     def gives(p):
@@ -7015,12 +7317,12 @@ class AutoBalloonPanel(D._Panel):
     TITLE = "Auto Balloon"
     LAYER = True
     PIXMAP = "TechDraw_Balloon"
-    LAYOUTS = ("Top", "Bottom", "Left", "Right", "Square", "Circular")
-
+    LAYOUTS = ("Top", "Bottom", "Left", "Right", "Square", "Circular")       # SolidWorks' button order
+    # SolidWorks' Auto Balloon order (live read tables296 §5): Item Numbers above Balloon Layout and Settings
     GROUP_ORDER = ("Item Numbers", "Balloon Layout", "Balloon Settings")
 
     def build(self):
-        self.say("Select drawing sheet/view(s) to insert balloons.")
+        self.say("Select drawing sheet/view(s) to insert balloons.")       # SolidWorks' message
         box, lay = D._group("Balloon Layout", self.form)
         self.layout = QtWidgets.QComboBox(box)
         self.layout.setObjectName("SWAutoBalloonLayout")
@@ -7028,7 +7330,7 @@ class AutoBalloonPanel(D._Panel):
         self.layout.setCurrentText(_doc_row(self.doc, "Balloons", "Auto balloon layout", "Square",
                                             "pm:Auto Balloon:SWAutoBalloonLayout"))
         lay.addWidget(self.layout)
-
+        # SolidWorks shows the six layouts as a row of buttons; the list stays behind them (Document Properties)
         self.layout.hide()
         row = QtWidgets.QGridLayout()           # three by two: six in one row made the pane wider than 300 px
         self.layout_buttons = QtWidgets.QButtonGroup(box)
@@ -7061,7 +7363,7 @@ class AutoBalloonPanel(D._Panel):
         for n, k in enumerate(("Faces", "Edges")):
             b = QtWidgets.QRadioButton(k, box)
             b.setObjectName("SWAutoBalloonAttach" + k)
-            b.setChecked(k == "Edges")
+            b.setChecked(k == "Edges")              # SolidWorks 2024: Edges
             self.attach.addButton(b, n)
             lay.addWidget(b)
         self.lay.addWidget(box)
@@ -7103,7 +7405,7 @@ class AutoBalloonPanel(D._Panel):
         self.lower_custom.setPlaceholderText("property name")
         lay.addWidget(self.lower_custom)
         self.lay.addWidget(box)
-
+        # Item Numbers (SolidWorks' Auto Balloon; ALPHA2 live check: names and order of these rows)
         box, lay = D._group("Item Numbers", self.form)
         grid = QtWidgets.QGridLayout()
         grid.addWidget(QtWidgets.QLabel("Start at:", box), 0, 0)
@@ -7137,13 +7439,13 @@ class AutoBalloonPanel(D._Panel):
             w.currentTextChanged.connect(lambda *_: self.reshow())
         self.reshow()
         self.done = set()
-        pre = D.preselected_view(self.page)
+        pre = D.preselected_view(self.page)          # SolidWorks balloons a view picked beforehand at once
         if pre is not None:
             QtCore.QTimer.singleShot(0, lambda v=pre: self.balloon(v))
 
     def reshow(self):
-        ""
-
+        """Only what the chosen settings use shows (SolidWorks): the size box for User Defined, the property
+        name for Custom Property, the lower text for a split balloon."""
         split = self.shape.currentText() == "Circular Split Line"
         self.user.setVisible(self.size.currentText() == "User Defined")
         self.custom.setVisible(self.text.currentText() in ("Custom Property", "Custom Properties"))
@@ -7216,8 +7518,8 @@ def _narrow_edits(form):
 
 
 class _ButtonChoice(QtWidgets.QWidget):
-    ""
-
+    """A row of SolidWorks-style picture buttons of which one is picked (named prefix + the choice without
+    spaces), read like a combo box: currentText(), setCurrentText(), currentTextChanged."""
     currentTextChanged = QtCore.Signal(str)
 
     def __init__(self, parent, prefix, names, current, tips=None):
@@ -7266,7 +7568,7 @@ class SurfaceFinishPanel(_AnnotPanel):
         self.say("Pick the symbol and roughness, then click where it points and where it goes.")
         PP.style_group(self)
         box, lay = D._group("Symbol", self.form)
-
+        # SolidWorks: the symbols as buttons, then Local / All Around
         self.kind = _ButtonChoice(box, "SWFinish", ROUGH_SYMBOLS, "Basic")
         self.kind.setObjectName("SWFinishSymbol")
         lay.addWidget(self.kind)
@@ -7356,7 +7658,7 @@ class SurfaceFinishPanel(_AnnotPanel):
         self.lay.addWidget(box)
         self.symbol_leaders("SWFinish")
         _narrow_edits(self.form)
-        PP.format_group(self, title="Format")
+        PP.format_group(self, title="Format")       # SolidWorks: Use document font / Font...
         PP.layer_group(self)
 
     def sheet_click(self, p):
@@ -7477,7 +7779,7 @@ class GeometricTolerancePanel(_AnnotPanel):
             cell.addWidget(e, 3)
             grid.addLayout(cell, 3 + n, 1)
             self.datums.append(e)
-            m = QtWidgets.QComboBox(box)
+            m = QtWidgets.QComboBox(box)            # SolidWorks: a material condition on each datum reference
             m.setObjectName("SWGtol%sMaterial" % name)
             m.addItems([k for k, _ in MATERIAL])
             m.setToolTip("%s datum material condition" % name)
@@ -7556,7 +7858,7 @@ class GeometricTolerancePanel(_AnnotPanel):
         self.angle.setSuffix("\u00b0")
         lay.addWidget(self.angle)
         row = QtWidgets.QHBoxLayout()
-        self.set_dir = QtWidgets.QButtonGroup(box)
+        self.set_dir = QtWidgets.QButtonGroup(box)          # SolidWorks: Set Horizontal (pressed) / Set Vertical
         for n, (name, a) in enumerate((("Set Horizontal", 0.0), ("Set Vertical", 90.0))):
             b = QtWidgets.QToolButton(box)
             b.setText(name)
@@ -7573,15 +7875,15 @@ class GeometricTolerancePanel(_AnnotPanel):
         self.lay.addWidget(box)
         self.symbol_leaders("SWGtol", ("Straight", "Bent", "Perpendicular"))
         _narrow_edits(self.form)
-        self.leader_kind.button(3).setChecked(True)
+        self.leader_kind.button(3).setChecked(True)          # SolidWorks: Auto Leader is pressed
         self._kind_picked()
         self._shapes_shown()
         self.leader_look = self._line_look("Leader Style", "SWGtolLeader")
         self.frame_look = self._line_look("Frame Style", "SWGtolFrame")
-        ab = self.angle.parentWidget()
+        ab = self.angle.parentWidget()          # SolidWorks: Angle comes after Leader, Leader Style, Frame Style
         self.lay.removeWidget(ab)
         self.lay.addWidget(ab)
-        PP.format_group(self, title="Format")
+        PP.format_group(self, title="Format")       # SolidWorks: Use document font / Font...
         PP.layer_group(self)
 
     def sheet_click(self, p):
@@ -7605,12 +7907,12 @@ class GeometricTolerancePanel(_AnnotPanel):
                 b.setChecked(False)
             self.set_dir.setExclusive(True)
 
-    LINES = ("Solid", "Dashed", "Phantom", "Chain", "Center", "Stitch", "Chain thick")
+    LINES = ("Solid", "Dashed", "Phantom", "Chain", "Center", "Stitch", "Chain thick")      # SolidWorks' list
     THICK = ("0.18mm", "0.25mm", "0.35mm", "0.5mm", "0.7mm", "1mm", "1.4mm", "2mm", "Custom Size")
 
     def _line_look(self, title, prefix):
-        ""
-
+        """SolidWorks' Leader Style / Frame Style group: Use document display (on), a line style and a thickness;
+        picking either turns Use document display off."""
         from . import drawpmparts as PP
         box, lay = D._group(title, self.form)
         use = QtWidgets.QCheckBox("Use document display", box)
@@ -7713,7 +8015,7 @@ class DatumFeaturePanel(D._Panel):
         self.doc_style.setObjectName("SWDatumDocStyle")
         self.doc_style.setChecked(True)
         lay.addWidget(self.doc_style)
-
+        # SolidWorks: Square / Round (GB) show once Use document style is off; then the four leader ends
         self.frame = _ButtonChoice(box, "SWDatumFrame", DATUM_FRAMES, DATUM_FRAMES[0],
                                    {"Square": "Square", "Round": "Round (GB)"})
         self.frame.setObjectName("SWDatumFrame")
@@ -7738,7 +8040,7 @@ class DatumFeaturePanel(D._Panel):
         self.text.setMaximumHeight(50)
         lay.addWidget(self.text)
         self.lay.addWidget(box)
-        PP.format_group(self, title="Format")
+        PP.format_group(self, title="Format")       # SolidWorks: Use document font / Font...
         self.tip = None
 
     def sheet_click(self, p):
@@ -7796,7 +8098,7 @@ class DatumTargetPanel(_AnnotPanel):
         self.refs = [self.ref]
         refrow = QtWidgets.QHBoxLayout()
         refrow.addWidget(self.ref)
-        for k in (2, 3):
+        for k in (2, 3):              # SolidWorks has three datum reference boxes (A1, then B1, C1 ...)
             e = QtWidgets.QLineEdit("", box)
             e.setObjectName("SWDatumTargetRef%d" % k)
             self.refs.append(e)
@@ -7910,7 +8212,7 @@ class DatumTargetPanel(_AnnotPanel):
 WELDS = ("None", "Fillet", "Square", "V-groove", "Bevel", "U-groove", "J-groove", "Flare-V", "Flare-bevel", "Plug",
          "Spot", "Seam", "Backing", "Surfacing", "Edge", "Corner flange", "Stud", "Melt-thru", "Slot")
 WELD_CONTOURS = ("None", "Flat", "Convex", "Concave")
-WELD_FINISHES = ("None", "C", "G", "H", "M", "R", "U")
+WELD_FINISHES = ("None", "C", "G", "H", "M", "R", "U")     # SolidWorks' finishing method letters (chip, grind...)
 
 
 def _weld_glyph(kind, below):
@@ -7974,7 +8276,7 @@ def _weld_glyph(kind, below):
     return ""
 
 
-
+# SolidWorks 2024's "ISO Weld Symbols" popup, in its order, as the weld kinds drawn here
 ISO_WELDS = (("Square Butt", "Square"), ("Single V Butt", "V-groove"), ("Single Bevel Butt", "Bevel"),
              ("Single U Butt", "U-groove"), ("Single J Butt", "J-groove"), ("Backing Run", "Backing"),
              ("Fillet", "Fillet"), ("Plug or Slot", "Plug"), ("Spot", "Spot"), ("Seam", "Seam"))
@@ -8004,8 +8306,8 @@ class WeldSymbolsPopup(QtWidgets.QDialog):
 
 
 class WeldPropertiesDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' floating Properties box of the Weld Symbol command: one tab, "ISO Weld Symbol" (or ANSI), with
+    the arrow side above, the reference line's options, the other side below; OK and Cancel end the command."""
 
     def __init__(self, panel, iso=True):
         super().__init__(Gui.getMainWindow())
@@ -8023,7 +8325,7 @@ class WeldPropertiesDialog(QtWidgets.QDialog):
         self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         page = QtWidgets.QWidget(self.scroll)
         self.page = page
-        cols = QtWidgets.QHBoxLayout(page)
+        cols = QtWidgets.QHBoxLayout(page)       # SolidWorks' box is wide: the symbol on the left, font/layer/style right
         self.body = QtWidgets.QVBoxLayout()
         self.side = QtWidgets.QVBoxLayout()
         cols.addLayout(self.body, 3)
@@ -8074,7 +8376,7 @@ class WeldSymbolPanel(_AnnotPanel):
     AGAIN = "Weld symbol placed. Click for the next one, or OK."
     LINES = ("Solid", "Dashed", "Phantom", "Chain", "Center", "Stitch", "Chain thick")
     THICK = ("0.18mm", "0.25mm", "0.35mm", "0.5mm", "0.7mm", "1mm", "1.4mm", "2mm", "Custom Size")
-
+    # the Properties box, top to bottom (SolidWorks 2024 ISO Weld Symbol tab)
     BOX_GROUPS = ("Arrow Side", "Options", "Other Side", "Format", "Layer", "Style")
 
     def __init__(self, page):
@@ -8185,7 +8487,7 @@ class WeldSymbolPanel(_AnnotPanel):
         lay.addWidget(self.symmetric)
         self.anchor = QtWidgets.QComboBox(box)
         self.anchor.setObjectName("SWWeldLeaderAnchor")
-        self.anchor.addItems(["Closest", "Left", "Right", "None"])
+        self.anchor.addItems(["Closest", "Left", "Right", "None"])        # SolidWorks' Leader anchor list
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Leader anchor:", box))
         row.addWidget(self.anchor)
@@ -8208,7 +8510,7 @@ class WeldSymbolPanel(_AnnotPanel):
         self.in_table.setChecked(True)
         lay.addWidget(self.in_table)
         self.lay.addWidget(box)
-        PP.format_group(self, title="Format")
+        PP.format_group(self, title="Format")       # SolidWorks: Use document font / Font...
         self.leader = QtWidgets.QCheckBox("Leader", self.form)
         self.leader.setChecked(True)
         self.leader.hide()
@@ -8375,8 +8677,8 @@ def _stack_outline(shape, cx, cy, r):
 
 
 class StackedBalloonPanel(D._Panel):
-    ""
-
+    """SolidWorks' Stacked Balloon: click a component (the leader and the first balloon, its BOM item number),
+    click where the stack goes, then click more components to add their balloons to the stack; OK ends."""
     TITLE = "Stacked Balloon"
     LAYER = True
     PIXMAP = "TechDraw_Balloon"
@@ -8397,7 +8699,7 @@ class StackedBalloonPanel(D._Panel):
         self.direction.currentIndexChanged.connect(lambda *_: self.rebuild())
         lay.addWidget(self.direction)
         self.lay.addWidget(box)
-
+        # SolidWorks: Balloon Settings (style, size) and Quantity (placement, denotation)
         box, lay = D._group("Balloon Settings", self.form)
         self.shape = QtWidgets.QComboBox(box)
         self.shape.setObjectName("SWStackStyle")
@@ -8479,7 +8781,7 @@ class StackedBalloonPanel(D._Panel):
             self.rebuild()
 
     def rebuild(self):
-        ""
+        """The stack's symbol drawn again with its items (one symbol: SolidWorks' stack moves as one)."""
         if self.stack is None:
             return
         sym, tip, p, items = self.stack
@@ -8559,7 +8861,7 @@ def cloud_width(doc):
 
 
 def weld_scale(doc):
-    ""
+    """Fixed size weld symbols (on: SolidWorks' fixed size); off: the symbol grows with the annotation font."""
     if _doc_row(doc, "Weld Symbols", "Fixed size weld symbols", True, "weld_fixed"):
         return 1.0
     return max(0.4, float(TEXT_SIZE) / 2.5)
@@ -8884,7 +9186,7 @@ class AreaHatchPanel(D._Panel):
 
     def build(self):
         self.say("Click inside a closed area of a view to hatch it.")
-
+        # SolidWorks: Area to Hatch: Region (click inside) or Boundary (pick the edges that close it)
         box, lay = D._group("Area to Hatch", self.form)
         row = QtWidgets.QHBoxLayout()
         self.area_kind = []
@@ -9077,8 +9379,8 @@ def edge_at(view, g, tol):
 
 
 class MagneticLinePanel(D._Panel):
-    ""
-
+    """Two clicks draw the line; balloons, notes, revision symbols, geometric tolerances, weld and surface finish
+    symbols near it snap onto it, evenly spaced (SolidWorks' magnetic line, 2026)."""
     TITLE = "Magnetic Line"
     LAYER = True
     PIXMAP = "TechDraw_LeaderLine"
@@ -9114,7 +9416,7 @@ class MagneticLinePanel(D._Panel):
         return True
 
 
-
+# SolidWorks 2026: magnetic lines take notes, revision symbols, geometric tolerances, weld and surface finish symbols
 # as well as balloons
 MAGNETIC_KINDS = ("Balloon", "StackedBalloon", "Note", "RevisionSymbol", "GeometricTolerance", "WeldSymbol",
                   "SurfaceFinish")
@@ -9205,8 +9507,8 @@ def _line_ends(line):
 
 
 def magnetic_snap(page, at, catch=5.0):
-    ""
-
+    """SolidWorks: a balloon (or stack) placed near a magnetic line snaps onto it and joins it.
+    Returns (point on the line, line) or (at, None)."""
     best = None
     for line in page.Views:
         if getattr(line, "SWAnnotation", "") != "MagneticLine":
@@ -9484,7 +9786,7 @@ class EndTreatmentPanel(D._Panel):
 
 
 class DowelPinPanel(D._Panel):
-    ""
+    """Click a circle in a view: SolidWorks' dowel pin symbol (opposite quarters filled) goes on it."""
     TITLE = "Dowel Pin Symbol"
     LAYER = True
     PIXMAP = "TechDraw_ExtensionCircleCenterLines"
@@ -9818,7 +10120,7 @@ class _Command:
         try:
             from . import drawsheet
             if drawsheet.greyed_on_format(page, self.name):
-                return False
+                return False                    # SolidWorks greys it while the sheet format is edited
         except Exception as _fw_err:
             _fw_log("drawannot.py:7463", _fw_err)
         if self.name in ("FreeWorks_DrawNote", "FreeWorks_DrawSurfaceFinish", "FreeWorks_DrawGeometricTolerance",
@@ -9827,7 +10129,7 @@ class _Command:
             return True            # these go anywhere on the sheet
         if self.name in ("FreeWorks_DrawLinearNotePattern", "FreeWorks_DrawCircularNotePattern"):
             return any(getattr(v, "SWAnnotation", "") in NOTE_KINDS for v in page.Views)
-        return True
+        return True                # SolidWorks starts the tool and its PM waits for a pick (a view, an edge...)
 
     def Activated(self):
         model = _model3d()
@@ -9843,3 +10145,277 @@ def register():
     for name in COMMANDS:
         if name not in Gui.listCommands():
             Gui.addCommand(name, _Command(name))
+
+
+# SolidWorks: a picked surface finish, tolerance or weld symbol opens its PM on it (drawannotedit, off by default); the panels
+# keep their settings on what they place so that PM can show them
+try:
+    from . import drawannotedit as _fw_annotedit
+    _fw_annotedit.install(SurfaceFinishPanel, GeometricTolerancePanel, WeldSymbolPanel, DatumTargetPanel)
+    from . import drawcloudedit as _fw_cloudedit           # a revision cloud keeps its outline for its pick PM
+    _fw_cloudedit.install(RevisionCloudPanel)
+except Exception as _fw_err:
+    _fw_log("drawannot.py:annotedit install", _fw_err)
+try:
+    from . import drawhatchedit as _fw_hatchedit
+    _fw_hatchedit.install(AreaHatchPanel)
+except Exception as _fw_err:
+    _fw_log("drawannot.py:hatchedit install", _fw_err)
+try:    # SolidWorks: the Auto Balloon PM's settings act on the views already ballooned (drawautoballoonlive, off by default)
+    from . import drawautoballoonlive as _fw_balloonlive
+    _fw_balloonlive.install(AutoBalloonPanel)
+except Exception as _fw_err:
+    _fw_log("drawannot.py:balloonlive install", _fw_err)
+try:    # SolidWorks: the Auxiliary View follows the pointer in line with its parent (drawauxghost, off by default)
+    from . import drawauxghost as _fw_auxghost
+    _fw_auxghost.install(D.AuxiliaryViewPanel)
+except Exception as _fw_err:
+    _fw_log("drawannot.py:auxghost install", _fw_err)
+try:    # SolidWorks: the Layer toolbar acts on a picked center mark or centerline, not its whole view (drawlayerpick, off by default)
+    from . import drawlayerpick as _fw_layerpick, drawpmparts as _fw_pp
+    _fw_layerpick.install(_fw_pp)
+except Exception as _fw_err:
+    _fw_log("drawannot.py:layerpick install", _fw_err)
+try:    # SolidWorks: Hide/Show Edges keeps hidden edges faint on the sheet, a click shows one again (drawhidetoggle, off by default)
+    from . import drawhidetoggle as _fw_hidetoggle, drawviewcmds as _fw_vc
+    _fw_hidetoggle.install(_fw_vc.HideShowEdgesPanel)
+except Exception as _fw_err:
+    _fw_log("drawannot.py:hidetoggle install", _fw_err)
+try:    # SolidWorks: Shift+click a circle in Smart Dimension gives its Min / Max (drawdimshift, off by default)
+    from . import drawdimshift as _fw_dimshift, drawdimtools as _fw_dt
+    _fw_dimshift.install(_fw_dt)
+except Exception as _fw_err:
+    _fw_log("drawannot.py:dimshift install", _fw_err)
+try:    # SolidWorks: Ctrl+click in the Note PM gives a note more leaders (drawnoteleaders, off by default)
+    from . import drawnoteleaders as _fw_noteleaders
+    import sys as _fw_sys
+    _fw_noteleaders.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:noteleaders install", _fw_err)
+try:    # SolidWorks: the Centerline PM takes a single cylindrical or conical face (drawclface, off by default)
+    from . import drawclface as _fw_clface
+    _fw_clface.install(CenterlinePanel)
+except Exception as _fw_err:
+    _fw_log("drawannot.py:clface install", _fw_err)
+try:    # SolidWorks: the note Formatting toolbar and the full note Border list (drawnoteformat, off by default)
+    from . import drawnoteformat as _fw_noteformat
+    import sys as _fw_sys
+    _fw_noteformat.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:noteformat install", _fw_err)
+try:    # SolidWorks: the feature control frame's full composite / stacked second row (drawgtoledit, off by default)
+    from . import drawgtoledit as _fw_gtoledit
+    import sys as _fw_sys
+    _fw_gtoledit.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:gtoledit install", _fw_err)
+try:    # SolidWorks: a picked revision symbol or stacked balloon opens its PM; one weld edit path (drawsymedit, off)
+    from . import drawsymedit as _fw_symedit
+    import sys as _fw_sys
+    _fw_symedit.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:symedit install", _fw_err)
+try:    # SolidWorks: a picked caterpillar or end treatment opens its PM to edit it (drawbeadedit, off by default)
+    from . import drawbeadedit as _fw_beadedit
+    import sys as _fw_sys
+    _fw_beadedit.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:beadedit install", _fw_err)
+try:    # SolidWorks: Model Items' Cosmetic thread callouts (drawthreadcallout, off by default)
+    from . import drawthreadcallout as _fw_threadcallout
+    import sys as _fw_sys
+    _fw_threadcallout.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:threadcallout install", _fw_err)
+try:    # SolidWorks: a picked chamfer dimension opens its PM to edit it (drawchamferedit, off by default)
+    from . import drawchamferedit as _fw_chamferedit
+    import sys as _fw_sys
+    _fw_chamferedit.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:chamferedit install", _fw_err)
+try:    # SolidWorks: a picked arc length or angular running dimension opens its PM (drawarcrunedit, off by default)
+    from . import drawarcrunedit as _fw_arcrunedit
+    import sys as _fw_sys
+    _fw_arcrunedit.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:arcrunedit install", _fw_err)
+try:    # SolidWorks: a picked ordinate dimension set opens its PM (drawordedit, off by default)
+    from . import drawordedit as _fw_ordedit
+    import sys as _fw_sys
+    _fw_ordedit.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:ordedit install", _fw_err)
+try:    # SolidWorks: Center Mark PM's slot center marks, at the ends or the slot centre (drawslotmark, off by default)
+    from . import drawslotmark as _fw_slotmark
+    import sys as _fw_sys
+    _fw_slotmark.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:slotmark install", _fw_err)
+try:    # SolidWorks: cosmetic thread lines in views follow their threads (drawthreadfollow, off by default)
+    from . import drawthreadfollow as _fw_threadfollow
+    import sys as _fw_sys
+    _fw_threadfollow.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:threadfollow install", _fw_err)
+try:    # SolidWorks: a surface finish or weld symbol on a model edge stays on it (drawedgefollow, off by default)
+    from . import drawedgefollow as _fw_edgefollow
+    import sys as _fw_sys
+    _fw_edgefollow.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:edgefollow install", _fw_err)
+try:    # SolidWorks: datum feature square on its edge; datum symbols stay on their edge (drawdatumedge, off by default)
+    from . import drawdatumedge as _fw_datumedge
+    import sys as _fw_sys
+    _fw_datumedge.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:datumedge install", _fw_err)
+try:    # SolidWorks: a note's leader attached to a model edge stays on it (drawnotefollow, off by default)
+    from . import drawnotefollow as _fw_notefollow
+    import sys as _fw_sys
+    _fw_notefollow.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:notefollow install", _fw_err)
+try:    # SolidWorks: an annotation whose edge is gone goes dangling, and can be attached again (drawedgedangle, off by default)
+    from . import drawedgedangle as _fw_edgedangle
+    import sys as _fw_sys
+    _fw_edgedangle.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:edgedangle install", _fw_err)
+try:    # SolidWorks: drag a note's leader end on the sheet; dropped on an edge it attaches (drawleaderdrag, off by default)
+    from . import drawleaderdrag as _fw_leaderdrag
+    import sys as _fw_sys
+    _fw_leaderdrag.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:leaderdrag install", _fw_err)
+try:    # SolidWorks: a stacked balloon's balloons follow the BOM (drawstackfollow, off by default)
+    from . import drawstackfollow as _fw_stackfollow
+    import sys as _fw_sys
+    _fw_stackfollow.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:stackfollow install", _fw_err)
+try:    # SolidWorks: dimensions stay linked to their Style; updating the style updates them (drawstylelink, off by default)
+    from . import drawstylelink as _fw_stylelink
+    import sys as _fw_sys
+    _fw_stylelink.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:stylelink install", _fw_err)
+try:    # SolidWorks: the Dimension PM's DimXpert mode dimensions a picked feature (drawdimxpert, off by default)
+    from . import drawdimxpert as _fw_dimxpert
+    import sys as _fw_sys
+    _fw_dimxpert.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:dimxpert install", _fw_err)
+try:    # SolidWorks: a revision cloud in a view follows the view's scale (drawcloudscale, off by default)
+    from . import drawcloudscale as _fw_cloudscale
+    import sys as _fw_sys
+    _fw_cloudscale.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:cloudscale install", _fw_err)
+try:    # SolidWorks: center marks and centerlines keep their sheet size when the view's scale changes (drawmarkscale, off by default)
+    from . import drawmarkscale as _fw_markscale
+    import sys as _fw_sys
+    _fw_markscale.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:markscale install", _fw_err)
+try:    # SolidWorks: annotations attached to a view turn with it when the view is rotated (drawrotfollow, off by default)
+    from . import drawrotfollow as _fw_rotfollow
+    import sys as _fw_sys
+    _fw_rotfollow.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:rotfollow install", _fw_err)
+try:    # SolidWorks: ordinate sets, angular running and dimensions stay right after Rotate View or a scale change (drawdimfollow, off by default)
+    from . import drawdimfollow as _fw_dimfollow
+    import sys as _fw_sys
+    _fw_dimfollow.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:dimfollow install", _fw_err)
+try:    # SolidWorks: a hole callout on a plain hole with a cosmetic thread calls out the thread too (drawholethread, off by default)
+    from . import drawholethread as _fw_holethread
+    import sys as _fw_sys
+    _fw_holethread.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:holethread install", _fw_err)
+try:    # SolidWorks: a feature control frame attached to a dimension, under its text (drawgtoldim, off by default)
+    from . import drawgtoldim as _fw_gtoldim
+    import sys as _fw_sys
+    _fw_gtoldim.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:gtoldim install", _fw_err)
+try:    # SolidWorks: the feature control frame's All around / All over, Between and Unequally disposed (drawgtolmods, off by default)
+    from . import drawgtolmods as _fw_gtolmods
+    import sys as _fw_sys
+    _fw_gtolmods.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:gtolmods install", _fw_err)
+try:    # SolidWorks: a weld symbol from the model stays linked to its weld bead (drawweldfollow, off by default)
+    from . import drawweldfollow as _fw_weldfollow
+    import sys as _fw_sys
+    _fw_weldfollow.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:weldfollow install", _fw_err)
+try:    # SolidWorks: far-side datum targets get a dashed leader; target areas keep to the view's scale (drawtargetside, off by default)
+    from . import drawtargetside as _fw_targetside
+    import sys as _fw_sys
+    _fw_targetside.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:targetside install", _fw_err)
+try:    # SolidWorks: bold / italic / underlined words in a note (drawnoterich, off by default)
+    from . import drawnoterich as _fw_noterich
+    import sys as _fw_sys
+    _fw_noterich.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:noterich install", _fw_err)
+try:    # SolidWorks: Model Items brings in the sketches' angles (drawmiangle, off by default)
+    from . import drawmiangle as _fw_miangle
+    import sys as _fw_sys
+    _fw_miangle.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:miangle install", _fw_err)
+try:    # SolidWorks: Hole Tables list holes and slots, not fillets (drawholeslots, off by default)
+    from . import drawholeslots as _fw_holeslots
+    import sys as _fw_sys
+    _fw_holeslots.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:holeslots install", _fw_err)
+try:    # SolidWorks: the revision table's ZONE follows the revision symbols (drawrevzone, off by default)
+    from . import drawrevzone as _fw_revzone
+    import sys as _fw_sys
+    _fw_revzone.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:revzone install", _fw_err)
+try:    # SolidWorks: equations in table cells (drawtableeq, off by default)
+    from . import drawtableeq as _fw_tableeq
+    import sys as _fw_sys
+    _fw_tableeq.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:tableeq install", _fw_err)
+try:    # SolidWorks: table cells linked to properties (drawtablelink, off by default)
+    from . import drawtablelink as _fw_tablelink
+    import sys as _fw_sys
+    _fw_tablelink.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:tablelink install", _fw_err)
+try:    # SolidWorks: Child component display when used as subassembly (drawbomchild, off by default)
+    from . import drawbomchild as _fw_bomchild
+    import sys as _fw_sys
+    _fw_bomchild.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:bomchild install", _fw_err)
+try:    # SolidWorks: table equations and links follow Insert / Delete / Move / Sort (drawtableshift, off by default)
+    from . import drawtableshift as _fw_tableshift
+    import sys as _fw_sys
+    _fw_tableshift.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:tableshift install", _fw_err)
+try:    # SolidWorks: a hole callout on a slot (drawslotcallout, off by default)
+    from . import drawslotcallout as _fw_slotcallout
+    import sys as _fw_sys
+    _fw_slotcallout.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:slotcallout install", _fw_err)
+try:    # SolidWorks: an Equation column in a Bill of Materials (drawbomeqcol, off by default)
+    from . import drawbomeqcol as _fw_bomeqcol
+    import sys as _fw_sys
+    _fw_bomeqcol.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawannot.py:bomeqcol install", _fw_err)

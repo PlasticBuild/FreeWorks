@@ -1,10 +1,10 @@
-""
+"""A drawing view made from a saved section view shows the model cut, as SolidWorks does.
 
-
-
-
-
-
+Section View PM > Save... keeps the section as a named view of the model (sectionmore.save_view). The View
+Palette and Model View's More views list offer it, and the drawing view made from it is cut the same way:
+the view's model is a shape the drawing keeps up to date (FWSavedSection), the model with the section's
+removed region taken away (Section 1 to 3, planar or zonal, Section by Body).
+"""
 
 import json
 
@@ -160,7 +160,7 @@ def apply(v, name):
         try:
             holder.ViewObject.Proxy = 0
             holder.ViewObject.Visibility = False
-            holder.ViewObject.ShowInTree = False
+            holder.ViewObject.ShowInTree = False     # SolidWorks' drawing tree has no such row
         except Exception as _fw_err:
             _fw_log("secdrawview view object", _fw_err)
         v.XSource = []

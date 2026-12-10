@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' SpeedPak per configuration.
 
+In a part or subassembly's own window, the ConfigurationManager's configuration rows have Add
+SpeedPak: the SpeedPak PropertyManager (Faces to include, Bodies to include, Quick include) on the
+document itself. The SpeedPak shows as "<configuration>_speedpak" under its configuration, with
+Edit SpeedPak, Update SpeedPak and Delete on its right-click.
 
+In an assembly that uses that part or subassembly, "<configuration>_speedpak" is one of the
+component's configurations: Component Properties > Referenced configuration and the context
+toolbar's Configurations list offer it, and picking it shows the component as that SpeedPak
+(asmspeedpak, with the faces and bodies the configuration's SpeedPak includes). Picking a plain
+configuration again gives the component its full model back.
 
-
-
-
-
-
-
-
-
-
-
-
+The included faces and bodies are kept in the document (doc.Meta) by where they are (centre and
+size), so they are found again on the component however FreeCAD numbers the faces."""
 
 _FW_SEEN = set()
 
@@ -63,7 +63,7 @@ def has(doc, config):
 def store(doc, config, faces, bodies, ex_faces=(), ex_bodies=()):
     meta = dict(doc.Meta or {})
     data = {"faces": [list(f) for f in faces], "bodies": [list(b) for b in bodies]}
-    if ex_faces or ex_bodies:
+    if ex_faces or ex_bodies:       # SolidWorks 2025: Faces / Bodies to exclude
         data["ex_faces"] = [list(f) for f in ex_faces]
         data["ex_bodies"] = [list(b) for b in ex_bodies]
     meta[META + config] = json.dumps(data)
@@ -217,7 +217,7 @@ def use(comp, name):
 
 # ---------------------------------------------------------------- Add SpeedPak in the document
 class ConfigSpeedPakPanel:
-    ""
+    """SolidWorks' SpeedPak PM on a configuration: Faces to include, Bodies to include, Quick include."""
 
     def __init__(self, doc, config):
         from . import asmpm

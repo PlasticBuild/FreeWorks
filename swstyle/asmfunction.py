@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Function Builder for a motor's Segments, Data Points and Expression motions.
 
+The function is kept as a dict:
+    {"kind": "Segments" | "Data Points" | "Expression",
+     "y": "Displacement" | "Velocity" | "Acceleration",
+     "segments": [[start x, end x, start y, end y, profile], ...],
+     "points": [[x, y], ...], "interpolation": "Linear" | "Cubic Spline" | "Akima Spline",
+     "expression": "text of time"}
+x is time (s); y is in deg, deg/s, deg/s^2 for a rotary motor and mm, mm/s, mm/s^2 for a linear one.
 
-
-
-
-
-
-
-
-
-
-
+FreeCAD's motion formula knows + - * / ^ sin cos pi and time, but no abs, sqrt, min or if. So the
+motion goes to FreeCAD as a piecewise-linear curve through its displacement at every frame time,
+written with ramp terms R(x) = (x + ((x)^2)^0.5)/2: exact at the frames the study shows."""
 
 _FW_SEEN = set()
 
@@ -74,7 +74,7 @@ PROFILES = {
 PROFILE_NAMES = tuple(PROFILES)
 
 
-
+# ---------------------------------------------------------------- expressions (SolidWorks' function names)
 def _step(x, x0, h0, x1, h1):
     if x <= x0:
         return h0
@@ -112,7 +112,7 @@ _NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call, ast.Name, ast.Load, 
 
 
 def compile_expression(text):
-    ""
+    """f(time) from an expression as SolidWorks writes it (any case, ^ for power). ValueError if it isn't one."""
     src = (text or "").strip().replace("^", "**")
     if not src:
         raise ValueError("Type an expression of time, for example 30*SIN(2*PI*time).")
@@ -428,8 +428,8 @@ class _Graph(QtWidgets.QWidget):
 
 
 class FunctionBuilder(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Function Builder: Value (y), Independent variable (x), the table (Segments, Data Points)
+    or the expression, and the graph. OK keeps the function."""
 
     def __init__(self, func, rotary=True, duration=5.0, parent=None, quantity=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -567,8 +567,8 @@ class FunctionBuilder(QtWidgets.QDialog):
         return out, ""
 
     def _fill_next(self):
-        ""
-
+        """Keep one empty row at the end; a segment row that gets typed in takes its start from the end
+        of the row above (SolidWorks fills it)."""
         t = self.table
         cols = 2 if self.kind == "Data Points" else 4
 

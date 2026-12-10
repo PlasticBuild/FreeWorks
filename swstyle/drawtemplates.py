@@ -1,7 +1,7 @@
-""
-
-
-
+"""SolidWorks' drawing templates: Save As > Drawing Templates, File > New and Make Drawing from Part/Assembly
+pick them. FreeWorks keeps a template as a FreeCAD document in the templates folder (newdoc.templates_folder,
+the Templates tab of File > New > Advanced). Save As is wrapped at run time (saveas.py is the Features
+thread's): the types list, the box's folder for a template type, and the writer."""
 
 _FW_SEEN = set()
 
@@ -27,6 +27,10 @@ TEMPLATE_TYPES = {"Part": ("Part Templates (*.FCStd)", ("FCStd",), "parttemplate
 WRITERS = {t[2] for t in TEMPLATE_TYPES.values()}
 DETACHED = ("Detached Drawing (*.FCStd)", ("FCStd",), "detached")
 _DONE = []
+# SolidWorks: a drawing template saved without a sheet format (Sheet Format/Size: Display sheet format off, or a
+# custom size) opens the Sheet Format/Size box when a new drawing is made from it; one with a format does not.
+# Off (as shipped): a new drawing from a template keeps the template's sheet as it is, as before.
+TEMPLATE_NO_FORMAT_ASKS = False
 
 
 def folder():
@@ -59,21 +63,21 @@ def install():
         if saveas.kind_of(doc) == "Drawing" and DETACHED not in out:
             labels = [x[0] for x in out]
             at = labels.index(TEMPLATE_TYPES["Drawing"][0]) + 1 if TEMPLATE_TYPES["Drawing"][0] in labels else 1
-            out.insert(at, DETACHED)
+            out.insert(at, DETACHED)         # SolidWorks: Detached Drawing (*.slddrw)
         return tuple(out)
 
-    def write(doc, path, writer):
+    def write(doc, path, writer, **options):
         if writer == DETACHED[2]:
             from . import drawmaint
             return drawmaint.save_detached(doc, path)
-        return old_write(doc, path, writer)
+        return old_write(doc, path, writer, **options)
 
     def save_dialog(doc):
         box, types = old_dialog(doc)
 
         def chosen(label):
             if any(label == t[0] for t in TEMPLATE_TYPES.values()):
-                box.setDirectory(folder())
+                box.setDirectory(folder())   # SolidWorks goes to the templates folder for a template type
         box.filterSelected.connect(chosen)
         return box, types
     saveas.save_types, saveas.write, saveas.save_dialog = save_types, write, save_dialog
@@ -84,7 +88,7 @@ def install():
 
 
 def save_template(doc, path):
-    ""
+    """Save As a template: the document becomes the template file (SolidWorks), so a later New starts from it."""
     if not path.lower().endswith(".fcstd"):
         path += ".FCStd"
     doc.saveAs(path)
@@ -119,8 +123,8 @@ PICK_ANSWER = []      # checks: the answer the box would give ("" = the plain dr
 
 
 def pick_drawing_template():
-    ""
-
+    """Make Drawing from Part/Assembly: with Default Templates > Prompt user to select document template on and
+    drawing templates saved, SolidWorks asks which template; else the plain drawing (""). None: Cancel."""
     temps = drawing_templates()
     if not temps or not prompt_on():
         return ""
@@ -150,20 +154,64 @@ def pick_drawing_template():
     return lst.currentItem().data(QtCore.Qt.UserRole) or ""
 
 
+def has_format(page):
+    """Whether page shows a sheet format: a format file that is not a blank sheet (SolidWorks' Display sheet
+    format off, a custom size), or items drawn on the sheet format."""
+    try:
+        from . import drawsheet
+        path = drawsheet.page_template_path(page)
+    except Exception as _fw_err:
+        _fw_log("drawtemplates.py:has format", _fw_err)
+        return True                                     # not known: leave the sheet alone
+    base = os.path.basename(str(path or ""))
+    if not base:
+        blank = True
+    else:
+        blanks = {b for _n, _f, _fmt, b, _s in drawsheet.SIZES if b}
+        blank = base in blanks or base.startswith("custom_")
+    if not blank:
+        return True
+    try:
+        return bool(drawsheet.format_items(page))
+    except Exception as _fw_err:
+        _fw_log("drawtemplates.py:format items", _fw_err)
+        return False
+
+
+def ask_format_if_none(doc):
+    """A new drawing from a template without a sheet format: the Sheet Format/Size box on its first sheet."""
+    if not TEMPLATE_NO_FORMAT_ASKS or doc is None:
+        return None
+    pages = [o for o in doc.Objects if getattr(o, "TypeId", "") == "TechDraw::DrawPage"]
+    if not pages or has_format(pages[0]):
+        return None
+    from . import newdoc
+    return newdoc.ask_sheet_format(pages[0])
+
+
 def open_drawing_template(path):
-    ""
-
-
+    """A new drawing from a drawing template, named as a new drawing (Draw2 ...) and unsaved: FreeWorks opens a
+    copy in the new drawing's holding file (drawings.temp_save), so the first Save asks where it goes. Opening
+    the template file itself and clearing its FileName crashed FreeCAD the second time it was opened (bench)."""
     import shutil
-    from . import newdoc, drawings as D
+    from . import newdoc
     stem = {k[0]: k[4] for k in newdoc.KINDS}["Drawing"]
     name = newdoc._next_name(stem)
+    if os.fspath(path).lower().endswith(".drwdot"):
+        from swfiles.native_empty_drawing import open_template
+        return open_template(path, new_name=name)
+    from . import drawings as D
     copy = os.path.join(D.temp_dir(), name + ".FCStd")
     shutil.copyfile(path, copy)
     doc = App.openDocument(copy)
     doc.Label = name
     D.temp_save(doc)
     doc.recompute()
+    if TEMPLATE_NO_FORMAT_ASKS:
+        try:
+            ask_format_if_none(doc)
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: sheet format box: %s\n" % error)
     return doc
 
 
@@ -175,6 +223,8 @@ def wrap_new():
         return
 
     def make_from_template(path):
+        if os.fspath(path).lower().endswith(".drwdot"):
+            return old(path)
         try:
             if newdoc._kind_of_template(path) == "Drawing":
                 doc = open_drawing_template(path)
@@ -190,7 +240,7 @@ def wrap_new():
 
 
 # --------------------------------------------------------------------------- shipped sheet formats and templates
-
+# The drawing templates FreeWorks ships (made on first use in the templates folder, from its own sheet formats):
 # (file name, sheet size, drafting standard, units)
 SHIPPED = (("Drawing (ANSI)", "A (ANSI) Landscape", "ANSI", "mm"),
            ("Drawing (ISO)", "A3 (ISO)", "ISO", "mm"))
@@ -199,7 +249,7 @@ SHIPPED_VERSION = 1
 
 
 def wrap_formats():
-    ""
+    """Kept for callers: new drawings take FreeWorks' own sheet formats in newdoc itself (land177)."""
     return None
 
 
@@ -208,8 +258,8 @@ def _params():
 
 
 def ensure_shipped(force=False):
-    ""
-
+    """FreeWorks' ANSI and ISO drawing templates in the templates folder, made once (SolidWorks installs its
+    templates; one the user deletes stays deleted). Returns the paths made."""
     p = _params()
     if not force and p.GetInt(SHIPPED_PARAM, 0) >= SHIPPED_VERSION:
         return []
@@ -231,6 +281,7 @@ def make_template(path, size, std, units):
     fmt = drawsheet.size_path(size)
     if not fmt:
         return False
+    active = App.ActiveDocument          # the hidden template document takes the active slot; given back below
     doc = App.newDocument("FWDrawingTemplate", hidden=True)
     try:
         page = doc.addObject("TechDraw::DrawPage", "Sheet1")
@@ -258,10 +309,15 @@ def make_template(path, size, std, units):
         return True
     finally:
         App.closeDocument(doc.Name)
+        try:        # first File > New: without this the open part was left with no active document (menus went bare)
+            if active is not None and active.Name in App.listDocuments():
+                App.setActiveDocument(active.Name)
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: template active document: %s\n" % error)
 
 
 # --------------------------------------------------------------------------- Options > Default Templates > Drawings
-
+# SolidWorks' row shows the template new drawings start from, filled in on a fresh install. FreeWorks' new drawing
 # starts on newdoc.sheet_template() (the drafting standard's sheet format); TechDraw's TemplateFile is blank on a
 # fresh install. The row shows that real default; a sheet format picked there is what new drawings then use
 # (and TechDraw's own default, kept the same). Run time wraps of newdoc's and optionspages' (not this thread's).
@@ -276,7 +332,7 @@ def chosen_drawing_template():
 
 
 def default_drawing_template():
-    ""
+    """What a new drawing starts on: the picked one, else FreeWorks' standard sheet format, else TechDraw's."""
     path = chosen_drawing_template()
     if path:
         return path

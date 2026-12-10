@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' ways of pressing a PropertyManager's OK and Cancel, the same on every page:
 
+- Enter in the graphics area (or on a button-less part of the page) is OK, Esc is Cancel. In a
+  value field Enter takes the value first (pmkeys), Esc is the field's own.
+- Right-click in the graphics area while a page is open: the menu starts with OK and Cancel
+  (SolidWorks' context menu with the check and cross on top), then Clear Selections and the zooms.
+- The mouse gesture ring while a page is open: up is OK, down is Cancel (the view commands stay
+  on the other directions).
 
-
-
-
-
-
-
-
-
-
+One place (ok(), cancel()) presses the page's own buttons, so FreeCAD's pages and the add-on's
+(Hole Wizard, Slicing, patterns...) all answer alike.
+"""
 
 _FW_SEEN = set()
 
@@ -128,8 +128,8 @@ def _in_view(widget):
 
 
 def _in_page(widget):
-    ""
-
+    """Focus on the task panel, but not in a field with its own Enter/Esc. A closed drop-down
+    list and a selection box have none: Enter on them is OK, as in SolidWorks (pkg106)."""
     if widget is None:
         return False
     if isinstance(widget, QtWidgets.QComboBox):
@@ -143,7 +143,7 @@ def _in_page(widget):
             _fw_log("pmconfirm.py:141", _fw_err)
     elif isinstance(widget, QtWidgets.QLineEdit) and not isinstance(widget.parentWidget(), (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox)) \
             and not widget.isModified():
-        pass
+        pass        # pkg111: an untouched line field (Up To Surface's face name) - Enter is OK, as in SolidWorks
     elif isinstance(widget, TEXT_WIDGETS):
         return False
     w = widget
@@ -165,9 +165,9 @@ def _in_page(widget):
 
 
 def _esc_in_field(widget):
-    ""
-
-
+    """pkg117: Esc with the keyboard in a value field of the page is Cancel too, as in SolidWorks. It
+    was left to the platform: on the PC, Esc in Cut-Extrude's depth field closed the page and kept the
+    cut. An open drop-down list and a list item being renamed keep their own Esc."""
     if widget is None:
         return False
     # any control of the page (a list, a check box, a button Tab reached), not only a value field:
@@ -212,7 +212,7 @@ class Keys(QtCore.QObject):
                 from . import pmhandles
                 if pmhandles.esc_cancels_drag(event):
                     # features-426: Esc while a page's handle is dragged (Shell thickness, pattern spacing) put the
-
+                    # value back and then closed the page too; SolidWorks only puts the value back
                     self._swallow = key
                     return True
             except Exception as _fw_err:
@@ -270,7 +270,7 @@ def _busy():
 # view (Qt sends the Show event before it tells accessibility), before any client hears of the panel.
 # The client switches accessibility back on every few milliseconds, so the guard re-applies it on a
 # 5 ms timer for 1.5 s after each panel widget shows, then every 100 ms while the panel stays open,
-
+# and stops when it closes. Mod/FreeWorks PanelAccessibilityGuard false turns it off (screen readers).
 _UIA_FAST = 1.5         # seconds of 5 ms ticks after a panel widget shows
 _uia = {"timer": None, "until": 0.0, "wanted": None}
 
@@ -493,7 +493,7 @@ def _icon(family, tint=None):
 
 
 def _selection_manager():
-    ""
+    """SolidWorks' SelectionManager item while a Sweep / Loft / Boundary page waits for model picks."""
     try:
         from . import selman
         return selman.menu_action()

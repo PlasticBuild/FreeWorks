@@ -1,32 +1,32 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Document Properties for a drawing (Options > Document Properties with a drawing in front), Detailing
+mode, and Virtual Sharps.
 
+Pages, in SolidWorks' order: Drafting Standard (Annotations: Balloons, Datums, Geometric Tolerances, Notes, Revision
+Clouds, Surface Finishes, Weld Symbols; Dimensions; Centerlines/Center Marks; Tables: Bill of Materials, Hole,
+Revision; Views: Auxiliary, Detail, Section; Virtual Sharps), Detailing, Drawing Sheets, Grid/Snap,
+Units, Line Font, Line Style, Line Thickness, Image Quality, Sheet Metal (bend notes and their style, grain direction and bounding box on
+flat pattern views). Every setting does something:
+- the drafting standard sets the sheets' projection and the dimensions' ISO / ASME style;
+- annotation, centre mark and table settings are the defaults the PMs open with (by the PM widgets' names) and
+  the text height of new annotations;
+- dimension settings are written on new dimensions (and on OK, on every dimension still on the document's
+  defaults): font height, arrows, line thickness, extension line gap, precision, tolerance, dual dimension,
+  parentheses, units;
+- Views: the label under new section, detail and auxiliary views (SECTION A-A, SCALE 1:2);
+- Virtual Sharps: the mark the Virtual Sharp tool draws;
+- Detailing: what goes into a new view by itself (centre marks, centerlines, cosmetic threads, the dimensions
+  marked for drawing, balloons);
+- Drawing Sheets: the sheet format of new sheets; Grid/Snap: the sheet grid; Line Font: the views' visible and
+  hidden edge thickness and the detail circle, section and break line styles; Line Style: new dash patterns that
+  join the line style lists of the annotation and sketch PMs; Image Quality: the shaded views' picture resolution
+  and draft quality (TechDraw CoarseView) for new views;
+- Drafting Standard: Rename, Save to External File / Load From External File (.fwstd, the Drafting Standard page
+  and every page under it).
+The values are kept in the drawing (its first sheet, SWDocProps). Nothing changes until they are set once.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Detailing mode (rough): the sheets stop following the models (TechDraw's Keep Updated off), so a big drawing opens
+and is annotated without rebuilding its views; turning it off updates them."""
 
 _FW_SEEN = set()
 
@@ -49,26 +49,32 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import drawings as D
+from .i18n import tr
 from . import drawpmparts as P
 
 STANDARDS = ("ANSI", "ISO", "DIN", "JIS", "BSI", "GOST", "GB")
+# SolidWorks: a drafting standard whose settings differ from its base standard shows as "ANSI-MODIFIED", at the top
+# of every page under Drafting Standard and in the title; picking another base standard puts every page under it
+# back to that standard; Save to / Load From External File keep the standard's name. Off (as shipped): as before.
+STANDARD_MODIFIED = False
+MODIFIED = "-MODIFIED"
 ARROWS = ("Filled arrow", "Open arrow", "Tick", "Dot", "Open circle", "Fork", "Filled triangle", "None")
 PRECISIONS = ("None", ".1", ".12", ".123", ".1234", ".12345")
 TOLS = ("None", "Basic", "Bilateral", "Symmetric")
 UNIT_SYSTEMS = (("MKS (meter, kilogram, second)", "m"), ("CGS (centimeter, gram, second)", "cm"),
                 ("MMGS (millimeter, gram, second)", "mm"), ("IPS (inch, pound, second)", "in"))
-SHARPS = ("Plus", "Plus with lines", "Star", "Dot", "Hollow dot", "Witness lines")
+SHARPS = ("Plus", "Plus with lines", "Star", "Dot", "Hollow dot", "Witness lines")     # SolidWorks' order
 CLOUD_STYLES = ("Solid", "Dashed", "Phantom")
 THICKNESS_NAMES = ("Thin", "Normal", "Thick", "Thick(2)", "Thick(3)", "Thick(4)", "Thick(5)", "Thick(6)")
 THICKNESS_MM = {"Thin": 0.18, "Normal": 0.25, "Thick": 0.35, "Thick(2)": 0.5, "Thick(3)": 0.7, "Thick(4)": 1.0,
-                "Thick(5)": 1.4, "Thick(6)": 2.0}
+                "Thick(5)": 1.4, "Thick(6)": 2.0}       # SolidWorks' line thickness names (Line Thickness page)
 
 
 # What the overall drafting standard sets on its pages (Drafting Standard combo: the pages under it take these,
 # as when another base standard is picked): arrows, the annotation font, datum and view label styles, projection.
 _EN = {"dim_arrow": "Filled arrow", "datum_frame": "Square", "datum_leader": "Filled triangle",
        "ann_font": "Century Gothic", "lbl_section": "SECTION", "lbl_detail": "DETAIL", "lbl_aux": "VIEW"}
-_ISO = dict(_EN)
+_ISO = dict(_EN)          # SolidWorks keeps SECTION / DETAIL / VIEW labels under ISO too
 STANDARD_PRESETS = {
     "ANSI": _EN,
     "ISO": _ISO,
@@ -96,7 +102,7 @@ BEND_NOTE_STYLES = ("Above Bend Line", "With Leader", "Inline")
 ASK = {}
 STD_FILTER = "FreeCAD drafting standards (*.fwstd)"
 LIN_FILTER = "FreeCAD line styles (*.fwlin)"
-
+# Line Style: SolidWorks' own styles (drawpmparts' sketch/annotation line styles) and the ones a drawing adds
 BUILTIN_STYLES = ("Solid", "Dashed", "Phantom", "Chain", "Center", "Stitch")
 
 
@@ -108,8 +114,8 @@ ROW_KEYS = {("Dimensions", "Leading zeroes"): "dim_lead", ("Dimensions", "Traili
 
 
 def row(doc, page, text, default, key=None):
-    ""
-
+    """A Document Properties row: the drawing's own value (key, this dialog) when it has one, else the row of
+    the FreeWorks Document Properties pages (the part's, kept in the document or as the default for new ones)."""
     key = key if key is not None else ROW_KEYS.get((page, text))
     if key is not None:
         v = stored(doc)
@@ -124,8 +130,8 @@ def row(doc, page, text, default, key=None):
 
 
 def thickness_mm(name, default=0.18, doc=None):
-    ""
-
+    """The thickness (mm) of a SolidWorks line thickness name: the drawing's Line Thickness page, else the
+    SolidWorks default."""
     name = str(name)
     if name not in THICKNESS_MM:
         return default
@@ -144,7 +150,7 @@ LINE_STYLES = ("Visible", "Hidden", "Center", "Phantom", "Section", "CuttingPlan
 THICK = ("0.18mm", "0.25mm", "0.35mm", "0.5mm", "0.7mm", "1mm", "1.4mm")
 
 
-EXCLUSIONS = "m;mm;cm;km;um;\u00b5m;nm;s;Hz;Pa;"
+EXCLUSIONS = "m;mm;cm;km;um;\u00b5m;nm;s;Hz;Pa;"     # SolidWorks' Drafting Standard > Uppercase > Exclusion list
 
 
 def exclusions(doc=None):
@@ -168,11 +174,32 @@ REV_CONTROL = ("A, B, C...", "1, 2, 3...")
 REV_MULTI = ("See Sheet 1", "Linked", "Independent")
 
 
+# Dimensions > Arrows > Size (as SOLIDWORKS: the arrowhead's width along the dimension line, ISO/ANSI-MM 3 mm).
+# Off: the row is not shown and the dimensions keep TechDraw's own arrow size.
+DIM_ARROW_SIZE = False
+ARROW_SIZE_DEFAULT = 3.0
+# Dimensions > Offset distances (from model 10 mm, between dimensions 6 mm: Smart Dimension's drag snap,
+# drawdimtools.offsets) and Dimensions > Dual precision (unit and tolerance precision of the dual value). The values
+# are the document's own Dimensions rows (doc.Meta, as the part Document Properties keep them); off: not shown here,
+# and dual dimensions keep .123.
+DIM_OFFSET_ROWS = False
+DIM_DUAL_PRECISION = False
+DUAL_PRECISIONS = ("0", ".1", ".12", ".123", ".1234", ".12345")
+# Dimensions > Tolerance font > Font scale, as SOLIDWORKS (Use dimension font = 1: tolerances as tall as the value).
+# TechDraw draws tolerance texts at its Tolerance text scale (0.5 by default, half the value's height), one setting
+# for the session: the drawing whose properties were applied last sets it. Off: the row is not shown and
+# TechDraw's own scale stays.
+DIM_TOL_FONT = False
+TOL_FONT_SCALE_DEFAULT = 1.0
+TD_DIMENSIONS = "User parameter:BaseApp/Preferences/Mod/TechDraw/Dimensions"
+DUAL_TOL_PRECISIONS = ("Same as nominal", "0", ".1", ".12", ".123")
+
+
 def S(key, text, kind, default, more=None):
     return {"key": key, "text": text, "kind": kind, "default": default, "more": more}
 
 
-
+# SolidWorks' Dimensions and Tables sub-pages of a drawing: the same rows as a part's (optionspages.SUB_PAGES), kept
 # in the drawing document (doc.Meta, where the dimensions and tables read them: row() and optionspages.doc_value)
 DIM_SUBS = ("Angle", "Angular Running", "Arc Length", "Chamfer", "Diameter", "Hole Callout", "Linear", "Ordinate",
             "Radius")
@@ -217,8 +244,17 @@ def _balloon_choices():
     return DA.BalloonPanel.SHAPES, DA.BALLOON_SIZES
 
 
+def _layout_rows(kind):
+    """Label layout rows of a Views page (LABEL_LAYOUT), per view type as SolidWorks has them; none when off."""
+    if not LABEL_LAYOUT:
+        return []
+    return [S("lbl_%s_delim" % kind, "Scale delimiter", "combo", "X : X", LABEL_DELIMITERS),
+            S("lbl_%s_stack" % kind, "Stacking", "combo", "Stacked", LABEL_STACKING),
+            S("lbl_%s_above" % kind, "Display label above view", "bool", False)]
+
+
 def pages():
-    ""
+    """(title, [(heading, [setting])], children) in SolidWorks' order."""
     from . import drawannot as DA
     shapes, sizes = _balloon_choices()
     annotations = ("Annotations", [
@@ -268,18 +304,30 @@ def pages():
                                S("dim_tolerance", "Tolerance", "combo", "None", TOLS),
                                S("dim_plus", "Maximum variation", "num", 0.1, (-100, 100, "mm")),
                                S("dim_minus", "Minimum variation", "num", -0.1, (-100, 100, "mm"))]),
+    ] + ([("Dual precision", [S(ROW + "Dimensions:Dual precision", "Unit precision", "combo", ".123",
+                                  DUAL_PRECISIONS),
+                                S(ROW + "Dimensions:Dual tolerance precision", "Tolerance precision", "combo",
+                                  "Same as nominal", DUAL_TOL_PRECISIONS)])] if DIM_DUAL_PRECISION else []) + [
         ("Zeroes", [S("dim_lead", "Leading zeroes", "combo", "Standard", ("Standard", "Show", "Remove")),
                     S("dim_trail", "Trailing zeroes, dimensions", "combo", "Smart", TRAILING),
                     S("dim_trail_tol", "Trailing zeroes, tolerances", "combo", "Smart", TRAILING),
                     S("dim_trail_prop", "Trailing zeroes, properties", "combo", "Smart", TRAILING)]),
         ("Arrows", [S("dim_arrow", "Style", "combo", "Filled arrow", ARROWS),
-                    S("dim_arrows", "Placement", "combo", "Smart", ("Smart", "Inside", "Outside"))]),
+                    S("dim_arrows", "Placement", "combo", "Smart", ("Smart", "Inside", "Outside"))]
+                   + ([S("dim_arrow_size", "Size", "num", ARROW_SIZE_DEFAULT, (0.1, 50.0, "mm"))]
+                      if DIM_ARROW_SIZE else [])),
+    ] + ([("Tolerance font", [S("dim_tol_scale", "Font scale", "num", TOL_FONT_SCALE_DEFAULT, (0.1, 2.0, ""))])]
+         if DIM_TOL_FONT else []) + [
         ("Extension lines", [S("dim_gap", "Gap", "num", 0.75, (0.0, 10.0, "")),
                              S("dim_beyond", "Beyond dimension line", "num", 0.0, (0.0, 20.0, "mm")),
                              S("dim_line", "Line thickness", "combo", "0.25mm", THICK)]),
         ("Break dimension/extension lines", [S("dim_break_gap", "Gap", "num", 1.0, (0.0, 20.0, "mm")),
                                              S("dim_break_arrows", "Break around dimension arrows only", "bool",
                                                False)]),
+    ] + ([("Offset distances", [S(ROW + "Dimensions:Offset from model", "Offset from model", "num", 10.0,
+                                    (0.1, 500.0, "mm")),
+                                  S(ROW + "Dimensions:Offset between dimensions", "Offset between dimensions",
+                                    "num", 6.0, (0.1, 500.0, "mm"))])] if DIM_OFFSET_ROWS else []) + [
         ("Hole Callout", [S("pm:Hole Callout:SWHolePrecision", "Precision", "combo", ".12", DA.PRECISIONS)]),
     ], [(p, _part_rows(p), []) for p in DIM_SUBS])
     centers = ("Centerlines/Center Marks", [
@@ -303,20 +351,20 @@ def pages():
                       (None, [S("pm:Revision Table:SWRevAutoSymbol", "Enable symbol when adding new revision", "bool",
                                 True)])], []),
     ] + [(p, _part_rows(p), []) for p in TABLE_SUBS])
-    views = ("Views", [
+    views = ("Views", [   # SolidWorks: Views, with a page for each view type under it
         (None, [S("lbl_on", "Display labels under new views", "bool", True)]),
     ], [
-        ("Auxiliary", [("Label", [S("lbl_aux", "Name", "text", "VIEW")])], []),
+        ("Auxiliary", [("Label", [S("lbl_aux", "Name", "text", "VIEW")] + _layout_rows("aux"))], []),
         ("Detail", [("Label", [S("lbl_detail", "Name", "text", "DETAIL"),
-                               S("lbl_detail_scale", "Scale", "bool", True)])], []),
+                               S("lbl_detail_scale", "Scale", "bool", True)] + _layout_rows("detail"))], []),
         ("Orthographic", [("Label", [S("lbl_ortho_on", "Display label", "bool", False),
                                      S("lbl_ortho", "Name", "text", "VIEW"),
-                                     S("lbl_ortho_scale", "Scale", "bool", False)])], []),
+                                     S("lbl_ortho_scale", "Scale", "bool", False)] + _layout_rows("ortho"))], []),
         ("Other", [("Label", [S("lbl_other_on", "Display label", "bool", False),
                               S("lbl_other", "Name", "text", "VIEW"),
-                              S("lbl_other_scale", "Scale", "bool", True)])], []),
+                              S("lbl_other_scale", "Scale", "bool", True)] + _layout_rows("other"))], []),
         ("Section", [("Label", [S("lbl_section", "Name", "text", "SECTION"),
-                                S("lbl_section_scale", "Scale", "bool", True)])], []),
+                                S("lbl_section_scale", "Scale", "bool", True)] + _layout_rows("section"))], []),
     ])
     sharps = ("Virtual Sharps", [(None, [S("sharp_style", "Virtual sharp style", "combo", "Witness lines", SHARPS)])], [])
     drafting = ("Drafting Standard", [
@@ -354,13 +402,18 @@ def pages():
                                     S("grid_major", "Major grid spacing", "num", 10.0, (0.5, 500.0, "mm"))])], [])
     units = ("Units", [(None, [S("units", "Unit system", "combo", "mm", [u for _t, u in UNIT_SYSTEMS])])], [])
     font = ("Line Font", [
-
+        # SolidWorks 2024 Line Font: Visible Edges Normal (0.25mm), Hidden Edges Thin (0.18mm)
         ("Visible Edges", [S("lf_visible", "Thickness", "combo", "0.25mm", THICK)]),
         ("Hidden Edges", [S("lf_hidden", "Thickness", "combo", "0.18mm", THICK)]),
         ("Detail Circle", [S("lf_detail", "Style", "combo", "Hidden", LINE_STYLES)]),
         ("Section Line", [S("lf_section", "Style", "combo", "Center", LINE_STYLES)]),
         ("Break Lines", [S("lf_break", "Style", "combo", "Visible", LINE_STYLES)]),
-    ], [])
+    ] + ([("Tangent Edges With Font", [S("lf_tangent_style", "Style", "combo", "Phantom", LINE_STYLES),
+                                       S("lf_tangent_thick", "Thickness", "combo", "0.18mm", THICK)])]
+         if LINE_FONT_TANGENT else []) + ([
+        ("Crosshatch", [S("lf_hatch_thick", "Thickness", "combo", "0.18mm", THICK)]),
+        ("Cosmetic Thread", [S("lf_thread_thick", "Thickness", "combo", "0.18mm", THICK)]),
+    ] if LINE_FONT_MORE else []), [])
     thickness = ("Line Thickness", [(None, [S(_th_key(n), n, "num", THICKNESS_MM[n], (0.01, 10.0, "mm"))
                                             for n in THICKNESS_NAMES])], [])
     linestyle = ("Line Style", [("Line styles", [S("line_styles", "Line style", "linestyles", {})])], [])
@@ -380,7 +433,103 @@ def pages():
         ("Flat pattern colors", [S("sm_col_up", "Bend Lines - Up Direction", "color", "#000000"),
                                  S("sm_col_down", "Bend Lines - Down Direction", "color", "#000000"),
                                  S("sm_col_bbox", "Bounding Box", "color", "#000000")])], [])
-    return [drafting, detailing, sheets, grid, units, font, linestyle, thickness, quality, sheetmetal]
+    return _with_layer_rows([drafting, detailing, sheets, grid, units, font, linestyle, thickness, quality,
+                             sheetmetal])
+
+
+# SolidWorks' Document Properties > Annotations (Balloons, Datums, Geometric Tolerances, Notes, Revision Clouds,
+# Surface Finishes, Weld Symbols), Dimensions, Centerlines/Center Marks and Tables each have a Layer: a new item of
+# that type goes on it (else on the current layer, as before). Off (as shipped): no Layer rows; new dimensions and
+# balloons go on the current layer, as before.
+LAYER_PER_TYPE = False
+LAYER_PAGES = {"Balloons": "layer_balloon", "Datums": "layer_datum", "Geometric Tolerances": "layer_gtol",
+               "Notes": "layer_note", "Revision Clouds": "layer_cloud", "Surface Finishes": "layer_finish",
+               "Weld Symbols": "layer_weld", "Dimensions": "layer_dim", "Centerlines/Center Marks": "layer_center",
+               "Tables": "layer_table"}
+LAYER_OF_KIND = {"Note": "layer_note", "MultiJogLeader": "layer_note", "Balloon": "layer_balloon",
+                 "StackedBalloon": "layer_balloon", "DatumFeature": "layer_datum",
+                 "GeometricTolerance": "layer_gtol", "SurfaceFinish": "layer_finish", "WeldSymbol": "layer_weld",
+                 "RevisionCloud": "layer_cloud"}
+LAYER_LINES = ("SWCenterMarks", "SWCenterlines")      # a view's center marks and centerlines (cosmetic lines)
+
+
+def _layer_choices():
+    """-None- and the layers of the drawing in front (the one Document Properties is open on)."""
+    names = [P.NONE_LAYER]
+    try:
+        doc = App.ActiveDocument
+        names += [L["name"] for L in P.layers(doc) if L.get("name")] if doc is not None else []
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:layer choices", _fw_err)
+    return names
+
+
+def _with_layer_rows(tree):
+    """The pages with a Layer group on each annotation type's page (LAYER_PER_TYPE)."""
+    if not LAYER_PER_TYPE:
+        return tree
+    choices = _layer_choices()
+
+    def walk(items):
+        out = []
+        for title, groups, children in items:
+            key = LAYER_PAGES.get(title)
+            if key:
+                groups = list(groups) + [("Layer", [S(key, "Layer", "combo", P.NONE_LAYER, list(choices))])]
+            out.append((title, groups, walk(children)))
+        return out
+    return walk(tree)
+
+
+def type_layer_key(obj):
+    """The Document Properties Layer setting for obj's type, or None."""
+    tid = getattr(obj, "TypeId", "")
+    if tid == "TechDraw::DrawViewDimension":
+        return "layer_dim"
+    if tid == "TechDraw::DrawViewBalloon":
+        return "layer_balloon"
+    if tid == "TechDraw::DrawViewSpreadsheet" and getattr(obj, "SWTable", ""):
+        return "layer_table"
+    if tid == "TechDraw::DrawViewSymbol":
+        return LAYER_OF_KIND.get(getattr(obj, "SWAnnotation", ""))
+    return None
+
+
+def type_layer(doc, obj):
+    """The layer Document Properties give obj's type, when it is a layer of the drawing, else None."""
+    key = type_layer_key(obj)
+    if key is None:
+        return None
+    name = stored(doc).get(key, P.NONE_LAYER)
+    return name if name and name != P.NONE_LAYER and P.layer(doc, name) is not None else None
+
+
+def layer_lines(view):
+    """New center marks and centerlines of a view go on the Centerlines/Center Marks layer."""
+    if not LAYER_PER_TYPE:
+        return 0
+    doc = view.Document
+    name = stored(doc).get("layer_center", P.NONE_LAYER)
+    if not name or name == P.NONE_LAYER or P.layer(doc, name) is None:
+        return 0
+    done = {t.partition("|")[0] for t in list(getattr(view, "SWLayerTags", []) or [])}
+    n = 0
+    for prop in LAYER_LINES:
+        for tag in list(getattr(view, prop, []) or []):
+            if tag and tag not in done:
+                P.layer_cosmetic(view, tag, name)
+                done.add(tag)
+                n += 1
+    return n
+
+
+def _layer_lines_later(dname, name):
+    try:
+        view = App.getDocument(dname).getObject(name)
+        if view is not None:
+            layer_lines(view)
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:layer lines", _fw_err)
 
 
 def _sheet_names():
@@ -494,9 +643,74 @@ def save_standard(values, path):
     keys = standard_keys()
     data = {"FreeWorksDraftingStandard": 1, "standard": values.get("standard"),
             "values": {k: values[k] for k in keys if k in values}}
+    if STANDARD_MODIFIED:
+        data["name"] = standard_label(values)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, sort_keys=True)
     return path
+
+
+def base_values(standard):
+    """{key: value} of the Drafting Standard page and the pages under it as the base standard sets them."""
+    out = dict(defaults())
+    out.update(standard_preset(standard))
+    out["standard"] = str(standard)
+    return {k: out[k] for k in standard_keys() if k in out}
+
+
+def _same(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return bool(a) == bool(b)
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) < 1e-9
+    return str(a) == str(b)
+
+
+def modified_keys(values):
+    """The keys under Drafting Standard whose value is not the base standard's."""
+    base = base_values(values.get("standard") or "ANSI")
+    return [k for k, v in base.items() if k != "standard" and k in values and not _same(values[k], v)]
+
+
+def standard_label(values, name=None):
+    """What SolidWorks shows as the overall drafting standard: its own name (Rename, or loaded from a file), else
+    the base standard, with -MODIFIED when a setting under it is not the base standard's."""
+    name = name if name is not None else values.get("std_name")
+    if name:
+        return str(name)
+    std = str(values.get("standard") or "ANSI")
+    return std + MODIFIED if modified_keys(values) else std
+
+
+def under_standard():
+    """The titles of the Drafting Standard page and every page under it."""
+    out = []
+
+    def walk(items, inside):
+        for title, _groups, children in items:
+            now = inside or title in STANDARD_PAGES
+            if now:
+                out.append(title)
+            walk(children, now)
+    walk(pages(), False)
+    return out
+
+
+def standard_file_name(path):
+    """The name a drafting standard file keeps (Save to External File), else the file's own name."""
+    import os
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        name = str(data.get("name") or "").strip() if isinstance(data, dict) else ""
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:standard name", _fw_err)
+        name = ""
+    if not name:
+        name = os.path.splitext(os.path.basename(path))[0]
+    if name in STANDARDS or name.endswith(MODIFIED):
+        return None                     # a base standard (or one only modified): no name of its own
+    return name
 
 
 def load_standard(path):
@@ -518,7 +732,7 @@ def _pattern(text):
 
 
 def line_styles(doc=None):
-    ""
+    """{name: dash pattern} of every line style: SolidWorks' own and the drawing's (Line Style page)."""
     out = {k: P.DASHES.get(k, "") for k in BUILTIN_STYLES}
     own = prop(doc, "line_styles") if doc is not None else {}
     out.update(own or {})
@@ -552,6 +766,93 @@ def draft_new_views(doc):
 
 
 # --------------------------------------------------------------------------- applying
+# SolidWorks' Line Font > Tangent Edges With Font: the style and thickness of the tangent edges of views set to
+# Tangent Edges With Font. Changing them redraws those views' tangent lines. Off (as shipped): no such row; the lines
+# are phantom, 0.18 mm, as before.
+LINE_FONT_TANGENT = False
+
+# a Line Font style -> TechDraw cosmetic line style (0 none, 1 solid, 2 dashed, 3 dotted, 4 dash-dot, 5 dash-dot-dot)
+CE_STYLES = {"Visible": 1, "Hidden": 2, "Center": 4, "Phantom": 5, "Section": 1, "CuttingPlane": 4, "Chain": 4,
+             "NoLine": 0}
+
+
+def tangent_font(doc):
+    """(TechDraw line style, thickness in mm) of the Tangent Edges With Font lines in doc."""
+    return CE_STYLES.get(str(prop(doc, "lf_tangent_style") or "Phantom"), 5), \
+        _thick(str(prop(doc, "lf_tangent_thick") or "0.18mm"))
+
+
+# SolidWorks' Line Font > Crosshatch and Cosmetic Thread: the thickness of section and area hatch lines, and of
+# cosmetic thread lines (their visible / hidden style stays). New ones take it too. Off (as shipped): no such rows;
+# hatches keep TechDraw's weight and thread lines are drawn thin, as before.
+LINE_FONT_MORE = False
+
+HATCH_TIDS = ("TechDraw::DrawViewSection", "TechDraw::DrawComplexSection", "TechDraw::DrawGeomHatch")
+THREAD_LINES = "SWThreadLines"          # a view's cosmetic thread lines (drawannot.cosmetic_threads)
+
+
+def hatch_weight(obj, v):
+    """Line Font > Crosshatch on a section view's or area hatch's hatch lines. True when set."""
+    vo = getattr(obj, "ViewObject", None)
+    if vo is None or not hasattr(vo, "WeightPattern"):
+        return False
+    w = _thick(str(v.get("lf_hatch_thick") or "0.18mm"))
+    if abs(float(vo.WeightPattern) - w) > 1e-9:
+        vo.WeightPattern = w
+    return True
+
+
+def thread_weight(view, v):
+    """Line Font > Cosmetic Thread on the view's cosmetic thread lines (their style kept). The lines changed."""
+    w = _thick(str(v.get("lf_thread_thick") or "0.18mm"))
+    n = 0
+    for tag in list(getattr(view, THREAD_LINES, []) or []):
+        try:
+            ce = view.getCosmeticEdge(tag)
+        except Exception:
+            continue
+        if ce is None:
+            continue
+        fmt = ce.Format
+        if isinstance(fmt, dict):
+            if abs(float(fmt.get("weight", 0.0)) - w) <= 1e-9:
+                continue
+            fmt = dict(fmt)
+            fmt["weight"] = w
+        elif isinstance(fmt, (list, tuple)) and len(fmt) > 1:
+            if abs(float(fmt[1]) - w) <= 1e-9:
+                continue
+            fmt = list(fmt)
+            fmt[1] = w
+            fmt = tuple(fmt)
+        else:
+            continue
+        ce.Format = fmt
+        if hasattr(view, "replaceCosmeticEdge"):
+            view.replaceCosmeticEdge(ce)
+        n += 1
+    return n
+
+
+def _line_font_later(dname, name):
+    try:
+        doc = App.getDocument(dname)
+        obj = doc.getObject(name) if doc is not None else None
+        if obj is None:
+            return
+        v = dict(defaults(), **stored(doc))
+        if obj.TypeId in HATCH_TIDS:
+            hatch_weight(obj, v)
+        if thread_weight(obj, v) if THREAD_LINES in getattr(obj, "PropertiesList", ()) else 0:
+            doc.recompute([obj])
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:line font later", _fw_err)
+
+
+def tangent_font_tag(font):
+    return "%d|%g" % (int(font[0]), float(font[1]))
+
+
 def _thick(text):
     try:
         return float(text[:-2])
@@ -595,6 +896,19 @@ def apply_view(view, v):
                 setattr(vo, name, value)
             except Exception as _fw_err:
                 _fw_log("drawdocprops.py:506", _fw_err)
+    if LINE_FONT_MORE:
+        try:
+            hatch_weight(view, v)
+            thread_weight(view, v)
+        except Exception as _fw_err:
+            _fw_log("drawdocprops.py:line font more", _fw_err)
+    if LINE_FONT_TANGENT and getattr(view, "SWTangentEdges", "") == "With Font":
+        try:
+            if getattr(view, "SWTangentFont", "") != tangent_font_tag(tangent_font(view.Document)):
+                from . import drawviewcmds         # the tangent lines drawn again in the new font
+                drawviewcmds.font_tangents(view, True)
+        except Exception as _fw_err:
+            _fw_log("drawdocprops.py:tangent font", _fw_err)
 
 
 PLAIN = re.compile(r"^([\u2300R]?)%\.\d+[wf]$")      # the plain value, a diameter's or radius's with its sign
@@ -624,7 +938,13 @@ def apply_dimension(dim, v):
                 if font and hasattr(vo, "Font"):
                     vo.Font = font                    # the document font (else TechDraw's osifont)
             vo.ArrowStyle = v["dim_arrow"]
+            size = arrow_size(v)
+            if size is not None and hasattr(vo, "Arrowsize") and abs(float(vo.Arrowsize) - size) > 1e-9:
+                vo.Arrowsize = size
             vo.LineWidth = _thick(v["dim_line"])
+            if set_tolerance_scale(tolerance_scale(v)) and (dim.OverTolerance or dim.UnderTolerance or
+                                                           getattr(dim, "ArbitraryTolerances", False)):
+                dim.touch()                       # drawn again at the new tolerance height
             if getattr(dim, "SWDocGap", "1") != "0":
                 vo.GapFactorISO = float(v["dim_gap"])
                 vo.GapFactorASME = float(v["dim_gap"])
@@ -676,9 +996,59 @@ def apply_dimension(dim, v):
         tolerance = row(dim.Document, page, "Tolerance", tolerance)
     DP.apply(dim, tol=tolerance, plus=float(v["dim_plus"]), minus=float(v["dim_minus"]),
              precision=v["dim_precision"], parens=bool(v["dim_parens"]), dual=bool(v["dim_dual"]),
-             dual_unit="mm" if chosen == "in" else "in", units=units_now, from_doc=True, text=prefix + DP.DIM)
+             dual_unit="mm" if chosen == "in" else "in", units=units_now, from_doc=True, text=prefix + DP.DIM,
+             **dual_precision_of(dim.Document))
     if row(dim.Document, "Dimensions", "Center between extension lines", False, "dim_center"):
         DP.center_text(dim)
+
+
+def dual_precision_of(doc):
+    """{"dual_precision": the document's Dimensions > Dual precision} while DIM_DUAL_PRECISION is on, else {}
+    (drawdimpm.apply then keeps its own .123)."""
+    if not DIM_DUAL_PRECISION:
+        return {}
+    v = str(row(doc, "Dimensions", "Dual precision", ".123"))
+    if v not in DUAL_PRECISIONS:
+        return {}
+    return {"dual_precision": "None" if v == "0" else v}     # drawdimpm's name for no decimals
+
+
+def tolerance_scale(v):
+    """Dimensions > Tolerance font > Font scale (tolerance text height / value height), None while the switch is
+    off or the value is not a usable number."""
+    if not DIM_TOL_FONT:
+        return None
+    try:
+        k = float(v.get("dim_tol_scale", TOL_FONT_SCALE_DEFAULT))
+    except (TypeError, ValueError):
+        return None
+    return k if 0.05 <= k <= 5.0 else None
+
+
+def set_tolerance_scale(k, params=None):
+    """TechDraw's Tolerance text scale set to k. True when it changed (None: left as it is)."""
+    if k is None:
+        return False
+    try:
+        p = params if params is not None else App.ParamGet(TD_DIMENSIONS)
+        if abs(p.GetFloat("TolSizeAdjust", 0.5) - k) < 1e-9:
+            return False
+        p.SetFloat("TolSizeAdjust", float(k))
+        return True
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:tolerance scale", _fw_err)
+        return False
+
+
+def arrow_size(v):
+    """The Arrows > Size the dimensions take (mm), None while the switch is off or the value is not a number."""
+    if not DIM_ARROW_SIZE:
+        return None
+    try:
+        size = float(v.get("dim_arrow_size", ARROW_SIZE_DEFAULT))
+    except (TypeError, ValueError):
+        return None
+    return size if size > 0 else None
 
 
 TEXT_PAGES = {"Diameter": "Diameter", "Radius": "Radius", "Angle": "Angle", "Angle3Pt": "Angle"}
@@ -703,7 +1073,7 @@ def text_position(dim, vo, standard):
         vo.StandardAndStyle = "ISO Referencing" if standard != "ANSI" else "ASME Inlined"
     if dim.Type == "Diameter" and "RenderingExtent" in vo.PropertiesList and \
             not row(dim.Document, "Diameter", "Display second outside arrow", True):
-        vo.RenderingExtent = "Reduced"
+        vo.RenderingExtent = "Reduced"          # one arrow outside, as SolidWorks with the option off
 
 
 def apply_table(t, v):
@@ -713,7 +1083,7 @@ def apply_table(t, v):
             t.TextSize = float(v["tbl_height"]) / (25.4 / 96.0 * float(getattr(t, "Scale", 1.0) or 1.0))
         if hasattr(t, "LineWidth"):
             t.LineWidth = _thick(v["tbl_line"])
-
+        # look-audit AR2: a table's text is in the document font (SolidWorks: Tables > Font, else the annotation font),
         # not TechDraw's osifont; a font picked for the table itself (drawtablecells) stays
         if hasattr(t, "Font"):
             font = v.get("ann_font", "")
@@ -732,8 +1102,8 @@ def apply_table(t, v):
 
 
 def apply_annotation(sym, v):
-    ""
-
+    """An annotation (note, datum, GTol, balloon... a FreeWorks SVG symbol) on the document's style: the document
+    font (where it has none of its own) and, for a datum on the document's style, its frame and leader."""
     from . import drawannot as DA
     if getattr(sym, "SWAnnotation", "") == "DatumFeature" and getattr(sym, "SWDatumDoc", False):
         DA.restyle_datum(sym, v["datum_frame"], v["datum_leader"])
@@ -769,8 +1139,12 @@ def apply_all(doc):
                 apply_table(o, v)
             elif o.TypeId == "TechDraw::DrawViewSymbol" and getattr(o, "SWAnnotation", ""):
                 apply_annotation(o, v)
+            elif LINE_FONT_MORE and o.TypeId == "TechDraw::DrawGeomHatch":
+                hatch_weight(o, v)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: Document Properties %s: %s\n" % (o.Name, error))
+    if LABELS_FOLLOW:
+        relabel_views([o for o in doc.Objects if o.isDerivedFrom("TechDraw::DrawViewPart")], v)
     for o in flats:                     # Sheet Metal: bend note style, grain direction, bounding box
         try:
             from . import drawtables
@@ -809,9 +1183,9 @@ def sync_active():
 
 
 def _option_rows(panel, title):
-    ""
-
-
+    """Document Properties rows (Tools > Options > Document Properties) that set a PM's opening values, where
+    they differ from SolidWorks' default: Balloons > Balloon text Upper / Lower; Notes and Linear > Use bent
+    leaders (a note's leader Bent or Straight)."""
     out = {}
     doc = getattr(panel, "doc", None)
     try:
@@ -846,7 +1220,7 @@ NOTE_LEADER_LOOKS = ("Straight", "Bent", "Underlined")
 
 
 class _ColorButton(QtWidgets.QPushButton):
-    ""
+    """A colour row (SolidWorks' colour swatch + Edit...): the swatch shows the colour, a click picks another."""
 
     def __init__(self, color, text, parent=None):
         super().__init__(parent)
@@ -860,7 +1234,7 @@ class _ColorButton(QtWidgets.QPushButton):
         pix = QtGui.QPixmap(28, 12)
         pix.fill(QtGui.QColor(self.color))
         self.setIcon(QtGui.QIcon(pix))
-        self.setText("Edit...")
+        self.setText(tr("Edit..."))
         self.setToolTip("%s: %s" % (self.label, self.color))
 
     def pick(self):
@@ -902,7 +1276,7 @@ def pm_defaults(panel):
                      "SWDatumLeaderStyle": vals.get("datum_leader", "Filled triangle")})
     if title == "Note" and vals.get("upper_notes"):
         mine["SWNoteUpper"] = True
-    if title == "Note":
+    if title == "Note":                  # SolidWorks' Annotations > Notes: alignment, leader anchor and display
         if vals.get("note_align") in NOTE_ALIGNS:
             mine["SWNoteAlign" + vals["note_align"]] = True
         if vals.get("note_anchor") in NOTE_ANCHORS:
@@ -921,7 +1295,7 @@ def pm_defaults(panel):
                 leader = row(panel.doc, "Notes", "Leader style", "Straight")
         if leader in NOTE_LEADER_LOOKS:
             mine["SWNoteLeader" + leader] = True
-    if title == "Revision Table":
+    if title == "Revision Table":        # SolidWorks' Tables > Revision: the PM's radio and shape buttons
         if vals.get("rev_shape") in REV_SHAPES:
             mine["SWRevShape" + vals["rev_shape"]] = True
         if vals.get("rev_control") in REV_CONTROL:
@@ -953,7 +1327,7 @@ LABEL_OF = {"TechDraw::DrawViewSection": ("lbl_section", "lbl_section_scale"),
 
 
 def _scale_text(view):
-    ""
+    """A view label's scale as SolidWorks writes it under a view: 1 : 2 (spaces round the colon)."""
     try:
         return D.scale_text(float(view.Scale)).replace(":", " : ")
     except Exception:
@@ -970,7 +1344,7 @@ def driven_color():
         u = App.ParamGet("User parameter:BaseApp/Preferences/View").GetUnsigned("NonDrivingConstrDimColor", 0)
         try:
             # look-audit dimgrey-1121: the sheet stays white in every theme, so Dark's grey lifted for the dark
-
+            # 3D view is drawn as SolidWorks' grey on paper (the Light value)
             from . import style as _style
             if u and u == dict(_style.DARK_SKETCH_COLORS).get("NonDrivingConstrDimColor"):
                 u = dict(_style.SKETCH_COLORS).get("NonDrivingConstrDimColor", u)
@@ -984,7 +1358,7 @@ def driven_color():
 
 
 def paint_driven(dim):
-    ""
+    """SolidWorks shows dimensions added in a drawing grey and the model's dimensions (Model Items) black."""
     vo = getattr(dim, "ViewObject", None)
     if vo is None or "Color" not in vo.PropertiesList:
         return
@@ -1012,8 +1386,8 @@ def _orthographic(view):
 
 
 def _label_plain(view, v):
-    ""
-
+    """SolidWorks' View Labels > Orthographic / Other: off by default; on, the view is labelled VIEW A (its
+    own letter from the sheet's Next view label), with SCALE under it when asked."""
     kind = "ortho" if _orthographic(view) else "other"
     if getattr(view, "SWFlatPattern", False) or not v.get("lbl_%s_on" % kind, False):
         return
@@ -1031,7 +1405,7 @@ def _label_plain(view, v):
     text = ("%s %s" % (v.get("lbl_" + kind, "VIEW"), letter)).strip()
     if v.get("lbl_%s_scale" % kind, False):
         text += "\nSCALE %s" % _scale_text(view)
-    view.Caption = text
+    _caption(view, text, v)
 
 
 def label_view(view, v):
@@ -1039,23 +1413,320 @@ def label_view(view, v):
     keys = LABEL_OF.get(view.TypeId)
     if getattr(view, "SWAuxiliary", ""):
         if v["lbl_on"]:
-            view.Caption = "%s %s" % (v["lbl_aux"], view.SWAuxiliary)
+            _caption(view, "%s %s" % (v["lbl_aux"], view.SWAuxiliary), v)
         return
     if keys is None and view.TypeId in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem") and v["lbl_on"]:
         _label_plain(view, v)
         return
     if keys is None or not v["lbl_on"]:
+        if keys is not None and getattr(view, "TypeId", "") == "TechDraw::DrawViewDetail":
+            try:
+                if caption_blank(view) and native_caption(str(getattr(view, "Caption", "") or "")):
+                    view.Caption = ""   # labels off: no 26.3 caption either
+            except NameError:
+                pass                    # tests may load this function alone
         return
     name = v[keys[0]]
     letter = getattr(view, "SectionSymbol", "") or getattr(view, "Reference", "") or ""
     text = "%s %s" % (name, ("%s-%s" % (letter, letter)) if "Section" in view.TypeId and letter else letter)
     if v[keys[1]] and not _section_at_parent_scale(view):
         text += "\nSCALE %s" % _scale_text(view)
-    view.Caption = text.strip()
+    _caption(view, text.strip(), v)
+
+
+# SolidWorks' view labels stay tied to the view: SCALE follows a new view scale (and a section's scale shows or
+# hides as it parts from or meets its parent's), and new Document Properties > Views names and Scale settings
+# reach the labels already on the sheet. A label typed over by hand is left alone. Off (as shipped): a label is
+# written once, when the view is made.
+LABELS_FOLLOW = False
+
+
+# SolidWorks 2021+ Document Properties > Views label layout: the scale's delimiter (1:2, 1 : 2, 1/2, 1=2), the
+# name and scale stacked or on one line, and the label above the view instead of under it (a label note of its own
+# that keeps its place above the view as the view moves or changes size). Off (as shipped): no Label layout rows,
+# labels as before.
+LABEL_LAYOUT = False
+LABEL_DELIMITERS = ("X : X", "X:X", "X/X", "X=X")
+LABEL_STACKING = ("Stacked", "Single line")
+LABEL_GAP = 4.0          # mm between the view and a label above it
+
+
+def layout_kind(view):
+    """The Views page whose Label layout a view's label takes: section, detail, aux, ortho or other."""
+    tid = getattr(view, "TypeId", "")
+    if "Section" in tid:
+        return "section"
+    if "Detail" in tid:
+        return "detail"
+    if getattr(view, "SWAuxiliary", ""):
+        return "aux"
+    return "ortho" if _orthographic(view) else "other"
+
+
+def layout_of(view, v):
+    """{delim, stack, above} of the view's type (the common lbl_delim / lbl_stack / lbl_above, if a drawing has
+    them, are the fallback)."""
+    v = v or {}
+    k = layout_kind(view)
+    return {"lbl_delim": v.get("lbl_%s_delim" % k, v.get("lbl_delim", "X : X")),
+            "lbl_stack": v.get("lbl_%s_stack" % k, v.get("lbl_stack", "Stacked")),
+            "lbl_above": v.get("lbl_%s_above" % k, v.get("lbl_above", False))}
+
+
+def layout_text(text, v):
+    """The label text in the Label layout settings: the SCALE line's delimiter, stacked or on one line."""
+    delim = (v or {}).get("lbl_delim", "X : X")
+    sep = {"X:X": ":", "X/X": "/", "X=X": "="}.get(delim)
+    lines = text.split("\n")
+    if sep:
+        lines = [re.sub(r"^(SCALE\s+[\d.]+)\s*:\s*([\d.]+)$", r"\1%s\2" % sep, ln) if ln.upper().startswith("SCALE")
+                 else ln for ln in lines]
+    if (v or {}).get("lbl_stack", "Stacked") == "Single line":
+        return "  ".join(ln for ln in lines if ln)
+    return "\n".join(lines)
+
+
+def _page_of(view):
+    for o in getattr(view, "InList", ()):
+        if o.TypeId == "TechDraw::DrawPage":
+            return o
+        if o.TypeId == "TechDraw::DrawProjGroup":
+            return next((p for p in o.InList if p.TypeId == "TechDraw::DrawPage"), None)
+    return None
+
+
+def above_note(view):
+    """The label note a view shows above it (Display label above view), else None."""
+    try:
+        for o in view.Document.Objects:
+            if getattr(o, "SWViewLabelAbove", "") == view.Name:
+                return o
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:above note", _fw_err)
+    return None
+
+
+def shown_label(view):
+    note = above_note(view)
+    return str(getattr(note, "SWNoteText", "") or "") if note is not None else str(getattr(view, "Caption", "") or "")
+
+
+def _above_at(view, text):
+    from . import drawviews as DV, drawannot as DA
+    x0, y0, x1, y1 = DV.view_box(view)
+    n = len(text.split("\n"))
+    return (x0 + x1) / 2.0, y1 + LABEL_GAP + n * DA.TEXT_SIZE * 0.75
+
+
+def place_above(view, text):
+    """The view's label as a note centred above it: made, or drawn again in place with the new text."""
+    from . import drawannot as DA
+    page = _page_of(view)
+    if page is None:
+        return None
+    at = _above_at(view, text)
+    body, reach = DA.note_svg(text, at, align="Center")
+    note = above_note(view)
+    if note is None:
+        note = DA.svg_symbol(page, "Note", body, reach, at, "%s label" % view.Label, "Note")
+        for name, val in (("SWViewLabelOf", view.Name), ("SWViewLabelAbove", view.Name), ("SWNoteText", text)):
+            if name not in note.PropertiesList:
+                note.addProperty("App::PropertyString", name, "FreeCAD", "the view label above the view")
+            setattr(note, name, val)
+        return note
+    font = DA.doc_font(page.Document)
+    note.Symbol = DA.symbol_svg(DA.with_font(body, font) if font else body, reach)
+    note.X, note.Y = at
+    note.SWNoteText = text
+    return note
+
+
+def follow_above(view):
+    """A view moved or changed size: its label above it keeps its place."""
+    note = above_note(view)
+    if note is None:
+        return False
+    at = _above_at(view, str(getattr(note, "SWNoteText", "") or ""))
+    if abs(float(note.X) - at[0]) > 1e-6 or abs(float(note.Y) - at[1]) > 1e-6:
+        note.X, note.Y = at
+        return True
+    return False
+
+
+def _caption(view, text, v=None):
+    if LABEL_LAYOUT:
+        if v is None:
+            v = dict(defaults(), **stored(view.Document))
+        lay = layout_of(view, v)
+        text = layout_text(text, lay)
+        if lay["lbl_above"]:
+            view.Caption = ""
+            place_above(view, text)
+        else:
+            note = above_note(view)
+            if note is not None:
+                view.Document.removeObject(note.Name)      # back under the view
+            view.Caption = text
+    else:
+        view.Caption = text
+    if getattr(view, "TypeId", "") == "TechDraw::DrawViewDetail":
+        try:
+            _remember_detail(view, text)        # 26.3 Detail captions (below); tests may load _caption alone
+        except Exception:
+            pass
+    if not LABELS_FOLLOW:
+        return
+    try:
+        if "SWLabelAuto" not in view.PropertiesList:
+            view.addProperty("App::PropertyString", "SWLabelAuto", "FreeCAD",
+                             "the view label as Document Properties wrote it (it follows them while unedited)")
+            view.setPropertyStatus("SWLabelAuto", ["Hidden"])
+        view.SWLabelAuto = text
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:label auto", _fw_err)
+
+
+def _follow_later(dname, name):
+    try:
+        view = App.getDocument(dname).getObject(name)
+        if view is not None:
+            follow_above(view)
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:follow above", _fw_err)
+
+
+def _drop_above_later(dname, name):
+    """A view deleted: its label above it goes too."""
+    try:
+        doc = App.getDocument(dname)
+        for o in list(doc.Objects):
+            if getattr(o, "SWViewLabelAbove", "") == name and doc.getObject(name) is None:
+                doc.removeObject(o.Name)
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:drop above", _fw_err)
+
+
+# FreeCAD 26.3: a Detail view writes its own Caption the first time its Reference changes ("DETAIL <REF>", and
+# "SCALE <SCALE>" with the scale relative to the sheet, not the view's own scale as SolidWorks shows it), and can
+# add a second SCALE line on a later change. The SolidWorks label is kept: what was written is remembered on the
+# Detail view (SWDetailLabel), a caption that is only 26.3's text counts as empty for the default label, and after
+# a Reference change (the Detail View page's letter box) a label that is still ours is written again with the new
+# letter (also on 1.1.4, where the old letter stayed). A caption typed over by hand is left alone.
+DETAIL_GUARD = "DetailCaptionGuard"             # Mod/FreeWorks, default on
+DETAIL_MEMO = "SWDetailLabel"
+NATIVE_TAGS = ("<REF>", "<SCALE>")
+
+
+def detail_guard_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(DETAIL_GUARD, True)
+    except Exception:
+        return False
+
+
+def native_caption(text):
+    """A caption FreeCAD 26.3 wrote by itself (its tags are in it)."""
+    return any(t in (text or "") for t in NATIVE_TAGS)
+
+
+def caption_blank(view):
+    """No caption, or only 26.3's own one: a default label still goes on."""
+    text = str(getattr(view, "Caption", "") or "")
+    if not text.strip():
+        return True
+    return detail_guard_on() and getattr(view, "TypeId", "") == "TechDraw::DrawViewDetail" and native_caption(text)
+
+
+def _remember_detail(view, text):
+    if getattr(view, "TypeId", "") != "TechDraw::DrawViewDetail" or not detail_guard_on():
+        return
+    try:
+        if DETAIL_MEMO not in view.PropertiesList:
+            view.addProperty("App::PropertyString", DETAIL_MEMO, "FreeCAD", "the view label as FreeCAD wrote it")
+            view.setPropertyStatus(DETAIL_MEMO, ["Hidden"])
+        setattr(view, DETAIL_MEMO, text)
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:detail label memo", _fw_err)
+
+
+def detail_label_ours(view):
+    """The Detail view's caption is the label we wrote (maybe with 26.3's text put in or added), or is empty
+    because the label is a note above the view."""
+    memo = str(getattr(view, DETAIL_MEMO, "") or "")
+    if not memo:
+        return False
+    text = str(getattr(view, "Caption", "") or "")
+    if text == memo or native_caption(text):
+        return True
+    return not text and above_note(view) is not None
+
+
+def detail_reference_changed(view, v=None):
+    """After a Detail view's Reference changed: its label written again when it is still ours. True when written."""
+    if not detail_guard_on() or getattr(view, "TypeId", "") != "TechDraw::DrawViewDetail" \
+            or not detail_label_ours(view):
+        return False
+    if v is None:
+        v = dict(defaults(), **stored(view.Document))
+    label_view(view, v)
+    return True
+
+
+def _detail_reference_later(dname, name):
+    try:
+        view = App.getDocument(dname).getObject(name)
+        if view is not None:
+            detail_reference_changed(view)
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:detail reference", _fw_err)
+
+
+def relabel(view, v=None):
+    """The view's label written again from Document Properties and its scale, when it is still the one they
+    wrote (Caption == SWLabelAuto). True when it changed."""
+    if not LABELS_FOLLOW:
+        return False
+    auto = str(getattr(view, "SWLabelAuto", "") or "")
+    shown = shown_label(view) if LABEL_LAYOUT else str(getattr(view, "Caption", "") or "")
+    if not auto or shown != auto:
+        return False
+    if v is None:
+        v = dict(defaults(), **stored(view.Document))
+    was = (str(getattr(view, "Caption", "") or ""), above_note(view) is not None) if LABEL_LAYOUT else None
+    label_view(view, v)
+    now = shown_label(view) if LABEL_LAYOUT else view.Caption
+    if now == auto and (was is None or was == (str(view.Caption or ""), above_note(view) is not None)):
+        return False
+    view.SWLabelAuto = now
+    return True
+
+
+def relabel_views(views, v=None):
+    """relabel each view, and the sections drawn from it (a section shows SCALE only off its parent's scale)."""
+    done = []
+    for view in views:
+        kids = [o for o in getattr(view, "InList", ()) if getattr(o, "BaseView", None) is view]
+        for o in [view] + kids:
+            if o not in done:
+                done.append(o)
+                try:
+                    relabel(o, v)
+                except Exception as _fw_err:
+                    _fw_log("drawdocprops.py:relabel", _fw_err)
+    return done
+
+
+def _relabel_later(dname, name):
+    try:
+        view = App.getDocument(dname).getObject(name)
+    except Exception:
+        return
+    if view is not None:
+        relabel_views([view])
 
 
 def _section_at_parent_scale(view):
-    ""
+    """SolidWorks labels a section at its parent's scale "SECTION A-A" alone; the scale shows when it differs."""
     if "Section" not in view.TypeId:
         return False
     base = getattr(view, "BaseView", None)
@@ -1090,8 +1761,11 @@ class _Observer:
         tid = obj.TypeId
         if getattr(doc, "Restoring", False):
             return      # extapps/69: read from the file, not new: it keeps its own settings, layer and labels
-        if tid in ("TechDraw::DrawViewDimension", "TechDraw::DrawViewBalloon"):
+        if tid in ("TechDraw::DrawViewDimension", "TechDraw::DrawViewBalloon") or \
+                (LAYER_PER_TYPE and tid in ("TechDraw::DrawViewSymbol", "TechDraw::DrawViewSpreadsheet")):
             QtCore.QTimer.singleShot(0, lambda n=obj.Name, dn=doc.Name: _on_current_layer(dn, n))
+        if LINE_FONT_MORE and tid == "TechDraw::DrawGeomHatch" and stored(doc):     # a new area hatch
+            QtCore.QTimer.singleShot(0, lambda n=obj.Name, dn=doc.Name: _line_font_later(dn, n))
         if tid not in ("TechDraw::DrawViewDimension", "TechDraw::DrawViewSpreadsheet", "TechDraw::DrawViewPart",
                        "TechDraw::DrawProjGroupItem", "TechDraw::DrawViewSection", "TechDraw::DrawComplexSection",
                        "TechDraw::DrawViewDetail"):
@@ -1099,21 +1773,66 @@ class _Observer:
         name, dname = obj.Name, doc.Name
         if getattr(doc, "Restoring", False) and tid in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem"):
             _RESTORED.add((dname, name))     # a view read from a file: nothing is auto inserted into it again
+        elif tid in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem") and not _from_solidworks(doc):
+            _NOT_YET_SOURCE.add((dname, name))  # if the document turns out to be a SOLIDWORKS drawing being opened
         if not stored(doc):
             if tid == "TechDraw::DrawViewDimension":
                 QtCore.QTimer.singleShot(0, lambda: _broken_later(dname, name, 0))
             elif tid in LABEL_OF:
                 # a drawing whose Document Properties were never set still labels a new section or detail
-
+                # view (SECTION A-A) as SolidWorks' default Display labels under new views does
                 QtCore.QTimer.singleShot(0, lambda: _default_label(dname, name, 0))
             elif tid in ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem"):
-
+                # SolidWorks' default Detailing > Auto insert on view creation (Center marks-holes -part)
                 QtCore.QTimer.singleShot(300, lambda: _auto_insert(dname, name, 0))
             return
         QtCore.QTimer.singleShot(0, lambda: _created(dname, name, 0))
 
 
+    def slotChangedObject(self, obj, prop):
+        if LINE_FONT_MORE and prop == THREAD_LINES:       # new cosmetic thread lines take Line Font's thickness
+            try:
+                if not getattr(obj.Document, "Restoring", False) and stored(obj.Document):
+                    dname, name = obj.Document.Name, obj.Name
+                    QtCore.QTimer.singleShot(0, lambda: _line_font_later(dname, name))
+            except Exception as _fw_err:
+                _fw_log("drawdocprops.py:thread lines hook", _fw_err)
+        if LAYER_PER_TYPE and prop in LAYER_LINES:
+            try:
+                if not getattr(obj.Document, "Restoring", False):
+                    dname, name = obj.Document.Name, obj.Name
+                    QtCore.QTimer.singleShot(0, lambda: _layer_lines_later(dname, name))
+            except Exception as _fw_err:
+                _fw_log("drawdocprops.py:layer lines hook", _fw_err)
+        if prop == "Reference" and getattr(obj, "TypeId", "") == "TechDraw::DrawViewDetail":
+            try:
+                if not getattr(obj.Document, "Restoring", False) and detail_guard_on():
+                    dname, name = obj.Document.Name, obj.Name
+                    QtCore.QTimer.singleShot(0, lambda: _detail_reference_later(dname, name))
+            except Exception as _fw_err:
+                _fw_log("drawdocprops.py:detail reference hook", _fw_err)
+        if not (LABELS_FOLLOW or LABEL_LAYOUT) or prop not in ("Scale", "X", "Y", "Rotation"):
+            return
+        try:
+            if not obj.isDerivedFrom("TechDraw::DrawViewPart") or getattr(getattr(obj, "Document", None),
+                                                                          "Restoring", False):
+                return
+            dname, name = obj.Document.Name, obj.Name
+        except Exception:
+            return
+        if LABELS_FOLLOW and prop == "Scale":
+            QtCore.QTimer.singleShot(0, lambda: _relabel_later(dname, name))
+        if LABEL_LAYOUT:
+            QtCore.QTimer.singleShot(50, lambda: _follow_later(dname, name))     # once the view is drawn there
+
     def slotDeletedObject(self, obj):
+        if LABEL_LAYOUT:
+            try:
+                if obj.isDerivedFrom("TechDraw::DrawViewPart"):
+                    dname, name = obj.Document.Name, obj.Name
+                    QtCore.QTimer.singleShot(0, lambda: _drop_above_later(dname, name))
+            except Exception as _fw_err:
+                _fw_log("drawdocprops.py:deleted view", _fw_err)
         try:
             if obj.TypeId != "TechDraw::DrawViewDimension" or not prop(obj.Document, "dim_reduce"):
                 return
@@ -1194,9 +1913,9 @@ def missing_models(doc):
 
 
 def store_pictures(doc):
-    ""
-
-
+    """Each drawn view's lines kept in the drawing (SWLastPicture) when it is saved, so a drawing whose model is
+    gone still shows its views (SolidWorks keeps a missing model's views as last saved). A view with no lines
+    (its model already missing) keeps the picture it has."""
     try:
         import TechDraw
     except Exception as _fw_err:
@@ -1345,8 +2064,8 @@ def show_last_pictures(doc):
 
 
 def warn_missing_models(dname):
-    ""
-
+    """SolidWorks tells you when a drawing's model cannot be found (the views keep their place): the views are
+    marked and a box names the file. Put the file back and open the drawing again to see them."""
     try:
         doc = App.getDocument(dname) if dname in App.listDocuments() else None
         gone = missing_models(doc)
@@ -1574,12 +2293,19 @@ def broken_marks(doc):
 
 
 def _on_current_layer(dname, name):
-    ""
+    """SolidWorks puts a new dimension or balloon on the current layer (a PM that picks a layer wins later)."""
     try:
         doc = App.getDocument(dname)
         obj = doc.getObject(name)
+        if obj is None:
+            return
         cur = P.current_layer(doc)
-        if obj is None or getattr(obj, "SWLayer", "") or cur == P.NONE_LAYER or P.layer(doc, cur) is None:
+        if LAYER_PER_TYPE:
+            if type_layer_key(obj) is None and obj.TypeId not in ("TechDraw::DrawViewDimension",
+                                                                   "TechDraw::DrawViewBalloon"):
+                return                          # not an annotation type with a Layer setting
+            cur = type_layer(doc, obj) or cur   # its type's layer, else the current one
+        if getattr(obj, "SWLayer", "") or cur == P.NONE_LAYER or P.layer(doc, cur) is None:
             return
         P.apply_layer(obj, cur)
     except Exception as error:
@@ -1599,7 +2325,11 @@ def _default_label(dname, name, tries):
             QtCore.QTimer.singleShot(150, lambda: _default_label(dname, name, tries + 1))
         return
     try:
-        if not str(getattr(obj, "Caption", "") or "").strip():
+        try:
+            blank = caption_blank(obj)
+        except NameError:               # tests may load this function alone
+            blank = not str(getattr(obj, "Caption", "") or "").strip()
+        if blank:
             label_view(obj, defaults())
     except Exception as error:
         _fw_log("drawdocprops.py:default_label", error)
@@ -1648,8 +2378,8 @@ AUTO_KEYS = ("auto_holes", "auto_fillets", "auto_slots", "auto_holes_asm", "auto
 
 
 def _assembly_view(view):
-    ""
-
+    """True for a view of an assembly (SolidWorks keeps the center mark auto insert of part and assembly views
+    apart)."""
     from . import drawviews as DV
     try:
         return any(o.TypeId.startswith("Assembly::") or o.TypeId == "App::Part" for o in DV.source_shapes(view))
@@ -1666,6 +2396,27 @@ def _marked(view):
         except Exception:
             pass
     return out
+
+
+# Auto insert's Center marks-slots, as SolidWorks: a slot's two end marks joined by the slot's center line (the
+# Center Mark PM's slot marks already join them). Off (as shipped): the end marks only, as before.
+SLOT_CONNECT = False
+
+
+def _has_line(view, a, b):
+    """True when the view's center marks already hold a line from view point a to b (either way round)."""
+    try:
+        for t in list(getattr(view, "SWCenterMarks", []) or []):
+            ce = view.getCosmeticEdge(t)
+            if ce is None:
+                continue
+            for p, q in ((a, b), (b, a)):
+                if abs(ce.Start.x - p.x) < 1e-3 and abs(ce.Start.y - p.y) < 1e-3 and \
+                        abs(ce.End.x - q.x) < 1e-3 and abs(ce.End.y - q.y) < 1e-3:
+                    return True
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:has_line", _fw_err)
+    return False
 
 
 def _has_mark(view, have, c):
@@ -1707,7 +2458,7 @@ def auto_insert(view, v):
     sfx = "_asm" if _assembly_view(view) else ""
     on = {k: bool(v.get(k + sfx, False)) for k in ("auto_holes", "auto_fillets", "auto_slots")}
     kinds = DA.round_edges(view) if any(on.values()) else {}
-
+    # one center mark per centre, as SolidWorks: a counterbore's or countersink's circles (and a slot end's)
     # share one mark, sized on the outer circle
     marks = {}
 
@@ -1729,6 +2480,10 @@ def auto_insert(view, v):
     for c, r in marks.values():
         if not _has_mark(view, have, c):
             DA.center_mark(view, c, r)
+    if SLOT_CONNECT and on["auto_slots"]:
+        for (_i1, c1, _r1), (_i2, c2, _r2) in kinds.get("slots", []):
+            if not _has_line(view, c1, c2):
+                DA.connection_line(view, c1, c2)     # a slot's center marks joined, as SolidWorks does
     if v["auto_centerlines"]:
         DA.auto_centerlines(view)
         done.append("centerlines")
@@ -1749,6 +2504,16 @@ def auto_insert(view, v):
 
 
 _RESTORED = set()
+_NOT_YET_SOURCE = set()
+
+
+def _from_solidworks(doc):
+    """True for a document opened from a SOLIDWORKS drawing (the drawing readers set this when they finish; while
+    they work, the document may carry the Source of the part they opened into it)."""
+    try:
+        return str((doc.Meta or {}).get("FreeWorksSourceKind", "")).startswith("slddrw")
+    except Exception:
+        return False
 
 
 def _auto_insert(dname, name, tries):
@@ -1759,16 +2524,25 @@ def _auto_insert(dname, name, tries):
         doc = App.getDocument(dname)
         view = doc.getObject(name)
     except Exception:
+        _NOT_YET_SOURCE.discard((dname, name))
         return
     if view is None:
+        _NOT_YET_SOURCE.discard((dname, name))
+        return
+    if (dname, name) in _NOT_YET_SOURCE and _from_solidworks(doc):
+        # a view the SOLIDWORKS drawing reader made while opening the file: SolidWorks inserts nothing into the
+        # views of a drawing it opens (and Save As would see the marks as added cosmetic lines)
+        _NOT_YET_SOURCE.discard((dname, name))
         return
     v = dict(defaults(), **stored(doc))
     if not any(v[k] for k in AUTO_KEYS):
+        _NOT_YET_SOURCE.discard((dname, name))
         return
     from . import drawannot as DA
     if not DA.edges(view) and tries < 30:
         QtCore.QTimer.singleShot(200, lambda: _auto_insert(dname, name, tries + 1))
         return
+    _NOT_YET_SOURCE.discard((dname, name))
     try:
         with DA.quiet_view(view):           # one redraw of the view at the end, not one per line
             auto_insert(view, v)
@@ -1797,7 +2571,7 @@ def start():
 
 # --------------------------------------------------------------------------- Line Style page
 class _LineStyleEditor(QtWidgets.QWidget):
-    ""
+    """SolidWorks' Line Style page: the styles, the selected one's dash pattern, a preview, New / Delete."""
 
     def __init__(self, own, parent=None):
         super().__init__(parent)
@@ -1810,21 +2584,21 @@ class _LineStyleEditor(QtWidgets.QWidget):
         form = QtWidgets.QFormLayout()
         self.pattern = QtWidgets.QLineEdit(self)
         self.pattern.setObjectName("SWDPLineStylePattern")
-        self.pattern.setToolTip("Line length and spacing values in mm: dash, gap, dash, gap... (empty = solid)")
-        form.addRow("Line length and spacing values:", self.pattern)
+        self.pattern.setToolTip(tr("Line length and spacing values in mm: dash, gap, dash, gap... (empty = solid)"))
+        form.addRow(tr("Line length and spacing values:"), self.pattern)
         self.preview = QtWidgets.QLabel(self)
         self.preview.setObjectName("SWDPLineStylePreview")
         self.preview.setMinimumHeight(18)
-        form.addRow("Preview:", self.preview)
+        form.addRow(tr("Preview:"), self.preview)
         lay.addLayout(form)
         row_ = QtWidgets.QHBoxLayout()
-        self.new_b = QtWidgets.QPushButton("New...", self)
+        self.new_b = QtWidgets.QPushButton(tr("New..."), self)
         self.new_b.setObjectName("SWDPLineStyleNew")
-        self.del_b = QtWidgets.QPushButton("Delete", self)
+        self.del_b = QtWidgets.QPushButton(tr("Delete"), self)
         self.del_b.setObjectName("SWDPLineStyleDelete")
-        self.load_b = QtWidgets.QPushButton("Load...", self)
+        self.load_b = QtWidgets.QPushButton(tr("Load..."), self)
         self.load_b.setObjectName("SWDPLineStyleLoad")
-        self.save_b = QtWidgets.QPushButton("Save...", self)
+        self.save_b = QtWidgets.QPushButton(tr("Save..."), self)
         self.save_b.setObjectName("SWDPLineStyleSave")
         for b in (self.new_b, self.del_b, self.load_b, self.save_b):
             row_.addWidget(b)
@@ -1867,7 +2641,7 @@ class _LineStyleEditor(QtWidgets.QWidget):
     def _show(self, name):
         builtin = name in BUILTIN_STYLES
         self.pattern.setText(self.styles().get(name, ""))
-        self.pattern.setReadOnly(builtin)
+        self.pattern.setReadOnly(builtin)          # SolidWorks' own styles can't be changed or deleted
         self.note.setText("A built-in style cannot be changed or deleted: New... makes your own from it." if builtin else "")
         self._draw(self.pattern.text())
 
@@ -1901,7 +2675,7 @@ class _LineStyleEditor(QtWidgets.QWidget):
     def new_style(self):
         name = ASK.pop("style_name", None)
         if name is None:
-            name, ok = QtWidgets.QInputDialog.getText(self, "New Line Style", "Name:")
+            name, ok = QtWidgets.QInputDialog.getText(self, tr("New Line Style"), tr("Name:"))
             if not ok:
                 return None
         name = str(name).strip()
@@ -1915,7 +2689,7 @@ class _LineStyleEditor(QtWidgets.QWidget):
         """Save...: the drawing's own line styles to a line style file (.fwlin)."""
         path = ASK.pop("lin_save_path", None)
         if path is None:
-            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save Line Styles", "linestyles.fwlin", LIN_FILTER)
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, tr("Save Line Styles"), "linestyles.fwlin", LIN_FILTER)
         if not path:
             return None
         if not path.lower().endswith(".fwlin"):
@@ -1928,7 +2702,7 @@ class _LineStyleEditor(QtWidgets.QWidget):
         """Load...: the styles of a line style file join the drawing's (same names are replaced)."""
         path = ASK.pop("lin_load_path", None)
         if path is None:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load Line Styles", "", LIN_FILTER)
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, tr("Load Line Styles"), "", LIN_FILTER)
         if not path:
             return None
         try:
@@ -1936,7 +2710,7 @@ class _LineStyleEditor(QtWidgets.QWidget):
                 styles = json.load(f).get("styles", {})
             got = {str(k): _pattern(v) for k, v in styles.items() if str(k) not in BUILTIN_STYLES}
         except Exception as error:
-            QtWidgets.QMessageBox.warning(self, "Line Style", "Could not load %s:\n%s" % (path, error))
+            QtWidgets.QMessageBox.warning(self, tr("Line Style"), tr("Could not load %s:\n%s") % (path, error))
             return None
         self._own.update(got)
         self._fill(next(iter(got), None))
@@ -1947,7 +2721,7 @@ class _LineStyleEditor(QtWidgets.QWidget):
         if it is None:
             return None
         if it.text() in BUILTIN_STYLES:
-            self.note.setText("Built-in line styles cannot be deleted.")
+            self.note.setText(tr("Built-in line styles cannot be deleted."))
             return None
         name = it.text()
         self._own.pop(name, None)
@@ -1956,6 +2730,13 @@ class _LineStyleEditor(QtWidgets.QWidget):
 
 
 # --------------------------------------------------------------------------- the dialog
+def _combo_value(box, index=None):
+    """i18n-050: a drop-down's stored value (its item data); the shown text is translated."""
+    i = box.currentIndex() if index is None else index
+    data = box.itemData(i) if i >= 0 else None
+    return box.itemText(i) if data is None else data
+
+
 class DocumentPropertiesDialog(QtWidgets.QDialog):
     """Document Properties for the drawing: the page tree on the left, the page on the right."""
 
@@ -1963,7 +2744,7 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
         super().__init__(parent or Gui.getMainWindow())
         self.doc = doc
         self.setObjectName("SWDocProps")
-        self.setWindowTitle("Document Properties - %s" % (stored(doc).get("std_name") or prop(doc, "standard")))
+        self.setWindowTitle(tr("Document Properties") + " - %s" % tr(str(stored(doc).get("std_name") or prop(doc, "standard"))))
         self.values = dict(defaults(), **stored(doc))
         self.values["units"] = units(doc)
         try:
@@ -1999,44 +2780,85 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
         self.tree.setCurrentItem(self.items.get(start_page) or self.tree.topLevelItem(0))
         self._loading = False
         if "standard" in self.widgets:
-            self.widgets["standard"][1].currentTextChanged.connect(self.standard_changed)
+            box = self.widgets["standard"][1]      # i18n-050: labels translated, the item data is the standard's name
+            box.currentIndexChanged.connect(lambda i, b=box: self.standard_changed(_combo_value(b, i)))
         self.resize(820, 560)
+        if STANDARD_MODIFIED:
+            self.mark_standard()
 
     def standard_changed(self, name):
         """Another overall drafting standard: the pages under it take that standard's values."""
         if self._loading:
             return
+        if STANDARD_MODIFIED:                    # SolidWorks: every page under it goes back to the base standard
+            self._loading = True
+            try:
+                for k, val in base_values(name).items():
+                    if k in self.widgets and k != "standard":
+                        self.put(k, val)
+            finally:
+                self._loading = False
         for k, val in standard_preset(name).items():
             if k in self.widgets:
                 self.put(k, val)
         self.std_name = None
         self.values.pop("std_name", None)
-        self.setWindowTitle("Document Properties - %s" % name)
+        self.setWindowTitle(tr("Document Properties") + " - %s" % tr(str(name)))
+        if STANDARD_MODIFIED:
+            self.mark_standard()
+
+    def standard_shown(self):
+        """The overall drafting standard as SolidWorks shows it now (name, or BASE / BASE-MODIFIED)."""
+        name = getattr(self, "std_name", None)
+        if name is None:
+            name = self.values.get("std_name")
+        return standard_label(self.read(), name or "")
+
+    def mark_standard(self, *args):
+        """The overall drafting standard at the top of every page under Drafting Standard and in the title."""
+        if getattr(self, "_loading", False) or "standard" not in getattr(self, "widgets", {}):
+            return None
+        text = self.standard_shown()
+        for box in getattr(self, "std_shown", []):
+            box.setText(tr(text) if text in STANDARDS else text)
+        self.setWindowTitle(tr("Document Properties") + " - %s" % (tr(text) if text in STANDARDS else text))
+        return text
 
     def _add(self, items, parent):
         for title, groups, children in items:
-            it = QtWidgets.QTreeWidgetItem(parent, [title])
+            it = QtWidgets.QTreeWidgetItem(parent, [tr(title)])
+            it.setData(0, QtCore.Qt.UserRole + 1, title)      # the English title: start pages, Options box
             page = QtWidgets.QWidget(self.stack)
             page.setObjectName("SWDocPropsPage_" + re.sub(r"\W", "", title))
             lay = QtWidgets.QVBoxLayout(page)
+            if STANDARD_MODIFIED and title in self._std_titles():
+                top = QtWidgets.QFormLayout()
+                shown = QtWidgets.QLineEdit(page)
+                shown.setReadOnly(True)
+                shown.setObjectName("SWDPStdShown_" + re.sub(r"\W", "", title))
+                top.addRow(tr("Overall drafting standard:"), shown)
+                lay.addLayout(top)
+                if not hasattr(self, "std_shown"):
+                    self.std_shown = []
+                self.std_shown.append(shown)
             for heading, ss in groups:
-                box = QtWidgets.QGroupBox(heading or "", page)
+                box = QtWidgets.QGroupBox(tr(heading) if heading else "", page)
                 bl = QtWidgets.QFormLayout(box)
                 for s in ss:
                     w = self._widget(s, box)
                     if s["kind"] == "bool":
                         bl.addRow(w)
                     else:
-                        bl.addRow(s["text"] + ":", w)
+                        bl.addRow(tr(s["text"] + ":"), w)
                 lay.addWidget(box)
             if not groups:
-                lay.addWidget(QtWidgets.QLabel("See the pages under %s." % title, page))
+                lay.addWidget(QtWidgets.QLabel(tr("See the pages under %s.") % tr(title), page))
             if title == "Drafting Standard":
                 row_ = QtWidgets.QHBoxLayout()
                 for text, name, fn in (("Rename...", "SWDPStdRename", self.rename_standard),
                                        ("Load From External File...", "SWDPStdLoad", self.load_standard),
                                        ("Save to External File...", "SWDPStdSave", self.save_standard)):     # optl24 L4
-                    b = QtWidgets.QPushButton(text, page)
+                    b = QtWidgets.QPushButton(tr(text), page)
                     b.setObjectName(name)
                     b.clicked.connect(fn)
                     row_.addWidget(b)
@@ -2054,21 +2876,29 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
             self.items[title] = it
             self._add(children, it)
 
+    def _std_titles(self):
+        if not hasattr(self, "_std_pages"):
+            self._std_pages = set(under_standard())
+        return self._std_pages
+
     def _widget(self, s, parent):
         key, kind, val = s["key"], s["kind"], self.values.get(s["key"], s["default"])
         if kind == "bool":
-            w = QtWidgets.QCheckBox(s["text"], parent)
+            w = QtWidgets.QCheckBox(tr(s["text"]), parent)
             w.setChecked(bool(val))
         elif kind == "combo":
             w = QtWidgets.QComboBox(parent)
-            w.addItems([str(x) for x in s["more"]])
+            for x in s["more"]:
+                w.addItem(tr(str(x)), str(x))     # i18n-050: shown translated; the data is what is stored
             if key == "units":
                 for i, (t, u) in enumerate(UNIT_SYSTEMS):
-                    w.setItemText(i, t)
+                    w.setItemText(i, tr(t))
                 w.setCurrentIndex([u for _t, u in UNIT_SYSTEMS].index(val) if val in [u for _t, u in UNIT_SYSTEMS]
                                   else 2)
             else:
-                w.setCurrentText(str(val))
+                i = w.findData(str(val))
+                if i >= 0:
+                    w.setCurrentIndex(i)
         elif kind == "num":
             lo, hi, unit = s["more"]
             w = QtWidgets.QDoubleSpinBox(parent)
@@ -2080,11 +2910,19 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
         elif kind == "linestyles":
             w = _LineStyleEditor(dict(val or {}), parent)
         elif kind == "color":
-            w = _ColorButton(str(val or s["default"]), s["text"], parent)
+            w = _ColorButton(str(val or s["default"]), tr(s["text"]), parent)
         else:
             w = QtWidgets.QLineEdit(str(val), parent)
         w.setObjectName("SWDP_" + re.sub(r"[^A-Za-z0-9_]", "_", key))
         self.widgets[key] = (s, w)
+        if STANDARD_MODIFIED:
+            for sig in ("toggled", "currentIndexChanged", "valueChanged", "textChanged"):
+                if hasattr(w, sig):
+                    try:
+                        getattr(w, sig).connect(self.mark_standard)
+                    except Exception as _fw_err:
+                        _fw_log("drawdocprops.py:mark standard", _fw_err)
+                    break
         return w
 
     def read(self):
@@ -2093,7 +2931,7 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
             if s["kind"] == "bool":
                 out[key] = bool(w.isChecked())
             elif s["kind"] == "combo":
-                out[key] = UNIT_SYSTEMS[w.currentIndex()][1] if key == "units" else w.currentText()
+                out[key] = UNIT_SYSTEMS[w.currentIndex()][1] if key == "units" else _combo_value(w)
             elif s["kind"] == "num":
                 out[key] = float(w.value())
             elif s["kind"] == "linestyles":
@@ -2117,8 +2955,8 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
                 units = [u for _t, u in UNIT_SYSTEMS]
                 if val in units:
                     w.setCurrentIndex(units.index(val))
-            elif w.findText(str(val)) >= 0:
-                w.setCurrentText(str(val))
+            elif w.findData(str(val)) >= 0:
+                w.setCurrentIndex(w.findData(str(val)))
         elif s["kind"] == "num":
             w.setValue(float(val))
         elif s["kind"] == "linestyles":
@@ -2131,7 +2969,7 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
     def save_standard(self):
         path = ASK.pop("std_save_path", None)
         if path is None:
-            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save to External File",
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, tr("Save to External File"),
                                                             str(self.read().get("standard")) + ".fwstd", STD_FILTER)
         if not path:
             return None
@@ -2142,13 +2980,13 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
     def load_standard(self):
         path = ASK.pop("std_load_path", None)
         if path is None:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load From External File", "", STD_FILTER)
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, tr("Load From External File"), "", STD_FILTER)
         if not path:
             return None
         try:
             values = load_standard(path)
         except Exception as error:
-            QtWidgets.QMessageBox.warning(self, "Document Properties", "Could not load %s:\n%s" % (path, error))
+            QtWidgets.QMessageBox.warning(self, tr("Document Properties"), tr("Could not load %s:\n%s") % (path, error))
             return None
         self._loading = True
         try:
@@ -2157,18 +2995,23 @@ class DocumentPropertiesDialog(QtWidgets.QDialog):
                     self.put(k, v)
         finally:
             self._loading = False
+        if STANDARD_MODIFIED:                    # SolidWorks: the loaded standard keeps its own name
+            self.std_name = standard_file_name(path) or ""      # "": no name of its own (not the old one)
+            self.mark_standard()
         return values
 
     def rename_standard(self):
-        ""
+        """SolidWorks' Rename: the standard gets its own name, shown as "BASE-MODIFIED" in the title."""
         name = ASK.pop("std_name", None)
         if name is None:
-            name, ok = QtWidgets.QInputDialog.getText(self, "Rename", "Drafting standard name:",
+            name, ok = QtWidgets.QInputDialog.getText(self, tr("Rename"), tr("Drafting standard name:"),
                                                       text=str(self.values.get("std_name") or ""))
             if not ok:
                 return None
         self.std_name = str(name).strip()
-        self.setWindowTitle("Document Properties - %s" % (self.std_name or self.read().get("standard")))
+        self.setWindowTitle(tr("Document Properties") + " - %s" % (self.std_name or tr(str(self.read().get("standard")))))
+        if STANDARD_MODIFIED:
+            self.mark_standard()
         return self.std_name
 
     def ok(self):
@@ -2203,7 +3046,7 @@ def document_properties(doc=None, start_page=None):
     if doc is None:
         return None
     show = _options_box(doc)
-    if show is not None:
+    if show is not None:            # SolidWorks has one box: the pages show in Tools > Options (features/280)
         def bind(tries=40):
             from . import options
             box = options._open[-1] if getattr(options, "_open", None) else None
@@ -2254,7 +3097,7 @@ class _InOptions(object):
         out = {}
         it = QtWidgets.QTreeWidgetItemIterator(self.box.tree)
         while it.value():
-            out.setdefault(it.value().text(0), it.value())
+            out.setdefault(it.value().data(0, QtCore.Qt.UserRole + 1) or it.value().text(0), it.value())
             it += 1
         return out
 

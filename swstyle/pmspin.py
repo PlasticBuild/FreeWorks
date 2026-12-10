@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A PM number box that shows two decimals like SolidWorks ("10.00mm") and more only when the value needs them.
 
-
-
-
+Pattern spacing, plane offsets and the reference geometry boxes keep three (or four) decimals so a typed 12.125
+is kept as typed; Qt then wrote every value with all of them ("10.000mm"). This box writes trailing zeros only down
+to two decimals, so a round value reads as in SolidWorks and a finer one still reads in full."""
 
 from PySide import QtWidgets
 

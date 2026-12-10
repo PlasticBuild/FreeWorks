@@ -1,14 +1,14 @@
-""
+"""SolidWorks' Configuration Publisher in an assembly.
 
+A part whose Configuration Publisher has published parameters (configmanager.published, set in
+the part's ConfigurationManager > Configuration Publisher...) shows its panel in the
+PropertyManager when it is inserted into an assembly and when it is selected there. Changing a
+value shows the part configuration those values pick, as SolidWorks does live; Cancel puts the
+configuration back.
 
-
-
-
-
-
-
-
-
+FreeWorks components link the part document itself, so every instance of the part follows the
+configuration picked (SolidWorks can keep one per instance).
+"""
 
 _FW_SEEN = set()
 
@@ -82,6 +82,9 @@ class ConfigPublisherPanel:
             self.inputs[alias], self.reads[alias] = w, read
             form.addRow(label + ":", w)
         lay.addLayout(form)
+        self.rules = cm.rules(self.doc) if hasattr(cm, "rules") else []
+        if self.rules:
+            cm.apply_rules(self.rules, self.inputs, self.reads)      # the part's Rules: some values greyed
         self.result = QtWidgets.QLabel("Configuration: %s" % self.start)
         self.result.setObjectName("FW_PublisherConfiguration")
         lay.addWidget(self.result)
@@ -92,6 +95,8 @@ class ConfigPublisherPanel:
 
     def changed(self):
         cm = _cm()
+        if getattr(self, "rules", None):
+            cm.apply_rules(self.rules, self.inputs, self.reads)
         name = cm.pick_configuration(self.t, self.wanted())
         if name and name != self.t.active():
             cm.show(self.t, name)

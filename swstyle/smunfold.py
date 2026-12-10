@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Unfold and Fold (Sheet Metal tab).
 
+Unfold flattens the bends you pick so you can cut across them; Fold folds them back with the cuts.
+- Unfold PropertyManager: Selections with the Fixed face, Bends to unfold and Collect All Bends.
+- Fold PropertyManager: Selections with the Fixed face, Bends to fold and Collect All Bends.
 
+The geometry is FreeWorks' own (the SheetMetal add-on unfolds the whole part only):
+- Unfold splits the solid at the two ends of each bend, lays the bend flat as a strip as long as
+  the bend's neutral fibre (angle x (inner radius + K-Factor x thickness)) and moves the far side
+  of the part with it. The side holding the fixed face stays where it is.
+- Fold compares the part with the Unfold's flat shape. What was cut away (or added) is taken back
+  through each bend: on the flat sides it moves with them, on the strip it is wrapped round the bend.
+  The folded part before the Unfold, minus those cuts, is the result, so its faces stay exact.
 
-
-
-
-
-
-
-
-
-
-
-
-
+Bends are named as SolidWorks names them, by the feature that made them: EdgeBend1, SketchBend1...
+"""
 
 _FW_SEEN = set()
 
@@ -46,7 +46,7 @@ FOLD = "SWStyle_SMFold"
 GROUP = "Unfold"
 V = App.Vector
 TOL = 1e-5
-
+# the feature that made a bend -> SolidWorks' name for its bends
 BEND_NAMES = {"SMBaseBend": "BaseBend", "SMBendWall": "EdgeBend", "SMFoldWall": "SketchBend", "SWJog": "JogBend",
               "SMHem": "HemBend", "SWMiterFlange": "MiterBend",
               "SWConvertSolid": "SharpBend", "SWInsertBends": "SharpBend"}
@@ -687,7 +687,7 @@ def _list(name, color, tip, rows=1):
     w.setToolTip(tip)
     w.setMaximumHeight(22 + 18 * rows)
     if color == "#d6ecff":
-        pmboxes.mark(w, True)
+        pmboxes.mark(w, True)        # the active box: SolidWorks 2024's light blue (pmboxes)
     else:
         w.setStyleSheet("QListWidget { background: %s; }" % color)
     return w
@@ -982,8 +982,8 @@ def _sheet_body():
 
 
 def _prepicked():
-    ""
-
+    """Faces picked before the command, in order: SolidWorks puts the first in Fixed face and the rest
+    (bend faces) in the bends box (commands pkg194)."""
     out = []
     for s in Gui.Selection.getSelectionEx():
         for sub, p in zip(s.SubElementNames, s.PickedPoints or [None] * len(s.SubElementNames)):

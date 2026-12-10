@@ -2,27 +2,23 @@
 
 [![Donate on Ko-fi](https://img.shields.io/badge/Donate-Ko--fi-FF5E5B?style=for-the-badge)](https://ko-fi.com/plasticbuild)
 
-## FreeWorks 0.5.0 release update
+## FreeWorks 0.5.0 Release Candidate 1
 
-FreeWorks 0.5.0 is being delayed by approximately **one to two weeks** following the release of [FreeCAD 26.3](https://www.freecad.org/news/freecad-26-3-is-out/).
+FreeWorks 0.5.0 RC1 is out, made for [FreeCAD 26.3](https://www.freecad.org/downloads.php). **Please update to FreeCAD 26.3 first.** The main news is opening and saving SOLIDWORKS parts, assemblies and drawings without SOLIDWORKS installed. This is a test release: read the [release notes](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.5.0-rc1) and the [known limitations](KNOWN-LIMITATIONS-0.5.0-RC1.md) before you use it, and keep your original files. Release Candidate 2 aims at full SOLIDWORKS file compatibility.
 
-FreeCAD 26.3 introduces features similar to some of those offered by FreeWorks. I plan to rewrite parts of FreeWorks to work natively with these new FreeCAD tools, improving integration and performance.
+If you need to stay on FreeCAD 1.1.4, keep using [FreeWorks 0.4.1-alpha](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.4.1-alpha).
 
-In the meantime, for the best experience, continue using **FreeWorks 0.4.1-alpha with FreeCAD 1.1.4**. FreeWorks 0.4.1-alpha may also work with FreeCAD 26.3, but compatibility has not been tested or confirmed.
+**0.5.0 RC1 · FreeCAD 26.3 · Windows**
 
-Thank you for your patience and support!
-
-**0.4.1-alpha · FreeCAD 1.1.4 · Windows**
-
-**Like the SOLIDWORKS interface and want to work in FreeCAD?** FreeWorks brings a familiar commercial-CAD workflow to stock FreeCAD 1.1.4, from the first sketch through parts, assemblies, and drawings.
+**Like the SOLIDWORKS interface and want to work in FreeCAD?** FreeWorks brings a familiar commercial-CAD workflow to stock FreeCAD 26.3, from the first sketch through parts, assemblies, and drawings.
 
 FreeWorks is an independent add-on for FreeCAD. Install it into your existing FreeCAD setup. The application still appears as **FreeCAD**.
 
 [**Download the latest release**](https://github.com/PlasticBuild/FreeWorks/releases/latest) · [Installation guide](docs/INSTALL.md) · [Report an issue](https://github.com/PlasticBuild/FreeWorks/issues)
 
-## What's new in 0.4.1-alpha
+## What's new in 0.5.0 RC1
 
-0.4.1-alpha fixes a crash when reopening an assembly with linked parts. It also includes the 0.4.0 improvements, including Smart Dimension drag placement, per-component configurations in assemblies, and theme-matched ribbon and feature-tree icons. [Release notes](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.4.1-alpha)
+Open SOLIDWORKS parts (.SLDPRT), assemblies (.SLDASM) and drawings (.SLDDRW) without SOLIDWORKS, often with their feature tree, and save many edits back. Also new: translations into eight languages, a Switch to Stock FreeCAD option, FreeCAD 26.3 support and many fixes. [Release notes](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.5.0-rc1)
 
 ## What you can try
 
@@ -48,7 +44,7 @@ Sketching is the best place to start. The walkthrough below takes you from a sna
 
 ## Requirements and quick install
 
-Use stock FreeCAD **1.1.4**. Windows has been tested. Other operating systems are untested.
+Use stock FreeCAD **26.3**. Windows has been tested. Other operating systems are untested.
 
 - **Addon Manager:** add `https://github.com/PlasticBuild/FreeWorks` as a custom repository on branch `main`, then install FreeWorks and restart FreeCAD.
 - **ZIP:** download the add-on ZIP from the latest release and extract it to your FreeCAD `Mod` folder so that `Mod/FreeWorks/InitGui.py` exists. [Download and install](docs/INSTALL.md)

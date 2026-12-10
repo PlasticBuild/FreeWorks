@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""SolidWorks patterns FreeCAD has no command for: Curve Driven, Sketch Driven, Table Driven and
+Fill Pattern. Each copies the seed features' material (their AddSubShape) to new places and adds
+or cuts it like the seed did.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -74,12 +74,12 @@ def _dressed(feature):
 
 
 def _fold_dressups(features):
-    ""
-
-
-
-
-
+    """SolidWorks patterns a feature together with the fillet on it (Features and Faces = Boss1, Fillet1:
+    filleted copies). A dress-up's AddSubShape is not its material (a Fillet's is the whole part, so its
+    copies swallowed the hub), so each dress-up is folded into the seed it is on: that seed's material
+    becomes what the part gained (and lost) from just before the seed up to the last dress-up on it. A
+    dress-up listed alone stands for what it changed itself.
+    Returns (features left to copy by their AddSubShape, [(shape, subtractive)] of the folded regions)."""
     dress = [f for f in features if is_dressup(f)]
     if not dress:
         return list(features), []
@@ -152,8 +152,8 @@ def _bodies(obj, base):
 
 
 def _with_bodies(obj, base, made, placements):
-    ""
-
+    """Bodies to Pattern: a copy of each picked body at every instance, kept as bodies of their
+    own beside the part (SolidWorks makes new bodies; it does not merge them)."""
     bodies = _bodies(obj, base)
     if not bodies:
         return made
@@ -247,8 +247,8 @@ def _features_field():
 
 
 def _what_fields():
-    ""
-
+    """SolidWorks' Features and Faces group (features, and faces of a boss or a pocket) and its
+    Bodies group (the bodies of a multibody part to copy)."""
     return [_features_field(),
             Field("Faces", "pick", "Faces to Pattern", tip="The faces of a boss or a pocket", what=("Face",),
                   many=True, optional=True, box="Features and Faces"),
@@ -322,7 +322,7 @@ def skip_seed(obj):
 
 
 def _option_fields(vary=False):
-    ""
+    """SolidWorks' Options group of these patterns."""
     out = [Field("VarySketch", "bool", "Vary sketch", False, box="Options")] if vary else []
     return out + [Field("GeometryPattern", "bool", "Geometry pattern", True, box="Options"),
                   Field("Propagate", "bool", "Propagate visual properties", True, box="Options")]
@@ -452,9 +452,9 @@ def _select_point_option(obj):
 
 
 def _table_route(obj, active, holder, element):
-    ""
-
-
+    """SolidWorks' Table Driven Pattern picks (tdpref-fix01): a reference point is a point (Reference
+    point: Selected point), never the coordinate system; the Coordinate system box takes coordinate
+    systems only (a feature clicked then is a feature to pattern)."""
     if element == "" and getattr(holder, "TypeId", "") in _POINTS:
         if getattr(obj, "ReferencePoint", "") != "Selected point":
             _select_point_option(obj)
@@ -482,7 +482,7 @@ def _table_driven(obj, base):
         csys = None                 # only a coordinate system frames the table (tdpref-fix01)
     if csys is not None:
         pl = csys.getGlobalPlacement() if hasattr(csys, "getGlobalPlacement") else csys.Placement
-
+    # Point 0 is the reference point (the seed's centroid or the point picked), as SolidWorks
     # fills it in; the other points are where its copies go
     ref = pl.inverse().multVec(_reference(obj, seeds, base=base))
     lines = [l for l in obj.Points.replace(";", "\n").splitlines() if l.strip()]
@@ -491,7 +491,7 @@ def _table_driven(obj, base):
         obj.Points = "\n".join([first] + lines[1:])
         points = _table(obj.Points)
     if len(points) < 2:
-        return None, None
+        return None, None       # pkg465: point 0 is filled in as soon as the seed is picked (SolidWorks)
     world = [pl.multVec(p) for p in points]
     return _finish(obj, base, seeds, [App.Placement(p - world[0], App.Rotation()) for p in world[1:]])
 
@@ -552,7 +552,7 @@ TABLE_DRIVEN = sf.Spec(
 TABLE_DRIVEN.route = _table_route
 for _f in TABLE_DRIVEN.fields:
     if _f.name == "Points":
-        _f.grid = ("X", "Y")
+        _f.grid = ("X", "Y")         # pkg465: SolidWorks' Point | X | Y table
         _f.default = "0 0"           # a new table holds point 0 only; type the points in the empty row
 # pkg453: OK needs something to pattern (it made an empty Table-Pattern before)
 TABLE_DRIVEN.need = lambda o: None if any(getattr(o, f, None) for f in ("Features", "Faces", "Bodies")) \
@@ -868,7 +868,7 @@ for _spec in (SKETCH_DRIVEN, TABLE_DRIVEN, CURVE_DRIVEN, FILL):
 
 
 # --------------------------------------------------------------------------- Linear and Circular
-
+# SolidWorks' Linear Pattern and Circular Pattern with what FreeCAD's own patterns cannot do:
 # Instances to Skip, Pattern seed only, a second circular direction, Geometry pattern off (the
 # feature is made again at every instance, so Up To Surface and Through All ends follow the
 # part there) and Vary sketch. The page (patternpm) uses FreeCAD's pattern until one of these
@@ -923,8 +923,8 @@ def axis_of(obj, sub):
 
 
 def parse_skip(text):
-    ""
-
+    """Instances to Skip as SolidWorks lists them, "(2,1) (3,2)" (or "2,1; 3,2"), as a set of
+    1-based (i, j); a single number is (i, 1)."""
     out = set()
     for part in text.replace("(", " ").replace(")", " ").replace(";", " ").split():
         nums = [n for n in part.split(",") if n.strip()]
@@ -939,9 +939,9 @@ def parse_skip(text):
 
 
 def replace_feature(body, old, wanted, spec=None, name="Pattern"):
-    ""
-
-
+    """Swaps a feature being edited for one of another type in the same place of the body (the
+    native pattern becomes FreeWorks' own when Instances to Skip or Pattern seed only is asked on
+    an accepted pattern, ChatGPT C13-03/04, and back again), keeping its label and the tip."""
     doc = old.Document
     label = old.Label
     was_tip = body.Tip is old
@@ -965,6 +965,55 @@ def replace_feature(body, old, wanted, spec=None, name="Pattern"):
 
 def format_skip(skips):
     return " ".join("(%d,%d)" % ij for ij in sorted(skips))
+
+
+MODIFY_INSTANCE = "FwPatternModifyInstance"
+
+
+def modify_instance_on():
+    """Instances to Vary > Modify Instance (SolidWorks: right-click an instance's marker). Off by
+    default: FreeWorks parameter FwPatternModifyInstance."""
+    try:
+        from . import paths
+        return paths.params().GetBool(MODIFY_INSTANCE, False)
+    except Exception:
+        return False
+
+
+MOD_KEYS = ("offset1", "offset2", "depth", "size")
+
+
+def parse_modified(text):
+    """Modified instances of a linear pattern, "(i,j) offset1 offset2 depth size%; ..." as
+    {(i, j): {"offset1", "offset2", "depth", "size"}}: what one instance changes on top of the
+    Instances to Vary increments (mm along Direction 1 / 2, mm of depth, % of size)."""
+    out = {}
+    for part in (text or "").split(";"):
+        part = part.strip()
+        if not part.startswith("("):
+            continue
+        head, _, rest = part[1:].partition(")")
+        try:
+            i, j = (int(x) for x in head.split(","))
+            vals = [float(x) for x in rest.split()]
+        except ValueError:
+            continue
+        vals = (vals + [0.0] * 4)[:4]
+        if any(abs(v) > 1e-12 for v in vals):
+            out[(i, j)] = dict(zip(MOD_KEYS, vals))
+    return out
+
+
+def format_modified(mods):
+    return "; ".join("(%d,%d) %s" % (ij + (" ".join("%.12g" % float(mods[ij].get(k, 0.0)) for k in MOD_KEYS),))
+                     for ij in sorted(mods) if any(abs(float(mods[ij].get(k, 0.0))) > 1e-12 for k in MOD_KEYS))
+
+
+def modified_of(obj):
+    """obj's Modified instances, when Instances to Vary is on ({} otherwise)."""
+    if not getattr(obj, "VaryInstances", False):
+        return {}
+    return parse_modified(getattr(obj, "Modified", "") or "")
 
 
 UP_TO_REFERENCE = "Up to reference"
@@ -1031,6 +1080,7 @@ def _linear_grid(obj, seeds=(), base=None):
     if obj.UseDirection2 and obj.Direction2:
         d2, s2, n2 = _direction(obj, 2, seeds, base)
     skips = parse_skip(obj.Skip)
+    mods = modified_of(obj)
     out = []
     for i in range(n1):
         for j in range(n2):
@@ -1043,6 +1093,9 @@ def _linear_grid(obj, seeds=(), base=None):
             move = d1 * _spaced(obj, s1, i, 1)
             if d2 is not None:
                 move = move + d2 * _spaced(obj, s2, j, 2)
+            mod = mods.get((i + 1, j + 1))
+            if mod:
+                move = move + d1 * mod["offset1"] + (d2 * mod["offset2"] if d2 is not None else V())
             out.append((i, j, App.Placement(move, App.Rotation())))
     return out
 
@@ -1071,11 +1124,16 @@ def _circular_ring(obj):
     else:
         step = total
     skips = {i for i, _ in parse_skip(obj.Skip)}
+    mods = modified_of(obj)     # Modify Instance: offset1 = the instance's extra angle (degrees)
+
+    def turn(key):
+        return float((mods.get(key) or {}).get("offset1", 0.0))
     out = []
     for k in range(1, n):
         if (k + 1) in skips:
             continue
-        out.append((k, App.Placement(V(0, 0, 0), App.Rotation(axis, _spaced(obj, step, k, 1)), point)))
+        angle = _spaced(obj, step, k, 1) + turn((k + 1, 1))
+        out.append((k, App.Placement(V(0, 0, 0), App.Rotation(axis, angle), point)))
     if obj.UseDirection2:
         n2 = max(int(obj.Count1 if obj.Symmetric else obj.Count2), 1)
         step2 = step
@@ -1089,7 +1147,8 @@ def _circular_ring(obj):
         for k in range(1, n2):
             if (-k - 1) in skips:
                 continue
-            out.append((-k, App.Placement(V(0, 0, 0), App.Rotation(axis, -_spaced(obj, step2, k, 2)), point)))
+            angle = _spaced(obj, step2, k, 2) + turn((-k - 1, 1))
+            out.append((-k, App.Placement(V(0, 0, 0), App.Rotation(axis, -angle), point)))
     return out
 
 
@@ -1135,7 +1194,7 @@ def _regrown_by(feature, move, move_dir, longer=0.0):
             face = face.translate(normal * -float(feature.Length2))
         if length <= 0:
             return None
-
+        # FreeCAD 1.1's Symmetric and Two sides (Through All - Both, as SolidWorks says); older
         # files: Midplane. One side only made the copies cut or add to one side of the sketch.
         side = str(getattr(feature, "SideType", "One side") or "One side")
         if kind == "TwoLengths":
@@ -1256,11 +1315,11 @@ def _extruded_like(feature, profile, normal):
 
 
 def _apply_varied_sketch(obj, base, placements):
-    ""
-
-
-
-
+    """SolidWorks' Vary sketch: at every instance each seed's sketch is solved again where the
+    instance is, so its relations to the model (an end on a sloped edge) hold there and the
+    instance can be a different size; the seed is then extruded again as it was. A seed that is
+    not a Blind / Mid Plane / two-length Extrude or Cut from a sketch is copied as Geometry pattern
+    off does."""
     seeds = [f for f in (getattr(obj, "Features", None) or []) if hasattr(f, "AddSubShape")]
     adds, cuts = [], []
     for shape, subtractive in _face_seeds(obj, base):
@@ -1300,14 +1359,16 @@ def _vary_check(obj):
         raise RuntimeError("A pattern with variant sketch option is not suitable for geometry pattern.")
 
 
-def _varied(obj, base, grid):
+def _varied(obj, base, grid, keys=None):
     """Instances to Vary: each instance's seed made again with its depth and size changed by the
     increments times its place in Direction 1 and Direction 2 (Pad and Pocket seeds; any other seed
     is copied as it is)."""
     adds, cuts = [], []
-    for i, j, placement in grid:
-        longer = float(obj.VaryDepth1) * i + float(obj.VaryDepth2) * j
-        grow = 1.0 + (float(obj.VaryScale1) * i + float(obj.VaryScale2) * j) / 100.0
+    mods = modified_of(obj)     # Modify Instance; keys: the instances' (i, j) when not (i + 1, j + 1) (circular)
+    for n, (i, j, placement) in enumerate(grid):
+        mod = mods.get(keys[n] if keys is not None else (i + 1, j + 1)) or {}
+        longer = float(obj.VaryDepth1) * i + float(obj.VaryDepth2) * j + float(mod.get("depth", 0.0))
+        grow = 1.0 + (float(obj.VaryScale1) * i + float(obj.VaryScale2) * j + float(mod.get("size", 0.0))) / 100.0
         if grow <= 0:
             raise RuntimeError("The size increment shrinks an instance to nothing")
         for shape, subtractive in _face_seeds(obj, base):
@@ -1355,8 +1416,9 @@ def _circular(obj, base):
     ring = _circular_ring(obj)
     placements = [p for _, p in ring]
     if getattr(obj, "VaryInstances", False):
-
-        made = _varied(obj, base, [(k, 0, p) if k > 0 else (0, -k, p) for k, p in ring])
+        # Instances to Vary (SolidWorks 2022+): instance k of Direction 1 is (k, 0), of Direction 2 (0, k)
+        made = _varied(obj, base, [(k, 0, p) if k > 0 else (0, -k, p) for k, p in ring],
+                       [(k + 1, 1) if k > 0 else (k - 1, 1) for k, _p in ring])
         return _with_bodies(obj, base, made, placements)
     if obj.VarySketch:
         return _with_bodies(obj, base, _apply_varied_sketch(obj, base, placements), placements)
@@ -1421,6 +1483,8 @@ LINEAR = sf.Spec(
      Field("VarySpacing2", "distance", "Direction 2 spacing increment", 0.0, box="Instances to Vary"),
      Field("VaryDepth2", "distance", "Direction 2 depth increment", 0.0, box="Instances to Vary", tip="Added to the seed extrude's depth at each instance"),
      Field("VaryScale2", "float", "Direction 2 size increment (%)", 0.0, low=-99.0, high=1000.0, box="Instances to Vary"),
+     Field("Modified", "text", "Modified instances", "", box="Instances to Vary",
+           tip="(i,j) Direction 1 offset, Direction 2 offset, depth change, size change % per instance"),
      Field("VarySketch", "bool", "Vary sketch", False, box="Options"),
      Field("GeometryPattern", "bool", "Geometry pattern", True, box="Options"),
      Field("Propagate", "bool", "Propagate visual properties", True, box="Options")],
@@ -1448,6 +1512,8 @@ CIRCULAR = sf.Spec(
      Field("VarySpacing2", "angle", "Direction 2 spacing increment", 0.0, box="Instances to Vary"),
      Field("VaryDepth2", "distance", "Direction 2 depth increment", 0.0, box="Instances to Vary", tip="Added to the seed extrude's depth at each instance"),
      Field("VaryScale2", "float", "Direction 2 size increment (%)", 0.0, low=-99.0, high=1000.0, box="Instances to Vary"),
+     Field("Modified", "text", "Modified instances", "", box="Instances to Vary",
+           tip="(k,1) angle offset, 0, depth change, size change % per instance (Direction 2: k negative)"),
      Field("VarySketch", "bool", "Vary sketch", False, box="Options"),
      Field("GeometryPattern", "bool", "Geometry pattern", True, box="Options"),
      Field("Propagate", "bool", "Propagate visual properties", True, box="Options")],
@@ -1493,8 +1559,8 @@ def _tool_shape(feature):
 
 
 def faces_solid(faces):
-    ""
-
+    """The solid a boss's or a pocket's faces close off: the faces and a lid over their open
+    rim (SolidWorks' Faces to Mirror works on faces of a dumb solid this way)."""
     shell = Part.Shell(faces)
     free = shell.getFreeEdges().Edges
     lids = []
@@ -1531,7 +1597,7 @@ def _mirror(obj, base):
 
     tools = []          # (shape to copy, subtractive)
     for feature in [f for f in (obj.Features or []) if not hasattr(f, "AddSubShape") and getattr(f, "Originals", None)]:
-
+        # a FreeCAD pattern (Mirror Features to Mirror, SolidWorks mirrors the whole pattern): its
         # seeds plus the material its copies added or took away
         for seed in [o for o in feature.Originals if hasattr(o, "AddSubShape")]:
             shape = _tool_shape(seed)
@@ -1591,9 +1657,9 @@ def _mirror(obj, base):
 
 
 def _mirror_bodies(obj, base, about):
-    ""
-
-
+    """Bodies to Mirror picked one by one in a multibody part (a face, edge or vertex of each): a copy of
+    each picked body only. Merge solids on: the copy fuses with the body it came from (when they touch);
+    off: the copy is a body of its own (SolidWorks). Returns (the part with the copies, the copies)."""
     picked = _bodies(obj, base)
     if not picked:
         return base, []
@@ -1639,9 +1705,9 @@ ALL = [CURVE_DRIVEN, SKETCH_DRIVEN, TABLE_DRIVEN, FILL, LINEAR, CIRCULAR, MIRROR
 
 
 class MirrorCommand(sf.Command):
-    ""
-
-
+    """SolidWorks' Mirror is live in a part of surface bodies only: Bodies to Mirror takes them (the
+    car body's half surface, mirrored and then knitted). Without a solid it opens FreeWorks' Mirror page
+    (mirrorpm), which mirrors bodies outside the PartDesign body."""
 
     def IsActive(self):
         import FreeCADGui as Gui
@@ -1673,9 +1739,9 @@ class MirrorCommand(sf.Command):
 
     @staticmethod
     def _feed_later(picks, tries=10):
-        ""
-
-
+        """pkg111: the Plane field takes faces only, so a plane picked before the command (Right
+        Plane, a datum plane) was dropped and the page opened with Mirror Face/Plane empty. The
+        page takes the picks once it is open, as SolidWorks fills its boxes from the pre-selection."""
         from PySide import QtCore
 
         def feed():
@@ -1822,8 +1888,8 @@ def watch_colours():
 
 # --------------------------------------------------------------------------- FreeCAD's patterns that would do nothing
 # FreeCAD's LinearPattern, PolarPattern and Mirrored copy nothing of a Pad or Pocket made from
-
-
+# anything but a plain sketch (Selected Contours, From: Offset, Thin Feature: FreeWorks' profile
+# object). FreeWorks' own pattern copies them; a FreeCAD pattern of such a seed becomes one.
 STOCK_PATTERNS = ("PartDesign::LinearPattern", "PartDesign::PolarPattern", "PartDesign::Mirrored")
 
 
@@ -1849,7 +1915,7 @@ def _link(value):
 
 
 def _stock_values(old):
-    ""
+    """(spec, {field: value}) for FreeWorks' own feature doing what the FreeCAD pattern old asks."""
     originals = [f for f in old.Originals]
     if old.TypeId == "PartDesign::Mirrored":
         o, subs = _link(old.MirrorPlane)
@@ -1873,7 +1939,7 @@ def _stock_values(old):
 
 
 def own_for_stock(old):
-    ""
+    """Swaps FreeCAD's pattern old for FreeWorks' own doing the same, in its place; returns it."""
     from . import refplane
     spec, values = _stock_values(old)
     body = refplane.body_of(old.Document)
@@ -1903,8 +1969,8 @@ def _in_edit(obj):
 
 
 class _StockWatch:
-    ""
-
+    """A FreeCAD pattern of a seed it cannot copy (odd_profile) becomes FreeWorks' own once its
+    task panel has closed: the stock commands, scripts and files saved before."""
 
     def __init__(self):
         self.busy = False
@@ -1988,8 +2054,8 @@ for _spec in (SKETCH_DRIVEN, CURVE_DRIVEN, FILL, LINEAR, CIRCULAR):
 
 
 def _curve_route(obj, active, holder, element):
-    ""
-
+    """pkg464: Pattern Direction takes curves and edges; a face clicked while it is active (the seed, as
+    SolidWorks' next box) goes to Features to pattern."""
     if active == "Curve" and element.startswith("Face"):
         return "Features"
     return active
@@ -2007,3 +2073,12 @@ if getattr(CURVE_DRIVEN, "route", None) is None:
     CURVE_DRIVEN.route = _curve_route
 if getattr(FILL, "route", None) is None:
     FILL.route = _fill_route
+
+
+# FreeCAD 26.3+: plain Curve / Sketch Driven Patterns as FreeCAD's own PathPattern / PointPattern
+# (patterns263; Mod/FreeWorks NativeCurveSketchPattern, off by default; nothing on 1.1.x)
+try:
+    from . import patterns263 as _p263
+    _p263.install()
+except Exception as _fw_err:
+    _fw_log("patterns.py:patterns263", _fw_err)

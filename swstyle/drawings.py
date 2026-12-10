@@ -311,7 +311,11 @@ def _active_page(doc, mdi, look=False):
         title = mdi.windowTitle() if mdi is not None else ""
     except Exception:
         title = ""
-    pages = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
+    try:
+        from . import docgen
+        pages = list(docgen.objects_of_type(doc, "TechDraw::DrawPage"))    # kept for the generation
+    except Exception:
+        pages = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
     try:
         import TechDrawGui
         widget = mdi.widget() if mdi is not None else None
@@ -1712,6 +1716,28 @@ def mirror_choice(panel):
     return "Vertical" if panel.mirror_v.isChecked() else "Horizontal"
 
 
+def exclude_update_shown():
+    """Automatic View Update > Exclude from automatic update is shown only while drawmaint honours it
+    (drawmaint.EXCLUDE_UPDATE): no dead control."""
+    try:
+        from . import drawmaint
+        return bool(getattr(drawmaint, "EXCLUDE_UPDATE", False))
+    except Exception:
+        return False
+
+
+def _exclude_update_group(panel, f, prefix, **kw):
+    panel.exclude_update = None
+    if not exclude_update_shown():
+        return None
+    box, lay = _group("Automatic View Update", f, **kw)
+    panel.exclude_update = QtWidgets.QCheckBox("Exclude from automatic update", box)
+    panel.exclude_update.setObjectName(prefix + "ExcludeUpdate")
+    lay.addWidget(panel.exclude_update)
+    panel.lay.addWidget(box)
+    return box
+
+
 def view_groups(panel, parent=None, scale="Sheet", custom=1.0, dim="Projected", thread="Draft quality",
                 style=None, config=True, prefix="SWView"):
     ""
@@ -1791,11 +1817,7 @@ def view_groups(panel, parent=None, scale="Sheet", custom=1.0, dim="Projected", 
     lay.addWidget(panel.thread_high)
     lay.addWidget(panel.thread_draft)
     panel.lay.addWidget(box)
-    box, lay = _group("Automatic View Update", f, folded=parent is None)
-    panel.exclude_update = QtWidgets.QCheckBox("Exclude from automatic update", box)
-    panel.exclude_update.setObjectName(prefix + "ExcludeUpdate")
-    lay.addWidget(panel.exclude_update)
-    panel.lay.addWidget(box)
+    _exclude_update_group(panel, f, prefix, folded=parent is None)
 
 
 def extra_groups(panel, dim="Projected", thread="Draft quality", style_lay=None, prefix="SWView"):
@@ -1835,11 +1857,7 @@ def extra_groups(panel, dim="Projected", thread="Draft quality", style_lay=None,
     lay.addWidget(panel.thread_high)
     lay.addWidget(panel.thread_draft)
     panel.lay.addWidget(box)
-    box, lay = _group("Automatic View Update", f)
-    panel.exclude_update = QtWidgets.QCheckBox("Exclude from automatic update", box)
-    panel.exclude_update.setObjectName(prefix + "ExcludeUpdate")
-    lay.addWidget(panel.exclude_update)
-    panel.lay.addWidget(box)
+    _exclude_update_group(panel, f, prefix)
 
 
 def apply_extra(panel, v):
@@ -1848,7 +1866,10 @@ def apply_extra(panel, v):
                              "App::PropertyString"),
                             ("SWDisplayState", panel.display_state.currentText(), "App::PropertyString"),
                             ("SWSeeThrough", panel.see_through.isChecked(), "App::PropertyBool"),
-                            ("SWExcludeUpdate", panel.exclude_update.isChecked(), "App::PropertyBool")):
+                            ("SWExcludeUpdate", panel.exclude_update.isChecked()
+                             if getattr(panel, "exclude_update", None) is not None else None, "App::PropertyBool")):
+        if val is None:
+            continue                    # the box is not shown: the view keeps what it has
         if name not in v.PropertiesList:
             v.addProperty(kind, name, "FreeCAD", "Drawing View option")
         setattr(v, name, val)
@@ -1894,7 +1915,8 @@ def apply_view_groups(panel, v, parent=None):
     put("SWDimensionType", "True" if panel.dim_true.isChecked() else "Projected")
     put("SWCosmeticThreads", "High quality" if panel.thread_high.isChecked() else "Draft quality")
     put("SWSeeThrough", panel.see_through.isChecked(), "App::PropertyBool")
-    put("SWExcludeUpdate", panel.exclude_update.isChecked(), "App::PropertyBool")
+    if getattr(panel, "exclude_update", None) is not None:
+        put("SWExcludeUpdate", panel.exclude_update.isChecked(), "App::PropertyBool")
     put("SWDisplayState", panel.display_state.currentText())
     if getattr(panel, "config", None) is not None:
         put("SWConfiguration", panel.config.currentText().replace(" <Link to parent>", ""))

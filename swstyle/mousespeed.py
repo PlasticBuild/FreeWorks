@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Options > View > View rotation > Mouse speed: how far the view turns for a middle-
+button drag. Fast (SolidWorks' default) is FreeCAD's own turn; Medium and Slow turn the view less for
+the same drag. Pan (Ctrl) and zoom (Shift) drags, and the 3D mouse, are not touched (the 3D mouse
+speed is set from the same row by optionsextras4).
 
-
-
-
-
-
-
+FreeCAD has no setting for this, so while a middle-button drag rotates, each move the 3D view gets is
+brought nearer to where the drag started, by the row's factor.
+"""
 import FreeCAD as App
 
 try:
@@ -65,12 +65,12 @@ def handler(obj, event):
     return True
 
 
-FAST_WHEEL = 3
+FAST_WHEEL = 3          # Shift + wheel: SolidWorks' accelerated zoom, this many wheel steps per step
 
 
 def wheel(obj, event):
-    ""
-
+    """SolidWorks 2021+: Shift + the mouse wheel zooms faster. FreeCAD zooms the same with or without
+    Shift, so the step goes on to the view without Shift and FAST_WHEEL times as big."""
     Qt = QtCore.Qt
     if _state["busy"] or not _is_view(obj):
         return False

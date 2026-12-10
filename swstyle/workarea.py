@@ -1,14 +1,14 @@
-""
+"""A maximized FreeWorks window stops at the Windows taskbar, as SolidWorks does.
 
+FreeWorks draws its own title row, so the main window is frameless (WS_POPUP).
+Windows maximizes a popup window over the whole monitor, so the taskbar covered
+the bottom of the status bar: the pointer readout, "Fully Defined", "Editing
+Sketch1" and the units box were cut in half (hbox05 pictures, 4K at 150 %).
 
-
-
-
-
-
-
-
-
+The fix: whenever the main window turns maximized, it is moved into the
+monitor's work area (the space above or beside the taskbar) and stays
+maximized. Nothing changes on other systems or for a
+window that has its normal frame."""
 
 _FW_SEEN = set()
 

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Model Break View (View > Display > Model Break View): a long part shown shortened,
+with stretches of it taken out and the rest slid together, for looking at both ends at once.
 
-
-
-
-
-
-
-
-
+Model Break View opens a page: Break Direction (the part's longest direction, or X, Y or Z), the
+Gap left between the pieces, and the breaks, each a From and To distance along the direction
+measured from the part's start. OK keeps them as a Model Break View object and shows the part
+broken; it changes the display only, not the part, and the part's sizes, mass properties and
+features stay as they are. One "Model Break View" Undo step. Toggle Model Break View shows the part
+whole again, and again broken. Model Break View with a break already there edits it.
+"""
 
 _FW_SEEN = set()
 

@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Part: another part's bodies brought into this part as a feature.
 
+The feature ("<part name>->" in the tree, as SolidWorks names it) keeps the file it came from.
+On every rebuild it reads that part again, so a change there shows up here, unless Break link
+to original part is on: then the bodies stay as they were last read. Transfer says what comes
+across: Solid bodies, Surface bodies, Custom properties (the other part's Meta values this part
+does not have yet). Locate Part places the bodies: a move along X, Y and Z and a turn about an
+axis. The bodies come in as bodies of their own (Solid Bodies folder), not merged.
 
-
-
-
-
-
-
-
-
-
+A FreeCAD part file (.FCStd) is read with FreeCAD itself in a hidden document; STEP, IGES and
+BREP files are read with OpenCascade.
+"""
 
 _FW_SEEN = set()
 
@@ -82,7 +82,7 @@ DIM_PROPS = ("Length", "Length2", "Radius", "Radius2", "Height", "Width", "Angle
 
 
 def _outline(placement, size):
-    ""
+    """A plane drawn as SolidWorks shows a reference plane: its square outline (edges, no face)."""
     pts = [placement.multVec(V(x, y, 0)) for x, y in ((-size, -size), (size, -size), (size, size), (-size, size))]
     return Part.makePolygon(pts + [pts[0]])
 
@@ -94,8 +94,8 @@ def _triad(placement, size):
 
 
 def _extras(doc):
-    ""
-
+    """The other part's items for SolidWorks' other Transfer choices, as geometry (planes, axes, coordinate
+    systems, sketches, cosmetic threads) and as text (model dimensions, Hole Wizard data, sheet metal)."""
     out = {k: [] for k in ("Planes", "Axes", "CoordinateSystems", "AbsorbedSketches", "UnabsorbedSketches",
                            "CosmeticThreads", "ModelDimensions", "HoleWizardData", "SheetMetalInfo")}
     size = 10.0
@@ -180,7 +180,7 @@ def _insert(obj, base):
     locked = bool(getattr(obj, "FwRefLocked", False))     # asmpkg346: External References' Lock All
     missing = not obj.BreakLink and not locked and not os.path.isfile(path)
     if (obj.BreakLink or missing or locked) and not obj.Cached.isNull():
-
+        # SolidWorks: a broken link keeps the bodies; a parent file not found keeps the last shape ("->?")
         bodies = list(obj.Cached.Solids) + ([] if not obj.SurfaceBodies else
                                            [s for s in obj.Cached.Shells if not _in_solid(s, obj.Cached)])
         bodies += [w for w in obj.Cached.Wires if not any(w.isSame(x) for f in obj.Cached.Faces for x in f.Wires)]
@@ -216,7 +216,7 @@ def _insert(obj, base):
     refs = [m for m in moved if not m.Solids and not m.Shells] if in_body else []
     if in_body:
         # a body feature keeps solids only: the transferred planes, axes, sketches... go on a reference
-
+        # feature next to it (as SolidWorks lists them under the inserted part)
         moved = [m for m in moved if m.Solids or m.Shells]
         _later_refs(obj, Part.makeCompound(refs) if refs else None)
     keep = list(base.Solids) if base is not None and not base.isNull() else []
@@ -232,7 +232,7 @@ def _file_stamp(path):
 
 
 def _stamp(obj, path):
-    ""
+    """The parent file as last read: on open, a changed parent is read again (SolidWorks updates from the file)."""
     if "SourceStamp" not in obj.PropertiesList:
         obj.addProperty("App::PropertyString", "SourceStamp", "Insert Part", "The part file as last read")
         obj.setEditorMode("SourceStamp", 2)
@@ -242,7 +242,7 @@ def _stamp(obj, path):
 
 
 def _mark_missing(obj, missing):
-    ""
+    """SolidWorks' external reference marks: "<part>->" linked, "<part>->?" its file not found."""
     label = obj.Label or ""
     if missing and label.endswith("->"):
         obj.Label = label + "?"
@@ -303,8 +303,8 @@ def _browse(obj):
 
 
 class _Panel(sf.Panel):
-    ""
-
+    """Insert Part: the Open dialog comes up as the page opens (SolidWorks), Browse fills the Part file
+    box, and OK waits for a file."""
 
     def __init__(self, obj):
         super().__init__(obj)
@@ -369,8 +369,8 @@ INSERT_PART = sf.Spec(
 
 
 class _FileWatch:
-    ""
-
+    """SolidWorks: a part made from another (Insert Part, Derive Part, Mirror Part) is out of date once that
+    part is saved again; its feature is marked, so the next rebuild reads the file again."""
 
     def slotFinishSaveDocument(self, doc, filename):
         saved = os.path.normcase(os.path.abspath(filename or doc.FileName or ""))
@@ -397,8 +397,8 @@ class _FileWatch:
 
 
 def _opened(doc):
-    ""
-
+    """SolidWorks, on open: a part made from another is updated from that part's file when it changed while
+    this one was closed; a part file not found is said (the feature keeps its last shape, "->?")."""
     try:
         name = doc.Name
         stale, missing = [], []

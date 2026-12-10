@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Window menu (1000-hour recording b61f0a07): Viewport > Single View, Two View -
+Horizontal, Two View - Vertical, Four View; New Window; Cascade; Tile Horizontally; Tile
+Vertically; Arrange Icons; Close All; then the open windows, numbered, the active one checked.
 
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD's own Windows menu (Next, Previous, Tile, Cascade, Windows...) is hidden while this one
+is in the menu bar. Off with the WindowMenu parameter.
+Two and four views are extra 3D windows of the active document (Std_ViewCreate), tiled in the
+window area as halves or quarters; Four View turns them to Front, Top, Right and Isometric like
+SolidWorks. (FreeCAD's split viewer shows no document, so it is not used.) Single View closes the
+extra windows and goes back to tabs. Tiling and cascading need FreeCAD's document windows as
+separate windows, so they switch the window area out of tabs first. With more than one monitor,
+Tile Horizontally / Vertically spread the windows over all of them (SolidWorks 2026): the main
+window keeps the first share and the rest float on the other monitors (TileAcrossMonitors).
+"""
 
 _FW_SEEN = set()
 
@@ -29,8 +29,7 @@ def _fw_log(site, err):
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
-
-from . import paths
+from . import i18n, paths
 
 PARAM = "WindowMenu"
 NAME = "SWWindowMenu"
@@ -135,6 +134,13 @@ def _layout(area, subs, kind):
 
 def viewport(kind):
     """'single', 'two-h' (one above the other), 'two-v' (side by side) or 'four'."""
+    try:
+        from . import splitports        # sidebyside-050 r4: viewports inside the one window (off by default)
+        done = splitports.viewport(kind)
+        if done is not splitports.FALLBACK:
+            return done
+    except Exception as _fw_err:
+        _fw_log("windowmenu.py:splitports", _fw_err)
     area = mdi()
     if Gui.ActiveDocument is None or area is None:
         return None
@@ -214,17 +220,25 @@ def _shown(area):
 
 def _doc_of_title(title):
     """The document a 3D window's title names ("Draw1 : 1[*]" -> Draw1's document)."""
-    label = title.replace("[*]", "").split(" : ")[0].strip()
-    for doc in App.listDocuments().values():
+    label = title.removesuffix("[*]").strip()
+    head, sep, number = label.rpartition(" : ")
+    if sep and number.isdecimal():
+        label = head
+    docs = App.listDocuments().values()
+    # FreeCAD's MDI view titles double ampersands for Qt's tab mnemonic.
+    for doc in docs:
+        if doc.Label.replace("&", "&&") == label:
+            return doc
+    for doc in docs:
         if doc.Label == label or doc.Name == label:
             return doc
     return None
 
 
 def _drawing_model_windows(area, subs):
-    ""
-
-
+    """tilewin-1127: {3D window: its sheet window} for drawings. A SolidWorks drawing has only its sheet;
+    FreeCAD also opens an empty 3D window for the drawing's document, which Tile and Cascade leave out
+    (it goes behind its sheet) so the documents share the area."""
     out = {}
     sheets = []
     for sub in subs:
@@ -245,6 +259,10 @@ def _drawing_model_windows(area, subs):
                 continue
             pages = [o.Label for o in doc.Objects if o.isDerivedFrom("TechDraw::DrawPage")]
             sheet = [w for w in sheets if w.windowTitle().replace("[*]", "").strip() in pages]
+            if not sheet and pages:
+                # tiledrw050: a sheet window can carry the drawing's name instead of the sheet's (a drawing
+                # saved before its first view): it is still this document's sheet
+                sheet = [w for w in sheets if document_of(w) is doc]
             if sheet:
                 out[sub] = sheet[0]
         except Exception as _fw_err:
@@ -280,8 +298,8 @@ def _overlay_follow():
 
 
 def cascade():
-    ""
-
+    """SolidWorks' Cascade (the Windows one): every window large, each one title bar lower and to the
+    right of the one before, the active window in front. Qt's own cascade leaves them small."""
     # winmenu-1119
     area = mdi()
     if area is None:
@@ -429,15 +447,20 @@ def _chunks(items, k):
 SMALLEST = (160, 120)       # tilewin-1127: a tiled window may get this small
 
 
-def _fits(sub):
-    ""
-
-
+def _fits(sub, cell=None):
+    """FreeCAD's 3D view and sheet ask for at least 400 x 300, so three or four windows tiled on a 1920 x 1080
+    screen ran past their cells and over each other (and the work area scrolled). SolidWorks tiles them to the
+    cell, so the window is let go smaller. tilemany050: with six or more windows a cell can be smaller still
+    (Tile Horizontally gave 100 px rows, the 120 px least made each window run over the next): the least
+    size is then the cell itself."""
     try:
+        cw, ch = SMALLEST
+        if cell is not None:
+            cw, ch = max(1, min(cw, cell.width())), max(1, min(ch, cell.height()))
         w = sub.widget()
         if w is not None:
-            w.setMinimumSize(*SMALLEST)
-        sub.setMinimumSize(*SMALLEST)
+            w.setMinimumSize(*((1, 1) if cell is not None else SMALLEST))
+        sub.setMinimumSize(cw, ch)
     except Exception as _fw_err:
         _fw_log("windowmenu.py:fits", _fw_err)
 
@@ -446,15 +469,15 @@ def _tile_in_area(area, subs, horizontally):
     rect = _room(area)                      # darktitle-1121
     for sub, cell in zip(subs, _cells(rect, len(subs), horizontally)):
         sub.showNormal()
-        _fits(sub)                          # tilewin-1127
+        _fits(sub, cell)                    # tilewin-1127, tilemany050
         sub.setGeometry(cell)
 
 
 def tile(horizontally):
-    ""
-
-
-
+    """Tile Horizontally puts the windows one above the other, full width; Tile Vertically puts
+    them side by side, full height (as SolidWorks). With more than one monitor the windows are
+    spread over all of them like SolidWorks 2026: the first share stays in the main window, the
+    others float on the other monitors, each monitor tiled the same way (TileAcrossMonitors)."""
     area = mdi()
     if area is None:
         return
@@ -511,59 +534,93 @@ def _place(top, cell):
         QtCore.QTimer.singleShot(ms, put)
 
 
+def _bring_up(sub):
+    """winrows050: a window picked in the Window list (or Browse Open Documents) comes to the front; a minimized
+    one is restored first (SolidWorks), else Qt makes it active and nothing shows."""
+    area = mdi()
+    if area is None or sub is None:
+        return
+    try:
+        if sub.isMinimized():
+            # showNormal() left QMdiArea with NO active window when the others were tiled (cloud check)
+            sub.setWindowState(QtCore.Qt.WindowNoState)
+            sub.show()
+        area.setActiveSubWindow(sub)
+        if area.activeSubWindow() is not sub:
+            other = next((s for s in area.subWindowList() if s is not sub and s.isVisible() and not s.isMinimized()), None)
+            if other is not None:
+                area.setActiveSubWindow(other)      # Qt thought it active already: step off it and back
+                area.setActiveSubWindow(sub)
+    except Exception as _fw_err:
+        _fw_log("windowmenu.py:bring-up", _fw_err)
+
+
+ARRANGE_TEXT = "Minimize a window first. Arrange Icons lines up the minimized windows along the bottom."
+
+
 def arrange_icons():
     area = mdi()
     if area is None:
         return
     _as_windows(area)
     x = 0
+    lined = 0
     for sub in area.subWindowList():
         if sub.isMinimized():
             sub.move(x, area.viewport().height() - sub.height())
             x += sub.width()
+            lined += 1
+    if not lined:
+        _tell("Arrange Icons", ARRANGE_TEXT)       # winrows050: NO DEAD CONTROLS, say what it needs
 
 
 def document_of(sub):
     """The App document shown in an MDI sub-window, or None (a start page, a browser)."""
     try:
         w = sub.widget()
-        title = (w.windowTitle() if w is not None else sub.windowTitle()) or ""
+        title = (w.windowTitle() if w is not None else "") or sub.windowTitle()
     except Exception:
         return None
-    head = title.replace("[*]", "").split(" : ")[0].strip()
-    for doc in App.listDocuments().values():
-        if doc.Label == head or doc.Name == head:
-            return doc
-    return None
+    return _doc_of_title(title)
 
 
 def _sheet_name(sub, title):
-    ""
+    """mbar-1126: a drawing sheet window as SW lists it: "Draw1 - Sheet1", " *" when changed."""
     try:
         w = sub.widget()
         if w is None or not any(v.metaObject().className() == "TechDrawGui::QGVPage"
                                 for v in w.findChildren(QtWidgets.QGraphicsView)):
             return None
         import os
-        for doc in App.listDocuments().values():
-            for o in doc.Objects:
-                if o.TypeId == "TechDraw::DrawPage" and o.Label == title:
-                    name = (os.path.basename(doc.FileName) if doc.FileName else doc.Label) + " - " + o.Label
-                    if Gui.getDocument(doc.Name).Modified:
-                        name += " *"
-                    return name
+        hits = [(doc, o) for doc in App.listDocuments().values() for o in doc.Objects
+                if o.TypeId == "TechDraw::DrawPage" and o.Label == title]
+        if not hits:
+            # winlist050: once a new drawing is saved its sheet window carries the drawing's name, not the
+            # sheet's; a drawing with one sheet is still listed as "WDraw.FCStd - Sheet1"
+            doc = _doc_of_title(title)
+            pages = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"] if doc is not None else []
+            if len(pages) == 1:
+                hits = [(doc, pages[0])]
+        for doc, o in hits[:1]:
+            name = (os.path.basename(doc.FileName) if doc.FileName else doc.Label) + " - " + o.Label
+            if Gui.getDocument(doc.Name).Modified:
+                name += " *"
+            return name
     except Exception as _fw_err:
         _fw_log("windowmenu.py:sheet-name", _fw_err)
     return None
 
 
 def window_name(sub, subs=None):
-    ""
-
+    """SolidWorks' name for a document window: the file name with its extension once saved, else the
+    document name; ':2' and on when the document has more than one window; ' *' when changed."""
     title = sub.windowTitle().replace("[*]", "").strip()
+    sheet = _sheet_name(sub, title)
+    if sheet is not None:
+        return sheet        # winlist050: a sheet window is named as a sheet, whatever its title says
     doc = document_of(sub)
     if doc is None:
-        return _sheet_name(sub, title) or title.replace(" : 1", "")      # mbar-1126
+        return title.replace(" : 1", "")      # mbar-1126
     import os
     name = os.path.basename(doc.FileName) if doc.FileName else doc.Label
     subs = subs if subs is not None else _windows()
@@ -579,16 +636,18 @@ def window_name(sub, subs=None):
     return name
 
 
-
+# winhelp-1126: a read-only document (File > Open > Open Read-only, or read-only on disk), as SolidWorks marks it
 READ_ONLY = " [Read-Only]"
 SPAN_TEXT = "Connect a second monitor first. Span Displays stretches the window across all of them."
 LINK_TEXT = "Split the view first (Window > Viewport > Two View or Four View)."
+SHEET_WINDOW_TEXT = ("A drawing sheet opens in one window here. To see it beside a part or assembly, "
+                     "use Window > Tile Horizontally or Tile Vertically.")
 
 
 def read_only_mark(doc):
     try:
         from . import filecmds
-        return READ_ONLY if doc is not None and filecmds.is_read_only(doc) else ""
+        return " " + i18n.tr(READ_ONLY.strip()) if doc is not None and filecmds.is_read_only(doc) else ""
     except Exception as _fw_err:
         _fw_log("windowmenu.py:read-only", _fw_err)
         return ""
@@ -596,6 +655,7 @@ def read_only_mark(doc):
 
 def _live_row(act, title, text):
     """NO DEAD CONTROLS: a row that cannot act yet stays live, its status text and its click say what it needs."""
+    title, text = i18n.tr(title), i18n.tr(text)
     act.setEnabled(True)
     act.setStatusTip(text)
     try:
@@ -627,6 +687,12 @@ def _run(command):
         App.Console.PrintWarning("FreeCAD: %s did not run: %s\n" % (command, error))
 
 
+def _action(menu, source):
+    act = menu.addAction(i18n.tr(source))
+    act.setProperty("swSourceLabel", source)
+    return act
+
+
 def fill(menu):
     for old in menu.findChildren(QtWidgets.QMenu):
         old.deleteLater()           # last time's Viewport submenu
@@ -635,53 +701,61 @@ def fill(menu):
     try:
         from . import uiextras
         span = uiextras.add_span_action(menu)
+        if span is not None:
+            span.setText(i18n.tr("Span Displays"))
+            span.setProperty("swSourceLabel", "Span Displays")
         if span is not None and not span.isEnabled():
             _live_row(span, "Span Displays", SPAN_TEXT)     # winhelp-1126: one monitor: live, says what it needs
         menu.addSeparator()
     except Exception as error:
         App.Console.PrintLog("FreeCAD: Span Displays not added: %s\n" % error)
-    ports = QtWidgets.QMenu("Viewport", menu)    # parented, so Python does not delete it
+    ports = QtWidgets.QMenu(i18n.tr("Viewport"), menu)    # parented, so Python does not delete it
+    ports.menuAction().setProperty("swSourceLabel", "Viewport")
     try:
         from . import swmenus
-        on_sheet = swmenus.drawing_in_front()
+        on_sheet = swmenus.drawing_in_front()       # SolidWorks' drawing Window menu has no Viewport
     except Exception:
         on_sheet = False
     if not on_sheet and has_doc:
         menu.addMenu(ports)
     for text, kind in (("Single View", "single"), ("Two View - Horizontal", "two-h"),
                        ("Two View - Vertical", "two-v"), ("Four View", "four")):
-        act = ports.addAction(text)
+        act = _action(ports, text)
         act.setEnabled(has_doc)
         act.triggered.connect(lambda checked=False, k=kind: viewport(k))
-    act = ports.addAction("Link Views")
+    act = _action(ports, "Link Views")
     act.setCheckable(True)
     act.setChecked(LINK.on)
     if LINK.on or _split_viewers() is not None:     # two or four views to link
         act.triggered.connect(lambda checked=False: LINK.toggle())
     else:
-        _live_row(act, "Link Views", LINK_TEXT)
+        _live_row(act, "Link Views", LINK_TEXT)     # winhelp-1126: SolidWorks lists it with one view too
     if has_doc:
-        act = menu.addAction("New Window")
-        act.triggered.connect(lambda: _run("Std_ViewCreate"))
+        act = _action(menu, "New Window")
+        if on_sheet:
+            # winnew050: FreeCAD shows a drawing's sheet in one window; Std_ViewCreate made an empty 3D window
+            _live_row(act, "New Window", SHEET_WINDOW_TEXT)
+        else:
+            act.triggered.connect(lambda: _run("Std_ViewCreate"))
     subs = _windows()
     for text, slot in (("Cascade", cascade), ("Tile Horizontally", lambda: tile(True)),
                        ("Tile Vertically", lambda: tile(False)), ("Arrange Icons", arrange_icons)):
         if not subs:
             continue
-        act = menu.addAction(text)
+        act = _action(menu, text)
         act.triggered.connect(slot)
     if subs:
-        act = menu.addAction("Close All")
+        act = _action(menu, "Close All")
         act.triggered.connect(_close_all)
     if App.listDocuments():
-        act = menu.addAction("Browse Open Documents...")
+        act = _action(menu, "Browse Open Documents...")
         act.setShortcut(QtGui.QKeySequence("Ctrl+Tab"))      # shown only; the key is the command's (keys.py)
         act.setShortcutContext(QtCore.Qt.WidgetShortcut)
         act.triggered.connect(browse_open_documents)
     try:
-        from . import swmenus
+        from . import swmenus                   # SolidWorks' pictures beside New Window ... Close All (rcmenus pkg192)
         for a in menu.actions():
-            pic = None if a.isSeparator() or not a.icon().isNull() else swmenus._menu_icon(a.text())
+            pic = None if a.isSeparator() or not a.icon().isNull() else swmenus._menu_icon(swmenus._source_label(a))
             if pic is not None:
                 a.setIcon(pic)
     except Exception as _fw_err:
@@ -690,16 +764,26 @@ def fill(menu):
         menu.addSeparator()
         area = mdi()
         current = area.activeSubWindow() if area is not None else None
+        try:
+            # winlist050: a drawing is listed once, as its sheet (SolidWorks); its empty 3D window is left out,
+            # as Tile and Cascade leave it out; picking the drawing while that window is active ticks the sheet
+            behind = _drawing_model_windows(area, subs) if area is not None else {}
+        except Exception as _fw_err:
+            _fw_log("windowmenu.py:list", _fw_err)
+            behind = {}
+        if current in behind:
+            current = behind[current]
+        subs = [s for s in subs if s not in behind]
         for i, sub in enumerate(subs):
             title = window_name(sub, subs)
             act = menu.addAction("&%d %s" % (i + 1, title.replace("&", "&&")))
             act.setCheckable(True)
             act.setChecked(sub is current)
-            act.setStatusTip("Makes this window the active one.")       # pkg231: its status bar line
-            act.triggered.connect(lambda checked=False, s=sub: mdi() and mdi().setActiveSubWindow(s))
+            act.setStatusTip(i18n.tr("Makes this window the active one."))
+            act.triggered.connect(lambda checked=False, s=sub: _bring_up(s))
     try:
         from . import rcaccel
-        rcaccel.decorate_bar(menu)
+        rcaccel.decorate_bar(menu)      # SolidWorks' access letters, as the other menu-bar menus (job 80)
     except Exception as _fw_err:
         App.Console.PrintLog("FreeCAD: Window menu letters: %s\n" % _fw_err)
 
@@ -742,8 +826,8 @@ def _camera_state(cam):
 
 
 class _Link:
-    ""
-
+    """Link Views: turning, zooming or moving one view of a split view does the same in the
+    others, as SolidWorks' linked viewports (the four-view directions keep their own turn)."""
 
     def __init__(self):
         self.timer = None
@@ -806,7 +890,7 @@ class _Link:
         shift = None
         if old is not None and len(self.viewers) > 2:
             # the point viewer i looks at moved: the model moves the same way in the others (on a
-
+            # view looking along that move it does not show), as SolidWorks' linked viewports pan together
             def aim(q, p, f):
                 d = q.multVec(coin.SbVec3f(0, 0, -1))
                 return [p[n] + d[n] * f for n in range(3)]
@@ -868,19 +952,19 @@ def _thumbnail(doc):
 
 
 class BrowseDocuments(QtWidgets.QDialog):
-    ""
-
-
-
+    """SolidWorks' Browse Open Documents (Ctrl+Tab): a picture of every open document with its name.
+    Held Ctrl: Tab steps to the next one (Shift+Tab back) and letting Ctrl go brings the picked one to
+    the front, the next document picked to start with. Opened from the Window menu: a click picks one.
+    Esc leaves everything as it was."""
     # winmenu-1119
 
     def __init__(self, from_key=None):
         super().__init__(Gui.getMainWindow(), QtCore.Qt.Dialog | QtCore.Qt.FramelessWindowHint)
-        self.setWindowTitle("Browse Open Documents")
+        self.setWindowTitle(i18n.tr("Browse Open Documents"))
         self.setObjectName("SWBrowseOpenDocuments")
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 10)
-        head = QtWidgets.QLabel("Browse Open Documents")
+        head = QtWidgets.QLabel(i18n.tr("Browse Open Documents"))
         head.setObjectName("SWBrowseOpenTitle")
         f = head.font()
         f.setBold(True)
@@ -909,7 +993,7 @@ class BrowseDocuments(QtWidgets.QDialog):
             except Exception as _fw_err:
                 _fw_log("windowmenu.py:browse", _fw_err)
             item = QtWidgets.QListWidgetItem(QtGui.QIcon(_thumbnail(doc)), name)
-            item.setToolTip(doc.FileName or "(not saved)")
+            item.setToolTip(doc.FileName or i18n.tr("(not saved)"))
             item.setData(QtCore.Qt.UserRole, doc.Name)
             self.list.addItem(item)
             if App.ActiveDocument is doc:
@@ -959,7 +1043,7 @@ class BrowseDocuments(QtWidgets.QDialog):
 
     def keyReleaseEvent(self, event):
         if event.key() == QtCore.Qt.Key_Control and self.from_key:
-            self.accept()
+            self.accept()               # letting Ctrl go picks the document, as Windows and SolidWorks
             return
         super().keyReleaseEvent(event)
 
@@ -975,10 +1059,17 @@ def show_document(name):
     if gdoc is None:
         return
     area = mdi()
-    for sub in _windows():
+    subs = _windows()
+    try:
+        # winbrowse050: a drawing's empty 3D window comes before its sheet; bring the sheet up instead
+        behind = _drawing_model_windows(area, subs) if area is not None else {}
+        subs = [s for s in subs if s not in behind]
+    except Exception as _fw_err:
+        _fw_log("windowmenu.py:browse-sheet", _fw_err)
+    for sub in subs:
         try:
-            if sub.windowTitle().startswith(App.getDocument(name).Label + " :"):
-                area.setActiveSubWindow(sub)
+            if document_of(sub) is App.getDocument(name):
+                _bring_up(sub)          # winrows050: a minimized one is restored
                 break
         except Exception as _fw_err:
             _fw_log("windowmenu.py:622", _fw_err)
@@ -996,10 +1087,11 @@ def browse_open_documents(from_key=None):
 
 
 class BrowseOpenDocumentsCommand:
-    ""
+    """SolidWorks' Browse Open Documents (Ctrl+Tab), a FreeCAD command so the key can be its."""
 
     def GetResources(self):
-        return {"MenuText": "Browse Open Documents...", "ToolTip": "Picks one of the open documents (Ctrl+Tab)",
+        # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
+        return {"MenuText": i18n.tr("Browse Open Documents..."), "ToolTip": i18n.tr("Picks one of the open documents (Ctrl+Tab)"),
                 "Accel": "Ctrl+Tab", "CmdType": "ForEdit"}
 
     def IsActive(self):
@@ -1049,10 +1141,18 @@ def _hook():
             except Exception as _fw_err:
                 _fw_log("windowmenu.py:spare", _fw_err)
             if menu is None:
-                menu = QtWidgets.QMenu("&Window", bar)
+                menu = QtWidgets.QMenu(native[0].menu().title(), bar)
                 menu.setObjectName(NAME)
                 menu.aboutToShow.connect(lambda m=menu: fill(m))
             bar.insertMenu(native[0], menu)
+        else:
+            menu = mine.menu()
+        title = native[0].menu().title()
+        # Preserve FreeWorks' singular English Window and the host's local mnemonic elsewhere.
+        if Gui.getLocale() == "English":
+            title = "&Window"
+        if menu.title() != title:
+            menu.setTitle(title)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: Window menu not added: %s\n" % error)
 

@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""CAM, Flow Simulation and MBD buttons that need something made first never sit greyed: they offer to make it.
 
+A FreeCAD CAM operation needs a Job, a dress-up or Step Thru Toolpath a toolpath, a Flow Simulation tool a flow
+project (and a mesh, a solver or results), Copy Scheme a second configuration. SolidWorks' CAM, Flow Simulation and
+MBD tools are on as soon as their add-in is: clicking one starts what it needs. Here a button whose FreeCAD command
+cannot act yet stays on; clicked, it first picks what the command acts on (the job, the last operation, the flow
+project's solver, mesh, geometry or result), runs the command when that is enough, and otherwise asks to make the
+missing thing (Create a Job now?, Start a flow project now?, Run the project now?...) and starts it.
 
-
-
-
-
-
-
-
-
-
-
-
+widgets.Binding asks enabled(key, native) beside the command's own state and hands a click to run(key, native)
+first. A Simulation (SIM_) button is handled so on the Flow Simulation tab; on the Simulation tab the result tools
+(Results, New Plot, Deformed Result, Iso Clipping, Plot Tools...) are, as SolidWorks' are before a run: clicked
+with no results they offer to run the study, then do their job on its results. The Simulation tab's other buttons
+follow the study type (simfit hides what the type cannot use)."""
 
 _FW_SEEN = set()
 
@@ -368,7 +368,7 @@ def _no_study():
 
 
 def _sim_study(key, names):
-    ""
+    """extapps76: a Simulation tab button with no study: offers New Study (SolidWorks starts every tool from one)."""
     label = _label(key)
     if _ask(label, "%s needs a study.\n\nStart a new study now?" % label):
         _run_key("SIM_NewStudy")
@@ -407,7 +407,7 @@ def _copy_scheme(key, names):
         t = configmanager.table(doc)
         if t is None or len(t.names()) < 2:
             if _ask(label, "%s needs a second configuration to copy the annotations to.\n\nAdd a configuration now?" % label):
-                configmanager.add_configuration(doc)
+                configmanager.add_configuration(doc)       # SolidWorks' Add Configuration PM
             return True
     except Exception as _fw_err:
         _fw_log("setupoffer.py:copyscheme", _fw_err)

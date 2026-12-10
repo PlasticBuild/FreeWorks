@@ -1,12 +1,12 @@
-""
+"""Double-click on a dimension opens SolidWorks' Modify box (relations packages 12 and 15c) on stock
+FreeCAD, where the C++ EditDatumDialog would otherwise show FreeCAD's "Insert length" dialog.
 
-
-
-
-
-
-
-
+An application event filter watches the 3D view of the edited sketch while no FreeWorks tool runs:
+a double-click (Qt's MouseButtonDblClick, which FreeCAD's sketch takes as its second press) on a
+preselected driving or driven dimension is kept from FreeCAD and opens fwsketch's ModifyBox in a
+"Modify sketch constraints" step, as FreeCAD names it. Its name rule and invalid-value box come
+with it (invalid.py). Other double-clicks pass through unchanged.
+"""
 
 _FW_SEEN = set()
 
@@ -62,14 +62,18 @@ def preselected_dimension(sketch):
         return None
     try:
         index = int(sub[len("Constraint"):]) - 1
-        return index if sketch.Constraints[index].Type in DIMENSIONAL else None
+        if 0 <= index < sketch.ConstraintCount and sketch.Constraints[index].Type in DIMENSIONAL:
+            return index
     except Exception:
         return None
+    return None
 
 
 def edit(sketch, index):
     """The Modify box for dimension index, as one undo step; True when the value was kept."""
     from . import modifybox, trace
+    if modifybox.editor_open() or not 0 <= index < sketch.ConstraintCount:
+        return False
     try:
         from .. import dimensionpm
         if dimensionpm.read_only(sketch, index):
@@ -79,7 +83,7 @@ def edit(sketch, index):
         _fw_log("fwsketch/dimedit.py:78", _fw_err)
     try:
         if not sketch.Constraints[index].Driving:
-
+            # SolidWorks: a driven (grey) dimension shows the size; its value cannot be changed
             modifybox.status("A driven dimension cannot be changed: make it driving to edit it.")
             return False
     except Exception as _fw_err:
@@ -107,7 +111,7 @@ def edit(sketch, index):
 class DimensionEditWatcher(QtCore.QObject):
     def __init__(self):
         super().__init__()
-        self.swallow_release = False
+        self.release_view = None
         self.opened = []                 # (sketch name, index) per box, for tests
         self._app = QtWidgets.QApplication.instance()
         from . import appevents
@@ -135,15 +139,15 @@ class DimensionEditWatcher(QtCore.QObject):
         if not isinstance(event, QtCore.QEvent):
             return False     # a stale wrapper (a QWidgetItem) when a page re-lays its rows
         t = event.type()
-        if t == QtCore.QEvent.MouseButtonRelease and self.swallow_release:
+        if t == QtCore.QEvent.MouseButtonRelease and obj is self.release_view:
             if event.button() == QtCore.Qt.LeftButton:
-                self.swallow_release = False
+                self.release_view = None
                 return True
             return False
         if t != QtCore.QEvent.MouseButtonDblClick or event.button() != QtCore.Qt.LeftButton:
             return False
-        from . import tool
-        if tool.active() is not None:
+        from . import appevents, modifybox, tool
+        if tool.active() is not None or modifybox.editor_open() or self.release_view is not None:
             return False
         gdoc, sketch = edited_sketch()
         if sketch is None:
@@ -156,9 +160,15 @@ class DimensionEditWatcher(QtCore.QObject):
         index = preselected_dimension(sketch)
         if index is None:
             return False
-        self.swallow_release = True
+        self.release_view = obj
         self.opened.append((sketch.Name, index))
-        QtCore.QTimer.singleShot(0, lambda: edit(sketch, index))
+
+        def open_selected():
+            self.release_view = None
+            if appevents.listening(self) and edited_sketch()[1] == sketch:
+                edit(sketch, index)
+
+        QtCore.QTimer.singleShot(0, self, open_selected)
         return True
 
 

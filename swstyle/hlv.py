@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Hidden Lines Removed and Hidden Lines Visible display styles.
 
+SolidWorks draws the model's faces white, its visible edges solid black and, in Hidden Lines
+Visible, its hidden edges as grey dashes. FreeCAD's Hidden line style draws the faces' triangles
+as lines on some graphics drivers (fans of diagonals on a plate with a hole: ChatGPT 2B04), so it
+is not used. Both styles here are FreeCAD's No shading style with a white material override
+ahead of the model (flat white faces, FreeCAD's own edges white too) plus a drawing of every
+edge of the visible parts: solid black where it is in front (depth test "less or equal") and, in
+Hidden Lines Visible, grey and dashed where it lies behind a face (depth test "greater"). The
+drawing follows recomputes and visibility changes, and goes away when another display style is
+chosen. Nothing is added to the document.
 
+Draft Quality HLR/HLV (a toggle, as in SolidWorks' View > Display) draws the hidden edges from a
+coarse version of the curves instead: quicker on big parts, rougher on curved edges. It is kept
+between sessions.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+As in SolidWorks (read 11-20), HLR and HLV do not fill the faces: the viewport background shows
+through them. The faces are drawn with OpenGL's colour writes off, so they only hide what is behind
+them. Assemblies get the same drawing from their components (links), and their Shaded and Wireframe
+styles too: FreeCAD's own draw style does not reach a linked part, so an assembly stayed shaded with
+edges in Wireframe and kept its edges in Shaded. In the Dark themes the drawn edges are light, so
+they stay readable on the dark background.
+"""
 
 _FW_SEEN = set()
 
@@ -43,7 +43,7 @@ HIDDEN_LINE = 3         # Std_DrawStyle: 0 As is, 1 Points, 2 Wireframe, 3 Hidde
 NO_SHADING = 4          # the style both HLR and HLV sit on
 DASH = 0x0F0F
 PHANTOM = 0xFF33        # tangent edges As phantom: a long dash and two short ones (displayextras)
-FLAT_LINES = 6
+FLAT_LINES = 6          # Std_DrawStyle Flat lines = SolidWorks' Shaded With Edges
 SHADED = 5              # Std_DrawStyle Shaded: drawn here as Flat lines with the edges unseen ("shd")
 
 
@@ -247,9 +247,9 @@ def _shown_part(doc, shape, gone=None):
 
 
 def _seams(shape):
-    ""
-
-
+    """Indices of the shape's seam edges when SolidWorks' no-seam look is on (displayextras): Hidden Lines
+    Removed and Visible drew the line where a cylinder closes on itself, which SolidWorks never shows and
+    Shaded With Edges here already leaves out (vd115, 11-20)."""
     try:
         from . import displayextras
         if not displayextras.seams_hidden():
@@ -290,9 +290,9 @@ def _smooth(shape):
 
 
 def polylines(shapes, deflection=0.05, phantom=None):
-    ""
-
-
+    """Point lists for every edge of the shapes (seams left out, as SolidWorks). phantom: a list, and the
+    tangent edge display is followed as in SolidWorks' HLR/HLV: with As phantom the tangent edges go in it,
+    with Removed they are left out (they were all drawn solid whatever the option said)."""
     lines = []
     mode = _tangent() if phantom is not None else "Visible"
     for shape in shapes:
@@ -394,7 +394,7 @@ class _HiddenEdges:
         self.hl_timer.setSingleShot(True)
         self.hl_timer.setInterval(0)
         self.hl_timer.timeout.connect(self.highlight)
-        self.modes = {}
+        self.modes = {}         # document name -> its display style here: each window keeps its own, as SolidWorks
 
     def set(self, on):
         """on: True = Hidden Lines Visible, "hlr" = Hidden Lines Removed, False/None = off."""
@@ -451,15 +451,20 @@ class _HiddenEdges:
                 caps.unref()
             except Exception as _fw_err:
                 _fw_log("hlv.py:section-unwrap", _fw_err)
+            finally:
+                try:
+                    wrap[0].unref()         # the sroot.ref() taken in draw()
+                except Exception as _fw_err:
+                    _fw_log("hlv.py:section-unwrap-unref", _fw_err)
         self._unhush()
         self.node = self.prefix = self.prefix_parent = self.view = self.scene = self.hl = None
         self.doc_name = None
 
     def _hush(self, doc):
-        ""
-
-
-
+        """Shaded: on each shown solid, its edge lines and vertex dots are drawn invisible; both stay
+        pickable, so the pointer still lights them (SolidWorks). Invisible lines cost nothing to draw: a
+        line pattern of 0 still drew every edge and made Shaded slower than Shaded With Edges, 236 ms a
+        frame against 141 on a 300-part assembly (vd117, 11-21)."""
         from pivy import coin
         self.hushed = getattr(self, "hushed", [])
         self.link_hush = getattr(self, "link_hush", [])
@@ -485,6 +490,7 @@ class _HiddenEdges:
                         field.setIgnored(True)
                     quiet.setOverride(True)
                     root.insertChild(quiet, 0)
+                    root.ref()          # kept alive until _unhush: a closed or rebuilt scene freed it under us
                     self.link_hush.append((root, quiet))
                     continue
                 if obj.TypeId in ("PartDesign::Body", "App::Part") or not obj.isDerivedFrom("Part::Feature"):
@@ -518,6 +524,7 @@ class _HiddenEdges:
                     seen.add(ident)
                     f = node.style
                     if f.getValue() != coin.SoDrawStyle.INVISIBLE:
+                        node.ref()      # kept alive until _unhush (Section View / a closed document freed it: crash)
                         self.hushed.append((node, "style", f.getValue(), coin.SoDrawStyle.INVISIBLE))
                         f.setValue(coin.SoDrawStyle.INVISIBLE)
 
@@ -529,6 +536,11 @@ class _HiddenEdges:
                     root.removeChild(i)
             except Exception as _fw_err:
                 _fw_log("hlv.py:unhushlink", _fw_err)
+            finally:
+                try:
+                    root.unref()        # the ref() taken in _hush
+                except Exception as _fw_err:
+                    _fw_log("hlv.py:unhushlink-unref", _fw_err)
         self.link_hush = []
         for node, field, old, value in getattr(self, "hushed", []):
             try:
@@ -537,6 +549,11 @@ class _HiddenEdges:
                     f.setValue(old)
             except Exception as _fw_err:
                 _fw_log("hlv.py:unhush", _fw_err)
+            finally:
+                try:
+                    node.unref()        # the ref() taken in _hush_nodes
+                except Exception as _fw_err:
+                    _fw_log("hlv.py:unhush-unref", _fw_err)
         self.hushed = []
 
     def _alive(self):
@@ -655,6 +672,7 @@ class _HiddenEdges:
                     cwrap.addChild(caps)
                     cwrap.addChild(_mask_callback(True))
                     sroot.replaceChild(k, cwrap)
+                    sroot.ref()                     # held too: closing Section View can free its root first
                     self.sec_wrap = (sroot, cwrap, caps)
         # after the model: the edges, black where in front, grey dashed where behind (HLV)
         root = coin.SoSeparator()
@@ -784,7 +802,7 @@ class _HiddenEdges:
             self.set("swe")
             return
         if index == SHADED and App.GuiUp and _shaded_edge_pick():
-
+            # SolidWorks' Shaded draws no edges, yet an edge under the pointer lights up and can be
             # picked: FreeCAD's Shaded leaves the edges out of the scene, so the view goes to Flat lines
             # with the edge lines drawing no pixels (pickable, unseen) and the highlight drawn here
             QtCore.QTimer.singleShot(0, self._to_shaded)
@@ -822,8 +840,8 @@ class _HiddenEdges:
 
 
 def edge_width():
-    ""
-
+    """The model's edge line width (View DefaultShapeLineWidth, FreeCAD's 2): SolidWorks draws the edges
+    alike in Shaded With Edges, Wireframe, HLR and HLV, and 1 px was a hairline on a 175 % screen."""
     try:
         return max(1, App.ParamGet("User parameter:BaseApp/Preferences/View").GetInt("DefaultShapeLineWidth", 2))
     except Exception:
@@ -918,7 +936,7 @@ def _white_prefix(mode):
         nodepth.write = False
         nodepth.setOverride(True)
         prefix.addChild(nodepth)
-
+    # SolidWorks shows the background through the faces: they keep their depth, not their colour
     prefix.addChild(_mask_callback(False))
     return prefix
 
@@ -960,12 +978,12 @@ def _section_shapes(doc, sec):
 
 
 def _shaded_edge_pick():
-    ""
+    """Shaded keeps the edges pickable and lit under the pointer, as SolidWorks (FreeWorks/View ShadedEdgePick)."""
     return App.ParamGet(PARAMS).GetBool("ShadedEdgePick", True)
 
 
 def shaded():
-    ""
+    """The view is in SolidWorks' Shaded (Flat lines underneath, edges unseen)."""
     return HIDDEN.mode == "shd"
 
 
@@ -983,9 +1001,9 @@ def hlr_active():
     return HIDDEN.mode == "hlr"
 
 
-
+# compcolour-1126: View > Display > Use Component Color In HLR/HLV (SolidWorks, assemblies): in Hidden Lines Removed and
 # Visible each component's edges are drawn in the component's colour (its own appearance, else its part's), the hidden
-
+# ones (HLV) in a paler shade of it. Kept between sessions (Mod/FreeWorks/View ComponentColorHLR).
 COMP_KEY = "ComponentColorHLR"
 
 

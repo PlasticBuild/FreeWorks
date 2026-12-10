@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Options > System Options > Sketch > Prompt to close sketch (fix57).
 
-
-
-
-
-
+SolidWorks: a Boss or Cut started on a sketch whose profile is open asks whether to close it;
+Yes adds the line that joins the two open ends (with Coincident at both), No goes on with the
+sketch as it is (a thin feature). Off, no question is asked. Only a sketch with one open chain
+(exactly two free ends) is asked about, as in SolidWorks.
+"""
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -17,14 +17,14 @@ FEATURES = ("PartDesign_Pad", "PartDesign_Pocket", "PartDesign_Revolution", "Par
 TITLE = "Close sketch"
 TEXT = ("The sketch is currently open. A non-closed sketch can be used to create a thin feature.\n\n"
         "Would you like the sketch automatically closed?")
-
+# SolidWorks words it its own way for a revolve (advanced engine block video, 6:02)
 REVOLVE_TEXT = ("The sketch is currently open. A non-thin revolution feature requires a closed sketch.\n\n"
                 "Would you like the sketch to be automatically closed?")
 REVOLVES = ("PartDesign_Revolution", "PartDesign_Groove")
 
 
 def text_for(native):
-    ""
+    """The question SolidWorks asks before feature native."""
     return REVOLVE_TEXT if native in REVOLVES else TEXT
 
 
@@ -43,8 +43,8 @@ def _ends(sketch):
 
 
 def _on_other_curve(sketch, geo, p):
-    ""
-
+    """The end p of geo lies on another (non-construction) curve of the sketch: SolidWorks counts
+    the region it bounds as closed (a line ending on a circle, Selected Contours), so it is no free end."""
     try:
         import Part
         v = Part.Vertex(App.Vector(p[0], p[1], 0))

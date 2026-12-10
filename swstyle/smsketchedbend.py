@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sketched Bend on the SheetMetal add-on's fold (SheetMetalFoldCmd.SMFoldWall).
 
-
-
-
-
-
-
+The bend line is a sketch on a face of the sheet. Started with that sketch picked (or open), the
+Sketched Bend PropertyManager asks for the Fixed face; with nothing picked it first asks for a face
+to sketch the bend line on and opens the PropertyManager when that sketch closes, as SolidWorks
+does. Groups: Bend Parameters (Fixed face, the four bend positions, Reverse direction, Bend angle,
+Use default radius / Bend radius) and Custom Bend Allowance.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -34,7 +34,7 @@ from .smedgeflange import _radio, _root, error_label
 COMMAND = "SWStyle_SMSketchedBend"
 TITLE = "Sketched Bend"
 LABEL = "Sketched Bend"
-
+# SolidWorks bend position -> SheetMetal's bend line Position
 POSITIONS = (("Bend Centerline", "middle"), ("Material Inside", "backward"), ("Material Outside", "forward"),
              ("Bend Outside", "intersection of planes"))
 PICK_MESSAGE = "Select a face of the sheet on which to sketch the bend line, or an existing sketch."
@@ -141,7 +141,7 @@ class Panel:
         self.face.setMaximumHeight(40)
         self.face.setToolTip("Fixed face: the side of the sheet that stays where it is")
         pmboxes.mark(self.face, True)
-
+        # Delete / Clear Selections: the fixed face goes, the box waits pink for the next one (SolidWorks)
         pmboxes.bind(self.face, remove=lambda row: self._drop_face(), clear=self._drop_face)
         f.addRow(QtWidgets.QLabel("Fixed face"))
         f.addRow(self.face)
@@ -251,7 +251,7 @@ class Panel:
         self._report()
 
     def _fix_side(self, at):
-        ""
+        """The side of the bend line where the Fixed face was picked stays put (SolidWorks)."""
         if at is None or self.obj is None:
             return
         import Part
@@ -394,10 +394,10 @@ class _BendLine:
 
 
 def reach_across(sketch, face, overhang=1.0):
-    ""
-
-
-
+    """The sketch's edges with each straight line lengthened to cross the face's bounding box (by overhang
+    past it). SolidWorks bends along the line's whole extension across the face: a bend line need not run
+    edge to edge. The engine needs it to overhang the face, so a part made wider than its bend line (pkg123
+    enclosure: BaseWidth 200 -> 250) failed with "list index out of range"."""
     import Part
     bb = face.BoundBox
     corners = [App.Vector(x, y, z) for x in (bb.XMin, bb.XMax) for y in (bb.YMin, bb.YMax) for z in (bb.ZMin, bb.ZMax)]

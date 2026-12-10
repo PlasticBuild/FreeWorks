@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Radiate Surface PropertyManager on parttools' RadiateSurface feature:
 
-
-
-
-
+Radiate Parameters: Radiate direction reference (a plane or planar face the surface runs parallel
+to), Reverse direction, Edges to radiate, Propagate to tangent faces (the tangent edge chain is
+taken along), Radiate distance. The surface shows as it will be made; Cancel takes it away.
+"""
 
 _FW_SEEN = set()
 
@@ -120,7 +120,7 @@ class RadiatePanel:
         lay.addWidget(self.note)
         for lst, key in ((self.ref, "ref"), (self.edges, "edges")):
             lst.installEventFilter(self._focus(key))
-
+        # look-audit surflook-1120: SolidWorks' pick boxes (colour strip, light blue while active, Delete and
         # Clear Selections) through pmboxes, as every other page
         try:
             from . import pmboxes

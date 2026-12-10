@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Suppress, Unsuppress and Unsuppress with Dependents.
 
+FreeCAD 1.1 gives every PartDesign feature a Suppressed property (the feature passes its base
+shape through) but no command for it. These three commands work the SolidWorks way:
 
+- Suppress: the selected features and every feature that depends on them (its children) are
+  turned off.
+- Unsuppress: the selected features come back, with the parents they need; children stay off.
+- Unsuppress with Dependents: the selected features come back with all their children.
 
+"Depends on" is SolidWorks' parent/child relation: a feature is a child when it uses the other
+feature's sketch or geometry (Profile, the edges of a Fillet, a sketch on one of its faces...),
+not merely because it comes later in the tree (FreeCAD's BaseFeature chain).
 
+A picked edge or face belongs to the feature that MADE it, as in SolidWorks. FreeCAD links a
+fillet's edges, or a sketch's face, to whatever feature was the last one when it was picked (the
+corner edges of the first extrude, picked after a cut, are linked to the cut). owner() walks back
+down the tree to the earliest feature that has that edge or face: suppressing the cut then leaves
+the corner fillet, and the sketches on the first extrude's faces, as they are.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The commands are on the Features tab (catalog) and on the tree's right-click menu.
+"""
 
 _FW_SEEN = set()
 
@@ -362,7 +362,7 @@ def _children(obj, users=None):
 
 
 def dependents(obj):
-    ""
+    """Every feature below obj in SolidWorks' parent/child sense (sketches included on the way)."""
     try:
         users = _users(obj.Document)
         seen, stack, out = set(), list(_children(obj, users)), []
@@ -533,10 +533,10 @@ def _write(obj, prop, base, subs):
 
 
 def _repair(saved):
-    ""
-
-
-
+    """FreeCAD can lose or swap a pick's edge or face name when a feature under it is suppressed
+    or brought back; SolidWorks keeps the pick. Pick the same edges and faces again by their
+    geometry where the name now is another one. Nothing is done to a feature that is off, or to a
+    pick that is not in the model now (the feature that made it is suppressed)."""
     fixed = []
     for obj, prop, base, sigs in saved:
         try:
@@ -587,7 +587,7 @@ def _set(objs, value, title):
         finally:
             doc.commitTransaction()
     if table_driven:
-
+        # the configuration table drives these: SolidWorks' default, This configuration
         from . import configs
         for obj in table_driven:
             configs.set_suppressed(obj, value, "this")
@@ -622,10 +622,10 @@ def _face_makers(sketch):
 
 
 def _sketches_follow(doc):
-    ""
-
-
-
+    """SolidWorks suppresses a sketch with the feature it sits on: a sketch attached to a face of a
+    suppressed feature stays where it is (attachment paused, hidden) instead of failing to find the
+    face, and goes back on the face when the feature comes back. The feature it sits on is the one
+    that made the face, not a later one the face only passes through."""
     for sk in doc.Objects:
         if sk.TypeId != "Sketcher::SketchObject":
             continue
@@ -839,10 +839,10 @@ def _page_open():
 
 
 def show_built(name):
-    ""
-
-
-
+    """SolidWorks: a suppressed last feature is not what the model shows; the model shows the features before it
+    (so a pick of the suppressed feature in the tree lights nothing, and the faces seen belong to the features that
+    built them). FreeCAD's body shows its Tip even when the Tip is suppressed: the last built feature before it is
+    shown instead, and the Tip again once it is unsuppressed."""
     doc = App.listDocuments().get(name)
     if doc is None or not App.GuiUp:
         return

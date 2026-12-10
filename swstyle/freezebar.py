@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Freeze bar: the model logic, for the FeatureManager tree to draw.
 
+With Options > General > Enable Freeze bar on, SolidWorks puts a yellow bar at the top of the
+FeatureManager tree. Dragged down, every feature above it is frozen: it is not rebuilt, its
+geometry stays as it is, and the feature cannot be edited. Dragged back up, the features under
+it rebuild again.
 
-
-
-
-
-
-
-
-
-
-
+FreeCAD has the same thing per object (Std_ToggleFreeze, "Freezed" in its status): a frozen
+object is skipped by recompute and keeps its shape. Here the bar sits under the last frozen
+feature of a body. freeze_to(feature) freezes the body's features from the first one down to
+that one and thaws the ones after it; freeze_to(None) thaws all of them (the bar at the top).
+Mod/FreeWorks FreezeBar (default off, as in SolidWorks) is the Options setting.
+"""
 
 _FW_SEEN = set()
 
@@ -57,9 +57,9 @@ def frozen(obj):
 
 
 def thaw_for_save(doc):
-    ""
-
-
+    """FreeCAD 1.1 saves no document with a frozen object (SolidWorks saves with the Freeze bar): the
+    frozen objects are thawed (the last one first, as the toggle thaws an object's users too) and their
+    names returned, for refreeze_after_save."""
     if Gui is None:
         return []
     held = [o for o in doc.Objects if frozen(o)]
@@ -138,7 +138,7 @@ def freeze_to(feature, body=None):
     try:
         from . import editguard
         if feature is not None and editguard.rolled_back(feature):
-            return False
+            return False        # SolidWorks: the Freeze bar does not go under the rollback bar
     except Exception as _fw_err:
         _fw_log("freezebar.py:105", _fw_err)
     cut = items.index(feature) + 1 if feature is not None else 0
@@ -168,5 +168,5 @@ def unfreeze_all(doc=None):
 
 
 def can_edit(obj):
-    ""
+    """SolidWorks does not edit a frozen feature."""
     return not frozen(obj)

@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' spline tangent handles on stock FreeCAD.
 
+While a spline is picked in the sketch (or right after the Spline tool made it), every spline
+point shows a handle: a line through the point along the spline's tangent, as long as the
+tangent's weight, with a diamond at each end. Dragging a diamond turns the tangent (radial
+direction) and stretches or shortens it (weighting); the release writes it into the spline as one
+"Spline handle" undo step (splineedit.set_tangent), the preview follows the pointer meanwhile.
+FreeCAD's own drag of a spline point stays as it is.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+    show(gdoc, sketch, geo) / hide() / current()  -> Handles or None
+    start()   the watcher that follows the sketch selection (commands.register calls it)
+A handle once set is drawn solid blue and stays as set when other points are dragged (driven,
+splineedit holds it); one nobody set yet is thin grey. Open and closed splines alike. As in SolidWorks a
+dragged diamond changes its own side's weight only (Tangent Weighting 1 behind the point, 2 ahead)
+and turns both sides; Alt held at the press changes both weights alike (symmetric);
+with Maintain Internal Continuity on (the default) the handles nobody set follow, smooth in curvature."""
 
 _FW_SEEN = set()
 
@@ -308,11 +308,11 @@ class Handles(QtCore.QObject, ViewMath):
         _, w1, w2 = sides[i]
         end = not self.data["closed"] and i in (0, len(sides) - 1)
         if self.drag_alt or end:
-
+            # SolidWorks' Alt-drag: symmetric, both sides take the weight (an open spline's end
             # has one side only, whichever diamond is dragged)
             w1 = w2 = w
         else:
-
+            # SolidWorks' drag: this side's weight only, the other side keeps its own
             w1, w2 = (w1, w) if side > 0 else (w, w2)
         self.drag_sides = (a, w1, w2)
         sides[i] = [a, w1, w2]

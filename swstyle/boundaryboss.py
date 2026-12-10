@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Boundary Boss/Base and Boundary Cut: a solid through closed profiles (Direction 1),
+optionally steered by guide curves (Direction 2), added to the part or cut from it.
 
-
-
-
-
-
-
-
+They share Boundary Surface's PropertyManager (two ordered curve lists with Move Up/Down) and its
+surfaces. With profiles only, the solid is a loft through them, exact. With guide curves, each
+profile is cut where the guides cross it; between two neighbouring guides the profiles' pieces and
+the two guides form a curve net, and its Gordon surface is one side of the solid. The end profiles
+close the solid with flat faces.
+"""
 
 _FW_SEEN = set()
 
@@ -233,7 +233,7 @@ def end_caps(tool, first):
 
 
 def thin(tool, first, obj):
-    ""
+    """SolidWorks' Thin Feature: the solid hollowed to a wall, its end faces left open."""
     t = float(obj.ThinThickness)
     if t <= 0:
         raise RuntimeError("Thin Feature needs a thickness")
@@ -340,8 +340,8 @@ class Panel(bs.Panel):
         self._show()
 
     def _extra_boxes(self, obj):
-        ""
-
+        """SolidWorks' Options and Preview rows a solid boundary adds (Merge result on a boss; the
+        Feature Scope of a cut in a multibody part), and the Thin Feature group."""
         from . import multibody
         ensure_thin(obj)
         options = self.form[2]
@@ -403,8 +403,8 @@ class Panel(bs.Panel):
         self.form.insert(3, page)           # after Options and Preview, before Curvature Display
 
     def _thin_rows(self):
-        ""
-
+        """SolidWorks shows the Thin Feature settings only while it is ticked (greyed fields would be
+        dead controls): Reverse Direction for a one-sided wall, the second thickness for Two-Direction."""
         on = self.thin.isChecked()
         kind = self.thin_type.currentText()
         self.thin_type.setVisible(on)
@@ -439,7 +439,7 @@ class Panel(bs.Panel):
                               "guide curves for Direction 2 are optional.")
 
     def _picked(self, name, sub):
-
+        # a click on a profile sketch's edge picks the whole profile, as SolidWorks does
         if self.active == "Direction1":
             doc = self.obj.Document
             holder = doc.getObject(name)

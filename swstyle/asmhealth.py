@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Assembly problems the SolidWorks way.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Missing files on open: a component whose part file is not found (after the External References
+  search folders) gets SolidWorks' File Not Found box, one component at a time: Browse... (pick
+  the file; the other missing files in that folder are found too), Suppress this component, Skip
+  this component, and "Apply to all missing files". Skipped components keep their row with the
+  red error mark and are listed in What's Wrong ("The file ... could not be found").
+- Circular references: an assembly cannot be inserted into itself or into an assembly it is
+  part of; Insert Components says so and inserts nothing. A loop found in files on open is listed
+  in What's Wrong.
+- Mate errors and warnings: over defining mates get the red error mark on their icon, mates with
+  a missing face the yellow warning (red with Messages > Treat missing mate references as errors);
+  the Mates folder and the assembly's top row carry the mark of the worst one. While any mate is
+  in error the Mates folder starts with a "Mate Errors" folder holding those mates. What's Wrong
+  lists them, and its xpert button becomes MateXpert. Right-click on the Mates folder or on a
+  mate in error offers MateXpert...
+- Tree Display > View Mates and Dependencies (assemblies): each component lists its mates in a
+  Mates folder under it; View Features goes back.
+- Rename Part / Rename Assembly on a component's right-click: the row's name edited in place;
+  with Options > FeatureManager > Allow component files to be renamed the file follows when the
+  assembly saves (asmfmoptions; the old file stays on disk, nothing is deleted)."""
 
 _FW_SEEN = set()
 
@@ -185,13 +185,13 @@ def relink(link, path, objname=None):
 
 
 class MissingFileDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' File Not Found box for each missing component in turn."""
 
     def __init__(self, doc, todo, parent=None):
         super().__init__(parent or Gui.getMainWindow())
         self.setObjectName("FW_MissingFile")
         self.setWindowTitle("File Not Found")
-        self.setWindowModality(Qt.ApplicationModal)
+        self.setWindowModality(Qt.ApplicationModal)     # pkg322: SolidWorks' box waits for an answer
         self.doc_name = doc.Name
         self.todo = list(todo)          # [(component name, file name, object name)]
         self.results = []               # [(component name, "found" / "suppressed" / "skipped")] (not "done": that is QDialog.done, which Esc and the close box call)
@@ -455,7 +455,7 @@ def _patch_whatswrong():
         try:
             mine = assembly_errors(doc)
             missing_objs = [o for o, t in mine if t.startswith('The file "')]
-
+            # SolidWorks' words for a missing file, not FreeCAD's "Link not restored. Linked object: ..."
             out = [r for r in out if r[0] not in missing_objs]
             out = out + [r for r in mine if r[0] not in [o for o, _t in out]]
         except Exception as error:
@@ -708,7 +708,7 @@ def _patch_menus():
         try:
             k = asmmenu.kind(target)
             if k == "matesfolder" and _has_errors(target.Document):
-
+                # SolidWorks' Mates folder menu (2024 read) has no MateXpert while every mate is
                 # fine; it is offered once a mate is in error
                 items = list(items)
                 items.insert(1, ("MateXpert", "MateXpert...", lambda: run_matexpert(target.Document), True))

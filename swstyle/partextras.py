@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The part right-click items FreeCAD has nothing for (partmenu shows them), built here:
 
-
-
-
-
-
-
+Configure Feature (SolidWorks' Modify Configurations: the feature's values per configuration, in
+the part's configuration table), Go To Feature (in Tree), Face / Edge / Body Properties..., Select
+Connected Faces, Select Tangency on a face, Contour Select Tool on the model, Previous Selection,
+FeatureWorks > (Recognize Features..., Options...), Body Hide, and the sheet metal items:
+Toggle flat display, Insert bend notes, Reorder Bends.
+"""
 
 _FW_SEEN = set()
 
@@ -31,7 +31,7 @@ T_EDGE_PROPERTIES = "Edge Properties..."
 T_BODY_PROPERTIES = "Body Properties..."
 T_SELECT_CONNECTED = "Select Connected Faces"
 T_PREVIOUS = "Previous Selection"
-T_FEATUREWORKS = "Feature Recognition..."
+T_FEATUREWORKS = "Feature Recognition..."          # SolidWorks' add-in name is theirs (alpha AE6)
 T_RECOGNIZE = "Recognize Features..."
 T_FW_OPTIONS = "Options..."
 T_TOGGLE_FLAT = "Toggle flat display"
@@ -153,8 +153,8 @@ def _edge_dir(e, v):
 
 
 def tangent_edges(item, first=False):
-    ""
-
+    """SolidWorks' Select Tangency on an edge: the edges that run on smoothly (tangent) from the picked
+    one through shared vertices, the picked one first. first: stop at the first such edge."""
     import Part
     doc, name, sub = item[:3]
     top = _top_shape(doc, name, sub)
@@ -205,8 +205,8 @@ def select_face_tangency(item):
 
 
 def select_connected_faces(item):
-    ""
-
+    """SolidWorks' Select Connected Faces: every face joined to the picked one through shared
+    edges (the face set of its shell)."""
     import Part
     doc, name, sub = item[:3]
     top = _top_shape(doc, name, sub)
@@ -390,8 +390,8 @@ def _area(x):
 
 
 class EntityProperties(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Entity Property box (Face / Edge Properties...): the name, which can be
+    changed, and what the entity is."""
 
     def __init__(self, item, kind, parent=None):
         super().__init__(parent or _mw())
@@ -482,7 +482,7 @@ def hide_body(feature):
 
 
 def delete_body(item):
-    ""
+    """Body Delete...: SolidWorks' Delete/Keep Body with the body picked."""
     try:
         if "SWStyle_DeleteKeepBody" in Gui.listCommands():
             Gui.runCommand("SWStyle_DeleteKeepBody", 0)
@@ -525,9 +525,9 @@ def _alias(feature, prop):
 
 
 class ConfigureFeature(QtWidgets.QDialog):
-    ""
-
-
+    """SolidWorks' Modify Configurations box: a row per configuration, a column for Suppress and
+    for each of the feature's values. OK writes them in the configuration table (one is made
+    when the part has none) and ties the feature's values to it."""
 
     def __init__(self, feature, parent=None):
         super().__init__(parent or _mw())
@@ -566,7 +566,7 @@ class ConfigureFeature(QtWidgets.QDialog):
         self.resize(420, 200)
 
     def _new_row(self):
-        ""
+        """SolidWorks' last row: double-click <Creates a new configuration.> and type a name."""
         r = self.grid.rowCount()
         self.grid.insertRow(r)
         self.grid.setVerticalHeaderItem(r, QtWidgets.QTableWidgetItem(NEW_ROW))
@@ -715,7 +715,7 @@ def recognize_features(feature):
 
 
 class FeatureWorksOptions(QtWidgets.QDialog):
-    ""
+    """FeatureWorks' Options: how features are recognized (kept in Mod/FreeWorks)."""
 
     def __init__(self, parent=None):
         super().__init__(parent or _mw())
@@ -966,10 +966,10 @@ def _auto_update(box):
 
 
 def cutlist_items(target, items):
-    ""
-
-
-
+    """SolidWorks' Cut list folder and Cut-List-Item rows: Update, Update Automatically (folder),
+    Cut List Properties..., Hide/Show Bodies, Isolate, Insert into New Part..., then the tree's own
+    Comment, Save Selection, Go To..., Hide/Show Tree Items..., Collapse Items. Feature items
+    (Configure Feature, Delete..., Feature Properties...) are dropped: a cut list is not a feature."""
     from . import wecutlist
     kind = cutlist_kind(target)
     doc = target.Document
@@ -992,7 +992,7 @@ def cutlist_items(target, items):
                          lambda: featurerc.insert_into_new_part(bodies[0]), True))
         except Exception as _fw_err:
             _fw_log("partextras.py:993", _fw_err)
-
+    # SolidWorks' cut list items the FreeCAD tree menu (wecutlist.context_menu) already had: kept here too
     try:
         box = wecutlist.folder(doc)
         if kind == "folder" and box is not None:
@@ -1019,8 +1019,8 @@ def cutlist_items(target, items):
 
 
 def _flat_pattern_items(target, items):
-    ""
-
+    """SolidWorks' Flat-Pattern row: Flatten (Unflatten while flat) first, Export to DXF / DWG after Edit
+    Feature's group; the rest is the feature menu."""
     from . import smflatten
     flat = bool(getattr(target, "SWFlattened", False))
     body = getattr(target, "Body", None)
@@ -1055,9 +1055,9 @@ def _folder_bodies(group):
 
 
 def _mold_items(target, items):
-    ""
-
-
+    """SolidWorks' surface body folders (Surface Bodies, Cavity/Core/Parting Surface Bodies): Hide/Show
+    Bodies, Isolate, Insert into New Part..., then Comment, Go To..., Hide/Show Tree Items..., Collapse Items.
+    No Delete: SolidWorks keeps the folders."""
     bodies = _folder_bodies(target)
     shown = any(getattr(b, "ViewObject", None) is not None and b.ViewObject.Visibility for b in bodies)
     head = [i for i in items if i and i[0] is None][:1] or [(None, target.Label, None, False)]
@@ -1083,9 +1083,9 @@ def sm_cutlist_kind(target):
 
 
 def sm_cutlist_items(target, items):
-    ""
-
-
+    """SolidWorks' sheet metal Cut list folder and Cut-List-Item rows: Update (folder), Cut List Properties...,
+    Hide/Show Bodies, Isolate, Insert into New Part... (item), then the tree's own Comment, Save Selection,
+    Go To..., Hide/Show Tree Items..., Collapse Items. The feature items are dropped: a cut list is not a feature."""
     from . import smcutlist
     kind = sm_cutlist_kind(target)
     doc = target.Document
@@ -1116,8 +1116,8 @@ def sm_cutlist_items(target, items):
 
 
 def tree_extras(target, items):
-    ""
-
+    """Entries SolidWorks has on a tree row that the FeatureManager menu doesn't build itself: a derived sketch's
+    Underive, right after Edit Sketch; the weldment cut list rows' own items."""
     if cutlist_kind(target):
         return cutlist_items(target, items)
     if sm_cutlist_kind(target):

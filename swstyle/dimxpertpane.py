@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' DimXpertManager: the left pane's fourth tab, on the MBD Dimensions tab's 3D
+annotations (mbd.py).
 
+Its tool row: Auto Dimension Scheme, Location Dimension, Size Dimension, Datum, Geometric Tolerance,
+Show Tolerance Status, TolAnalyst Study (the stack-up) and Delete All. Under it the part:
 
+    Part1 (Default)
+        Datum A
+        Size Dimension1   ⌀8.00 ±0.10
+        ...
 
-
-
-
-
-
-
-
-
-
-
-
-
+The annotations sit under the DimXpert feature they are on, as SolidWorks lists them: Plane1,
+Simple Hole1, Hole Pattern1, Boss1, Fillet1 (a location dimension under the feature it locates).
+A click selects the annotation and the faces it is on; a double-click edits its text; right-click:
+Edit Text..., Hide/Show, Delete. Delete All takes every annotation out (one Undo step).
+"""
 
 _FW_SEEN = set()
 
@@ -45,14 +45,26 @@ TOOLS = (("Auto Dimension Scheme", "SWStyle_MBDAutoScheme"), ("Location Dimensio
 
 
 def annotations(doc):
+    """The part's annotations; with dimxpertcfg-050 on, those of the configuration shown."""
     from . import mbd
-    return [o for o in doc.Objects if mbd.is_pmi(o)] if doc is not None else []
+    items = [o for o in doc.Objects if mbd.is_pmi(o)] if doc is not None else []
+    try:
+        from . import dimxpertcfg
+        return dimxpertcfg.shown(doc, items)
+    except ImportError:
+        return items
 
 
 def delete_all(doc):
     items = annotations(doc)
     if not items:
         return 0
+    try:
+        from . import dimxpertcfg
+        if dimxpertcfg.enabled():           # dimxpertcfg-050: the configuration shown only
+            return dimxpertcfg.take_out(doc, items, "Delete All")
+    except ImportError:
+        pass
     doc.openTransaction("Delete All")
     try:
         for o in items:
@@ -94,7 +106,7 @@ def _faces(o, obj=None):
 
 
 def features(doc):
-    ""
+    """[(feature name, [annotations])] in face order: SolidWorks' DimXpert features."""
     groups, kinds = {}, {}
     for o in annotations(doc):
         faces = _faces(o)
@@ -115,7 +127,7 @@ def features(doc):
                 groups[pk] += groups.pop(k)
     out = []
     counts = {}
-
+    # SolidWorks lists (and numbers) the DimXpert features in the order they were made: the primary datum's
     # face is Plane1 (face order gave Plane1 to Datum C after Auto Dimension Scheme)
     made = {o.Name: n for n, o in enumerate(doc.Objects)}
     first = {k: min(made.get(o.Name, 0) for o in v) for k, v in groups.items()}
@@ -169,11 +181,21 @@ class Page(QtWidgets.QWidget):
             except Exception as _fw_err:
                 _fw_log("dimxpertpane.py:165", _fw_err)
             act.triggered.connect(lambda _c=False, cmd=cmd: self._run(cmd))
+        try:
+            from . import dimxpertcfg       # dimxpertcfg-050: Copy Scheme on the tool row, as SolidWorks
+            extra = dimxpertcfg.tools()
+        except ImportError:
+            extra = []
+        for text, cmd in extra:
+            act = bar.addAction(text)
+            act.setToolTip(text)
+            act.setObjectName("SWDimXpertCopyScheme")
+            act.triggered.connect(lambda _c=False, cmd=cmd: self._run(cmd))
         act = bar.addAction("Delete All")
         act.triggered.connect(lambda _c=False: (delete_all(App.ActiveDocument), self.refresh()))
         bar.setToolButtonStyle(Qt.ToolButtonTextOnly)
         lay.addWidget(bar)
-
+        # SolidWorks 2026: a filter field over the DimXpertManager tree
         self.filter = QtWidgets.QLineEdit(self)
         self.filter.setObjectName("SWDimXpertFilter")
         self.filter.setPlaceholderText("Filter")
@@ -315,10 +337,10 @@ class Page(QtWidgets.QWidget):
         return ok
 
     def _rows(self, item):
-        ""
-
-
-
+        """SolidWorks 2024 DimXpertManager rows (R9 read 50b), fmmenu's (key, label, run, enabled) form:
+        a DimXpert feature: "Feature (Plane1)": Suppress, Edit Feature, Delete..., Comment >, Rename
+        tree item, Collapse Items / Customize Menu; a dimension: Suppress, Delete..., Comment >,
+        Collapse Items, Rename tree item / Customize Menu. Edit Text... stays as FreeWorks' extra."""
         from . import fmmenu
         doc = App.ActiveDocument
         d = (item.data(0, ROLE) if item is not None else None) or ("none",)
@@ -370,6 +392,14 @@ class Page(QtWidgets.QWidget):
         if QtWidgets.QMessageBox.question(self, "Confirm Delete", "Delete %s?" % names) != QtWidgets.QMessageBox.Yes:
             return
         doc = objs[0].Document
+        try:
+            from . import dimxpertcfg
+            if dimxpertcfg.enabled():       # dimxpertcfg-050: out of the configuration shown only
+                dimxpertcfg.take_out(doc, objs)
+                self.refresh()
+                return
+        except ImportError:
+            pass
         doc.openTransaction("Delete")
         try:
             for o in objs:

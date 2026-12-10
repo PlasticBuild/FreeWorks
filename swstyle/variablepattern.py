@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Variable Pattern, which FreeCAD does not have.
 
+SolidWorks: pick the seed features, pick the dimensions to vary (sketch dimensions and the
+feature's depth), and fill a table with one row per instance. Each instance is the seed rebuilt
+with that row's values, so instances can differ in size and place, not only in place.
 
+Here the pattern is a PartDesign feature of its own. For each row it copies each seed's sketch
+into a hidden scratch document, sets the row's values on the copied dimensions, lets the
+Sketcher solve it, and extrudes the result the way the seed's Extrude does (Boss adds, Cut
+removes). The seed sketch and the seed feature are never touched. A blank cell keeps the seed's
+value.
 
-
-
-
-
-
-
-
-
-
-
-
+The table is kept as text in the Table property: the first line names the columns
+("<feature or sketch name>:<dimension>"), each further line is one instance.
+"""
 import math
 
 import FreeCAD as App
@@ -333,7 +333,7 @@ def current():
 
 
 class Panel(sf.Panel):
-    ""
+    """The generic page (Features to Pattern) plus SolidWorks' Pattern Table box."""
 
     def __init__(self, obj):
         _open["panel"] = self
@@ -507,7 +507,7 @@ class Panel(sf.Panel):
         self._dims_off()
         sf.Panel._close(self)
 
-
+    # pkg466: SolidWorks: the seed's dimensions show in the graphics area; click one to vary it
     def _dims_on(self):
         from . import featuredimshow
         self._dims_off()

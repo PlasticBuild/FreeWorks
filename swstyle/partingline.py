@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Parting Line Analysis (Evaluate, Mold Tools): where a two-part mould pulling
+along a direction would split the part.
 
-
-
-
-
-
-
-
-
-
-
-
+The faces are coloured by their draft against the direction of pull, as Draft Analysis does:
+green faces have positive draft (they release towards the pull), red faces negative draft
+(they release the other way), yellow faces need draft and blue faces straddle. The possible
+parting line runs where the part turns from one side to the other: along the edges between a
+positive face and a negative one, and, where vertical walls (no draft) stand between them, along
+the walls' edges on the negative side, so the mould splits at the bottom of the walls. Those
+edges are drawn thick and bright while the window is open. A face that straddles has the line
+running across it; the table counts those. As in Draft Analysis, a planar face or a straight
+edge picked before Calculate sets the direction.
+"""
 
 _FW_SEEN = set()
 
@@ -108,8 +108,8 @@ class _Lines:
 
 
 class PartingLineWindow(evaluate.ReportWindow):
-    ""
-
+    """SolidWorks: Evaluate > Parting Line Analysis: Direction of Pull and Draft Angle, then the
+    face classes and the parting line."""
 
     def __init__(self):
         super().__init__("Parting Line Analysis", ["Result", "Count"])

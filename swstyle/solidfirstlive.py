@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Features tab buttons live in a part with no solid yet (no greyed or silent buttons).
 
-
-
-
-
-
-
-
+SolidWorks greys most of the Features tab in a new part. Here no button is grey. The cuts, Hole
+Wizard and the swept and lofted features already start their own flow in an empty part (featureflow:
+the plane pick, the Hole page, their PropertyManagers). Boundary Cut, Fillet, Chamfer, Draft and Shell
+did nothing there, and Wrap and Intersect were grey: each of those is wrapped in SWStyle_EP_<native>.
+With a solid in the part the wrapper starts the command as its button always did; in an empty part it
+opens a Message page saying a solid comes first, with Extruded Boss/Base and Revolved Boss/Base to
+start one. catalog.SOLID_FIRST_KEYS lists the buttons and puts the wrapper first on them."""
 
 _FW_SEEN = set()
 
@@ -38,6 +38,10 @@ NATIVES = {
     "SWStyle_AdvancedHole": "solid", "SWStyle_StudWizard": "solid",
     # Surfaces tab (look audit AJ3): the two cuts need a solid; in a surfaces-only part they were grey
     "SWStyle_ThickenedCut": "solid", "SWStyle_CutWithSurface": "solid",
+    # Features tab (sketch thread dead-control sweep 12-09): grey in an empty part before
+    "SWStyle_CurveDrivenPattern": "solid", "SWStyle_SketchDrivenPattern": "solid", "SWStyle_TableDrivenPattern": "solid",
+    "SWStyle_FillPattern": "solid", "SWStyle_VariablePattern": "solid", "SWStyle_Rib": "solid",
+    "SWStyle_MateReference": "solid", "SWStyle_SplitLine": "solid",
 }
 
 # cuts that need a real solid: surfaces alone are not enough (their own command decides, at the click)
@@ -118,7 +122,7 @@ def ready(native, doc=None):
 
 
 class SolidFirstPage:
-    ""
+    """SolidWorks-style Message page: this feature works on a solid; start one here."""
 
     def __init__(self, native):
         from PySide import QtWidgets
@@ -182,8 +186,8 @@ class SolidFirstPage:
 
 
 class SketchFirstPage(SolidFirstPage):
-    ""
-
+    """sketchfirst-1126: a sketch tool clicked with no sketch open: the Message page says to open or pick a sketch
+    first, with Edit Sketch and Sketch buttons (NO DEAD CONTROLS; the SolidWorks Message page)."""
 
     def __init__(self, key):
         from PySide import QtWidgets
@@ -345,8 +349,8 @@ class _Live:
 
 
 def _run(native):
-    ""
-
+    """The command the way its CommandManager button starts it (featureflow first: the SolidWorks
+    plane pick, Hole page, weldment cuts...), else the command itself."""
     try:
         from . import featureflow
         if featureflow.run(native):

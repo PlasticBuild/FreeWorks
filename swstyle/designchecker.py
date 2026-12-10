@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Tools > Design Checker.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+A standard is a list of checks saved as a .fwchk file (JSON):
+- Build Checks: pick the checks and their values, save the standard;
+- Learn Checks Wizard: the checks filled in from the active document (its units, fillet radii,
+  hole sizes, material, custom properties), ready to save;
+- Check Active Document: runs a standard on the active document and lists each check as Pass or
+  Fail with the objects that fail it; double-click an object to select it;
+- Check Against Existing File: learns the standard from another model file and checks the active
+  document against it.
+One Design Checker for parts and assemblies: in an assembly the component and mate checks apply and
+the part-only checks (material, fillets, holes) are skipped. Each check has a severity; Correct
+Selected / Correct All fill in missing properties and units; Save Report writes the results as text.
+Standards saved by the earlier assembly checker (.fwstd) open too.
+"""
 
 _FW_SEEN = set()
 
@@ -58,7 +58,7 @@ CHECKS = (
     ("doc_props", "Document properties filled in", "text", "CreatedBy"),
     ("asm_defined", "Assembly components fully defined", "bool", True),
     ("mate_errors", "Mates have no errors", "bool", True),
-
+    # SolidWorks' other checks, by category
     ("dim_font", "Dimension font", "text", "Century Gothic"),
     ("dim_precision", "Dimension precision (decimals)", "number", 2),
     ("arrow_style", "Dimension arrow style", "text", "Filled"),
@@ -652,9 +652,9 @@ def last_standard():
 
 
 class _KeepActive:
-    ""
-
-
+    """Opening and closing a file hidden (Check Against Existing File, Check Folder) leaves FreeCAD with no
+    active document, so a drawing lost its active sheet (case 1621). The document and window in front before
+    stay in front after, as in SolidWorks."""
 
     def __enter__(self):
         self.name = getattr(App.ActiveDocument, "Name", None)
@@ -722,7 +722,7 @@ if Gui is not None:
             self.rows = {}
             kinds = {k: (t, kd, d) for k, t, kd, d in CHECKS}
             order = []
-            for head, keys in CATEGORIES:
+            for head, keys in CATEGORIES:            # SolidWorks' check categories, each a heading
                 order.append((None, head))
                 order += [(k, None) for k in keys if k in kinds]
             r = -1
@@ -882,7 +882,7 @@ if Gui is not None:
             return [k for k in keys if k in CORRECTABLE and any(r[0] == k and not r[2] for r in self.results)]
 
         def _can_correct(self):
-            ""
+            """SolidWorks greys Correct Selected / Correct All when there is nothing it can correct."""
             b = getattr(self, "buttons", {})
             if not b:
                 return
@@ -964,7 +964,7 @@ if Gui is not None:
         return _keep(CheckResults(doc or App.ActiveDocument, learn_from_file(path), "Standard learned from %s" % path))
 
     def check_folder_ask():
-        ""
+        """Check a whole folder against the standard (SolidWorks runs this from the Task Scheduler)."""
         folder = QtWidgets.QFileDialog.getExistingDirectory(_mw(), "Check Folder")
         if not folder:
             return None
@@ -1020,3 +1020,11 @@ def register():
                 Gui.addCommand(name, _Cmd(text, tip, fn, needs))
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: %s not added (%s)\n" % (text, error))
+
+
+try:    # SolidWorks: Design Checker's Drawing Checks (designdrawchecks, off by default)
+    import sys as _fw_sys
+    from . import designdrawchecks as _fw_drawchecks
+    _fw_drawchecks.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("designchecker.py:drawing checks install", _fw_err)

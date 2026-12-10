@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Turn Camera (View > Modify > Turn Camera): the camera turns where it stands, as a
+person turning their head, instead of orbiting round the model.
 
-
-
-
-
-
+While the mode is on, dragging with the left mouse button turns the camera: sideways turns it
+left and right about its up direction, up and down tilts it. Its position stays put. Esc, or the
+command again, ends the mode.
+"""
 
 _FW_SEEN = set()
 

@@ -1,19 +1,19 @@
-""
+"""SolidWorks' texts for values, names and drags the sketch cannot take (relations packages 37 and
+38, study 12, recordings 9f43dd60 and cd57c276), on stock FreeCAD.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- A dimension name with '@', '+', '-' or '=': the box "The characters '@', '+', '-' or '=' cannot
+  be used in dimension's name." and the Modify box stays open with the old name (bad_name,
+  name_box; modifybox.accept asks first).
+- A typed value the solver cannot reach: the box "Changing this value would result in invalid
+  geometry. The previous sketch state has been restored." and the old value stays (FreeCAD's
+  setDatum says "Invalid constraint index" for a failed solve; value_error, value_box).
+- A drag that makes invalid geometry (a line squeezed to no length, an arc to no radius, a
+  curve's end put on its own other end, a spot the solver cannot reach): the tooltip "This drag
+  created invalid geometry. The pre-drag sketch state will be restored." by the pointer while it
+  lasts, and at release FreeCAD's "Drag Point" step is taken back (drag_moved, drop_invalid,
+  restore; dragwatch calls them). FreeCAD solves a drag inside its C++ without showing the
+  result to Python, so a spot the solver cannot reach shows at release only.
+"""
 
 _FW_SEEN = set()
 
@@ -146,7 +146,7 @@ def drop_invalid(session):
 
 
 def restore(session):
-    ""
+    """Takes FreeCAD's drag step back: the pre-drag sketch state, as SolidWorks restores it."""
     QtWidgets.QToolTip.hideText()
     session._fw_invalid = False
     sketch = session.sketch

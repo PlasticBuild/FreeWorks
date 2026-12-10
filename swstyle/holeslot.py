@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Hole Wizard slot types: Slot, Counterbore Slot and Countersink Slot.
 
-
-
-
-
-
-
+FreeCAD's Hole makes round holes only. A slot hole is our own feature: at each point of the
+position sketch a stadium (two half circles joined by straight sides) as wide as the hole and as
+long as the Slot length, cut down into the part (Blind depth or Through All); a Counterbore
+Slot has a wider, shallower stadium on top and a Countersink Slot a sloping one. The slot runs
+along the sketch's X axis (Angle turns it about the hole).
+"""
 
 _FW_SEEN = set()
 

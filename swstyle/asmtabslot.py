@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Tab and Slot in an assembly (SolidWorks 2020 and later): the tabs on an edge of one component and the
+slots in a face of another component, each feature made in its own part.
 
-
-
-
-
-
-
-
-
-
-
-
+The Sheet Metal Tab and Slot command (smtabslot, the commands thread's) works on the bodies of one
+document. In an assembly the two parts are other documents, placed by the assembly, so this module runs
+the same PropertyManager and the same tab and slot layout on the components' shapes where the assembly
+shows them, then puts:
+- "Tab and Slot1" in the tab part's body: the part fused with the tabs,
+- "Tab and Slot1-Slots" in each slot part's body: the part cut by the slots,
+each with its tool kept in the part's own coordinates (SolidWorks' in-context feature with its external
+references locked: FreeCAD cannot have a part depend on the assembly that holds it, a cross-document
+loop). Double-click either feature with the assembly open to edit the Tab and Slot again from it.
+"""
 
 _FW_SEEN = set()
 

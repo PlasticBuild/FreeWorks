@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-""
+"""Run This Study's progress window, the SolidWorks way: while the study meshes and solves, a small window names the
+study, shows the stage, a progress bar, the memory used and the elapsed time, and offers Pause and Cancel; More>> adds
+the current task, the study's size and the solver's warnings. FreeCAD stays live (it redraws and the window answers) instead of freezing behind a wait
+cursor.
 
-
-
-
-
-
-
-
-
-
+How: the mesher (Gmsh, a QProcess) and CalculiX (a subprocess) run as before, but the run waits for them by turning
+the Qt event loop (process_wait / run_process) instead of blocking, so the callers' code stays as it was (the study
+types that wrap addintabs.run_study keep working). The window is application-modal, so nothing else can be started
+while a run is on. Pause stops the solver process (SIGSTOP / NtSuspendProcess) and Resume lets it go on; Cancel ends
+it and the run stops with "Run canceled.". Without the GUI (a script) nothing is shown and the run just waits.
+"""
 import os
 import subprocess
 import threading
@@ -79,16 +79,16 @@ def solver_name(analysis):
 
 if Gui is not None:
     class RunWindow(QtWidgets.QDialog):
-        ""
-
-
-
+        """The run's progress window, laid out as SolidWorks' solver window: titled with the study's name; the stage and
+        its bar, Memory Usage, Elapsed Time; Pause, Cancel, More>>. More>> (Less<<) shows the Current Task with its own
+        bar, the Study group (Degrees of Freedom, Number of Nodes, Number of Elements) and the Solver group (Type,
+        Warnings). The solver's full output is kept for Results > Solver Messages."""
 
         def __init__(self, analysis):
             super().__init__(Gui.getMainWindow())
             self.setObjectName("SWSimRunWindow")
             self.analysis = analysis
-            self.setWindowTitle(analysis.Label)
+            self.setWindowTitle(analysis.Label)                 # SW: the study's name, "Static 1"
             self.setWindowModality(QtCore.Qt.ApplicationModal)
             self.setWindowFlags(self.windowFlags() & ~QtCore.Qt.WindowContextHelpButtonHint)
             self.start = time.time()
@@ -103,7 +103,7 @@ if Gui is not None:
             self.bar.setObjectName("SWSimRunBar")
             self.bar.setRange(0, 100)
             self.bar.setValue(0)
-
+            # SolidWorks' nonlinear / time runs: the step, increment, iteration and solution time as the solver goes
             self.progress = QtWidgets.QLabel("")
             self.progress.setObjectName("SWSimRunProgress")
             self.progress.hide()
@@ -246,7 +246,7 @@ if Gui is not None:
 
 
 def elapsed_text(t):
-    ""
+    """SolidWorks' solver clock: "12s", "13m:17s", "1h:02m:05s"."""
     h, m, sec = t // 3600, t // 60 % 60, t % 60
     if h:
         return "%dh:%02dm:%02ds" % (h, m, sec)
@@ -309,7 +309,7 @@ def _memory_k(proc):
                 c.cb = ctypes.sizeof(PMC)
                 if not ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(c), c.cb):
                     return 0
-                return int(c.PagefileUsage // 1024)
+                return int(c.PagefileUsage // 1024)            # Task Manager's "Commit size", as SW counts it
             finally:
                 k32.CloseHandle(h)
         with open("/proc/%d/status" % pid) as f:
@@ -385,8 +385,9 @@ def _total_time(analysis):
     try:
         for o in analysis.Group:
             if getattr(getattr(o, "Proxy", None), "Type", "") == "Fem::SolverCcxTools":
-                nonlinear = getattr(o, "GeometricalNonlinearity", "") == "nonlinear" or \
-                    getattr(o, "MaterialNonlinearity", "") == "nonlinear" or getattr(o, "ThermoMechSteadyState", True) is False
+                from . import simtypes
+                nonlinear = simtypes.is_nonlinear(o) or simtypes.is_nonlinear(o, "MaterialNonlinearity") or \
+                    getattr(o, "ThermoMechSteadyState", True) is False
                 if nonlinear and "TimePeriod" in o.PropertiesList:
                     return float(App.Units.Quantity(o.TimePeriod).getValueAs("s").Value) or None
     except Exception as _fw_err:
@@ -642,7 +643,7 @@ def mesh(m):
     """Gmsh for the mesh object m with the window live (GmshTools' own QProcess, waited for by the event loop).
     Raises RuntimeError when Gmsh made no mesh."""
     from femmesh.gmshtools import GmshTools
-
+    # SolidWorks' Mesh Progress: "Meshing: Boss-Extrude1 (1 of 1)"
     part = getattr(getattr(m, "Shape", None), "Label", "") or getattr(m, "Label", "")
     stage("Meshing: %s (1 of 1)" % part if part else "Meshing", 0)
     t = GmshTools(m)

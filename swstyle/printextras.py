@@ -1,10 +1,10 @@
-""
+"""SolidWorks' Print box extras: Header/Footer..., Line weights..., Selection... and Scale..., and the
+page composer that puts the header, the footer and the printed selection on the page for Print,
+Print Preview and Save as PDF (filecmds.py).
 
-
-
-
-
-
+Settings live in the add-on's PageSetup group: HeaderLeft/Center/Right, FooterLeft/Center/Right,
+HeaderFont (pt), LineWeight_<name> (mm), SelectionMode (screen|selection), SelectionX/Y/W/H (0-100 %),
+SelectionScale (%), PrintBackground."""
 import datetime
 import os
 
@@ -16,7 +16,7 @@ from . import paths
 
 Qt = QtCore.Qt
 PAGE = "PageSetup"
-
+# SolidWorks' Line weights box: the eight weights and its defaults (mm)
 LINE_WEIGHTS = (("Thin", 0.18), ("Normal", 0.25), ("Thick", 0.35), ("Thick(2)", 0.5), ("Thick(3)", 0.7),
                 ("Thick(4)", 1.0), ("Thick(5)", 1.4), ("Thick(6)", 2.0))
 CODES = (("&[Page]", "Page number"), ("&[Pages]", "Total pages"), ("&[Date]", "Date"), ("&[Time]", "Time"),
@@ -134,8 +134,8 @@ def compose(sheet, image, x, y, w, h, dpi, fit, page=1, pages=1, sheet_name=""):
 
 # --------------------------------------------------------------------------- the boxes
 class HeaderFooterDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Header/Footer: Header (Left, Center, Right), Footer (Left, Center, Right), the codes
+    as buttons, Font..."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -207,7 +207,7 @@ class HeaderFooterDialog(QtWidgets.QDialog):
 
 
 class LineWeightsDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Line weights: Thin to Thick(6), each a width in mm (used when a drawing sheet prints)."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -251,8 +251,8 @@ class LineWeightsDialog(QtWidgets.QDialog):
 
 
 class SelectionDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Print > Selection...: Current screen image, or a Selection (a part of the screen,
+    as left/top/width/height of the view) printed at a scale."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -306,7 +306,7 @@ class SelectionDialog(QtWidgets.QDialog):
 
 
 class ScaleDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Print > Scale...: Scale to fit, or Scale %, the same values as Page Setup's."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())

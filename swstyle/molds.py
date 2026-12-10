@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Molds: Insert Mold Folders, Parting Line, Shut-Off Surfaces, Parting Surface and
+Tooling Split and Core.
 
-
-
-
-
-
-
-
-
+The usual order, as in SolidWorks: Parting Line (the edges where the mould opens, found from the draft
+against the pull direction, as Parting Line Analysis shows), Shut-Off Surfaces (patches over the holes
+through the part), Parting Surface (a flange of surface out from the parting line), then Tooling Split
+(a block round the part cut into the core and the cavity by those surfaces). Each is a free feature at
+the top of the tree that rebuilds from its links, with a PropertyManager (surfacefeatures does the
+shared work).
+"""
 
 _FW_SEEN = set()
 
@@ -38,11 +38,11 @@ V = App.Vector
 
 
 def _part_of(obj):
-    ""
-
-
-
-
+    """The part a mold feature works on, as it stood in the history when its Parting Line was made
+    (SolidWorks: a feature added after the mold tools, a Flex or a fillet at the end of the tree,
+    does not change them; a Flex rebuilt Parting Line, Parting Surface and Tooling Split on its preview
+    and took 3 minutes to open). A feature edited before that point still flows through. Older parts
+    and parts with no body follow the part as it is now."""
     part = getattr(obj, "Part", None)
     if part is None or getattr(part, "TypeId", "") != "PartDesign::Body":
         return part
@@ -168,9 +168,9 @@ def _drop_draft():
 
 
 def _draft_in_page(obj):
-    ""
-
-
+    """SolidWorks shows the draft colours while the Parting Line page stays open: the Draft Analysis
+    tool can't open its own page over it, so its window does the colouring unseen; a second click,
+    or the page closing, takes the colours off."""
     if _DRAFT:
         _drop_draft()
         return None
@@ -220,9 +220,9 @@ def _show_draft(obj):
 
 
 def _outer_loops(wires, pull):
-    ""
-
-
+    """SolidWorks' parting line is the loop round the outside of the part: the edges round a hole
+    through it (a straight hole wall meeting a face below it) are shut-off loops, which Shut-Off
+    Surfaces patches, so a closed loop that lies inside another one, seen along the pull, is left out."""
     closed = [w for w in wires if w.isClosed()]
     if len(closed) < 2:
         return wires
@@ -310,7 +310,7 @@ def _part_holder(obj):
 
 
 def add_selected_edges(obj):
-    ""
+    """SolidWorks' Add selected edges: the edges picked in the window go into the Parting Line box."""
     if Gui is None or obj.Part is None:
         return 0
     pairs = _edge_pairs(obj)
@@ -333,9 +333,9 @@ def add_selected_edges(obj):
 
 
 def next_edge(obj):
-    ""
-
-
+    """SolidWorks' Select next edge: from the end of the last edge in the box, the edge that carries
+    the parting line on (one of the edges there that Parting Line Analysis puts on the line, else the
+    one most side-on to the pull). Returns its name or None."""
     if obj.Part is None:
         return None
     solid = _solid_of(obj.Part)
@@ -378,7 +378,7 @@ def next_edge(obj):
 
 
 def zoom_to_edges(obj):
-    ""
+    """SolidWorks' Zoom to selection: the view fits the edges in the box."""
     if Gui is None or Gui.ActiveDocument is None:
         return False
     solid = _solid_of(_part_of(obj)) if obj.Part is not None else None
@@ -505,7 +505,7 @@ def _shut_off(obj, base):
                 if not getattr(obj, "FilterLoops", True) or not solid.isInside(probe, 1e-6, False):
                     wires.append(wire)
         wires += _side_loops(solid, pull, float(getattr(line, "DraftAngle", 1.0)))
-
+    # one loop's own patch type (SolidWorks: pick the loop's callout and set Contact, Tangent or No Fill)
     over = _overrides(obj)
     k = int(getattr(obj, "Loop", 1) or 1)
     if getattr(obj, "LastLoop", str(k)) not in ("", str(k)):
@@ -532,10 +532,10 @@ def _shut_off(obj, base):
 
 
 def _side_loops(solid, pull, angle):
-    ""
-
-
-
+    """Holes through a side wall (across the pull) or a curved top: SolidWorks finds these shut-off loops too, as the core
+    inside and the cavity outside meet through them. The loop is the hole's edge on the outside wall (the
+    cavity side, positive draft); the hole only counts when its far end opens in another face, so a blind
+    hole is left to the cavity."""
     from . import evaluate
     out = []
     faces = solid.Faces
@@ -782,9 +782,9 @@ def _loose_topology(faces):
 
 
 def _sharp_corners(faces):
-    ""
-
-
+    """Sharp (SolidWorks' default): at an outside corner of the parting line the two flanges' outer edges
+    run on until they meet, so the parting surface has no notch there (a 60 x 40 block with a 20 mm
+    flange gave 4000 mm2 with the four corner squares missing, not 5600)."""
     out = list(faces)
     try:
         shell, free, at = _loose_topology(faces)
@@ -951,7 +951,7 @@ def _tooling_split(obj, base):
     if plane is None:       # no block sketch: the depths reach past the part's own height
         top = max(box.ZMax - level, 0) + up
         bottom = max(level - box.ZMin, 0) + down
-    else:
+    else:                   # SolidWorks: Depth in Direction 1/2 are measured from the sketch plane
         up, down = _auto_depths(obj, up, down, box.ZMax - plane, plane - box.ZMin)
         top, bottom = plane - level + up, level - plane + down
         if top < box.ZMax - level - 1e-6 or bottom < level - box.ZMin - 1e-6:
@@ -1029,9 +1029,9 @@ def _tooling_split(obj, base):
 
 
 def _auto_depths(obj, up, down, need_up, need_down):
-    ""
-
-
+    """SolidWorks fills the block depths in from the part's size: until the user types a depth of
+    their own (anything but the default or the last filled-in value), a depth too short to take in
+    the part is raised to the part's reach past the sketch plane plus 10 mm."""
     if "SWAutoDepths" not in obj.PropertiesList:
         obj.addProperty("App::PropertyString", "SWAutoDepths", "Tooling Split", "Depths filled in from the part")
         obj.setEditorMode("SWAutoDepths", 2)
@@ -1065,8 +1065,8 @@ def _sketch_level(obj, inverse):
 
 
 def _block_outline(obj, place, inverse, box, margin, level):
-    ""
-
+    """The block's outline at the parting level, in the pull frame: the block sketch's closed profile
+    (as SolidWorks draws it on the parting plane), else the part's footprint plus the margin."""
     sketch = getattr(obj, "BlockSketch", None)
     if sketch is not None:
         wires = [w for w in Part.getShape(sketch).Wires if w.isClosed()]
@@ -1113,8 +1113,8 @@ def _interlock(psurf, place, inverse, level, angle, height):
 
 
 def _drafted_block(outline, level, top, bottom, draft1, draft2):
-    ""
-
+    """The tooling block: the outline carried up (cavity side) and down (core side), the sides
+    leaning in by the draft angles as SolidWorks' Draft On/Off does."""
     import math
 
     def side(height, draft, sign):
@@ -1131,7 +1131,7 @@ TOOLING_SPLIT = sf.Spec(
     "SWStyle_ToolingSplit", "Tooling Split", "Tooling Split",
     "A block round the part, cut into the core and the cavity by the parting and shut-off surfaces.",
     "MOLD_TOOLING_SPLIT", "Part_BooleanFragments",
-
+    # (SolidWorks' order: the Block Size box first, then the surfaces the block is split by)
     [Field("BlockSketch", "pick", "Block profile sketch", what="Object",
            optional=True, box="Block Size", tip="Empty: the margin round the part"),
      Field("Margin", "length", "Block margin", 15.0, tip="Round the part",
@@ -1193,7 +1193,7 @@ def _core(obj, base):
         legs = [x for x in (leg(normal, one, draft, out1), leg(-normal, two, draft2, out2)) if x is not None]
         return legs[0] if len(legs) == 1 else legs[0].fuse(legs[1]).removeSplitter()
 
-
+    # direction 1 goes into the tooling, as SolidWorks starts it; Reverse turns it round.
     # Extract Direction (an edge, a plane or a planar face) sets the direction instead of the sketch normal
     if sf.elements(obj, "ExtractDirection"):
         normal = _pull(obj, "ExtractDirection")      # Reverse is in it
@@ -1303,9 +1303,9 @@ for _spec in (PARTING_LINE, SHUT_OFF, PARTING_SURFACE, TOOLING_SPLIT):
 
 
 class MoldCommand(surf.Command):
-    ""
-
-
+    """SolidWorks fills the mold tools' boxes from the part's own mold features (the Parting Line,
+    Parting Surfaces and Shut-Off Surfaces folders): Tooling Split opens with them in place. Picks made
+    before go in the box of their own kind, so the order they were picked in does not matter."""
 
     KINDS = {"PartingLine": "PARTING_LINE", "PartingSurface": "PARTING_SURFACE", "ShutOff": "SHUT_OFF",
              "ToolingSplit": "TOOLING_SPLIT"}
@@ -1337,7 +1337,7 @@ class MoldCommand(surf.Command):
         for f, o in zip(free, rest):
             picks[f.name] = o
         if spec is PARTING_LINE and "Part" not in picks and doc is not None:
-
+            # SolidWorks' Parting Line has no Part box: it works on the part. With one solid body the
             # box starts filled, so OK works without a click in it (video follow-along, mold tools)
             bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body" and not o.Shape.isNull() and o.Shape.Solids]
             if len(bodies) == 1:

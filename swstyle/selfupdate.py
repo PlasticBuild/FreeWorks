@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Software update for the add-on itself: checks a GitHub repository for a newer version, asks, downloads it,
+and lets fwupdate_boot apply it at the next start (the copy in use is kept for Go Back).
 
-
-
-
-
-
-
+Settings (Mod/FreeWorks): UpdateCheck (on by default; Options > General > Software updates), UpdateRepo
+("owner/name"), UpdateToken (a GitHub token with read access, for a private repository), UpdateSkipTag,
+UpdateLastCheck. Nothing is checked while UpdateRepo is empty, while the switch is off or when
+FREEWORKS_NO_NET is set. Nothing is installed or run now: files are downloaded and unpacked, that is all.
+"""
 import os
 import queue
 import shutil

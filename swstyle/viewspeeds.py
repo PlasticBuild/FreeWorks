@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
-
+"""SolidWorks' Options > View settings that FreeWorks kept but nothing honoured (no dead controls):
+- View rotation > Mouse speed (Slow / Medium / Fast): how far a middle-button drag turns the model;
+  Fast is FreeCAD's own turn, Medium three quarters of it, Slow half.
+- Transitions > Hide/show component, Isolate, View selector (Off / Slow / Medium / Fast): a
+  component fades out before it hides and fades in as it shows; the other components fade to
+  see-through when Isolate runs; the View Selector's turn takes that long (Off: no animation).
+optionspages keeps the values (stored("View", text)); install() hooks the places that use them."""
 
 _FW_SEEN = set()
 
@@ -23,6 +23,7 @@ def _fw_log(site, err):
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 VIEW = "User parameter:BaseApp/Preferences/View"
 MS = {"Off": 0, "Slow": 1000, "Medium": 500, "Fast": 250}
@@ -60,7 +61,7 @@ def fade(comps, start, end, ms, done=None):
         if done:
             done()
         return None
-    olds = {c.Name: (c.ViewObject.OverrideMaterial, c.ViewObject.ShapeMaterial) for c in comps}
+    olds = {c.Name: (c.ViewObject.OverrideMaterial, linkmat.get(c.ViewObject)) for c in comps}
     steps = max(2, int(ms / 40))
     state = {"i": 0}
     timer = QtCore.QTimer()

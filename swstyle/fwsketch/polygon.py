@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Polygon on stock FreeCAD (DrawSketchHandlerPolygon.h + ProfileLib.RegularPolygon, with
+package 31's "Inscribed circle").
 
-
-
-
-
-
-
-
-
-
+Click the centre, then a point that sets the size and the turn (angle snapping from the centre);
+U and J add and remove sides. With Mod/Sketcher/General PolygonInscribedCircle (FreeWorks sets
+it: SolidWorks' default) the construction circle touches the middle of every side and the pointer
+sits on a side's middle; off, the corners are on the circle (FreeCAD's way, SolidWorks'
+"Circumscribed circle"). An even inscribed polygon gets an Angle between two sides in virtual
+space instead of the last Equal, which would leave it free to flatten. The first click's relations
+go to the circle's centre, the second's to the corner under the pointer (none with an inscribed
+circle: the pointer is on a side's middle)."""
 
 _FW_SEEN = set()
 
@@ -88,7 +88,7 @@ def make_regular_polygon(sketch, sides, centre, corner, construction=False, insc
     joints = first + len(cs)
     # with the sides touching the circle, an even polygon's last Equal follows from the others and
     # leaves it free to flatten like a rhombus: an angle between two sides holds it regular
-
+    # (kept out of view in virtual space: SolidWorks shows no dimension there)
     even_inscribed = inscribed and sides % 2 == 0
     for i in range(sides - 2 if even_inscribed else sides - 1):
         cs.append(C("Equal", geos[0], geos[i + 1]))
@@ -132,9 +132,9 @@ def pattern_group(name):
 
 
 def name_pattern(sketch, indices):
-    ""
-
-
+    """SolidWorks ties a polygon's sides with one Patterned relation: the Equal sides and their
+    touches on the circle are named Patterned<k>_<i> and listed, glyphed and deleted as one.
+    The touches on the circle go to virtual space: SolidWorks shows one glyph per side."""
     used = _pattern_numbers(sketch)
     k = 0
     while k in used:

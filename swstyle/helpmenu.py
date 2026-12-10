@@ -1,33 +1,33 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The Help menu, entry for entry in SolidWorks 2024's order, with local stand-ins where
+SolidWorks goes online:
 
+    Welcome to FreeWorks    Ctrl+F2
+    ----
+    Help                     FreeWorks Help: a local help window (contents, search, every command)
+    Tutorials                step-by-step lessons; each step's link runs the command it names
+    API Help                 the FreeWorks Python modules and their functions (pydoc, local)
+    Use Web Help             ticked: Help opens FreeCAD's online help instead
+    User Forum               FreeCAD's forum
+    Search >  Help / Commands / Files and Models (swkeys' I key search)
+    ----
+    Release Notes
+    What's New >  HTML / PDF / Interactive
+    Introducing FreeWorks (pdf)
+    Moving from 2D to 3D
+    ----
+    FreeWorks Rx             SolidWorks Rx's tabs: Problem Capture (a zip of the description, diagnostics,
+                             the Report view and, if ticked, the document and settings), Diagnostics,
+                             Files and Logs, System Maintenance (FreeCAD's own old temp files), Add-ins
+                             (enable / disable, the Addon Manager's ADDON_DISABLED marker), Performance
+                             (rebuild timing) and Benchmark (CPU, graphics and disk); Report an Issue
+    ----
+    About FreeWorks...
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Every page is FreeWorks' own text, written for FreeWorks; nothing is copied from another program's help.
+The PDFs are made from the same pages when asked for (in the temp folder) and opened with the
+system's viewer.
+"""
 
 _FW_SEEN = set()
 
@@ -43,6 +43,7 @@ def _fw_log(site, err):
 
 import os
 import platform
+import re
 import sys
 import tempfile
 import time
@@ -364,7 +365,27 @@ API_MODULES = ("equations", "configmanager", "fileprops", "mbd", "reorder", "tre
                "freezebar", "featuredims", "evaluate2", "customprops", "optionspages")
 
 
+# brandhelp050: the API Help pages are built from the modules' own text, which names the program the look copies
+# and the add-on's inner name. Shown to users, they read as the interface (the program named only next to its files).
+_SW_WORD = re.compile(r"\bSolid\s?Works(?:'s?)?\s*", re.I)
+_SW_FILE = re.compile(r"\s*(\(|20\d\d|files?\b(?!\s*(&gt;|>|propert))|parts?\b|assembl|drawings?\b|documents?\b|formats?\b|models?\b|"
+                      r"templates?\b|sheet format|version|save|\*\.sld|install|API\b|is\b|running)", re.I)
+_FW_WORD = re.compile(r"(?<!Mod/)\bFree\s?Works\b(?!_)", re.I)     # Mod/FreeWorks: the settings path, kept
+
+
+def unbranded(text):
+    """Text with the copied program's name taken out (kept next to its files) and the add-on's name as FreeCAD."""
+    def one(m):
+        return m.group(0) if _SW_FILE.match(text, m.start() + len(m.group(0).rstrip())) else ""
+    text = _SW_WORD.sub(one, text or "")
+    return _FW_WORD.sub("FreeCAD", text)
+
+
 def api_page(module=None):
+    return unbranded(_api_page(module))
+
+
+def _api_page(module=None):
     import importlib
     import inspect
     if module is None:
@@ -617,7 +638,7 @@ class WhatsNewTour(QtWidgets.QDialog):
         self.showme.setEnabled(bool(k))
 
 
-
+# --------------------------------------------------------------------------- FreeWorks Rx
 def diagnostics():
     """[(name, value)]: what a support question needs to know."""
     rows = [("Add-on", version()), ("FreeCAD", freecad_version()), ("Python", sys.version.split()[0]),
@@ -1135,7 +1156,50 @@ COMMANDS = {
 }
 
 
+# brandhelp050: FreeCAD ends a command's tooltip with its command name, and the File, Tools ... menus show their
+# rows' tooltips, so File > New showed "FreeWorks_New" / "SWStyle_..."; the tip is shown without the add-on's names
+_OWN_NAME_P = re.compile(r"<p[^>]*>\s*<i>\s*(?:FreeWorks|SWStyle)_\w+\s*</i>\s*</p>")
+_OWN_NAME = re.compile(r"\b(?:FreeWorks|SWStyle)_\w+")
+
+
+def clean_tip(text):
+    return _OWN_NAME.sub("", _OWN_NAME_P.sub("", text or ""))
+
+
+def _tip_event(obj, event):
+    try:
+        rect = QtCore.QRect()
+        if isinstance(obj, QtWidgets.QMenu):
+            if not obj.toolTipsVisible():
+                return False
+            act = obj.actionAt(event.pos())
+            if act is None:
+                return False
+            tip = act.toolTip()
+            rect = obj.actionGeometry(act)
+        elif isinstance(obj, QtWidgets.QWidget):
+            tip = obj.toolTip()
+        else:
+            return False
+        if not tip or _OWN_NAME.search(tip) is None:
+            return False
+        tip = clean_tip(tip)
+        if tip.strip():
+            QtWidgets.QToolTip.showText(event.globalPos(), tip, obj, rect)
+        else:
+            QtWidgets.QToolTip.hideText()
+        return True
+    except Exception as _fw_err:
+        _fw_log("helpmenu.py:tip", _fw_err)
+        return False
+
+
 def register():
+    try:
+        from . import events
+        events.register("helpmenu.tipnames", (QtCore.QEvent.ToolTip,), _tip_event)
+    except Exception as _fw_err:
+        _fw_log("helpmenu.py:tipnames", _fw_err)
     for name, (menu, tip, run) in COMMANDS.items():
         if Gui.Command.get(name) is None:
             Gui.addCommand(name, _Cmd(menu, tip, run, checkable=name == "SWStyle_UseWebHelp"))

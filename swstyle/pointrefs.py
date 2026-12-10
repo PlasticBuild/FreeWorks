@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Picks kept as points follow their faces and edges, as SolidWorks' references do.
 
-
-
-
-
-
-
-
-
-
-
+Sheet metal's Unfold, Fold, Rip and Closed Corner keep each pick as a point on the part (a point on
+the fixed face, in a bend's material, on an edge to rip, on a face to extend). An edit before the
+feature that moves the face or edge (a longer base flange moves the flanges on its far edges) leaves
+the point off the part: the feature then failed ("a picked edge is gone") or unfolded with another
+face fixed. So each point is also kept as a link to its face or edge (FW<prop>Refs, a hidden link
+FreeCAD renames with the part), with where on it the point sat (FW<prop>At: the points as linked;
+FW<prop>Where: how far along the edge, or how deep under the face). follow() puts each point back on
+its face or edge as they are now, before the feature is built. A change of the points themselves (a
+new pick) links them again.
+"""
 
 _FW_SEEN = set()
 
@@ -42,7 +42,7 @@ def _props(obj, prop):
     sides = "FW%sSides" % prop
     if sides not in obj.PropertiesList:
         # an edge's two faces: FreeCAD can lose the edge itself (a Shell made wider renames its corner
-
+        # edges to nothing), and SolidWorks then finds the edge again where its two faces meet
         obj.addProperty("App::PropertyLinkSubListGlobal", sides, "FreeCAD", "The two faces of each edge of %s" % prop)
         obj.setEditorMode(sides, 2)
     return names

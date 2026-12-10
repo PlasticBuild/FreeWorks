@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The (A) Flat pattern orientation of a drawing's Model View, as SolidWorks offers it for sheet metal parts.
 
-
-
-
-
+A hidden "Flat-Pattern-View" feature in the part holds the flat pattern and its bend lines. It is rebuilt
+whenever the part changes, whether or not the part is shown flat, and the drawing view looks at it square
+to the fixed face. SolidWorks has its own flat pattern configuration for this; FreeWorks uses this feature.
+"""
 
 _FW_SEEN = set()
 

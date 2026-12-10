@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Pack and Go for assemblies (interface's filecmds.PackAndGoDialog, patched here):
 
-
-
-
-
-
-
+- Include suppressed components off: the parts only suppressed components use stay out.
+- Include Toolbox components off: the Toolbox parts (toolbox.PROP on their part) stay out.
+- The packed assembly points at the packed parts: a part saved under another Save To Name, or into
+  another folder (Flatten to single folder, Prefix / Suffix), is what the packed assembly's
+  components use, as SolidWorks updates the references it packs. The originals are not changed.
+"""
 
 _FW_SEEN = set()
 

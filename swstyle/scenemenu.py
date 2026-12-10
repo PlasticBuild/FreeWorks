@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""SolidWorks 2024's Apply Scene list (heads-up view): the favourite scenes in its order with a check
+on the one in use, a large preview card of the scene beside the row under the pointer, then a
+separator and Manage Favorites, as SolidWorks shows it. The other scenes are in the Task Pane's Scenes
+folders and can be made favourites with Manage Favorites; the theme's own background (FreeCAD's) stays
+as the one row above Manage Favorites.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import paths, style
 
-FAVORITES = "SceneFavorites"
+FAVORITES = "SceneFavorites"        # FreeWorks parameter: the favourite scenes' numbers, "9,1,0,..."
 CARD = QtCore.QSize(240, 150)
 T_MANAGE = "Manage Favorites..."
 
 
 def favorites():
-    ""
+    """The favourite scenes' numbers in list order (SolidWorks 2024's default list until changed)."""
     try:
         text = paths.params().GetString(FAVORITES, "")
     except Exception:
@@ -110,7 +110,7 @@ class PreviewCard(QtWidgets.QFrame):
 def fill(menu):
     """Fill the Apply Scene flyout menu; returns it."""
     current = style.current_scene()
-    shown = style.shown_scene()
+    shown = style.shown_scene()     # the theme's own scene ticks 3 Point Faded (Default), as SolidWorks
     card = PreviewCard(menu)
     menu.preview_card = card
 
@@ -129,7 +129,7 @@ def fill(menu):
     menu.addSeparator()
     if style.scene_label(-1) == "Theme Background":
         # only where the theme's own background is not 3 Point Faded (it would be that row twice):
-
+        # SolidWorks' list is the favourites, a separator, Manage Favorites (live read 11-20)
         add("Theme Background", -1)
     manage = menu.addAction(T_MANAGE)
     manage.triggered.connect(lambda checked=False: QtCore.QTimer.singleShot(0, manage_favorites))
@@ -191,7 +191,7 @@ class FavoritesDialog(QtWidgets.QDialog):
         return out
 
     def reset(self):
-        ""
+        """SolidWorks' list again: its scenes checked, in its order, the others after them."""
         items = [self.list.takeItem(0) for _ in range(self.list.count())]
         by_index = {int(item.data(QtCore.Qt.UserRole)): item for item in items}
         order = list(style.SCENE_MENU) + [i for i in by_index if i not in style.SCENE_MENU]

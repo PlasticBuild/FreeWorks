@@ -1,32 +1,32 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Structure System (Insert > Structure System), with its Primary Member.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Structure System is a mode, as in SolidWorks: the command enters it (the part becomes a weldment and gets
+Structure System1) and the same command leaves it. In the mode, Primary Member places structural members:
+- Member tab, Primary Member Type, four buttons:
+  - Path Segment: sketch segments (Merge Tangent Members joins segments that run on in line);
+  - Reference Plane: Reference Parameters, three lists: planes (blue) crossed with planes (pink) give the
+    members' lines; two bounding planes or faces (purple) give their ends;
+  - Points And Length (SolidWorks 2024: double-click such a member in the graphics area, outside the
+    Structure System, and its length shows in a box there to change): points (blue); End Condition Length, its direction (pink: an edge, plane or face),
+    Reverse Direction and the length (100 mm);
+  - Face/Plane Intersection: faces (blue) crossed with planes (pink), Merge Tangent Members.
+  - Start/End Extend D1 and D2; Split Member (Reference or Dimension: Split Length or Instances).
+- Profile tab (Weldment Profiles): Standard, Type, Size, Transfer Material from Profile, Mirror
+  Profile with its axis.
+- Secondary Member (in the mode, once members exist), three types:
+  - Support Plane: member pairs (blue) and a plane (pink): a member between each pair, where the plane
+    crosses them;
+  - Up To Members: member pairs, Offset by Distance or Length Ratio from the First (P1) and Second (P2)
+    member, Equal offset;
+  - Point Member: Point-Member pairs, a member from the point square to the member, Member offset along it.
+  - Start/End Extend; Align Member, Split Member and From Point.
+- Profile tab also has Pierce Point (the nine profile points, with Offset Pierce Point: Horizon and Vertical)
+  and Profile Alignment: the angle about the path.
+Members are FrameForge profiles on straight paths, so they share Trim/Extend, End Cap, Gusset and the cut
+list with Structural Member. Arcs picked as path segments become curved members (the profile swept along
+the arc).
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -103,9 +103,9 @@ def plane_of(obj, sub=""):
 
 
 def ref_kind(obj, sub=""):
-    ""
-
-
+    """What a whole-object pick (no sub-element) is: "point" (origin or reference point), "axis" (origin or
+    reference axis), "plane" (origin or reference plane), else None. SolidWorks takes reference geometry in
+    every weldment box that takes the matching model entity (refgeom wsref-fix01)."""
     if sub:
         return None
     try:
@@ -215,8 +215,8 @@ def _is_arc(obj, sub):
 
 
 def arc_segments(obj):
-    ""
-
+    """Path Segment: the picked arcs [(sketch, edge)]; each becomes a curved member (the profile swept
+    along the arc), as SolidWorks builds members on arcs."""
     if is_secondary(obj) or getattr(obj, "MemberType", "") != "Path Segment":
         return []
     return [(o, s) for o, s in _subs(obj.Segments) if s.startswith("Edge") and _is_arc(o, s)]
@@ -663,8 +663,8 @@ def enter(doc, existing=None):
 
 
 def leave(doc):
-    ""
-
+    """Leaves the mode; a Structure System with no members is not kept, one with members gets its Corner
+    Management (as SolidWorks adds Corner Management1)."""
     from . import wecorner
     obj = system(doc, create=False)
     _active.pop(doc.Name, None)
@@ -846,7 +846,7 @@ class Panel:
                 row = QtWidgets.QHBoxLayout()
                 self.reverse = QtWidgets.QPushButton("Reverse Direction")
                 from . import pmvalues
-                self.reverse.setIcon(pmvalues.reverse_icon())
+                self.reverse.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
                 self.reverse.setObjectName("SWWEPMReverse")
                 self.reverse.setCheckable(True)
                 self.reverse.setChecked(bool(self.obj.ReverseDirection))
@@ -864,7 +864,7 @@ class Panel:
             w.setToolTip(tip)
             w.setMaximumHeight(80 if kind != "Points And Length" or prop == "Points" else 40)
             if colour == "#d6ecff":
-                pmboxes.mark(w, True)
+                pmboxes.mark(w, True)        # the active box: SolidWorks 2024's light blue (pmboxes)
             else:
                 w.setStyleSheet("QListWidget { background: %s; }" % colour)
             w.installEventFilter(self._keys())
@@ -1051,7 +1051,7 @@ class Panel:
 
     def _split_on(self, on):
         if on and self.split_ref.isChecked():
-            self.active = self.split_list
+            self.active = self.split_list       # picks go to the split box, as SolidWorks makes it active
 
     def _fill_align(self):
         self.align_list.clear()
@@ -1146,7 +1146,7 @@ class Panel:
         self.type_pages.adjustSize()
         self.lists = dict(self.lists_by_type[kind])
         self.active = self.lists_by_type[kind][0][1]
-
+        # SolidWorks shows no Split Member for reference plane members
         self.split.setVisible(kind != "Reference Plane")
         self._show_split()
         self._show_end()
@@ -1832,7 +1832,7 @@ class SystemCommand:
 
 
 def _corner_page(obj):
-    ""
+    """SolidWorks opens Corner Management when you leave a Structure System that has corners."""
     try:
         from . import wecorner
         if obj is None or obj.Document.getObject(obj.Name) is None or Gui.Control.activeDialog():
@@ -1861,7 +1861,7 @@ def system_of(obj):
 
 
 class EditSystemCommand:
-    ""
+    """SolidWorks 2025's Edit Structure System: back into an existing system (the picked one, else the last)."""
 
     def GetResources(self):
         return {"Pixmap": _icon("metalwb.svg", "WE_EditStructureSystem"), "MenuText": "Edit Structure System",
@@ -1946,7 +1946,7 @@ class SecondaryCommand:
             panel.picked(o.Document.Name, o.Name, n)
 
 
-
+# ================================================================ SolidWorks 2024: length in the graphics area
 def primary_of_body(body):
     """The Primary Member whose members include body, else None."""
     if body is None:

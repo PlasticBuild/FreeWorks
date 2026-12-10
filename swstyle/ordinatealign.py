@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Tools > Dimensions > Align Ordinate: select one ordinate dimension and every
+dimension of its group (the same direction, from the same zero point) moves onto its row.
 
-
-
-
-
+An ordinate group in FreeWorks is DistanceX (or DistanceY) dimensions that share one point. FreeCAD
+draws a DistanceX at p2.y + s * LabelDistance (s the sign of p2.x - p1.x) and a DistanceY at
+p2.x - s * LabelDistance (as fwsketch.dimension.label_for)."""
 
 _FW_SEEN = set()
 

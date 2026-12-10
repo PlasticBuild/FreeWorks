@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' configurations, on the ConfigurationManager's table (configmanager.Table: a
+FreeCAD configuration table whose row 1 follows the active configuration's row).
 
+Each per-configuration value is a column of the table, aliased in row 1 the way SolidWorks'
+design table names its columns:
 
+    Suppress_Pocket     1 / 0     a feature suppressed in that configuration ($STATE@Pocket)
+    Pad_Length          5 / 8     a value set "This configuration" (D1@Pad)
+    Comp_Component001   1 / 0     an assembly component suppressed in that configuration
+    Description         text      Configuration Properties > Description ($DESCRIPTION)
+    PartNumber          text      Bill of Materials part number ($PARTNUMBER)
+    SuppressNew         1 / 0     "Suppress new features and mates" ($NEVER_EXPANDED... SolidWorks'
+                                  Advanced Options)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+A feature's Suppressed and a value's property hold an expression on the row 1 cell, so FreeCAD
+recomputes them when the configuration changes; assembly components (FreeWorks' own suppress)
+are applied after Show Configuration.
+"""
 
 _FW_SEEN = set()
 
@@ -129,10 +129,10 @@ def _scope(t, scope):
 
 # ----------------------------------------------------------------------------- one undo step
 def _in_step(doc):
-    ""
-
-
-
+    """A step is already open for this edit (the Modify box opens one before it sets the value):
+    the table's cells and the dimension's binding go into that step, so one Undo takes the whole
+    edit back, as in SolidWorks. A step of their own would leave the box's step holding only the
+    value it set: Undo once and the dimension lost its configurations (cfgmod_check)."""
     try:
         if getattr(doc, "HasPendingTransaction", False):
             return True
@@ -163,8 +163,8 @@ def is_suppressed(obj):
 
 
 def set_suppressed(obj, on, scope="this"):
-    ""
-
+    """Suppress / Unsuppress in This configuration, All configurations or the named ones
+    (SolidWorks' Suppress with the Configurations choice). Returns the table."""
     doc = obj.Document
     t = table(doc)
     alias = SUPPRESS + _safe(obj.Name)
@@ -214,10 +214,10 @@ def configured(obj, prop):
 
 
 def set_value(obj, prop, value, scope="all", old=None):
-    ""
-
-
-
+    """SolidWorks' Modify box with This configuration / All configurations / Specify
+    configurations: prop is a property ("Length") or a named sketch constraint
+    ("Constraints.Width"). With All configurations and nothing configured yet, the value is
+    simply set."""
     doc = obj.Document
     t = cm.table(doc)
     alias = _alias_for(obj, prop)
@@ -335,8 +335,8 @@ def rename(t, old, new):
 
 
 def _rename_meta(doc, old, new):
-    ""
-
+    """A renamed configuration keeps what is kept by name: its parent, its derived configurations
+    (SolidWorks keeps them under it), its Rebuild/Save and Display Data marks and display data."""
     meta = dict(doc.Meta or {})
     keys = (cm.PARENT, cm.MARK, cm.DISPLAY_MARK, "FreeWorks:CfgDisplayData:", "FreeWorks:CfgMass:",
             "SWMassOverride@") + tuple(cm.EXTRAS.values())
@@ -523,8 +523,8 @@ def _patch_fmmenu():
 
     fmmenu.entries = entries
 
-
-
+    # Newer tree menus put Suppress in the context row over the menu, as SolidWorks does; with
+    # several configurations SolidWorks' row button drops down This / All / Specify.
     old_row = getattr(fmmenu, "_tree_row", None)
     if old_row is not None:
         def _tree_row(shell, target, kind, row_entries, *more, **named):

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""SolidWorks' Edit Sketch Plane (fix63): right-click a sketch > Edit Sketch Plane opens the Sketch
+Plane PropertyManager. Its Sketch Plane/Face box holds the sketch's plane; a click on another
+plane or flat face moves the sketch there at once (a preview), OK keeps it in one undo step,
+Cancel puts the sketch back. FreeCAD's own Map Sketch box (a list of attachment modes) is not
+used."""
 
 _FW_SEEN = set()
 
@@ -66,11 +66,11 @@ def _base_of(sketch):
 
 
 def earlier(sketch, obj, sub):
-    ""
-
-
-
-
+    """features-422: a face clicked on the part as shown belongs to the last feature, which is often
+    built on this very sketch; attaching the sketch there made a loop (the sketch, its boss and the
+    fillet after it never rebuilt). SolidWorks rolls the part back while the sketch plane is edited,
+    so the face is the same face of the part before the sketch's feature. Returns (obj, sub), or
+    None when the face did not exist before the sketch's feature."""
     try:
         if obj is not sketch and sketch not in obj.OutListRecursive:
             return obj, sub

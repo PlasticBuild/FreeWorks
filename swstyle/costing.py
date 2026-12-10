@@ -1,31 +1,31 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Costing (Evaluate > Costing), as a rough match, in its own Task Pane tab.
 
+The pane, top to bottom, as SolidWorks lays it out:
 
+- Method (SolidWorks' template): Machining, Sheet Metal, Casting, Plastic, 3D Printing.
+- Material: the part's material (or another), its cost per kg (kept per material).
+- Stock Body (Machining): Block, Cylinder or Plate, with the extra added on every side.
+- Quantity to Produce: Total number of parts, Lot size.
+- Shop rate per hour, Setup cost per lot, Markup / Discount (%).
+- Estimated Cost per Part, the difference to the baseline (Set Baseline), Cost Breakdown
+  (Material, Manufacturing, Setup, Tooling, Markup) and Generate Report (HTML).
+- Operations (SolidWorks' CostingManager): the setup and the operations found on the part
+  (stock removal, drilling each hole size, finishing, edge breaking; laser cutting, bends and
+  pierces; pouring and fettling; moulding cycles; printing and support removal), each with its
+  quantity, time and cost; right-click: Exclude from Costing / Include in Costing, Override Cost,
+  Remove Override.
 
+- Costing template (Launch Template Editor): a shop's own template, saved as a .fwcost file in the user's
+  "Costing Templates" folder: the shop rate and setup cost, a time factor for each operation, its own material
+  prices, and custom operations (a cost per part or per lot) that every part costed with it gets.
+- Custom operations of one part: right-click the operations > Add Custom Operation (a name and a cost per part or
+  per lot), Delete Custom Operation.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The settings, overrides and the baseline are kept in the part (Document Meta "FwCosting").
+The numbers are estimates from plain rules (removal rates, cutting speeds, cycle times), not
+quotes: Override Cost puts a shop's own figure on any operation.
+"""
 
 _FW_SEEN = set()
 
@@ -172,12 +172,12 @@ def settings(doc):
     from . import material
     part = material.current(doc)[1] or ""
     if part and part != out.get("part_material", ""):
-
+        # the part got a material (or another one) since Costing was last used: cost it with that, as SolidWorks does
         out["material"] = part
         out["price"] = 0.0
     out["part_material"] = part
     if not out["material"]:
-
+        # a part with no material is costed with the template's material, as SolidWorks does
         out["material"] = TEMPLATE_MATERIAL
     if not out["price"]:
         out["price"] = out["prices"].get(out["material"]) or default_price(out["material"])
@@ -416,8 +416,8 @@ def _assembly(doc):
 
 
 def assembly_parts(doc, times=1, out=None):
-    ""
-
+    """[(part document, how many per assembly)] of an assembly's components, sub-assemblies opened
+    up (SolidWorks' Costing on an assembly costs each part it uses)."""
     from . import asmcore
     out = {} if out is None else out
     asm = _assembly(doc)
@@ -465,7 +465,7 @@ def assembly_report(doc, folder=None):
         esc(d.Label or d.Name), n, "-" if e is None else "%.2f" % e, "-" if c is None else "%.2f" % c, esc(note))
         for d, n, e, c, note in r["rows"])
     text = ["<!doctype html><html><head><meta charset='utf-8'><title>%s</title>" % esc((doc.Label or doc.Name) + " - Costing"),
-            "<style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px}table{border-collapse:collapse;margin:6px 0 18px}"
+            "<style>body{font-family:Segoe UI, .AppleSystemUIFont, Arial, sans-serif;margin:24px}table{border-collapse:collapse;margin:6px 0 18px}"
             "td,th{border:1px solid #bbb;padding:4px 10px;text-align:left}th{background:#e8eef6}</style></head><body>",
             "<h1>%s</h1><p>Costing &middot; %s</p>" % (esc(doc.Label or doc.Name), time.strftime("%Y-%m-%d %H:%M")),
             "<h2>Estimated cost per assembly: %.2f</h2>" % r["each"],
@@ -489,7 +489,7 @@ def report(doc, folder=None):
                    (esc(n), q, m, c, "excluded" if off else ("override" if ov else "")) for _k, n, q, m, c, off, ov in r["rows"])
     br = "".join("<tr><td>%s</td><td>%.2f</td></tr>" % (esc(k), v) for k, v in r["breakdown"].items())
     text = ["<!doctype html><html><head><meta charset='utf-8'><title>%s</title>" % esc((doc.Label or doc.Name) + " - Costing"),
-            "<style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px}table{border-collapse:collapse;margin:6px 0 18px}"
+            "<style>body{font-family:Segoe UI, .AppleSystemUIFont, Arial, sans-serif;margin:24px}table{border-collapse:collapse;margin:6px 0 18px}"
             "td,th{border:1px solid #bbb;padding:4px 10px;text-align:left}th{background:#e8eef6}</style></head><body>",
             "<h1>%s</h1><p>Costing &middot; %s</p>" % (esc(doc.Label or doc.Name), time.strftime("%Y-%m-%d %H:%M")),
             "<h2>Estimated cost per part: %.2f</h2>" % r["each"],
@@ -810,8 +810,8 @@ if Gui is not None:
             return path
 
     class TemplateEditor(QtWidgets.QDialog):
-        ""
-
+        """SolidWorks' Costing Template Editor, as one box: the shop rate and setup, each operation's time factor,
+        the template's material prices and its custom operations. Save writes the .fwcost file."""
 
         def __init__(self, parent=None, name="Default"):
             super().__init__(parent or Gui.getMainWindow())

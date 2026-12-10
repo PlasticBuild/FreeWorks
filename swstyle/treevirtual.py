@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The FeatureManager's own folders at the top of a part: History, Sensors and Annotations.
 
+The tree (fmtree) puts the part's sensors (evaluate2.Sensor) under Sensors and the 3D annotations
+(mbd.py's Annotations group) under Annotations. Their right-click menus, as in SolidWorks:
 
+- History: Hide/Show Tree Items..., Collapse Items, Customize Menu
+- Sensors: Add Sensor..., Hide/Show Tree Items..., Collapse Items, Customize Menu
+  (a sensor itself: double-click or Edit Sensor... opens it; its own menu is the feature menu)
+- Annotations: Details... (Annotation Properties: the display filter), Display Annotations,
+  Show Feature Dimensions, Show Reference Dimensions, Show DimXpert Annotations, then the tree items
 
-
-
-
-
-
-
-
-
-
-
+The display settings are the part's Document Properties > Detailing ones (kept in the document),
+so the Options box and this menu always agree.
+"""
 
 _FW_SEEN = set()
 
@@ -79,7 +79,7 @@ def set_annotations_shown(on):
 
 
 class AnnotationProperties(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Annotation Properties (Annotations folder > Details...): the display filter."""
 
     def __init__(self, doc, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -149,7 +149,7 @@ def add_sensor():
 
 
 def edit_sensor(obj):
-    ""
+    """SolidWorks' Edit Sensor: the Sensor PropertyManager on this sensor."""
     try:
         from . import sensorpm
         return sensorpm.open_page(obj.Document, obj)
@@ -257,11 +257,11 @@ def _rename_folder(doc):
 
 
 def _annotation_tail(doc, view):
-    ""
-
-
-
-
+    """The rest of SolidWorks 2024's Annotations folder menu (read 11-11):
+    Show Reference Annotations, List Annotations in Tree View / Dynamic Annotation Views, Show All
+    Views in Dynamic View Mode / Insert Annotation View, Automatically Place into Annotation Views,
+    Enable Annotation View Visibility / Go To..., Collapse Items / Rename tree item,
+    Hide/Show Tree Items... (no heading)."""
     from . import fmmenu
     ok = doc is not None
     tick = lambda on, t: ("✓ " if on else "") + t
@@ -300,7 +300,7 @@ def entries(kind, doc, view=None):
     out = []
     add = out.append
     if kind == "sensors":
-
+        # sensorsmenu-1120: SolidWorks 2024's Sensors folder (read 11-19): no heading, Add Sensor... then the
         # tree items, Customize Menu after a line
         add(("AddSensor", "Add Sensor...", lambda: fmmenu._later(add_sensor), doc is not None))
         add(("-", None, None, False))
@@ -328,7 +328,7 @@ def entries(kind, doc, view=None):
     return out
 
 
-
+# ------------------------------------------------------------------ annotation views (SolidWorks)
 NOTES_AREA = "Notes Area"
 UNASSIGNED_ITEMS = "Unassigned Items"
 # the standard annotation views and the face normal each one looks at (FreeCAD's Front looks along +Y)
@@ -371,10 +371,10 @@ def _face_normal(obj):
 
 
 def view_of(obj):
-    ""
-
-
-
+    """The annotation view a part's 3D annotation shows under (SolidWorks' Annotations folder): the one it was
+    put in, else with Automatically Place into Annotation Views on: Notes Area for a note on no geometry, the
+    standard view square to its face (or to the view it was made in); else Unassigned Items. None: not a 3D
+    annotation."""
     if obj is None or not hasattr(obj, "Kind") or "References" not in getattr(obj, "PropertiesList", []):
         return None
     put = str(getattr(obj, VIEW_PROP, "") or "")
@@ -392,8 +392,8 @@ def view_of(obj):
 
 
 def set_auto_place(doc, on):
-    ""
-
+    """Automatically Place into Annotation Views: turned off, the annotations placed so far stay in their views
+    (SolidWorks); only new ones go to Unassigned Items."""
     if not on and doc is not None:
         for o in list(doc.Objects):
             name = view_of(o)
@@ -466,8 +466,8 @@ def put_in_view(doc, name, annotations):
 
 
 class AnnotationViewPanel:
-    ""
-
+    """SolidWorks' Annotation View PropertyManager (Annotations folder > Insert Annotation View): the view's
+    orientation (a standard view) and the annotations to move into it."""
 
     def __init__(self, doc):
         from PySide import QtCore, QtWidgets as W
@@ -544,3 +544,19 @@ def insert_annotation_view(doc):
     panel = AnnotationViewPanel(doc)
     Gui.Control.showDialog(panel)
     return panel
+
+
+try:    # SolidWorks: the annotation view rows' menu, Activate and Hide / Show (annotviewrows, off by default)
+    import sys as _fw_sys
+    from . import annotviewrows as _fw_viewrows
+    _fw_viewrows.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("treevirtual.py:view rows install", _fw_err)
+
+
+try:    # SolidWorks: Details... with the whole Detailing display filter (annotdetails, off by default)
+    import sys as _fw_sys
+    from . import annotdetails as _fw_details
+    _fw_details.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("treevirtual.py:details install", _fw_err)

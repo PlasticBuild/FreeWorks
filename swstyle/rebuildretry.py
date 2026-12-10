@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A second rebuild where FreeCAD lost an element name, as SolidWorks never shows it.
 
+Suppress and unsuppress an early feature, change a sketch and change it back, or reorder and
+reorder back: SolidWorks rebuilds the part as it was. FreeCAD sometimes keeps the old element
+names of the features after the change, and a fillet or a cut then fails with "Invalid edge link:
+;#3baf:8;:H26f,E.Edge1" or "Invalid shape name N_Axis" although the edge is there. Rebuilding
+those features (and the ones after them) once more finds the edge again.
 
+After a rebuild that leaves such errors this touches the failed features and everything after
+them in their body and rebuilds once more, at most once per rebuild (no loop). What fails after
+that is a real error, and What's Wrong says so.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+SolidWorks also goes on past a failed feature. The part shows the model as it was before that
+feature, and the features after it still rebuild on it: a configuration's suppressed features
+are suppressed, and a pattern after a failed fillet follows the new sizes. FreeCAD stops. The
+failed feature keeps its last good shape, so the part shows the old sizes, and the features after
+it are not rebuilt at all. carry_on() does what SolidWorks does after such a rebuild: the failed
+feature takes the shape of the feature before it, and the features after it, up to the rollback
+bar, are rebuilt one by one.
+"""
 
 _FW_SEEN = set()
 
@@ -177,9 +177,9 @@ def _remember(doc):
 
 
 def _repick_failed(doc, failed):
-    ""
-
-
+    """A fillet that lost its edges after suppress and back, or a change and back: SolidWorks keeps
+    them. The edges are found again by where they were when it last built (same names picked
+    fresh, or the names they have now)."""
     try:
         from . import picksgeo
     except Exception:
@@ -228,7 +228,7 @@ def _failed_bodies(doc):
 
 
 def _fallback(obj):
-    ""
+    """A failed feature shows the model as it was before it (SolidWorks), not its old result."""
     base = getattr(obj, "BaseFeature", None)
     if base is None:
         return False
@@ -249,7 +249,7 @@ _carried = [0]      # how many carry_on passes changed something (for the checks
 
 
 def carry_on(doc):
-    ""
+    """Rebuild past the failed features of each body, as SolidWorks does. True when something changed."""
     if doc.Name in _busy:
         return False
     changed = False
@@ -348,7 +348,7 @@ def _carry_later(name):
     try:
         from . import whatswrong
         # a real error is shown even when no fallback shape changed; after_recompute keeps the box
-
+        # from opening over and over (during a drag, or again for FreeWorks' own follow-up recomputes)
         getattr(whatswrong, "after_recompute", whatswrong.after_rebuild)(doc)
         if changed:
             box = whatswrong.dialog()

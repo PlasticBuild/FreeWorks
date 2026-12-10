@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Cartoon display (View > Display > Cartoon): the model drawn like a cartoon, in a few
+flat bands of its own colours with thick black outlines.
 
-
-
-
-
-
-
+Cartoon is a toggle on the active view. On, faces are shaded in three flat bands (lit, half, shade)
+from a light above left, instead of smooth shading, and every edge and the outline of curved faces
+is drawn black and thick. It changes the look of that view only, never the part or its colours,
+and is not kept in the file, as in SolidWorks.
+"""
 
 _FW_SEEN = set()
 

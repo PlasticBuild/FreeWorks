@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' assembly Configuration Properties > Advanced Options for what is added later.
 
+- Suppress new features and mates: a mate added while another configuration is shown is
+  suppressed in this one (the part side, features, is configs.new_feature).
+- Hide new components: a component added while another configuration is shown is hidden here.
+- Suppress new components: ... is suppressed here.
 
-
-
-
-
-
-
-
+The two component options are table columns (HideNewComp, SuppressNewComp, 1/0) like SuppressNew.
+The per-configuration values go in asmconfigure's columns (MateSup_, Hide_, Comp_), so Show
+Configuration and Configure Component see them."""
 
 _FW_SEEN = set()
 

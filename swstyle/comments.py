@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' feature comments and the FeatureManager's Comments folder.
 
+Right-click a feature > Comment > Add Comment (or Edit Comment once it has one) opens the Comment
+window: a text box with Date/Time Stamp (puts the date, time and user name at the cursor),
+Capture Screen Image (puts a picture of the graphics area at the cursor), the comment's Status
+(Description, High Priority, Low Priority, Complete, Reminder: its colour in the tree) and
+Save and Close. Closing it any other way asks whether to save.
 
+The text is kept on the feature (Comment, plain text; CommentHtml, with the pictures;
+CommentStatus), as parttools.set_comment always did, so the tree's comment indicator, its tooltip
+and the status colours keep working. A Comments folder near the top of the tree lists every
+commented item (a row per item: its name and the comment's first line; double-click opens
+the comment). It comes with
+the first comment and goes with the last, as in SolidWorks. Right-click:
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- a comment: Edit Comment..., Comment Status..., Go to Feature, Delete Comment
+- the folder: Show All Comments (one window with every comment), Delete All Comments
+"""
 
 _FW_SEEN = set()
 
@@ -370,7 +370,7 @@ def delete_all(doc, ask=True):
 
 # --------------------------------------------------------------------------- the Comment window
 def stamp():
-    ""
+    """Date/Time Stamp: what SolidWorks puts at the cursor."""
     try:
         user = getpass.getuser()
     except Exception:
@@ -587,8 +587,8 @@ def _comment_menu(menu, shell, target, doc):
 
 
 class _DocWatch:
-    ""
-
+    """pkg240: the Comments folder follows deletes, undo and redo. Deleting a commented feature left
+    its row behind with no item (SolidWorks drops the comment with the feature)."""
 
     def _soon(self, doc):
         name = getattr(doc, "Name", None)

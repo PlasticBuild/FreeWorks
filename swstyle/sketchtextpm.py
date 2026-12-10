@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sketch Text PropertyManager (tester SK7-04: a modal box with no curve or alignment).
 
-
-
-
-
-
-
+Curves (pick sketch lines, arcs or splines for the text to run along), Text, Bold / Italic,
+Rotate, Alignment (Left / Center / Right / Fit), Flip vertical / Flip horizontal, Width factor,
+Spacing, the font and its height; without a curve, the start point (pick a point or type it).
+The text previews live; the check keeps it as one unit (sketchtext's record, Block relations),
+the cross takes it back. Picking a text and clicking Text edits it on this page.
+"""
 
 _FW_SEEN = set()
 
@@ -26,7 +26,7 @@ import os
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from . import unitbox
+from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import paths, relationspm, sketchtext, sketchtoolpm
 
@@ -144,7 +144,7 @@ def property_value(doc, name):
 
 
 def resolve_properties(text, doc):
-    ""
+    """$PRP:"name" in a sketch text: the property's value, as SolidWorks shows it."""
     import re
     return re.sub(r'\$PRP:"([^"]*)"', lambda m: property_value(doc, m.group(1)), text)
 
@@ -248,7 +248,7 @@ def _placed(shape, m):
 
 
 def _glyph_icon(kind):
-    ""
+    """A small SolidWorks-like picture for the Sketch Text toggles (no SolidWorks artwork)."""
     from PySide import QtGui
     pm = QtGui.QPixmap(20, 20)
     pm.fill(QtCore.Qt.transparent)
@@ -338,7 +338,7 @@ class SketchTextPage(sketchtoolpm.ToolPage):
             row.addWidget(w)
         self.bold.setChecked(bool(b.get("bold")))
         self.italic.setChecked(bool(b.get("italic")))
-
+        # SolidWorks: Link to Property puts $PRP:"name" in the text; the sketch shows its value
         self.prop_button = _toggle(g.body, "Prop", "Link to Property", checkable=False,
                                    name="SWTextLinkProperty")
         self.prop_button.setObjectName("SWTextLinkProperty")
@@ -347,7 +347,7 @@ class SketchTextPage(sketchtoolpm.ToolPage):
         row.addWidget(self.prop_button)
         row.addStretch(1)
         g.content.addLayout(row)
-
+        # SolidWorks: one row of icon toggles under the text: Left / Center / Right / Full Justify (one of
         # them), then Flip Vertical and Flip Horizontal
         self.align = {}
         row = QtWidgets.QHBoxLayout()
@@ -373,7 +373,7 @@ class SketchTextPage(sketchtoolpm.ToolPage):
         g.content.addLayout(row)
         form = QtWidgets.QFormLayout()
         self.width = self._num(g, b.get("width", 100.0), "%", 1.0, 1000.0, "Width factor")
-
+        # SolidWorks' Spacing is a percentage of the font's own letter spacing (100% = as the font has it)
         pct = b.get("spacing_pct")
         if pct is None:
             h = float(b.get("height", 5.0)) or 5.0
@@ -395,7 +395,7 @@ class SketchTextPage(sketchtoolpm.ToolPage):
         x, y = self._at or (b.get("x", 0.0), b.get("y", 0.0))
         self.x = self._num(g, x, " mm", -1e6, 1e6, "Start X (no curve)")
         self.y = self._num(g, y, " mm", -1e6, 1e6, "Start Y (no curve)")
-
+        # SolidWorks: "Use document font" (on: the document's annotation font; off: Font... picks one)
         self.doc_font = QtWidgets.QCheckBox("Use document font", g.body)
         self.doc_font.setObjectName("SWTextUseDocumentFont")
         if "font" in b:          # editing a text: as it was made
@@ -405,7 +405,7 @@ class SketchTextPage(sketchtoolpm.ToolPage):
         for label, w in (("Width factor:", self.width), ("Spacing:", self.spacing), ("Rotate:", self.angle)):
             form.addRow(label, w)
         form.addRow(self.doc_font)
-
+        # SolidWorks: Font... (greyed while Use document font is on) opens the Choose Font box
         # with the font and its height; the text starts where it is clicked (or on its curve),
         # so there are no X/Y boxes on the page (fix58)
         self.font_button = QtWidgets.QPushButton("Font...", g.body)
@@ -448,7 +448,7 @@ class SketchTextPage(sketchtoolpm.ToolPage):
         self.text.insert('$PRP:"%s"' % pick)
 
     def choose_font(self):
-        ""
+        """SolidWorks' Choose Font box: the font, its style (Bold / Italic) and the height."""
         if self.doc_font.isChecked():
             self.doc_font.setChecked(False)     # a font of its own: no longer the document's
         box = QtWidgets.QDialog(self)
@@ -634,7 +634,7 @@ class SketchTextPage(sketchtoolpm.ToolPage):
                 _fw_log("sketchtextpm.py:630", _fw_err)
 
     def place_at(self, p):
-        ""
+        """A click in empty space: the text starts there (SolidWorks: click to place)."""
         if p is None:
             return
         self.x.setValue(p[0])

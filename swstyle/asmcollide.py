@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Move/Rotate Component options Collision Detection and Physical Dynamics.
 
+Collision Detection: while a component is dragged (or moved by Delta XYZ), the moved
+components are checked against the others (All components, or These components). Stop at
+collision puts them back where they last did not overlap. Dragged part only checks just the
+dragged component, not the ones its mates carry. Highlight faces shows the colliding components
+in red. Sound beeps.
 
-
-
-
-
-
-
-
+Physical Dynamics: the dragged component pushes the components it runs into (a free component
+it touches moves with it). Sensitivity sets how far ahead a touch is felt."""
 
 _FW_SEEN = set()
 
@@ -27,6 +27,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 RED = (1.0, 0.25, 0.25)
 TOUCH = 1e-3            # mm^3 of common volume that counts as a collision
@@ -66,9 +67,9 @@ SIMPLE = ("Part::GeomPlane", "Part::GeomCylinder", "Part::GeomCone", "Part::Geom
 
 
 def complex_only(comp):
-    ""
-
-
+    """Ignore complex surfaces: a component whose faces are all splines or other complex
+    surfaces is left out of the check (SolidWorks checks planes, cylinders, cones, spheres and
+    tori only)."""
     s = _shape(comp)
     if s is None or s.isNull() or not s.Faces:
         return False
@@ -101,8 +102,8 @@ def collisions(asm, moved, among=None, gap=0.0, ignore_complex=False, this_confi
 
 
 def _contact_push(m, o, d):
-    ""
-
+    """How far o goes when m, moved by d, runs into it: along d until the two just touch (as
+    SolidWorks pushes, the pushed part kept against the pusher), at most d."""
     u = App.Vector(d)
     u.normalize()
     try:
@@ -114,6 +115,18 @@ def _contact_push(m, o, d):
     return u * go
 
 
+SLIDE_PARAM = "PhysicalDynamicsSlide"   # a mated part pushed goes the way its mates let it (off by default)
+
+
+def slide_on():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(SLIDE_PARAM, False)
+
+
+def _moved_from(o, start_plc, tol=1e-6):
+    p = o.Placement
+    return (p.Base - start_plc.Base).Length > tol or not p.Rotation.isSame(start_plc.Rotation, 1e-9)
+
+
 def _mated(asm, comp):
     """comp has a live mate (one that can hold it where it is)."""
     for j in ac.mates(asm):
@@ -123,6 +136,9 @@ def _mated(asm, comp):
             if r and r[0] is comp:
                 return True
     return False
+
+
+SLIDE_TRIES = 4        # pushes along the mates' free way per drag step
 
 
 class Watch(QtCore.QObject):
@@ -262,6 +278,7 @@ class Watch(QtCore.QObject):
         when o could go (its mates let it move that way), else everything the solve moved is
         put back."""
         keep = {c.Name: App.Placement(c.Placement) for c in dragged}
+        before = App.Placement(App.Vector(start), App.Rotation(o.Placement.Rotation))     # o before the push
         try:
             ac.solve(self.asm)
         except Exception as _fw_err:
@@ -269,7 +286,24 @@ class Watch(QtCore.QObject):
         for c in dragged:
             c.Placement = keep[c.Name]
         went = o.Placement.Base - start
-        return (went - d).Length < 1e-4 * max(1.0, d.Length)
+        if (went - d).Length < 1e-4 * max(1.0, d.Length):
+            return True
+        if not slide_on():
+            return False
+        # SolidWorks' Physical Dynamics: a pushed part goes the way its mates let it (a slider on a
+        # slanted rail slides along it, a lever on a hinge turns) as far as the push needs: pushed
+        # again from where the mates left it until the pusher no longer runs into it
+        for _i in range(SLIDE_TRIES):
+            if not any(overlap(m, o) > TOUCH for m in dragged):
+                return _moved_from(o, before)
+            o.Placement = App.Placement(o.Placement.Base + d, o.Placement.Rotation)
+            try:
+                ac.solve(self.asm)
+            except Exception as _fw_err:
+                _fw_log("asmcollide.py:slide", _fw_err)
+            for c in dragged:
+                c.Placement = keep[c.Name]
+        return _moved_from(o, before) and not any(overlap(m, o) > TOUCH for m in dragged)
 
     def _sweep(self, dragged, check, among, flags):
         """The dragged components moved in small steps from where they were clean to where they
@@ -299,7 +333,7 @@ class Watch(QtCore.QObject):
             put(f)
             hits = collisions(self.asm, check, among, **flags)
             if hits:
-                lo, hi = float(i - 1) / n, f
+                lo, hi = float(i - 1) / n, f      # close in on the contact, as SolidWorks stops right at it
                 for _ in range(16):         # asmpkg354: to a few hundredths of a micron, the faces touch
                     mid = (lo + hi) / 2.0
                     put(mid)
@@ -319,10 +353,10 @@ class Watch(QtCore.QObject):
             if vo is None or c.Name in self.lit:
                 continue
             try:
-                self.lit[c.Name] = (vo.OverrideMaterial, vo.ShapeMaterial)
+                self.lit[c.Name] = (vo.OverrideMaterial, linkmat.get(vo))
                 m = App.Material()
                 m.DiffuseColor = RED
-                vo.ShapeMaterial = m
+                linkmat.put(vo, m)
                 vo.OverrideMaterial = True
             except Exception as _fw_err:
                 _fw_log("asmcollide.py:326", _fw_err)
@@ -333,7 +367,7 @@ class Watch(QtCore.QObject):
             c = comps.get(name)
             if c is not None:
                 try:
-                    c.ViewObject.ShapeMaterial = material
+                    linkmat.put(c.ViewObject, material)
                     c.ViewObject.OverrideMaterial = override
                 except Exception as _fw_err:
                     _fw_log("asmcollide.py:337", _fw_err)
@@ -361,7 +395,7 @@ class _Press(QtCore.QObject):
 
 
 def _app_filter(name, types, flt, on=True):
-    ""
+    """FreeWorks' one application event filter (events.py) when it is there, else Qt's own."""
     try:
         from . import events
         if on:

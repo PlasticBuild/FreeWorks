@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Ambient and Specularity for each light (the light PropertyManager's Basic sliders,
+beside Brightness).
 
+Coin lights a scene with each light's colour times its intensity, for both the diffuse and the
+specular part, and gives a light no ambient part at all. SolidWorks sets three amounts per light:
+Ambient (light from everywhere that the light adds to the scene, so its side away from the light is
+not black), Brightness and Specularity (how much highlight it puts on shiny faces).
 
+Here each light keeps its two extra amounts (FreeCAD's own lights in this add-on's parameters, the
+lights added from the DisplayManager as properties of their object). Right after Coin has set a light
+up for drawing, a callback node next to it sets that light's ambient and specular parts in OpenGL, so
+the faces drawn after it are lit that way. This works both in plain shading (OpenGL's lighting reads
+them) and with RealView Graphics (its shader reads gl_LightSource ambient and specular).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+The defaults (Ambient 0 %, Specularity 100 % of Brightness) are what Coin does already. A light left
+at them is not touched at all.
+"""
 
 _FW_SEEN = set()
 

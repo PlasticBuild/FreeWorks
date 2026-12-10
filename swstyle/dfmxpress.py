@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' DFMXpress (Tools > Xpress Products > DFMXpress, Evaluate > Manufacturability Check),
+as a Task Pane tab of its own, laid out as SolidWorks lays it out:
 
+- Settings: the manufacturing process (Mill/Drill, Turn with Mill/Drill, Sheet Metal, Injection
+  Molding), Configure Rules... (each rule's limits, kept in the user's settings), and for Injection
+  Molding the pull direction.
+- Run (Rerun after the first run), Close.
+- The results tree: Failed Rules and Passed Rules, each rule with its instances under it. Picking a
+  rule or an instance selects its faces and edges in the model and shows the rule's description and
+  the instance's values below the tree.
 
+The rules, per process:
+- Mill/Drill: hole depth to diameter ratio, holes with flat bottoms, hole entrance and exit surfaces,
+  partial holes, inner corner radii of milled features, deep pockets and slots, minimum wall thickness.
+- Turn with Mill/Drill: the Mill/Drill rules plus radii at inside shoulders of turned features and
+  keyways in bores.
+- Sheet Metal: hole diameter, hole to edge distance, hole spacing, bend radius, hole to bend distance.
+- Injection Molding: wall thickness (minimum and maximum), draft, sharp inside corners.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The checks are plain geometry on the part's solid (faces, edges, distances); they are rough
+matches, not a manufacturing engineer.
+"""
 
 _FW_SEEN = set()
 

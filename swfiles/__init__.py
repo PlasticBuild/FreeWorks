@@ -16,13 +16,31 @@
 
 
 import FreeCAD as App
+from contextlib import contextmanager
 
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles"
-TITLE = "SolidWorks files"
+TITLE = "SOLIDWORKS files"
 
 
 def params():
     return App.ParamGet(PARAMS)
+
+
+@contextmanager
+def native_labels():
+    """Keep source labels that are unique within each native part or mate scope."""
+    preferences = App.ParamGet("User parameter:BaseApp/Preferences/Document")
+    key = "DuplicateLabels"
+    original = preferences.GetBool(key, False)
+    existed = original or not preferences.GetBool(key, True)
+    preferences.SetBool(key, True)
+    try:
+        yield
+    finally:
+        if existed:
+            preferences.SetBool(key, original)
+        else:
+            preferences.RemBool(key)
 
 
 def msg(text):

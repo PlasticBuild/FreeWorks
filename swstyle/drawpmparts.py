@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: the PM groups that SolidWorks' annotation PropertyManagers share.
 
-
-
-
-
-
-
-
-
+  Style   five buttons (Apply default attributes, Add or Update a Style, Delete a Style, Save a Style, Load Style)
+          and the style list (<NONE> first). A style is every option of the PM (not the text), kept in the drawing
+          per kind of annotation; Save/Load write and read a .fwstyle file (JSON) to share styles.
+  Layer   the drawing's layers ("-None-" first) and Layer Properties...: name, description, on/off, colour, line
+          style and thickness. An annotation on a layer takes its colour, style and thickness, and hides when
+          the layer is off. The current layer (the arrow in Layer Properties) is the default for new items.
+  Format  Use document font, Font... (greyed while the document font is used).
+"""
 
 _FW_SEEN = set()
 
@@ -73,7 +73,7 @@ def _set(doc, prop, value, tip):
 
 # =========================================================================== Style
 def _option_widgets(panel):
-    ""
+    """The PM's own options: named SW* widgets outside the Style and Layer groups, not the note text."""
     skip = getattr(panel, "_style_skip", set())
     out = []
     for w in panel.form.findChildren(QtWidgets.QWidget):
@@ -206,7 +206,7 @@ def _lifted(icon):
 
 
 def style_group(panel, kind=None):
-    ""
+    """SolidWorks' Style group, added where it is called (the top of the PM)."""
     kind = kind or panel.TITLE
     box, lay = D._group("Style", panel.form)
     row = QtWidgets.QHBoxLayout()
@@ -217,7 +217,7 @@ def style_group(panel, kind=None):
         b.setObjectName("SWStyle" + key)
         b.setToolTip(tip)
         b.setText(key)
-
+        # SolidWorks' five icon buttons (text ones made the pane wider than its 300 px): FreeCAD's own icon, else
         # the icon theme's
         # FreeCAD's own icon by name; the icon theme's names only through the theme (asking FreeCAD for them
         # printed "Cannot find icon: Std_Refresh", look audit BB37); last a drawn one, so no button is text only
@@ -474,7 +474,7 @@ def refresh_layers(doc):
 
 
 def layer_group(panel):
-    ""
+    """SolidWorks' Layer group: the layer combo (new items go on the current layer)."""
     box, lay = D._group("Layer", panel.form)
     row = QtWidgets.QHBoxLayout()
     panel.layer = QtWidgets.QComboBox(box)
@@ -528,8 +528,8 @@ def finish_layers(panel):
 
 
 class LayerDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Layers dialog: Name, Description, On/Off, Print, Color, Style, Thickness; New, Delete, Move;
+    the arrow column marks the current layer. A renamed layer keeps its items."""
     COLS = ("", "Name", "Description", "On/Off", "Print", "Color", "Style", "Thickness")
 
     def __init__(self, doc, parent=None):
@@ -671,7 +671,7 @@ class LayerDialog(QtWidgets.QDialog):
             now = self.table.item(r, 1).text().strip()
             if was and now and was != now:
                 renamed[was] = now
-        if renamed:
+        if renamed:                      # a renamed layer keeps its items (SolidWorks)
             for o in self.doc.Objects:
                 if getattr(o, "SWLayer", "") in renamed:
                     o.SWLayer = renamed[o.SWLayer]
@@ -703,7 +703,7 @@ def non_printing(doc):
     """The drawing items on layers set not to print."""
     off = {L["name"] for L in layers(doc) if not L.get("print", True)}
     out = [o for o in doc.Objects if getattr(o, "SWLayer", "") in off] if off else []
-
+    # SolidWorks' magnetic lines are a screen aid: they never print (usage run 11-27: Auto Balloon's lines were
     # in the PDF)
     return out + [o for o in doc.Objects if getattr(o, "SWAnnotation", "") == "MagneticLine" and o not in out]
 
@@ -763,8 +763,8 @@ PT = 25.4 / 72.0          # one point in mm
 
 
 class ChooseFontDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Choose Font: Font, Font Style, Height (Units in mm, or Points), Space, Effects (Strikeout,
+    Underline) and a sample."""
 
     def __init__(self, family="osifont", style="Regular", height=3.5, space=0.0, strike=False, underline=False,
                  parent=None):
@@ -1077,8 +1077,8 @@ LAYER_BAR = "SWLayerToolbar"
 
 
 class LayerBar(QtWidgets.QToolBar):
-    ""
-
+    """SolidWorks' Layer toolbar: Layer Properties and the layer list. With drawing items picked, the list shows
+    their layer and a pick moves them to the chosen layer; with nothing picked it sets the current layer."""
 
     def __init__(self, parent):
         super().__init__("Layer", parent)
@@ -1160,8 +1160,8 @@ def layer_bar():
 
 
 def _bar_tick():
-    ""
-
+    """The Layer toolbar (off until turned on in the toolbar list, as SolidWorks): live on a drawing, grey
+    elsewhere. It never shows or hides itself, so the sheet never moves under the pointer."""
     try:
         from . import drawdocprops
         drawdocprops.sync_active()

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Bodies to Keep: a cut that splits the part into pieces asks which ones to keep.
 
-
-
-
-
-
-
-
+When a new cut (Extruded Cut, Revolved Cut, Hole, Swept/Lofted Cut, a FreeWorks cut feature)
+leaves the body with more solids than it had, the Bodies to Keep box comes up once that cut's
+PropertyManager has closed: All bodies, or Selected bodies with a tick per body (picking a row
+shows that body). Selected bodies puts a Body-Delete/Keep after the cut that keeps only the
+ticked ones, in the cut's Undo step. Each cut asks once (a later rebuild that splits it again
+does not ask). Mod/FreeWorks/BodiesToKeep Ask false turns the box off.
+"""
 
 _FW_SEEN = set()
 

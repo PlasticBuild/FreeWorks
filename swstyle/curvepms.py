@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The SolidWorks PropertyManagers of Composite Curve and Curve Through Reference Points, and Edit
+Feature on every curve (Composite, Curve Through XYZ / Reference Points, Projected Curve).
 
-
-
-
-
-
-
-
+SolidWorks opens a PropertyManager for both curves, with or without picks made first: Composite
+Curve has one box, Entities to Join (edges, sketches, curves; they must meet end to end); Curve
+Through Reference Points has Through Points (in order) and Closed curve. The curve shows as the
+picks go in, and the check keeps it. Edit Feature (or a double-click) opens the same page on the
+curve; on a Curve Through XYZ Points it opens the Curve File dialog with its points.
+"""
 
 _FW_SEEN = set()
 
@@ -36,9 +36,9 @@ def _proxy_name(obj):
 
 
 class _AppEscape(QtCore.QObject):
-    ""
-
-
+    """While the page is open, Esc (not in a text or number field, no menu or dialog up) runs its Cancel. It is
+    an application filter installed after FreeWorks' others, so it sees the key first: on the PC the shared
+    Esc path (pmconfirm) did not find this page's Cancel, and the page stayed open with its preview."""
 
     def __init__(self, panel):
         super().__init__()
@@ -155,7 +155,7 @@ class CompositeCurvePM(PM):
         if shape.isNull() or not shape.Edges:
             raise RuntimeError("The picks have no edges to join.")
         if len(shape.Wires) != 1 or len(shape.Wires[0].Edges) != len(shape.Edges):
-
+            # SolidWorks: the entities of a composite curve must be contiguous
             raise RuntimeError("The entities must meet end to end, in one chain.")
 
 
@@ -202,9 +202,9 @@ class ReferencePointsCurvePM(PM):
 
 
 class XYZCurvePM(PM):
-    ""
-
-
+    """SolidWorks 2025's Curve Through XYZ Points PropertyManager: a Coordinate System box (empty: the
+    part's origin), the points table with Browse..., Save, Save As..., Insert and Delete, and Closed
+    curve. The points are X, Y, Z in the picked coordinate system, so the curve moves with it."""
     TITLE = "Curve Through XYZ Points"
     ICON = "FW_CurveThroughXYZPoints"     # the pack's picture (CURVES_THROUGH_XYZ_POINTS is not in it: Look audit row 22)
 
@@ -270,7 +270,7 @@ class XYZCurvePM(PM):
                 it = self.table.item(i, j)
                 if it is None or not it.text().strip():
                     continue
-                v = curves._length(it.text())
+                v = curves._length(it.text())   # in the part's unit, or the unit typed after it (SolidWorks)
                 if v is None:
                     _fw_log("curvepms.py:271", it.text())
                 else:
@@ -400,10 +400,10 @@ PIPES = ("PartDesign::AdditivePipe", "PartDesign::SubtractivePipe")
 
 
 class _PipeCorners:
-    ""
-
-
-
+    """SolidWorks sweeps along a path with sharp corners (a composite curve of a part's edges, a
+    sketched L) and mitres the corners; FreeCAD's Pipe starts on its "Transformed" corners, which
+    fail there ("A fatal error occurred when making the pipe"). A new Sweep starts on "Right
+    corner": the same result on a smooth path, the mitre at a corner. An App observer."""
 
     def slotCreatedObject(self, obj):
         try:

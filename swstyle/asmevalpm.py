@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Clearance Verification and Hole Alignment as PropertyManagers (Tools > Evaluate).
 
+Clearance Verification: Selected Items (the assembly, or the components picked), Check clearance
+between (Selected items / Selected items and the rest of the assembly), Minimum acceptable
+clearance, Calculate; Results (Clearance1 - 0.50mm with its two components, Ignore / Un-Ignore,
+Component view); Options (Show ignored clearances, Treat subassemblies as components, Ignore
+clearance equal to specified value, Make studied parts transparent, Create fasteners folder);
+Uninvolved Components (Wireframe, Hidden, Transparent, Use current). The gap shows as a red line
+with its value between the two closest points.
 
-
-
-
-
-
-
-
-
-
-
-
+Hole Alignment: Hole Alignment Deviation and Calculate; Results (Misaligned Hole1 - 0.300mm with
+the two holes; picking a row picks both hole faces in the view); Options (Treat subassemblies
+as components).
+"""
 
 _FW_SEEN = set()
 
@@ -169,7 +169,7 @@ class _Look:
         try:
             root = Gui.ActiveDocument.ActiveView.getSceneGraph()
             for node in self.nodes:
-                root.removeChild(node)
+                from . import scenedetach; scenedetach.detach_later(root, node)
         except Exception as _fw_err:
             _fw_log("asmevalpm.py:173", _fw_err)
         self.nodes = []
@@ -205,6 +205,22 @@ class ClearancePanel(_Picks, _Look):
         self.picked = []
         self._look_init()
         sel, lay = pm._box("Selected Items", "Clearance Verification", "ASSEMBLIES_CLEARANCE_VERIFICATION")
+        # Selection type (SOLIDWORKS): Components (as before) or Faces, checked face against face
+        self.face_picks = []
+        trow = QtWidgets.QHBoxLayout()
+        self.by_comp = QtWidgets.QRadioButton("Components")
+        self.by_comp.setObjectName("FW_ClearanceTypeComponents")
+        self.by_face = QtWidgets.QRadioButton("Faces")
+        self.by_face.setObjectName("FW_ClearanceTypeFaces")
+        self.by_comp.setChecked(True)
+        tgroup = QtWidgets.QButtonGroup(sel)
+        for b in (self.by_comp, self.by_face):
+            tgroup.addButton(b)
+            trow.addWidget(b)
+        trow.addStretch(1)
+        lay.addWidget(QtWidgets.QLabel("Selection type:"))
+        lay.addLayout(trow)
+        self.by_face.toggled.connect(lambda *_: self._type_changed())
         self.selected = self._pick_list("FW_ClearanceSelected")
         lay.addWidget(self.selected)
         lay.addWidget(QtWidgets.QLabel("Check clearance between:"))
@@ -215,7 +231,7 @@ class ClearancePanel(_Picks, _Look):
         self.only.setChecked(True)
         lay.addWidget(self.only)
         lay.addWidget(self.rest)
-        lay.addWidget(QtWidgets.QLabel("Minimum acceptable clearance:"))
+        lay.addWidget(QtWidgets.QLabel("Minimum acceptable clearance:"))      # pkg300: own line, as SolidWorks (side by side it widened the pane)
         row = QtWidgets.QHBoxLayout()
         self.minimum = QtWidgets.QDoubleSpinBox()
         self.minimum.setObjectName("FW_ClearanceMinimum")
@@ -288,6 +304,32 @@ class ClearancePanel(_Picks, _Look):
         self._observe()
 
     # ------------------------------------------------------------ picks
+    def faces_mode(self):
+        return getattr(self, "by_face", None) is not None and self.by_face.isChecked()
+
+    def _type_changed(self):
+        self.picked, self.face_picks, self.found = [], [], []
+        self.results.clear()
+        self.summary.setText("")
+        self._clear()
+        self._items()
+
+    def addSelection(self, doc, name, sub, pnt):
+        if not self.faces_mode():
+            return _Picks.addSelection(self, doc, name, sub, pnt)
+        if doc != self.asm.Document.Name:
+            return
+        comp = self._component_of(name, sub)
+        leaf = (sub or "").split(".")[-1]
+        if comp is not None and leaf.startswith("Face") and leaf[4:].isdigit():
+            QtCore.QTimer.singleShot(0, lambda: self.pick_face(comp, leaf))
+
+    def pick_face(self, comp, face):
+        if (comp, face) in self.face_picks:
+            return
+        self.face_picks.append((comp, face))
+        self._items()
+
     def pick(self, comp):
         if comp in self.picked:
             return
@@ -296,8 +338,15 @@ class ClearancePanel(_Picks, _Look):
 
     def _items(self):
         self.selected.clear()
+        if self.faces_mode():
+            for c, f in self.face_picks:
+                self.selected.addItem("%s@%s" % (f, c.Label))
+            self.rest.setVisible(bool(self.face_picks))
+            if not self.face_picks:
+                self.only.setChecked(True)
+            return
         if not self.picked:
-            self.selected.addItem(self.asm.Document.Label)
+            self.selected.addItem(self.asm.Document.Label)       # the whole assembly, as SolidWorks starts
         for c in self.picked:
             self.selected.addItem(c.Label)
         self.rest.setVisible(bool(self.picked))     # with items picked only (no greyed choice)
@@ -308,6 +357,8 @@ class ClearancePanel(_Picks, _Look):
     def compute(self):
         from . import asmevaluate as ae
         self._clear()
+        if self.faces_mode():
+            return self._compute_faces()
         mode = "rest" if self.rest.isChecked() and self.picked else "all"
         rows = ae.clearances(self.asm, self.picked, self.minimum.value(), mode, self.ignore_equal.isChecked(),
                              self.subassemblies.isChecked())
@@ -322,6 +373,25 @@ class ClearancePanel(_Picks, _Look):
                                "labels": (ae._label(a), ae._label(b)),
                                "fastener": asmtools.is_fastener(a) or asmtools.is_fastener(b)})
         self._list()
+        return self.found
+
+    def _compute_faces(self):
+        from . import asmevaluate as ae
+        from . import asmtools
+        mode = "rest" if self.rest.isChecked() and self.face_picks else "all"
+        rows = ae.face_clearances(self.asm, self.face_picks, self.minimum.value(), mode, self.ignore_equal.isChecked(),
+                                  self.subassemblies.isChecked())
+        self.found = []
+        for a, fa, b, fb, d, p, q in rows:
+            la = "%s@%s" % (fa, ae._label(a))
+            lb = "%s@%s" % (fb, ae._label(b)) if fb else ae._label(b)
+            self.found.append({"a": a, "b": b, "gap": d, "p": p, "q": q,
+                               "key": "%s|%s" % tuple(sorted(("%s.%s" % (a.Name, fa), "%s.%s" % (b.Name, fb or "")))),
+                               "labels": (la, lb),
+                               "fastener": asmtools.is_fastener(a) or asmtools.is_fastener(b)})
+        self._list()
+        if not self.face_picks:
+            self.summary.setText("Select two faces, or faces and Selected items and the rest of the assembly.")
         return self.found
 
     def shown_found(self):
@@ -474,8 +544,8 @@ def comp_shapes(comps):
 
 
 def selection_box_menu(widget, entries, changed, name):
-    ""
-
+    """SolidWorks' right-click on a PropertyManager selection box: Clear Selections, Delete
+    (the row under the pointer). entries() is the list behind the rows; changed() refills."""
     widget.setContextMenuPolicy(Qt.CustomContextMenu)
 
     def build(pos):
@@ -537,7 +607,7 @@ def open_resolved(comp):
 
 
 def results_menu(panel, tree, name, zoom_shapes, can_ignore=True):
-    ""
+    """SolidWorks' right-click on a result: Zoom to Selection, Isolate, and Ignore / Un-Ignore."""
     tree.setContextMenuPolicy(Qt.CustomContextMenu)
 
     def build(pos):
@@ -559,7 +629,7 @@ def results_menu(panel, tree, name, zoom_shapes, can_ignore=True):
             act = menu.addAction(button.text() if k is not None and button is not None else "Ignore")
             act.setEnabled(k is not None)
             act.triggered.connect(lambda *_: panel.toggle_ignore())
-
+        # SolidWorks 2025: from the results (also in Large Design Review) a component opens
         # resolved in its own window
         if comps:
             menu.addSeparator()
@@ -704,7 +774,7 @@ def _open(cls):
     panel = cls(asm)
     pm._track(panel)
     Gui.Control.showDialog(panel)
-    QtCore.QTimer.singleShot(0, panel.compute)
+    QtCore.QTimer.singleShot(0, panel.compute)      # SolidWorks calculates on open
     return panel
 
 
@@ -713,13 +783,26 @@ def clearance_verification():
 
 
 def hole_alignment():
+    try:
+        from . import holealignpm           # Selected Components and Ignore (off by default)
+        if holealignpm.enabled():
+            return _open(holealignpm.panel_class())
+    except Exception as _fw_err:
+        _fw_log("asmevalpm:holealignpm", _fw_err)
     return _open(HoleAlignmentPanel)
 
 
 # ============================================================================= MateXpert
-def diagnose_only(asm):
-    ""
+SUBSET_PARAM = "MateXpertSubset"     # Diagnose lists the Satisfied subset of mates too (off by default)
 
+
+def subset_on():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(SUBSET_PARAM, False)
+
+
+def diagnose_only(asm):
+    """SolidWorks' Diagnose: the smallest set of mates that keeps the rest from solving, found by
+    suppressing them one at a time and then putting every mate back as it was."""
     from . import asmevaluate as ae
     before = {j.Name: bool(getattr(j, "Suppressed", False)) for j in ac.mates(asm)}
     try:
@@ -734,10 +817,10 @@ def diagnose_only(asm):
 
 
 class MateXpertPanel(_Picks):
-    ""
-
-
-
+    """SolidWorks' MateXpert PropertyManager: Analyze Problem (Diagnose: the mates that keep the
+    assembly from solving, under Not Satisfied Mates), Analyze Components (the components
+    picked and Analyze: their mates under Satisfied Mates and Not Satisfied Mates). Picking a
+    mate in the results picks it in the tree; Suppress suppresses it."""
 
     def __init__(self, asm):
         pm = _pm()
@@ -749,7 +832,9 @@ class MateXpertPanel(_Picks):
         self.diagnose_btn.setObjectName("FW_MateXpertDiagnose")
         self.diagnose_btn.clicked.connect(self.diagnose)
         lay.addWidget(self.diagnose_btn, 0, Qt.AlignLeft)
-        lay.addWidget(QtWidgets.QLabel("Not Satisfied Mates:"))
+        self.problem_label = QtWidgets.QLabel("Not Satisfied Mates:")
+        self.problem_label.setObjectName("FW_MateXpertProblemsLabel")
+        lay.addWidget(self.problem_label)
         self.problem_list = QtWidgets.QTreeWidget()
         self.problem_list.setObjectName("FW_MateXpertProblems")
         self.problem_list.setHeaderHidden(True)
@@ -795,7 +880,7 @@ class MateXpertPanel(_Picks):
             self.components.addItem(c.Label)
 
     def compute(self):
-        ""
+        """On open: the mates not satisfied now (SolidWorks lists them before Diagnose)."""
         from . import asmevaluate as ae
         from . import asmmenu
         self.problems = [p[0] for p in ae.mate_problems(self.asm) if not asmmenu.suppressed(p[0])]
@@ -806,7 +891,17 @@ class MateXpertPanel(_Picks):
 
     def diagnose(self):
         self.problems = diagnose_only(self.asm)
-        self._fill(self.problem_list, [(None, self.problems)])
+        if subset_on():
+            # SolidWorks' Diagnose results: the Satisfied subset of mates (the largest set that solves
+            # together) and the Not satisfied mates, each a folder
+            from . import asmmenu
+            bad = {j.Name for j in self.problems}
+            subset = [j for j in ac.mates(self.asm) if j.Name not in bad and not asmmenu.suppressed(j)]
+            self.problem_label.setText("Results:")
+            self._fill(self.problem_list, [("Satisfied subset of mates", subset), ("Not satisfied mates", self.problems)])
+            self.problem_list.setFixedHeight(_pm()._rows(self.problem_list, 8))
+        else:
+            self._fill(self.problem_list, [(None, self.problems)])
         self.summary.setText("No problem mates found." if not self.problems else
                              "Suppress %s to solve the rest." % ", ".join(j.Label for j in self.problems))
         return self.problems
@@ -884,9 +979,9 @@ def matexpert():
 
 
 def _wrapped(box):
-    ""
-
-
+    """pkg300: a check box whose words wrap onto a second line, as SolidWorks' PMs wrap them: one
+    line ("Ignore clearance equal to specified value") widened the pane into the graphics area.
+    The label clicks the box; the box keeps its text as its tool tip and accessible name."""
     text = box.text()
     holder = QtWidgets.QWidget()
     row = QtWidgets.QHBoxLayout(holder)

@@ -77,6 +77,7 @@ class Builder:
         self._edge = {}
         self._curve = {}
         self._edge_override = {}
+        self._cylinder_seams = {}
         self.appearances = []
         self.last_appearance = None
         self.stats = {"faces": 0, "failed_faces": 0, "approx_faces": 0}
@@ -501,6 +502,18 @@ class Builder:
             raise BuildError("boundary too short")
         # the chart ends are exact limits of the curve
         seg[0], seg[-1] = chart[0], chart[-1]
+        return self._no_fold_back(seg)
+
+    @staticmethod
+    def _no_fold_back(seg):
+        """Drop feet next to an end that lie beyond it. The spine is sampled coarsely, so the nearest foot to a
+        chart end can sit outside the edge; replacing only the end point then leaves a hook that doubles back
+        (base plate.sldprt: a 1.2 mm blend edge built 1.8 mm long) and the faces on either side no longer sew."""
+        seg = list(seg)
+        while len(seg) > 2 and G.dot(G.sub(seg[1], seg[0]), G.sub(seg[2], seg[1])) < 0:
+            del seg[1]
+        while len(seg) > 2 and G.dot(G.sub(seg[-2], seg[-3]), G.sub(seg[-1], seg[-2])) < 0:
+            del seg[-2]
         return seg
 
     @staticmethod
@@ -575,8 +588,12 @@ class Builder:
         else:
             a, b, pa, pb = s0, s1, p0, p1
         if closed:
+            # _locate can put a point at the seam at either 0 or n; take both
+            # ends modulo n so a closed curve trimmed at one point (point_1 ==
+            # point_2) runs once round, not twice (ValveTransparentPart2 thread)
+            a, b = a % n, b % n
             if b <= a + 1e-9 or same:
-                b += n
+                b = a + n if same else b + n
         elif b < a:
             a, b, pa, pb = b, a, pb, pa
         inner = []
@@ -606,7 +623,7 @@ class Builder:
         if ty == 51:
             g = Part.Cylinder()
             g.Radius = s["radius"] * MM
-            g.transform(_placement_matrix(s["pvec"], s["axis"], s["x_axis"]))
+            g.transform(_placement_matrix(s["pvec"], s["axis"], self._cylinder_seams.get(s.index, s["x_axis"])))
             return g, False
         if ty == 52:
             sin_a, cos_a = s["sin_half_angle"], s["cos_half_angle"]
@@ -639,8 +656,16 @@ class Builder:
             return g, None
         if ty == 54:
             g = Part.Toroid()
-            g.MajorRadius = abs(s["major_radius"]) * MM
-            g.MinorRadius = s["minor_radius"] * MM
+            major, minor = abs(s["major_radius"]) * MM, s["minor_radius"] * MM
+            # OCC checks major > minor on every assignment: a small torus (a 0.25 mm
+            # fillet rolled round a 0.5 mm radius) must get its minor radius first,
+            # or setting the major one below the default minor radius fails
+            if major <= g.MinorRadius:
+                g.MinorRadius = minor
+                g.MajorRadius = major
+            else:
+                g.MajorRadius = major
+                g.MinorRadius = minor
             g.transform(_placement_matrix(s["centre"], s["axis"], s["x_axis"]))
             return g, False
         if ty == 124:
@@ -652,6 +677,7 @@ class Builder:
                 ns.umult, ns.vmult, ns.uknots, ns.vknots,
                 False, False, ns.pu, ns.pv,
                 weights if ns.rational else None)
+            self._periodic_surface(s, g)
             return g, False
         if ty == 67:
             sec = self.node(s["section"])
@@ -676,6 +702,24 @@ class Builder:
             g = Part.OffsetSurface(bg, off)
             return g, bflip
         raise BuildError("unsupported surface type %s" % s.name)
+
+    def _periodic_surface(self, s, g):
+        """Parasolid marks a closed B-surface direction periodic (a loft round a closed profile). Built as a plain
+        B-spline it is closed but has no seam, and a face bounded by two closed edges on it comes out empty; as a
+        periodic surface OpenCASCADE puts the seam in itself, as it does for a cylinder."""
+        try:
+            nurbs = self.node(s["nurbs"])
+        except Exception:
+            return
+        if nurbs is None:
+            return
+        for flag, closed, make in (("u_periodic", g.isUClosed, g.setUPeriodic),
+                                   ("v_periodic", g.isVClosed, g.setVPeriodic)):
+            if str(nurbs.f.get(flag)) == "True" and closed():
+                try:
+                    make()
+                except Exception:
+                    pass
 
     def _full_curve(self, c):
         """A Part curve covering the whole extent of a curve node (for sweeps)."""
@@ -752,9 +796,13 @@ class Builder:
         reverse = (face["sense"] == "-") ^ (snode["sense"] == "-") ^ bool(flip)
         wires = []
         loop_edges = []
+        poles = []
         for loop in self.face_loops(face):
             fins = [f for f in self.loop_fins(loop) if f.get("edge")]
             if not fins:
+                for f in self.loop_fins(loop):
+                    if f.get("vertex"):
+                        poles.append(self.point_of(f["vertex"]))
                 continue
             edges = []
             for fin in fins:
@@ -776,6 +824,17 @@ class Builder:
         if not wires:
             f = g.toShape()
         else:
+            if poles and not approx and len(loop_edges) == 1 and len(poles) == 1 \
+                    and g.__class__.__name__ == "SurfaceOfRevolution":
+                # a cap of an apple torus (piston crown, 1.Piston): one circle and the pole on the axis. Bounding
+                # the whole revolved surface by the circle keeps the outer strips; the cap runs from the circle
+                # to the pole.
+                cap = self._revolution_cap(g, loop_edges[0], poles[0])
+                if cap is not None:
+                    self.log.info("face %d built as a revolution cap" % face["node_id"])
+                    if reverse:
+                        cap.reverse()
+                    return cap
             f = self._bounded_face(g, wires)
             n_expected = sum(len(x) for x in loop_edges)
             if (not approx and f.Area < 0 and not self._face_ok(f, n_expected)
@@ -790,6 +849,18 @@ class Builder:
                 f_rev = self._bounded_face(g, [w.reversed() for w in wires])
                 if self._face_ok(f_rev, n_expected):
                     f = f_rev
+            if not approx and g.__class__.__name__ == "BSplineSurface" and (
+                    not self._face_ok(f, n_expected)
+                    or self._stray_edges(g, f, [e for le in loop_edges for e in le])):
+                # A periodic B-surface (a loft round a circle) bounded by its two end circles: ShapeFix can join the
+                # seam to a point off the boundary, and splitting keeps a strip past it (SyringePart1). The face is
+                # the band of surface between the two iso lines.
+                band = self._iso_band(g, loop_edges)
+                if band is not None and self._face_ok(band, n_expected):
+                    self.log.info("face %d built as an iso band" % face["node_id"])
+                    if reverse:
+                        band.reverse()
+                    return band
             if not approx and not self._face_ok(f, n_expected):
                 # Cut the surface with the boundary. If that leaves a piece with
                 # extra loops (a wrong chunk of surface: stray sheets on shoe
@@ -802,6 +873,8 @@ class Builder:
                     f2 = self._split_face(g, snode, loop_edges, reverse)
                 except Exception as exc:
                     self.log.warn("face %d: split fallback failed: %s" % (face["node_id"], exc))
+                if f2 is not None and bounded and not self._face_ok(f2, 0):
+                    f2 = None              # an empty or broken piece (offset of a periodic loft, SyringePart1)
                 if f2 is not None and (not bounded or len(f2.Wires) <= len(loop_edges)):
                     self.log.info("face %d rebuilt by splitting" % face["node_id"])
                     if reverse:
@@ -828,6 +901,105 @@ class Builder:
             sf.add(w)
         sf.perform()
         return sf.face()
+
+    @staticmethod
+    def _revolution_cap(g, edges, pole):
+        """The part of a surface of revolution between one closed iso-line loop (a circle round the axis) and
+        a pole on the axis, or None. The profile arc chosen is the one that reaches the pole without crossing
+        the axis first."""
+        try:
+            u0, u1, v0, v1 = g.bounds()
+            vals = []
+            for e in edges:
+                for i in range(9):
+                    p = e.valueAt(e.FirstParameter + (e.LastParameter - e.FirstParameter) * i / 8.0)
+                    uv = g.parameter(p)
+                    if (g.value(*uv) - p).Length > 1e-3:
+                        return None           # the loop is not on this surface
+                    vals.append(uv[1])
+            if max(vals) - min(vals) > 1e-6:
+                return None
+            ve = sum(vals) / len(vals)
+            pp = _v(pole)
+            vp = g.parameter(pp)[1]
+            if (g.value(0.0, vp) - pp).Length > 1e-3:
+                return None
+            period = v1 - v0
+            axis_pt, axis_dir = g.Location, g.Direction
+
+            def axis_dist(v):
+                q = g.value(0.0, v) - axis_pt
+                return (q - axis_dir * q.dot(axis_dir)).Length
+
+            scale = max(axis_dist(ve), 1e-6)
+            best = None
+            for a, b in ((ve, vp), (vp, ve)):
+                if b <= a:
+                    b += period
+                n = 64
+                inner = [a + (b - a) * k / n for k in range(1, n)]
+                if any(axis_dist(v) < 1e-4 * scale for v in inner):
+                    continue                  # crosses the axis before the pole: the other arc
+                if best is None or (b - a) < (best[1] - best[0]):
+                    best = (a, b)
+            if best is None:
+                return None
+            face = g.toShape(u0, u1, best[0], best[1])
+            return face if face.isValid() and face.Area > 1e-9 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _iso_band(g, loop_edges):
+        """A periodic surface bounded by two closed loops that each run along one iso line of the closed direction
+        (the two end circles of a loft): the band of surface between them, or None."""
+        try:
+            if len(loop_edges) != 2 or g.__class__.__name__ != "BSplineSurface":
+                return None
+            u0, u1, v0, v1 = g.bounds()
+            for periodic, k in ((g.isUPeriodic(), 1), (g.isVPeriodic(), 0)):
+                if not periodic:
+                    continue
+                levels = []
+                for le in loop_edges:
+                    vals = []
+                    for e in le:
+                        for i in range(9):
+                            p = e.valueAt(e.FirstParameter + (e.LastParameter - e.FirstParameter) * i / 8.0)
+                            vals.append(g.parameter(p)[k])
+                    if max(vals) - min(vals) > 1e-6 * max(1.0, abs(v1 - v0) if k else abs(u1 - u0)):
+                        break
+                    levels.append(sum(vals) / len(vals))
+                else:
+                    lo, hi = sorted(levels)
+                    if hi - lo < 1e-9:
+                        return None
+                    return g.toShape(u0, u1, lo, hi) if k == 1 else g.toShape(lo, hi, v0, v1)
+            return None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _stray_edges(g, f, boundary, tol=0.01):
+        """True if a periodic B-surface face has an edge that is neither on its XT boundary nor a seam."""
+        try:
+            if g.__class__.__name__ != "BSplineSurface" or not (g.isUPeriodic() or g.isVPeriodic()):
+                return False
+            ref = Part.Compound(boundary)
+            for e in f.Edges:
+                if e.Length < 1e-6:
+                    continue
+                m = e.valueAt(0.5 * (e.FirstParameter + e.LastParameter))
+                u, v = g.parameter(m)
+                u0, u1, v0, v1 = g.bounds()
+                if (g.isUPeriodic() and min(abs(u - u0), abs(u - u1)) < 1e-6) or \
+                        (g.isVPeriodic() and min(abs(v - v0), abs(v - v1)) < 1e-6):
+                    continue                  # the seam OpenCASCADE puts in
+                if ref.distToShape(Part.Vertex(m))[0] > tol:
+                    return True
+            return False
+        except Exception:
+            return False
 
     @staticmethod
     def _edges_on_face(f, tol):
@@ -1044,6 +1216,13 @@ class Builder:
             rows.append(rows[0])
         bs = Part.BSplineSurface()
         bs.interpolate(rows)
+        if closed and bs.isUClosed():
+            # a fillet round a closed spine (pin.sldprt: an ellipse) whose face crosses where the spine starts:
+            # without a periodic seam that face comes out empty
+            try:
+                bs.setUPeriodic()
+            except Exception:
+                pass
         return bs
 
     @staticmethod
@@ -1109,8 +1288,194 @@ class Builder:
         self._propagate_splits(built)
         body_type = body["body_type"] if body is not None else None
         shape, kind = self._assemble([fs for _, fs in built], body_type)
+        if (body_type == 1 and kind == "solid" and len(shells) > 1
+                and len(built) == sum(map(len, shells)) and len(shape.Solids) == len(shells)):
+            shape = self._enclosed_voids(body, shells, shape)
+        if kind == "partial" and not self._cylinder_seams and len(shells) == 1 and len(built) == len(shells[0]):
+            try:
+                recovered = self._retry_crossed_bores(body, shells)
+            except Exception as exc:
+                recovered = None
+                self.log.info("could not reparameterize a crossed-bore seam: %s" % exc)
+            if recovered is not None:
+                shape, self.last_appearance = recovered
+                self.log.info("closed the crossed bores using a source intersection as the cylinder seam")
+                return shape, "solid"
+            recovered = self._retry_trimmed_cylinder(body, shells, built, shape)
+            if recovered is not None:
+                shape, self.last_appearance = recovered
+                self.log.info("closed the shell by moving a trimmed cylinder's seam")
+                return shape, "solid"
+        if kind == "partial" and len(built) == sum(map(len, shells)):
+            shape, kind = self._retry_wider_sewing(built, body_type, shape, kind)
         self.last_appearance = self.appearance(body, built, shape)
         return shape, kind
+
+    def _retry_wider_sewing(self, built, body_type, partial, kind):
+        """Every face was built but a few edges stayed open (offset or blend faces whose
+        intersection curves were approximated, as in some SOLIDWORKS 2025 parts). Sew again with
+        a wider tolerance; keep the result only when it is one valid closed solid with every face."""
+        saved = self.sew_tol
+        for tolerance in (0.05, 0.1, 0.2):
+            if tolerance <= saved:
+                continue
+            self.sew_tol = tolerance
+            try:
+                result, closed = self._assemble([fs for _, fs in built], body_type)
+            except Exception as exc:
+                self.log.info("sewing at %g mm failed: %s" % (tolerance, exc))
+                continue
+            finally:
+                self.sew_tol = saved
+            if (closed == "solid" and result.Solids and result.isValid()
+                    and len(result.Faces) == len(built) and all(so.Volume > 0 for so in result.Solids)):
+                self.log.warn("closed the shell by sewing at %g mm" % tolerance)
+                return result, "solid"
+        return partial, kind
+
+    def _retry_trimmed_cylinder(self, body, shells, built, partial):
+        """Try the opposite seam on cylinders where the first seam merged trim wires."""
+        if len(partial.Shells) != 1 or len(partial.Faces) != len(built):
+            return None
+        surfaces = {}
+        for face, shape in built:
+            surface = self.node(face["surface"])
+            loops = self.face_loops(face)
+            # A full cylinder's two end loops may normally become one wire with a seam.
+            if surface.type == 51 and len(loops) > 2 and len(shape.Wires) < len(loops):
+                surfaces[surface.index] = surface
+        if not surfaces:
+            return None
+        old_areas = sorted(face.Area for face in partial.Faces)
+        for surface in surfaces.values():
+            attempt = Builder(self.t, sew_tolerance=self.sew_tol)
+            attempt._cylinder_seams[surface.index] = G.mul(surface["x_axis"], -1)
+            try:
+                result, kind = attempt.build_body(body, shells)
+                if (kind != "solid" or len(result.Solids) != 1 or len(result.Faces) != len(built)
+                        or not result.isClosed() or not result.isValid()
+                        or not math.isclose(result.Volume, partial.Volume, rel_tol=1e-6)):
+                    continue
+                if not all(math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-4)
+                           for a, b in zip(old_areas, sorted(face.Area for face in result.Faces), strict=True)):
+                    continue
+                if self._same_trimmed_boundary(partial, result) and self._same_trimmed_boundary(result, partial):
+                    return result, attempt.last_appearance
+            except Exception as exc:
+                self.log.info("could not move a trimmed cylinder's seam: %s" % exc)
+        return None
+
+    @staticmethod
+    def _same_trimmed_boundary(source, target):
+        shell, = target.Shells
+        for edge in source.Edges:
+            first, last = edge.FirstParameter, edge.LastParameter
+            for i in range(9):
+                point = edge.valueAt(first + (last - first) * i / 8)
+                if shell.distToShape(Part.Vertex(point))[0] > 1e-4:
+                    return False
+        return True
+
+    def _crossed_bore_topology(self, faces):
+        """Qualify a centred cuboid with two perpendicular, equal-radius through bores."""
+        if len(faces) != 10:
+            return None
+        planes, groups = [], {}
+        for face in faces:
+            surface = self.node(face["surface"])
+            if surface.type == 50:
+                planes.append(surface)
+            elif surface.type == 51:
+                groups.setdefault(surface.index, (surface, []))[1].append(face)
+        if len(planes) != 6 or len(groups) != 2 or any(len(group) != 2 for _, group in groups.values()):
+            return None
+        (first, _), (second, _) = groups.values()
+        axes = [G.unit(surface["axis"]) for surface in (first, second)]
+        tolerance = 1e-10  # metres in the native graph
+        radius = first["radius"]
+        if (abs(G.dot(*axes)) > 1e-10 or radius <= 0
+                or not math.isclose(second["radius"], radius, rel_tol=1e-9, abs_tol=tolerance)):
+            return None
+        axes.append(G.unit(G.cross(*axes)))
+        bounds = [[], [], []]
+        for plane in planes:
+            normal = G.unit(plane["normal"])
+            index = max(range(3), key=lambda i: abs(G.dot(axes[i], normal)))
+            if G.norm(G.cross(normal, axes[index])) > 1e-10:
+                return None
+            bounds[index].append(G.dot(plane["pvec"], axes[index]))
+        if any(len(pair) != 2 for pair in bounds):
+            return None
+        lengths = [max(pair) - min(pair) for pair in bounds]
+        if not all(math.isfinite(length) and length > 2 * radius for length in lengths):
+            return None
+
+        centers = [sum(pair) / 2 for pair in bounds]
+        shared = None
+        usage = {}
+        for axis, (surface, group) in enumerate(groups.values()):
+            if any(abs(G.dot(surface["pvec"], axes[i]) - center) > tolerance
+                   for i, center in enumerate(centers) if i != axis):
+                return None
+            caps = []
+            for face in group:
+                loops = self.face_loops(face)
+                if len(loops) != 2:
+                    return None
+                loop_fins = sorted(map(self.loop_fins, loops), key=len)
+                rim, intersection = loop_fins
+                if len(rim) != 1 or len(intersection) != 2 or rim[0]["vertex"]:
+                    return None
+                rim_edge = self.node(rim[0]["edge"])
+                circle = self.node(rim_edge["curve"]) if rim_edge else None
+                if (circle is None or circle.type != 31
+                        or G.norm(G.cross(G.unit(circle["normal"]), axes[axis])) > 1e-10
+                        or abs(circle["radius"] - radius) > tolerance
+                        or any(abs(G.dot(circle["centre"], axes[i]) - center) > tolerance
+                               for i, center in enumerate(centers) if i != axis)):
+                    return None
+                caps.append(G.dot(circle["centre"], axes[axis]))
+                junctions = {fin["vertex"] for fin in intersection}
+                if len(junctions) != 2 or 0 in junctions or (shared is not None and junctions != shared):
+                    return None
+                shared = junctions
+                for fin in intersection:
+                    index = fin["edge"]
+                    edge = self.node(index)
+                    curve = self.node(edge["curve"]) if edge else None
+                    if curve is None or curve.type != 32:
+                        return None
+                    usage[index] = usage.get(index, 0) + 1
+            if any(abs(a - b) > tolerance for a, b in zip(sorted(caps), sorted(bounds[axis]))):
+                return None
+        if len(usage) != 4 or any(count != 2 for count in usage.values()):
+            return None
+        points = [self.point_of(index) for index in sorted(shared)]
+        if any(point is None for point in points):
+            return None
+        volume = math.prod(lengths) - math.pi * radius**2 * sum(lengths[:2]) + 16 * radius**3 / 3
+        return (first, second), points, volume * MM**3
+
+    def _retry_crossed_bores(self, body, shells):
+        topology = self._crossed_bore_topology(shells[0])
+        if topology is None:
+            return None
+        cylinders, junctions, volume = topology
+        for surface in cylinders:
+            axis = G.unit(surface["axis"])
+            for junction in junctions:
+                delta = G.sub(junction, surface["pvec"])
+                radial = G.sub(delta, G.mul(axis, G.dot(delta, axis)))
+                if not math.isclose(G.norm(radial), surface["radius"], rel_tol=1e-9, abs_tol=1e-10):
+                    continue
+                attempt = Builder(self.t, sew_tolerance=self.sew_tol)
+                attempt._cylinder_seams[surface.index] = G.unit(radial)
+                result, kind = attempt.build_body(body, shells)
+                if (kind == "solid" and len(result.Solids) == 1 and len(result.Faces) == len(shells[0])
+                        and result.isValid() and result.isClosed()
+                        and math.isclose(result.Volume, volume, rel_tol=1e-6)):
+                    return result, attempt.last_appearance
+        return None
 
     # ------------------------------------------------------------ colours
     def colour_attributes(self):
@@ -1209,6 +1574,59 @@ class Builder:
                     ids.append(fin["edge"])
         return ids
 
+    @staticmethod
+    def _order_closed_pieces(eshape, parts):
+        """Orient a closed edge's split pieces by tangent and connected endpoints."""
+        tolerance = 1e-4
+        if abs(sum(part.Length for part in parts) - eshape.Length) > tolerance:
+            return []
+
+        def at_point(point, candidates):
+            attached = []
+            for index, part in candidates.items():
+                if (_start_point(part) - point).Length <= tolerance:
+                    attached.append((index, part))
+                if (_start_point(part.reversed()) - point).Length <= tolerance:
+                    attached.append((index, part.reversed()))
+            return attached
+
+        def tangent(edge, parameter):
+            direction = edge.tangentAt(parameter)
+            return -direction if edge.Orientation == "Reversed" else direction
+
+        pending = dict(enumerate(parts))
+        seam = _start_point(eshape)
+        starts = at_point(seam, pending)
+        if starts:
+            parameter = eshape.LastParameter if eshape.Orientation == "Reversed" else eshape.FirstParameter
+        else:
+            # A neighbouring face may split at a seam with a different parameter origin.
+            seam = _start_point(parts[0])
+            starts = at_point(seam, pending)
+            parameter = eshape.Curve.parameter(seam)
+        direction = tangent(eshape, parameter)
+        first = []
+        for index, part in starts:
+            at = part.LastParameter if part.Orientation == "Reversed" else part.FirstParameter
+            local = tangent(part, at)
+            if local.dot(direction) > .99 * local.Length * direction.Length:
+                first.append((index, part))
+        if len(first) != 1:
+            return []
+        index, part = first[0]
+        del pending[index]
+        ordered = [part]
+        while pending:
+            matches = at_point(_start_point(ordered[-1].reversed()), pending)
+            if len(matches) != 1:
+                return []
+            index, part = matches[0]
+            del pending[index]
+            ordered.append(part)
+        if (_start_point(ordered[-1].reversed()) - seam).Length > tolerance:
+            return []
+        return ordered
+
     def _pieces_on(self, fshape, eshape):
         """Edges of a built face lying on a given XT edge, ordered start -> end."""
         out = []
@@ -1228,6 +1646,11 @@ class Builder:
             out.append(fe)
         if len(out) < 2:
             return out
+        if eshape.isClosed():
+            try:
+                return self._order_closed_pieces(eshape, out)
+            except Exception:
+                return []  # Keep the original edge when no complete oriented chain is proven.
         # orient each piece along the XT edge and sort by distance travelled
         ordered = []
         for fe in out:
@@ -1282,6 +1705,43 @@ class Builder:
                 except Exception as exc:
                     self.log.warn("face %d: rebuild with split edges failed: %s" % (
                         item[0]["node_id"], exc))
+
+    def _enclosed_voids(self, body, shells, shape):
+        """Restore voids when sewing turned each closed boundary into a positive solid."""
+        material = set()
+        voids = set()
+        for faces in shells:
+            pair = {(face.get("shell"), face.get("front_shell")) for face in faces}
+            if len(pair) != 1:
+                return shape
+            back, front = (self.node(key) for key in pair.pop())
+            if back is None or front is None or back.get("body") != body.index:
+                return shape
+            solid = self.node(back.get("region"))
+            void = self.node(front.get("region"))
+            if (solid is None or solid.get("type") != "S" or solid.get("body") != body.index
+                    or void is None or void.get("type") != "V" or void.get("body") != body.index):
+                return shape
+            material.add(solid.index)
+            voids.add(void.index)
+        if len(material) != 1 or len(voids) != len(shells):
+            return shape
+        # A single material region borders the exterior and each enclosed void.
+        # Disjoint lumps, touching shells and nested material islands cannot pass
+        # the resulting solid, shell, face and volume checks together.
+        outer, *holes = sorted(shape.Solids, key=lambda so: so.Volume, reverse=True)
+        if not all(outer.BoundBox.isInside(hole.BoundBox) for hole in holes):
+            return shape
+        try:
+            cut = outer.cut(holes)
+            expected = outer.Volume - sum(hole.Volume for hole in holes)
+            if (len(cut.Solids) == 1 and len(cut.Shells) == len(shells)
+                    and len(cut.Faces) == len(shape.Faces) and cut.isValid()
+                    and abs(cut.Volume - expected) <= max(1.e-8, outer.Volume * 1.e-10)):
+                return cut.Solids[0]
+        except Part.OCCError:
+            pass
+        return shape
 
     def _assemble(self, faces, body_type):
         comp = Part.Compound(faces)

@@ -75,7 +75,7 @@ def read_modern(data):
                         continue
         pos = data.find(SIGNATURE, pos + 1)
     if not out:
-        raise ContainerError("no streams found; not a SolidWorks 2015+ file")
+        raise ContainerError("no streams found; not a SOLIDWORKS 2015+ file")
     return out
 
 

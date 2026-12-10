@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Ctrl-drag copy of sketch entities.
 
-
-
-
-
-
-
-
-
+In a sketch being edited, with no sketch tool running, Ctrl held and a sketch entity dragged
+leaves the entity where it is and drops a copy where the button comes up: the picked entities
+when the pressed one is among them, else the pressed one alone. The copy keeps the relations
+between the copied entities (a joined outline stays joined) and has none to the originals or
+to anything else, as in SolidWorks. The copy follows the pointer as a preview while dragging and
+is one "Copy Entities" undo step. A Ctrl-click without a drag still adds to or takes from the
+selection, as FreeCAD's own Ctrl-click does.
+"""
 
 _FW_SEEN = set()
 

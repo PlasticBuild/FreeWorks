@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""SolidWorks' rebuild-before-save question. Saving a document whose features need a rebuild asks:
+"Rebuild and save the document (recommended)", "Save the document without rebuilding" or Cancel,
+with "Don't show again" (the choice is then kept in Mod/FreeWorks RebuildOnSave: 1 rebuild, 2 not)."""
 
 _FW_SEEN = set()
 
@@ -29,7 +29,7 @@ FOOTER = ("When features are edited or externally-referenced documents change, t
 
 
 def _colours():
-    ""
+    """(question, footer text, footer line): SW's dark blue and greys on Light, light ones on Dark and AMOLED (DLG-1b)."""
     try:
         from . import style
         if style.dark():

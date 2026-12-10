@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Favorites in a PropertyManager, as SolidWorks' Favorite box keeps them: a named set of the PM's values.
 
-
-
-
-
-
+The box has the list of favorites (<None> first) and four buttons: Add or Update Favorite (asks for a
+name), Delete Favorite, Save Favorites (writes the favorites to a file) and Load Favorites (reads a file).
+Picking a favorite fills the PM with its values. Favorites are kept in FreeCAD's parameters under
+Mod/FreeWorks/Favorites/<kind>, so they last between sessions.
+"""
 import json
 
 import FreeCAD as App

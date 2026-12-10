@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks drawing Blocks (Annotation > Blocks, Tools > Block): Make, Insert, Edit, Explode and Save.
 
-
-
-
-
-
+A block instance is one TechDraw symbol on the sheet that draws its members (notes, sheet sketch entities,
+symbols, markups) together. Its definition (SWBlockData, JSON) keeps each member's SVG, offset from the
+insertion point, scale, angle and FreeWorks properties, so Explode and Edit Block give the members back.
+Instances of one block share its name (SWBlockName); Edit Block updates them all. Save writes a .fwblock file
+that Insert Block can browse to."""
 
 _FW_SEEN = set()
 
@@ -87,7 +87,7 @@ def symbol_at(page, p, exclude=()):
             continue
         hw, hh = symbol_box(o)
         pad = 5.0 * float(getattr(o, "Scale", 1.0) or 1.0) if getattr(o, "SWAnnotation", "") else 0.0
-        hw, hh = max(1.5, hw - pad), max(1.5, hh - pad)
+        hw, hh = max(1.5, hw - pad), max(1.5, hh - pad)      # FreeWorks symbols carry a 5 mm margin
         x, y = float(o.X), float(o.Y)
         if abs(p[0] - x) <= hw and abs(p[1] - y) <= hh:
             a = hw * hh
@@ -222,9 +222,10 @@ def _remove(page, o):
         _fw_log("drawblocks.py:221", _fw_err)
 
 
-def explode_block(page, inst):
-    """Explode: the block instance is replaced by its members, in place."""
-    members = json.loads(inst.SWBlockData)
+def explode_block(page, inst, own=True):
+    """Explode: the block instance is replaced by its members, in place (own: with the instance's own texts;
+    Edit Block takes the definition's)."""
+    members = instance_members(inst) if own else json.loads(inst.SWBlockData)
     bx, by = float(inst.X), float(inst.Y)
     s = float(inst.Scale or 1.0)
     a = math.radians(float(inst.Rotation or 0.0))
@@ -251,8 +252,9 @@ def redefine(doc, name, members):
     svg = block_svg(members)
     data = json.dumps(members)
     for o in instances(doc, name):
-        o.Symbol = svg
         o.SWBlockData = data
+        own = instance_texts(o) if BLOCK_INSTANCE_TEXT else {}
+        o.Symbol = block_svg(apply_texts(members, own, _note_svg)) if own else svg
 
 
 def link_file(inst, path):
@@ -335,9 +337,93 @@ def picked_block(page):
     return next((o for o in picked_symbols(page) if getattr(o, "SWAnnotation", "") == "Block"), None)
 
 
+# --------------------------------------------------------------------------- per-instance text (Block PM)
+# As SOLIDWORKS's Block PropertyManager (Text Display): each instance of a block can show its own text in the
+# block's notes (a part number, a revision letter) while the block stays one definition. Kept on the instance
+# (SWBlockTexts, by member label); Edit Block / Rebuild / linked files keep them. Off: no Block Properties command,
+# and instances draw the definition only.
+BLOCK_INSTANCE_TEXT = False
+
+
+def member_text(m):
+    """A member's note text, else None (not a text entity)."""
+    p = (m.get("props") or {}).get("SWText")
+    return p[1] if isinstance(p, list) and len(p) == 2 and isinstance(p[1], str) else None
+
+
+def _prop(m, name, default=None):
+    p = (m.get("props") or {}).get(name)
+    return p[1] if isinstance(p, list) and len(p) == 2 else default
+
+
+def with_text(m, text, note_svg=None):
+    """The member m showing text instead of its own (a new dict); m itself when it is no text entity or the text
+    is the same. note_svg(text, align, angle, size, border) -> (body, reach): a note without a leader is drawn
+    again; any other text entity has its text swapped in its SVG."""
+    old = member_text(m)
+    if old is None or old == text:
+        return m
+    out = dict(m)
+    props = dict(m.get("props") or {})
+    fmt = str(_prop(m, "SWNoteFormat", "") or "").split("|")
+    tip = _prop(m, "SWTip")
+    leader = isinstance(tip, list) and len(tip) == 3 and tip[2] >= 0
+    if note_svg is not None and _prop(m, "SWAnnotation") == "Note" and len(fmt) == 4 and not leader:
+        body, reach = note_svg(text, fmt[0], float(fmt[1]), float(fmt[2]), fmt[3])
+        R = max(5.0, reach + 5.0)
+        out["symbol"] = ('<svg xmlns="http://www.w3.org/2000/svg" width="%gmm" height="%gmm" viewBox="%g %g %g %g">'
+                         '%s</svg>' % (2 * R, 2 * R, -R, -R, 2 * R, 2 * R, body))
+    else:
+        out["symbol"] = m["symbol"].replace(_xml(old), _xml(text))
+    props["SWText"] = [props["SWText"][0], text]
+    out["props"] = props
+    return out
+
+
+def instance_texts(inst):
+    try:
+        got = json.loads(getattr(inst, "SWBlockTexts", "") or "{}")
+        return {str(k): str(v) for k, v in got.items()} if isinstance(got, dict) else {}
+    except ValueError:
+        return {}
+
+
+def apply_texts(members, texts, note_svg=None):
+    """The definition's members with an instance's own texts (by member label) in place."""
+    if not texts:
+        return members
+    return [with_text(m, texts[m.get("label")], note_svg) if m.get("label") in texts else m for m in members]
+
+
+def _note_svg(text, align, angle, size, border):
+    from . import drawannot as DA
+    return DA.note_svg(text, (0.0, 0.0), None, align=align, angle=angle, size=size, border=border)
+
+
+def instance_members(inst):
+    """What the instance draws: its definition, with its own texts while BLOCK_INSTANCE_TEXT is on."""
+    members = json.loads(inst.SWBlockData)
+    if not BLOCK_INSTANCE_TEXT:
+        return members
+    return apply_texts(members, instance_texts(inst), _note_svg)
+
+
+def set_instance_texts(inst, texts):
+    """The instance's own texts ({member label: text}; a text equal to the definition's is dropped), drawn now."""
+    members = json.loads(inst.SWBlockData)
+    own = {m.get("label"): member_text(m) for m in members if member_text(m) is not None}
+    keep = {k: v for k, v in texts.items() if k in own and v != own[k]}
+    if "SWBlockTexts" not in inst.PropertiesList:
+        inst.addProperty("App::PropertyString", "SWBlockTexts", "FreeCAD", "the instance's own block texts")
+        inst.setPropertyStatus("SWBlockTexts", ["Hidden"])
+    inst.SWBlockTexts = json.dumps(keep, sort_keys=True)
+    inst.Symbol = block_svg(apply_texts(members, keep, _note_svg))
+    return keep
+
+
 # --------------------------------------------------------------------------- note text (Edit Block, Spell Checker)
 def set_note_text(o, text):
-    ""
+    """A FreeWorks note (or any annotation with SWText) shows text instead."""
     old = getattr(o, "SWText", None)
     if old is None or old == text:
         return False
@@ -375,7 +461,7 @@ class MakeBlockPanel(D._Panel):
         box, lay = D._group("Block Entities", self.form)
         self.list = QtWidgets.QListWidget(box)
         self.list.setObjectName("SWBlockEntities")
-        self.list.setProperty("swpickbox", True)
+        self.list.setProperty("swpickbox", True)     # a selection box: its SolidWorks colour strip (every-PM pass)
         self.list.setMaximumHeight(110)
         lay.addWidget(self.list)
         self.lay.addWidget(box)
@@ -503,8 +589,9 @@ class EditBlockPanel(D._Panel):
 
     def __init__(self, page, inst):
         self.inst = inst
+        self.own_texts = instance_texts(inst) if BLOCK_INSTANCE_TEXT else {}
         super().__init__(page)          # opens the PM's transaction: Cancel puts the block back
-        self.members = explode_block(self.page, inst)
+        self.members = explode_block(self.page, inst, own=False)
         self.doc.recompute()
         self.fill()
 
@@ -518,7 +605,7 @@ class EditBlockPanel(D._Panel):
         box, lay = D._group("Block Entities", self.form)
         self.list = QtWidgets.QListWidget(box)
         self.list.setObjectName("SWBlockEntities")
-        self.list.setProperty("swpickbox", True)
+        self.list.setProperty("swpickbox", True)     # a selection box: its SolidWorks colour strip (every-PM pass)
         self.list.setMaximumHeight(110)
         self.list.currentRowChanged.connect(self.show_text)
         lay.addWidget(self.list)
@@ -581,6 +668,67 @@ class EditBlockPanel(D._Panel):
             _remove(self.page, o)
         inst = place_block(self.page, self.name, members, self.at, s, a)
         redefine(self.doc, self.name, members)
+        if self.own_texts:               # the edited instance keeps its own texts
+            set_instance_texts(inst, self.own_texts)
+        self.made = [inst]
+
+
+class BlockPanel(D._Panel):
+    """Block PropertyManager (a placed block): Parameters (Scale, Angle) and Text Display (this instance's own
+    text in each of the block's notes)."""
+    TITLE = "Block"
+    PIXMAP = "TechDraw_Symbol"
+
+    def __init__(self, page, inst):
+        self.inst = inst
+        super().__init__(page)
+
+    def build(self):
+        inst = self.inst
+        self.say("%s: change its scale, angle or the text it shows; OK to finish." % inst.Label)
+        box, lay = D._group("Parameters", self.form)
+        grid = QtWidgets.QFormLayout()
+        self.scale = QtWidgets.QDoubleSpinBox(box)
+        self.scale.setObjectName("SWBlockPmScale")
+        self.scale.setRange(0.01, 100.0)
+        self.scale.setDecimals(3)
+        self.scale.setValue(float(inst.Scale or 1.0))
+        self.angle = QtWidgets.QDoubleSpinBox(box)
+        self.angle.setObjectName("SWBlockPmAngle")
+        self.angle.setRange(-360.0, 360.0)
+        self.angle.setSuffix(" deg")
+        self.angle.setValue(float(inst.Rotation or 0.0))
+        grid.addRow("Scale", self.scale)
+        grid.addRow("Angle", self.angle)
+        lay.addLayout(grid)
+        self.lay.addWidget(box)
+        box, lay = D._group("Text Display", self.form)
+        self.texts = {}
+        own = instance_texts(inst)
+        form = QtWidgets.QFormLayout()
+        for m in json.loads(inst.SWBlockData):
+            t = member_text(m)
+            if t is None or m.get("label") in self.texts:
+                continue
+            e = QtWidgets.QLineEdit(box)
+            e.setObjectName("SWBlockPmText_" + re.sub(r"\W", "", m.get("label", "")))
+            e.setText(own.get(m.get("label"), t).replace("\n", " / "))
+            e.setToolTip("The block's own text: %s" % t.replace("\n", " / "))
+            form.addRow(m.get("label", "") + ":", e)
+            self.texts[m.get("label")] = e
+        if not self.texts:
+            form.addRow(QtWidgets.QLabel("The block has no text.", box))
+        lay.addLayout(form)
+        self.lay.addWidget(box)
+
+    def finish(self):
+        inst = self.inst
+        if abs(float(inst.Scale or 1.0) - self.scale.value()) > 1e-9:
+            inst.Scale = self.scale.value()
+        if abs(float(inst.Rotation or 0.0) - self.angle.value()) > 1e-9:
+            inst.Rotation = self.angle.value()
+        if self.texts:
+            set_instance_texts(inst, {k: e.text().replace(" / ", "\n") for k, e in self.texts.items()})
         self.made = [inst]
 
 
@@ -598,6 +746,9 @@ COMMANDS = {
     "FreeWorks_DrawRebuildBlock": ("Rebuild Block", "TechDraw_Symbol",
                                    "Draws every instance of the drawing's blocks again from their definitions."),
 }
+if BLOCK_INSTANCE_TEXT:
+    COMMANDS["FreeWorks_DrawBlockProperties"] = ("Block Properties", "TechDraw_Symbol",
+                                                 "The selected block's scale, angle and own texts.")
 
 
 class _Command:
@@ -616,7 +767,8 @@ class _Command:
             return _editing() is not None or picked_block(page) is not None
         if self.name == "FreeWorks_DrawRebuildBlock":
             return bool(blocks_in(page.Document))
-        if self.name in ("FreeWorks_DrawEditBlock", "FreeWorks_DrawExplodeBlock", "FreeWorks_DrawSaveBlock"):
+        if self.name in ("FreeWorks_DrawEditBlock", "FreeWorks_DrawExplodeBlock", "FreeWorks_DrawSaveBlock",
+                         "FreeWorks_DrawBlockProperties"):
             return picked_block(page) is not None
         return True
 
@@ -634,6 +786,11 @@ class _Command:
             if inst is not None:
                 Gui.Selection.clearSelection()
                 D._show(EditBlockPanel(page, inst))
+        elif self.name == "FreeWorks_DrawBlockProperties":
+            inst = picked_block(page)
+            if inst is not None:
+                Gui.Selection.clearSelection()
+                D._show(BlockPanel(page, inst))
         elif self.name == "FreeWorks_DrawExplodeBlock":
             inst = picked_block(page)
             if inst is not None:
@@ -650,7 +807,7 @@ class _Command:
                 doc.commitTransaction()
                 doc.recompute()
         elif self.name == "FreeWorks_DrawBlockAddRemove":
-
+            # SolidWorks: in the block being edited, click entities to add them or take them out; the Edit Block
             # PM does that, so from outside it the picked block is opened for it
             panel = _editing()
             if panel is not None:

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' keys on a drawing sheet (the sheet window has the keyboard).
 
-
-
-
-
-
-
-
-
-
+Ctrl+A selects everything on the sheet (views and annotations, not the sheet format), Esc clears the
+selection, Delete deletes the picked views and annotations (with what hangs on them: a view's dimensions,
+balloons and projected views), the arrow keys move the picked views and annotations by the keyboard
+movement increment (System Options > Drawings; nothing picked: they pan the sheet), Ctrl+C / Ctrl+X /
+Ctrl+V copy, cut and paste views and annotations (pasted where the pointer is), Ctrl+P prints the sheet
+and Ctrl+Shift+Z goes back to the previous zoom (F, Z, Shift+Z and the wheel each keep one).
+With System Options > Drawings > Performance > Show contents while dragging drawing view off, a dragged
+view shows only its frame until it is dropped.
+The other SolidWorks keys (F, Z, Shift+Z, Ctrl+B, Ctrl+R, Ctrl+S, F7, ...) are the add-on's global ones."""
 
 _FW_SEEN = set()
 
@@ -37,7 +37,7 @@ SKIP = ("TechDraw::DrawPage", "TechDraw::DrawSVGTemplate", "TechDraw::DrawParame
 
 
 def increment():
-    ""
+    """Keyboard movement increment in mm (SolidWorks' default 10 mm)."""
     return App.ParamGet(PARAM).GetFloat("KeyboardMovementIncrement", 10.0)
 
 
@@ -91,12 +91,18 @@ def dependents(objs, page):
         for d in o.InListRecursive:
             if d in items and d not in out:
                 out.append(d)
-
+    # SolidWorks: a view's balloons, view label and area hatch go with it; FreeWorks' balloons and labels name
     # their view (SWView / SWHatchView) instead of linking it, so InList misses them (bug hunt round 15)
     names = {o.Name for o in out if _is_view(o)}
     for d in items:
         if d not in out and (getattr(d, "SWView", "") in names or getattr(d, "SWHatchView", "") in names):
             out.append(d)
+    try:
+        from . import drawpalette as DP
+        if getattr(DP, "ALT_MANAGE", False):      # a view's alternate positions go with it (SolidWorks)
+            out += [d for d in DP.alt_hangers(out) if d not in out]
+    except Exception as _fw_err:
+        _fw_log("drawkeys.py:alternate positions", _fw_err)
     return out
 
 
@@ -117,9 +123,9 @@ def _kind(o):
 
 
 def confirm_views(objs, page):
-    ""
-
-
+    """SolidWorks' Confirm Delete for each picked drawing view (the view and its dependent items; Yes, Yes to All,
+    No, Cancel), the same box as for features. Annotations go without asking. Returns the items to delete, or None
+    (Cancel)."""
     from . import confirmdelete as CD
     views = [o for o in objs if _is_view(o)]
     if not views or not CD.params().GetBool("FeatureAsk", True):
@@ -318,7 +324,7 @@ def paste(page, at=None):
     off the original); a dimension or balloon stays on its view, 5 mm off."""
     doc = page.Document
     if CLIP["doc"] != doc.Name:
-        return paste_from(page, at)
+        return paste_from(page, at)              # SolidWorks pastes views into another drawing too
     snaps = CLIP.get("snaps") or []
     if not snaps:
         return []
@@ -415,8 +421,8 @@ def _owned(event):
 
 
 def _free(name):
-    ""
-
+    """No PropertyManager or drawing tool holds the keyboard (the picked view's or dimension's own PM does not
+    count: SolidWorks moves, deletes and copies with it open). Esc is the open PM's own."""
     try:
         if name == "escape":
             try:
@@ -534,7 +540,7 @@ class SheetKeys(QtCore.QObject):
             if page is not None:
                 box_select(page, a, b, crossing=pos.x() < OVER["from"].x(),
                            add=bool(event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)))
-            set_over(False)
+            set_over(False)                       # for the one drag, as SolidWorks
             return True
         return False
 
@@ -607,8 +613,8 @@ PAN = {"on": False, "from": None, "mode": "pan"}
 
 
 def set_pan(on, mode="pan"):
-    ""
-
+    """Pan (drag moves the sheet) or Zoom In/Out (SolidWorks' View > Modify > Zoom In/Out: drag up zooms in,
+    down zooms out) until Esc or a right-click."""
     PAN["on"], PAN["from"], PAN["mode"] = bool(on), None, mode if on else "pan"
     page = D.active_page()
     gv = D.page_view(page) if page is not None else None
@@ -696,7 +702,7 @@ def rulers_on():
 
 
 def ruler_unit():
-    ""
+    """The document's length unit (Document Properties > Units), as SolidWorks' rulers show."""
     try:
         from . import customprops
         u = customprops._doc_unit("length") or "mm"
@@ -849,7 +855,7 @@ def place_rulers(gv):
 
 
 def add_rulers(gv):
-    ""
+    """Rulers on one sheet window (SolidWorks puts them outside the sheet: the sheet area moves in)."""
     if gv is None or id(gv) in RULERS:
         return RULERS.get(id(gv))
     margins = True
@@ -1065,8 +1071,8 @@ def view_item_at(gv, pos):
 
 
 def drag_target(o):
-    ""
-
+    """What a drag of view o moves, as SolidWorks: the view, or the whole projection group when it is the
+    group's front (anchor) view; with the axis a projected view keeps ("x", "y" or None)."""
     for g in o.InList:
         if g.TypeId == "TechDraw::DrawProjGroup":
             kind = str(getattr(o, "Type", ""))
@@ -1098,12 +1104,12 @@ def _item_of(it, name):
 
 
 class ViewDrag:
-    ""
-
-
-
-
-
+    """Dragging a drawing view, as SolidWorks: a press anywhere on the view (its lines and faces too, not only
+    TechDraw's frame) and a drag moves it (a projection group with its front view, a projected view along its
+    alignment). With System Options > Drawings > Performance > Show contents while dragging drawing view off,
+    the view shows only its frame until it is dropped.
+    No sheet item is kept between events (TechDraw rebuilds them, e.g. when a pick opens the Drawing View PM, and
+    a kept handle to a deleted item crashes): items are found again by their view's name."""
     THRESHOLD = 4                # pixels before a press becomes a drag (a click still picks)
 
     def __init__(self):
@@ -1271,7 +1277,7 @@ class ViewDrag:
     @staticmethod
     def commit(o, dx, dy, at=None):
         doc = o.Document
-
+        # SolidWorks drops a moved view at once: only its place changed, so its lines are not worked out again
         # (TechDraw marks the view to rebuild on any X/Y change; that hidden-line run took 0.8 s on a 50-part view)
         quiet = "Touched" not in o.State
         doc.openTransaction("Move")

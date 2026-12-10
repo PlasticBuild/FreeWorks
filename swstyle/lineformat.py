@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Line Format toolbar for parts: Line Color, Line Thickness and Line Style.
 
+In a part SolidWorks uses them on sketches: pick sketch entities (or a sketch in the tree) and
+pick a colour, a thickness or a style from the button's drop-down.
 
+FreeCAD keeps colour and width per sketch (its LineColor and LineWidth, with AutoColor off so
+the colour is the sketch's own), and a line style per entity through the sketch's visual
+layers: layer 0 draws solid, layer 1 dashed. So:
 
+- Line Color: the picked sketches, or the sketch of the picked entities, take the colour;
+  Default gives them back FreeCAD's colour.
+- Line Thickness: the same for the width.
+- Line Style: set_style() puts the picked entities on the sketch's solid (0) or dashed (1)
+  visual layer (Solid 0, Dashed 1, Phantom 11, Chain 12, Center 13, Stitch 14, Thin/Thick
+  Chain 15), and the file keeps it. FreeCAD 1.1 draws every layer solid, so linestyles.py
+  draws the patterns itself, in and out of sketch edit.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Each change is one Undo step.
+"""
 
 _FW_SEEN = set()
 
@@ -39,12 +39,12 @@ Qt = QtCore.Qt
 SKETCH = "Sketcher::SketchObject"
 NOT_YET = "Not in FreeCAD yet"
 
-
+# SolidWorks' Line Style list -> the entity's visual layer (linestyles.py draws the patterns)
 DASHED_DRAWN = True    # linestyles.py draws every style (FreeCAD 1.1 itself draws them all solid)
 STYLES = (("Solid", 0), ("Dashed", 1), ("Phantom", 11), ("Chain", 12), ("Center", 13),
           ("Stitch", 14), ("Thin/Thick Chain", 15))
 DASH = 0x7E7E      # FreeCAD's dashed layer pattern
-
+# SolidWorks' thickness list in mm -> pixels on screen
 THICKNESS = (("Default", None), ("0.18mm", 1.0), ("0.25mm", 2.0), ("0.35mm", 3.0), ("0.5mm", 4.0),
              ("0.7mm", 5.0), ("1mm", 6.0), ("1.4mm", 8.0))
 

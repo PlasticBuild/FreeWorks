@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2026's Import Model tab in the Task Pane.
 
+Neutral files (STEP, IGES, BREP, STL, OBJ, 3MF, PLY, OFF, AMF) dropped on the tab's list or picked
+with Browse... are imported one after the other while you keep working: each row shows Waiting,
+Importing, Done or Failed, and a notice comes up when each file is done (the status bar and a
+balloon over the graphics area, a click opens the document).
 
-
-
-
-
-
-
-
-
-
-
+STEP, IGES and BREP files are read by a second FreeCAD running without its window (FreeCADCmd), so
+FreeWorks stays free while the file loads; the result is merged into a new document named after the
+file (or the active document, Import into: Active document). When FreeCADCmd is missing, or
+"Import in the background" is off, the file is imported here, between other work. Meshes are quick
+and are always imported here.
+"""
 
 _FW_SEEN = set()
 

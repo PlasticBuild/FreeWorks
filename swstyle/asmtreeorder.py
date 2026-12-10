@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2026: components and folders move freely in an assembly's FeatureManager tree.
 
+A component, a subassembly or a component folder is dragged to any place among the assembly's
+rows: between other components, above the planes and Origin, or below the Mates folder and the
+assembly features. Dropped onto a component folder it goes into the folder. The order is kept
+in the assembly (a hidden list of names, FwTreeOrder): FreeCAD's own object order, and so the
+solve, are not touched. Rows the list doesn't name yet (a component inserted later) keep their
+place next to the row they came after.
 
-
-
-
-
-
-
-
+The planes and Origin move as one block; History, Sensors, Annotations and Tables stay first."""
 
 _FW_SEEN = set()
 

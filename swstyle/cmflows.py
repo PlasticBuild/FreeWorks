@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The ConfigurationManager and design table flows past configmanager's own rows.
 
+Design table headers in SolidWorks' form, read from a table file and written by Save Table:
 
+    D1@Sketch1 / Width@Sketch1   a sketch dimension (its name, else the Nth driving dimension)
+    D1@Pad / Length@Pad          a feature value (D1 = Length/Angle/Radius/Size, D2 = the second one)
+    $STATE@Pocket                S / Suppressed / 1 = suppressed, U / Unsuppressed / 0 = not
+    $DESCRIPTION, $PARTNUMBER    Configuration Properties
+    $COLOR                       the configuration's colour (R + 256 G + 65536 B)
+    $COMMENT                     the configuration's comment
+    $PRP@<property>              a configuration-specific custom property
+    $USER_NOTES                  notes, kept in the table only
+    $PARENT                      the configuration a derived configuration comes under
 
+A table's first rows may hold the title ("Design Table for: Part1"); the header row is the first
+one whose cells after column A are parameters, and each row under it is a configuration.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+ConfigurationManager rows added here: Copy / Paste on a configuration, Tree Order..., Go To...
+and Rebuild All Configurations on the part, and on the design table Edit Table in New Window,
+Save Table..., Reload (linked tables) and Delete (the configurations stay, as in SolidWorks).
+"""
 
 _FW_SEEN = set()
 
@@ -80,7 +80,10 @@ def parse_header(doc, header):
         return (up[1:].lower(), None, None)
     if up.startswith("$PRP@"):
         return ("prp", None, h[5:].strip().strip('"'))
-    for head in ("$STATE@", "$CONFIGURATION@", "$SHOW@", "D1@"):
+    if up == "$NEVER_EXPAND_IN_BOM":
+        from . import asmconfigure as acf
+        return ("neverexpand", None, None) if acf.never_expand_on() else None
+    for head in ("$STATE@", "$CONFIGURATION@", "$SHOW@", "$FIXED@", "$DISPLAYSTATE@", "D1@"):
         if up.startswith(head.upper()):
             got = _asm_parse(doc, head, h[len(head):])
             if got:
@@ -89,7 +92,7 @@ def parse_header(doc, header):
         obj = _find(doc, h[7:].strip())
         return ("state", obj, None) if obj is not None else None
     if up.startswith("$VALUE@") and up.endswith("@EQUATIONS"):
-
+        # SolidWorks' header for a global variable: $VALUE@Name@equations
         name = h[7:-10].strip().strip('"')
         try:
             from . import equations
@@ -144,8 +147,8 @@ def _extra(obj):
 
 
 def unit_k(obj, prop):
-    ""
-
+    """The part's length unit in mm when obj.prop is a length, else None: SolidWorks writes and reads a design
+    table's dimensions in the part's units (1 in an inch part is an inch)."""
     try:
         from . import equations
         if equations._kind(obj, prop) == "len":
@@ -180,8 +183,8 @@ def to_table(obj, prop, text):
 
 
 def equation_on(obj, prop, t=None):
-    ""
-
+    """The equation that drives obj.prop (not a design table link), or "". SolidWorks: an equation wins over the
+    design table, and the table's value for that dimension is not used."""
     engine = dict(getattr(obj, "ExpressionEngine", []) or [])
     expr = engine.get(prop) or engine.get("." + prop) or ""
     if not expr:
@@ -205,7 +208,7 @@ def _truthy_state(text):
 
 
 def colour_of(value):
-    ""
+    """SolidWorks' $COLOR number as (r, g, b) 0..1."""
     try:
         n = int(float(value))
     except (TypeError, ValueError):
@@ -253,7 +256,7 @@ def apply_table(doc, rows):
         for row in data:
             name = str(row[0]).strip()
             made = name not in t.names()
-
+            # SolidWorks' $PARENT: the row is a derived configuration of the one named (listed above it)
             parent = str(row[pcol[0]]).strip() if pcol and pcol[0] < len(row) else ""
             if parent not in t.names() or parent == name or name in [parent] + cm.parents_up(doc, parent):
                 parent = ""
@@ -275,7 +278,7 @@ def apply_table(doc, rows):
                     continue
                 cell = row[i] if i < len(row) else ""
                 if str(cell).strip() == "":
-
+                    # SolidWorks: a blank state cell is the default, resolved and shown (in a
                     # configuration the table makes; an existing one keeps what it has)
                     if made and p[0] == "asm" and p[2] in ("suppress", "msup", "hide"):
                         cell = "Y" if p[2] == "hide" else "U"
@@ -321,6 +324,9 @@ def _apply(doc, t, name, parsed, value):
         cf.set_cell(t, alias, cf._number(value), [name])
         if _variable_bound_to(doc, "%s.%s" % (t.sheet.Name, alias)) is None:
             col.bind(t.sheet, alias)
+    elif kind == "neverexpand":
+        from . import asmconfigure as acf
+        acf.set_never_expand(doc, name, str(value).strip().upper() in ("Y", "YES", "1", "1.0", "TRUE"))
     elif kind in ("color", "comment"):
         ex = cm.extras(doc, name)
         colour = colour_of(value) if kind == "color" else ex["color"]
@@ -334,8 +340,8 @@ def _apply(doc, t, name, parsed, value):
 
 
 def set_property(doc, name, prop, value):
-    ""
-
+    """A configuration-specific custom property ($PRP@): the same one File > Properties >
+    Configuration Specific shows (fileprops), as in SolidWorks."""
     from . import fileprops
     rows = [r for r in fileprops.read_config(doc, name) if r[0] != prop]
     old = [r for r in fileprops.read_config(doc, name) if r[0] == prop]
@@ -368,13 +374,15 @@ def import_file(doc, path):
 
 
 # --------------------------------------------------------------------------- writing a table
-
+# ---- assembly design tables: SolidWorks' $STATE@ / $CONFIGURATION@ / $SHOW@ for components, and
 # $STATE@ / D1@ for mates, on the assembly's Configure Component / Configure Mate columns
 
 def _asm_kinds():
     from . import asmconfigure as acf
     return (("suppress", acf.configs.COMP, "$STATE@"), ("config", acf.CFG, "$CONFIGURATION@"),
-            ("hide", acf.HIDE, "$SHOW@"), ("msup", acf.MATE_SUP, "$STATE@"), ("mval", acf.MATE_VAL, "D1@"))
+            ("hide", acf.HIDE, "$SHOW@"), ("msup", acf.MATE_SUP, "$STATE@"), ("mval", acf.MATE_VAL, "D1@")) + \
+        ((("fixed", acf.FIXED, "$FIXED@"),) if acf.fixed_on() else ()) + \
+        ((("dispstate", acf.DISPSTATE, "$DISPLAYSTATE@"),) if acf.dispstate_on() else ())
 
 
 def _asm_items(doc):
@@ -416,6 +424,12 @@ def _asm_parse(doc, head, rest):
     mate = asmmenu.is_mate(obj)
     kind = {("$STATE@", False): "suppress", ("$STATE@", True): "msup", ("$CONFIGURATION@", False): "config",
             ("$SHOW@", False): "hide", ("D1@", True): "mval"}.get((head, mate))
+    if head == "$FIXED@" and not mate:
+        from . import asmconfigure as acf
+        kind = "fixed" if acf.fixed_on() else None
+    if head == "$DISPLAYSTATE@" and not mate:
+        from . import asmconfigure as acf
+        kind = "dispstate" if acf.dispstate_on() else None
     return ("asm", obj, kind) if kind else None
 
 
@@ -425,6 +439,8 @@ def _asm_cell(kind, value):
         return "1" if _truthy_state(v) else "0"
     if kind == "hide":
         return "0" if v.upper() in ("Y", "YES", "SHOW", "1", "TRUE") else "1"
+    if kind == "fixed":
+        return "1" if v.upper() in ("Y", "YES", "1", "1.0", "TRUE", "FIXED") else "0"
     return v
 
 
@@ -444,7 +460,7 @@ def _variable_bound_to(doc, ref):
 
 
 def header_of(doc, sheet, alias):
-    ""
+    """The SolidWorks header for one of the table's columns."""
     cf = _cfg()
     if alias == cf.DESCRIPTION:
         return "$DESCRIPTION"
@@ -477,7 +493,7 @@ def header_of(doc, sheet, alias):
 
 
 def table_rows(doc):
-    ""
+    """The design table in SolidWorks' layout: title, header row, a row per configuration."""
     cm, cf = _cm(), _cfg()
     t = cm.table(doc)
     if t is None:
@@ -494,8 +510,11 @@ def table_rows(doc):
             heads.append(h)
     gone = set(cm.outside_table(doc))
     names = [n for n in t.names() if n not in gone]     # added while Options > New configurations was off
+    from . import asmconfigure as acf
     extra = [("$PARENT", lambda n: cm.parent_of(doc, n)),
              ("$COLOR", lambda n: cm.extras(doc, n)["color"]), ("$COMMENT", lambda n: cm.extras(doc, n)["comment"])]
+    if acf.never_expand_on():
+        extra.append(("$NEVER_EXPAND_IN_BOM", lambda n: "Yes" if acf.never_expand(doc, n) else ""))
     extra = [(h, fn) for h, fn in extra if any(fn(n) for n in names)]
     props = sorted({p for n in names for p in config_properties(doc, n)})
     rows = [[TITLE % doc.Label], [""] + heads + [h for h, _f in extra] + ["$PRP@" + p for p in props]]
@@ -515,6 +534,8 @@ def table_rows(doc):
                 v = "S" if v.strip() in ("1", "1.0") else "U"
             elif c and heads[cols.index(c)].startswith("$SHOW@"):
                 v = "N" if v.strip() in ("1", "1.0") else "Y"
+            elif c and heads[cols.index(c)].startswith("$FIXED@"):
+                v = "Yes" if v.strip() in ("1", "1.0") else "No"
             row.append(v)
         for h, fn in extra:
             v = fn(n)
@@ -619,7 +640,7 @@ def candidates(doc):
                 name = c.Name or "D%d" % n
                 path = "Constraints." + name if c.Name else None
                 if path and equation_on(o, path):
-                    continue
+                    continue                # an equation drives it (SolidWorks: the equation wins)
                 if not c.Name and equation_on(o, "Constraints[%d]" % i):
                     continue
                 out.append(("%s@%s" % (name, o.Label), o, path,
@@ -637,7 +658,7 @@ def candidates(doc):
                 for p in pool:
                     if p in o.PropertiesList and hasattr(getattr(o, p), "Value"):
                         if not _shown(o, p):
-                            break
+                            break               # SolidWorks has no such dimension on it (dimshown-fix01)
                         if not equation_on(o, p):
                             v = getattr(o, p)
                             out.append(("D%d@%s" % (n, o.Label), o, p, v.Value / k if unit_k(o, p) else v.Value, None))
@@ -765,7 +786,7 @@ def paste(doc):
     cm._bind(t)
     doc.recompute()
     if shown in cm.table(doc).names() and cm.table(doc).active() != shown:
-        cm.show(cm.table(doc), shown)
+        cm.show(cm.table(doc), shown)       # SolidWorks: the copy is added; the shown configuration stays shown
     cm.refresh_all()
     return new
 

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Extruded Cut in a weldment, as SolidWorks makes it: the cut goes through the structural members.
 
-
-
-
-
-
-
+FreeWorks' members are separate bodies, and the part's own Body is empty, so FreeCAD's Pocket has no
+solid to cut. Here Cut-Extrude1 is a weldment feature like Trim/Extend: it cuts every member its
+profile reaches (Feature Scope: All bodies), or the members picked, and the cut members take the
+bodies' names. End Condition: Blind, Through All, Through All - Both or Mid Plane, with Flip side to cut,
+Direction 2 and Reverse Direction.
+"""
 
 _FW_SEEN = set()
 

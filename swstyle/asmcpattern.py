@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' component patterns as features, as the FeatureManager shows them: LocalLPattern1,
+LocalCirPattern1, DerivedLPattern1, LocalSketchPattern1, LocalCurvePattern1, LocalChainPattern1,
+MirrorComponent1, each with its instances under it.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- The instances follow their seed: after each solve each one is put back where the pattern
+  keeps it against its seed (the same move as when it was made; a mirror copy mirrored again).
+  They are not fixed; they are driven by the pattern, as in SolidWorks.
+- Edit Feature (double-click, right-click) reopens the pattern's PropertyManager with its values;
+  OK makes the instances again.
+- Delete takes the instances away with the pattern. Dissolve Pattern keeps them as plain
+  components, fixed where they are.
+- Instances to Skip: the PMs list the instances, (2), (3)... or (2,1) for two directions;
+  a checked one is not made.
+- Linear Component Pattern: Direction 1 and Direction 2, each a picked edge, axis or flat face
+  (its normal), or the assembly's X, Y or Z; Spacing, Instances, Reverse direction; Pattern seed
+  only (Direction 2 copies the seed alone).
+"""
 
 _FW_SEEN = set()
 
@@ -44,7 +44,7 @@ from . import asmcore as ac
 
 
 def _show(box, raw):
-    ""
+    """SolidWorks' "Edge<1>@Plate-1" in a one-element pick box; the saved label stays the document's."""
     from . import asmpattern
     asmpattern.show_pick(box, raw)
 
@@ -253,8 +253,8 @@ SYNC_CFG_TEXT = "Synchronize configuration of patterned components to seed"
 
 
 def add_options(panel):
-    ""
-
+    """SolidWorks' Options box of the component patterns: Synchronize movement of flexible
+    subassembly components (off by default); kept in the pattern's values."""
     if getattr(panel, "sync", None) is not None or not hasattr(panel, "form"):
         return panel
     from . import asmpm
@@ -265,9 +265,9 @@ def add_options(panel):
     panel.sync = QtWidgets.QCheckBox(SYNC_TEXT)
     panel.sync.setObjectName("FW_PatternSync")
     panel.sync.setToolTip("Instances of a flexible subassembly move their components as the seed's do")
-    if not getattr(panel, "NO_SYNC_MOVEMENT", False):
+    if not getattr(panel, "NO_SYNC_MOVEMENT", False):     # SW read 040b: the Chain PM's Options has no such row
         lay.addWidget(panel.sync)
-
+    # SW read 040b (Circular and Chain): Synchronize configuration of patterned components to seed
     panel.sync_cfg = QtWidgets.QCheckBox(SYNC_CFG_TEXT)
     panel.sync_cfg.setObjectName("FW_PatternSyncConfig")
     panel.sync_cfg.setToolTip("The instances show the configuration the seed shows, and follow it when it changes")
@@ -329,7 +329,7 @@ def sync_configuration(seed, inst):
 
 
 def delete(feat):
-    ""
+    """The pattern and its instances (SolidWorks deletes the instances with the pattern)."""
     asm = ac.assembly_of(feat.Document)
     doc = feat.Document
     doc.openTransaction("Delete %s" % feat.Label)
@@ -474,13 +474,13 @@ class ViewProviderPattern:
 # ---------------------------------------------------------------- Instances to Skip
 if Gui is not None:
     class SkipBox:
-        ""
+        """SolidWorks' Instances to Skip: the instances by number; a checked one is not made."""
 
         def __init__(self, labels_fn, title="Instances to Skip", caption=""):
             from . import asmpm
             self.labels_fn = labels_fn
             self.box, lay = asmpm._box(title)
-            if caption:
+            if caption:         # SW read 040b: Circular's Instances to Override, its "Skipped instances" list
                 lay.addWidget(QtWidgets.QLabel(caption))
             self.list = QtWidgets.QListWidget()
             self.list.setObjectName("FW_PatternSkip")
@@ -552,9 +552,9 @@ def _parse_label(label):
 
 
 def substitute(asm, label, d):
-    ""
-
-
+    """(label, how) for a direction reference "Edge3@Plate<1>": itself when it is still there and
+    still along d, else (SolidWorks 2024) an edge or face of the same component along d, nearest
+    the old element's place; ("", "missing") when there is none."""
     elem, comp_label = _parse_label(label)
     if not elem or not comp_label:
         return label, "ok"
@@ -586,8 +586,8 @@ def substitute(asm, label, d):
 
 
 def substitute_axis(asm, label, point, d):
-    ""
-
+    """A circular pattern's axis reference: itself, else an edge or face of the same component on
+    the same axis line (SolidWorks 2024); ("", "missing") when none."""
     elem, comp_label = _parse_label(label)
     comp = next((c for c in ac.components(asm) if c.Label == comp_label), None) if comp_label else None
     if comp is None:
@@ -651,10 +651,10 @@ def _direction_of(shape):
 
 
 class InstancePreview:
-    ""
-
-
-
+    """SolidWorks shows a component pattern's instances while its PM is open, and Reverse direction,
+    Spacing or Instances move them at once. Each instance is the seed's own picture moved by its
+    offset (nothing is made in the document until OK); while a pattern is edited its old instances
+    are hidden."""
 
     def __init__(self, asm):
         self.asm = asm
@@ -709,7 +709,7 @@ class InstancePreview:
             view = self._view()
             try:
                 if view is not None:
-                    view.getSceneGraph().removeChild(self.root)
+                    from . import scenedetach; scenedetach.detach_later(view.getSceneGraph(), self.root)   # issue #17: not mid-traversal
             except Exception as _fw_err:
                 _fw_log("asmcpattern.py:635", _fw_err)
         self.root = None
@@ -756,7 +756,7 @@ def linear_moves(v, skipped=()):
 
 if Gui is not None:
     class LinearPanel:
-        ""
+        """SolidWorks' Linear Component Pattern PM."""
 
         def __init__(self, asm, comps):
             from . import asmpm, asmpattern
@@ -792,12 +792,12 @@ if Gui is not None:
                 axis.addItems([a for a, _v in AXES])
                 axis.setCurrentIndex(0 if n == 1 else 1)
                 axis.setToolTip("Without a pick: the assembly's axis")
-
+                # SolidWorks: the Reverse Direction button left of the direction box
                 rev = asmpm.reverse_button("FW_PatternReverse%s" % ("" if n == 1 else "2"))
                 row.addWidget(rev)
                 row.addWidget(pick, 1)
                 row.addWidget(axis)
-
+                # SolidWorks: one pick box for the direction. Until an edge, axis or face is picked it
                 # names the assembly's axis it uses (X-axis); the axis list itself is not shown
                 axis.hide()
                 pick.setText("%s-axis" % axis.currentText())
@@ -813,7 +813,7 @@ if Gui is not None:
                 count.setObjectName("FW_PatternCount" if n == 1 else "FW_PatternCount2")
                 count.setRange(1 if n == 2 else 2, 1000)
                 count.setValue(2 if n == 1 else 1)
-
+                # SolidWorks: Spacing and instances, or Up to reference (a face, plane, edge or vertex)
                 mode_si = QtWidgets.QRadioButton("Spacing and instances")
                 mode_si.setObjectName("FW_PatternSpacingMode%d" % n)
                 mode_ur = QtWidgets.QRadioButton("Up to reference")
@@ -855,7 +855,7 @@ if Gui is not None:
                 urow.addRow("Offset distance:", offset)
                 ulay.addLayout(urow)
                 ulay.addWidget(off_rev)
-
+                # SolidWorks: Seed reference, the seed's bounding box center or a picked reference
                 seed_bb = QtWidgets.QRadioButton("Bounding box center")
                 seed_bb.setObjectName("FW_PatternSeedBox%d" % n)
                 seed_sel = QtWidgets.QRadioButton("Selected reference")
@@ -917,7 +917,7 @@ if Gui is not None:
             self.form = boxes + [seeds_box, self.skip.box]
             QtCore.QTimer.singleShot(0, lambda: _fold(boxes[1]))
             Gui.Selection.addObserver(self, 0)
-
+            # the instances previewed as the values change (SolidWorks' yellow-free preview)
             self.preview = InstancePreview(asm)
             self._preview_due = False
             for f in self.fields:
@@ -1140,7 +1140,7 @@ if Gui is not None:
                     "axes": [f1["axis"].currentIndex(), f2["axis"].currentIndex()], "upto": ups}
 
         def load(self, v):
-            v = repair_references(self.asm, v)
+            v = repair_references(self.asm, v)       # SolidWorks 2024: a substitute for a missing reference
             for k, f in enumerate(self.fields):
                 n = str(k + 1)
                 d = V(*v.get("d" + n, AXES[k][1]))
@@ -1199,7 +1199,7 @@ if Gui is not None:
 
 
 def _fold(box):
-    ""
+    """Direction 2 starts closed, as SolidWorks shows its check off."""
     try:
         from . import asmpm
         asmpm.fold(box)
@@ -1208,7 +1208,7 @@ def _fold(box):
 
 
 def _bbox_center(comps):
-    ""
+    """SolidWorks' Seed reference "Bounding box center": the centre of the seeds' box."""
     from . import asmtools
     box = None
     for c in comps:

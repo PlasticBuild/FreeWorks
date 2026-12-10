@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""System Options rows (SolidWorks 2024) honoured here:
+Display > Display DimXpert dimensions on top of model (mbd.PMIView reads it; refreshed here),
+Display > Display facet fins in Mesh BREP bodies (a mesh made into a body shows its triangle edges),
+General > Maximize document on open (a new or opened document's window is maximized),
+Performance > Ignore self-intersection check for some sheet metal features (the unfolder goes on
+with a shape the validity check refuses)."""
 
 _FW_SEEN = set()
 
@@ -92,7 +92,7 @@ def _wrap_sheet_tree():
         original(self, *args, **kw)
         try:
             if getattr(self, "error_code", None) == 4 and _kept(SM_SELF_CHECK):
-                self.error_code = None
+                self.error_code = None          # "The shape is not valid": go on, as SolidWorks does
                 self.failed_face_idx = None
         except Exception as _fw_err:
             _fw_log("optionsextras6.py:94", _fw_err)
@@ -119,7 +119,7 @@ def maximize_active():
 class _Observer:
     def slotCreatedDocument(self, doc):
         try:
-            if True:
+            if True:        # look-audit addinapps-1120: always, the removed row's default (SolidWorks maximizes)
                 from PySide import QtCore
                 QtCore.QTimer.singleShot(300, maximize_active)       # once its window is made
         except Exception as _fw_err:
@@ -160,8 +160,8 @@ def _set_render(kind):
 
 
 def _view_moving(obj, event):
-    ""
-
+    """SolidWorks' High quality for dynamic view mode off: while a mouse button drags the view (or the
+    wheel zooms) transparency draws the quick way, and the high quality (Backface) is back when it stops."""
     from PySide import QtCore
     try:
         if _dynamic_hq() or not obj.inherits("QOpenGLWidget"):

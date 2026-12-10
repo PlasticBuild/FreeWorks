@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Gusset (Weldments > Gusset): a plate that braces the inside corner where two flat
+faces meet.
 
-
-
-
-
-
-
-
-
+Pick the two Supporting Faces. The gusset stands across the line where they meet, in the plane
+square to that line. Profile: Triangular runs d1 along the first face and d2 along the second;
+Polygonal cuts both ends square, d3 high, as SolidWorks' polygonal profile does. Corner chamfer
+clips the inside corner (room for a weld bead). Thickness goes to both sides of the profile plane,
+or to one side. Location puts it at the start, middle or end of the line the faces share, moved
+by Offset. The faces must meet at an inside corner.
+"""
 import FreeCAD as App
 import Part
 

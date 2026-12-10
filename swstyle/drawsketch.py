@@ -1,7 +1,7 @@
-
-""
-
-
+# FreeWorks: SolidWorks' drawing Sketch tab on stock FreeCAD TechDraw.
+"""Line, Centerline, Rectangle, Circle, Centerpoint Arc, Point and Spline drawn on a drawing. Inside a view they are
+TechDraw cosmetic lines of that view (they move with it and can be dimensioned); on the bare sheet they are sheet
+graphics. Make Section Line turns a sketched line in a view into a section view, as SolidWorks does."""
 
 _FW_SEEN = set()
 
@@ -75,8 +75,8 @@ def _sketch_points(view, centres, ends):
 
 
 def show_points(view):
-    ""
-
+    """extapps84: System Options > Drawings > Display sketch arc centerpoints / Display sketch entity points:
+    the drawing sketch's points as cosmetic points of the view (SolidWorks shows them with the rows ticked)."""
     try:
         old = list(getattr(view, "SWSketchPoints", []) or [])
         for tag in old:
@@ -143,7 +143,7 @@ def _svg_poly(rel, closed=False, dash=False):
 
 
 def spline_points(pts, n=12):
-    ""
+    """Points along a Catmull-Rom spline through pts (SolidWorks' spline passes through its points)."""
     if len(pts) < 3:
         return list(pts)
     P = [pts[0]] + list(pts) + [pts[-1]]
@@ -332,7 +332,7 @@ class SplinePanel(_SketchPanel):
         self.pts = []
 
 
-
+# --------------------------------------------------------------------------- more SolidWorks sketch entities
 def circle_through(a, b, c):
     """(centre, radius) of the circle through three points, else None (in a line)."""
     ax, ay = a
@@ -548,7 +548,7 @@ def picked_closed_profile():
 
 
 def consume(view, index):
-    ""
+    """Takes the sketch entity out (its lines become the crop or the broken-out edge, as in SolidWorks)."""
     ents = list(view.SWSketchEntities)
     if not 0 <= index < len(ents):
         return
@@ -682,7 +682,7 @@ class _Command:
         if self.name == "FreeWorks_DrawSketchPoint" and picked_sharp():
             return
         if self.name == "FreeWorks_DrawSketchText":
-            Gui.runCommand("FreeWorks_DrawNote", 0)
+            Gui.runCommand("FreeWorks_DrawNote", 0)   # sketch text on a drawing: SolidWorks places it like a note
             return
         D._show(PANELS[self.name](page))
 
@@ -710,7 +710,7 @@ def picked_lines():
 
 
 def picked_sharp():
-    ""
+    """SolidWorks: two lines picked, then Point, makes a virtual sharp where they would meet."""
     hit = picked_lines()
     if hit is None:
         return False

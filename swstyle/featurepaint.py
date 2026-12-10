@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Feature Paint (Tools > Feature Paint): one feature's settings copied onto others of
+the same kind.
 
-
-
-
-
-
-
-
+Copy Settings takes the feature to copy from, Paste Settings the features to copy onto, both
+picked in the FeatureManager tree. The Parameters list shows the source's settings that can be
+copied (its sizes, angles, counts, choices and switches, not what it is built on), each with a
+box; the check copies the ticked ones onto every target of the same kind, one "Feature Paint"
+Undo step. Targets of another kind are listed but left alone.
+"""
 
 _FW_SEEN = set()
 

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""SolidWorks' Repair Sketch inside a 2D sketch (Tools > Sketch Tools > Repair Sketch was grey in a
+sketch: FreeCAD's Validate Sketch only runs outside one). In one undo step: ends closer than the gap
+are joined (Coincident), entities of no length and entities lying twice on one another go, and
+relations FreeCAD reports as redundant or malformed go. The Repair Sketch box (fix60) then says what
+was repaired and lists what is left (gaps up to a size you set, conflicting relations), with arrows
+that pick and zoom to each, or says "No problems found". Outside a sketch the command runs FreeCAD's Validate Sketch on the picked sketch."""
 
 _FW_SEEN = set()
 
@@ -72,8 +72,8 @@ def _joined(sketch, a, pa, b, pb):
 
 
 def _merge_overlapping_lines(sketch, gap):
-    ""
-
+    """SolidWorks: lines lying on one another (collinear, overlapping, not just touching end to end)
+    become one line over both. Returns how many lines went."""
     gone = 0
     while True:
         geos = list(sketch.Geometry)
@@ -178,8 +178,8 @@ def repair(sketch, gap=None):
 
 
 def problems(sketch, show_gap, gap=None):
-    ""
-
+    """What Repair Sketch could not fix, as SolidWorks lists it: [(text, [geometry indices])].
+    Gaps up to show_gap between ends not joined, and relations that conflict."""
     geos = list(sketch.Geometry)
     size = max([1.0] + [abs(v) for g in geos for _p, q in _ends(g) for v in (q.x, q.y)])
     gap = 1e-4 * size if gap is None else gap
@@ -205,8 +205,8 @@ def problems(sketch, show_gap, gap=None):
 
 
 class RepairDialog(object):
-    ""
-
+    """SolidWorks' Repair Sketch box: what was repaired, how many problems are left, Show gaps
+    up to (redoes the search), arrows that step through the problems (picked and zoomed to)."""
 
     def __init__(self, sketch, fixed):
         from PySide import QtCore, QtWidgets
@@ -254,7 +254,7 @@ class RepairDialog(object):
         lay.addWidget(close, 0, QtCore.Qt.AlignRight)
         self.repaired.setText("Repaired: " + ("; ".join(fixed) + "." if fixed else "nothing to repair."))
         self.search()
-
+        # SolidWorks closes the box with the sketch: leaving the sketch (or closing its document) closes it
         self.watch = QtCore.QTimer(d)
         self.watch.setInterval(400)
         self.watch.timeout.connect(self._still_editing)

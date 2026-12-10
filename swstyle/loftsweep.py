@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Solid Loft and Sweep with the SolidWorks controls FreeCAD's Loft and Pipe do not have.
 
+FreeCAD's PartDesign Loft takes profiles, Ruled and Closed; its Pipe takes a profile, a path, the
+orientation modes and one guide. SolidWorks' Loft also has Start/End Constraints (Direction
+Vector, Normal To Profile, Tangency To Face, Curvature To Face, with draft angle and tangent
+length), Guide Curves, Centerline Parameters and Thin Feature; its Sweep has Circular Profile,
+Specify Twist Value, Tangent to Adjacent Faces, Start/End tangency and Thin Feature, and the cut
+versions have Feature Scope.
 
-
-
-
-
-
-
-
-
-
-
-
-
+These are FreeWorks body features (simplefeature) built with the surface Loft/Sweep maths of
+surfacepms, closed into solids (or thickened for Thin Feature) and added to or cut from the part.
+FreeCAD's own Loft and Sweep pages keep working as before: choosing one of these controls on them
+moves the feature over to this one, with its profiles, path and options carried across (one Undo
+puts the FreeCAD feature back).
+"""
 
 _FW_SEEN = set()
 
@@ -49,7 +49,8 @@ SCOPES = ("All bodies", "Selected bodies")
 SWEEP_TWISTS = sp.SWEEP_TWISTS        # with Follow Path and 1st Guide Curve / Follow 1st and 2nd Guide Curves
 SWEEP_DIRECTIONS = ("Direction 1", "Bidirectional", "Direction 2")
 TANGENCY = ("None", "Path Tangent")
-CUT_PROFILES = tuple(sp.SWEEP_PROFILES) + ("Solid Profile",)
+SECTION_COUNT = 21          # Show sections: sections evenly along the path, 1 at its start
+CUT_PROFILES = tuple(sp.SWEEP_PROFILES) + ("Solid Profile",)     # Swept Cut's tool body (SolidWorks 2016+)
 
 
 # --------------------------------------------------------------------------- picks
@@ -87,10 +88,10 @@ def _sketch_part(source, subs):
 
 
 def _links(obj, name):
-    ""
-
-
-
+    """A pick field as a surfacepms link list, a pick on a sketch's edge standing for the whole sketch
+    (SolidWorks takes the sketch as the profile, whichever of its lines is clicked). Edges kept as a
+    group (SelectionManager, or a FreeCAD path's edges) stay as picked: before, a path of one line of
+    a line-and-arc sketch swept along the arc as well (features-465)."""
     out, seen = [], set()
     kept = set(kept_edges(obj, name))
     items = getattr(obj, name, None) or []
@@ -291,9 +292,9 @@ def _finish(obj, base, build):
 
 
 def _align_ends(tool, ends, base, cut):
-    ""
-
-
+    """SolidWorks' Align with end faces: each flat end of the sweep is carried on along its normal to
+    the part's face it ends at: a boss fills the gap up to the face, a cut takes the sliver left
+    before it. Only the piece touching the end is kept, so nothing past that face changes."""
     reach = base.BoundBox.DiagonalLength + tool.BoundBox.DiagonalLength
     extra = []
     for w in ends:
@@ -365,13 +366,15 @@ def _loft(obj, base):
         names = dict(Profiles=held, Guides=lambda o: _links(o, "Guides"), Centerline=lambda o: _links(o, "Centerline"),
                      StartVector=lambda o: _links(o, "StartVector"), EndVector=lambda o: _links(o, "EndVector"),
                      MergeTangent=lambda o: bool(o.MergeTangent), Close=lambda o: bool(o.Close))
+        names.update(loft_lengths(obj))
         if any(getattr(obj, e + "Constraint") in ("Tangency To Face", "Curvature To Face") for e in ("Start", "End")):
             names["Profiles"] = links if abs(d) < 1e-12 else held     # the face beside the picked edge
         s = _Settings(obj, **names)
         guides = sp.wires(_links(obj, "Guides"))
         if guides and not _links(obj, "Centerline"):
             skin = sp.guided_loft(ps, guides, bool(obj.Close), per=max(2, int(obj.Sections)),
-                                  influence=getattr(obj, "GuideInfluence", None) or "Global")
+                                  influence=getattr(obj, "GuideInfluence", None) or "Global",
+                                  tangency=guide_rules(obj, guides))
             if obj.MergeTangent:
                 try:
                     skin = skin.removeSplitter()
@@ -385,8 +388,45 @@ def _loft(obj, base):
     return _finish(obj, base, build)
 
 
+def param_on(name):
+    """Mod/FreeWorks switches for the PM rows added in pmgaps050 (all off by default)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(name, False)
+    except Exception:
+        return False
+
+
+def typed_lengths(obj, end):
+    """Apply to all off: the tangent lengths typed per segment in the PM ("1, 0.5, 1"), as the list of
+    numbers surfacepms reads (<end>Lengths, one per profile segment in order). A blank or bad entry
+    takes the end's one tangent length; trailing blanks are dropped."""
+    whole = float(getattr(obj, end + "Length", 1.0) or 0.0)
+    out = []
+    for part in str(getattr(obj, end + "Lengths", "") or "").replace(";", ",").replace("\n", ",").split(","):
+        part = part.strip()
+        try:
+            out.append(float(part) if part else None)
+        except ValueError:
+            out.append(None)
+    while out and out[-1] is None:
+        out.pop()
+    return [whole if v is None else v for v in out]
+
+
+def loft_lengths(obj):
+    """The Apply to all settings of a solid Loft under the names surfacepms' held loft reads:
+    <end>ApplyAll (on when the feature has no such setting) and <end>Lengths as numbers."""
+    names = {}
+    for end in ("Start", "End"):
+        names[end + "ApplyAll"] = bool(getattr(obj, end + "ApplyAll", True))
+        names[end + "Lengths"] = typed_lengths(obj, end)
+    return names
+
+
 def _end_fields(end):
     on = lambda kinds: (lambda o: getattr(o, end + "Constraint", "None") in kinds)
+    per_segment = lambda o: (param_on("PMLoftApplyAll") and on(CONSTRAINTS[1:])(o)
+                             and not getattr(o, end + "ApplyAll", True))
     return [
         Field(end + "Constraint", "enum", "%s constraint" % end, "None", values=list(CONSTRAINTS), box="Start/End Constraints"),
         Field(end + "Vector", "pick", "%s direction vector" % end, what=("Edge", "Face"), optional=True,
@@ -399,6 +439,13 @@ def _end_fields(end):
               shown=on(("Direction Vector", "Normal To Profile")), box="Start/End Constraints"),
         Field(end + "Length", "float", "%s tangent length" % end, 1.0, low=0.0, high=10.0,
               shown=on(CONSTRAINTS[1:]), box="Start/End Constraints"),
+        Field(end + "ApplyAll", "bool", "Apply to all (%s)" % end.lower(), True,
+              shown=lambda o: param_on("PMLoftApplyAll") and on(CONSTRAINTS[1:])(o), box="Start/End Constraints",
+              tip="One tangent length for the whole profile; off: a tangent length for each segment"),
+        Field(end + "Lengths", "text", "%s tangent length per segment" % end, "", shown=per_segment,
+              box="Start/End Constraints",
+              tip="One number per segment of the %s profile, in order, as 1, 0.5, 1 ...; a segment with no "
+                  "number takes the tangent length above" % end.lower()),
     ]
 
 
@@ -425,6 +472,61 @@ def _scope_fields():
                   box="Feature Scope", tip="Click a face of each body to cut")]
 
 
+GUIDE_SLOTS = 4      # Guide 1..4 tangency type (SolidWorks sets it per guide curve)
+
+
+def _guide_count(obj):
+    try:
+        return len(sp.wires(_links(obj, "Guides")))
+    except Exception:
+        return 0
+
+
+def _guide_tangency_shown(k):
+    return lambda o: sp.guide_tangency_on() and _guide_count(o) >= k
+
+
+def _guide_vector_shown(o):
+    return sp.guide_tangency_on() and any(getattr(o, "Guide%dTangency" % k, "None") == "Direction Vector"
+                                          for k in range(1, GUIDE_SLOTS + 1))
+
+
+def guide_rules(obj, guides):
+    """[rule or None per guide] for surfacepms.guided_loft from the Guide k tangency type fields; None
+    when the option is off or no guide asks for one."""
+    if not sp.guide_tangency_on():
+        return None
+    rules = []
+    vector = None
+    for k, g in enumerate(guides, 1):
+        kind = getattr(obj, "Guide%dTangency" % k, "None") if k <= GUIDE_SLOTS else "None"
+        if kind == "Normal To Profile":
+            n = sp.guide_plane_normal(g)
+            if n is None:
+                raise ValueError("Guide %d is not flat: Normal To Profile needs a guide curve in a plane." % k)
+            rules.append(("vector", n))
+        elif kind == "Direction Vector":
+            if vector is None:
+                shapes = [s for _o, s in sf.elements(obj, "GuideVector")] if "GuideVector" in obj.PropertiesList else []
+                if shapes and shapes[0].Faces:
+                    f = shapes[0].Faces[0]
+                    vector = V(f.normalAt(*f.Surface.parameter(f.CenterOfMass)))
+                elif shapes and shapes[0].Edges:
+                    e = shapes[0].Edges[0]
+                    vector = V(e.tangentAt(e.FirstParameter))
+                else:
+                    raise ValueError("Pick the direction vector for the guide tangency (an edge or a flat face).")
+            rules.append(("vector", vector))
+        elif kind == "Tangency To Face":
+            faces = sp.guide_faces(g, obj.Guides)
+            if not faces:
+                raise ValueError("Guide %d is not an edge of a face: Tangency To Face needs a model edge as the guide." % k)
+            rules.append(("faces", faces))
+        else:
+            rules.append(None)
+    return rules if any(r is not None for r in rules) else None
+
+
 def _loft_fields(cut):
     fields = [Field("Profiles", "pick", "Profiles", what=("Edge", "Face", "Vertex"), many=True, box="Profiles"),
               Field("Connectors", "pick", "Connectors", what=("Vertex",), many=True, optional=True, box="Profiles",
@@ -434,7 +536,14 @@ def _loft_fields(cut):
                      group=True),
                Field("GuideInfluence", "enum", "Guide curves influence", "To Next Guide", values=list(sp.GUIDE_INFLUENCE),
                      box="Guide Curves", tip="How far along the profile each guide curve pulls it"),
-               Field("Centerline", "pick", "Centerline", what=("Edge", ""), optional=True, box="Centerline Parameters"),
+               *[Field("Guide%dTangency" % k, "enum", "Guide %d tangency type" % k, "None",
+                       values=list(sp.GUIDE_TANGENCY), shown=_guide_tangency_shown(k), box="Guide Curves",
+                       tip="How the loft leaves guide curve %d: square to the guide's plane, along a direction "
+                           "vector, or tangent to the face the guide is an edge of" % k)
+                 for k in range(1, GUIDE_SLOTS + 1)],
+               Field("GuideVector", "pick", "Guide direction vector", what=("Edge", "Face"), optional=True,
+                     shown=_guide_vector_shown, box="Guide Curves"),
+               Field("Centerline", "pick", "Centerline", what=("Edge", ""), optional=True, box="Centerline Parameters"),  # a sketch from the tree too (SW)
                Field("Sections", "int", "Number of sections", 12, low=2, high=100, box="Centerline Parameters"),
                Field("MergeTangent", "bool", "Merge tangent faces", True, box="Options"),
                Field("Close", "bool", "Close loft", False, box="Options"),
@@ -586,10 +695,10 @@ def _path_tangents(path, n=16):
 
 
 def _solid_envelope(tool, path):
-    ""
-
-
-
+    """The space a tool body takes moving along the path (SolidWorks' Solid Profile sweep). A body of
+    revolution whose axis stays square to the path: its section through the axis swept along the
+    path with the axis kept as the binormal, and the body itself at each corner and end; anything
+    else: the body at many places along the path."""
     first, t0 = _start_tangent(path)
     axis = _revolve_axis(tool)
     if axis is not None and axis[1] is None:
@@ -681,8 +790,8 @@ def _profile_halves(obj, path=None, profile_links=None):
 
 
 def _both_ways(obj):
-    ""
-
+    """SolidWorks shows Direction 1 / Bidirectional / Direction 2 only when the path runs both ways
+    from the profile (look audit Z6)."""
     if not _links(obj, "Path") or not _links(obj, "Profile"):
         return False
     halves = _profile_halves(obj)
@@ -718,7 +827,7 @@ def _sweep(obj, base):
     way = getattr(obj, "SweepDirection", "Direction 1")
     halves = _profile_halves(obj, path) if obj.ProfileType == "Sketch Profile" else None
     if halves is not None:
-
+        # the profile sits part way along the path (SolidWorks' Direction 1 / Bidirectional /
         # Direction 2): sweep from it each way asked for
         ahead, behind = halves
         chosen = {"Direction 1": [ahead], "Direction 2": [behind], "Bidirectional": [ahead, behind]}[way]
@@ -789,7 +898,7 @@ def _sweep_fields(cut):
     fields = [
         Field("ProfileType", "radio", "Profile and Path", "Sketch Profile",
               values=list(CUT_PROFILES if cut else sp.SWEEP_PROFILES), box="Profile and Path"),
-
+        # a sketch picked in the tree is taken whole (""), as SolidWorks takes it (PM thread, 16-minute video)
         Field("Profile", "pick", "Profile", what=("Edge", "Face", ""), many=True, optional=True, shown=sketch,
               box="Profile and Path"),
         Field("Path", "pick", "Path", what=("Edge", ""), many=True, box="Profile and Path", group=True),
@@ -816,6 +925,12 @@ def _sweep_fields(cut):
                      group=True),
                Field("MergeSmooth", "bool", "Merge smooth faces", True, box="Guide Curves",
                      tip="Off: the sweep is split into faces where the path or a guide curve has a corner or joint"),
+               Field("ShowSections", "bool", "Show sections", False, box="Guide Curves",
+                     shown=lambda o: param_on("PMSweepSections"),
+                     tip="Shows one section of the sweep in the graphics area; the number picks which"),
+               Field("Section", "int", "Section", 1, low=1, high=SECTION_COUNT, box="Guide Curves",
+                     shown=lambda o: param_on("PMSweepSections") and getattr(o, "ShowSections", False),
+                     tip="Section number along the path (1: the start, %d: the end)" % SECTION_COUNT),
                Field("StartTangency", "enum", "Start tangency type", "None", values=list(TANGENCY),
                      box="Start/End Tangency"),
                Field("EndTangency", "enum", "End tangency type", "None", values=list(TANGENCY),
@@ -838,11 +953,107 @@ def _sweep_fields(cut):
 SWEEP = sf.Spec("SWStyle_SolidSweep", "Sweep", "Sweep",
                 "Swept Boss/Base with circular profile, twist value, tangent to adjacent faces and thin feature.",
                 "FEATURES_SWEPT_BOSS", "PartDesign_AdditivePipe", _sweep_fields(False), _sweep, needs_body=False)
+SECTION_MARKER = "SWStyle_SweepSections"
+
+
+def sweep_sections(obj, n=None):
+    """The sweep's section at the Section number: its wires cut square to the path there
+    (global coordinates), [] when there is none. Sections are evenly along the path, 1 at its start."""
+    n = int(getattr(obj, "Section", 1) if n is None else n)
+    n = min(max(n, 1), SECTION_COUNT)
+    tool = getattr(obj, "AddSubShape", None)
+    if tool is None or tool.isNull():
+        return []
+    tool = tool.copy()
+    try:
+        tool.transformShape(obj.Placement.toMatrix())
+    except Exception as _fw_err:
+        _fw_log("loftsweep.py:sections place", _fw_err)
+    paths = sp.wires(_links(obj, "Path")) if _links(obj, "Path") else []
+    if not paths:
+        return []
+    point, tangent = sp._path_samples(paths[0], SECTION_COUNT - 1)[n - 1]
+    size = max(tool.BoundBox.DiagonalLength, 1.0)
+    try:
+        cut = tool.slice(tangent, tangent.dot(point))
+    except Exception:
+        cut = []
+    if not cut:
+        # an end: the cap sits on the plane, so a hair inside
+        for step in (1e-4, -1e-4):
+            try:
+                cut = tool.slice(tangent, tangent.dot(point) + step * size)
+            except Exception:
+                cut = []
+            if cut:
+                break
+    if not cut:
+        return []
+    near = min(w.BoundBox.Center.distanceToPoint(point) for w in cut) if cut else 0.0
+    reach = max(near * 1.5, min(w.BoundBox.DiagonalLength for w in cut))
+    # the plane can cut the sweep again further along a bent path: the piece at this point only
+    return [w for w in cut if w.distToShape(Part.Vertex(point))[0] <= reach + 1e-6]
+
+
+_SECTION_NODES = {}
+
+
+def _drop_sections(panel):
+    key = id(panel)
+    node, graph = _SECTION_NODES.pop(key, (None, None))
+    if node is not None and graph is not None:
+        try:
+            graph.removeChild(node)
+        except Exception as _fw_err:
+            _fw_log("loftsweep.py:sections drop", _fw_err)
+
+
+def show_sections(panel):
+    """Show sections (PMSweepSections): the chosen section drawn over the part while the PM is open."""
+    _drop_sections(panel)
+    obj = panel.obj
+    if not param_on("PMSweepSections") or not getattr(obj, "ShowSections", False) or Gui is None:
+        return
+    wires = sweep_sections(obj)
+    if not wires:
+        return
+    from pivy import coin
+    view = Gui.ActiveDocument.ActiveView
+    graph = view.getSceneGraph()
+    node = coin.SoSeparator()
+    node.setName(SECTION_MARKER)
+    pick = coin.SoPickStyle()
+    pick.style = coin.SoPickStyle.UNPICKABLE
+    style = coin.SoDrawStyle()
+    style.lineWidth = 3
+    colour = coin.SoBaseColor()
+    colour.rgb = (1.0, 0.45, 0.0)
+    light = coin.SoLightModel()
+    light.model = coin.SoLightModel.BASE_COLOR
+    for n in (pick, style, colour, light):
+        node.addChild(n)
+    for w in wires:
+        for e in w.Edges:
+            pts = e.discretize(Deflection=max(e.Length * 1e-3, 1e-4)) if e.Length > 0 else []
+            if len(pts) < 2:
+                continue
+            coords = coin.SoCoordinate3()
+            coords.point.setValues(0, len(pts), [(p.x, p.y, p.z) for p in pts])
+            line = coin.SoLineSet()
+            line.numVertices.setValue(len(pts))
+            node.addChild(coords)
+            node.addChild(line)
+    graph.addChild(node)
+    _SECTION_NODES[id(panel)] = (node, graph)
+
+
 CUT_SWEEP = sf.Spec("SWStyle_SolidCutSweep", "Cut-Sweep", "Cut-Sweep",
                     "Swept Cut with circular profile, twist value, thin feature and feature scope.",
                     "FEATURES_SWEPT_CUT", "PartDesign_SubtractivePipe", _sweep_fields(True), _sweep, subtractive=True)
 
 ALL = [LOFT, CUT_LOFT, SWEEP, CUT_SWEEP]
+for _spec in (SWEEP, CUT_SWEEP):
+    _spec.after_show, _spec.after_close = show_sections, _drop_sections
 
 
 def register():
@@ -902,12 +1113,12 @@ def convert(native, **values):
             if (o.isDerivedFrom("Sketcher::SketchObject") or o.TypeId.startswith("Part::Part2D")) and _sketch_part(o, subs):
                 groups.setdefault(field, []).append((o, subs))
     if values.get("ProfileType") == "Circular Profile" and picks.get("Profile") and not picks.get("Path"):
-
+        # SolidWorks' Circular Profile has only the Path box: the sketch picked before Sweep (taken as
         # the profile on FreeCAD's page) is the path the circle runs along
         picks["Path"] = picks.pop("Profile")
     name = native.Name
     # FreeCAD's page was making a new feature (its "Make AdditivePipe" step is the last one): this
-
+    # feature is new too, so its Cancel leaves nothing (SolidWorks), not FreeCAD's sweep put back
     made = "Make " + native.TypeId.split("::")[-1]
     try:
         tx = App.getActiveTransaction()
@@ -1022,8 +1233,8 @@ def _in_task_panel(w):
 
 
 def _activate_box(name, tries):
-    ""
-
+    """SolidWorks: after Guide curves... (or Centerline...) its group is open and its box takes the next
+    pick. The new page opens from the event loop and puts the focus in its first box: wait for it."""
     try:
         from . import pmlayout
         for w in QtWidgets.QApplication.allWidgets():
@@ -1063,8 +1274,8 @@ def _row(box, label, widget):
 
 
 def _option_checks(panel, native, prefix, items):
-    ""
-
+    """SolidWorks' Options checks FreeCAD's page lacks (Merge tangent faces, Show preview, Align with
+    end faces). Changing one from its default makes the FreeWorks feature, which has them."""
     lay = panel.layout()
     for name, text, default, tip in items:
         cb = QtWidgets.QCheckBox(text, panel)
@@ -1103,7 +1314,7 @@ def add_loft_boxes(panel, native):
     micro = QtWidgets.QCheckBox("Micro tolerance", panel)
     micro.setObjectName("SWStyle_LoftMicroTolerance")
     micro.setToolTip("A finer tolerance for lofts of very small geometry")
-
+    # SolidWorks: the group's box takes the next pick once the page is up (after the conversion)
     g.clicked.connect(lambda: _activate_soon("Guides"))
     c.clicked.connect(lambda: _activate_soon("Centerline"))
     micro.toggled.connect(lambda on: on and _later(native, MicroTolerance=True))
@@ -1115,7 +1326,7 @@ def add_loft_boxes(panel, native):
     t.setObjectName("SWStyle_LoftThin")
     thin.layout().addWidget(t)
     t.toggled.connect(lambda on: on and _later(native, Thin=True))
-
+    # SolidWorks' order: ... Centerline Parameters, Sketch Tools, Options, Thin Feature, Feature
     # Scope, Curvature Display (pmlayout puts Options in its place)
     boxes = [ends, guides, centre, _sketch_tools_box(panel, native), thin]
     if native.TypeId.startswith("PartDesign::Subtractive"):
@@ -1126,8 +1337,8 @@ def add_loft_boxes(panel, native):
 
 
 def _curvature_box(panel, native):
-    ""
-
+    """SolidWorks' Curvature Display group (Mesh preview, Zebra stripes, Curvature combs) drawn on
+    the loft's or sweep's own faces while the page is open."""
     from . import curvdisplay
     box = _group(panel, "Curvature Display")
     name = (native.Document.Name, native.Name)
@@ -1145,8 +1356,8 @@ def _curvature_box(panel, native):
 
 
 class _DragSketch(QtCore.QObject):
-    ""
-
+    """SolidWorks' Sketch Tools on Loft: Drag Sketch, then click one of the loft's profile sketches
+    and move it along its plane's normal (the loft follows); Undo sketch drag puts the last one back."""
 
     def __init__(self, box, native):
         super().__init__(box)
@@ -1337,7 +1548,7 @@ def add_sweep_boxes(panel, native):
     lay.insertWidget(1, kind)
     kind.toggled.connect(lambda on: on and _later(native, ProfileType="Circular Profile"))
     if native.TypeId == "PartDesign::SubtractivePipe":
-
+        # SolidWorks' Swept Cut has a third choice: a tool body moved along the path
         solid = QtWidgets.QRadioButton("Solid Profile", panel)
         solid.setObjectName("SWStyle_SweepSolid")
         solid.setToolTip("Cut with a tool body (a body of revolution) moved along the path")
@@ -1354,7 +1565,7 @@ def add_sweep_boxes(panel, native):
     # Direction: with the profile part way along the path, sweep one way, the other, or both
     way = QtWidgets.QWidget(panel)
     way.setObjectName("SWStyle_SweepDirection")
-
+    # two columns, so the three choices keep the pane at SolidWorks' 300 px (one row was 328)
     wl = QtWidgets.QGridLayout(way)
     wl.setContentsMargins(0, 0, 0, 0)
     wl.setHorizontalSpacing(6)
@@ -1367,7 +1578,7 @@ def add_sweep_boxes(panel, native):
             b.toggled.connect(lambda on, t=text: on and _later(native, SweepDirection=t))
         wl.addWidget(b, i // 2, i % 2)
     lay.insertWidget(3 if native.TypeId == "PartDesign::SubtractivePipe" else 2, way)
-
+    # SolidWorks shows the three choices only when the path runs both ways from the profile (look audit Z6)
     state = {"key": None}
 
     def _way_shown():

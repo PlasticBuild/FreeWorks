@@ -1,16 +1,16 @@
-""
+"""fh163: SolidWorks' file in use. SolidWorks marks a file it has open (its ~$ file beside it), and a second
+SolidWorks, or another person on the network, opening it gets it read-only, so two people never save over each
+other's work. FreeCAD opened the same file twice in two windows with no word, and the last Save won.
 
+Now each .FCStd opened or saved here gets a small hidden marker beside it (".~$<name>.lck": who has it, on which
+computer, and when; refreshed every minute, removed when the document closes). A file whose marker belongs to
+another FreeCAD that is still running opens read-only, and one box says who has it. A marker left by a FreeCAD
+that crashed is taken over: its process is gone (this computer) or it was not refreshed for 5 minutes (another).
 
+Save (Ctrl+S, Save All, the close prompt) also asks before writing over a file that was changed on disk after it
+was opened here (by another program, or a FreeCAD without these markers): Yes writes over it, No keeps the file.
 
-
-
-
-
-
-
-
-
-
+Tools > Options never shows this; it is on (User parameter:BaseApp/Preferences/Mod/SolidWorksStyle, FileLocks)."""
 
 _FW_SEEN = set()
 
@@ -138,7 +138,7 @@ def _write(path):
             json.dump(data, f)
         if os.name == "nt":
             import ctypes
-            ctypes.windll.kernel32.SetFileAttributesW(m, 0x2)
+            ctypes.windll.kernel32.SetFileAttributesW(m, 0x2)      # hidden, as SolidWorks' ~$ file
         return m
     except Exception as error:
         App.Console.PrintLog("FreeCAD: file in use marker %s: %s\n" % (m, error))   # a read-only folder: no marker

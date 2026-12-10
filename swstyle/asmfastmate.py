@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2025 SP3 / 2026 fastener mating: a bolt, screw, nut or washer that is not a Toolbox
+part (a supplier's file, a downloaded STEP, your own library part) is recognised from its shape
+when it is dragged into an assembly, and mated into the hole it lands on: Concentric to the hole
+and Coincident to the hole's seat (the face round it, or a counterbore's floor). A nut goes on the
+far side of a through hole.
 
+How a part is recognised (its own shape, no names needed; a name such as "nut" or "washer"
+settles a doubt):
+- bolt / screw: a long round shank with a wider head; the head's underside is the flat ring
+  where the shank starts;
+- nut / washer: a short ring round a round hole; one of its flat ends is the seat.
 
-
-
-
-
-
-
-
-
-
-
-
-
+The hole is the one under the drop (the face dropped on, else the nearest round hole to the drop
+point that the fastener fits: shank 0 to 35 % smaller than the hole). Toolbox parts keep their
+own drop (toolbox.drop). Off with the parameter AsmAutoFastenerMates."""
 import math
 
 import FreeCAD as App

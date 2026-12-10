@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks' own Hole Wizard tables: standards, types and sizes for every hole type.
 
+The figures are the published nominal values of the fastener and thread standards (head diameters
+and heights, clearance hole series, coarse and fine pitches, pipe thread tap drills), worked into
+hole sizes by plain rules: a counterbore is the head's diameter plus a fit allowance, as deep as the
+head plus a little; a countersink is the head's diameter plus the allowance at the head's angle; a
+clearance hole is the fine / medium / coarse series for Close / Normal / Loose; a tap drill is the
+major diameter less one pitch (pipe taps from their own table).
 
-
-
-
-
-
-
-
-
-
-
+holespec.py uses these where FreeCAD's PartDesign Hole has no table of its own (every standard but
+ISO / ANSI Metric's FreeCAD-backed types, and the extra fastener types), so every standard and type
+listed has sizes and makes a hole.
+"""
 import math
 
 INCH = 25.4
@@ -372,7 +372,7 @@ def _fit(fit):
     return FITS.index(fit) if fit in FITS else 1
 
 
-
+# extapps109: SolidWorks' ANSI Inch Screw Clearances read live in the Hole Wizard (inches: Close, Normal, Loose); the sizes not
 # read keep the formula below
 SW_INCH_CLEARANCE = {"1/4": (0.2570, 0.2660, 0.2812), "5/16": (0.3230, 0.3320, 0.3437),
                      "3/8": (0.3860, 0.3970, 0.4062), "1/2": (0.5156, 0.5312, 0.5469)}
@@ -466,7 +466,7 @@ def dims(kind, standard, type_name, size, fit="Normal"):
 
 
 def callout(kind, standard, type_name, size, d, through, depth, tdepth=0.0, ends=None):
-    ""
+    """SolidWorks-style hole callout lines (our own wording of the usual drafting symbols)."""
     dia = "⌀"
     deep = "↧"
     cb = "⌴"
@@ -485,7 +485,7 @@ def callout(kind, standard, type_name, size, d, through, depth, tdepth=0.0, ends
     return ["%s%.2f%s" % (dia, d["hole"], tail)]
 
 
-
+# ------------------------------------------------------------------ AS, PEM, Helicoil (SolidWorks' other standards)
 # Helicoil (free-running insert) tap drills, mm
 HELICOIL = {2: 2.1, 2.5: 2.65, 3: 3.2, 4: 4.2, 5: 5.2, 6: 6.3, 8: 8.4, 10: 10.5, 12: 12.5, 14: 14.5, 16: 16.5,
             20: 20.75, 24: 25.0}

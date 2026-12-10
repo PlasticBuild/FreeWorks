@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Task Scheduler (Tools > Applications): batch tasks over files, run now or at a
+set time, once or again daily, weekly or monthly, while FreeCAD is open.
 
+The task kinds are SolidWorks' list, as far as FreeCAD can do them:
+- Update Files: each file opened, rebuilt and saved.
+- Convert Files: each file exported to the chosen format (STEP, IGES, STL, OBJ) in the output folder.
+- Print Files: each drawing's sheets saved as PDF in the output folder.
+- Create Drawings: a drawing made of each part or assembly (drawings.make_drawing), saved beside it.
+- Custom Task: a macro run on each file (the file is the active document while it runs).
 
-
-
-
-
-
-
-
-
-
-
+The window lists the tasks with their Title, Task type, Scheduled time and Status (Scheduled,
+Running, Completed, Failed); each run writes a report. Tasks are kept in the user's FreeCAD folder
+(FreeWorks/tasks.json), so they come back the next session."""
 
 _FW_SEEN = set()
 

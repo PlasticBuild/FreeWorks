@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks mouse gestures: right-drag in the 3D view and a ring of commands
+appears around the spot where the drag began. Drag across a command, or let
+go on its side of the ring, to run it; let go in the middle to cancel.
 
+The commands are SolidWorks 2024's own defaults. Outside a sketch the four
+straight directions are Top, Right, Bottom and Left, and the diagonals (eight
+gestures) Front, Trimetric, Back and Zoom to Area. Inside a sketch they are Smart
+Dimension, Circle, Corner Rectangle and Line, and the diagonals Convert Entities,
+Exit Sketch, Trim and Sketch Fillet. Four gestures is the default, as in SolidWorks.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+A right-click that does not drag stays FreeCAD's. The press is held back until
+the button comes up, then FreeCAD gets the press and the release together, so
+the shortcut menu, the pick under the pointer and the sketcher's right-click
+work as before. Gestures work with FreeCAD's SolidWorks navigation style, which
+the style sets; Tools > Mouse Gestures switches them off and on.
+"""
 
 _FW_SEEN = set()
 
@@ -47,7 +47,7 @@ NAVIGATION = "Gui::SolidWorksNavigationStyle"
 PARAM = "MouseGestures"          # bool in the addon's parameters, on by default
 COUNT = "MouseGestureCount"      # 4 (default) for the four straight directions, or 8
 
-
+# One command per direction, counter-clockwise from the right: E, NE, N, NW, W, SW, S, SE.
 PART = ("ViewRight", "ViewTrimetric", "ViewTop", "ViewFront", "ViewLeft", "ViewBack", "ViewBottom", "ZoomArea")
 SKETCH = ("Circle", "ExitSketch", "SmartDimension", "Convert", "Line", "Trim", "CornerRectangle", "SketchFillet")
 # Shorter names on the ring than in the CommandManager
@@ -69,8 +69,19 @@ ON_LINE = QtGui.QColor("#3c7fb1")
 IDLE, PENDING, GESTURE, DONE = range(4)
 
 
+def _gesture_modifiers():
+    """No key for the gestures, or Alt when a right drag turns the model (middlemouse.RightTurn)."""
+    try:
+        from . import middlemouse
+        if middlemouse.right_enabled():
+            return Qt.AltModifier
+    except Exception as _fw_err:
+        _fw_log("gestures.py:modifiers", _fw_err)
+    return Qt.NoModifier
+
+
 def enabled_here():
-    ""
+    """Gestures are on and the view uses SolidWorks' mouse buttons."""
     if not paths.params().GetBool(PARAM, True):
         return False
     return App.ParamGet(VIEW).GetString("NavigationStyle", "") == NAVIGATION
@@ -105,7 +116,7 @@ def items_for(shell, mode, count):
 
 
 def mode_now():
-    ""
+    """sketch, assembly, drawing or part, as SolidWorks' guide rings go."""
     if contextbar.sketch_in_edit() is not None:
         return "sketch"
     try:
@@ -118,7 +129,7 @@ def mode_now():
         from . import asmcore
         if asmcore.is_assembly():
             from . import asmtools
-
+            # Edit Part in the assembly: SolidWorks turns to the part's ring
             return "part" if asmtools.editing() is not None else "assembly"
     except Exception as _fw_err:
         _fw_log("gestures.py:123", _fw_err)
@@ -284,7 +295,7 @@ class Gestures(QtCore.QObject):
         self._watched = [w for w in self._watched if alive(w)]
         view = self.shell.view_widget()
         if view is not None and alive(view) and not hasattr(view, "viewport"):
-
+            # a drawing sheet: SolidWorks' drawing ring works on the sheet's own view
             pages = view.findChildren(QtWidgets.QGraphicsView)
             view = pages[0] if pages else None
         if view is None or not alive(view) or not hasattr(view, "viewport"):
@@ -333,7 +344,7 @@ class Gestures(QtCore.QObject):
             if event.button() == Qt.RightButton:
                 if self.state != IDLE:
                     self._reset()      # a release went missing
-                if event.buttons() == Qt.RightButton and event.modifiers() == Qt.NoModifier \
+                if event.buttons() == Qt.RightButton and event.modifiers() == _gesture_modifiers() \
                         and self.shell.enabled and enabled_here():
                     self._press = (obj, QtCore.QPointF(event.position()), QtCore.QPointF(event.globalPosition()),
                                    event.modifiers())
@@ -419,7 +430,7 @@ class Gestures(QtCore.QObject):
         index = pick(self.guide.items, d.x(), d.y())
         self.guide.set_current(index)
         if index is not None and math.hypot(d.x(), d.y()) >= RING:
-
+            # dragged across the command: it runs at once, as in SolidWorks
             self._run(index)
             self.state = DONE
 
@@ -503,7 +514,7 @@ class MouseGesturesCommand:
 def register():
     Gui.addCommand("SWStyle_MouseGestures", MouseGesturesCommand())
     try:
-        from . import tbkeys
+        from . import tbkeys           # a command per SolidWorks toolbar, for keys from Customize > Keyboard
         tbkeys.register()
     except Exception as error:
         App.Console.PrintLog("FreeCAD: toolbar keys: %s\n" % error)

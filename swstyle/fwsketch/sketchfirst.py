@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""A sketch tool with no sketch open, SolidWorks' way (commands thread's tool-first audit): the
+button stays live; run, it asks for a plane or a flat face, opens a sketch on it and starts with
+the tool running. With the FreeWorks add-on its plane picker (swstyle.sketchstart.PlanePicker)
+does the asking; without it a selected plane or flat face gets the sketch at once and otherwise
+FreeCAD's own new-sketch flow runs (its orientation box), the tool following once the sketch opens."""
 from .. import editobj
 
 _FW_SEEN = set()
@@ -51,9 +51,9 @@ def flat_face(obj, sub):
 
 
 def then_command(command, tries=600):
-    ""
-
-
+    """Run command once a sketch is being edited (polled every 100 ms, up to tries). The wait
+    ends when the plane pick is closed without a sketch (no task dialog for three ticks):
+    SolidWorks drops the tool when the pick is cancelled, it does not start in the next sketch."""
     def go(left=[tries], idle=[0]):
         gdoc = Gui.ActiveDocument
         try:
@@ -90,7 +90,7 @@ def sketch_on(obj, sub):
             if parent.TypeId == "PartDesign::Body":
                 body = parent
                 break
-
+    # one undo step, named as FreeCAD's own: Undo takes the new sketch away again, as SolidWorks
     # and PartDesign's New Sketch do (PC undo check 11-19: it was made outside any step and stayed)
     doc.openTransaction("Sketch on Face" if sub else "Create a new sketch")
     try:

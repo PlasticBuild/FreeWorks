@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Path Length Dimension (Tools > Dimensions > Path Length): the total length of a
+chain of sketch entities, driving or driven.
 
+FreeCAD's sketcher has no constraint on a sum of lengths, so a driving path length works through
+one entity of the chain: it gets a hidden length dimension (a Distance; on an arc FreeCAD reads
+that as the arc's length), and whenever the sketch recomputes that dimension is set to the path
+length less the rest of the chain. The entity chosen is the last one along the chain whose length
+nothing else holds. When every entity's length is held, the path length is driven: it shows the
+total and follows it, as SolidWorks does for a path length that would over-define the sketch.
 
-
-
-
-
-
-
-
-
-
-
-
+The path lengths of a sketch are stored on the sketch (property SWPathLengths) by the entities'
+geometry ids, so they survive entities being added or deleted. Each is drawn in the sketch while it
+is edited, at the middle of its chain: "Path 123.45 mm", or "(Path 123.45 mm)" when driven.
+"""
 
 _FW_SEEN = set()
 
@@ -106,7 +106,7 @@ def chain(sketch, idx):
 
 
 def connected(sketch, i):
-    ""
+    """Every entity joined end to end with entity i (SolidWorks' Select Chain)."""
     out = [i]
     changed = True
     while changed:

@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Instant3D (Features tab, last button): pick the end face of an extrude and an
+arrow comes out of it; drag the arrow and the extrude follows the pointer, with its depth shown
+by the arrow. Letting go keeps the new depth as one undo step, Escape during the drag puts the
+old depth back. While dragging, a ruler runs beside the arrow from zero depth; with the pointer on
+the ruler the depth snaps to its marks, off it the depth follows the pointer freely (SolidWorks'
+Instant3D ruler).
 
+Pick a sketch with a closed profile that no feature uses yet and the arrow comes out of it too:
+dragging it makes a new extrude, a boss when dragged away from the part and a cut when dragged
+into it; M during the drag makes it Mid Plane (SolidWorks' Instant3D on a sketch).
 
+Pick a sketch, or a feature built on one, in the tree and its dimensions get blue handles without
+editing the sketch: drag a handle to change the dimension (the ruler snaps it as above), or click
+one to type a new value (SolidWorks' Instant3D sketch manipulators). An angle dimension's handle
+sits on the line it turns: drag it round the corner (the protractor snaps it to its marks) or click
+it to type the angle.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Works on PartDesign Pad and Pocket with a Length or Two Lengths depth (the far face drives
+Length, the face on the other side of the sketch drives Length2; Mid Plane grows both sides).
+FreeCAD 1.1's pivy dragger callbacks crash, so the arrow is plain Coin nodes, the pointer is
+followed with a Qt event filter on the 3D view and the selection is watched from a QTimer.
+"""
 
 _FW_SEEN = set()
 
@@ -44,11 +44,11 @@ from PySide import QtCore, QtWidgets
 from . import events
 from . import checkstate, paths
 
-PARAM = "Instant3D"
+PARAM = "Instant3D"          # bool in the addon's parameters, on by default as in SolidWorks
 ARROW_PX = 70                # arrow length on screen
 HIT_PX = 9                   # pointer this close to the arrow grabs it
-COLOR = (0.16, 0.42, 0.85)
-HOVER = (1.0, 0.55, 0.0)
+COLOR = (0.16, 0.42, 0.85)   # SolidWorks' handle blue
+HOVER = (1.0, 0.55, 0.0)     # orange under the pointer, as SolidWorks highlights
 STEP = 0.01                  # mm the depth is rounded to while dragging
 MIN_DEPTH = 0.01
 RULER_GAP_PX = 40            # ruler this far beside the arrow
@@ -152,8 +152,8 @@ def depth_handle(feature, face):
 
 
 class _SketchDatum:
-    ""
-
+    """A driving length dimension of an extrude's sketch, as Instant3D sees it: its value as Value
+    (SolidWorks: drag a side face of an extrude and the sketch dimension behind it follows)."""
     TypeId = "SWStyle::SketchDatum"
 
     def __init__(self, sketch, index):
@@ -222,9 +222,9 @@ def _new_face(feature, face):
 
 
 def dress_handle(feature, face):
-    ""
-
-
+    """SolidWorks' Instant3D on a fillet, chamfer or revolve face: (property, direction, factor).
+    A fillet face drags its Radius, a chamfer face its Size (both by pulling the face into the
+    corner), the end face of a revolve or groove turns its Angle (factor: degrees per mm)."""
     kind = feature.TypeId
     if kind in ("PartDesign::Fillet", "PartDesign::Chamfer"):
         if not _new_face(feature, face):
@@ -310,8 +310,8 @@ def _rotary(feat, prop, gpl, base, direction):
 
 
 class _PlaneOffset:
-    ""
-
+    """A reference plane made at an Offset distance (refplane), as Instant3D sees it: its distance as
+    a length property, Offset (SolidWorks: pick the plane and drag its arrow)."""
     TypeId = "SWStyle::PlaneOffset"
 
     def __init__(self, plane, sign):
@@ -462,9 +462,9 @@ _TREE_FACE = {}
 
 
 def _page_open():
-    ""
-
-
+    """A task page (PropertyManager) is open. SolidWorks shows Instant3D's arrows with no command
+    running; inside a command a click on a face is that command's pick (a lofted part's top face lies
+    on the top profile's sketch, and the sketch's arrow at the face's centre took the Shell click)."""
     try:
         return bool(Gui.Control.activeDialog())
     except Exception:
@@ -472,9 +472,9 @@ def _page_open():
 
 
 def tree_face(obj):
-    ""
-
-
+    """A feature picked in the FeatureManager tree (no face): the face of its own that carries its
+    handle, so its arrow shows as SolidWorks' Instant3D shows a selected feature's depth or radius
+    (the far end face of an extrude first)."""
     if obj is None or obj.TypeId not in ("PartDesign::Pad", "PartDesign::Pocket") + tuple(DRESS_TYPES):
         return None
     try:
@@ -570,10 +570,10 @@ def _contour_face(sketch, sub):
 
 
 def sketch_for(obj, sub):
-    ""
-
-
-
+    """A sketch in a body, picked whole or by one of its edges, with a closed profile and no
+    feature built on it: (sketch, body, profile face in body coordinates) or None.
+    A sketch a feature already uses (a shared sketch): the contour of the picked edge, as SolidWorks
+    gives Instant3D a contour of a used sketch; the new extrude is made from that contour only."""
     if obj is None or obj.TypeId != "Sketcher::SketchObject" or not (sub == "" or sub.startswith("Edge")):
         return None
     body = _body_of(obj)
@@ -686,7 +686,7 @@ class _Filter(QtCore.QObject):
         return eaten
 
 
-
+# While the pointer is on a handle or drags one, no hover tip (feature name) shows, as in SW.
 _QUIET_ON = (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress)
 
 
@@ -814,7 +814,7 @@ class _Instant3D:
             self.clear()
             return
         if plane is not None:
-
+            # SolidWorks: a picked offset plane gets an arrow; dragging it changes the distance
             feat, base_local, out = plane
             prop, factor = "Offset", 1.0
             body = _body_of(feat.plane)
@@ -863,7 +863,7 @@ class _Instant3D:
     def _draw(self, view):
         from pivy import coin
         feat, prop, base, direction, factor = self.target
-        root = coin.SoAnnotation()
+        root = coin.SoAnnotation()           # drawn over the model, like SolidWorks' handles
         pick = coin.SoPickStyle()
         pick.style.setValue(coin.SoPickStyle.UNPICKABLE)
         light = coin.SoLightModel()
@@ -1091,8 +1091,8 @@ class _Instant3D:
         return v
 
     def _geometry_snap(self, pos):
-        ""
-
+        """SolidWorks' Instant3D snap to the model: with the pointer on a vertex or edge (or a face
+        parallel to the moving face) of another part of the model, the depth goes to it."""
         if self.view is None or not hasattr(self.view, "getObjectInfo"):
             return None
         feat, prop, base, direction, factor = self.target
@@ -1206,8 +1206,8 @@ class _Instant3D:
         self._rotary_ruler_draw()
 
     def _rotary_ruler_draw(self):
-        ""
-
+        """SolidWorks' protractor: an arc round the axis from the sketch plane, a mark every tick,
+        the major marks labelled in degrees."""
         from pivy import coin
         r = self.drag.get("ruler")
         if r is None or self.sep is None or r["node"] is not None:
@@ -1457,7 +1457,7 @@ class _Instant3D:
         doc.recompute()
 
     def toggle_mid(self):
-        ""
+        """M: Mid Plane on and off during the drag, as in SolidWorks."""
         if self.drag is None or self.sketch is None:
             return
         self.drag["mid"] = not self.drag["mid"]
@@ -1887,7 +1887,7 @@ class _SketchDims(_Instant3D):
         return True
 
     def _press_angle(self, h, pos):
-        ""
+        """Grab an angle handle: it turns round the corner, with SolidWorks' protractor."""
         sk, index = self.sketch_obj, h[0]
         gpl = sk.getGlobalPlacement()
         axis = gpl.Rotation.multVec(App.Vector(0, 0, 1))
@@ -2139,7 +2139,7 @@ class _Cmd:
         toggle()
 
     def IsActive(self):
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None      # greyed with no document, as SolidWorks
 
 
 _installed = False
@@ -2157,15 +2157,15 @@ def install():
         DIMS.start()
     try:
         from . import featuredrag
-        featuredrag.install()
+        featuredrag.install()     # Shift+drag moves a feature, Ctrl/Alt+drag copies it (SW Instant3D)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: feature drag not installed: %s\n" % error)
     for name in ("drawholecallpm", "drawballoonpm", "pmnogrey", "toolfirst", "pmlength", "pickprio"):
         try:
-
+            # SolidWorks' Hole Callout (its Dimension PM) and Balloon Leader groups on the Drawings PMs;
             # pmnogrey: a greyed control on any open page is hidden until it can be used (no dead controls);
             # toolfirst: a CommandManager button that cannot run yet opens its page and asks for its pick
-
+            # pmlength: millimetre boxes on any page show and take the part's unit (SolidWorks)
             # pickprio: a click picks the highlighted sketch entity or edge before the plane it lies on
             import importlib
             importlib.import_module("." + name, __package__).install()

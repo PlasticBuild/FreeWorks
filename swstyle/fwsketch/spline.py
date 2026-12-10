@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Spline on stock FreeCAD, as SolidWorks sketches one (in place of FreeCAD's control-point
+B-spline, Sketcher_CreateBSpline).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Click the first point, then click each next point: the spline goes THROUGH every clicked point
+  and follows the pointer as a live preview.
+- Double-click (a second click on the last point) ends the spline; so do Esc and a right click,
+  keeping the points placed (a spline needs two). A click back on the first point closes it
+  (a closed spline) and ends it. The tool stays for the next spline (ContinuousCreationMode).
+- Every point snaps and gets its automatic relations as a point (Coincident to end points and
+  the origin, On edge on curves, the part's corners and edges through references); Ctrl places
+  it free. An open spline's ends are the curve's own vertices; the points between are sketch
+  points held on the spline (splineedit.py).
+- Each finished spline is one undo step "Add sketch spline" and is shown with its tangent
+  handles (splinehandles.py). For the PropertyManager: tool.points, tool.construction,
+  tool.closed, tool.last_spline, tool.finish(), tool.listeners (called with (sketch, geo) after
+  each spline) and the splineedit functions."""
 
 _FW_SEEN = set()
 
@@ -43,7 +43,7 @@ CONTINUE, END, NOTHING = "continue", "end", "nothing"
 
 
 class SplineTool(SketchTool):
-
+    # SolidWorks: a right-click while sketching opens the tool menu (swstyle.rcmenus); it does not end
     # the spline, Esc does (keeping the points). Without rcmenus the old right-click ends it.
     WANTS_CONTEXT_MENU = True
 
@@ -74,7 +74,7 @@ class SplineTool(SketchTool):
         return 0 if not self.points else 1
 
     def starts_click_drag(self):
-        return False
+        return False                # SolidWorks: one point per click, a drag adds nothing
 
     # --- moves ------------------------------------------------------------------------------------
     def _near(self, a, b, pixels):
@@ -199,8 +199,8 @@ SPLINE_INFO = ("BSplineCombVisible", "BSplineDegreeVisible", "BSplinePoleWeightV
 
 
 def quiet_splines():
-    ""
-
+    """SolidWorks draws a spline without FreeCAD's curvature comb, degree, weights, knot numbers or
+    control polygon (as the add-on's sketchtext.quiet_splines): set them off where nobody chose."""
     import FreeCAD as App
     g = App.ParamGet(GENERAL_GROUP)
     have = set(g.GetBools())

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
+"""A command for each SolidWorks toolbar (View > Toolbars > its name), so Customize > Keyboard can give a
+toolbar a key that shows or hides it, as in SolidWorks. No key by default."""
 
 _FW_SEEN = set()
 

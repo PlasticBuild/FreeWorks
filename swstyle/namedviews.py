@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' saved and standard view tools (Orientation box, View > Modify).
 
+New View: the current view kept under a name in the document (doc.Meta SWNamedViews); the
+Orientation box lists it under the standard views and a double-click goes there.
 
+Update Standard Views / View > Modify > Set Current View As > Front...: the current view becomes
+that standard view, and the other standard views turn with it (doc.Meta SWStandardViews keeps the
+turn). Reset Standard Views puts FreeCAD's own back. After Update Standard Views the next standard
+view picked takes the current view, as in SolidWorks' Orientation box.
 
+go_standard(key) is what the standard view buttons, keys and the View Selector should run: with no
+turn kept it runs FreeCAD's own command, so nothing changes until a standard view is updated.
+With System Options > View > Zoom to fit when changing to standard views on (SolidWorks' default),
+the model is zoomed to fit once the view has turned.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Y-up and Z-up (SolidWorks' View Orientation choice): FreeWorks' standard views are SolidWorks'
+Y-up ones (Front looks at the Front Plane, the Top Plane is level). Z-up turns every standard view
+so that SolidWorks' Z axis points up: Front then looks at the Top Plane and Top at the Front Plane.
+It is kept with the document as a turn of the standard views, like Update Standard Views.
+"""
 
 _FW_SEEN = set()
 
@@ -58,9 +58,9 @@ STANDARD = {
 COMMANDS_OF = {"Front": "Std_ViewFront", "Back": "Std_ViewRear", "Top": "Std_ViewTop", "Bottom": "Std_ViewBottom",
                "Left": "Std_ViewLeft", "Right": "Std_ViewRight", "Isometric": "Std_ViewIsometric",
                "Trimetric": "Std_ViewTrimetric", "Dimetric": "Std_ViewDimetric"}
-ZOOM_FIT = "ZoomFitStandardViews"
+ZOOM_FIT = "ZoomFitStandardViews"   # the look's parameter, on by default as in SolidWorks
 Z_UP = (0.707107, 0.0, 0.0, 0.707107)    # the turn for Z-up: 90 degrees about X
-SETTABLE = ("Front", "Back", "Top", "Bottom", "Left", "Right")
+SETTABLE = ("Front", "Back", "Top", "Bottom", "Left", "Right")     # SolidWorks' Set Current View As
 _armed = []     # Update Standard Views pressed: the next standard view takes the current view
 
 
@@ -151,7 +151,7 @@ def rename_view(old, new, doc=None):
 
 
 def ask_new_view(parent=None):
-    ""
+    """SolidWorks' Named View box: 'View name:'."""
     parent = parent or Gui.getMainWindow()
     taken = {n for n, _ in views()}
     k = 1
@@ -208,7 +208,7 @@ def set_current_as(key, doc=None, view=None, ask=False):
 
 
 def up_axis(doc=None):
-    ""
+    """'Y' (FreeWorks' own standard views), 'Z' (Z-up) or '' (standard views updated by hand)."""
     t = turn(doc)
     if t.isSame(App.Rotation(), 1e-6):
         return "Y"
@@ -218,7 +218,7 @@ def up_axis(doc=None):
 
 
 def set_up_axis(axis, doc=None, view=None):
-    ""
+    """SolidWorks' Y-up / Z-up view orientation: the standard views turn, the view goes to Isometric."""
     doc, view = doc or App.ActiveDocument, view or _view()
     if doc is None or axis not in ("Y", "Z"):
         return False
@@ -273,7 +273,7 @@ def go_standard(key, doc=None, view=None):
     doc, view = doc or App.ActiveDocument, view or _view()
     if _armed:
         _armed[:] = []
-
+        # SolidWorks' Update Standard Views takes Front, Back, Top, Bottom, Left or Right only, and asks first.
         # Isometric, Trimetric and Dimetric cannot be updated: they turn as always and the update is dropped
         # (a tester saw the update's question box pop up on Isometric / Trimetric / Dimetric)
         if key in SETTABLE:
@@ -283,7 +283,7 @@ def go_standard(key, doc=None, view=None):
     _push_current()
     fit = paths.params().GetBool(ZOOM_FIT, True)
     try:
-
+        # SolidWorks turns and zooms in one move (camanim.py)
         from . import camanim
         if camanim.animate_to(view, App.Rotation(*standard_rotation(key, doc).Q), fit=fit):
             return True

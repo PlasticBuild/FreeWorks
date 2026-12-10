@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""Automatic relations for a FreeWorks tool: what the snap decided becomes the sketch relations
+of the new element, with the over-defining ones left out. Port of the FreeWorks
+DrawSketchHandler auto-constraint code (appendSnapAutoConstraints, seekAlignmentAutoConstraint,
+removeRedundantHorizontalVertical, generateOneAutoConstraintFromSuggestion,
+removeRedundantAutoConstraints) to the stock sketch Python API.
+"""
 
 _FW_SEEN = set()
 
@@ -33,7 +33,7 @@ from . import snap as S
 VERTEX, VERTEX_NO_TANGENCY, CURVE = "vertex", "vertex_no_tangency", "curve"
 START_OR_END = (I.START, I.END)
 
-
+# SolidWorks names where they differ from FreeCAD's
 _NAMES = {"Symmetric": "Midpoint", "MidpointOf": "Midpoint", "PointOnObject": "On edge"}
 
 
@@ -69,10 +69,10 @@ def _quadrant_at(snapper, geos, position, tol=1e-6):
 
 
 def ask_about_skipped():
-    ""
-
-
-
+    """SolidWorks (study 12, package 37): one box per operation, "The automatic relations
+    inferred by this operation would over define the sketch. They will not be added.", with a
+    Don't show again box (Mod/Sketcher/General WarnAutoRelationsOverDefine). Not modal: the
+    tool keeps running underneath."""
     if not App.GuiUp:
         return
     try:
@@ -144,10 +144,10 @@ TOUCH_SIN = 0.035   # about 2 degrees: a new circle counts as tangent where it t
 
 
 def _add_tangent_if_touching(snapper, out, geo, direction, position):
-    ""
-
-
-
+    """A circle rim (or a pick) snapped to a line's midpoint or a circle's quadrant: Tangent only
+    when the new circle already touches that curve there, else no relation, so the circle stays
+    where it was dragged on the click (snap review 11-19, T2a/T2b/T9b; coordinator: SW way).
+    direction = centre of the new circle to the snapped point; zero = unknown (no Tangent)."""
     g = snapper.geometry(geo)
     n1 = G.length(direction)
     if g is None or n1 < 1e-8:
@@ -165,6 +165,23 @@ def _add_tangent_if_touching(snapper, out, geo, direction, position):
     else:
         return
     out.append(Suggestion("Tangent", geo))
+
+
+def _line_on_axis(snapper, axis, position, skip):
+    """A sketch line lying along the X (H_AXIS) or Y axis (V_AXIS) and passing through position:
+    the crossing found with the axis is SolidWorks' crossing with that line (FwIntersectionOnAxisLine)."""
+    k = 1 if axis == I.H_AXIS else 0
+    for entry in getattr(snapper, "current_geometry", None) or ():
+        geo, g = entry[0], entry[1]
+        if geo in skip or I.is_axis(geo) or type(g) is not Part.LineSegment:
+            continue
+        a, b = g.StartPoint, g.EndPoint
+        if abs(a[k]) > 1e-7 or abs(b[k]) > 1e-7:
+            continue
+        lo, hi = sorted((a[1 - k], b[1 - k]))
+        if abs(position[k]) <= 1e-7 and lo - 1e-7 <= position[1 - k] <= hi + 1e-7:
+            return geo
+    return None
 
 
 def _tilted(g):
@@ -211,7 +228,7 @@ def from_decision(snapper, d, target, direction):
         if vertex:
             quad = _quadrant_at(snapper, (d.geo, d.geo2), d.position)
             if quad is not None:
-
+                # a crossing that is also a circle's quadrant: SolidWorks keeps the quadrant (on the
                 # circle, Vertical/Horizontal to its centre) and leaves the crossing curve alone (tester Entry 9)
                 geo, c = quad
                 out.append(Suggestion("PointOnObject", geo))
@@ -219,6 +236,10 @@ def from_decision(snapper, d, target, direction):
             else:
                 for geo in (d.geo, d.geo2):
                     if geo in (I.H_AXIS, I.V_AXIS) and not AXIS_RELATIONS:
+                        on = _line_on_axis(snapper, geo, d.position, (d.geo, d.geo2)) \
+                            if S.intersection_on_axis_line() else None
+                        if on is not None:
+                            out.append(Suggestion("PointOnObject", on))   # the sketch line lying on the axis
                         continue    # no axis lines in the sketch: no relation to one (as on the axis alone)
                     out.append(Suggestion("PointOnObject", geo))
     elif w == S.LINE_MIDPOINT:
@@ -229,9 +250,12 @@ def from_decision(snapper, d, target, direction):
             if S.is_model_geo(d.geo):
                 _add_tangent(snapper, out, d.geo, direction)
                 return out
-            return None
+            # a circle's rim placed on a sketch curve where it touches it (radius square to a line, centres in
+            # line with a circle): Tangent, as at a midpoint or quadrant; anywhere else nothing specific
+            _add_tangent_if_touching(snapper, out, d.geo, direction, d.position)
+            return out if out else None
         if d.geo in (-1, -2) and not AXIS_RELATIONS:
-
+            # SolidWorks' origin has no axis lines in a sketch: an end level with or plumb over the
             # origin only shows the dotted inference to it, no relation (Beginners-1 0:24-0:33)
             return out
         out.append(Suggestion("PointOnObject", d.geo))
@@ -245,13 +269,17 @@ def from_decision(snapper, d, target, direction):
         if vertex:
             out.append(Suggestion("PointOnObject", d.geo))
             if not S.is_model_geo(d.geo):
-
+                # on a model edge SolidWorks keeps the end on the edge (Coincident) and adds no
                 # Tangent, even where the line meets it tangent (tester E14B-03, rib line to a crown)
                 out.append(Suggestion("Tangent", d.geo))
     elif w == S.NORMAL_POINT:
         if vertex:
             out.append(Suggestion("PointOnObject", d.geo))
             out.append(Suggestion("Perpendicular", d.geo))
+        else:
+            # a circle's rim on the foot of the perpendicular from its centre: the circle touches the curve
+            # there, so it is Tangent to it (as at a line's midpoint or a circle's quadrant)
+            _add_tangent_if_touching(snapper, out, d.geo, direction, d.position)
     elif w == S.DISABLED:
         return None
     return out  # Suppressed: nothing
@@ -312,12 +340,12 @@ def _circle_of(geometry_of, sug):
 
 
 def prefer_tangent_between_circles(sketch, geometry_of, sug1, sug2):
-    ""
-
-
-
-
-
+    """SolidWorks (video C 11:41, patch 19): a line drawn from one circle to another, about
+    tangent to them, is tangent at both ends; where it leaves a circle within 15 degrees of the
+    tangent, that end gets Tangent instead of the Vertical/Horizontal to the centre a quadrant
+    snap would add. Package 22 (pivot bracket recording): a Horizontal or Vertical line that
+    starts or ends on one circle along it (at a quadrant) gets Horizontal + Tangent too, within
+    5 degrees. The line is the sketch's last geometry."""
     line = sketch.Geometry[sketch.GeometryCount - 1] if sketch.GeometryCount else None
     if not isinstance(line, Part.LineSegment):
         return
@@ -341,6 +369,17 @@ def prefer_tangent_between_circles(sketch, geometry_of, sug1, sug2):
         radial = (point[0] - c[0], point[1] - c[1])
         rn = G.length(radial)
         if rn < 1e-7 or abs((radial[0] * d[0] + radial[1] * d[1]) / rn) > tolerance:
+            return
+        keep = not two_circles and S.quadrant_keeps_center() and \
+            any(s.type in ("Horizontal", "Vertical") and s.geo == circle and s.pos == I.MID for s in sug)
+        if keep:
+            # SolidWorks (sw-snap-01 s03): the quadrant's Vertical/Horizontal to the centre stays with
+            # the Tangent; the line's own Horizontal/Vertical then says the same thing, so it goes
+            # (FreeCAD would report it redundant)
+            sug2[:] = [s for s in sug2 if not (s.type in ("Horizontal", "Vertical") and s.geo == I.GEO_UNDEF
+                                               and s.pos == I.NONE)]
+            if not any(s.type == "Tangent" and s.geo == circle for s in sug):
+                sug.append(Suggestion("Tangent", circle))
             return
         sug[:] = [s for s in sug if not (s.type in ("Horizontal", "Vertical") and s.geo == circle and s.pos == I.MID)]
         if not any(s.type == "Tangent" and s.geo == circle for s in sug):
@@ -432,6 +471,14 @@ class Pending:
                                                  self.second_pos, self.third, self.third_pos)
 
 
+def _curve_tangent_on():
+    try:
+        from . import guides
+        return guides.curve_tangent_on()
+    except Exception:
+        return False
+
+
 def generate(pending, suggestions, geo1, pos1, geometry_of):
     """Append the constraints for suggestions on point pos1 of the new element geo1 to pending
     (generateOneAutoConstraintFromSuggestion). geometry_of(geo) gives sketch geometry."""
@@ -482,8 +529,15 @@ def generate(pending, suggestions, geo1, pos1, geometry_of):
             geom1, geom2 = geometry_of(g1), geometry_of(geo2)
             if geom1 is None or geom2 is None:
                 continue
-            if isinstance(geom1, (Part.Ellipse, Part.ArcOfEllipse)) or isinstance(geom2, (Part.Ellipse, Part.ArcOfEllipse)):
-                continue  # needs an intermediate element: left to FreeCAD's own tools
+            conic = (Part.Ellipse, Part.ArcOfEllipse, Part.ArcOfParabola, Part.ArcOfHyperbola)
+            if isinstance(geom1, conic) or isinstance(geom2, conic):
+                # FwTangentSnapCurves: a line end snapped onto an ellipse's or a conic's tangent point gets
+                # endpoint-to-curve Tangent (FreeCAD solves that one); edge-to-edge stays left out
+                on_end = next((c for c in pending if c.type == "PointOnObject" and c.involves(g1) and c.involves(geo2)
+                               and c.first_pos in START_OR_END), None)
+                if on_end is not None and _curve_tangent_on():
+                    on_end.type = "Tangent"
+                continue  # otherwise it needs an intermediate element: left to FreeCAD's own tools
             coincident = next((c for c in pending if c.type == "Coincident" and c.first == g1 and c.second == geo2), None)
             on_object = next((c for c in pending if c.type == "PointOnObject" and c.involves(g1) and c.involves(geo2)), None)
             circles = (Part.Circle, Part.ArcOfCircle)
@@ -504,7 +558,7 @@ def resolve_model(snapper, suggestions):
     for s in suggestions:
         if S.is_model_geo(s.geo):
             if s.type == "Tangent":
-
+                # SolidWorks adds no automatic Tangent to a model edge: an end on it is Coincident
                 # (on the edge) even where the line meets it tangent (tester E14B-03)
                 continue
             r = snapper.resolve_model_reference(s.geo, s.pos)
@@ -597,7 +651,7 @@ def add_without_redundancy(sketch, pending, avoid_redundant=True):
     kept = _add_pending(sketch, pending, avoid_redundant)
     if kept:
         from . import helpers as H
-        H.name_intersections(sketch, first)
+        H.name_intersections(sketch, first)      # fix279: SolidWorks' Intersection, one relation
     return kept
 
 
@@ -634,7 +688,7 @@ def _add_pending(sketch, pending, avoid_redundant):
             continue
         if code >= 0 and _collapsed(sketch, sound):
             # the solver holds it only by shrinking an entity to a point (a rectangle corner dropped
-
+            # on the opposite side's midpoint: every side zero length). SolidWorks refuses such a
             # relation (zero-length entity): it is left out with the over-define note
             sketch.delConstraint(before)
             _put_back(sketch, shape_before)

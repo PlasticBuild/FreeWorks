@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Save As PDF / DXF / DWG for a drawing, with its Export Options.
 
-
-
-
-
-
-
+PDF: Export all sheets, the current sheet, or the sheets picked (Selected sheets); several sheets go into one PDF
+file, one page each, at their own paper size. DXF / DWG: Active sheet only, or All sheets to separate files
+(name_Sheet2.dxf, ...). The views' hidden lines go out dashed (Line styles: AutoCAD's HIDDEN or SolidWorks'
+SLD-Dashed). Layers set not to print are left out of every export (Layers > Print), as when printing.
+DWG needs FreeCAD's DWG converter (ODA, LibreDWG or QCAD); without one the type is not offered (saveas.py).
+The choices are kept for the next export (Mod/FreeWorks/DrawExport)."""
 
 _FW_SEEN = set()
 
@@ -80,7 +80,7 @@ def set_dxf_options(version=None, scale11=None, splines=None, font=None, line_st
     Merge distance mm)."""
     g = App.ParamGet(PARAM)
     if views_blocks is not None:
-        g.SetBool("DxfViewsAsBlocks", bool(views_blocks))
+        g.SetBool("DxfViewsAsBlocks", bool(views_blocks))     # Export drawing views as blocks (SolidWorks 2025)
     if merge is not None:
         g.SetBool("DxfMergeEnds", bool(merge))
     if merge_distance is not None:
@@ -238,8 +238,8 @@ def _gray(hexcol, opacity=1.0):
 
 
 def mono_svg(svg):
-    ""
-
+    """An SVG (Qt's SVG generator's) in black and white as SolidWorks prints it: every colour not (nearly) white
+    is black, at full opacity; pictures (shaded views) through the same threshold."""
     from . import drawprint
 
     def tag(m):
@@ -279,9 +279,9 @@ def mono_svg(svg):
 
 
 def mono_vector(scene, painter, target, src, high=True):
-    ""
-
-
+    """The sheet's scene in black and white, kept as lines and text paths (SolidWorks' black and white PDF is
+    vector): drawn through Qt's SVG generator, recoloured, and drawn back with Qt's SVG renderer. False if it
+    could not be made (the caller then draws a black and white picture)."""
     MONO.clear()
     try:
         try:
@@ -323,7 +323,7 @@ def _write_pdf(doc, path, sheets, opts=None):
     o = opts or options()
     color, high, hf = o.get("pdf_color", True), o.get("pdf_high", True), o.get("pdf_hf", False)
     # TechDraw's own exportPageAsPdf wrote the sheet format's texts as outlines: every PDF goes through the writer
-
+    # below, which writes them as real text (drawpdftext), as SolidWorks' PDF has them
     from . import drawprint, drawpdftext
     writer = QtGui.QPdfWriter(path)
     writer.setResolution(300 if high else 150)
@@ -348,7 +348,7 @@ def _write_pdf(doc, path, sheets, opts=None):
         with drawpdftext.RealText(page, scene, color) as texts:
             if color:
                 scene.render(painter, target, src, QtCore.Qt.KeepAspectRatio)
-            else:
+            else:                               # Export PDF in color off: black and white, as SolidWorks
                 if not mono_vector(scene, painter, target, src, high):   # its lines stay lines (vector)
                     dpi = 300 if high else 150
                     img = QtGui.QImage(int(w / 25.4 * dpi), int(h / 25.4 * dpi), QtGui.QImage.Format_ARGB32)
@@ -374,7 +374,7 @@ def _separate(path, page, n):
 
 
 def _bend_layer(raw, page):
-    ""
+    """Flat pattern bend lines on their own layer (SolidWorks' BEND_LINES)."""
     try:
         from . import drawdxf
         drawdxf.bend_layer(raw, drawdxf.bend_segments(page))
@@ -383,8 +383,8 @@ def _bend_layer(raw, page):
 
 
 def _extra(page, o):
-    ""
-
+    """What SolidWorks writes that TechDraw's DXF leaves out: the view labels and the section views' hatch, the
+    sheet format (its lines and title block texts, on layer FORMAT) and the views' centre marks (centre linetype)."""
     from . import drawdxf
     out = []
     try:
@@ -410,8 +410,8 @@ def _extra(page, o):
 
 
 def _layers(page):
-    ""
-
+    """The views on the drawing's layers (layer 0 when none), as SolidWorks writes them; line weights from
+    Document Properties > Line Thickness."""
     from . import drawdxf
     try:
         from . import drawdocprops as DP
@@ -421,10 +421,200 @@ def _layers(page):
     except Exception:
         vis, thin = 0.35, 0.18
     try:
-        return drawdxf.sheet_layers(page, vis, thin)
+        layers = drawdxf.sheet_layers(page, vis, thin)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: DXF layers: %s\n" % error)
         return None
+    m = map_options()
+    if m is None:
+        return layers
+    try:
+        return apply_map(layers, kinds_of(page), m, drawdxf.layer_record, drawdxf.aci, drawdxf.FORMAT_LAYER)
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: DXF custom map: %s\n" % error)
+        return layers
+
+
+# --------------------------------------------------------------------------- Custom map to DXF/DWG
+# As SOLIDWORKS's DXF/DWG Export Options > Custom map: each drawing layer to a DXF/DWG layer (and colour), and what
+# sits on no layer of its own (views, dimensions, annotations, tables, the sheet format) to a layer by its kind.
+# Off: no map row in the dialog, and the layers go out as before.
+DXF_CUSTOM_MAP = False
+MAP_ENTITIES = ("Views", "Dimensions", "Annotations", "Tables", "Sheet format")
+_HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def map_options():
+    """The custom map ({"enabled", "layers": {drawing layer: {"name", "colour"}}, "entities": {kind: layer}}) while
+    DXF_CUSTOM_MAP is on and the map is enabled, else None."""
+    if not DXF_CUSTOM_MAP:
+        return None
+    import json
+    try:
+        m = json.loads(App.ParamGet(PARAM).GetString("DxfMap", "") or "{}")
+    except ValueError:
+        return None
+    return clean_map(m) if m.get("enabled") else None
+
+
+def clean_map(m):
+    """The map with only usable rows: layer names stripped (no blanks), colours #rrggbb or none."""
+    out = {"enabled": bool(m.get("enabled")), "layers": {}, "entities": {}}
+    for src, row in dict(m.get("layers") or {}).items():
+        row = row if isinstance(row, dict) else {"name": row}
+        name = str(row.get("name") or "").strip()
+        colour = str(row.get("colour") or "").strip()
+        if name or _HEX.match(colour):
+            out["layers"][str(src)] = {"name": name, "colour": colour if _HEX.match(colour) else ""}
+    for kind, layer in dict(m.get("entities") or {}).items():
+        if kind in MAP_ENTITIES and str(layer or "").strip():
+            out["entities"][kind] = str(layer).strip()
+    return out
+
+
+def set_map(m):
+    import json
+    App.ParamGet(PARAM).SetString("DxfMap", json.dumps(clean_map(m)))
+
+
+def stored_map():
+    import json
+    try:
+        return clean_map(json.loads(App.ParamGet(PARAM).GetString("DxfMap", "") or "{}"))
+    except ValueError:
+        return clean_map({})
+
+
+def entity_kind(o):
+    """The custom map's kind of a sheet object (for what is on no layer of its own)."""
+    if o.isDerivedFrom("TechDraw::DrawViewPart"):
+        return "Views"
+    if o.isDerivedFrom("TechDraw::DrawViewDimension") or o.isDerivedFrom("TechDraw::DrawViewDimExtent"):
+        return "Dimensions"
+    if o.isDerivedFrom("TechDraw::DrawViewSpreadsheet") or getattr(o, "SWTable", ""):
+        return "Tables"
+    return "Annotations"
+
+
+def kinds_of(page):
+    out = {}
+
+    def visit(o):
+        if o is None or o.Name in out:
+            return
+        try:
+            out[o.Name] = entity_kind(o)
+        except Exception:
+            out[o.Name] = "Annotations"
+        for ch in list(getattr(o, "Views", []) or []):
+            visit(ch)
+    for o in list(page.Views or []):
+        visit(o)
+    return out
+
+
+def _record_name(rec):
+    return next((v for c, v in rec if c == 2), "")
+
+
+def apply_map(layers, kinds, m, record=None, aci=None, format_layer="FORMAT"):
+    """layers ({"rename", "records", "weights"}, drawdxf.sheet_layers) with the custom map m applied: objects
+    renamed onto their mapped layers, the LAYER records renamed / recoloured, a record for each new layer.
+    record(name, colour) makes a LAYER record, aci(colour) a colour index. Without a map: layers as given."""
+    if not m or not layers:
+        return layers
+    lmap, emap = m.get("layers") or {}, m.get("entities") or {}
+
+    def target(layer, kind):
+        if layer == "0" and emap.get(kind):
+            layer = emap[kind]
+        elif layer == format_layer and emap.get("Sheet format"):
+            layer = emap["Sheet format"]
+        row = lmap.get(layer)
+        return (row.get("name") or layer) if row else layer
+    rename = {obj: target(layer, kinds.get(obj, "Annotations")) for obj, layer in (layers.get("rename") or {}).items()}
+    records, have = [], set()
+    for rec in layers.get("records") or []:
+        src = _record_name(rec)
+        row = lmap.get(src) or {}
+        name = row.get("name") or src
+        if name in have:
+            continue
+        new = [(2, name) if c == 2 else (c, v) for c, v in rec]
+        if row.get("colour") and aci is not None:
+            sign = -1 if any(c == 62 and str(v).startswith("-") for c, v in rec) else 1
+            new = [(62, str(sign * aci(row["colour"]))) if c == 62 else (c, v) for c, v in new]
+        records.append(new)
+        have.add(name)
+    for name in sorted(set(rename.values()) - have):
+        colour = next((r.get("colour") for r in lmap.values() if r.get("name") == name and r.get("colour")),
+                      "") or "#000000"
+        if record is not None:
+            records.append(record(name, colour))
+            have.add(name)
+    return {"rename": rename, "records": records, "weights": dict(layers.get("weights") or {})}
+
+
+class MapDialog(QtWidgets.QDialog):
+    """Custom map to DXF/DWG: the drawing's layers and the kinds of what is on no layer, each to a DXF/DWG layer."""
+
+    def __init__(self, doc, parent=None):
+        super().__init__(parent)
+        self.setObjectName("SWExportDxfMapDialog")
+        self.setWindowTitle("Custom Map to DXF/DWG")
+        m = stored_map()
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(QtWidgets.QLabel("Layers:", self))
+        names = []
+        try:
+            from . import drawextras as DX
+            for p in pages(doc):
+                for n, _c, _on in DX.layers(p):
+                    if n not in ("-None-", "0") and n not in names:
+                        names.append(n)
+        except Exception as _fw_err:
+            _fw_log("drawexport.py:map layers", _fw_err)
+        if "FORMAT" not in names:
+            names.append("FORMAT")
+        self.layers = QtWidgets.QTableWidget(len(names), 3, self)
+        self.layers.setObjectName("SWExportDxfMapLayers")
+        self.layers.setHorizontalHeaderLabels(["Drawing layer", "DXF/DWG layer", "Color (#rrggbb)"])
+        for r, n in enumerate(names):
+            it = QtWidgets.QTableWidgetItem(n)
+            it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+            self.layers.setItem(r, 0, it)
+            row = m["layers"].get(n, {})
+            self.layers.setItem(r, 1, QtWidgets.QTableWidgetItem(row.get("name", "")))
+            self.layers.setItem(r, 2, QtWidgets.QTableWidgetItem(row.get("colour", "")))
+        lay.addWidget(self.layers)
+        lay.addWidget(QtWidgets.QLabel("Items on no layer:", self))
+        self.entities = QtWidgets.QTableWidget(len(MAP_ENTITIES), 2, self)
+        self.entities.setObjectName("SWExportDxfMapEntities")
+        self.entities.setHorizontalHeaderLabels(["Item", "DXF/DWG layer"])
+        for r, k in enumerate(MAP_ENTITIES):
+            it = QtWidgets.QTableWidgetItem(k)
+            it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+            self.entities.setItem(r, 0, it)
+            self.entities.setItem(r, 1, QtWidgets.QTableWidgetItem(m["entities"].get(k, "")))
+        lay.addWidget(self.entities)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, self)
+        bb.accepted.connect(self.ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.resize(520, 460)
+
+    def value(self):
+        def text(t, r, c):
+            it = t.item(r, c)
+            return it.text().strip() if it is not None else ""
+        layers = {text(self.layers, r, 0): {"name": text(self.layers, r, 1), "colour": text(self.layers, r, 2)}
+                  for r in range(self.layers.rowCount())}
+        entities = {text(self.entities, r, 0): text(self.entities, r, 1) for r in range(self.entities.rowCount())}
+        return {"enabled": stored_map()["enabled"], "layers": layers, "entities": entities}
+
+    def ok(self):
+        set_map(self.value())
+        self.accept()
 
 
 def view_blocks(page, taken=None, suffix=""):
@@ -607,9 +797,9 @@ def image_pixels(page, st, screen=None):
 
 
 def write_image(doc, path, page):
-    ""
-
-
+    """Save As JPEG / PNG / Tif for a drawing, as SolidWorks: the active sheet as a picture on white paper, with the
+    TIF/JPG/PNG Export Options (Image type RGB / Grayscale / Black and White; Screen capture, the sheet fitted in
+    the graphics area, or Print capture, the sheet at the DPI). Returns [path]."""
     from . import drawprint, saveas
     st = saveas.image_settings()
     scene = _scene(page)
@@ -779,11 +969,25 @@ class ExportOptionsDialog(QtWidgets.QDialog):
         self.scale11.setObjectName("SWExportDxfScale11")
         self.scale11.setChecked(o["scale11"])
         dl.addWidget(self.scale11)
-        self.views_blocks = QtWidgets.QCheckBox("Export drawing views as blocks", dxf)
+        self.views_blocks = QtWidgets.QCheckBox("Export drawing views as blocks", dxf)     # SolidWorks 2025
         self.views_blocks.setObjectName("SWExportDxfViewsAsBlocks")
         self.views_blocks.setToolTip("Each drawing view, with its annotations, goes out as one block.")
         self.views_blocks.setChecked(bool(o.get("views_blocks")))
         dl.addWidget(self.views_blocks)
+        self.map_on = QtWidgets.QCheckBox("Custom map to DXF/DWG", dxf)
+        self.map_on.setObjectName("SWExportDxfMap")
+        self.map_on.setToolTip("Each drawing layer, and what is on no layer, to the DXF/DWG layer set in Edit Map.")
+        self.map_on.setChecked(stored_map()["enabled"])
+        self.map_edit = QtWidgets.QPushButton("Edit Map...", dxf)
+        self.map_edit.setObjectName("SWExportDxfMapEdit")
+        self.map_edit.clicked.connect(lambda: MapDialog(self.doc, self).exec_())
+        mapr = QtWidgets.QHBoxLayout()
+        mapr.addWidget(self.map_on)
+        mapr.addWidget(self.map_edit)
+        mapr.addStretch(1)
+        self.map_on.setVisible(DXF_CUSTOM_MAP)         # hidden (never greyed) while the switch is off
+        self.map_edit.setVisible(DXF_CUSTOM_MAP)
+        dl.addLayout(mapr)
         # R12 has no splines: they go out as polylines
         self.version.currentTextChanged.connect(
             lambda v: (self.splines["Polylines"].setChecked(True) if v == "R12" else None,
@@ -812,4 +1016,6 @@ class ExportOptionsDialog(QtWidgets.QDialog):
                         next((k for k, b in self.font.items() if b.isChecked()), "TrueType"),
                         next((k for k, b in self.line_styles.items() if b.isChecked()), None),
                         self.merge.isChecked(), self.merge_distance.value(), self.views_blocks.isChecked())
+        if DXF_CUSTOM_MAP:
+            set_map(dict(stored_map(), enabled=self.map_on.isChecked()))
         self.accept()

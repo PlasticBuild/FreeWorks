@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Dragging a component held only by a Concentric mate, as SolidWorks does.
 
+FreeCAD's Cylindrical joint (FreeWorks' Concentric without Lock rotation) leaves a component free to
+slide along the axis and to turn about it. FreeCAD's own drag of such a component turns it as it
+slides (a straight pull along the axis spun the part 117 degrees) and does nothing at all when the
+axis lies across the screen (Top view of a horizontal rod). In SolidWorks the grabbed point follows
+the pointer: pulled along the axis the part slides, pulled round the axis it turns.
 
-
-
-
-
-
-
-
-
-
+So a left drag on a component whose only joint is one Cylindrical (and range mates on it) is done
+here: the grabbed point goes where the pointer's ray meets the cylinder it can reach (past its sides,
+the slide where the ray passes the axis closest and the turn towards the ray). The rest of the assembly solves with the dragged
+component held. A move the mates cannot take (a Limit Distance end) goes as far as they allow."""
 import math
 
 import FreeCAD as App

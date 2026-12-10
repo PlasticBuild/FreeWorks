@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Simulation studies of an assembly the SolidWorks way, on FreeCAD FEM (CalculiX).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- An assembly's study (Create New Simulation Study on its tab) is a full study: the components' solids, where they
+  stand in the assembly, become one hidden Simulation Geometry (a compound, one solid per component body, meshed
+  apart), with a material, a mesh and a solver. Faces picked on the components in the graphics area are taken as the
+  matching faces of that geometry, so the Fixtures, Loads, Mesh and Contact Set PMs work on an assembly as on a part.
+- Interactions (SolidWorks 2022 on; "contacts" before): the Global Interaction (Bonded by default, Contact or Free)
+  covers every pair of faces where two components touch; a Component Interaction gives the components it names
+  another type; a Contact Set (Local Interaction) on faces wins over both. On each run the touching face pairs are
+  found again and turned into FreeCAD Tie (Bonded) or Contact (Contact) objects; Free leaves them apart.
+- Connectors: Bolt (two faces, the bolt diameter: axial and shear stiffness of a steel shank between them), Pin (two
+  round faces on one axis; With retaining ring holds the axial slide, With key holds the turn about the axis) and
+  Spring (two faces, axial and tangential stiffness). Each face is made rigid to a node at its centre (*RIGID BODY);
+  the nodes are joined by springs (bolt, spring) or equations (pin) written into the CalculiX input after FreeCAD
+  writes it. SolidWorks' bolt pre-load, Compression/Extension-only springs, bearings, spot welds and links have no
+  CalculiX equivalent here: they are left out.
+"""
 
 _FW_SEEN = set()
 
@@ -53,8 +53,14 @@ SPRINGS = {}                    # study name: (.frd path, [(connector name, axis
 INTERACTION = "FwInteraction"   # on a component interaction: its type
 TYPES = ("Bonded", "Contact", "Free")
 CONNECTORS = ("Bolt", "Pin", "Spring", "Bearing", "Rigid")
-SHARED = ("Spring", "Pin", "Bolt")
+SHARED = ("Spring", "Pin", "Bolt")   # the connectors of SolidWorks' one Connectors PM, in its Type list order
 CONNECTIONS = ("Rigid", "Distributed")   # a bolt's Connection Type: its ends rigid, or spread over the faces (they deform)
+# SolidWorks' bolt types (the PM's type buttons; Foundation bolt needs a Virtual Wall, not offered): what the head and
+# the nut (or the screw's thread) are picked as: a round edge, the countersink's conical face, the threaded hole face
+BOLT_TYPES = ("Standard or counterbore with nut", "Countersink with nut", "Standard or counterbore screw",
+              "Countersink screw")
+BOLT_PICKS = {BOLT_TYPES[0]: ("edge", "edge"), BOLT_TYPES[1]: ("cone", "edge"), BOLT_TYPES[2]: ("edge", "thread"),
+              BOLT_TYPES[3]: ("cone", "thread")}
 PRELOADS = ("Axial", "Torque")   # a bolt's pre-load: the axial force, or the tightening torque with a friction factor
 STIFFNESS = ("Rigid", "Flexible")  # a bearing
 TOUCH = 1e-4                    # mm
@@ -150,8 +156,8 @@ def build_geometry(asm, geom=None):
 
 
 def new_study(asm, kind="static", label=None):
-    ""
-
+    """A full simulation study of the assembly: geometry, material, Gmsh mesh (parts apart), solver; Global
+    Interaction Bonded, as SolidWorks starts."""
     from . import addintabs
     doc = asm.Document
     geom = build_geometry(asm)
@@ -466,13 +472,41 @@ def add_connector(a, kind, faces, edit=None, **values):
         if abs(abs(axis.dot(cyl[1].Axis)) - 1) > 1e-6 or (d.Length > 1e-6 and d.cross(axis).Length > 1e-4 * max(1.0, d.Length)):
             raise simpms.SetupError("The two round faces must share one axis.")
     if kind == "Bolt":
+        btype = values.get("bolt_type") or ""
+        if btype and btype not in BOLT_TYPES:
+            raise simpms.SetupError("Unknown bolt type %r." % btype)
+        if btype:
+            for j, (what, sub_) in enumerate(zip(BOLT_PICKS[btype], faces)):
+                el = geom.Shape.getElement(sub_)
+                ok = (_circle(el) is not None if what == "edge" else
+                      sub_.startswith("Face") and el.Surface.TypeId == ("Part::GeomCone" if what == "cone" else "Part::GeomCylinder"))
+                if not ok:
+                    raise simpms.SetupError("%s: pick %s." % (("Head", "Nut" if "nut" in btype else "Threaded")[j], {
+                        "edge": "a round edge", "cone": "the conical face of the countersink",
+                        "thread": "the round (threaded) face of the hole"}[what]))
         dia = float(values.get("diameter") or 0.0)
         if dia <= 0:
-            f = geom.Shape.getElement(faces[0])
-            dia = 2.0 * f.Surface.Radius if f.Surface.TypeId == "Part::GeomCylinder" else 0.0
+            for sub_ in reversed(faces):     # the nut side's edge or the threaded face gives the hole's size
+                el = geom.Shape.getElement(sub_)
+                if _circle(el) is not None:
+                    dia = 2.0 * _circle(el)[2]
+                elif sub_.startswith("Face") and el.Surface.TypeId == "Part::GeomCylinder":
+                    dia = 2.0 * el.Surface.Radius
+                if dia > 0:
+                    break
         if dia <= 0:
             raise simpms.SetupError("Give the bolt diameter.")
         values["diameter"] = dia
+        if btype:                             # SolidWorks: a head or nut diameter left at 0 is 1.5 x the shank
+            for key_ in ("head_d", "nut_d"):
+                values[key_] = float(values.get(key_) or 0.0) or 1.5 * dia
+            if values.get("same_d"):
+                values["nut_d"] = values["head_d"]
+            for j, (key_, sub_) in enumerate(zip(("head_d", "nut_d"), faces)):
+                circ = _circle(geom.Shape.getElement(sub_))
+                if circ is not None and values[key_] / 2.0 <= circ[2] + 1e-6:
+                    raise simpms.SetupError("The %s diameter (%.4g mm) must be larger than its edge (%.4g mm)." % (
+                        ("head", "nut")[j], values[key_], 2.0 * circ[2]))
         ptype = values.get("preload_type") or "Axial"
         if ptype not in PRELOADS:
             raise simpms.SetupError("Unknown pre-load %r." % ptype)
@@ -530,8 +564,56 @@ def _faces_of(o):
     return [(r[0], s) for r in o.References for s in r[1]]
 
 
+def _circle(el):
+    """A round edge's (centre, axis, radius), else None."""
+    try:
+        c = el.Curve
+        if c.TypeId == "Part::GeomCircle":
+            return App.Vector(c.Center), App.Vector(c.Axis).normalize(), float(c.Radius)
+    except Exception as _fw_err:
+        _fw_log("asmsim.py:circle", _fw_err)
+    return None
+
+
+def bolt_end(femmesh, g, sub, dia, skip=()):
+    """A bolt end: (its mesh nodes, centre, axis, the face they lie on). A round edge (head or nut on a flat face):
+    the nodes of the flat face at the edge within the head / nut diameter, an annulus round the hole; a face (the
+    countersink's cone, the screw's threaded hole): that face's nodes."""
+    el = g.Shape.getElement(sub)
+    circ = _circle(el)
+    if circ is None:
+        face = el
+        ids = [n for n in side_nodes(femmesh, g, sub) if n not in skip]
+        return ids, _centre(face), _axis(face), face
+    c, ax, r = circ
+    si = solid_index(g, sub)
+    solid = g.Shape.Solids[si] if si is not None else g.Shape
+    best = None
+    for f in solid.Faces:
+        if f.Surface.TypeId == "Part::GeomPlane" and any(e.isSame(el) for e in f.Edges):
+            if abs(abs(App.Vector(f.Surface.Axis).normalize().dot(ax)) - 1.0) < 1e-6:
+                best = f
+                break
+    if best is None:
+        raise ValueError("no flat face at the edge for the head or nut to sit on")
+    fname = next("Face%d" % i for i, f in enumerate(g.Shape.Faces, 1) if f.isSame(best))
+    if dia / 2.0 <= r + 1e-6:
+        raise ValueError("the head or nut diameter (%.4g mm) must be larger than the edge (%.4g mm)" % (dia, 2 * r))
+    ids = []
+    for n in side_nodes(femmesh, g, fname):
+        if n in skip:
+            continue
+        d = femmesh.getNodeById(n) - c
+        if (d - ax * d.dot(ax)).Length <= dia / 2.0 + 1e-6:
+            ids.append(n)
+    return ids, c, ax, best
+
+
 def _centre(face):
     s = face.Surface
+    if s.TypeId == "Part::GeomCone":           # a countersink: the middle of the cone face on its axis
+        c = face.CenterOfMass
+        return App.Vector(s.Center) + App.Vector(s.Axis) * (c - App.Vector(s.Center)).dot(App.Vector(s.Axis))
     if s.TypeId == "Part::GeomCylinder":
         # the middle of the round face on its axis
         c = face.CenterOfMass
@@ -540,8 +622,10 @@ def _centre(face):
 
 
 def _axis(face):
+    if _circle(face) is not None:
+        return _circle(face)[1]
     s = face.Surface
-    if s.TypeId == "Part::GeomCylinder":
+    if s.TypeId in ("Part::GeomCylinder", "Part::GeomCone"):
         return App.Vector(s.Axis).normalize()
     try:
         u0, u1, v0, v1 = face.ParameterRange
@@ -767,15 +851,25 @@ def connector_input(a, femmesh, node0, elem0, skip_nodes=(), step=None, record=N
         ends = []
         spread = kind == "Bolt" and v.get("connection") == "Distributed"
         dist = []
+        typed = kind == "Bolt" and v.get("bolt_type") in BOLT_TYPES
         for j, face in enumerate((face1, face2)):
-            ids = [n for n in side_nodes(femmesh, (g1, g2)[j], (f1, f2)[j]) if n not in skip_nodes]
+            if typed:                          # head / nut picks: edges with their diameters, or faces
+                try:
+                    ids, c, _ax, face = bolt_end(femmesh, (g1, g2)[j], (f1, f2)[j],
+                                                 float(v.get(("head_d", "nut_d")[j]) or 0.0), skip_nodes)
+                except ValueError as error:
+                    raise ValueError("%s: %s." % (o.Label, error))
+                if j == 0:
+                    face1 = face
+            else:
+                ids = [n for n in side_nodes(femmesh, (g1, g2)[j], (f1, f2)[j]) if n not in skip_nodes]
+                c = _centre(face)
             if not ids:
                 raise ValueError("%s: no mesh nodes on its face %d." % (o.Label, j + 1))
-            c = _centre(face)
             ref, rot = node, node + 1
             node += 2
             if spread:
-
+                # SolidWorks' Connection Type Distributed: the end follows the face's mean motion (a distributing
                 # coupling, written as equations: CalculiX's own *COUPLING needs element faces)
                 try:
                     end = _distributed(femmesh, face, ids)
@@ -894,9 +988,9 @@ def connector_input(a, femmesh, node0, elem0, skip_nodes=(), step=None, record=N
 
 
 def connector_forces(a):
-    ""
-
-
+    """After a run: each bolt's and spring's forces from its springs' stretch (k (u2 - u1) per direction), kept on the
+    connector as SolidWorks' Connector Forces: Axial Force, Shear Force (N), Bending Moment, Torque (N.mm), each
+    [X, Y, Z, Resultant]. A bolt's axial force takes its pre-load (positive: tension)."""
     import os
     import numpy as np
     from . import addintabs
@@ -1053,9 +1147,9 @@ HOLDS = ("Fem::ConstraintFixed", "Fem::ConstraintDisplacement", "Fem::Constraint
 
 
 def unheld(a, made=()):
-    ""
-
-
+    """The components no fixture holds, directly or through the study's interactions (made: the Tie / Contact
+    objects of this run, Contact Sets) and connectors. SolidWorks stops such a run ("inadequately restrained");
+    CalculiX gave a result anyway, displacements of 1e11 mm."""
     geom = geometry(a)
     if geom is None:
         return []
@@ -1065,7 +1159,7 @@ def unheld(a, made=()):
     except Exception:
         kind = "static"
     if kind not in ("static", "buckling"):
-        return []
+        return []           # SolidWorks runs a frequency or thermal study with free parts (rigid-body modes near 0 Hz)
     n = len(geom.Shape.Solids)
     if n < 2:
         return []
@@ -1109,9 +1203,9 @@ def unheld(a, made=()):
 
 
 def underconstrained(a):
-    ""
-
-
+    """Underconstrained Bodies (SolidWorks' Connections > Underconstrained Bodies...): the components that the
+    fixtures leave free to move as a rigid body, through the interactions a run would make (global, component and
+    local ones), the Contact Sets and the connectors. [] when every body is held."""
     geom = geometry(a)
     if geom is None or geom.Shape.isNull():
         return []
@@ -1312,7 +1406,7 @@ def set_material(a, comp, name):
 
 # --------------------------------------------------------------------------- the study tree's rows and menus
 def part_rows(a, root, Row):
-    ""
+    """An assembly study's Parts folder: each component with its material, as SolidWorks lists them."""
     from . import simtree
     folder = root.add(Row("Parts", "SIM_ApplyMaterial", None, "asmparts"))
     geom = geometry(a)
@@ -1338,7 +1432,7 @@ def connection_rows(a, conn, Row):
             comps = ", ".join((a.Document.getObject(c).Label if a.Document.getObject(c) else c) for c in o.Components)
             sup = " (Suppressed)" if getattr(o, "Suppressed", False) else ""
             ci.add(Row("%s (-%s<%s>-)%s" % (o.Label, getattr(o, INTERACTION), comps, sup), "SIM_Interaction", o, "ours"))
-        conn.rows.insert(0, conn.rows.pop())
+        conn.rows.insert(0, conn.rows.pop())          # SolidWorks lists the interactions first
     icons = {"Bolt": "SIM_Bolt", "Pin": "SIM_Pin", "Spring": "SIM_SpringConnector", "Bearing": "SIM_BearingConnector",
              "Rigid": "SIM_RigidConnector"}
     for o in connectors(a):
@@ -1454,9 +1548,9 @@ if Gui is not None:
                 self.radios[text].setChecked(True)
 
     class InteractionPM(simpms._PM):
-        ""
-
-
+        """SolidWorks 2024's Component Interaction PM: Message, Interaction Type (Bonded, Contact, Free), Components
+        (Global Interaction, or the components), Properties (Bonded: gap range for bonding; Contact: coefficient of
+        friction)."""
         PM = "Component Interaction"
 
         def __init__(self, doc, edit=None, glob=False):
@@ -1529,7 +1623,7 @@ if Gui is not None:
                 if getattr(edit, "Gap", 0.0) and size:
                     self.gap.setValue(100.0 * edit.Gap / size)
             else:
-                self.kind.setCurrentText("Bonded")
+                self.kind.setCurrentText("Bonded")         # SolidWorks' default (sim-1120 section 10)
             self.glob.toggled.connect(lambda *_: self._enable())
             self.kind.currentTextChanged.connect(lambda *_: self._enable())
             self.friction.toggled.connect(lambda *_: self._enable())
@@ -1605,7 +1699,7 @@ if Gui is not None:
 
         def __init__(self, doc, kind="Bolt", edit=None, faces=None, switch=False):
             self.kind = getattr(edit, CONNECTOR, kind) if edit is not None and not switch else kind
-
+            # SolidWorks 2024: Spring, Pin and Bolt share the Connectors PM (its Type list switches between them)
             self.PM = {"Bolt": "Connectors", "Pin": "Connectors", "Spring": "Connectors",
                        "Bearing": "Bearing Connector", "Rigid": "Rigid Connection"}[self.kind]
             super().__init__(doc, edit)
@@ -1633,23 +1727,62 @@ if Gui is not None:
                 tl.addWidget(self.type_combo)
             self.faces = sx._PickList("SWSimConnectorFaces")
             self.faces.setToolTip("The two faces joined: click them; a second click takes one out")
-            tl.addWidget(self.faces)
+            self.btype = None
+            if self.kind == "Bolt":
+                # SolidWorks' bolt type buttons, then the head pick and the nut (or thread) pick, then the sizes
+                row = QtWidgets.QHBoxLayout()
+                self.btype = QtWidgets.QButtonGroup(typ)
+                short = ("Nut", "Countersink, nut", "Screw", "Countersink screw")
+                for i, t in enumerate(BOLT_TYPES):
+                    b = QtWidgets.QToolButton()
+                    b.setText(short[i])
+                    b.setCheckable(True)
+                    b.setToolTip(t)
+                    b.setObjectName("SWSimBoltType_%d" % i)
+                    self.btype.addButton(b, i)
+                    row.addWidget(b)
+                tl.addLayout(row)
+                cur = v.get("bolt_type") if edit is not None else BOLT_TYPES[0]
+                if cur in BOLT_TYPES:
+                    self.btype.button(BOLT_TYPES.index(cur)).setChecked(True)
+                self.head = sx._PickList("SWSimBoltHead")
+                self.nut = sx._PickList("SWSimBoltNut")
+                self.head_label, self.nut_label = QtWidgets.QLabel(), QtWidgets.QLabel()
+                for lab, box in ((self.head_label, self.head), (self.nut_label, self.nut)):
+                    box.setFixedHeight(40)
+                    tl.addWidget(lab)
+                    tl.addWidget(box)
+                self.same = QtWidgets.QCheckBox("Same head and nut diameter")
+                self.same.setObjectName("SWSimBoltSame")
+                self.same.setChecked(bool(v.get("same_d", True)))
+                tl.addWidget(self.same)
+                sizes = QtWidgets.QFormLayout()
+                self.sizes = {}
+                for key_, text in (("head_d", "Head diameter:"), ("nut_d", "Nut diameter:"),
+                                   ("diameter", "Nominal shank diameter:")):
+                    s = QtWidgets.QDoubleSpinBox()
+                    s.setObjectName({"head_d": "SWSimBoltHeadDiameter", "nut_d": "SWSimBoltNutDiameter",
+                                     "diameter": "SWSimBoltDiameter"}[key_])
+                    s.setRange(0.0, 1000.0)
+                    s.setDecimals(3)
+                    s.setSuffix(" mm")
+                    s.setValue(float(v.get(key_, 0.0)))
+                    s.setToolTip("0: the hole's size" if key_ == "diameter" else "0: 1.5 x the shank diameter")
+                    lab = QtWidgets.QLabel(text)
+                    sizes.addRow(lab, s)
+                    self.sizes[key_] = (lab, s)
+                tl.addLayout(sizes)
+                self.btype.buttonToggled.connect(lambda *_: self._enable())
+                self.same.toggled.connect(lambda *_: self._enable())
+            else:
+                tl.addWidget(self.faces)
             opt = sx._box({"Bolt": "Bolt", "Pin": "Connection Type", "Spring": "Stiffness", "Bearing": "Stiffness",
                            "Rigid": "Options"}[self.kind])
             self.extra = []
             ol = QtWidgets.QFormLayout(opt)
             self.values = {}
             if self.kind == "Bolt":
-                d = QtWidgets.QDoubleSpinBox()
-                d.setObjectName("SWSimBoltDiameter")
-                d.setRange(0.0, 1000.0)
-                d.setDecimals(3)
-                d.setSuffix(" mm")
-                d.setValue(float(v.get("diameter", 0.0)))
-                d.setToolTip("Shank diameter; 0 takes the hole's")
-                ol.addRow("Bolt shank diameter:", d)
-                self.values["diameter"] = d
-
+                # SolidWorks' Connection Type: Rigid (the ends hold their faces as rigid) or Distributed (spread
                 # over the faces, which deform)
                 ct = sx._box("Connection Type")
                 ct.setObjectName("SWSimBoltConnectionBox")
@@ -1662,7 +1795,9 @@ if Gui is not None:
                                   "The bolt's ends are spread over the faces, which keep deforming")
                     self.conn.addButton(rb, i)
                     cl.addWidget(rb)
-                self.conn.button(CONNECTIONS.index(v.get("connection") or "Rigid")).setChecked(True)
+                # SolidWorks 2024 (SIM-R8 read): Distributed first and ticked for a new bolt
+                cl.insertWidget(0, self.conn.button(1))
+                self.conn.button(CONNECTIONS.index(v.get("connection") or ("Rigid" if edit is not None else "Distributed"))).setChecked(True)
                 pre = sx._box("Pre-load")
                 pl = QtWidgets.QFormLayout(pre)
                 self.ptype = QtWidgets.QButtonGroup(pre)
@@ -1673,7 +1808,7 @@ if Gui is not None:
                     self.ptype.addButton(rb, i)
                     row.addWidget(rb)
                 pl.addRow(row)
-                self.ptype.button(PRELOADS.index(v.get("preload_type", "Torque"))).setChecked(True)
+                self.ptype.button(PRELOADS.index(v.get("preload_type", "Torque"))).setChecked(True)   # SolidWorks: Torque, K 0.2
                 self.pre = QtWidgets.QDoubleSpinBox()
                 self.pre.setObjectName("SWSimBoltPreload")
                 self.pre.setRange(0.0, 1e12)
@@ -1773,17 +1908,25 @@ if Gui is not None:
                     ol.addRow(text, s)
                     self.values[key_] = s
             self.boxes = [self.faces]
-            self.form = [msg, typ] + ([] if self.kind == "Rigid" else [opt]) + self.extra
-            if faces is not None:
-                self.faces.addItems(list(faces))
-            elif edit is not None:
-                self.faces.addItems([s for _g, s in _faces_of(edit)])
+            self.form = [msg, typ] + ([] if self.kind in ("Rigid", "Bolt") else [opt]) + self.extra
+            picks = list(faces) if faces is not None else [s for _g, s in _faces_of(edit)] if edit is not None else []
+            if self.kind == "Bolt":
+                self.boxes = [self.head, self.nut]
+                for box, s in zip((self.head, self.nut), picks):
+                    box.addItem(s)
+            else:
+                self.faces.addItems(picks)
             self._enable()
             self._start()
 
+        def _picks(self):
+            if self.kind == "Bolt":
+                return self.head.values()[:1] + self.nut.values()[:1]
+            return self.faces.values()
+
         def _switch(self, kind):
             """The Type list: the PM shows that connector's fields, the picked faces kept."""
-            faces, edit = self.faces.values(), self.edit
+            faces, edit = self._picks(), self.edit
             QtCore.QTimer.singleShot(0, lambda: _show(ConnectorPM(App.ActiveDocument, kind, edit, faces, True)))
 
         def _library_values(self, name):
@@ -1795,6 +1938,26 @@ if Gui is not None:
         def _enable(self):
             # hidden, not greyed: K only for a torque pre-load, the springs only for a flexible bearing
             if self.kind == "Bolt":
+                t = BOLT_TYPES[self.btype.checkedId()] if self.btype.checkedId() >= 0 else None
+                head, nut = BOLT_PICKS.get(t, ("face", "face"))
+                self.head_label.setText({"edge": "Head: round edge", "cone": "Head: countersink face",
+                                         "face": "Head side: hole face"}[head])
+                self.nut_label.setText({"edge": "Nut: round edge", "thread": "Threaded hole face",
+                                        "face": "Nut side: hole face"}[nut])
+                self.hint.setText("Pick the head's seat, then the nut's (or the threaded hole). Near the bolt, "
+                                  "within about its diameter, the plotted stress reads higher than in the real part."
+                                  if head != "cone" else
+                                  "Pick the countersink face, then the nut's seat (or the threaded hole). An "
+                                  "interaction may be needed so the parts do not pass into each other.")
+                same_shown = t == BOLT_TYPES[0]
+                self.same.setVisible(same_shown)
+                show_head = head == "edge"
+                show_nut = nut == "edge" and not (same_shown and self.same.isChecked())
+                for key_, on in (("head_d", show_head), ("nut_d", show_nut), ("diameter", True)):
+                    for w in self.sizes[key_]:
+                        w.setVisible(on)
+                self.sizes["head_d"][0].setText("Head diameter:" if not (same_shown and self.same.isChecked())
+                                                else "Head and nut diameter:")
                 torque = self.ptype.checkedId() == 1
                 self.pre.setSuffix(" N.m" if torque else " N")
                 self.kf.setVisible(torque)
@@ -1810,7 +1973,15 @@ if Gui is not None:
 
         def _picked(self, name, sub):
             last = (sub or "").split(".")[-1]
-            if last.startswith("Face"):
+            if self.kind == "Bolt":
+                # one pick per box (a second replaces it); the head box hands over to the nut box
+                if last.startswith(("Face", "Edge")):
+                    box = self.current if self.current in (self.head, self.nut) else self.head
+                    box.clear()
+                    box.addItem(last)
+                    if box is self.head:
+                        self._activate(self.nut)
+            elif last.startswith("Face"):
                 self.faces.toggle(last)
             try:
                 Gui.Selection.clearSelection()
@@ -1822,6 +1993,12 @@ if Gui is not None:
             for k, w in self.values.items():
                 vals[k] = w.isChecked() if isinstance(w, QtWidgets.QCheckBox) else w.value()
             if self.kind == "Bolt":
+                t = self.btype.checkedId()
+                vals["bolt_type"] = BOLT_TYPES[t] if t >= 0 else ""
+                vals["diameter"] = self.sizes["diameter"][1].value()
+                vals["head_d"] = self.sizes["head_d"][1].value()
+                vals["nut_d"] = self.sizes["nut_d"][1].value()
+                vals["same_d"] = t == 0 and self.same.isChecked()
                 torque = self.ptype.checkedId() == 1
                 vals["preload_type"] = PRELOADS[1 if torque else 0]
                 vals["connection"] = CONNECTIONS[max(0, self.conn.checkedId())]
@@ -1835,11 +2012,11 @@ if Gui is not None:
                     vals["material"] = self.material.currentText()
             elif self.kind == "Bearing":
                 vals["stiffness"] = STIFFNESS[max(0, self.stiff.checkedId())]
-            return add_connector(self.a, self.kind, self.faces.values(), self.edit, **vals)
+            return add_connector(self.a, self.kind, self._picks(), self.edit, **vals)
 
     class ForcesDialog(QtWidgets.QDialog):
-        ""
-
+        """SolidWorks' List Pin/Bolt/Bearing Force: each connector's Axial Force, Shear Force, Bending moment and
+        Torque (X, Y, Z, Resultant) from the last run, with Save (CSV)."""
 
         def __init__(self, a):
             super().__init__(Gui.getMainWindow())
@@ -1899,8 +2076,8 @@ if Gui is not None:
         return d
 
     class UnderconstrainedPM:
-        ""
-
+        """SolidWorks' Underconstrained Bodies PM: Calculate lists the bodies free to move as a rigid body (no
+        fixture holds them, directly or through interactions and connectors); click one to see it picked."""
         PM = "Underconstrained Bodies"
 
         def __init__(self, a):

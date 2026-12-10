@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""SolidWorks' Sketch Ink tab, its own commands: the Color flyout (the ink's colour; the open Pen
+page's ink takes it at once). The rest of the tab is Pen Tools (pentools.py): Draw, Eraser, Select,
+Power Modify, the Ruler flyout (Ruler, Protractor), Ink with Touch and the Auto Shape / Auto Sketch
+Entities / Auto Spline switches, then Instant2D, Shaded Sketch Contours and Normal To."""
 
 _FW_SEEN = set()
 
@@ -19,7 +19,7 @@ def _fw_log(site, err):
 import FreeCAD as App
 import FreeCADGui as Gui
 
-
+# SolidWorks' ink colours (Color flyout); the last opens Pen Properties for any colour
 COLOURS = (("Black", (0x20, 0x20, 0x20)), ("Blue", (0x1A, 0x4D, 0xE6)), ("Red", (0xD8, 0x1E, 0x1E)),
            ("Green", (0x1E, 0x96, 0x32)), ("Orange", (0xF0, 0x8C, 0x00)), ("Purple", (0x80, 0x30, 0xB0)))
 PREFIX = "FreeWorks_InkColor"
@@ -63,7 +63,7 @@ class ColourCommand:
                 "Checkable": current() == self.rgb, "CmdType": "ForEdit"}
 
     def IsActive(self):
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
     def Activated(self, checked=None):
         set_colour(self.rgb)
@@ -78,7 +78,7 @@ class ColourFlyout:
                 "CmdType": "ForEdit"}
 
     def IsActive(self):
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
     def Activated(self):
         Gui.runCommand("FreeWorks_PenProperties", 0)
@@ -87,8 +87,9 @@ class ColourFlyout:
 
 def _sync():
     try:
-        from PySide import QtWidgets
-        for a in Gui.getMainWindow().findChildren(QtWidgets.QAction):
+        from PySide import QtGui, QtWidgets
+        action_type = getattr(QtGui, "QAction", None) or QtWidgets.QAction     # PySide6: QAction is in QtGui
+        for a in Gui.getMainWindow().findChildren(action_type):
             name = a.objectName() or ""
             for text, rgb in COLOURS:
                 if name == PREFIX + text and a.isCheckable():

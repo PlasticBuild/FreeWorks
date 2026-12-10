@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The Fillet PropertyManager on surface bodies, as in SolidWorks.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+SolidWorks' Fillet is one PropertyManager for solids and surfaces. FreeWorks' Fillet page
+(filletpm.FilletPanel) builds FreeCAD's PartDesign fillet in a body, which cannot round a surface
+body. This page is that same Fillet page (Manual tab, Fillet Type, Items To Fillet, Fillet
+Parameters, Fillet Options) with the surface fillet (surfacefillet.SurfaceFillet, OpenCascade's
+fillet on the surface's shell) behind it:
+- Constant Size: the picked edges of one surface body, one radius, or with Multi Radius Fillet
+  ticked a radius per item (R is the highlighted item's), all in one fillet;
+- Variable Size (Fillet Type): Variable Radius Parameters lists the picked edges' vertices (V1, V2 ...);
+  click one (Ctrl for more) and type its R; each edge's radius runs in a straight line between its
+  two vertices;
+- Face Fillet (Fillet Type): opens the surface Face Fillet page (two surfaces rounded together);
+- Full Round (Fillet Type): opens the surface Full Round page (Side Face Set 1, Center Face Set, Side
+  Face Set 2: flat faces of one surface, the center face replaced by a half round).
+The choices the surface fillet cannot make yet (control points, Asymmetric,
+Profile, Setback, Partial Edge, Keep features, Round corners, Overflow type,
+Tangent propagation, FilletXpert) are taken off this page instead of shown dead.
+Editing a Surface-Fillet (Constant Size) opens this page too.
+"""
 
 _FW_SEEN = set()
 
@@ -40,7 +40,7 @@ from PySide import QtCore, QtWidgets
 from . import filletpm
 from . import surfacefillet
 
-PARAM = "SurfaceFilletFullPM"
+PARAM = "SurfaceFilletFullPM"      # Mod/FreeWorks: True (default) = this page; False = the older surface page
 
 
 def enabled():
@@ -277,7 +277,7 @@ class SurfaceFilletPanel(filletpm.FilletPanel):
         if getattr(self, "surface_mode", False):
             from . import safe_later as _sl; _sl.later(0, self._surface_page, self, "var_list")
 
-
+    # --- what the solid page would build: never one of FreeWorks' solid fillets
     def _wanted(self):
         return None
 
@@ -444,7 +444,7 @@ class SurfaceFilletPanel(filletpm.FilletPanel):
             if done:
                 self.feature.ViewObject.Visibility = True
                 if self.base is not None:
-                    self.base.ViewObject.Visibility = False
+                    self.base.ViewObject.Visibility = False     # SolidWorks takes it into the fillet
             elif self.base is not None:
                 self.base.ViewObject.Visibility = True
         except Exception as _fw_err:
@@ -521,8 +521,8 @@ def open_edit(obj):
 
 
 class FullRoundPanel(QtCore.QObject):
-    ""
-
+    """SolidWorks' Full Round Fillet on a surface: Side Face Set 1, Center Face Set and Side Face Set 2,
+    each one face of the same surface; the active box (pink) takes the next face picked."""
 
     SLOTS = ("Side Face Set 1", "Center Face Set", "Side Face Set 2")
     PROPS = ("Face1", "CenterFace", "Face2")

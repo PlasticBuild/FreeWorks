@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Dimensions/Relations commands that FreeCAD lacks, as FreeCAD commands.
 
-
-
-
-
-
-
-
-
-
-
+- SWStyle_FullyDefineSketch: the Fully Define Sketch PropertyManager.
+  Entities to Fully Define (all, or the picked ones), Relations (which kinds,
+  Select All), Dimensions (horizontal and vertical scheme: Baseline, Chain or
+  Ordinate; the datum for each, the sketch origin unless a point or line is
+  picked into the box; placement above or below, right or left of the sketch).
+  Calculate adds them; Calculate again starts over; the check keeps them (and
+  calculates first if that was not done), the cross takes them back.
+- SWStyle_AutoInsertDimension: dimensions only, at once, with the last Fully
+  Define choices; one Undo takes them back.
+"""
 
 _FW_SEEN = set()
 
@@ -119,7 +119,7 @@ class FullyDefinePage(sketchtoolpm.ToolPage):
         self.select_all.setChecked(all(b.isChecked() for b in self.relation_boxes.values()))
         self.select_all.toggled.connect(self._select_all)
         g.content.addWidget(self.select_all)
-
+        # SolidWorks has both (tester SK9-16): Deselect All clears every relation type
         self.deselect_all = QtWidgets.QCheckBox("Deselect All", g.body)
         self.deselect_all.setChecked(not any(b.isChecked() for b in self.relation_boxes.values()))
         self.deselect_all.toggled.connect(self._deselect_all)
@@ -277,7 +277,7 @@ class FullyDefinePage(sketchtoolpm.ToolPage):
         p.SetInt("VerticalSide", 1 if self.right.isChecked() else -1)
 
     def _calc_clicked(self):
-        ""
+        """SolidWorks: Calculate, then the same button reads Undo and takes the result away."""
         if self._calculated:
             self.undo_work()
             sketchtoolpm._refresh(self.sketch)
@@ -495,7 +495,7 @@ def place_dimension(sketch, axis, a, b, stack):
     driven = False
     _, bad = dimtools.state(sketch)
     if bad:
-        sketch.setDriving(index, False)
+        sketch.setDriving(index, False)     # SolidWorks makes it a driven (reference) dimension
         sketch.solve()
         driven = True
     sk = dimtools.Sketch(sketch)
@@ -745,8 +745,8 @@ class PickDimensionPage(sketchtoolpm.ToolPage):
 
 
 class AngularRunningPage(PickDimensionPage):
-    ""
-
+    """SolidWorks' Angular Running Dimension: the first line is 0 degrees; every further line gets
+    its angle from it, counter-clockwise, 0 to 360."""
 
     TITLE = "Angular Running Dimension"
     ICON = "DIMENSIONS_ANGULAR_RUNNING"
@@ -786,9 +786,9 @@ def _mirror(point, a, b):
 
 
 class SymmetricDiameterPage(PickDimensionPage):
-    ""
-
-
+    """SolidWorks' Symmetric Linear Diameter Dimension: pick the centerline, then entities; each
+    gets its full width across the centerline (twice its distance), as on a revolve profile.
+    FreeCAD measures it to a construction point mirrored over the centerline."""
 
     TITLE = "Symmetric Linear Diameter Dimension"
     ICON = "DIMENSIONS_SYMMETRIC_DIAMETER"
@@ -830,9 +830,9 @@ class SymmetricDiameterPage(PickDimensionPage):
 
 
 class ChamferDimensionPage(PickDimensionPage):
-    ""
-
-
+    """SolidWorks' Chamfer Dimension: pick the chamfer line, then the line next to it; the chamfer
+    gets its distance along that line and its angle to it, "5 x 45 degrees" (FreeCAD shows the
+    two as separate dimensions). On a corner that is not square the distance is the chamfer's length."""
 
     TITLE = "Chamfer Dimension"
     ICON = "DIMENSIONS_CHAMFER"
@@ -877,7 +877,7 @@ class ChamferDimensionPage(PickDimensionPage):
             self.show_note("That line does not meet the chamfer.", True)
             return None
         i, j = shared
-
+        # the chamfer's angle to the picked line: acute, as SolidWorks shows it
         u = sk.getPoint(chamfer, 3 - i) - sk.getPoint(chamfer, i)       # along the chamfer, away from the line
         v = sk.getPoint(other, 3 - j) - sk.getPoint(other, j)           # along the line, away from the chamfer
         acute = math.pi - math.acos(max(-1.0, min(1.0, u.dot(v) / (u.Length * v.Length))))
@@ -951,7 +951,7 @@ def mirror_entities(sketch, geos, axis):
             target = _mirror(sketch.getPoint(g, pos), a, b)
             match = min(positions, key=lambda q: (sketch.getPoint(c, q) - target).Length)
             if (sketch.getPoint(g, pos) - target).Length < 1e-7:
-
+                # fix273: a point on the mirror line is its own mirror: SolidWorks joins the copy there
                 # (a Symmetric of two points in one place held nothing: the copy stayed Under Defined)
                 if dimtools.attempt(sketch, dimtools._constraint("Coincident", g, pos, c, match)) is None:
                     dimtools.attempt(sketch, dimtools._constraint("PointOnObject", c, match, axis))
@@ -978,12 +978,112 @@ def _on_axis(sketch, g, a, b):
     return bool(pts) and kind in ("line", "point") and all((_mirror(p, a, b) - p).Length < 1e-6 for p in pts)
 
 
+DM_SYMBOLS = "FwDynamicMirrorSymbols"      # Sketcher/General, off by default
+
+
+def mirror_symbols_on():
+    """SOLIDWORKS shows symmetry symbols (two short ticks across the line) at both ends of the
+    mirror line while Dynamic Mirror is on. Off by default (User parameter .../Sketcher/General,
+    FwDynamicMirrorSymbols; Options > Sketch)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(DM_SYMBOLS, False)
+    except Exception:
+        return False
+
+
+def _edge_rgb():
+    """The colour sketch edges are drawn in while editing (View > EditedEdgeColor)."""
+    try:
+        v = App.ParamGet("User parameter:BaseApp/Preferences/View").GetUnsigned("EditedEdgeColor", 0xFFFFFFFF)
+        return ((v >> 24) & 255) / 255.0, ((v >> 16) & 255) / 255.0, ((v >> 8) & 255) / 255.0
+    except Exception:
+        return 1.0, 1.0, 1.0
+
+
+def mirror_symbol_segments(a, b, pixel):
+    """The symmetry symbols for mirror line a-b (sketch points), pixel = sketch units per logical
+    pixel: at each end two ticks across the line, 10 px long, 3 px apart, starting 6 px in from the
+    end. [(p, q)] in sketch coordinates."""
+    d = b - a
+    n = d.Length
+    if n < 1e-9 or pixel <= 0.0:
+        return []
+    u = App.Vector(d.x / n, d.y / n, 0)
+    w = App.Vector(-u.y, u.x, 0)
+    inset = min(6.0 * pixel, n / 4.0)
+    gap = min(3.0 * pixel, n / 8.0)
+    half = 5.0 * pixel
+    out = []
+    for end, inward in ((a, u), (b, -u)):
+        for k in (0, 1):
+            c = end + inward * (inset + k * gap)
+            out.append((c - w * half, c + w * half))
+    return out
+
+
+class _MirrorSymbols:
+    """The coin lines of the symmetry symbols in the view the sketch is edited in."""
+
+    def __init__(self):
+        self.view = self.root = self.co = self.ls = None
+
+    def show(self, sketch, axis):
+        try:
+            if axis is None or axis < 0 or axis >= len(sketch.Geometry):
+                self.hide()
+                return
+            view = Gui.ActiveDocument.ActiveView if Gui.ActiveDocument else None
+            if view is None:
+                return
+            if self.view is not view:
+                self.hide()
+                from pivy import coin
+                self.root = coin.SoSeparator()
+                col = coin.SoBaseColor()
+                col.rgb = _edge_rgb()
+                style = coin.SoDrawStyle()
+                ratio = Gui.getMainWindow().devicePixelRatioF() if Gui.getMainWindow() else 1.0
+                style.lineWidth = 1.5 * ratio
+                self.co = coin.SoCoordinate3()
+                self.ls = coin.SoLineSet()
+                for node in (col, style, self.co, self.ls):
+                    self.root.addChild(node)
+                view.getSceneGraph().addChild(self.root)
+                self.view = view
+            a, b = sketch.getPoint(axis, 1), sketch.getPoint(axis, 2)
+            m = sketch.getGlobalPlacement()
+            ga, gb = m.multVec(a), m.multVec(b)
+            pa, pb = view.getPointOnViewport(ga), view.getPointOnViewport(gb)
+            ratio = Gui.getMainWindow().devicePixelRatioF() if Gui.getMainWindow() else 1.0
+            pix = math.hypot(pb[0] - pa[0], pb[1] - pa[1]) / ratio
+            pixel = (b - a).Length / pix if pix > 1e-6 else 0.0
+            pts = []
+            for p, q in mirror_symbol_segments(a, b, pixel):
+                pts += [tuple(m.multVec(p)), tuple(m.multVec(q))]
+            self.co.point.setValues(0, len(pts), pts)
+            self.co.point.setNum(len(pts))
+            self.ls.numVertices.setValues(0, len(pts) // 2, [2] * (len(pts) // 2))
+            self.ls.numVertices.setNum(len(pts) // 2)
+            self.count = len(pts) // 2
+        except Exception as _fw_err:
+            _fw_log("dimcommands.py: mirror symbols", _fw_err)
+
+    def hide(self):
+        try:
+            if self.view is not None and self.root is not None:
+                self.view.getSceneGraph().removeChild(self.root)
+        except Exception as _fw_err:
+            _fw_log("dimcommands.py: mirror symbols off", _fw_err)
+        self.view = self.root = self.co = self.ls = None
+        self.count = 0
+
+
 class DynamicMirror(QtCore.QObject):
-    ""
-
-
-
-
+    """SolidWorks' Dynamic Mirror Entities: with a line picked as the mirror, everything sketched
+    afterwards gets a mirrored copy, tied to it by Symmetric relations. FreeCAD's sketch tools keep
+    the newest entity for their next click, so the copy appears as soon as the tool is done with
+    it (the tool ends, or Esc) rather than while the pointer still drags. The command again, or
+    leaving the sketch, turns it off."""
 
     def __init__(self):
         super().__init__()
@@ -991,6 +1091,7 @@ class DynamicMirror(QtCore.QObject):
         self.axis = None
         self.count = 0
         self.made = set()           # fix268: the copies made since start (a chain's copies are joined)
+        self.symbols = _MirrorSymbols()
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(200)
         self.timer.timeout.connect(self.tick)
@@ -1002,12 +1103,15 @@ class DynamicMirror(QtCore.QObject):
         self.sketch, self.axis = sketch, axis
         self.count = len(sketch.Geometry)
         self.made = set()
+        if mirror_symbols_on():
+            self.symbols.show(sketch, axis)
         self.timer.start()
         _status("Dynamic Mirror Entities is on: what you sketch is mirrored about the picked line. "
                 "Click Dynamic Mirror again to stop.")
 
     def stop(self, quiet=False):
         self.timer.stop()
+        self.symbols.hide()
         self.sketch = self.axis = None
         if not quiet:
             _status("Dynamic Mirror Entities is off.")
@@ -1021,6 +1125,10 @@ class DynamicMirror(QtCore.QObject):
         if not alive_sketch or contextbar.sketch_in_edit() is not sketch:
             self.stop()
             return
+        if mirror_symbols_on():
+            self.symbols.show(sketch, self.axis)    # follows zoom and a moved mirror line
+        elif self.symbols.view is not None:
+            self.symbols.hide()
         n = len(sketch.Geometry)
         if n < self.count:
             self.count = n          # something was deleted: count from here
@@ -1050,9 +1158,9 @@ class DynamicMirror(QtCore.QObject):
 
 
 def _join_copies(sketch, copies, made):
-    ""
-
-
+    """fix268: a segment mirrored on its own gets a copy whose end lies on the previous copy's end;
+    as SolidWorks the copies join there (Coincident in place of that point's Symmetric, which the
+    join already gives), so the mirrored half is one chain."""
     for c in copies:
         if dimtools._kind(sketch.Geometry[c]) not in ("line", "arc"):
             continue
@@ -1085,9 +1193,9 @@ def _join_copies(sketch, copies, made):
 
 
 def _placed_as_drawn():
-    ""
-
-
+    """fix268: FreeWorks' Line tool writes each segment for good on its click (its own undo step),
+    so SolidWorks' Dynamic Mirror copy can follow each segment while the tool goes on (it waited
+    for Esc). Other tools keep their newest entity until they are done."""
     try:
         from .fwsketch import tool as fwtool
         t = fwtool.active()
@@ -1150,10 +1258,10 @@ def _nice_step(size):
 
 
 class Instant2D(QtCore.QObject):
-    ""
-
-
-
+    """SolidWorks' Instant2D: with it on, dragging a dimension in the sketch changes its value
+    instead of moving its text. The value follows the pointer along what the dimension measures,
+    in steps that suit the zoom (Ctrl: no steps), the status bar shows it, Esc while dragging puts
+    it back, and each drag is one Undo. A click without a drag selects the dimension as before."""
 
     def __init__(self):
         super().__init__()
@@ -1259,8 +1367,8 @@ class Instant2D(QtCore.QObject):
         return None
 
     def _handles(self, c):
-        ""
-
+        """fix313: where the dimension's arrowheads are (sketch x, y), as FreeCAD draws them: SolidWorks'
+        Instant2D changes the value only from the arrowhead handles; the text drags as text."""
         sk = self.sketch
         V = App.Vector
         if c.Type in RADIAL:
@@ -1351,7 +1459,7 @@ class Instant2D(QtCore.QObject):
         self.sketch, index, c = found
         pos = event.pos()
         if not self._on_handle(widget, pos, c):
-            return False
+            return False        # fix313: the text (or line) drags as FreeCAD's label move, as SolidWorks
         self.drag = {"index": index, "start": c.Value, "type": c.Type, "press": pos, "moved": False,
                      "from": self._sketch_point(widget, pos), "dir": self._direction(c), "last": c.Value,
                      "pixel": self._pixel_size(widget, pos), "widget": widget}
@@ -1551,7 +1659,7 @@ class Instant2DCommand(_SketchCommand):
                 blocked = action.blockSignals(True)
                 action.setChecked(on)
                 action.blockSignals(blocked)
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
     def Activated(self, checked=0):
         try:

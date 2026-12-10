@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' plane handles: pick a reference plane and drag one of its eight handles to make the
+plane bigger or smaller (planes.py draws the handles).
 
-
-
-
-
-
-
-
-
+The plane is FreeCAD's datum plane: a drag sets its ResizeMode to Manual and its Length (along the
+plane's X) and Width (along its Y), so the size is kept in the file, and the drag is one Undo step
+("Resize Plane"). FreeCAD draws a manually sized datum plane centred on its origin, so the far edge
+moves too. Origin planes (Front, Top, Right) are drawn here: a drag moves the dragged edge only and keeps the
+size in SWPlaneBox (until then they are sized to the part).
+Mod/FreeWorks PlaneHandles false switches it off.
+"""
 
 _FW_SEEN = set()
 
@@ -135,7 +135,7 @@ def begin(plane, su, sv):
     o, u, v, umin, umax, vmin, vmax = planes.extents(plane)
     plane.Document.openTransaction(TITLE)
     if _is_origin_plane(plane):
-
+        # an origin plane is drawn here, not by FreeCAD: the dragged edge moves, the far edge stays (SolidWorks)
         drag = {"plane": plane, "su": su, "sv": sv, "o": o, "u": u, "v": v, "box": [umin, umax, vmin, vmax],
                 "origin": True, "was_box": planes.manual_box(plane)}
         return

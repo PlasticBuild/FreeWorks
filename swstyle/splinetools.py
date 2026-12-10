@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Spline Tools toggles: Show Inflection Points and Show Minimum Radius.
 
+While a sketch is edited, every spline in it shows, with the toggle on:
+- its inflection points, where the curve changes from bending one way to bending the other
+  (SolidWorks draws a small symbol there);
+- its minimum radius: where it bends tightest, with that radius ("R 12.34").
+They follow the spline as it is dragged or changed. Both are toggles in Tools > Spline Tools and on
+the Spline Tools toolbar, off by default as in SolidWorks; the parameters are
+Mod/FreeWorks/SplineTools ShowInflectionPoints and ShowMinimumRadius.
 
+Reverse Endpoint Tangent (SolidWorks: right-click a spline's end): the spline leaves that end the
+other way. Its second control point is mirrored through the end, so the tangent handle keeps its
+length; the control point's circle goes with it.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Show Curvature Combs is FreeCAD's Sketcher_BSplineComb, and Insert Control Vertex is FreeCAD's
+Insert Knot (one more control point where the spline is clicked); the catalog routes both.
+"""
 
 _FW_SEEN = set()
 
@@ -250,10 +250,10 @@ def reverse_end_tangent(sketch, geo, pos):
 
 
 def flip_arc_end(sketch, geo):
-    ""
-
-
-
+    """SolidWorks 2025 SP1 Flip Endpoint Tangent on an arc: the arc keeps its circle and its two
+    ends but takes the other way round, so it leaves each end the opposite way (a tangent arc
+    that went back over its line goes on along it, and the other way). Its relations go with
+    its ends; an end-to-end Tangent is put back the new way round."""
     import Part
     import Sketcher
     arc = sketch.Geometry[geo]
@@ -337,7 +337,7 @@ def _picked_end(sketch):
 
 class _Reverse:
     def GetResources(self):
-
+        # SolidWorks 2025 SP1 calls it Flip Endpoint Tangent and offers it on arcs too
         return {"MenuText": "Flip Endpoint Tangent", "Pixmap": "Sketcher_BSplinePolygon",
                 "ToolTip": "The picked spline or arc end leaves the other way", "CmdType": "ForEdit"}
 
@@ -412,7 +412,7 @@ class _Toggle:
                 blocked = action.blockSignals(True)
                 action.setChecked(on)
                 action.blockSignals(blocked)
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
 
 def register():

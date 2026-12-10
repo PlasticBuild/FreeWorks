@@ -28,8 +28,8 @@ INPUT_EXTS = (".sldprt", ".x_t", ".x_b", ".xmt_txt", ".xmt_bin")
 def parse_args(argv):
     p = argparse.ArgumentParser(
         prog="sw2fc",
-        description="Convert SolidWorks parts (.SLDPRT, 2011 and later) to FreeCAD.")
-    p.add_argument("inputs", nargs="+", help="SolidWorks .SLDPRT files (or Parasolid .x_t/.x_b)")
+        description="Convert SOLIDWORKS parts (.SLDPRT, 2011 and later) to FreeCAD.")
+    p.add_argument("inputs", nargs="+", help="SOLIDWORKS .SLDPRT files (or Parasolid .x_t/.x_b)")
     p.add_argument("-o", "--output",
                    help="output file (.FCStd, .step, .stp, .brep, .iges, .stl) or directory; "
                         "default: next to the input as .FCStd")
@@ -41,7 +41,7 @@ def parse_args(argv):
     p.add_argument("-v", "--verbose", action="store_true", help="print warnings")
     p.add_argument("-nocolours", "--nocolours", "--no-colours", "--no-colors",
                    dest="colours", action="store_false",
-                   help="do not copy SolidWorks colours into the .FCStd")
+                   help="do not copy SOLIDWORKS colours into the .FCStd")
     p.add_argument("--keep-duplicates", action="store_true",
                    help="keep bodies that exactly duplicate another body (dropped by default)")
     p.add_argument("--check", action="store_true",

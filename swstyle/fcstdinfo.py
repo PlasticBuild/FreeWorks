@@ -1,8 +1,8 @@
-""
+"""What SolidWorks' Open box knows about a file before it is opened: its kind (part, assembly,
+drawing), its configurations and display states, the files it references, and a preview.
 
-
-
-
+All of it is read from the FCStd zip (Document.xml and thumbnails/Thumbnail.png) without opening the
+document, and cached by path and modification time."""
 
 _FW_SEEN = set()
 

@@ -1,6 +1,6 @@
-""
-
-
+"""SolidWorks' Show Hierarchy Only (top assembly row, read 11-19): the FeatureManager lists only the components
+(parts, subassemblies and the folders holding them) under the assembly; features, mates, the origin, planes and the
+other folders are hidden until it is turned off. Kept per assembly (saved with it). hieronly-1127 (Menus)."""
 import FreeCAD as App
 import FreeCADGui as Gui
 

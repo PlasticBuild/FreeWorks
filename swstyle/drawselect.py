@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Drawing View PropertyManager on a picked view: a click on a view on the sheet, or on its name in
+the tree, opens it (a double-click too, in place of TechDraw's own view editor). Orientation, Display Style,
+Scale (Use parent / sheet / custom scale), Dimension Type and Cosmetic Thread Display change the view as you
+set them; OK keeps the changes, Cancel takes them back. A click on the empty sheet closes it.
 
-
-
-
-
-
+Also: Smart Dimension and the sketch tools pressed while a sheet is in front do the drawing's version (the
+TechDraw dimension tool, the sheet sketch tools) instead of asking for a plane to sketch on."""
 
 _FW_SEEN = set()
 
@@ -37,7 +37,7 @@ def is_view(o):
 
 
 def parent_of(v):
-    ""
+    """The view v was projected from (SolidWorks' parent view), else None."""
     doc = v.Document
     for name in ("SWParent",):
         n = getattr(v, name, "") or ""
@@ -74,7 +74,7 @@ def scale_holder(v):
 
 
 def apply_scale(v, mode, custom=None):
-    ""
+    """SolidWorks' Scale of a view: "Parent", "Sheet" or "Custom" (custom: a factor); its projected views follow."""
     h = scale_holder(v)
     if mode == "Sheet":
         h.ScaleType = "Page"
@@ -142,7 +142,7 @@ SCALE_LIST = ("1:1", "1:2", "1:4", "1:5", "1:10", "1:20", "1:50", "2:1", "4:1", 
 
 
 class DrawingViewPanel:
-    ""
+    """SolidWorks' Drawing View PM for an existing view (named after the view, as SolidWorks)."""
 
     def __init__(self, view):
         self.view = view
@@ -153,12 +153,17 @@ class DrawingViewPanel:
         self.form = QtWidgets.QWidget()
         self.form.setObjectName("SWDrawPM")
         self.form.setWindowTitle(view.Label)
-        self.form.setProperty("swstyle_pm_title", view.Label)
+        self.form.setProperty("swstyle_pm_title", view.Label)      # SolidWorks: the PM is titled "Drawing View2"
         self.form.setProperty("swstyle_no_box_header", True)       # no second "Drawing View2" group under OK
         self.form.setWindowIcon(QtGui.QIcon(":/icons/actions/TechDraw_View.svg"))
         self.lay = QtWidgets.QVBoxLayout(self.form)
         self.build()
         self.lay.addStretch(1)
+        try:                # an empty predefined view: Insert Model (drawpredefined, off unless PredefinedInsertModel)
+            from . import drawpredefined
+            drawpredefined.extend(self)
+        except Exception as _fw_err:
+            _fw_log("drawselect.py:predefined insert model", _fw_err)
 
     def _page(self):
         for o in self.view.InListRecursive:
@@ -182,7 +187,7 @@ class DrawingViewPanel:
                             (" <Link to parent>" if parent is not None else ""))
         lay.addWidget(self.config)
         if parent is not None and not derived:
-            self.arrow_group(v, parent)
+            self.arrow_group(v, parent)          # SolidWorks' projected view: [ ] Arrow and its label, no Orientation
         # Orientation: a view of its own (not projected, not a section or detail) can be turned to a named view
         box, lay = self._group("Orientation")
         self.orient = QtWidgets.QButtonGroup(box)
@@ -193,7 +198,7 @@ class DrawingViewPanel:
         for n, name in enumerate(D.ORIENTATIONS):
             b = QtWidgets.QToolButton(box)
             b.setText(name)
-            D.orient_look(b, name)
+            D.orient_look(b, name)          # SolidWorks: icons in the standard views cross, the rest in More views
             b.setCheckable(True)
             b.setObjectName("SWViewPMOrient" + name)
             b.setChecked(name == cur)
@@ -228,13 +233,16 @@ class DrawingViewPanel:
         if getattr(self, "more", None) is not None:
             self.more.setVisible(own)
             self.more_label.setVisible(own)
-        if not own:
+        if not own:              # SolidWorks shows no Orientation group for a view that follows another (look audit W2)
             box.hide()
         self.orient.buttonClicked.connect(self.orientation_changed)
         if v.TypeId in ("TechDraw::DrawViewSection", "TechDraw::DrawComplexSection"):
             self.section_groups(v)
         elif v.TypeId == "TechDraw::DrawViewDetail":
             self.detail_groups(v)
+        from . import drawpmedit
+        if drawpmedit.ENABLED:          # off by default: Broken View, Crop View, Broken-out Section, Alternate Position
+            drawpmedit.view_more(self, v)
         own_view = parent is None and not derived and group_of(v) is None
         if own_view:
             box, lay = self._group("Mirror")
@@ -283,7 +291,7 @@ class DrawingViewPanel:
         self.see_through.setChecked(bool(getattr(v, "SWSeeThrough", True)))
         self.see_through.toggled.connect(lambda on: self.change(lambda: _setb(v, "SWSeeThrough", on)))
         lay.addWidget(self.see_through)
-
+        # Tangent edges (SolidWorks keeps them under the view's right-click menu and Display; here too)
         self.tangent = QtWidgets.QComboBox(box)
         self.tangent.setObjectName("SWViewPMTangent")
         from . import drawviewcmds
@@ -292,7 +300,7 @@ class DrawingViewPanel:
         self.tangent.setCurrentText("Tangent Edges " + mode)
         self.tangent.currentTextChanged.connect(self.tangent_changed)
         lay.addWidget(self.tangent)
-        self.tangent.hide()
+        self.tangent.hide()      # SolidWorks keeps Tangent Edge in the view's right-click menu only (look audit W7)
         # Scale
         box, lay = self._group("Scale")
         self.use_parent = QtWidgets.QRadioButton("Use parent scale", box)
@@ -304,7 +312,7 @@ class DrawingViewPanel:
         self.use_parent.setVisible(parent is not None)
         for b in (self.use_parent, self.use_sheet, self.use_custom):
             lay.addWidget(b)
-
+        # SolidWorks: a list of scales (not typed in) and under it the ratio box, greyed until User Defined
         self.scale = QtWidgets.QComboBox(box)
         self.scale.setObjectName("SWViewPMScale")
         self.scale.setEditable(False)
@@ -346,12 +354,15 @@ class DrawingViewPanel:
         lay.addWidget(self.thread_draft)
         self.thread_high.toggled.connect(lambda on: self.change(lambda: _set(v, "SWCosmeticThreads",
                                                                              "High quality" if on else "Draft quality")))
-        box, lay = self._group("Automatic View Update", folded=parent is None and not derived)
-        self.exclude = QtWidgets.QCheckBox("Exclude from automatic update", box)
-        self.exclude.setObjectName("SWViewPMExcludeUpdate")
-        self.exclude.setChecked(bool(getattr(v, "SWExcludeUpdate", False)))
-        self.exclude.toggled.connect(lambda on: self.change(lambda: _setb(v, "SWExcludeUpdate", on)))
-        lay.addWidget(self.exclude)
+        self.exclude = None
+        from . import drawmaint as _dm
+        if getattr(_dm, "EXCLUDE_UPDATE", False):        # shown only while drawmaint honours it (no dead control)
+            box, lay = self._group("Automatic View Update", folded=parent is None and not derived)
+            self.exclude = QtWidgets.QCheckBox("Exclude from automatic update", box)
+            self.exclude.setObjectName("SWViewPMExcludeUpdate")
+            self.exclude.setChecked(bool(getattr(v, "SWExcludeUpdate", False)))
+            self.exclude.toggled.connect(lambda on: self.change(lambda: _setb(v, "SWExcludeUpdate", on)))
+            lay.addWidget(self.exclude)
         if v.isDerivedFrom("TechDraw::DrawViewPart"):
             box, lay = self._group("Save View as")
             sv = QtWidgets.QPushButton("Save As...", box)
@@ -397,8 +408,8 @@ class DrawingViewPanel:
         self.arrow_label.editingFinished.connect(redo)
 
     def import_group(self, v):
-        ""
-
+        """SolidWorks' Import options: Import annotations (Design annotations, DimXpert annotations, Include items
+        from hidden features). Turning Import annotations on brings the model's annotations into the view."""
         box, lay = self._group("Import options")
         self.imp = QtWidgets.QCheckBox("Import annotations", box)
         self.imp.setObjectName("SWViewPMImportAnnotations")
@@ -453,7 +464,7 @@ class DrawingViewPanel:
 
     # ----------------------------------------------------------------- a picked section / detail view
     def section_groups(self, v):
-        ""
+        """The Section View PM's own groups, as SolidWorks shows them on a picked section view."""
         from . import drawviews as DV
         box, lay = self._group("Section Line")
         flip = QtWidgets.QPushButton("Flip Direction", box)
@@ -515,6 +526,9 @@ class DrawingViewPanel:
         self.depth.editingFinished.connect(apply_depth)
         lay.addWidget(self.depth_on)
         lay.addWidget(self.depth)
+        from . import drawpmgaps
+        if drawpmgaps.ENABLED:          # off by default: Section Line font, Partial section, Auto hatching, ...
+            drawpmgaps.section_more(self, v)
 
     def _flip_section(self, s):
         want = -App.Vector(s.Direction)
@@ -536,7 +550,7 @@ class DrawingViewPanel:
                            b["SWEmphasizeOutline"].isChecked(), self.hatch_scale.value(), self.hatch_angle.value())
 
     def detail_groups(self, dt):
-        ""
+        """The Detail View PM's own groups, as SolidWorks shows them on a picked detail view."""
         from . import drawviews as DV
         box, lay = self._group("Detail Circle")
         self.detail_style = QtWidgets.QComboBox(box)
@@ -573,6 +587,9 @@ class DrawingViewPanel:
         self.pin.setChecked(bool(getattr(dt, "LockPosition", False)))
         self.pin.toggled.connect(lambda on: self.change(lambda: setattr(dt, "LockPosition", on)))
         lay.addWidget(self.pin)
+        from . import drawpmgaps
+        if drawpmgaps.ENABLED:          # off by default: Circle / Profile, label font
+            drawpmgaps.detail_more(self, dt)
 
     def _relabel_detail(self):
         dt = self.view
@@ -743,7 +760,7 @@ class DrawingViewPanel:
     def reject(self):
         self._end(False)
         Gui.Control.closeDialog()
-        try:
+        try:        # SolidWorks: Esc closes the picked view's PM and drops the pick with the same press
             if any(o.Name == self.view.Name for o in Gui.Selection.getSelection()):
                 Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -751,7 +768,7 @@ class DrawingViewPanel:
         return True
 
     def close_quietly(self):
-        ""
+        """Another PropertyManager takes the task pane: the changes made here stay (as SolidWorks)."""
         self._end(True)
 
 
@@ -851,14 +868,14 @@ def picked_model_dimension():
 
 
 def modify_model_dimension(dim):
-    ""
-
+    """SolidWorks: double-click a model dimension in a drawing: the same Modify box as in the part; the part
+    changes and the drawing follows (Drawing Basics video 8:40). True when the value was kept."""
     sk, ci = model_sketch(dim)
     if sk is None:
         feat, prop = model_feature(dim)
         if feat is None:
             return False
-
+        # a feature's own dimension (D1@Boss-Extrude1, the pattern spacing): the part's Modify box on it, as SolidWorks
         from . import featuredimshow
         sk, ci = featuredimshow._Adapter(feat, prop, "Distance"), 0
     if not sk.Constraints[ci].Driving:
@@ -917,8 +934,8 @@ def picked_view():
 
 
 def _keep_keys(panel):
-    ""
-
+    """A picked item's PM leaves the keyboard on the sheet (SolidWorks: arrows nudge, Delete deletes, Esc drops
+    the pick); the PropertyManager's open-focus step reads swKeepKeys."""
     try:
         panel.form.setProperty("swKeepKeys", True)
     except Exception as _fw_err:
@@ -1041,7 +1058,7 @@ class _Watcher:
         try:
             sel = Gui.Selection.getSelection()
             if sel and all(o.TypeId == "TechDraw::DrawViewDimension" for o in sel):
-
+                # a dimension picked on the sheet: SolidWorks' Dimension PM
                 page = D.active_page()
                 gv = D.page_view(page) if page is not None else None
                 under = QtWidgets.QApplication.widgetAt(QtGui.QCursor.pos())
@@ -1050,9 +1067,46 @@ class _Watcher:
                     hook_page(page)
                     drawdimpm.open_for(sel[0], sel[1:])
                 return
+            if len(sel) == 1 and getattr(sel[0], "SWAnnotation", "") == "Balloon":
+                # a balloon picked on the sheet: SolidWorks' Balloon PM on it (off unless BalloonPickPM)
+                from . import drawballoonedit
+                if drawballoonedit.enabled() and drawballoonedit.is_balloon(sel[0]):
+                    page = D.active_page()
+                    gv = D.page_view(page) if page is not None else None
+                    under = QtWidgets.QApplication.widgetAt(QtGui.QCursor.pos())
+                    if gv is not None and (under is gv.viewport() or FROM_ANYWHERE[0]) and \
+                            not Gui.Control.activeDialog():
+                        hook_page(page)
+                        drawballoonedit.edit_balloon(sel[0], page)
+                    return
+            if len(sel) == 1 and getattr(sel[0], "SWAnnotation", "") == "AreaHatch":
+                # an area hatch picked on the sheet: its Area Hatch/Fill PM on it (off unless HatchPickPM)
+                from . import drawhatchedit
+                if drawhatchedit.enabled() and drawhatchedit.editable(sel[0]):
+                    page = D.active_page()
+                    gv = D.page_view(page) if page is not None else None
+                    under = QtWidgets.QApplication.widgetAt(QtGui.QCursor.pos())
+                    if gv is not None and (under is gv.viewport() or FROM_ANYWHERE[0]) and \
+                            not Gui.Control.activeDialog():
+                        hook_page(page)
+                        drawhatchedit.edit_hatch(sel[0], page)
+                    return
+            from . import drawannotedit
+            if len(sel) == 1 and getattr(sel[0], "SWAnnotation", "") in drawannotedit.KINDS:
+                # a surface finish, tolerance, datum or weld symbol picked on the sheet: its PM on it (off unless
+                # SymbolPickPM)
+                if drawannotedit.enabled() and drawannotedit.editable(sel[0]):
+                    page = D.active_page()
+                    gv = D.page_view(page) if page is not None else None
+                    under = QtWidgets.QApplication.widgetAt(QtGui.QCursor.pos())
+                    if gv is not None and (under is gv.viewport() or FROM_ANYWHERE[0]) and \
+                            not Gui.Control.activeDialog():
+                        hook_page(page)
+                        drawannotedit.edit_symbol(sel[0], page)
+                    return
             if len(sel) == 1 and getattr(sel[0], "SWAnnotation", "") == "Note" and \
                     "SWNoteOptions" in sel[0].PropertiesList:
-
+                # a note picked on the sheet: SolidWorks' Note PM on it
                 page = D.active_page()
                 gv = D.page_view(page) if page is not None else None
                 under = QtWidgets.QApplication.widgetAt(QtGui.QCursor.pos())
@@ -1066,9 +1120,24 @@ class _Watcher:
             if v is not None:
                 sel = Gui.Selection.getSelectionEx()
                 subs = sel[0].SubElementNames if sel else ()
+                if len(subs) == 1 and subs[0].startswith("Edge"):
+                    # a center mark's line picked: the Center Mark PM on that mark (off unless CenterMarkPickPM)
+                    try:
+                        from . import drawcmarkedit
+                        if drawcmarkedit.enabled() and not Gui.Control.activeDialog():
+                            row = drawcmarkedit.mark_of(v, subs[0])
+                            page = D.active_page()
+                            gv = D.page_view(page) if page is not None else None
+                            under = QtWidgets.QApplication.widgetAt(QtGui.QCursor.pos())
+                            if row is not None and gv is not None and (under is gv.viewport() or FROM_ANYWHERE[0]):
+                                hook_page(page)
+                                drawcmarkedit.edit_mark(v, row, page)
+                                return
+                    except Exception as _fw_err:
+                        _fw_log("drawselect.py:center mark edit", _fw_err)
                 if any(n.startswith(("Edge", "Vertex")) for n in subs):
                     # an edge or a vertex picked inside a view: a pick for a tool, not the view (a face or the
-
+                    # frame picks the view, as SolidWorks)
                     return
                 page = D.active_page()
                 gv = D.page_view(page) if page is not None else None
@@ -1087,12 +1156,32 @@ class _Watcher:
                 close_open()
             elif not Gui.Selection.getSelection():
                 close_note_edit()
+                try:
+                    from . import drawballoonedit
+                    drawballoonedit.close_edit()
+                except Exception as _fw_err:
+                    _fw_log("drawselect.py:balloon edit close", _fw_err)
+                try:
+                    from . import drawannotedit
+                    drawannotedit.close_edit()
+                except Exception as _fw_err:
+                    _fw_log("drawselect.py:symbol edit close", _fw_err)
+                try:
+                    from . import drawcmarkedit
+                    drawcmarkedit.close_edit()
+                except Exception as _fw_err:
+                    _fw_log("drawselect.py:center mark edit close", _fw_err)
+                try:
+                    from . import drawhatchedit
+                    drawhatchedit.close_edit()
+                except Exception as _fw_err:
+                    _fw_log("drawselect.py:hatch edit close", _fw_err)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: Drawing View PM: %s\n" % error)
 
 
 def close_note_edit():
-    ""
+    """A click off the picked note (the pick cleared) closes its Note PM, keeping the edits (SolidWorks)."""
     try:
         from . import drawannot
     except Exception:
@@ -1188,7 +1277,7 @@ def hook_page(page):
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: sheet picks: %s\n" % error)
     try:
-        from . import drawscene
+        from . import drawscene              # SolidWorks: no face fill under the pointer, no view name on the sheet
         drawscene.hook(gv, page)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: sheet look: %s\n" % error)
@@ -1220,7 +1309,7 @@ SKETCH_ON_SHEET = {
     "FreeWorks_Circle": "FreeWorks_DrawSketchCircle", "FreeWorks_PerimeterCircle": "FreeWorks_DrawSketchCircle",
     "FreeWorks_CenterArc": "FreeWorks_DrawSketchArc", "FreeWorks_ThreePointArc": "FreeWorks_DrawSketchArc",
     "FreeWorks_TangentArc": "FreeWorks_DrawSketchTangentArc", "FreeWorks_Spline": "FreeWorks_DrawSketchSpline",
-
+    # land88: the rest of SolidWorks' sketch entities and tools on a sheet (drawsketchmore)
     "FreeWorks_CenterpointStraightSlot": "FreeWorks_DrawSketchCenterSlot",
     "FreeWorks_ThreePointArcSlot": "FreeWorks_DrawSketchArcSlot",
     "FreeWorks_CenterpointArcSlot": "FreeWorks_DrawSketchCenterArcSlot",
@@ -1245,8 +1334,8 @@ def sheet_in_front():
 
 
 def smart_dimension():
-    ""
-
+    """Smart Dimension on a sheet: FreeWorks' Smart Dimension (pick edges, circles or points; the value follows the
+    pointer; click to place, then the Dimension PM). TechDraw's own tool only if ours is missing."""
     try:
         from . import drawdimtools
         drawdimtools.smart_dimension()
@@ -1292,7 +1381,7 @@ class SheetHook:
         target = SKETCH_ON_SHEET.get(name)
         if target is not None:
             return _has_command(target)
-        return False
+        return False            # a part-only sketch tool: greyed on a sheet, as SolidWorks' drawing Sketch tab
 
     def run(self, name):
         if name == "FreeWorks_SmartDimension":
@@ -1340,8 +1429,8 @@ def picked_views():
 
 
 def display_style(style):
-    ""
-
+    """SolidWorks' View > Display (Wireframe, Hidden Lines Visible, Hidden Lines Removed, Shaded...) on a
+    drawing: sets the picked views' display style (all the sheet's views when none is picked). Returns the views."""
     page = D.active_page()
     if page is None:
         return []

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""One-time move of the add-on's settings from the old SolidWorksStyle names to FreeWorks.
 
-
-
-
-
-
+Run from startup.init() before anything reads a parameter. It copies the whole
+Mod/SolidWorksStyle group (sub-groups too) to Mod/FreeWorks once, when FreeWorks
+has nothing yet, and marks it done. The old group is left in place, so going back
+to an older copy of the add-on still finds its settings.
+"""
 
 import FreeCAD as App
 

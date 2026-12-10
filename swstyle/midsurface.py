@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Mid-Surface: the surface halfway between pairs of facing faces of a thin solid.
 
-
-
-
-
-
-
-
-
+Face pairs are two flat faces that face away from each other, parallel and a thickness apart,
+or two cylinders round the same axis (a tube's outside and inside). The mid face lies at Position
+% of the way from the first face of the pair to the second, over the part they have in common.
+Find Face Pairs finds every pair no further apart than the Recognition threshold; a pair can also
+be picked by clicking its two faces. With Knit surfaces on, the mid faces are carried on until
+they meet each other inside the solid, cut there, and knitted into one surface body, as in
+SolidWorks.
+"""
 
 _FW_SEEN = set()
 

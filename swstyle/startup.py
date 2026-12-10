@@ -39,33 +39,33 @@ class ToggleCommand:
 
 
 class Manipulator:
-    ""
-
-
+    """Menu entries in every workbench: the toggle under Edit > Preferences, Automatic Relations
+    near the top of Tools, where SolidWorks has Tools > Sketch Settings > Automatic Relations, the
+    view keys' commands and Zoom About Screen Center in the View menu."""
 
     def modifyMenuBar(self):
         have = set(Gui.listCommands())
         # "insert" with "after" does nothing when the anchor ends its menu; "append" puts it after
         items = [{"append": "SWStyle_Toggle", "menuItem": "Std_DlgPreferences"}]
-
+        # SolidWorks' New box (Ctrl+N) and Options box (the gear); FreeCAD's own stay beside them
         if "SWStyle_NewDocument" in have:
             items.append({"insert": "SWStyle_NewDocument", "menuItem": "Std_New"})
-
+        # SolidWorks' Open and Save As boxes (saveas.py) take the place of FreeCAD's in the File menu
         for ours, theirs in (("SWStyle_Open", "Std_Open"), ("SWStyle_SaveAs", "Std_SaveAs")):
             if ours in have:
                 items += [{"insert": ours, "menuItem": theirs}, {"remove": theirs}]
         if "SWStyle_Options" in have:
             items.append({"insert": "SWStyle_Options", "menuItem": "Std_DlgPreferences"})
         # Std_Measure is in FreeCAD 1.1's Tools menu in every build; the Addon Manager is not.
-
+        # Automatic Relations, Detach Segment on Drag, Override Dims on Drag/Move and No Solve Move are SolidWorks' Tools > Sketch Settings toggles
         tools = [name for name in ("SWStyle_AutomaticRelations", "SWStyle_DetachSegmentOnDrag", "SWStyle_OverrideDimsOnDrag",
                                    "SWStyle_NoSolveMove", "SWStyle_ShortcutBar", "SWStyle_MouseGestures") if name in have]
         items += [{"insert": name, "menuItem": "Std_Measure"} for name in tools]
         if "SWStyle_FeaturePaint" in have and "Std_ClarifySelection" in have:
-
+            # SolidWorks: right after Measure, which FreeCAD 1.1 follows with Clarify Selection
             items.append({"insert": "SWStyle_FeaturePaint", "menuItem": "Std_ClarifySelection"})
         if "SWStyle_Compare" in have and "Std_ClarifySelection" in have:
-
+            # SolidWorks: Tools > Compare, next to Feature Paint
             items.append({"insert": "SWStyle_Compare", "menuItem": "Std_ClarifySelection"})
         if "SWStyle_FindModify" in have and "Std_ClarifySelection" in have:
             items.append({"insert": "SWStyle_FindModify", "menuItem": "Std_ClarifySelection"})
@@ -101,7 +101,7 @@ class Manipulator:
             items += sectionview.menu_items(set(Gui.listCommands()))
         except Exception as error:
             App.Console.PrintLog("FreeCAD: no Section View in the View menu (%s)\n" % error)
-
+        # SolidWorks' View > Display ends with the three tangent edge choices (FreeCAD's Draw style
         # stands for Display), View > Modify has Rotate About Scene Floor and Turn Camera beside Zoom About Screen Center
         have = set(Gui.listCommands())
         tangent = [name for name in ("SWStyle_TangentEdgesRemoved", "SWStyle_TangentEdgesPhantom",
@@ -119,7 +119,7 @@ class Manipulator:
                                    "SWStyle_ModelBreakView", "SWStyle_ToggleModelBreak", "SWStyle_ChangeDisplayStates",
                                    "SWStyle_AddDisplayState", "SWStyle_AddWalkThrough", "SWStyle_Cartoon",
                                    "SWStyle_DraftQualityHLR", "SWStyle_PlayWalkThrough") if name in have]
-
+        # SolidWorks' View > Modify > Orientation and Set Current View As (keys.py's submenus)
         if "SWStyle_OrientationMenu" in have and "SWStyle_StandardFront" in have:
             items.append({"insert": "SWStyle_OrientationMenu", "menuItem": "SWStyle_RotateAboutSceneFloor", "after": ""})
             items.append({"insert": "SWStyle_SetCurrentViewAsMenu", "menuItem": "SWStyle_OrientationMenu", "after": ""})
@@ -359,13 +359,21 @@ def init():
     global _poll, _manipulator
     _warm_fem_first()       # femwarm-1127: before anything else of the add-on
     try:
+        # fc263-grid: FreeCAD 26.3 shows the sketch grid (and the axes with it) in a new sketch by default;
+        # 1.1 does not. Keep the old default unless the user has chosen one (a key that is set stays).
+        _sk = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General")
+        if "ShowGrid" not in _sk.GetBools():
+            _sk.SetBool("ShowGrid", False)
+    except Exception as error:
+        _fw_log("startup.py:fc263-grid", error)
+    try:
         # first: observers and Python-owned Qt objects go before FreeCAD shuts down (exit crashes, review 1119)
         from . import teardown
         teardown.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: teardown guard: %s\n" % error)
     try:
-
+        # recover89: the documents to recover go to the Task Pane's Document Recovery tab (SolidWorks), so FreeCAD's
         # own recovery box, shown before the window is up, does not list them
         from . import recovery
         recovery.hold_for_task_pane()
@@ -378,14 +386,14 @@ def init():
     except Exception as _fw_err:
         _fw_log("startup.py:mainwin", _fw_err)
     try:
-
+        # FreeCAD's own settings as they were before FreeWorks, so a removed or disabled add-on
         # leaves stock FreeCAD as it was (toolbars showing again at every close)
         from . import stockrestore
         stockrestore.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: stock settings baseline: %s\n" % error)
     try:
-
+        # every FreeWorks event filter skips a deleted widget (a crash after a part or drawing closed)
         from . import safeguards
         safeguards.install()
     except Exception as error:
@@ -403,7 +411,7 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: idle rest: %s\n" % error)
     try:
-
+        # settings saved under the add-on's old name (SolidWorksStyle) are copied over once
         from . import migrate
         migrate.run()
     except Exception as error:
@@ -462,8 +470,8 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: sketch options not added: %s\n" % error)
     try:
-
-
+        # Decision 35 (29 Oct 2026): FreeWorks runs on stock FreeCAD; the Python sketch tools
+        # (FreeWorks_Line etc.) take the sketch buttons
         from .fwsketch import commands as fwsketch_commands
         fwsketch_commands.register()
     except Exception as error:
@@ -479,7 +487,7 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: dimension commands not added: %s\n" % error)
     try:
-
+        # SolidWorks' New Document box (Ctrl+N) and Options box (the gear)
         from . import newdoc, options
         newdoc.register()
         from . import saveas
@@ -494,7 +502,7 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: key commands not added: %s\n" % error)
     try:
-
+        # the rest of SolidWorks' default keys (R, L, T, W, H, C, Q, Home, End, F9, F10, Ctrl+R...)
         from . import swkeys
         swkeys.register()
     except Exception as error:
@@ -530,14 +538,14 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: view options not added: %s\n" % error)
     try:
-
+        # Display > FreeWorks in Options: Light / Dark / AMOLED, the viewport scene, What's Wrong,
         # the View Selector
         from . import themeoptions
         themeoptions.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: look options not added: %s\n" % error)
     try:
-
+        # the Start page's first-start Theme row (Light / Dark) picks the FreeWorks theme
         from . import firststart
         firststart.install()
     except Exception as error:
@@ -549,7 +557,7 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: 3D Slicer tab not added: %s\n" % error)
     try:
-
+        # SolidWorks assemblies: Insert Components, Mate, the Assembly tab and tree (asmui.py)
         from . import asmui
         asmui.register()
     except Exception as error:
@@ -603,7 +611,7 @@ def init():
         rapidsketch.install()      # Rapid Sketch (Sketch tab)
         sketchtext.install()
         deleteface.install()
-        slicingpm.install()
+        slicingpm.install()      # SolidWorks' Slicing PM (pkg92)
         pmconfirm.install()      # Enter = OK, Esc = Cancel on every PropertyManager (pkg93)
         from . import pmundo
         pmundo.start()           # Ctrl+Z inside a PropertyManager (pkg96)
@@ -617,7 +625,7 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: options extras not added: %s\n" % error)
     try:
-
+        # SolidWorks 2026: the dismissed-messages icon on the status bar
         from . import dismissedicon
         dismissedicon.install()
     except Exception as error:
@@ -635,32 +643,32 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Line Format toolbar not added: %s\n" % error)
     try:
-
+        # the View menu in SolidWorks' shape: Display, Modify, Hide / Show, Toolbars, User Interface
         from . import viewmenu
         viewmenu.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: View menu not grouped: %s\n" % error)
     try:
-
+        # Edit > Undo / Redo name the step, as SolidWorks ("Undo Pad")
         from . import undowording
         undowording.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Undo wording not added: %s\n" % error)
     try:
-
+        # SolidWorks' Window menu (Viewport, New Window, Cascade, Tile, the open windows)
         from . import windowmenu
         windowmenu.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Window menu not added: %s\n" % error)
     try:
-
+        # SolidWorks' File, Edit, View, Insert, Tools and Help menus; FreeCAD's under Tools > FreeCAD
         from . import swmenus, swkeys
         swmenus.install()
         swkeys.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: menus not added: %s\n" % error)
     try:
-
+        # SolidWorks' "Save modified documents" box when a changed part closes, on Close All and on Exit
         from . import closeprompt
         closeprompt.install()
     except Exception as error:
@@ -696,14 +704,14 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Line, Trim and Mirror PropertyManagers not added: %s\n" % error)
     try:
-
+        # SolidWorks' Confirm Delete and Sketcher Confirm Delete ahead of FreeCAD's Delete
         from . import confirmdelete
         confirmdelete.install()
         QtCore.QTimer.singleShot(3000, confirmdelete.install)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Confirm Delete not added: %s\n" % error)
     try:
-
+        # SolidWorks' Continue (Ignore Error) / Stop and Repair after a rebuild with a sketch error
         from . import stoprepair
         stoprepair.install()
         from . import rebuilderrors          # dangling relations, error tooltips (features/84)
@@ -712,7 +720,7 @@ def init():
         featuredimshow.install()
         from . import treefilter             # Tags and the tree filter's funnel menu (features/88)
         treefilter.install()
-        from . import treerefs
+        from . import treerefs               # reference arrows on the SolidWorks-ordered tree (features/88)
         treerefs.install()
         from . import insertpart, bodycheck  # Insert > Part, Bodies to Keep (features/89)
         insertpart.register()
@@ -730,50 +738,50 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: rebuild message not added: %s\n" % error)
     try:
-
+        # SolidWorks' Fillet Type / Chamfer Type rows start new ones from the last values used
         from . import filletchamfer
         filletchamfer.install_observer()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Fillet and Chamfer last values not added: %s\n" % error)
     try:
-
+        # SolidWorks' Offset Entities PropertyManager (Sketch > Offset Entities)
         from . import offsetentities
         offsetentities.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Offset Entities not added: %s\n" % error)
     try:
-
+        # dimension names hidden at first, as in SolidWorks (View > Hide/Show > Dimension Names
         # is viewtypes' SWStyle_ViewDimensionNames)
         from . import dimensionnames
         dimensionnames.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Dimension Names not set: %s\n" % error)
     try:
-
+        # SolidWorks' Convert Entities (converted entities tied to the model edges)
         from . import convertentities
         convertentities.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Convert Entities not added: %s\n" % error)
     try:
-
+        # SolidWorks' Plane PropertyManager (references and constraints on a datum plane)
         from . import refplane
         refplane.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Plane PropertyManager not added: %s\n" % error)
     try:
-
+        # SolidWorks' Axis PropertyManager (five ways to define a datum line)
         from . import refaxis
         refaxis.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Axis PropertyManager not added: %s\n" % error)
     try:
-
+        # SolidWorks' Mirror PropertyManager (mirror face/plane, then features or bodies)
         from . import mirrorpm
         mirrorpm.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Mirror PropertyManager not added: %s\n" % error)
     try:
-
+        # SolidWorks' appearances: Face / Feature / Body / Part, kept on the body
         from . import appearance
         appearance.register()
         from . import scenepm     # Edit Scene PropertyManager (features/90)
@@ -781,7 +789,7 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Appearances not added: %s\n" % error)
     try:
-
+        # SolidWorks' Fillet and Chamfer PropertyManagers (take over FreeCAD's own panels)
         from . import filletpm
         filletpm.install()
         try:
@@ -796,163 +804,293 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Fillet/Chamfer PropertyManagers not added: %s\n" % error)
     try:
-
+        # SolidWorks' Linear and Circular Pattern PropertyManagers
         from . import patternpm
         patternpm.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Pattern PropertyManagers not added: %s\n" % error)
     try:
-
+        # Revolve / Revolved Cut about the sketch's one centerline, as SolidWorks
         from . import revolveaxis
         revolveaxis.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Revolve centerline not added: %s\n" % error)
     try:
-
+        # SolidWorks' Face Fillet and Full Round Fillet (Fillet Type rows FreeCAD lacks)
         from . import filletkinds
         filletkinds.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Face / Full Round Fillet not added: %s\n" % error)
     try:
-
+        # SolidWorks' rectangle and slot types as commands of their own (flyouts, menus, search)
         from . import shapetypes
         shapetypes.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: rectangle and slot types not added: %s\n" % error)
     try:
-
+        # SolidWorks' Measure window (results for picked items, nothing added to the document)
         from . import measure
         measure.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Measure not added: %s\n" % error)
     try:
-
+        # SolidWorks' Hidden Lines Visible display style (hidden edges grey and dashed)
         from . import hlv
         hlv.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Hidden Lines Visible not added: %s\n" % error)
     try:
-
+        # SolidWorks' box and lasso selection: a left-drag on empty space in a part
         from . import boxselect
         boxselect.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: box selection not added: %s\n" % error)
     try:
-
+        # SolidWorks' Stretch Entities PropertyManager (sketch)
         from . import stretch
         stretch.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Stretch Entities not added: %s\n" % error)
     try:
-
+        # SolidWorks' Magnified Selection: the G magnifying glass
         from . import magnify
         magnify.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Magnified Selection not added: %s\n" % error)
     try:
-
+        # SolidWorks 2026 Select Bodies by Size (Tools > Selection, and the Delete/Keep Body PM)
         from . import bodysize
         bodysize.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Select Bodies by Size not added: %s\n" % error)
     try:
-
+        # SolidWorks' Conic sketch tool (start, end, top vertex, Rho)
         from . import conic
         conic.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Conic not added: %s\n" % error)
     try:
-
+        # SolidWorks' Variable Pattern (instances that differ in their dimensions, from a table)
         from . import variablepattern
         variablepattern.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Variable Pattern not added: %s\n" % error)
     try:
-
+        # SolidWorks' Chain Pattern (chainpattern-050): the feature always; its command and Insert menu row only with
+        # Mod/FreeWorks/ChainPattern on (off by default)
+        from . import chainpattern
+        chainpattern.register()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Chain Pattern not added: %s\n" % error)
+    try:
+        # SolidWorks' Show Sections on the Loft and Sweep pages (showsections-050; Mod/FreeWorks/LoftSweepShowSections)
+        from . import showsections
+        showsections.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Show Sections not added: %s\n" % error)
+    try:
+        # SolidWorks' FilletXpert Change per picked fillet (xpertchange-050; Mod/FreeWorks/FilletXpertPerFace)
+        from . import xpertchange
+        xpertchange.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: FilletXpert Change per fillet not added: %s\n" % error)
+    try:
+        # SolidWorks' Ctrl+drag of a plane's edge makes an offset plane (ctrlplane-050; Mod/FreeWorks/CtrlDragPlane)
+        from . import ctrlplane
+        ctrlplane.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Ctrl+drag plane not added: %s\n" % error)
+    try:
+        # SolidWorks' drag handles on Move Face's faces: triad, offset arrow, ring (facetriad-050; Mod/FreeWorks/MoveFaceHandles)
+        from . import facetriad
+        facetriad.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Move Face handles not added: %s\n" % error)
+    try:
+        # SOLIDWORKS gauge tables (.xlsx) in Sheet Metal Gauges (smgaugexlsx-050; Mod/FreeWorks/GaugeTablesXlsx)
+        from . import smgaugexlsx
+        smgaugexlsx.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: gauge tables from the other CAD program not added: %s\n" % error)
+    try:
+        # SOLIDWORKS weldment profiles (.sldlfp) in Structural Member (sldlfp-050; Mod/FreeWorks/SolidWorksWeldmentProfiles)
+        from . import sldlfp
+        sldlfp.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: .sldlfp weldment profiles not added: %s\n" % error)
+    try:
+        # SolidWorks' Delete Hole: Delete key on a hole edge, Edit Feature (deletehole-050; Mod/FreeWorks/DeleteHoleSW)
+        from . import deletehole
+        deletehole.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Delete Hole (Delete key, Edit Feature) not added: %s\n" % error)
+    try:
+        # Name feature on creation on the shown tree (nameoncreation-050; Mod/FreeWorks/NameOnCreationShownTree)
+        from . import nameoncreation
+        nameoncreation.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Name feature on creation (shown tree) not added: %s\n" % error)
+    try:
+        # Hole Wizard End Condition: depth to the shoulder or to the drill tip (holetipdepth-050; Mod/FreeWorks/HoleDepthToTip)
+        from . import holetipdepth
+        holetipdepth.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Hole Wizard depth to tip not added: %s\n" % error)
+    try:
+        # Full Round fillet on round parts: a tube's rim, a disc's edge (fullroundrev-050; Mod/FreeWorks/FullRoundRevolved)
+        from . import fullroundrev
+        fullroundrev.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Full Round fillet on round parts not added: %s\n" % error)
+    try:
+        # Face Fillet between faces that do not meet, on round parts (gapfilletrev-050; Mod/FreeWorks/GapFilletRevolved)
+        from . import gapfilletrev
+        gapfilletrev.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Face Fillet across a gap on round parts not added: %s\n" % error)
+    try:
+        # Parting Line draft along a curved parting line that climbs (partingcurve-050; Mod/FreeWorks/PartingCurveDraft)
+        from . import partingcurve
+        partingcurve.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Parting Line draft on climbing curved lines not added: %s\n" % error)
+    try:
+        # Wrap, Analytical method, onto conical faces (conewrap-050; Mod/FreeWorks/WrapConeAnalytical)
+        from . import conewrap
+        conewrap.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Wrap onto cones not added: %s\n" % error)
+    try:
+        # Dome on curved (non-flat) faces (domecurved-050; Mod/FreeWorks/DomeCurvedFaces)
+        from . import domecurved
+        domecurved.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Dome on curved faces not added: %s\n" % error)
+    try:
+        # Asymmetric and conic fillets on round edges (conicrev-050; Mod/FreeWorks/ConicFilletRound)
+        from . import conicrev
+        conicrev.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Conic fillets on round edges not added: %s\n" % error)
+    try:
+        # Each window's tree keeps its place; one click picks a row in a tiled window (wintreestate-050;
+        # Mod/FreeWorks/PerWindowTreeState)
+        from . import wintreestate
+        wintreestate.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: per-window tree place not added: %s\n" % error)
+    try:
+        # Drag a feature into another part's window to copy it there (crossdrag-050;
+        # Mod/FreeWorks/FeatureCopyAcrossWindows; needs treedrag from featurecopy050-r3)
+        from . import crossdrag
+        crossdrag.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: feature copy across part windows not added: %s\n" % error)
+    try:
+        # Drag a part's top row into an assembly window to insert it (partdrop-050; Mod/FreeWorks/PartDragIntoAssembly)
+        from . import partdrop
+        partdrop.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: part drag into an assembly not added: %s\n" % error)
+    try:
+        # FreeCAD 26.3's own drag relations vs drag to connect (native263-050; FreeCAD 26.3+ only;
+        # Mod/Sketcher/Snap FwDragNativeGuard, FwNativeDragRelations)
+        from .fwsketch import native263
+        native263.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: 26.3 drag relations guard not added: %s\n" % error)
+    try:
+        # SolidWorks' Mounting Boss hardware type Head (mountinghead-050; Mod/FreeWorks/MountingBossHead)
+        from . import mountinghead
+        mountinghead.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: Mounting Boss Head type not added: %s\n" % error)
+    try:
+        # SolidWorks' Trim Surface
         from . import trimsurface
         trimsurface.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Trim Surface not added: %s\n" % error)
     try:
-
+        # SolidWorks' Boundary Surface
         from . import boundarysurface
         boundarysurface.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Boundary Surface not added: %s\n" % error)
     try:
-
+        # SolidWorks' Flex (bending, twisting, tapering, stretching between two trim planes)
         from . import flex
         flex.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Flex not added: %s\n" % error)
     try:
-
+        # SolidWorks' Replace Entity (sketch: the new entity takes the old one's relations and references)
         from . import replaceentity
         replaceentity.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Replace Entity not added: %s\n" % error)
     try:
-
+        # SolidWorks' Path Length Dimension (driving or driven total length of a sketch chain)
         from . import pathlength
         pathlength.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Path Length Dimension not added: %s\n" % error)
     try:
-
+        # SolidWorks' Wrap (emboss, deboss or scribe a sketch onto a cylindrical or flat face)
         from . import wrap
         wrap.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Wrap not added: %s\n" % error)
     try:
-
+        # SolidWorks' Boundary Boss/Base and Boundary Cut (profiles plus guide curves)
         from . import boundaryboss
         boundaryboss.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Boundary Boss/Cut not added: %s\n" % error)
     try:
-
+        # SolidWorks' Cosmetic Thread (drawn over the part, which it does not change)
         from . import cosmeticthread
         cosmeticthread.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Cosmetic Thread not added: %s\n" % error)
     try:
-
+        # SolidWorks' Spline Tools: Show Inflection Points and Show Minimum Radius
         from . import splinetools
         splinetools.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Spline Tools not added: %s\n" % error)
     try:
-
+        # SolidWorks' 3D Sketch (Insert > 3D Sketch, the Sketch and Weldments tabs)
         from . import sketch3d
         sketch3d.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: 3D Sketch not added: %s\n" % error)
     try:
-
+        # SolidWorks' drawing views: Standard 3 View, Model View, Projected View, Auxiliary View
         from . import drawings
         drawings.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: drawing views not added: %s\n" % error)
     try:
-
+        # SolidWorks' drawing sheets: Sheet Format/Size, Sheet Properties, Insert > Sheet, sheet tabs
         from . import drawsheet
         drawsheet.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: drawing sheets not added: %s\n" % error)
     try:
-
+        # SolidWorks' Section View and Detail View
         from . import drawviews
         drawviews.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: section and detail views not added: %s\n" % error)
     try:
-
+        # SolidWorks' drawing annotations: Center Mark, Centerline, Model Items, Hole Callout
         from . import drawannot
         drawannot.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: drawing annotations not added: %s\n" % error)
     try:
-
+        # SolidWorks' drawing tables: Bill of Materials, Hole Table, Revision Table, General Table
         from . import drawtables
         drawtables.register()
     except Exception as error:
@@ -964,229 +1102,229 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: section in drawing views not set: %s\n" % error)
     try:
-
+        # SolidWorks' Replace Face (the part grows or shrinks to meet a surface)
         from . import replaceface
         replaceface.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Replace Face not added: %s\n" % error)
     try:
-
+        # sketch dimension text as SolidWorks writes it: Σ before an equation-driven value, Ø (dimtext.py)
         from . import dimtext
         dimtext.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: sketch dimension text not set: %s\n" % error)
     try:
-
+        # SolidWorks' Untrim Surface (a trimmed surface back to its natural edges)
         from . import untrimsurface
         untrimsurface.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Untrim Surface not added: %s\n" % error)
     try:
-
+        # SolidWorks' Allow selection in wireframe and HLV modes: hidden edges light up and pick
         from . import hiddenpick
         hiddenpick.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: hidden edge picking not started: %s\n" % error)
     try:
-
+        # SolidWorks does not rebuild the features under the rollback bar
         from . import rollbackhold
         rollbackhold.start()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: rollback hold not started: %s\n" % error)
     try:
-
+        # SolidWorks' Fillet on surfaces (Constant Size on surface edges, Face Fillet between surfaces)
         from . import surfacefillet
         surfacefillet.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Surface Fillet not added: %s\n" % error)
     try:
-
+        # SolidWorks' Mid-Surface (halfway between facing faces of a thin solid)
         from . import midsurface
         midsurface.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Mid-Surface not added: %s\n" % error)
     try:
-
+        # SolidWorks' Align Grid/Origin (the sketch's origin and grid move, the sketch stays put)
         from . import aligngrid
         aligngrid.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Align Grid/Origin not added: %s\n" % error)
     try:
-
+        # SolidWorks' Heal Edges (short edges on imported faces merged)
         from . import healedges
         healedges.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Heal Edges not added: %s\n" % error)
     try:
-
+        # SolidWorks' Detach Segment on Drag (Tools > Sketch Settings)
         from . import detachdrag
         detachdrag.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Detach Segment on Drag not added: %s\n" % error)
     try:
-
+        # SolidWorks' Belt/Chain sketch entity
         from . import beltchain
         beltchain.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Belt/Chain not added: %s\n" % error)
     try:
-
+        # SolidWorks' Undercut Analysis (Evaluate)
         from . import undercut
         undercut.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Undercut Analysis not added: %s\n" % error)
     try:
-
+        # SolidWorks' Jog Line (Tools > Sketch Tools)
         from . import jogline
         jogline.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Jog Line not added: %s\n" % error)
     try:
-
+        # SolidWorks' Close Sketch to Model (Tools > Sketch Tools)
         from . import closetomodel
         closetomodel.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Close Sketch to Model not added: %s\n" % error)
     try:
-
+        # SolidWorks' Override Dims on Drag/Move (Tools > Sketch Settings)
         from . import overridedrag
         overridedrag.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Override Dims on Drag/Move not added: %s\n" % error)
     try:
-
+        # SolidWorks' No Solve Move (Tools > Sketch Settings)
         from . import nosolvemove
         nosolvemove.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: No Solve Move not added: %s\n" % error)
     try:
-
+        # SolidWorks' Thickness Analysis (Evaluate)
         from . import thickness
         thickness.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Thickness Analysis not added: %s\n" % error)
     try:
-
+        # SolidWorks' Parting Line Analysis (Evaluate)
         from . import partingline
         partingline.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Parting Line Analysis not added: %s\n" % error)
     try:
-
+        # SolidWorks' Compare Documents / Features / Geometry (Tools > Compare)
         from . import compare
         compare.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Compare not added: %s\n" % error)
     try:
-
+        # SolidWorks' Find/Modify (Tools)
         from . import findmodify
         findmodify.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Find/Modify not added: %s\n" % error)
     try:
-
+        # SolidWorks' Sketch Ink (Sketch tab)
         from . import sketchink
         sketchink.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Sketch Ink not added: %s\n" % error)
     try:
-
+        # SolidWorks' Turn Camera (View > Modify)
         from . import turncamera
         turncamera.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Turn Camera not added: %s\n" % error)
     try:
-
+        # SolidWorks' Design Study (Evaluate)
         from . import designstudy
         designstudy.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Design Study not added: %s\n" % error)
     try:
-
+        # SolidWorks' Add Camera and Camera View (View > Lights and Cameras)
         from . import cameras
         cameras.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Cameras not added: %s\n" % error)
     try:
-
+        # SolidWorks' Surface Curvature Combs (Evaluate)
         from . import curvaturecombs
         curvaturecombs.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Curvature Combs not added: %s\n" % error)
     try:
-
+        # SolidWorks' 3D Texture (Features)
         from . import texture3d
         texture3d.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: 3D Texture not added: %s\n" % error)
     try:
-
+        # SolidWorks' Grid System (Structure System)
         from . import gridsystem
         gridsystem.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Grid System not added: %s\n" % error)
     try:
-
+        # SolidWorks' Cartoon display (View > Display)
         from . import cartoon
         cartoon.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Cartoon not added: %s\n" % error)
     try:
-
+        # SolidWorks' View Settings toggles (Shadows In Shaded Mode, Perspective)
         from . import viewsettings
         viewsettings.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: View Settings not added: %s\n" % error)
     try:
-
+        # SolidWorks' Gusset (Features)
         from . import gusset
         gusset.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Gusset not added: %s\n" % error)
     try:
-
+        # SolidWorks' walk-throughs (View > Lights and Cameras)
         from . import walkthrough
         walkthrough.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Walk-through not added: %s\n" % error)
     try:
-
+        # SolidWorks' display states (View > Display)
         from . import displaystates
         displaystates.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Display States not added: %s\n" % error)
     try:
-
+        # SolidWorks' Model Break View (View > Display)
         from . import modelbreak
         modelbreak.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Model Break View not added: %s\n" % error)
     try:
-
+        # SolidWorks' Markup (Evaluate)
         from . import markup
         markup.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Markup not added: %s\n" % error)
     try:
-
+        # SolidWorks' feature tip on hovered model edges while sketching
         from . import edgetip
         edgetip.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: feature tip not added: %s\n" % error)
     try:
-
+        # SolidWorks' recently used values under PropertyManager number fields
         from . import recentvalues
         recentvalues.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: recent values list not added: %s\n" % error)
     try:
-
+        # SolidWorks' Feature Paint (Tools)
         from . import featurepaint
         featurepaint.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Feature Paint not added: %s\n" % error)
     try:
-
+        # Tools > Sketch Entities, Sketch Tools and Spline Tools (the tools in SolidWorks' order)
         from . import sketchtoolsmenu
         sketchtoolsmenu.register()
     except Exception as error:
@@ -1198,12 +1336,7 @@ def init():
         App.Console.PrintLog("FreeCAD: no menu entry (%s)\n" % error)
     if not params.GetBool("Enabled", True):
         return
-    try:
-        from . import optionsextras4      # Options > Colors > Icon color = Classic: FreeCAD's own icons
-        classic = optionsextras4.is_classic_icons()
-    except Exception:
-        classic = False
-    if not classic and icons.install_freecad_overrides():
+    if icons.install_freecad_overrides():
         App.Console.PrintLog("FreeCAD: icon overrides from %s\n" % icons.root())
     # Before the Start page can pick FreeCAD's dark theme for a new profile.
     try:
@@ -1213,7 +1346,14 @@ def init():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: settings not applied at start: %s\n" % error)
     mw = Gui.getMainWindow()
-    if params.GetBool("Frameless", True) and mw is not None and not mw.isVisible():
+    try:
+        from . import macwindow         # macOS: a translucent window for the glass panes, asked for before it shows
+        macwindow.prepare(mw)
+        from . import macmenus          # macOS: menus as AppKit draws them (their pop-ups made translucent first)
+        macmenus.install()
+    except Exception as _fw_err:
+        _fw_log("startup.py:glass", _fw_err)
+    if paths.frameless() and mw is not None and not mw.isVisible():
         mw.setWindowFlag(Qt.FramelessWindowHint, True)
     try:
         if params.GetBool("CoverStart", True) and mw is not None and not mw.isVisible():
@@ -1222,8 +1362,11 @@ def init():
         _show_window()          # coverfix-1127-v2: a cover that failed half way never leaves the window see-through
         _fw_log("startup.py:cover", _fw_err)
     try:
+        from . import docgen
         from .widgets import release_python_hooks
-        QtCore.QCoreApplication.instance().aboutToQuit.connect(release_python_hooks)
+        application = QtCore.QCoreApplication.instance()
+        application.aboutToQuit.connect(docgen.remove)
+        application.aboutToQuit.connect(release_python_hooks)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: quit hook not set: %s\n" % error)
     try:

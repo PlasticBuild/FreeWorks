@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' DraftXpert tab of the Draft PropertyManager (neutral plane drafts).
 
-
-
-
-
-
-
-
+- Add: Draft Angle, Neutral Plane and Faces to Draft as on Manual, then Apply: the draft is made
+  at once and the page stays open for the next faces (each Apply is its own Draft feature and
+  Undo step; the angle and neutral plane stay).
+- Change: pick drafted faces (Drafts to change), type an angle and Change, or Remove the drafts.
+  FreeCAD's Draft is one feature for all its faces, so Change and Remove act on the whole Draft
+  feature the picked face belongs to. Existing Drafts lists the part's drafts (Sort by angle).
+"""
 
 _FW_SEEN = set()
 
@@ -44,7 +44,7 @@ def boxes(panel):
     bar_box.layout().addWidget(bar)
     panel.dx_bar = bar
 
-
+    # Add: SolidWorks' Items to Draft (Draft angle, Neutral plane, Faces to draft, Apply). The
     # Manual page's own fields move in here while Add is the tab, so picks and values are shared
     items = filletpm._box("Items to Draft")
     panel.dx_rows = []
@@ -119,8 +119,8 @@ def _qcolor(rgb):
 
 
 class Scale(QtWidgets.QWidget):
-    ""
-
+    """SolidWorks' Draft Analysis colour scale: positive draft at the angle and over, faces that
+    need draft between, negative draft at minus the angle and under."""
 
     def __init__(self, panel, parent):
         super().__init__(parent)
@@ -289,7 +289,7 @@ def show(panel):
     Apply) or Change (drafts to change, existing drafts)."""
     m = mode(panel)
     params = filletpm.params()
-    params.SetInt("DraftTab", 0 if m == "manual" else 1)
+    params.SetInt("DraftTab", 0 if m == "manual" else 1)       # SolidWorks reopens on this tab
     if m != "manual":
         params.SetInt("DraftXpertTab", 0 if m == "add" else 1)
     for r in panel.type_radios:

@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Corner Trim (Insert > Sheet Metal > Corner Trim, Sheet Metal tab > Corners): reliefs and
+broken corners on the flat pattern. As in SolidWorks the command is greyed until the part is flattened, and
+Corner-Trim1 sits under Flat-Pattern1; it shapes the flat pattern only (the folded part is untouched).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+PropertyManager (SolidWorks 2024 help layout; to be checked on screen):
+- Relief Options (checkbox): corner edges, Collect all corners; Relief Type Circular / Square / Bend Waist;
+  Centered on bend lines; Radius or Side length (Bend Waist: width), or a ratio to thickness; Tangent to
+  bend (the relief's size is set so it reaches the edges of the bends: the corner's distance from the bend
+  lines); Add fillet corners (Square: its corners rounded by the fillet radius). Bend Waist cuts a slot along each of the two bend lines, as
+  wide as the size, from where they cross past the corner.
+- Break Corner Options (checkbox): corner edges, Collect all corners; Break type Chamfer / Fillet;
+  Distance or Radius; Internal corners only.
+Corner edges are the flat pattern's edges through the thickness. They are kept as points, so they hold
+when the flat pattern is computed again. Collect all corners takes the inside corners next to bends for
+reliefs, and every corner (or only the inside ones) for breaks.
+"""
 
 _FW_SEEN = set()
 

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Show Hidden Components, and Edit Component picked after the tool.
 
+Show Hidden Components: the shown components go away for the moment and the hidden ones come
+up. Click the ones to show: each goes from this view (it will be shown). Exit Show-Hidden (the
+button over the graphics area, the command again, or Esc) puts the assembly back with the picked
+components shown. An assembly with nothing hidden enters the mode too, showing nothing.
 
-
-
-
-
-
-
-
+Edit Component with nothing picked: the tool waits for a component (status bar prompt); the
+pick starts editing it. Esc or the command again cancels.
+"""
 
 _FW_SEEN = set()
 
@@ -76,7 +76,7 @@ class _Esc(QtCore.QObject):
 
 
 def _app_filter(name, types, flt, on=True):
-    ""
+    """FreeWorks' one application event filter (events.py) when it is there, else Qt's own."""
     try:
         from . import events
         if on:
