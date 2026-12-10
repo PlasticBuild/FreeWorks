@@ -1,6 +1,6 @@
 # Install, update, or remove
 
-Use stock FreeCAD **1.1.4**. This alpha was tested on Windows. macOS and Linux are untested.
+Use stock FreeCAD **26.3** for FreeWorks 0.5.0 (FreeCAD 1.1.4 for 0.4.1-alpha). Tested on Windows. macOS and Linux are untested.
 
 ## Addon Manager
 
@@ -19,6 +19,16 @@ Clone the repository into your user `Mod` folder as `FreeWorks`, for example
 ## Windows installer (optional)
 
 The **0.4.0-alpha** release includes an optional Windows installer. For **0.4.1-alpha**, use Addon Manager or the ZIP. The older installer asks your FreeCAD where its user `Mod` folder is, usually `%APPDATA%\FreeCAD\v1-1\Mod`, and installs the add-on there as `FreeWorks` for your Windows user only. You need no administrator rights. If a `FreeWorks` folder is already there, setup moves it aside as a backup and does not delete it. It needs FreeCAD 1.1 to be installed already, and it never installs, changes, or removes FreeCAD itself. To remove the add-on, use **FreeWorks add-on for FreeCAD** in Windows Settings > Apps.
+
+## Install script (Windows)
+
+The zip includes `install-freeworks.ps1`. Close FreeCAD, unzip the release, open PowerShell in the unzipped `FreeWorks` folder and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-freeworks.ps1
+```
+
+It asks your FreeCAD for its user folder and copies FreeWorks into that folder's `Mod` (for FreeCAD 26.3 usually `%APPDATA%\FreeCAD\v26-3\Mod`). It assumes no drive letter. To install somewhere else, set `FREEWORKS_DIR` first, to a `Mod` folder or to the `FreeWorks` folder itself, for example `$env:FREEWORKS_DIR = "$env:APPDATA\FreeCAD\v26-3\Mod"`, or pass `-Target <folder>`. Add `-DryRun` to see where it would install without changing anything. An existing `FreeWorks` folder is moved to `FreeWorks-backups` next to `Mod`, never deleted.
 
 ## Manual install
 
