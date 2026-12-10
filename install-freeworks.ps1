@@ -69,6 +69,20 @@ function Find-FreeCADCmd {
     $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432)
     if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA 'Programs') }
     $found = @()
+    # The program that opens .FCStd files (also finds FreeCAD installed outside Program Files, if it registered).
+    foreach ($key in 'HKCU:\Software\Classes\FreeCAD.Document\shell\open\command',
+                     'HKLM:\Software\Classes\FreeCAD.Document\shell\open\command') {
+        try {
+            $cmdLine = (Get-ItemProperty -LiteralPath $key -ErrorAction Stop).'(default)'
+            if ($cmdLine -match '^\s*"?([^"]+?\.exe)') {
+                $bin = [System.IO.Path]::GetDirectoryName($Matches[1])
+                foreach ($exe in 'FreeCADCmd.exe', 'freecadcmd.exe') {
+                    $p = [System.IO.Path]::Combine($bin, $exe)
+                    if (Test-Path -LiteralPath $p) { $found += Get-Item -LiteralPath $p; break }
+                }
+            }
+        } catch { }
+    }
     foreach ($root in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
         if (-not (Test-Path -LiteralPath $root)) { continue }
         foreach ($dir in Get-ChildItem -LiteralPath $root -Directory -Filter 'FreeCAD*' -ErrorAction SilentlyContinue) {
@@ -89,10 +103,13 @@ function Find-FreeCADCmd {
 
 function Get-FreeCADUserDir([string]$Exe) {
     try {
-        $out = & $Exe -c "import FreeCAD; print('FWUSERDIR=' + FreeCAD.getUserAppDataDir())" 2>$null
+        $out = & $Exe -c "import FreeCAD; print('FWUSERDIR=' + FreeCAD.getUserAppDataDir()); print('FWVERSION=' + '.'.join(FreeCAD.Version()[:2]))" 2>$null
+        $info = @{ Dir = $null; Version = [version]'0.0' }
         foreach ($line in @($out)) {
-            if ("$line" -match '^FWUSERDIR=(.+)$') { return $Matches[1].Trim() }
+            if ("$line" -match '^FWUSERDIR=(.+)$') { $info.Dir = $Matches[1].Trim() }
+            elseif ("$line" -match '^FWVERSION=(\d+)\.(\d+)') { $info.Version = [version]("{0}.{1}" -f $Matches[1], $Matches[2]) }
         }
+        if ($info.Dir) { return $info }
     } catch {
         Write-Step "could not ask FreeCAD for its user folder ($($_.Exception.Message))."
     }
@@ -113,6 +130,9 @@ function Get-DefaultUserDir {
     return (Join-Path $base 'v26-3')
 }
 
+# FreeWorks 0.5.x is made for FreeCAD 26.3.
+$MinFreeCAD = [version]'26.3'
+
 # --- source -------------------------------------------------------------------------------------------------------
 if ($Source) { $Source = Resolve-FullPath $Source }
 elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'InitGui.py')) { $Source = $PSScriptRoot }
@@ -128,7 +148,17 @@ if (-not $NoFreeCADQuery) {
     if (-not $exe) { $exe = Find-FreeCADCmd }
     if ($exe) {
         Write-Step "asking FreeCAD for its user folder ($exe)."
-        $freecadUserDir = Get-FreeCADUserDir $exe
+        $info = Get-FreeCADUserDir $exe
+        if ($info -and $info.Version -lt $MinFreeCAD) {
+            # Usually an older FreeCAD next to a newer portable one: never install into the old one's folder silently.
+            Write-Warning (("That is FreeCAD {0}; this FreeWorks needs FreeCAD {1} or newer, so its folder is not used. " +
+                "If FreeCAD {1} is installed somewhere else (for example a portable copy), run again with " +
+                "-FreeCADCmd ""<FreeCAD folder>\bin\FreeCADCmd.exe"".") -f $info.Version, $MinFreeCAD)
+            if ($FreeCADCmd) { throw "The FreeCAD given with -FreeCADCmd is $($info.Version); FreeCAD $MinFreeCAD or newer is needed." }
+        } elseif ($info) {
+            $freecadUserDir = $info.Dir
+            Write-Step "FreeCAD $($info.Version) reports its user folder as $freecadUserDir"
+        }
     } else {
         Write-Step 'FreeCADCmd was not found; using %APPDATA%\FreeCAD instead.'
     }
@@ -141,11 +171,14 @@ else { $chosen = Join-Path (Get-DefaultUserDir) 'Mod'; $why = 'default %APPDATA%
 
 # From here on only [System.IO.Path] is used on the target: PowerShell's Join-Path and Split-Path fail with
 # "Cannot find drive" when the path names a drive that does not exist, before any useful message can be shown.
-$chosen = (Resolve-FullPath $chosen).TrimEnd('\', '/')
+$chosen = Resolve-FullPath $chosen
+# Trim a trailing separator, but keep a bare drive root ("F:\") whole: "F:" alone means "current folder on F:".
+if ($chosen.Length -gt ([System.IO.Path]::GetPathRoot($chosen)).Length) { $chosen = $chosen.TrimEnd('\', '/') }
 if ([System.IO.Path]::GetFileName($chosen) -ieq 'FreeWorks') { $Dest = $chosen }
 else { $Dest = [System.IO.Path]::Combine($chosen, 'FreeWorks') }
 $ModDir = [System.IO.Path]::GetDirectoryName($Dest)
 $UserDir = [System.IO.Path]::GetDirectoryName($ModDir)
+if (-not $UserDir) { $UserDir = $ModDir }  # target directly under a drive root
 
 # A drive or share that does not exist gives a clear message, never a half-made folder.
 $root = [System.IO.Path]::GetPathRoot($Dest)
@@ -189,9 +222,16 @@ if ($backup) {
     Move-Item -LiteralPath $Dest -Destination $backup
 }
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-Get-ChildItem -LiteralPath $Source -Force | Where-Object { $_.Name -ne '.git' } | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination $Dest -Recurse -Force
+$items = @(Get-ChildItem -LiteralPath $Source -Force | Where-Object { $_.Name -ne '.git' })
+Write-Step "copying $($items.Count) items into $Dest (about 65,000 files; this can take a few minutes)..."
+$n = 0
+foreach ($item in $items) {
+    $n++
+    Write-Progress -Activity 'Installing FreeWorks' -Status $item.Name -PercentComplete ([int](100 * $n / $items.Count))
+    if ($item.PSIsContainer) { Write-Step "  copying $($item.Name)\ ($n of $($items.Count))" }
+    Copy-Item -LiteralPath $item.FullName -Destination $Dest -Recurse -Force
 }
+Write-Progress -Activity 'Installing FreeWorks' -Completed
 
 if (-not (Test-Path -LiteralPath ([System.IO.Path]::Combine($Dest, 'InitGui.py')))) {
     throw "Copy finished but $Dest\InitGui.py is missing. Please report this."
