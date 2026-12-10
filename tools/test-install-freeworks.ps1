@@ -74,6 +74,27 @@ try {
         Check ($msg -match 'does not exist on this computer') "missing drive ${free}: gives a clear error ($msg)"
     }
 
+    # 6b. Windows: a bare drive root keeps its backslash (F:\ -> F:\FreeWorks, never F:FreeWorks).
+    if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+        $sysRoot = [System.IO.Path]::GetPathRoot($scratch)
+        $env:FREEWORKS_DIR = $sysRoot
+        $out = Run-Installer @{ DryRun = $true }
+        Check ($out -match [regex]::Escape("target  ${sysRoot}FreeWorks ")) "drive root $sysRoot gives ${sysRoot}FreeWorks"
+
+        # 6c. FreeCAD query: a FreeCAD older than 26.3 is not used; 26.3 is.
+        $env:FREEWORKS_DIR = $null
+        $fakeDir = Join-Path $scratch 'fake-userdir'
+        $old = Join-Path $scratch 'old/FreeCADCmd.cmd'; $new = Join-Path $scratch 'new/FreeCADCmd.cmd'
+        New-Item -ItemType Directory -Force -Path (Split-Path $old), (Split-Path $new) | Out-Null
+        Set-Content -LiteralPath $old -Value "@echo FWUSERDIR=$fakeDir`r`n@echo FWVERSION=1.1" -Encoding ASCII
+        Set-Content -LiteralPath $new -Value "@echo FWUSERDIR=$fakeDir`r`n@echo FWVERSION=26.3" -Encoding ASCII
+        $msg = ''
+        try { & $installer -FreeCADCmd $old -DryRun *>&1 | Out-Null } catch { $msg = $_.Exception.Message }
+        Check ($msg -match 'FreeCAD 26.3 or newer is needed') "-FreeCADCmd pointing at FreeCAD 1.1 is refused ($msg)"
+        $out = & $installer -FreeCADCmd $new -DryRun *>&1 | Out-String
+        Check ($out -match [regex]::Escape((Join-Path $fakeDir 'Mod\FreeWorks'))) 'FreeCAD 26.3 user folder is used'
+    }
+
     # 7. No hard-coded drive letters in the installer.
     $hits = Select-String -LiteralPath $installerPath -Pattern '(?<![A-Za-z%])[A-Za-z]:[\\/]' |
         Where-Object { $_.Line -notmatch '^\s*#' -and $_.Line -notmatch 'APPDATA%' }
