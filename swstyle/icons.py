@@ -800,30 +800,6 @@ def apply_command_icons():
                 n += 1
         except Exception:
             continue
-    if _cmd_icons["logged"] < 3:
-        _cmd_icons["logged"] += 1
-        try:
-            import FreeCAD as App
-            from . import catalog
-            probe = "Sketcher_BSplineInsertKnot"
-            owners = []
-            for cmd in catalog.ALL:
-                if probe in cmd.natives:
-                    owners.append("%s icon=%s pack=%s fw=%s drawn=%s" % (
-                        cmd.key, cmd.icon, paints(family(cmd.icon)) if cmd.icon else "-",
-                        paints(family("FW_" + cmd.key)), paints(drawn(cmd.key))))
-            state = ("in pictures" if probe in pics else "NOT in pictures") + (", action missing" if probe in missing else
-                                                                              ", action found" if probe in pics else "")
-            App.Console.PrintMessage("FreeCAD icons: %d of %d command names got our picture (%d actions); %s %s; owners: %s; "
-                                     "action objects named so: %d\n" % (found, len(pics), n, probe, state,
-                                                                        " | ".join(owners) or "none in catalog",
-                                                                        len(by_name.get(probe, ()))))
-        except Exception as err:
-            try:
-                import FreeCAD as App
-                App.Console.PrintMessage("FreeCAD icons: diagnostics failed: %s\n" % err)
-            except Exception:
-                pass
     return n
 
 
@@ -1176,14 +1152,7 @@ def freeworks_icons():
 def _menu_pass():
     if _cmd_icons.get("classic"):
         return
-    n = _menu_icons_once()
-    if _cmd_icons["logged"] < 8:
-        _cmd_icons["logged"] += 1
-        try:
-            import FreeCAD as App
-            App.Console.PrintMessage("FreeCAD icons: menu entries changed: %d\n" % n)
-        except Exception:
-            pass
+    _menu_icons_once()
 
 
 def _schedule_command_icons():
