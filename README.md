@@ -4,11 +4,9 @@
 
 ## FreeWorks 0.5.1
 
-0.5.1 is 0.5.0 RC1 plus a Windows install script (`install-freeworks.ps1`) that finds your FreeCAD `Mod` folder by itself and does not need any particular drive letter. See the [installation guide](docs/INSTALL.md#install-script-windows).
+FreeWorks 0.5.1 includes a Windows install script (`install-freeworks.ps1`) that finds your FreeCAD `Mod` folder by itself and does not need any particular drive letter. See the [installation guide](docs/INSTALL.md#install-script-windows).
 
-### 0.5.0 Release Candidate 1
-
-FreeWorks 0.5.0 RC1 is out, made for [FreeCAD 26.3](https://www.freecad.org/downloads.php). **Please update to FreeCAD 26.3 first.** The main news is opening and saving SOLIDWORKS parts, assemblies and drawings without SOLIDWORKS installed. This is a test release: read the [release notes](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.5.1) and the [known limitations](KNOWN-LIMITATIONS-0.5.0-RC1.md) before you use it, and keep your original files. Release Candidate 2 aims at full SOLIDWORKS file compatibility.
+FreeWorks 0.5.1 is out, made for [FreeCAD 26.3](https://www.freecad.org/downloads.php). **Please update to FreeCAD 26.3 first.** The main news is opening and saving SOLIDWORKS parts, assemblies and drawings without SOLIDWORKS installed. This is a test release: read the [release notes](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.5.1) and the [known limitations](KNOWN-LIMITATIONS-0.5.0-RC1.md) before you use it, and keep your original files. Release Candidate 2 aims at full SOLIDWORKS file compatibility.
 
 If you need to stay on FreeCAD 1.1.4, keep using [FreeWorks 0.4.1-alpha](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.4.1-alpha).
 
@@ -20,7 +18,7 @@ FreeWorks is an independent add-on for FreeCAD. Install it into your existing Fr
 
 [**Download the latest release**](https://github.com/PlasticBuild/FreeWorks/releases/latest) · [Installation guide](docs/INSTALL.md) · [Report an issue](https://github.com/PlasticBuild/FreeWorks/issues)
 
-## What's new in 0.5.0 RC1
+## What's new in 0.5.1
 
 Open SOLIDWORKS parts (.SLDPRT), assemblies (.SLDASM) and drawings (.SLDDRW) without SOLIDWORKS, often with their feature tree, and save many edits back. Also new: translations into eight languages, a Switch to Stock FreeCAD option, FreeCAD 26.3 support and many fixes. [Release notes](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.5.1)
 
