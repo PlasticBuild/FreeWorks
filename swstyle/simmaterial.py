@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Apply Material in a Simulation study, the SolidWorks way: the Material dialog, and the study uses that material.
 
-
-
-
-
-
-
-
-
+SolidWorks' Simulation > Apply Material (and the study tree's part or body row > Apply/Edit Material...) opens the
+same Material dialog as the part's Edit Material; Apply gives the part the material and the study runs with it.
+FreeCAD's FEM Material button added a second, empty material beside the study's: the solver then stopped with
+"More than one material has an empty references list". Here Apply fills the study's one material (the elastic
+modulus, Poisson's ratio, density, yield strength and thermal values of the picked material) and the part gets it
+too. A new study starts with the part's material when the part has one. The library's common names get their
+elastic, strength and thermal values (LIBRARY) so each one runs any study type; a thermal study refuses a material
+with no thermal conductivity, as the solver would."""
 
 _FW_SEEN = set()
 
@@ -40,7 +40,7 @@ ALIASES = {"AISI 304": "AISI 304 Stainless", "6061 Alloy": "6061-T6 Aluminium", 
 
 
 # The library's common names (material.COMMON) carry only a density: typical published values of each, linear elastic
-
+# isotropic, so every material the dialog lists can run a static, frequency or thermal study as in SolidWorks.
 # name: (E MPa, Poisson, yield MPa or None, tensile MPa, expansion 1/K, conductivity W/(m.K), specific heat J/(kg.K))
 LIBRARY = {
     "Plain Carbon Steel": (210000, 0.28, 220.594, 399.826, 1.3e-5, 43, 440),
@@ -255,8 +255,8 @@ class _Cmd:
 
 
 def follow_part(doc, entry):
-    ""
-
+    """SolidWorks: a study's material follows the part's ("Use the part's material"), so a new part material goes to
+    every study of the part, which then shows out of date ("*") until it is run again."""
     try:
         from . import simtree
         for a in simtree.studies(doc):

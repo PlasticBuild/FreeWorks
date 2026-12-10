@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Routing's fittings library (the Design Library's routing folder), made in FreeCAD.
 
+Each fitting is a part with its connection points in place, built the first time it is asked for
+and kept in the Routing Library folder (User data/FreeWorks/Routing Library) for later uses:
 
+- Piping (ASME B36.10 schedule 40 sizes, NPS 1/2 to 4): 90 and 45 degree long radius elbows,
+  equal tee, concentric reducer, cap, slip-on flange, coupling.
+- Tubing (metric OD x wall): straight union, elbow union, tee union.
+- Electrical: connectors (2 to 12 pins: one Electrical connection point at the wire exit, with
+  its pins) and P-clips (a Clip point the cable passes through).
 
-
-
-
-
-
-
-
-
-
-
+Routing > Add Fitting (Insert Fitting PropertyManager): the type, the size; Attach to a free
+connection point puts the fitting there, its first port mated face to face onto it.
+"""
 import math
 import os
 
@@ -290,8 +290,8 @@ def insert_fitting(asm, family, kind, size, attach=None, folder=None):
 
 
 class FittingPanel(ar._Panel):
-    ""
-
+    """SolidWorks' Insert fitting (Add Fitting) PropertyManager: the library's type and size,
+    Attach to a connection point."""
 
     def __init__(self, asm, family="Piping"):
         self.asm, self.doc = asm, asm.Document

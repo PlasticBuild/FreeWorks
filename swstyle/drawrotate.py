@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: Rotate View (View > Modify > Rotate View), as SolidWorks' Rotate Drawing View dialog.
 
-
-
-
-
-
+- Drawing view angle (degrees, counterclockwise on the sheet), "Dependent views update to change in orientation"
+  (the views projected / cut / detailed from it turn with it) and "Rotate center marks with view" (off: the
+  view's center mark crosses stay square to the sheet). Apply turns the picked views; Close ends it. The dialog
+  stays open (modeless) and works on whatever view is picked when Apply is pressed, like SolidWorks.
+"""
 
 _FW_SEEN = set()
 

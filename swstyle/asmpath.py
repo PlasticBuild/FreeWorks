@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Path Mate, in Python: a vertex of a component held on a path (the picked edges
+of another component, in a chain).
 
+Path Constraint:
+  - Free: the vertex stays on the path where it is nearest; dragging it slides it along.
+  - Along Path Distance / Along Path Percent: held at that distance (or percentage of the path's
+    length) from the path's start; Flip Dimension measures from the other end.
+Pitch/Yaw Control: Free, or Follow Path: the component's X, Y or Z axis (Flip) along the path's
+tangent at the vertex.
+Roll Control (with Follow Path): Free, Up Vector: the component's X, Y or Z axis (Flip) turned
+towards the Up Vector pick (a flat face's normal or an edge's direction; the assembly's Z when
+none is picked), or Along Path: that axis kept on the path's normal (towards the inside of its
+bend; the up vector where the path is straight).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD has no path joint (and its solver crashes when a hidden Ball meets another mate on
+the same vertex), so after each solve (and each drag) the component is put back on the path:
+at its point (Distance, Percent) or where it is nearest (Free). The pitch/yaw and
+roll turn the component about the vertex after the solve."""
 
 _FW_SEEN = set()
 
@@ -41,7 +41,7 @@ UP_PROP = "FwPathUp"            # the Up Vector pick
 MODES = ("Free", "Along Path Distance", "Along Path Percent")
 PITCH = ("Free", "Follow Path")
 ROLL = ("Free", "Up Vector", "Along Path")
-LABELS = {"Along Path Distance": "Distance Along Path", "Along Path Percent": "Percent Along Path"}
+LABELS = {"Along Path Distance": "Distance Along Path", "Along Path Percent": "Percent Along Path"}   # SolidWorks' wording
 AXES = ("X", "Y", "Z")
 _AXIS = {"X": V(1, 0, 0), "Y": V(0, 1, 0), "Z": V(0, 0, 1)}
 
@@ -66,6 +66,25 @@ def _store(joint, v):
 def is_vertex(ref):
     s = ac.element(*ref)
     return s is not None and s.ShapeType == "Vertex"
+
+
+def is_point(ref):
+    """A pick that gives the mate its point: a vertex, or a circle or arc edge (its centre, as a sketch point
+    at a hole's centre does in a Path Mate read from a file)."""
+    s = ac.element(*ref)
+    if s is None:
+        return False
+    if s.ShapeType == "Vertex":
+        return True
+    return s.ShapeType == "Edge" and getattr(s.Curve, "TypeId", "") == "Part::GeomCircle"
+
+
+def point_of(ref):
+    """The point of a vertex pick, or the centre of a circle edge pick (global coordinates)."""
+    s = ac.element(*ref)
+    if s.ShapeType == "Vertex":
+        return V(s.Point)
+    return V(s.Curve.Center)
 
 
 def is_edge(ref):
@@ -197,8 +216,8 @@ def make(asm, vertex, edges, settings=None, joint=None, up=None):
     """Path Mate: vertex (comp, element) on the chain of edges (comp, element) of another
     component. Returns (mate, message)."""
     import UtilsAssembly
-    if not is_vertex(vertex) or not edges or not all(is_edge(e) for e in edges):
-        return None, "Pick a vertex of the component and the edges of the path."
+    if not is_point(vertex) or not edges or not all(is_edge(e) for e in edges):
+        return None, "Pick a vertex (or a circular edge, for its centre) of the component and the edges of the path."
     if any(e[0] is vertex[0] for e in edges) or len({e[0].Name for e in edges}) != 1:
         return None, "The path's edges must all be on one other component."
     v = dict(values(joint)) if joint is not None else values(None)
@@ -297,7 +316,7 @@ def _place(joint, fixed):
     path = chain(edges)
     if comp in fixed or not path:
         return False
-    p = V(ac.element(*vertex).Point)
+    p = point_of(vertex)
     held = target(path, v)
     q, t = held if held is not None else nearest(path, p)[:2]
     pl = App.Placement(comp.Placement)
@@ -337,7 +356,7 @@ def holds(joint, tol=1e-3):
         path = chain(edges)
         if not path:
             return False
-        p = V(ac.element(*vertex).Point)
+        p = point_of(vertex)
         held = target(path, v)
         if held is not None:
             q, t = held

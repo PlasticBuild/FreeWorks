@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""SolidWorks' Replace Mate Entities (a mate's right-click menu): the mate's entities listed;
+pick one, then pick its replacement in the graphics area. The mate keeps its type and value and
+is solved again on the new entity. Flip Mate Alignment turns it round. Cancel puts it back."""
 
 _FW_SEEN = set()
 
@@ -199,10 +199,10 @@ class ReplacePanel:
 
 
 class MatedEntitiesPanel:
-    ""
-
-
-
+    """SolidWorks' Mated Entities PM, after Replace Components: every mate of the replaced
+    components with the entity it uses on them (a mate that could not be put back shows the error
+    mark). Pick a row, then the replacement entity in the graphics area; the mate is solved on it.
+    Flip Mate Alignment turns the picked mate round. OK keeps the changes, Cancel puts them back."""
 
     def __init__(self, asm, comps, lost=()):
         from . import asmpm, whatswrong

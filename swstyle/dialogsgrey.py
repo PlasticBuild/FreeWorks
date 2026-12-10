@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""NO DEAD CONTROLS in the File and Tools dialogs (extapps91, Ati: greyed counts as dead even where SolidWorks greys).
 
-
-
-
-
-
-
+While one of these boxes is open, a button, edit box or drop-down that is greyed out is hidden, and comes back when it
+can be used again: the Back / Next / Finish of the Copy Settings wizard, the back and forward arrows of the Open and
+Save As boxes, the Execute / Delete / Edit / Rename / Duplicate / Toolbar buttons of FreeCAD's macro list, and the Stop
+and folder of its Record box. Left alone: the buttons of a box's own OK / Cancel row, scroll bars, the editor inside a
+spin box or drop-down, and anything marked with the Qt property "fw_keep_grey".
+"""
 
 _FW_SEEN = set()
 
@@ -52,7 +52,29 @@ def _skipped(w):
         QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox))
 
 
+def _alive(obj):
+    try:
+        import shiboken6
+        return shiboken6.isValid(obj)
+    except ImportError:
+        try:
+            import shiboken2
+            return shiboken2.isValid(obj)
+        except ImportError:
+            return True
+
+
 def sweep(dlg):
+    """dlggone-050: a dialog closed before its first sweep (a fast Esc, a native file box) is left alone, quietly."""
+    if not _alive(dlg):
+        return
+    try:
+        _sweep(dlg)
+    except RuntimeError as error:       # Internal C++ object ... already deleted, half way through
+        _fw_log("dialogsgrey.py:gone", error)
+
+
+def _sweep(dlg):
     hidden = dlg.property("fw_dg_hidden") or []
     for w in dlg.findChildren(QtWidgets.QWidget):
         if not isinstance(w, CONTROLS) or _skipped(w):

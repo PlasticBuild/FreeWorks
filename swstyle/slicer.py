@@ -125,7 +125,7 @@ class Preset:
         return "<Preset %s %s>" % (self.kind, self.name)
 
 
-_OWN = {}
+_OWN = {}      # key -> (folder stamp, FreeWorks' own program or None)
 
 
 class Slicer:
@@ -145,10 +145,10 @@ class Slicer:
 
     # ------------------------------------------------------------------ where things are
     def exe(self):
-        ""
-
-
-
+        """The slicer's program, or None. FreeWorks' own copy (Mod/SolidWorksStyle/Slicer <key>Exe, else the newest
+        unpacked under slicer-apps/<key>), else SWSTYLE_<KEY>_EXE (checks). handoff108: a copy installed on this
+        computer is never started, not even to read its version: each slicer is the add-on's own optional download
+        (Slicer Updates), and with none the tab offers that download. SWSTYLE_NO_SLICER=1 finds nothing."""
         if os.environ.get("SWSTYLE_NO_SLICER") == "1":
             return None
         found = [p for p in (self.own_exe(), self.env_exe()) if p is not None]
@@ -162,8 +162,8 @@ class Slicer:
         return Path(env) if env else None
 
     def own_exe(self):
-        ""
-
+        """FreeWorks' own copy of the program: the one the add-on was pointed at (Slicer Updates), else the newest
+        under slicer-apps/<key>. None when it has none."""
         saved = params().GetString(self.key + "Exe", "")
         if saved and Path(saved).is_file():
             return Path(saved)
@@ -210,7 +210,7 @@ class Slicer:
         return found
 
     def exe_source(self):
-        ""
+        """"freeworks" (its own copy), "env" (test setting), "installed" (the copy on this computer) or None."""
         exe = self.exe()
         if exe is None:
             return None
@@ -222,7 +222,7 @@ class Slicer:
         return "installed"
 
     def fallback_note(self):
-        ""
+        """The sentence to show when the copy installed on this computer is used for want of FreeWorks' own."""
         if self.exe_source() != "installed":
             return ""
         return ("FreeCAD has no copy of %s of its own yet, so the one installed on this computer is used. "
@@ -770,7 +770,7 @@ SLICERS = {
     "bambu": Slicer("bambu", "Bambu Studio", ("bambu-studio", "BambuStudio"), ("Bambu Studio", "BambuStudio"),
                     "BambuStudio", ("BambuStudio_192px_transparent.png", "BambuStudio_128px.png", "BambuStudio.png")),
     # PrusaSlicer: opened in its own tab (Slicer (full)) and kept up to date by Slicer Updates; Quick Slice is Orca's and
-
+    # Bambu's only. FreeWorks does not ship it: it is downloaded from Slicer Updates.
     "prusa": Slicer("prusa", "PrusaSlicer", ("prusa-slicer", "PrusaSlicer"), ("PrusaSlicer", "Prusa3D\\PrusaSlicer"),
                     "PrusaSlicer", ()),
 }
@@ -797,10 +797,10 @@ _ENGINE = {}
 
 
 def engine_dirs(key="orca"):
-    ""
-
-
-
+    """Where the slicer's engine may be: Mod/SolidWorksStyle/Slicer <key>EngineDir,
+    SWSTYLE_<KEY>_ENGINE, then the add-on's own data folder
+    (<user data>/SolidWorksStyle/<slicer-engine folder>/python). Never a folder outside the add-on's own: an old
+    work folder of the add-on's development is not looked at."""
     out = []
     for item in (params().GetString(key + "EngineDir", "") or
                  (params().GetString("OrcaEngineDir", "") if key == "orca" else ""),
@@ -812,8 +812,8 @@ def engine_dirs(key="orca"):
 
 
 def engine(key="orca"):
-    ""
-
+    """The slicer's engine module, or None (not built, built for another Python, or switched off
+    with Mod/SolidWorksStyle/Slicer UseEngine = False). Loaded once."""
     if key not in ENGINES or not params().GetBool("UseEngine", True):
         return None
     if os.environ.get("SWSTYLE_NO_SLICER") == "1":

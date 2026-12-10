@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Macro toolbar and macro buttons.
 
+SolidWorks' Macro toolbar has Run Macro, Record Macro, Stop, New and Edit, and Tools > Customize >
+Commands > Macro has "New Macro Button": a macro file you pick, with a name, a tooltip, a prompt
+(the status-bar text) and an icon, that you then drop on any toolbar. Here:
 
+- catalog keys MacroRun, MacroRecord, MacroStop, MacroNew and MacroEdit (see catalog.py) fill the
+  Macro toolbar (swtoolbars.TOOLBARS);
+- "New Macro Button..." (key MacroNewButton, category Macro of the Commands tab) opens a box for the
+  macro file, name, tooltip, prompt and icon, makes the button and adds it to the toolbar chosen in
+  the Commands tab;
+- every macro button is a catalog command (key MacroBtn_<id>) backed by a real FreeCAD command
+  (SWStyle_MacroButton_<id>) that runs the file; the list lives in the add-on's parameter group
+  Customize/MacroButtons (JSON), so it follows Save/Restore Settings and is read at start-up;
+- right-click a macro button in the Commands tab: Edit... or Delete.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+load() is called when customizedlg is imported, before any toolbar is built.
+"""
 
 _FW_SEEN = set()
 
@@ -237,7 +237,7 @@ def remove(rid):
 
 # ---------------------------------------------------------------------------- the box
 class MacroButtonDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Customize Macro Button box: macro file, button name, tooltip, prompt and icon."""
 
     def __init__(self, record=None, parent=None):
         super().__init__(parent or Gui.getMainWindow())

@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-""
+"""SolidWorks' Tools > Reorganize Components...: components move between the top assembly and its
+subassemblies, where they are in space. A component going into a subassembly is added to the
+subassembly's file (saved) and leaves the top; one coming up out of a subassembly is taken out of
+the subassembly's file and added to the top. Mates among the moved components go with them; a
+mate that would join the two levels is removed (FreeCAD's joints join components of one assembly),
+and the result says how many.
 
-
-
-
-
-
-
-
+Also Tools > Component Selection > Advanced Select... (SolidWorks' Advanced Component Selection):
+rows of Property / Condition / Value joined by And / Or; Apply selects the components that match."""
 
 _FW_SEEN = set()
 
@@ -87,9 +87,9 @@ def _remake(asm, j, mapping):
 
 
 def _part_of(comp):
-    ""
-
-
+    """(the part a component stands for, its configuration or None). An instance shown in its
+    own configuration links a copy kept in its assembly's file: the move takes the part itself
+    and shows the same configuration there (SolidWorks keeps the referenced configuration)."""
     if comp.TypeId != "App::Link":
         return comp, None
     try:
@@ -311,9 +311,9 @@ class ReorganizeBox(QtWidgets.QDialog):
 
 
 class ReorganizePanel:
-    ""
-
-
+    """SolidWorks 2025's Reorganize Components PropertyManager (it was a dialog over the graphics
+    area): Components to Move (picked in the FeatureManager or the graphics area, or in the list),
+    Target Assembly, and OK to move them. The dialog's logic (ReorganizeBox) does the work."""
 
     def __init__(self, asm):
         from . import asmpm

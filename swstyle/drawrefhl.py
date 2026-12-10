@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""FreeWorks drawings: SolidWorks 2024's highlight of referenced elements. A dimension picked on a sheet shows the
+model edges and points it measures in the selection colour, until it is no longer picked.
+Document Properties > Detailing > "Highlight associated elements on reference dimension selection" (on by default)
+turns it off. Drawn as overlay items on the sheet's scene (TechDraw's own edges are not touched)."""
 
 _FW_SEEN = set()
 
@@ -21,7 +21,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-COLOUR = QtGui.QColor(255, 140, 0)
+COLOUR = QtGui.QColor(255, 140, 0)        # SolidWorks' pick highlight (as Smart Dimension's picks)
 ITEMS = []                                # the overlay items drawn now
 SHOWN = []                                # (dimension name, sub-element) highlighted now (checks)
 _OBS = []

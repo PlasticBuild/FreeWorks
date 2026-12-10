@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The last group of SolidWorks' Evaluate tab (its Xpress wizards and checks), as rough matches without
+the brand names:
 
-
-
-
-
-
-
-
-
-
-
-
+- SimulationXpress Analysis Wizard: opens SimulationXpress (simxpress.py), a linear static study in
+  steps on FreeCAD FEM (Gmsh + CalculiX); simulate() below is the one-call form used by checks;
+- Manufacturability Check: drill depth / diameter, flat-bottom and small holes, sharp inside corners,
+  thin walls, deep pockets;
+- Sustainability: carbon, energy and water of the material and its making, from the part's mass;
+- Costing: material from the stock block plus machining by removed volume, per part and per batch;
+- Part Reviewer: steps through the tree, one feature at a time, with its comment;
+- Previous Release Check: which objects stock FreeCAD (without FreeWorks) could not rebuild;
+- On Demand Manufacturing: a STEP, an STL and the part file packed for a quote.
+"""
 
 _FW_SEEN = set()
 
@@ -121,7 +121,7 @@ def _is_hole(face):
 
 
 def manufacturability(shape, min_hole=1.5, max_ratio=5.0, min_wall=1.0, check_corners=True):
-    ""
+    """[(rule, passed, detail)] in the order SolidWorks' check lists them."""
     out = []
     holes = [(i, f) for i, f in enumerate(shape.Faces) if _is_hole(f)]
     ratios = []
@@ -198,7 +198,7 @@ TREE_ROWS = ("Folder", "SolidBodiesFolder", "SurfaceBodiesFolder", "MaterialRow"
 
 
 def release_check(doc):
-    ""
+    """[(object, reason)] that stock FreeCAD, without FreeWorks, cannot rebuild (it keeps their last shape)."""
     out = []
     for o in doc.Objects:
         proxy = getattr(o, "Proxy", None)
@@ -547,7 +547,7 @@ KEYS = (("EV_Simulation", "SimulationXpress Analysis Wizard", "SWStyle_Simulatio
         ("EV_ReleaseCheck", "Previous Release Check", "SWStyle_PreviousReleaseCheck", "Previous Release\nCheck", "TOOLS_PREVIOUS_RELEASE_CHECK"),
         ("EV_OnDemand", "On Demand Manufacturing", "SWStyle_OnDemandManufacturing", "On Demand\nManufacturing", "EV_ON_DEMAND"),)
 
-
+# SolidWorks' Evaluate GB3 (its stored CommandManager, 2024): nine small text buttons in its order, in stacks of three.
 # The one layout: cmtabs.all_tabs puts it at the end of the Evaluate tab.
 GROUP = (("stack", (("EV_Simulation", None), ("FloXpress", None), ("EV_DFM", None))),
          ("stack", (("DriveWorksXpress", None), ("EV_OnDemand", None), ("EV_Sustainability", None))),

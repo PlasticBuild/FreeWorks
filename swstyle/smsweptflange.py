@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Swept Flange (Sheet Metal tab).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Sweeps an open profile along a path into sheet metal, as in SolidWorks:
+- Message: "1. Select an open sketch for the profile  2. Select a sketch or a series of edges of an existing
+  sheetmetal body as the path."
+- Sheet Metal Parameters From Material: Use material sheet metal parameters (not in FreeCAD yet, greyed).
+- Profile and Path: the profile (an open sketch, blue) and the path (a sketch, or edges of the sheet metal
+  part, pink); Flatten along path, and Material inside (only with Flatten along path).
+- Cylindrical/Conical Bodies: an edge (purple) that stays fixed when the part is flattened.
+- Sheet Metal Gauges: Use gauge table (greyed).
+- On a part with no sheet metal yet it starts the part, with the Sheet Metal Parameters (thickness, Reverse
+  direction, bend radius), Bend Allowance (K-Factor) and Auto Relief (Rectangular, relief ratio 0.5); on a
+  sheet metal part it takes the part's values and is added to it, along the edges picked.
+Flatten along path develops the flange as one strip: the profile's length at the neutral fibre across, the
+path's length along (measured on the path, or on the material's inside with Material inside), with a bend
+line for each bend of the profile. (Our reading of the two options; SolidWorks' help text is not copied.)
+Sharp corners in the profile are rounded to the bend radius on their inside, as a press brake bends them.
+"""
 
 _FW_SEEN = set()
 
@@ -243,7 +243,7 @@ def strip(widths, length, thickness):
     lines, x = [], 0.0
     for w, bend in widths:
         if bend:
-
+            # a bend line on the middle of the bend region, as SolidWorks draws it
             mid = x + w / 2
             lines.append(Part.makeLine(V(mid, 0, thickness), V(mid, length, thickness)))
         x += w
@@ -831,7 +831,7 @@ def _body():
         body = Gui.ActiveDocument.ActiveView.getActiveObject("pdbody")
         if body is None:
             from . import smflatten as _sf
-            body = _sf._body()
+            body = _sf._body()  # no active body: the part's sheet metal body, as the other sheet metal tools (SolidWorks has one part)
     except Exception as _fw_err:
         _fw_log("smsweptflange.py:836", _fw_err)
         return None

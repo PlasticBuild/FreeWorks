@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""Extend Entities on stock FreeCAD, as SolidWorks does it: move the pointer over a line or an arc and
+the extension to the nearest entity it meets shows from the end nearest the pointer; a click makes
+it, and the new end goes On edge of (or Coincident to the end of) the entity it reaches. The tool
+stays for the next one until Esc or Select. FreeCAD's own Extend wants a second pick or a drag."""
 
 _FW_SEEN = set()
 
@@ -51,6 +51,27 @@ def drop_middle(sketch, geo):
 
 def _shift(i, gone):
     return i - sum(1 for h in gone if h < i) if i is not None and i >= 0 else i
+
+
+def _endpoint_attachments(sketch, geo, pos):
+    for index, constraint in enumerate(sketch.Constraints):
+        if (constraint.Type in ("Coincident", "PointOnObject", "Tangent")
+                and constraint.IsActive and constraint.Driving
+                and (geo, pos) in ((constraint.First, constraint.FirstPos),
+                                   (constraint.Second, constraint.SecondPos))):
+            yield index, constraint
+
+
+def _can_keep_attachment(sketch, constraint, point):
+    if constraint.Type != "PointOnObject":
+        return False
+    if constraint.Second < 0:
+        return True  # The solver can validate a fixed sketch axis or external curve.
+    target = sketch.Geometry[constraint.Second]
+    if target.TypeId == "Part::GeomLineSegment":
+        direction = target.EndPoint - target.StartPoint
+        return T.V(point).distanceToLine(target.StartPoint, direction) <= EPS
+    return T.near_curve(target, point, EPS)
 
 
 def _others(sketch, geo):
@@ -122,8 +143,8 @@ def _preview_points(sketch, geo, ext):
 
 
 def _end_under(sketch):
-    ""
-
+    """fix278: the line or arc whose free end is under the pointer (FreeCAD preselects the end
+    point there, not the curve). SolidWorks extends a line clicked right at its end (Exercise 13)."""
     from .toolbase import preselected_subs
     subs = preselected_subs(sketch)
     sub = subs[0] if subs else ""
@@ -160,6 +181,7 @@ class ExtendTool(SketchTool):
         super().reset()
         self.hover = None
         self.ext = None
+        self._attachments = {}
         self.last = None        # (geo, target, point) of the last extension, for tests
 
     def _filter(self, obj, event):
@@ -192,34 +214,85 @@ class ExtendTool(SketchTool):
             return
         geo, (pos, inc, q, target, _) = self.hover, self.ext
         sk = self.sketch
+        key = sk.Geometry[geo].Tag, pos
 
         def body():
+            stationary = sk.getPoint(geo, 3 - pos)
+            if replace is not None:
+                sk.delConstraint(replace)
             gone = drop_middle(sk, geo)
             g, tgt = _shift(geo, gone), _shift(target, gone)
-            sk.extend(g, inc, pos)
             tg = sk.Geometry[tgt] if tgt >= 0 else None
             at_end = None
             if tg is not None and hasattr(tg, "StartPoint"):
                 for tp, v in ((1, tg.StartPoint), (2, tg.EndPoint)):
                     if math.hypot(v.x - q[0], v.y - q[1]) < 1e-6:
                         at_end = tp
+            sk.extend(g, inc, pos)
             if at_end is not None:
-                sk.addConstraint(Sketcher.Constraint("Coincident", g, pos, tgt, at_end))
+                constraint = Sketcher.Constraint("Coincident", g, pos, tgt, at_end)
             else:
-                sk.addConstraint(Sketcher.Constraint("PointOnObject", g, pos, tgt))
-            sk.solve()
+                constraint = Sketcher.Constraint("PointOnObject", g, pos, tgt)
+            added = sk.addConstraint(constraint)
+            if (sk.solve() != 0 or (sk.getPoint(g, pos) - T.V(q)).Length > 1e-6
+                    or (sk.getPoint(g, 3 - pos) - stationary).Length > 1e-6):
+                raise ValueError("Existing sketch relations prevent extending this endpoint.")
+            return sk.Constraints[added].Content
 
+        Gui.Selection.clearPreselection()
+        self.last = None
         try:
-            Gui.Selection.rmPreselect()
-        except Exception as _fw_err:
-            _fw_log("fwsketch/extend.py:169", _fw_err)
-        try:
-            self.transaction("Extend edge", body)
+            # Only replace the contact made by this tool. Keeping both contacts would
+            # let the solver pull the old boundary onto the new boundary.
+            previous = self._attachments.get(key)
+            replace = None
+            for index, constraint in _endpoint_attachments(sk, geo, pos):
+                if replace is None and constraint.Content == previous:
+                    replace = index
+                elif not _can_keep_attachment(sk, constraint, q):
+                    raise ValueError("Existing sketch relations prevent extending this endpoint.")
+            self._attachments[key] = self.transaction("Extend edge", body)
             self.last = (geo, target, q)
         except Exception as e:
             App.Console.PrintError("FreeCAD Extend: %s\n" % e)
         self.hover = self.ext = None
         self.preview([])
+
+
+def extend_end(sketch, geo, pointer):
+    """Extend line or arc geo at its end nearest pointer to the next entity it meets, held there with
+    a Coincident or Point On relation (Power trim with Shift, as SOLIDWORKS "Extending with Power
+    Trim"). Runs inside the caller's undo step. Returns (target geo, point reached) or None when the
+    end meets nothing; raises ValueError when the sketch's relations keep the end where it is."""
+    sk = sketch
+    if not (0 <= geo < sk.GeometryCount) or sk.Geometry[geo].TypeId not in ("Part::GeomLineSegment",
+                                                                            "Part::GeomArcOfCircle"):
+        return None
+    ext = extension(sk, geo, pointer)
+    if ext is None:
+        return None
+    pos, inc, q, target, _ = ext
+    for _index, constraint in _endpoint_attachments(sk, geo, pos):
+        if not _can_keep_attachment(sk, constraint, q):
+            raise ValueError("Existing sketch relations prevent extending this endpoint.")
+    stationary = sk.getPoint(geo, 3 - pos)
+    gone = drop_middle(sk, geo)
+    g, tgt = _shift(geo, gone), _shift(target, gone)
+    tg = sk.Geometry[tgt] if tgt >= 0 else None
+    at_end = None
+    if tg is not None and hasattr(tg, "StartPoint"):
+        for tp, v in ((1, tg.StartPoint), (2, tg.EndPoint)):
+            if math.hypot(v.x - q[0], v.y - q[1]) < 1e-6:
+                at_end = tp
+    sk.extend(g, inc, pos)
+    if at_end is not None:
+        sk.addConstraint(Sketcher.Constraint("Coincident", g, pos, tgt, at_end))
+    else:
+        sk.addConstraint(Sketcher.Constraint("PointOnObject", g, pos, tgt))
+    if (sk.solve() != 0 or (sk.getPoint(g, pos) - T.V(q)).Length > 1e-6
+            or (sk.getPoint(g, 3 - pos) - stationary).Length > 1e-6):
+        raise ValueError("Existing sketch relations prevent extending this endpoint.")
+    return tgt, q
 
 
 def start_extend():

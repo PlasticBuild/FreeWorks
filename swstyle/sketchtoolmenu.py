@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menus inside a 2D sketch (the menus themselves are in rcmenus.py).
 
+FreeWorks' own sketch tools (fwsketch) take the right-click themselves and ask
+rcmenus.tool_menu for SolidWorks' tool menu. This filter on the 3D view covers the rest of
+the sketch: no tool running (the menu for the entity, dimension or relation under the
+pointer, which the right-click picks first, or for empty space) and FreeCAD's own sketch
+tools, if one runs.
 
-
-
-
-
-
-
-
-
-
-
+The press is kept from FreeCAD and the menu shows on the release; a right-drag still starts a
+mouse gesture (gestures.py holds the press back and replays it when the button comes up
+without a drag; the replay is what opens the menu). FreeCAD's own sketch menu stays shut.
+Mod/FreeWorks SketchToolMenu false gives FreeCAD's right-click back.
+"""
 
 _FW_SEEN = set()
 
@@ -42,7 +42,7 @@ def enabled():
 
 
 def fw_tool():
-    ""
+    """The running FreeWorks sketch tool (fwsketch), else None."""
     for name in ("swstyle.fwsketch.toolbase", "fwsketch.toolbase"):
         try:
             module = __import__(name, fromlist=["active"])

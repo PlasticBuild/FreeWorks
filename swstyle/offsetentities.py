@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Offset Entities PropertyManager.
 
+Pick sketch entities, type the distance; the offset appears at once and
+follows every change, the check keeps it (one Undo), the cross takes it back.
 
+Parameters, as in SolidWorks:
+- the distance, Reverse (the other side), Select chain (one pick takes every
+  entity joined end to end), Bi-directional (both sides) and Cap ends (with
+  Bi-directional on an open chain: arcs or lines close the ends);
+- Add dimensions: the offset is tied to its base and one dimension drives it;
+- Construction geometry: the base and/or the offset become construction.
 
+Corners join as SolidWorks joins them: tangent joints stay tangent, sharp
+corners are extended or trimmed to meet. A closed chain offsets outwards
+unless Reverse is checked.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The offset is tied to its base (SolidWorks' Offset relation): an offset line
+is Parallel to its base line, an offset arc or circle shares its centre. With
+Add dimensions each offset entity also keeps its distance: the first distance
+is the dimension shown, the others are hidden and follow it by an expression,
+and a short construction line holds each open end square to its base end.
+"""
 
 _FW_SEEN = set()
 
@@ -39,7 +39,7 @@ import math
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from . import unitbox
+from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 
@@ -85,12 +85,12 @@ def _geo(sketch, g):
     return sketch.Geometry[g] if g >= 0 else sketch.ExternalGeo[-g - 1]
 
 
-RELATION_PREFIX = "FWOffset_"
+RELATION_PREFIX = "FWOffset_"   # the relation that holds an offset entity: one SolidWorks Offset Entities row
 
 
 def _name_relation(sketch, index):
-    ""
-
+    """Names the relation holding an offset entity, so that Existing Relations shows it as
+    SolidWorks' "Offset Entities" (relationspm)."""
     if index is None:
         return
     names = {c.Name for c in sketch.Constraints}
@@ -359,10 +359,10 @@ def _tie_dimensions(sketch, distances):
 
 
 class FollowerWatch:
-    ""
-
-
-
+    """Deleting the shown Offset dimension left its hidden followers bound to a name that is gone:
+    the sketch could not recompute ("No attribute named 'Offset'", Invalid). SolidWorks: the offset
+    entities just lose the distance (under defined). Here the dangling bindings go, and the hidden
+    followers made for that dimension go with them, in the same step (fix154). App observer only."""
 
     def __init__(self):
         self.busy = False
@@ -475,13 +475,13 @@ def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=
                 cons.append(C("Tangent" if parts[k][3] else "Coincident", a[0], a[1], b[0], b[1]))
             if cons:
                 sketch.addConstraint(cons)
-
+            # SolidWorks' Offset relation: parallel lines, shared centres
             for (p, base, _r, _t), g in zip(parts, ids):
                 if _kind(p) == "line":
                     held = dimtools.attempt(sketch, C("Parallel", g, base))
                 else:
                     held = dimtools.attempt(sketch, C("Coincident", g, 3, base, 3))
-                if base < 0:
+                if base < 0:        # offset from a model edge: SolidWorks' one Offset Entities relation
                     _name_relation(sketch, held)
             if not dimensions or (arc_caps and side_index == 1):
                 continue
@@ -545,7 +545,7 @@ def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=
                 new.append(g)
                 for k_end, c in enumerate(ends):
                     if cap != "Lines" and k_end == 1:
-
+                        # the second side meets the cap tangent, as SolidWorks' capped offset
                         if dimtools.attempt(sketch, C("Tangent", *c)) is not None:
                             continue
                     dimtools.attempt(sketch, C("Coincident", *c))
@@ -567,7 +567,7 @@ class OffsetPage(sketchtoolpm.ToolPage):
     def build(self):
         p = _params()
         self.entities = []
-        self.model_picks = []
+        self.model_picks = []       # model edges and faces, (object, element): SolidWorks offsets those too
         self.made = []
         self._filling = True
         g = self.group("Parameters")
@@ -602,7 +602,7 @@ class OffsetPage(sketchtoolpm.ToolPage):
             b.setChecked(name == chosen)
             self.cap_kind.addButton(b, i)
             row = QtWidgets.QHBoxLayout()
-            row.setContentsMargins(20, 0, 0, 0)
+            row.setContentsMargins(20, 0, 0, 0)     # under Cap ends, as in SolidWorks
             row.addWidget(b)
             row.addStretch(1)
             g.content.addLayout(row)
@@ -642,7 +642,7 @@ class OffsetPage(sketchtoolpm.ToolPage):
         return None
 
     def picked_model(self, obj, sub):
-        ""
+        """A model edge or face: offset from it, as SolidWorks (the face: its loops)."""
         if not sub.startswith(("Edge", "Face")):
             return
         if (obj, sub) in self.model_picks:
@@ -702,7 +702,7 @@ class OffsetPage(sketchtoolpm.ToolPage):
         if _kind(self.sketch.Geometry[item.geo]) is None:
             return
         if item.geo in self.entities:
-            self.entities.remove(item.geo)
+            self.entities.remove(item.geo)      # a second pick takes it out, as in SolidWorks
         else:
             self.entities.append(item.geo)
         self.changed()

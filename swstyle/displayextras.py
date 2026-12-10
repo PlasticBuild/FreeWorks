@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' View > Display extras that FreeCAD lacks.
 
+Tangent Edges Visible / Tangent Edges as Phantom / Tangent Edges Removed (View > Display, also
+Options > Display "Part/Assembly tangent edge display"): an edge where two faces meet smoothly
+(a fillet's boundary) is drawn as usual, as a thin dashed grey line, or not at
+all. FreeCAD draws a shape's edges as one line set with one run of points per edge, in the order
+of Shape.Edges; a hidden edge keeps its run, shrunk to one point, so Edge7 stays Edge7 for
+picking. The setting is kept (param TangentEdges) and put back after every recompute.
 
+Rotate About Scene Floor (View > Modify): the view turns about the vertical axis of the screen
+like a turntable (FreeCAD's Turntable orbit style); off gives back the orbit style there was.
 
-
-
-
-
-
-
-
-
-
-
-
+Isolate (right-click a body): only the picked bodies stay on screen until Exit Isolate on the
+small Isolate bar at the top left of the view puts back what was shown.
+"""
 
 _FW_SEEN = set()
 
@@ -52,8 +52,8 @@ TURNTABLE = 0
 
 
 def seams_hidden():
-    ""
-
+    """SolidWorks draws no seam edges (the line where a full cylinder, cone or sphere closes on
+    itself): Mod/FreeWorks ShowSeamEdges true brings FreeCAD's back."""
     return not paths.params().GetBool("ShowSeamEdges", False)
 
 
@@ -445,7 +445,7 @@ class _TangentCmd:
         set_tangent_mode(self.mode)
 
     def IsActive(self):
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None      # greyed with no document, as SolidWorks
 
 
 # ---------------------------------------------------------------- Rotate About Scene Floor
@@ -473,7 +473,7 @@ class _SceneFloorCmd:
         set_scene_floor(not scene_floor())
 
     def IsActive(self):
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None      # greyed with no document, as SolidWorks
 
 
 # ---------------------------------------------------------------- Isolate

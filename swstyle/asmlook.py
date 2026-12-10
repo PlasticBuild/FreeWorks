@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""The assembly PropertyManagers keep the pane at its width (SolidWorks 2024: 300 px), as the
+part ones do. A long check box or option wraps onto a second line (SolidWorks wraps them too; the
+whole text stays as its tooltip), a long note wraps, and a drop-down no longer asks for the width
+of its longest entry. Runs after pmlayout lays out a page, only for an assembly's own pages."""
 import FreeCAD as App
 from PySide import QtCore, QtWidgets
 
@@ -24,7 +24,7 @@ def _assembly_open():
 
 
 def _k():
-    ""
+    """FreeWorks' UI scale (1.5 on a 150 % screen Qt does not scale): the pane is scaled(300) there."""
     try:
         from . import style
         return max(1.0, float(style.ui_scale()))
@@ -87,7 +87,7 @@ def fit(view, room=None):
             w.setMinimumWidth(int(120 * k))     # Qt keeps the old minimum hint: the layout reads this instead
     for w in view.findChildren(QtWidgets.QAbstractSpinBox):
         if w.minimumWidth() == 0 and w.minimumSizeHint().width() > int(160 * k):
-            w.setMinimumWidth(int(100 * k))
+            w.setMinimumWidth(int(100 * k))      # a huge range asks for room for every digit: SolidWorks' fields are narrow
     for form in view.findChildren(QtWidgets.QFormLayout):
         if form.rowWrapPolicy() != QtWidgets.QFormLayout.DontWrapRows:
             continue
@@ -172,8 +172,8 @@ def install():
 
 
 def type_buttons(combo, layout, names=None):
-    ""
-
+    """SolidWorks' picture buttons for a type choice (Motor Type, Spring Type): one checkable button
+    per entry of combo, side by side; the combo stays the value and is hidden."""
     row = QtWidgets.QHBoxLayout()
     row.setSpacing(4)
     group = QtWidgets.QButtonGroup(combo)

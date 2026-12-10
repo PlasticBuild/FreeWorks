@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""How SolidWorks' Plane PropertyManager looks while it works (refplane.py does the planes):
 
-
-
-
-
-
-
-
-
-
+* reference names as SolidWorks gives them: Point1@Sketch4, Arc1@Sketch4, Line2@Sketch1 for sketch
+  entities, Face<1>, Edge<1>, Vertex<1> for model ones, a plane or axis by its name;
+* the Message bar turns green with "Fully defined";
+* each reference is drawn in its box's colour (blue, pink, purple) in the graphics area;
+* while the plane is not yet defined, a yellow outline shows where it would go, with a blue arrow
+  for its normal; once it is defined, the plane shows see-through blue-grey;
+* the constraint buttons come in SolidWorks' order for the kind of reference, "Set origin on curve"
+  right under Perpendicular.
+"""
 
 _FW_SEEN = set()
 
@@ -29,7 +29,7 @@ import FreeCADGui as Gui
 
 BOX_COLOURS = ((0x50, 0xa8, 0xff), (0xf5, 0x7e, 0xc0), (0x7f, 0x00, 0xfc))   # the boxes' strips
 DONE_CSS = "background: #80ff80; border: 1px solid #80ff80;"
-PREVIEW_COLOUR = (0.55, 0.64, 0.75)
+PREVIEW_COLOUR = (0.55, 0.64, 0.75)          # SolidWorks' defined plane preview: see-through blue-grey
 PREVIEW_TRANSPARENCY = 45
 OUTLINE = (1.0, 0.92, 0.0)                    # not yet defined: a yellow outline
 ARROW = (0.0, 0.25, 1.0)
@@ -75,9 +75,9 @@ def _sketch_name(sketch, sub):
 
 
 def sw_label(obj, sub, before=()):
-    ""
-
-
+    """(obj, sub) as SolidWorks writes it in a selection box: Arc1@Sketch4, Point1@Sketch4,
+    Face<n> / Edge<n> / Vertex<n> for the model (n counts the box's earlier picks of that kind),
+    a plane, axis or feature by its name. before: the (obj, sub) picked earlier."""
     sub = sub or ""
     try:
         if sub and _is_sketch(obj):
@@ -137,7 +137,7 @@ def order(box, offered, curve):
 
 # --------------------------------------------------------------------------- the message
 def paint_label(label, done):
-    ""
+    """The Message box holding label: SolidWorks' green bar when done, the plain box otherwise."""
     try:
         if done:
             label.setStyleSheet("QLabel { color: #000000; border: none; background: transparent; }")
@@ -295,7 +295,7 @@ class Overlay:
         if view is None:
             return False
         from pivy import coin
-        self.root = coin.SoAnnotation()
+        self.root = coin.SoAnnotation()          # drawn over the model, as SolidWorks shows them
         self.root.setName("FwPlaneRefs")
         self.graph = view.getSceneGraph()
         self.graph.addChild(self.root)

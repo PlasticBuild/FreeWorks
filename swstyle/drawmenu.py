@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
-
+"""SolidWorks' right-click menus on a drawing sheet (TechDraw page window), after SolidWorks 2024 screen read 3
+(/mnt/project-files/rcmenus/swread/sw-read-3.md): the empty sheet (short and long), the sheet while its format is
+edited, a drawing view (3-button row), a model edge in a view (6-button row, Select Midpoint), a dimension, a hole
+callout, a section cutting line, a view label, a detail circle, a note, a table. Every menu ends with Smart
+Dimension, More Dimensions >, Annotations >, Drawing Views >, Tables > (Change Layer after). What is under the pointer
+is worked out from the document, never from TechDraw's scene. Items TechDraw has no command for are drawextras'.
+"""
 
 _FW_SEEN = set()
 
@@ -52,8 +52,8 @@ def _page():
 
 
 def _cmd(name, key, text=None):
-    ""
-
+    """The FreeWorks command name as a menu row (its own text unless text is given), greyed when it can't run
+    now; None when FreeCAD has no such command."""
     try:
         known = Gui.listCommands()
         if "|" in name:     # "ours|FreeCAD's": the first that exists
@@ -75,12 +75,12 @@ def _cmd(name, key, text=None):
         icon = None
     try:
         from . import drawings
-        icon = drawings.drawn_icon(name) or icon
+        icon = drawings.drawn_icon(name) or icon        # the drawn SolidWorks-style picture first
     except Exception:
         pass
     from . import menunoicon
     if menunoicon.none_for(name):
-        icon = None
+        icon = None             # SolidWorks shows no picture for this row (menus only)
     return rcmenus.action(key, text or info.get("menuText") or key, lambda: Gui.runCommand(name, 0),
                           enabled=bool(active), icon=icon, command=name)
 
@@ -121,8 +121,8 @@ _SVG_RECT = re.compile(r'<rect[^>]*?\bx="([-\d.]+)"[^>]*?\by="([-\d.]+)"[^>]*?\b
 
 
 def svg_size(svg):
-    ""
-
+    """(width, height) in mm of a symbol: its own width and height in mm (FreeWorks' annotations), else the
+    extent of its cells (a table: TechDraw's spreadsheet SVG, in px)."""
     m = _SVG_SIZE.search(svg or "")
     if m:
         return float(m.group(1)), float(m.group(2))
@@ -237,7 +237,7 @@ def cutting_line(section):
         return None
     dx, dy = -ny / L, nx / L               # the line runs across the normal
     box = view_box(base)
-    if box is not None:
+    if box is not None:      # SolidWorks draws it across the view and a little past
         cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
         reach = abs(dx) * (box[2] - box[0]) / 2 + abs(dy) * (box[3] - box[1]) / 2 + 3
         a = (a[0] + dx * ((cx - a[0]) * dx + (cy - a[1]) * dy), a[1] + dy * ((cx - a[0]) * dx + (cy - a[1]) * dy))
@@ -351,7 +351,7 @@ def on_view(view, pos, page=None):
 
 
 def pick(obj, sub=None):
-    ""
+    """SolidWorks picks what is right-clicked (alone, unless it is picked already)."""
     try:
         names = [(s.Object.Name, tuple(s.SubElementNames)) for s in Gui.Selection.getSelectionEx("", 0)]
         if any(n == obj.Name and (sub is None or sub in subs) for n, subs in names):
@@ -376,7 +376,7 @@ def _model_name(v):
 
 
 def _open_label(v, model):
-    ""
+    """SolidWorks names what the view shows: Open Part (x) for a part, Open Assembly (x) for an assembly."""
     try:
         srcs = _fw_unsplit(getattr(v, "XSource", [])) + list(getattr(v, "Source", []) or [])
         if any(o.TypeId == "Assembly::AssemblyObject" for o in srcs):
@@ -461,7 +461,7 @@ def _list(entries):
 
 
 def prefer(name, key, text, fallback, **kw):
-    ""
+    """The Drawings thread's command when FreeCAD has it, else FreeWorks' own Python fallback."""
     it = _cmd(name, key, text)
     return it if it is not None else rcmenus.action(key, text, fallback, **kw)
 
@@ -644,10 +644,10 @@ ALIGNMENT = (("Break Alignment", "BreakAlignment"), ("Align Horizontal by Origin
 
 
 def _alignment(v=None):
-    ""
-
-
-
+    """Alignment >. SolidWorks 2024 live read (11-19): a projected view has the six entries; a base view (no parent)
+    has no Break Alignment, only the four Align ... entries and Default Alignment. Default Alignment on a base view puts
+    back its default, i.e. drops an Align ... it was given; with none, there is nothing to undo, so FreeWorks leaves it
+    and Break Alignment out rather than show an entry that does nothing (NO DEAD CONTROLS; pkg211)."""
     try:
         from . import drawviewcmds as DV
         parent = DV.default_parent(v) if v is not None else None
@@ -716,6 +716,9 @@ def view_items(v, edge=None):
                     rcmenus.action("ShowComponents", "Show All Components", lambda: X().show_components(v),
                                    enabled=bool(hidden))])),
                 rcmenus.action("ComponentLineFont", "Component Line Font...", lambda: X().component_line_font(v))]
+        behind = _cmd(P + "HideBehindPlane", "HideBehindPlane")   # drawviewcmds.HIDE_BEHIND_PLANE; None while off
+        if behind is not None:
+            out.append(behind)
     mode = _tangent_mode(v)
     parent = X().parent_view(v)
     out += [rcmenus.header("View (%s)" % v.Label, "HeaderView"),
@@ -736,7 +739,28 @@ def view_items(v, edge=None):
                 rcmenus.action("TangentHideEnds", "Hide Ends", lambda: X().toggle_tangent_hide_ends(v),
                                checked=X().tangent_ends_hidden(v))])]
     if _crop_of(v) is not None:
-        out.append(rcmenus.submenu("CropView", "Crop View", [_cmd(P + "RemoveCrop", "RemoveCrop")]))
+        out.append(rcmenus.submenu("CropView", "Crop View", _edit_crop_rows(v) + [_cmd(P + "RemoveCrop", "RemoveCrop")]))
+    bos = _broken_out_rows(v)
+    if bos is not None:
+        out.append(bos)
+    brk = _unbreak_row(v)
+    if brk is not None:
+        out.append(brk)
+    ebk = _edit_break_row(v)
+    if ebk is not None:
+        out.append(ebk)
+    eax = _edit_aux_row(v)
+    if eax is not None:
+        out.append(eax)
+    alt = _alt_position_rows(v)
+    if alt is not None:
+        out.append(alt)
+    iso = _iso_section_row(v)
+    if iso is not None:
+        out.append(iso)
+    ins = _insert_model_row(v)
+    if ins is not None:
+        out.append(ins)
     if parent is not None:
         out.append(rcmenus.action("JumpToParent", "Jump to Parent View", lambda: X().jump_to(parent)))
     out += [comment(v),
@@ -748,6 +772,133 @@ def view_items(v, edge=None):
             _cmd(P + "ViewProperties", "ViewProperties", "Properties..."),
             rs_options()]
     return _clean(out + tail())
+
+
+def _edit_crop_rows(v):
+    """SolidWorks' Crop View > Edit Crop, while drawviews.EDIT_CROP is on (else none)."""
+    try:
+        from . import drawviews as DVW
+    except Exception:
+        return []
+    if not getattr(DVW, "EDIT_CROP", False):
+        return []
+    clip = _crop_of(v)
+    return [rcmenus.action("EditCrop", "Edit Crop", lambda: DVW.edit_crop_start(clip))] if clip is not None else []
+
+
+def _broken_out_rows(v):
+    """SolidWorks' Broken-out Section > Edit Definition / Delete, while drawviews.EDIT_BROKEN_OUT is on and v shows
+    one (else None). A view with several: one submenu per break-out, newest first."""
+    try:
+        from . import drawviews as DVW
+    except Exception:
+        return None
+    if not getattr(DVW, "EDIT_BROKEN_OUT", False):
+        return None
+    bos = DVW.broken_outs_of(v)
+    if not bos:
+        return None
+
+    def rows(bo):
+        return [rcmenus.action("EditBrokenOut", "Edit Definition...", lambda: DVW.edit_broken_out(v, bo)),
+                rcmenus.action("DeleteBrokenOut", "Delete", lambda: DVW.delete_broken_out_cmd(v, bo))]
+    if len(bos) == 1:
+        return rcmenus.submenu("BrokenOutSection", "Broken-out Section", rows(bos[0]))
+    return rcmenus.submenu("BrokenOutSection", "Broken-out Section",
+                           [rcmenus.submenu("BrokenOut%d" % i, bo.Label, rows(bo)) for i, bo in enumerate(bos)])
+
+
+def _insert_model_row(v):
+    """SolidWorks' Insert Model... on an empty predefined view; None while drawviews.PREDEFINED_INSERT is off or v
+    already shows a model."""
+    try:
+        from . import drawviews as DVW
+    except Exception:
+        return None
+    if not getattr(DVW, "PREDEFINED_INSERT", False) or not DVW.is_empty_predefined(v):
+        return None
+    return rcmenus.action("InsertModel", "Insert Model...", lambda: DVW.insert_model_into(v))
+
+
+def _edit_aux_row(v):
+    """Edit Auxiliary View... (Flip direction, reference edge) while drawviews.AUX_EDIT is on and v is an auxiliary
+    view (else None)."""
+    try:
+        from . import drawviews as DVW
+    except Exception:
+        return None
+    if not getattr(DVW, "AUX_EDIT", False) or not DVW.is_auxiliary(v):
+        return None
+    return rcmenus.action("EditAuxiliaryView", "Edit Auxiliary View...", lambda: DVW.edit_auxiliary(v))
+
+
+def _alt_position_rows(v):
+    """Alternate Position Views > <name> > Hide / Show, Delete, while drawpalette.ALT_MANAGE is on and v is a view
+    with alternate positions or the phantom lines of one (else None)."""
+    try:
+        from . import drawpalette as DP
+    except Exception:
+        return None
+    if not getattr(DP, "ALT_MANAGE", False):
+        return None
+    own = DP.alternate_of_phantom(v)
+    alts = [own] if own is not None else DP.alternates_of(v)
+    if not alts:
+        return None
+    rows = []
+    for a in alts:
+        shown = DP.alt_shown(a)
+        items = [rcmenus.action("AltPositionShowHide", rcmenus.T_HIDE if shown else "Show",
+                                lambda a=a, shown=shown: DP.set_alt_shown(a, not shown)),
+                 rcmenus.action("AltPositionDelete", rcmenus.T_DELETE, lambda a=a: DP.delete_alternate(a, ask=True))]
+        if getattr(DP, "TRAVEL_DIMENSIONS", False):       # drawpalette.TRAVEL_DIMENSIONS; no row while off
+            items.insert(1, rcmenus.action("AltPositionTravel", "Travel Dimension...",
+                                           lambda a=a: DP.travel_dimension_start(a)))
+        rows.append(rcmenus.submenu("AltPosition_" + a.Name, a.Label, items))
+    return rcmenus.submenu("AlternatePositionViews", "Alternate Position Views", rows)
+
+
+def _iso_section_row(v):
+    """Isometric Section View (checked while shown) on a section view or its isometric view, while
+    drawviews.ISO_SECTION is on (else None)."""
+    try:
+        from . import drawviews as DVW
+    except Exception:
+        return None
+    if not getattr(DVW, "ISO_SECTION", False):
+        return None
+    s = DVW.section_of_iso(v) or v
+    if not DVW.is_plain_section(s):
+        return None
+    on = DVW.iso_of(s) is not None
+    return rcmenus.action("IsometricSectionView", "Isometric Section View",
+                          lambda: DVW.set_isometric_section(s, not on), checked=on)
+
+
+def _edit_break_row(v):
+    """Edit Broken View... (Gap size, Break line style) while drawviews.BREAK_EDIT is on and v is broken (else
+    None)."""
+    try:
+        from . import drawviews as DVW
+    except Exception:
+        return None
+    if not getattr(DVW, "BREAK_EDIT", False) or not DVW.is_broken_view(v) or DVW.is_unbroken(v):
+        return None
+    return rcmenus.action("EditBrokenView", "Edit Broken View...", lambda: DVW.edit_break(v))
+
+
+def _unbreak_row(v):
+    """SolidWorks' Un-Break View (a broken view) / Break View (one shown whole); None while drawviews.UNBREAK_VIEW
+    is off or v is no broken view."""
+    try:
+        from . import drawviews as DVW
+    except Exception:
+        return None
+    if not getattr(DVW, "UNBREAK_VIEW", False) or not DVW.is_broken_view(v):
+        return None
+    if DVW.is_unbroken(v):
+        return rcmenus.action("BreakView", "Break View", lambda: DVW.toggle_break(v))
+    return rcmenus.action("UnBreakView", "Un-Break View", lambda: DVW.toggle_break(v))
 
 
 def _view_hidden(v):
@@ -768,7 +919,7 @@ def _show_view(v):
 
 
 def _hide_or_show(v):
-    ""
+    """Hide on a shown view; on a hidden one (its tree row) Show brings it back, as SolidWorks swaps them."""
     if _view_hidden(v):
         return rcmenus.action("HideView", "Show", lambda: _show_view(v))
     return _cmd(P + "HideView", "HideView", rcmenus.T_HIDE)
@@ -788,7 +939,7 @@ def select_midpoint(v, edge):
         App.Console.PrintWarning("FreeCAD: Select Midpoint: %s\n" % error)
 
 
-
+# the drawn SolidWorks-style pictures of the view context bar (resources/icons-drawn/FW_<key>.svg), ahead of the
 # pack families (the pack has none of these: the bar showed grey lettered tiles, Look audit row 13)
 DRAWN_BAR = {"OpenPart": "DrawOpenModel", "OpenPartInPosition": "DrawOpenPartInPosition",
              "HideShowEdges": "DrawHideShowEdges", "LineColor": "DrawLineColor",
@@ -828,7 +979,7 @@ def view_row(v, edge=None):
         Gui.runCommand("TechDraw_DecorateLine", 0)
 
     def hide_show_edges():
-
+        # drawings-land75: SolidWorks' Hide/Show Edges PropertyManager; TechDraw's line decoration without it
         pick(v, "Edge%d" % edge) if edge is not None else pick(v)
         if "FreeWorks_DrawHideShowEdges" in Gui.listCommands():
             Gui.runCommand("FreeWorks_DrawHideShowEdges", 0)
@@ -918,6 +1069,7 @@ def annotation_items(a, label_of=None):
     editable = getattr(a, "SWAnnotation", "") in ("Note",) or label_of is not None
     if editable:
         out.append(rcmenus.action("EditText", "Edit Text", lambda: ex.edit_text(a)))
+    out += _weld_properties(a)
     out.append(prefer(P + "MakeBlock", "MakeBlock", "Make Block", lambda: ex.make_block(a)))
     if label_of is not None:
         out.append(rcmenus.action("ManualViewLabel", "Manual View Label Text", lambda: ex.manual_view_label(a),
@@ -925,9 +1077,15 @@ def annotation_items(a, label_of=None):
     if getattr(a, "SWAnnotation", "") == "Block":       # a block instance (the Drawings thread's drawblocks)
         out += [_cmd(P + "EditBlock", "EditBlock", "Edit Block"), _cmd(P + "ExplodeBlock", "ExplodeBlock", "Explode Block"),
                 _cmd(P + "SaveBlock", "SaveBlock", "Save Block...")]
+        props = _cmd(P + "BlockProperties", "BlockProperties", "Properties...")    # registered only when on
+        if props is not None:
+            out.append(props)
+    alt = _alt_position_rows(a)
+    if alt is not None:
+        out.append(alt)
     if getattr(a, "SWAnnotation", "") == "Balloon":
         out.append(rcmenus.action("AddToStack", "Add to Stack", lambda: add_to_stack(a)))
-    if label_of is None:
+    if label_of is None:                                # SolidWorks' view label menu (RC10) has no Align
         out.append(align_menu(a))
     out.append(change_layer([a]))
     out.append(rcmenus.action("AddToLibrary", "Add to Library", lambda: ex.add_to_library(a)))
@@ -935,6 +1093,17 @@ def annotation_items(a, label_of=None):
         out.append(rcmenus.action("EditTextInWindow", "Edit Text in Window", lambda: ex.edit_text(a)))
     out.append(rcmenus.action("Hide", rcmenus.T_HIDE, lambda: _hide(a)))
     return _clean(out)
+
+
+def _weld_properties(a):
+    """SolidWorks: a weld symbol's Properties... opens its Weld Symbol PM on it (drawweldedit; off: no entry)."""
+    try:
+        from . import drawweldedit
+        if drawweldedit.WELD_EDIT and drawweldedit.is_weld(a):
+            return [rcmenus.action("WeldProperties", "Properties...", lambda: drawweldedit.edit_weld(a))]
+    except Exception as _fw_err:
+        _fw_log("drawmenu.py:weld properties", _fw_err)
+    return []
 
 
 ALIGN_ITEMS = (("Align Left", "FreeWorks_DrawAlignLeft"), ("Align Right", "FreeWorks_DrawAlignRight"),
@@ -945,7 +1114,7 @@ ALIGN_ITEMS = (("Align Left", "FreeWorks_DrawAlignLeft"), ("Align Right", "FreeW
 
 
 def align_menu(a):
-    ""
+    """SolidWorks' Align > on a picked annotation: the Tools > Align commands, on the selection."""
     def select_and_run(name):
         try:
             if not Gui.Selection.isSelected(a):
@@ -956,7 +1125,7 @@ def align_menu(a):
     try:
         from . import drawmenus, drawings as D
         picked = [o.Name for o in drawmenus.picked_page_objects(D.active_page())]
-        two = len(set(picked) | {a.Name}) >= 2
+        two = len(set(picked) | {a.Name}) >= 2      # SolidWorks greys Align with one annotation
     except Exception:
         two = True
     items = []
@@ -967,14 +1136,14 @@ def align_menu(a):
         text, name = row
         items.append(rcmenus.action(name.replace("FreeWorks_Draw", ""), text, lambda n=name: select_and_run(n),
                                     enabled=two))
-    if not two:
+    if not two:             # one annotation: SolidWorks greys every Align entry; FreeCAD leaves Align out (pkg214)
         return None
     return rcmenus.submenu("Align", "Align", items)
 
 
 def add_to_stack(balloon):
-    ""
-
+    """SolidWorks' Add to Stack: a balloon added under this one. Rough match: the Stacked Balloon PM
+    opens with this balloon's item number first and the next number after it."""
     from . import drawannot, drawings as D
     item = getattr(balloon, "SWItem", "") or "1"
     try:
@@ -997,13 +1166,38 @@ def cutting_items(section):
     out = head() + [rcmenus.action("JumpToSection", "Jump to Section View", lambda: ex.jump_to(section)),
                     rcmenus.action("HideCuttingLine", "Hide Cutting Line", lambda: ex.toggle_cutting_line(section)),
                     rcmenus.action("EditCuttingLine", "Edit Cutting Line", lambda: ex.edit_object(section))]
+    out += _move_cutting_line_rows(section)
     return _clean(out + tail() + [change_layer([section])])
+
+
+def _move_cutting_line_rows(section):
+    """Move Cutting Line, while drawviews.SECTION_LINE_MOVE is on and the section is a straight one (else none)."""
+    try:
+        from . import drawviews as DVW
+        if getattr(DVW, "SECTION_LINE_MOVE", False) and DVW.section_line_movable(section):
+            return [rcmenus.action("MoveCuttingLine", "Move Cutting Line",
+                                   lambda: DVW.move_cutting_line(section))]
+    except Exception as _fw_err:
+        _fw_log("drawmenu.py:move cutting line", _fw_err)
+    return []
+
+
+def _edit_detail_sketch(detail, ex):
+    """Edit Sketch on a detail circle: the circle's own editor while drawviews.DETAIL_CIRCLE_EDIT is on (a circle
+    detail), else the view's PM, as before."""
+    try:
+        from . import drawviews as DVW
+        if getattr(DVW, "DETAIL_CIRCLE_EDIT", False) and DVW.edit_detail_circle(detail) is not None:
+            return None
+    except Exception as _fw_err:
+        _fw_log("drawmenu.py:edit detail circle", _fw_err)
+    return ex.edit_object(detail)
 
 
 def detail_items(detail):
     ex = X()
     out = head() + [rcmenus.action("JumpToDetail", "Jump to Detail View", lambda: ex.jump_to(detail)),
-                    rcmenus.action("EditDetailSketch", "Edit Sketch", lambda: ex.edit_object(detail))]
+                    rcmenus.action("EditDetailSketch", "Edit Sketch", lambda: _edit_detail_sketch(detail, ex))]
     return _clean(out + tail() + [change_layer([detail])])
 
 
@@ -1030,11 +1224,11 @@ def _table_menu_items():
     return out
 
 
-
+# SolidWorks 2024 live read (11-19) of the table cell menu: Revisions > (revision table) | Insert > | Select > |
 # Delete > | Hide > | Formatting > [Column Width, Lock Column Width, Row Height, Lock Row Height, Entire Table] |
 # Split > | Sort | Save As... | (revision table: --- Hide Table, the drawing tools) | "Selected Entity (...)"
 # Change Layer. No "Table (...)" heading; a BOM cell has no drawing tools under it. FreeCAD's own table items that
-
+# SolidWorks keeps elsewhere (Table PM, double-click) stay, after Save As..., so nothing is lost (pkg214).
 TABLE_SW_ORDER = ("Insert", "Select", "Delete", "Hide", "Show", "Formatting", "Split", "Sort...", "Sort",
                   "Merge Cells", "Unmerge a Cell", "Merge Tables", "Save As...")
 FORMAT_LOCKS = {"Column Width...": "Lock Column Width", "Row Height...": "Lock Row Height"}
@@ -1046,8 +1240,8 @@ def _is_bom(t):
 
 
 def _bom_row_model(t):
-    ""
-
+    """The part of the BOM row the current cell is on (SolidWorks read D1: a body cell's menu has Open <part>
+    right after Recent Commands), else None. The header row has none."""
     if not _is_bom(t):
         return None
     try:
@@ -1113,22 +1307,22 @@ def table_items(t):
     by = {}
     for e in edits:
         by.setdefault(e.text, e)
-    if "Sort..." in by:
+    if "Sort..." in by:                     # SolidWorks' Sort opens the Sort dialog (Ascending/Descending in it)
         by["Sort..."].text = "Sort"
         by.pop("Sort", None)
     fmt = by.get("Formatting")
-    if fmt is not None:
+    if fmt is not None:                     # the two Lock items go inside Formatting >, as in SolidWorks
         sub = []
         for s in fmt.sub or []:
             sub.append(s)
             lock = by.pop(FORMAT_LOCKS.get(s.text, ""), None)
             if lock is not None:
                 sub.append(lock)
-        for s in sub:
+        for s in sub:                       # SolidWorks' Formatting > rows have no "..." (read D1, 11-20)
             if s.text in FORMAT_PLAIN:
                 s.text = s.text[:-3]
         fmt.sub = sub
-    by.pop("Table Header", None)
+    by.pop("Table Header", None)            # not in SolidWorks' cell menu: Top / Bottom are on the table toolbar
     if kind != "Revision":                  # Hide > Table first (the revision table has Hide Table instead)
         whole = rcmenus.action("Table_Hide_Table", "Table", lambda: _hide(t))
         if "Hide" in by:
@@ -1153,7 +1347,7 @@ def table_items(t):
 
 
 def table_cell_pick(t):
-    ""
+    """SolidWorks: a right-click on a cell makes it current, unless it is inside the picked range."""
     try:
         from . import drawtableedit as TE
     except Exception:
@@ -1232,7 +1426,7 @@ def tree_sheet_items(page, view=None):
     except Exception:
         editing = False
     # while the sheet format is being edited, Edit Sheet Format can't run (it showed greyed): Edit Sheet takes its
-
+    # place and Lock Sheet Focus goes, as on SolidWorks' Sheet Format row in that mode (SW 2024 read; pkg214)
     edit = _cmd(P + "EditSheet", "EditSheet", "Edit Sheet") if editing else \
         _cmd(P + "EditSheetFormat", "EditSheetFormat", "Edit Sheet Format")
     lock = None if editing else rcmenus.action("LockSheetFocus", "Unlock Sheet Focus" if locked else "Lock Sheet Focus",
@@ -1245,7 +1439,7 @@ def tree_sheet_items(page, view=None):
            rcmenus.action("DeleteSheet", rcmenus.T_DELETE, lambda: X().delete_object(page)),
            _cmd(P + "SheetProperties", "SheetProperties", "Properties..."),
            rcmenus.separator(), rs_options(), rcmenus.separator(), comment(page)]
-    return _clean(out + _tree_tail(view, page.Document, page))
+    return _clean(out + _tree_tail(view, page.Document, page))      # SW 2024 read B7 (drawings live-read2)
 
 
 def tree_view_items(v, view=None):
@@ -1289,11 +1483,11 @@ def _page_of_template(t):
 
 
 def tree_format_items(t, view=None):
-    ""
-
-
-
-
+    """The sheet format's row in the tree (Sheet Format1 under the sheet). SolidWorks 2024 live read (11-19): the
+    sheet's own menu headed "Sheet (Sheet Format1)": Display Grid, Edit Sheet Format, Lock Sheet Focus, Add Sheet...,
+    Copy, Delete, Properties..., Relations/Snaps Options..., then Go To..., Zoom to Selection, Collapse Items,
+    Hide/Show Tree Items...; while editing the sheet format Title Block Fields... and Automatic Border... come after
+    Display Grid, Edit Sheet Format reads Edit Sheet and Lock Sheet Focus goes (pkg211)."""
     page = _page_of_template(t)
     if page is None:
         return _clean(_live([rcmenus.header("Sheet (%s)" % t.Label, "HeaderSheet")] + _tree_tail(view, t.Document, t)))
@@ -1327,7 +1521,7 @@ def show_tree_menu(target, pos, view=None):
         return rcmenus.show(rcmenus.Builder("DrawTreeSheet", tree_sheet_items(target, view), line_before_customize=True), pos)
     if target.isDerivedFrom("TechDraw::DrawViewPart"):
         if target.Name not in [o.Name for o in Gui.Selection.getSelection()]:
-            pick(target)
+            pick(target)        # SolidWorks picks the row it opens on: Replace Model and the others can run
         return rcmenus.show(rcmenus.Builder("DrawTreeView", tree_view_items(target, view)), pos)
     if getattr(target, "SWAnnotationsFolder", False):
         return rcmenus.show(rcmenus.Builder("DrawTreeAnnotations", tree_annotations_items(target, view),
@@ -1359,7 +1553,7 @@ def tree_annotation_row_items(obj, view=None):
     else:
         return None             # anything else keeps its own menu
     # the sheet's own rows (Select Other, Selection Tools, Zoom/Pan/Rotate, Recent Commands; Smart Dimension and the
-
+    # insert submenus) are for the graphics area: a tree row's menu, as SolidWorks', has none of them
     items = [i for i in items if getattr(i, "key", "") not in TREE_ROW_DROP]
     return _clean(list(items) + [rcmenus.separator()] + _tree_tail(view, obj.Document, obj))
 
@@ -1530,8 +1724,8 @@ class DrawMenu(QtCore.QObject):
 
 
     def _left_click(self, obj, event, press):
-        ""
-
+        """SolidWorks' context toolbar after a left-click on a drawing view or one of its edges (read 3
+        RC2/RC3 icon rows), as the part context toolbar does; Customize > Show on selection off: none."""
         if event.button() != Qt.LeftButton or event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier):
             self._press = None
             return

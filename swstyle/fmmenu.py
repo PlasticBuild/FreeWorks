@@ -1,34 +1,34 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menus in the FeatureManager tree.
 
+SolidWorks 2024 (read on Ati's PC, 2026-10-27) opens a short menu with the context toolbar above
+it; a chevron at the bottom opens the full menu, and Customize Menu (in the full menu) hides
+entries. The menus here follow it:
 
+- a plane, axis, point or the origin: Invert Selection*, the "Feature (name)" heading, 3D Sketch
+  On Plane (planes), Section View (planes), Comment, Parent/Child..., Add to Favorites, Save
+  Selection, Properties..., Go To..., Rename tree item, Hide/Show Tree Items..., Collapse Items,
+  Customize Menu*
+- a feature or a sketch: the same, with Delete..., Suppress/Unsuppress and (sketches) Edit Sketch
+  Plane
+- the part (top row): Go To..., the "Part (name)" heading, Hidden Tree Items, Comment, Tree
+  Display, Document Properties..., Appearance, Material, Top Level Transparency, Purge Unused
+  Features..., Rename tree item, Hide/Show Tree Items..., Collapse Items, Customize Menu*
+(* full menu only.) SolidWorks' Add to Library and Configuration Publisher have nothing to work
+on in FreeCAD (no design library, no configurations) and are left out.
 
+Shift + right-click opens FreeCAD's own tree menu instead (Set Tip, Move to other body...).
 
+The tree view hands its row here with show(shell, target, global_pos, view); target is the row's
+document object, or the App.Document for the part row. The view may offer fm_rename(obj),
+fm_collapse() and fm_reveal(obj); without them the menu renames through a box, collapses
+FreeCAD's tree and only selects.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Settings the tree reads (Mod/FreeWorks): TreeItem.<name> = Automatic/Hide/Show (Hide/Show Tree
+Items), TreeFlat, TreeShowNames, TreeShowDescriptions, TreeComponentDescriptions,
+TreeCommentIndicator (Tree Display), FMMenuHidden.<kind> (Customize Menu). Favorites and
+selection sets are kept in the document (Meta SWFavorites, SWSelectionSets).
+"""
 
 _FW_SEEN = set()
 
@@ -49,6 +49,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import paths, treefolders
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 Qt = QtCore.Qt
 
@@ -61,21 +62,21 @@ REFERENCE_TYPES = PLANE_TYPES + AXIS_TYPES + POINT_TYPES + (
 FULL_ONLY = ("InvertSelection", "Customize", "BodyProperties", "GoToFeatureInTree", "ContourSelect",
              # R9 read 52: a suppressed feature's short menu is the unsuppressed one (the row's eye unsuppresses)
              "Unsuppress", "UnsuppressDependents",
-
+             # a body row's FreeCAD extras, kept behind the chevron (SolidWorks' short body menu is R9 read 53)
              "BodyComment", "BodyMoveCopy", "BodyFavorites", "BodyFreeCADProperties", "BodyGoTo", "BodyTreeItems")
-
+# The context toolbar over a tree row's menu, in SolidWorks' order (shots/15): Suppress sits in the
 # toolbar there, not in the menu
-
+# SolidWorks 2024 tree read 11-19 (READ-LIST-1119 pkg207) and shots/15: Suppress BEFORE Rollback on the first line,
 # as on the face bar (partmenu.ROW_TOP)
 TREE_ROW = {"feature": ("EditFeature", "EditFeatureSketch", "Suppress", "Rollback", "HideSelection", "ZoomSelection",
                         "NormalTo", "EditAppearance"),
-
+            # SolidWorks' sketch row: Edit Sketch, Rollback, Suppress / Show, Zoom to Selection, Normal To
             # R9 read 53, a body row: Insert into New Part / Hide, Zoom to Selection, Normal To, Appearance
             "body": ("InsertIntoNewPart", "HideSelection", "ZoomSelection", "NormalTo", "EditAppearance"),
             "sketch": ("EditFeatureSketch", "EditSketchPlane", "Suppress", "Rollback", "HideSelection", "ZoomSelection",
                        "NormalTo")}
 
-
+# SolidWorks' Hide/show tree items (System Options > FeatureManager), with its defaults
 TREE_ITEMS = (
     ("Blocks", "Automatic"), ("Design Binder", "Automatic"), ("Annotations", "Show"),
     ("Solid Bodies", "Automatic"), ("Surface Bodies", "Automatic"), ("Tables", "Automatic"),
@@ -84,7 +85,7 @@ TREE_ITEMS = (
     ("Mate References", "Automatic"), ("Sensors", "Show"), ("History", "Show"),
     ("Graphic Bodies", "Automatic"),
 )
-
+# SolidWorks' Hidden Tree Items submenu (folders an Automatic or Hide setting keeps out)
 HIDDEN_FOLDERS = ("Design Binder", "Surface Bodies", "Solid Bodies", "Lights and Cameras", "Markups", "Equations")
 TREE_DISPLAY = (
     ("TreeFlat", "Show Flat Tree View", False),
@@ -93,7 +94,7 @@ TREE_DISPLAY = (
     ("TreeComponentDescriptions", "Component Name and Description.", False),
     ("TreeCommentIndicator", "Show Comment Indicator", True),
 )
-
+# SolidWorks' favourite materials with the FreeCAD material each one uses
 MATERIALS = (
     ("Plain Carbon Steel", ("Steel-Generic", "CalculiX-Steel", "MildSteel")),
     ("Cast Alloy Steel", ("Steel-Generic", "LowAlloySteel")),
@@ -130,8 +131,8 @@ class Folder:
 
 
 class CutBody(Folder):
-    ""
-
+    """A body's row under a weldment or sheet metal cut list item ("Structural Member1[1]", "Sheet<1>"): SolidWorks
+    gives it the body menu, not the feature menu of the feature that made the body (look audit AI4)."""
 
     def __init__(self, obj, item=None):
         super().__init__("cutbody", obj.Document, obj.Label)
@@ -158,8 +159,8 @@ def cut_body_row(view, global_pos, target):
 
 
 def _cut_body_entries(shell, row, view=None):
-    ""
-
+    """SolidWorks' menu for a body under a cut list item: "Body (name)": Hide (Show when hidden), Isolate,
+    Delete/Keep Body..., Insert into New Part..., Comment, Go To..., then the tree items."""
     from . import featurerc
     body, doc = row.obj, row.doc
     out = []
@@ -201,8 +202,8 @@ def _cut_body_bar(shell, row):
 
 
 def material_favorites():
-    ""
-
+    """[(label, FreeCAD material names)]: the Material box's Favorites tab, in its order (SolidWorks:
+    one list for the tab and this menu)."""
     legacy = _legacy_favorites()
     try:
         from . import materialdlg
@@ -214,7 +215,7 @@ def material_favorites():
 
 
 def _legacy_favorites():
-    ""
+    """SolidWorks' favourites, or the list an older Manage Favorites kept."""
     try:
         kept = json.loads(_params().GetString("MaterialFavorites", "") or "null")
     except Exception:
@@ -376,8 +377,8 @@ def selection_sets(doc):
 
 
 def new_selection_set(doc, target=None):
-    ""
-
+    """SolidWorks' Save Selection > New Selection Set: the picks now, kept in the document (the right-clicked
+    row when nothing else is picked, pkg216)."""
     picks = []
     for s in Gui.Selection.getSelectionEx(doc.Name, 0):
         subs = list(s.SubElementNames) or [""]
@@ -422,8 +423,8 @@ def _shown_feature(obj):
 
 
 def parents(obj):
-    ""
-
+    """What obj is built on, as SolidWorks lists Parents (its sketch, the plane or face it sits on,
+    the feature whose edges it rounds), not the feature before it in the tree (BaseFeature)."""
     from . import treerefs
     return [o for o in treerefs.parents(obj) if _shown_feature(o)]
 
@@ -435,7 +436,7 @@ def children(obj):
 
 
 def unused_features(doc):
-    ""
+    """SolidWorks' Purge Unused Features: sketches, planes, axes and points that no feature uses."""
     out = []
     for obj in doc.Objects:
         if obj.TypeId not in REFERENCE_TYPES:
@@ -482,7 +483,7 @@ def material_targets(doc):
 
 
 def favorite_density(label, m=None):
-    ""
+    """kg/m^3 for a favourite: SolidWorks' value for the name, else the FreeCAD material's own."""
     from . import material as _mat
     return _mat.known_density(label) or (_mat.library_density(m) if m is not None else None)
 
@@ -492,8 +493,8 @@ def usable_favorite(label, names):
 
 
 def set_material(doc, names, label=None):
-    ""
-
+    """Gives the part a favourite material in one Undo step, as SolidWorks: the tree row shows its
+    name, Mass Properties uses its density and the part takes its appearance."""
     from . import material as _mat
     m = _material(names)
     label = label or (m.Name if m is not None else (names[0] if names else ""))
@@ -530,7 +531,7 @@ def set_material(doc, names, label=None):
 # ---- dialogs ---------------------------------------------------------------------------------------
 
 class ParentChildDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Parent/Child Relationships box."""
 
     def __init__(self, obj, parent=None):
         super().__init__(parent or _mw())
@@ -553,7 +554,7 @@ class ParentChildDialog(QtWidgets.QDialog):
             self.lists[title] = lw
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close | QtWidgets.QDialogButtonBox.Help, self)
         buttons.rejected.connect(self.reject)
-        buttons.helpRequested.connect(self.help)
+        buttons.helpRequested.connect(self.help)        # SolidWorks: Close and Help
         lay.addWidget(buttons)
         self.resize(320, 380)
 
@@ -569,7 +570,7 @@ class ParentChildDialog(QtWidgets.QDialog):
 
 
 class PropertiesDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Feature Properties: name, description, who and when, suppressed."""
 
     def __init__(self, obj, parent=None, title="Feature Properties"):
         super().__init__(parent or _mw())
@@ -589,7 +590,7 @@ class PropertiesDialog(QtWidgets.QDialog):
             self.suppressed = QtWidgets.QCheckBox("Suppressed", self)
             self.suppressed.setChecked(bool(obj.Suppressed))
             form.addRow("", self.suppressed)
-
+        # SolidWorks: with several configurations, Suppressed applies to This / All / Specified ones
         self.scope = self.configs = None
         try:
             from . import configs as _cfgs
@@ -660,7 +661,7 @@ class PropertiesDialog(QtWidgets.QDialog):
 
 
 class GoToDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Go To: find a tree item by (part of) its name."""
 
     def __init__(self, doc, parent=None):
         super().__init__(parent or _mw())
@@ -704,7 +705,7 @@ class GoToDialog(QtWidgets.QDialog):
 
 
 class TreeItemsDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Hide/Show Tree Items (Options > FeatureManager > Hide/show tree items)."""
 
     def __init__(self, parent=None):
         super().__init__(parent or _mw())
@@ -750,7 +751,7 @@ def _show_tree_item(name):
 
 
 class PurgeDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Purge Unused Features: tick what goes, then Purge."""
 
     def __init__(self, doc, parent=None):
         super().__init__(parent or _mw())
@@ -804,7 +805,7 @@ class PurgeDialog(QtWidgets.QDialog):
 
 
 class CustomizeDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Customize Menu: untick the entries this kind of row should not show."""
 
     def __init__(self, kind, entries, parent=None):
         super().__init__(parent or _mw())
@@ -863,7 +864,7 @@ def _select(obj):
 
 
 def _sketch3d_on_plane(target):
-    ""
+    """SolidWorks' 3D Sketch On Plane: a 3D sketch drawing on this plane (sketch3d.py)."""
     try:
         from . import sketch3d
         sketch3d.new_sketch_on_plane(target, "")
@@ -981,7 +982,7 @@ def _folder_alive(folder):
 
 
 def _rename_new(view, folder):
-    ""
+    """SolidWorks puts a new folder's name into edit at once."""
     if view is not None and hasattr(view, "fm_rename"):
         QtCore.QTimer.singleShot(400, lambda: rename(view, folder) if _folder_alive(folder) else None)
 
@@ -1001,7 +1002,7 @@ def create_new_folder(view, obj):
 
 
 def delete_folder(folder):
-    ""
+    """A folder goes; its features stay in the tree (SolidWorks)."""
     answer = QtWidgets.QMessageBox.question(_mw(), "Confirm Delete", "Delete %s?" % folder.Label,
                                             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
     if answer != QtWidgets.QMessageBox.Yes:
@@ -1013,7 +1014,7 @@ def change_transparency(obj):
     """A feature's Change Transparency: its body see-through (75 %), or back."""
     body = obj if getattr(obj, "TypeId", "") == "PartDesign::Body" else body_of(obj)
     if body is None:
-        body = obj
+        body = obj          # a solid outside a Body (Part box, import): it is the body, as SolidWorks
     vobj = getattr(body, "ViewObject", None)
     if vobj is None or not hasattr(vobj, "Transparency"):
         return False
@@ -1074,8 +1075,8 @@ def delete(obj):
 
 
 def _hideable(obj):
-    ""
-
+    """Folder items SolidWorks' Hide / Show acts on: sketches and reference geometry (features show
+    through their body)."""
     try:
         return getattr(obj, "ViewObject", None) is not None and (
             obj.isDerivedFrom("Sketcher::SketchObject") or obj.TypeId.startswith("PartDesign::") and
@@ -1088,7 +1089,7 @@ def folder_suppressed(folder, on):
     objs = [o for o in treefolders.items(folder) if "Suppressed" in o.PropertiesList]
     if not objs:
         return False
-
+    # PATCH-MERGE (Features, features/354): as Suppress on the features themselves, SolidWorks takes
     # their children along (a fillet outside the folder on a cut inside it), and Unsuppress brings back
     # the parents they need. suppress.py does both, in one Undo step (it commits its own transaction
     # even when it stops halfway, so only a missing suppress.py falls back to the code below).
@@ -1158,7 +1159,7 @@ def _top_level_components(doc):
         from . import asmcore
         asm = asmcore.assembly_of(doc)
         return [c for c in (asmcore.components(asm) if asm is not None else [])
-                if getattr(c, "ViewObject", None) is not None and "ShapeMaterial" in c.ViewObject.PropertiesList]
+                if getattr(c, "ViewObject", None) is not None and linkmat.has(c.ViewObject)]
     except Exception as _fw_err:
         _fw_log("fmmenu.py:top level components", _fw_err)
         return []
@@ -1171,8 +1172,8 @@ def top_level_transparency_ready(doc):
 
 
 def top_level_transparency(doc):
-    ""
-
+    """Part row: all bodies see-through, or back. Assembly row (deadrc-1121, it did nothing there): the top-level
+    components see-through or solid again, as SolidWorks, each as Change Transparency does it."""
     bodies = [o for o in material_targets(doc) if getattr(o, "ViewObject", None) is not None]
     if not bodies:
         comps = _top_level_components(doc)
@@ -1194,7 +1195,7 @@ def top_level_transparency(doc):
 
 
 def edit_sketch(sketch):
-    ""
+    """Open the sketch for editing (SolidWorks' Edit Sketch)."""
     try:
         Gui.getDocument(sketch.Document.Name).setEdit(sketch.Name)
         return True
@@ -1212,7 +1213,7 @@ def _to3d(sketch):
 
 
 def sketch_color(sketch):
-    ""
+    """SolidWorks' Sketch Color: one colour for the sketch's lines and points."""
     vobj = getattr(sketch, "ViewObject", None)
     if vobj is None:
         return False
@@ -1293,7 +1294,7 @@ def expand(view):
         return False
 
 
-
+# FreeCAD's own tree menu items that the SolidWorks menu has no place for: (label, [commands]) per group.
 FREECAD_GROUPS = (
     ("Link Actions", ("Std_LinkMake", "Std_LinkMakeRelative", "Std_LinkMakeGroup", "Std_LinkReplace",
                       "Std_LinkUnlink", "Std_LinkImport", "Std_LinkImportAll")),
@@ -1302,7 +1303,7 @@ FREECAD_GROUPS = (
     ("Expression Actions", ("Std_Expressions",)),
     (None, ("Std_ToggleSkipRecompute",)),
     ("Part Design", ("PartDesign_MoveFeature", "PartDesign_MoveFeatureInTree", "PartDesign_Migrate")),
-
+    # the rest of FreeCAD's own tree menu that has no SolidWorks item (Placement, Freeze, Selectability, ...)
     ("Object", ("Std_Placement", "Part_EditAttachment", "Part_ColorPerFace", "Std_RandomColor", "Std_ToggleFreeze",
                 "Std_ToggleSelectability", "Std_SendToPythonConsole")),
 )
@@ -1317,7 +1318,7 @@ FREECAD_TREE_SUBMENUS = (("Recompute", FREECAD_TREE_ACTIONS),
 # FreeCAD group commands without a QAction until a FreeCAD menu holds them: their items, run by index
 GROUP_ITEMS = {"Std_LinkMakeGroup": ("Simple Group", "Group with Links", "Group with Transform Links")}
 # FreeCAD's Expression actions crash when run before FreeCAD made their QActions (StdCmdExpression uses
-
+# them; FreeCAD makes them in its Edit menu, which FreeWorks replaces, or its tree menu): until then the
 # item opens FreeCAD's tree menu, which holds them, and later menus show them here
 NEEDS_ACTION = ("Std_Expressions",)
 
@@ -1475,10 +1476,10 @@ def _body_display_menu(menu, body):
 
 
 def _body_row(out, shell, body, view):
-    ""
-
-
-
+    """SolidWorks 2024's body row (R9 read 53): [Invert Selection] / "Body": Isolate, Material >,
+    Body Display >, Delete/Keep Body..., Add to New Folder, Insert into New Part..., Save Selection >,
+    [Body Properties...], Change Transparency / "Feature (Boss-Extrude1)": [Go To Feature (in Tree)],
+    Parent/Child..., Collapse Items, Rename tree item. FreeCAD's extra rows follow in the full menu."""
     rows = {r[0]: r for r in out if r[0] and r[0] != "-"}
     tip = getattr(body, "Tip", None) or body
     group = picked_with(body)
@@ -1509,8 +1510,8 @@ def _body_row(out, shell, body, view):
 
 
 def _body_material_menu(menu, body):
-    ""
-
+    """SolidWorks' body Material >: Edit Material (the dialog, for this body), then the favourites, the
+    body's own one ticked (pkg207)."""
     from . import massprops
     menu.addAction("Edit Material").triggered.connect(lambda: _later(lambda: massprops.edit_body_material(body)))
     now = massprops.body_material(body)[0] or ""
@@ -1542,8 +1543,8 @@ def dims_shown(target):
 
 
 def _hide_all_dimensions(out, target):
-    ""
-
+    """SolidWorks 2024 (R9 read 49b/52): while a feature's dimensions are shown, its row starts the
+    Feature section with Hide All Dimensions."""
     if not dims_shown(target) or any(r[0] == "HideAllDimensions" for r in out):
         return out
     from . import featuredimshow
@@ -1555,8 +1556,8 @@ def _hide_all_dimensions(out, target):
 
 
 def _entries(shell, target, view=None):
-    ""
-
+    """[(key, label, run or Sub, enabled)] for the row, in SolidWorks' order.
+    A key of None is the bold heading; "-" a separator."""
     kind = kind_of(target)
     doc = target if isinstance(target, App.Document) else (target.Document if target is not None else App.ActiveDocument)
     out = []
@@ -1591,7 +1592,7 @@ def _entries(shell, target, view=None):
     if kind == "surfacerow":
         return _surface_row_entries(shell, target, view)
     if kind == "equations":
-
+        # SolidWorks' Equations folder: Manage Equations, then the tree items
         def manage():
             from . import equations
             equations.show(doc)
@@ -1604,7 +1605,7 @@ def _entries(shell, target, view=None):
         return out
     if kind == "treefolder":
         add((None, heading(target), None, False))
-
+        # SolidWorks' feature folder: Suppress / Unsuppress all its features, Hide / Show its sketches and
         # reference items, as on the features themselves
         inside = list(treefolders.items(target))
         can = [o for o in inside if "Suppressed" in o.PropertiesList]
@@ -1627,11 +1628,17 @@ def _entries(shell, target, view=None):
          _binding_ready(shell, "InvertSelection")))
     add((None, heading(target), None, False))
     if kind == "sketch":
-
+        # SolidWorks 2024 read (R8 40, 2026-11-06): Make Reference Sketch first; Edit Sketch is on the icon row
         add(("MakeReferenceSketch", "Make Reference Sketch", lambda: make_reference_sketch(target), True))
     if kind == "feature" and _is_fillet(target):
         add(("ConvertFilletToChamfer", "Convert Fillet to Chamfer", lambda: convert_fillet_to_chamfer(target),
              _fillet_body(target) is not None))
+    if kind == "feature" and getattr(target, "TypeId", "") == "PartDesign::LinearPattern":
+        from swfiles.native_grid_pattern import can_enable_skips
+
+        if can_enable_skips(target):
+            add(("EnableSkippedInstances", "Enable Skipped Instances",
+                 lambda: _enable_skipped_instances(target), True))
     if kind == "plane":
         add(("Sketch3DOnPlane", "3D Sketch On Plane", lambda: _sketch3d_on_plane(target), shell is not None))
         add(("SectionView", "Section View", lambda: (_select(target), _binding(shell, "SectionView")),
@@ -1647,17 +1654,17 @@ def _entries(shell, target, view=None):
     add(("Comment", "Comment", Sub(lambda m: _comment_menu(m, shell, target, doc)), True))
     add(("ParentChild", "Parent/Child...", lambda: parent_child(target), True))
     if _external_refs_of(target):
-
+        # SolidWorks: a feature made in context lists its references (Lock / Break / Unlock)
         add(("ListExternalRefs", "List External Refs...", lambda: _list_external_refs(doc), True))
         if _context_file(doc, target):
-
+            # SolidWorks: Edit In Context opens the assembly the references were made in, editing this part
             add(("EditInContext", "Edit In Context", lambda: _later(lambda: _edit_in_context(doc, target)), True))
     if kind == "sketch":
         add(("ConfigureFeature", "Configure Feature", lambda: _configure_feature(target), True))
         # rmbparity-1127: a sketch row's long menu has Contour Select Tool after Configure Feature (read 11-19)
         add(("ContourSelect", "Contour Select Tool", lambda: _contour_select(), True))
-
-
+    # SolidWorks' order (shots/15): Delete right under Parent/Child
+    # SolidWorks: a sketch a feature uses (absorbed, under it in the tree) has no Delete or folder
     # entries; a sketch on its own has them, as a feature does
     own = kind == "feature" or (kind == "sketch" and sketch_owner(target) is None)
     if own:
@@ -1673,7 +1680,7 @@ def _entries(shell, target, view=None):
     if kind == "sketch":
         add(("SketchColor", "Sketch Color", lambda: sketch_color(target), True))
     if kind == "sketch" and getattr(target, "TypeId", "") == "Sketcher::SketchObject":
-
+        # SolidWorks 2025: a 2D sketch converts to a 3D sketch from its shortcut menu (fwsketch to3d)
         add(("ConvertTo3DSketch", "Convert to 3D Sketch", lambda: _to3d(target), True))
     if kind == "sketch" and "Suppressed" in target.PropertiesList:
         on = bool(target.Suppressed)
@@ -1687,12 +1694,12 @@ def _entries(shell, target, view=None):
         add(("ChangeTransparency", "Change Transparency", lambda: change_transparency(target), body is not None))
         add(("FeatureWorks", "Feature Recognition...", Sub(_featureworks_menu), True))     # own name (alpha AE6)
     if kind in ("sketch", "plane"):
-        add(("-", None, None, False))
+        add(("-", None, None, False))       # SolidWorks: a line over Go To... on sketch and plane rows (read 11-19)
     add(("GoTo", "Go To...", lambda: go_to(view, doc), True))
     if own:
         add(("CreateNewFolder", "Create New Folder", lambda: create_new_folder(view, target),
              body_of(target) is not None))
-
+    # SolidWorks 2024 (R9 reads 52, 53; live read 11-19): a row with nothing under it (Fillet1, Sketch1, Plane1,
     # Axis1) ends Go To..., Create New Folder, Collapse Items, Rename tree item, Hide/Show Tree Items...; a row with
     # rows under it (Boss-Extrude1 with its sketch) and the default planes end Rename tree item, Hide/Show Tree
     # Items..., Collapse Items (pkg211)
@@ -1930,7 +1937,7 @@ class FavoritesDialog(QtWidgets.QDialog):
 
 
 def manage_favorites(doc=None):
-    ""
+    """SolidWorks: the Material box opens on its Favorites tab (Add, Delete, Move Up, Move Down)."""
     try:
         from . import materialdlg
         box = materialdlg.edit(doc or App.ActiveDocument)
@@ -1987,7 +1994,7 @@ def _save_selection_menu(menu, doc, target=None):
 
 
 def _hidden_items_menu(menu):
-
+    # SolidWorks lists only the folders hidden now; Show takes a folder out of the list
     for name in HIDDEN_FOLDERS:
         state = _params().GetString("TreeItem." + name, dict(TREE_ITEMS).get(name, "Automatic"))
         if state == "Show":
@@ -2007,7 +2014,7 @@ def _toggle_tree_display(key, default):
         swkeys.rebuild_trees()
 
 
-
+# SolidWorks' assembly-only Tree Display ticks (Assemblies' tree reads these params, both on by default)
 TREE_DISPLAY_ASM = (
     ("TreeConfigNames", "Show Component Configuration Names", True),
     ("TreeDisplayStateNames", "Show Display State Names", True),
@@ -2074,14 +2081,14 @@ class _Chevron(QtWidgets.QWidgetAction):
         self.button = button
 
 
-
+# SolidWorks 2024 live read (11-19) of the top assembly row: Invert Selection | Go To... | "Top Assembly (Assem1)"
 # Hidden Tree Items > | Isolate | Comment > | Tree Display > | Speedpak Options > | Configuration Publisher... | ...
 # | Set Resolved to Lightweight | ... | Document Properties... | --- | Create New Folder | Collapse Items | Rename tree
 # item | Hide/Show Tree Items... FreeCAD's own items (Add to Library, Appearance, Expand Items, FreeCAD >) stay after
-
+# the ones SolidWorks has (pkg216).
 TOP_ASSEMBLY_ORDER = ("InvertSelection", "GoTo", None, "HiddenTreeItems", "Isolate", "Comment", "TreeDisplay", "SpeedPak",
                       "ConfigurationPublisher", "LightweightToResolved", "ResolvedToLightweight",
-
+                      # rmbtop-1127: the rest of SolidWorks' order (read 11-19)
                       "ShowWithDependents", "ComponentDisplay", "Purge", "RefGeometryDisplay", "InsertNewSubassembly",
                       "TopLevelTransparency", "DocumentProperties",
                       "-", "NewFolder", "Collapse", "Rename", "TreeItems")
@@ -2097,7 +2104,7 @@ def _select_all(objs):
 
 
 def top_assembly_order(items, target):
-    ""
+    """The top assembly row's entries in SolidWorks' order, with Create New Folder added."""
     global TOP_ASSEMBLY_ORDER
     try:        # hieronly-1127: Show Hierarchy Only, after Configuration Publisher... (read 11-19)
         from . import hierarchyonly
@@ -2120,7 +2127,7 @@ def top_assembly_order(items, target):
             items = list(items) + [i for i in asmmenu.top_items(asm) if i[0] not in have]
     except Exception as _fw_err:
         _fw_log("fmmenu.py:top assembly folder", _fw_err)
-    try:
+    try:        # pkg262: SolidWorks' first row (read 11-19); with the assembly picked, its inverse is every component
         from . import asmcore
         asm = asmcore.assembly_of(target.Document)
         comps = list(asmcore.components(asm)) if asm is not None else []
@@ -2142,7 +2149,7 @@ def top_assembly_order(items, target):
     rest = [it for n, it in enumerate(items) if n not in used and it[0] != "-"]
     tail = [it for it in rest if it[0] == "Customize"]
     rest = [it for it in rest if it[0] != "Customize"]
-    return out + rest + tail
+    return out + rest + tail        # rmbtop-1127: no line over the FreeCAD extras (SolidWorks has none after the tail)
 
 
 def _surface_type(target):
@@ -2176,7 +2183,7 @@ def build(shell, target, view=None, full=False, parent=None):
         items = top_assembly_order(items, target)
     if full:
         items = with_body(items, target)
-
+    # the context toolbar on top, as in SolidWorks
     row_entries = []
     if shell is not None and kind == "cutbody":
         row_entries = _cut_body_bar(shell, target)
@@ -2193,7 +2200,7 @@ def build(shell, target, view=None, full=False, parent=None):
             from . import contextbar
             row_entries = [e for e in (contextbar._command_entry(shell, k) for k in ("ZoomSelection", "EditAppearance"))
                            if e is not None]
-
+            # SolidWorks' part row (read 11-19): Zoom to Selection, Appearances, Copy Appearance, the two Dynamic
             # Reference Visualization toggles, Top Level Transparency, Open Drawing
             try:
                 copy = contextbar._command_entry(shell, "CopyAppearance")
@@ -2227,14 +2234,14 @@ def build(shell, target, view=None, full=False, parent=None):
                 lambda: Gui.runCommand("SWStyle_OpenDrawing", 0)))
         except Exception:
             row_entries = []
-    if top and shell is not None and row_entries:
+    if top and shell is not None and row_entries:      # rmbtop-1127: SolidWorks' top assembly icon box (read 11-19)
         try:
             from . import asmmenu
             row_entries = asmmenu.top_row(shell, target, row_entries)
         except Exception as _fw_err:
             _fw_log("fmmenu.py:top assembly row", _fw_err)
     if shell is not None and _solid_row(target):
-        row_entries = _solid_row_bar(shell, target)
+        row_entries = _solid_row_bar(shell, target)     # a body: SolidWorks' body toolbar, not a feature's
     try:
         from . import customizedlg
         if not customizedlg.option("ShowInShortcutMenu"):
@@ -2258,7 +2265,7 @@ def build(shell, target, view=None, full=False, parent=None):
             f = a.font()
             f.setBold(True)
             a.setFont(f)
-            a.setProperty("swHeading", True)
+            a.setProperty("swHeading", True)     # black and bold as in SolidWorks; does nothing
             continue
         if key in hidden or (not full and key in FULL_ONLY and not (key == "InvertSelection" and top)):
             continue            # pkg262: the top assembly row has Invert Selection in its short form too (read 11-19)
@@ -2292,7 +2299,7 @@ def build(shell, target, view=None, full=False, parent=None):
         a.setProperty("swKey", key)
         try:
             from . import rcextras
-            pic = rcextras.item_icon(label)
+            pic = rcextras.item_icon(label)          # SolidWorks' picture beside the item (shots/15)
             if pic is not None:
                 a.setIcon(pic)
         except Exception as _fw_err:
@@ -2305,9 +2312,9 @@ def build(shell, target, view=None, full=False, parent=None):
 
 
 class TreeRows(QtWidgets.QWidget):
-    ""
-
-
+    """The icon box over a tree row's menu. SolidWorks splits a feature's and a sketch's into two lines,
+    the edit buttons over the view buttons (R8 read 40a, shots/15): [Edit Feature, Edit Sketch, Rollback,
+    Suppress] / [Hide, Zoom to Selection, Normal To, Appearance]; a plane's stays one line (40f)."""
 
     chosen = QtCore.Signal(object)
 
@@ -2354,7 +2361,9 @@ def _tree_row(shell, target, kind, row_entries):
         on = bool(target.Suppressed)
         key = "Unsuppress" if on else "Suppress"
         try:
-            icon = shell.binding(key).icon()
+            from . import icons
+            family = "FW_FeatureResume" if on else "FW_FeatureSuppress"
+            icon = shell.binding(key).icon() if icons.stock() else icons.family(family)
         except Exception:
             icon = QtGui.QIcon()
         row_entries = [e for e in row_entries if e.key not in ("Suppress", "Unsuppress")]
@@ -2372,7 +2381,7 @@ def _tree_row(shell, target, kind, row_entries):
         except Exception as _fw_err:
             _fw_log("fmmenu.py:1856", _fw_err)
     if kind == "feature" and not any(e.key == "NormalTo" for e in row_entries):
-
+        # SolidWorks' feature row has Normal To between Zoom to Selection and Appearance (shots/15, R8 40a)
         try:
             from . import contextbar
             e = contextbar._command_entry(shell, "NormalTo")
@@ -2382,7 +2391,7 @@ def _tree_row(shell, target, kind, row_entries):
             _fw_log("fmmenu.py:normal-to", _fw_err)
     if kind == "sketch" and getattr(target, "TypeId", "") == "Sketcher::SketchObject" \
             and not any(e.key == "EditSketchPlane" for e in row_entries):
-        row_entries.append(edit_sketch_plane_entry(target))
+        row_entries.append(edit_sketch_plane_entry(target))     # right after Edit Sketch, as SolidWorks
     if kind == "feature":
         row_entries = _normal_to_live(target, row_entries)
     order = TREE_ROW[kind]
@@ -2404,7 +2413,7 @@ def _normal_to_live(target, row_entries):
     except Exception as _fw_err:
         _fw_log("fmmenu.py:normal-live", _fw_err)
         return row_entries
-
+    # SolidWorks keeps Normal To in the row: with nothing flat to look at, it says what to do first
     from . import contextbar
     out = []
     for e in row_entries:
@@ -2461,11 +2470,11 @@ def _body_tree_row(shell, body, row_entries):
 
 
 def edit_sketch_plane_entry(sketch):
-    ""
+    """SolidWorks' Edit Sketch Plane button (the tree row and the left-click bar of a sketch)."""
     from . import contextbar
     icon = QtGui.QIcon()
     try:
-
+        # the pack has no Edit Sketch Plane picture: SolidWorks' sketch-on-a-plane one (View > Sketch Planes)
         from . import icons
         icon = icons.family("VIEW_SKETCH_PLANES")
     except Exception as _fw_err:
@@ -2509,7 +2518,7 @@ def _reopen(menu, shell, target, view):
 
 
 LAST = [None]       # the menu shown last (tests)
-WHOLE_MENU = ("annotations", "mate")
+WHOLE_MENU = ("annotations", "mate")     # SolidWorks opens these menus whole, with no chevron (rmbparity-1127: a mate row
                                          # too, holds 11-07 and read 11-19)
 
 
@@ -2527,9 +2536,9 @@ def _solid_row(target):
 
 
 def _solid_row_bar(shell, row):
-    ""
-
-
+    """A body in the Solid Bodies folder gets SolidWorks' body toolbar on top of its menu: Hide (Show
+    when hidden), Isolate, Zoom to Selection. The row is not a shape, so FreeCAD's commands would not
+    reach the body: each button acts on the row (its Visibility hides that body, multibody.py)."""
     from . import contextbar, multibody
     out = []
     try:
@@ -2550,8 +2559,8 @@ def _solid_row_bar(shell, row):
 
 
 def show(shell, target, global_pos, view=None):
-    ""
-
+    """Open SolidWorks' menu for a tree row; returns the menu. Shift held: FreeCAD's own menu
+    instead (returns None, the caller shows it)."""
     if QtWidgets.QApplication.keyboardModifiers() & Qt.ShiftModifier:
         return None
     target = cut_body_row(view, global_pos, target)
@@ -2560,13 +2569,22 @@ def show(shell, target, global_pos, view=None):
     if target is not None and not isinstance(target, (App.Document, Folder)):
         if not Gui.Selection.isSelected(target):
             _select(target)
-    menu = build(shell, target, view)
+    try:
+        menu = build(shell, target, view)
+    except (AttributeError, TypeError) as stale:
+        # a stale PySide layout-item wrapper came back mid-build ("'QWidgetItem' object has no attribute
+        # 'setObjectName'") and the right-click showed nothing: drop the stale wrappers, build once more
+        if not any(w in str(stale) for w in ("LayoutItem", "WidgetItem", "SpacerItem")):
+            raise
+        from . import pmfields
+        pmfields.purge_stale(Gui.getMainWindow())
+        menu = build(shell, target, view)
     LAST[0] = menu
     menu.popup(global_pos)
     return menu
 
 
-
+# ---- items from the SolidWorks 2024 read of 2026-11-06 (R8 40/46) --------------------------------
 
 def add_part_to_library(doc):
     """Part row > Add to Library: a copy of the part in the Design Library parts folder."""
@@ -2666,6 +2684,17 @@ def make_reference_sketch(sketch):
         doc.recompute()
     finally:
         doc.commitTransaction()
+
+
+def _enable_skipped_instances(obj):
+    from swfiles.native_grid_pattern import enable_skips
+
+    try:
+        pattern = enable_skips(obj)
+    except (AttributeError, KeyError, OSError, RuntimeError, ValueError) as error:
+        QtWidgets.QMessageBox.warning(_mw(), "Enable Skipped Instances", str(error))
+        return
+    _select(pattern)
 
 
 def _configure_feature(obj):

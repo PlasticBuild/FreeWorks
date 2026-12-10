@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Dimension PropertyManager in a 2D sketch: it opens when one dimension is picked, and
+for the dimension Smart Dimension has just placed. Three tabs, as in SolidWorks:
 
+Value   Favorites (apply, add or update, delete, save, load), Tolerance/Precision (tolerance type,
+        variations, unit precision), Primary Value (the name and the value, both live), Dimension
+        Text (text around <DIM>, with the symbol buttons) and Dual Dimension.
+Leaders Witness/Leader Display (arrows outside, inside or smart; Radius, Diameter or Linear for a
+        circle or arc: Radius and Diameter switch the dimension itself) and Arc Condition (a
+        dimension from a circle's centre measured to its Center, Min or Max).
+Other   Override Units, Text Fonts and Options (Read only, Driven).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+The value, name, Driven, Radius/Diameter and Arc Condition change the sketch; the display settings
+are kept with the dimension in the sketch (its FWDimensionStyles property, by dimension name). The
+dimension's label in the sketch shows them as SolidWorks does: precision, tolerance, the text
+around <DIM> and the dual value (Labels below); arrows and fonts are kept for the drawing's
+dimensions. Read only blocks the Modify box and the value box."""
 
 _FW_SEEN = set()
 
@@ -47,7 +47,43 @@ DIMENSIONAL = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angl
 LENGTH_UNITS = (("Millimeters", "mm", 1.0), ("Centimeters", "cm", 10.0), ("Meters", "m", 1000.0),
                 ("Microns", "um", 0.001), ("Inches", "in", 25.4), ("Feet", "ft", 304.8))
 TOLERANCES = ("None", "Basic", "Bilateral", "Limit", "Symmetric", "MIN", "MAX")
-DOCUMENT = -1
+FITS = ("Fit", "Fit with tolerance", "Fit (tolerance only)")      # option FwDimFitTolerances
+FIT_OPTION = "FwDimFitTolerances"         # Sketcher/General, off by default
+FIT_CLASSES = ("User Defined", "Clearance", "Transitional", "Press")
+
+
+def fits_on():
+    """Tolerance/Precision offers Fit, Fit with tolerance and Fit (tolerance only), with
+    Classification, Hole fit and Shaft fit (SOLIDWORKS, ISO 286). Off: the list as before."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(FIT_OPTION, False)
+    except Exception:
+        return False
+
+
+def tolerance_types():
+    return TOLERANCES + FITS if fits_on() else TOLERANCES
+
+
+def shaft_choices(cls, hole):
+    """Shaft fits the Classification offers for the hole fit (all of them for User Defined)."""
+    from .drawdimpm import CLASSES, SHAFT_FITS
+    pairs = CLASSES.get(cls)
+    if not pairs:
+        return list(SHAFT_FITS)
+    picks = [p.split("/")[1] for p in pairs if p.split("/")[0] == hole] or [p.split("/")[1] for p in pairs]
+    return [""] + [x for x in SHAFT_FITS if x in picks]
+
+
+def fit_parts(value, st, factor=1.0):
+    """(class text such as "H7/g6", (upper, lower) deviations in the shown unit or None)."""
+    from .drawdimpm import fit_deviations, fit_text
+    hole, shaft = st.get("hole_fit", ""), st.get("shaft_fit", "")
+    devs = fit_deviations(value, hole) if hole else (fit_deviations(value, shaft) if shaft else None)
+    if devs:
+        devs = (devs[0] / factor, devs[1] / factor)
+    return fit_text(hole, shaft), devs
+DOCUMENT = -1       # the Unit Precision entry that follows the document (SolidWorks' ".12 (Document)")
 PRECISIONS = (("None", 0), (".1", 1), (".12", 2), (".123", 3), (".1234", 4), (".12345", 5),
               (".123456", 6), (".1234567", 7), (".12345678", 8))
 SYMBOLS = (("Diameter", "Ø"), ("Degree", "°"), ("Plus/Minus", "±"), ("Centerline", "℄"),
@@ -56,9 +92,11 @@ ARROWS = ("Outside", "Inside", "Smart")
 DEFAULT = {"upper": False, "tolerance": "None", "plus": 0.0, "minus": 0.0, "precision": 2, "tol_precision": 2,
            "above": "", "before": "", "after": "", "below": "", "dual": False, "dual_precision": 2,
            "arrows": "Smart", "leader": "", "override": False, "unit": "mm",
-           "doc_font": True, "font": "", "read_only": False}
+           "doc_font": True, "font": "", "read_only": False, "fit_class": "User Defined", "hole_fit": "",
+           "shaft_fit": ""}
 STYLE_KEYS = ("upper", "tolerance", "plus", "minus", "precision", "tol_precision", "above", "before", "after",
-              "below", "dual", "dual_precision", "arrows", "override", "unit", "doc_font", "font")
+              "below", "dual", "dual_precision", "arrows", "override", "unit", "doc_font", "font", "fit_class",
+              "hole_fit", "shaft_fit")
 
 
 def _around(before, middle, after):
@@ -81,8 +119,8 @@ def styles(sketch):
 
 
 def unit_of(st, doc=None):
-    ""
-
+    """(symbol, size in mm) a dimension's length is written in: its Override Units, else the document's
+    length unit (inches in an IPS part, as SolidWorks)."""
     if st.get("override"):
         for _n, u, f in LENGTH_UNITS:
             if u == st.get("unit"):
@@ -99,7 +137,7 @@ def style_of(sketch, index):
     out = dict(DEFAULT)
     own = styles(sketch).get(c.Name or "", {})
     if "precision" not in own and not is_angle(c):
-
+        # SolidWorks: a dimension's precision is the document's (Document Properties > Units decimals) until set
         try:
             from . import docstyle
             out["precision"] = int(docstyle.part_style(sketch.Document)["precision"])
@@ -118,12 +156,12 @@ def next_name(sketch):
 
 
 def shown_name(sketch, index):
-    ""
+    """SolidWorks' name of the dimension: its own, else the D# it will get."""
     return sketch.Constraints[index].Name or next_name(sketch)
 
 
 def _named(sketch, index):
-    ""
+    """The dimension's name; SolidWorks' D1, D2... given to an unnamed one."""
     c = sketch.Constraints[index]
     if c.Name:
         return c.Name
@@ -163,7 +201,7 @@ def is_angle(c):
 
 
 def text_of(sketch, index):
-    ""
+    """The dimension as SolidWorks would write it with its display settings."""
     c = sketch.Constraints[index]
     st = style_of(sketch, index)
     if is_angle(c):
@@ -191,6 +229,15 @@ def text_of(sketch, index):
         main = "%s-%s" % (("%%.%df" % p) % (value + st["plus"]), ("%%.%df" % p) % (value - st["minus"]))
     elif t in ("MIN", "MAX"):
         main += " " + t
+    elif t in FITS and not is_angle(c):
+        fit, devs = fit_parts(shown_value(sketch, index), st, unit_of(st, sketch.Document)[1])
+        tol = " %s/%s" % (("%%+.%df" % tp) % devs[0], ("%%+.%df" % tp) % devs[1]) if devs else ""
+        if t == "Fit":
+            main += " " + fit if fit else ""
+        elif t == "Fit with tolerance":
+            main += (" %s (%s)" % (fit, tol.strip()) if fit and tol else (" " + fit if fit else tol))
+        else:
+            main += tol
     out = prefix + main
     if st["dual"] and not is_angle(c):
         dual = 1.0 if unit_of(st, sketch.Document)[0] in ("in", "ft") else 25.4     # the other unit: mm for inches
@@ -210,10 +257,10 @@ def styled(sketch, index):
 
 # --------------------------------------------------------------------------- on the sketch itself
 class Labels(QtCore.QObject):
-    ""
-
-
-
+    """Writes each styled dimension's SolidWorks text (precision, tolerance, text around <DIM>,
+    dual units) into its label in the sketch, so the sketch shows it as SolidWorks does. The
+    Sketcher redraws its labels with its own text on every change, so the text is put back on a
+    short timer, only on dimensions that have settings of their own."""
 
     def __init__(self):
         super().__init__()
@@ -228,7 +275,7 @@ class Labels(QtCore.QObject):
         if sketch is None:
             return
         # fix233 (look audit U3): with units hidden, FreeCAD writes every dimension at full precision
-
+        # ("64.9106"); SolidWorks draws the document's (Units decimals, "64.91"). Plain numbers are
         # rewritten too, not only dimensions with settings of their own.
         plain = _hide_units()
         if not plain and not (getattr(sketch, PROPERTY, "") or "").strip("{} "):
@@ -362,7 +409,7 @@ def arc_condition(sketch, index):
     if c.SecondPos == 3 and round_(c.Second) and c.FirstPos in (1, 2, 3):
         return "Center", c.Second, (c.First, c.FirstPos)
     if c.Type != "Distance":
-        return None
+        return None     # a horizontal/vertical centre distance (placed so, as SW): Center only
     if c.FirstPos == 3 and round_(c.First) and c.SecondPos == 0 and line_(c.Second):
         return "Center", c.First, (c.Second, 0)
     if round_(c.Second) and c.SecondPos == 0 and c.FirstPos in (1, 2, 3):
@@ -458,8 +505,90 @@ def set_arc_condition(sketch, index, kind):
     return k
 
 
+SECOND_ARC = "FwDimSecondArcCondition"     # Sketcher/General, off by default
+
+
+def second_arc_on():
+    """Leaders > Arc Condition shows First and Second arc condition for a dimension between two
+    circles or arcs (SOLIDWORKS). Off: one row, for the first circle only, as before."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(SECOND_ARC, False)
+    except Exception:
+        return False
+
+
+def circle_pair(sketch, index):
+    """((geo, "Center" | "Min" | "Max"), (geo, ...)) for a distance between two circles or arcs,
+    the lower geometry first (the page's First arc condition); None for any other dimension."""
+    import Part
+    c = sketch.Constraints[index]
+    if c.Type != "Distance" or c.First == c.Second:
+        return None
+    gs = sketch.Geometry
+
+    def round_(g):
+        return 0 <= g < len(gs) and isinstance(gs[g], (Part.Circle, Part.ArcOfCircle))
+    if not (round_(c.First) and round_(c.Second)):
+        return None
+    st = style_of(sketch, index)
+
+    def edge(key):
+        return "Max" if st.get(key) == "Max" else "Min"
+    pos = (c.FirstPos, c.SecondPos)
+    if pos == (3, 3):
+        kinds = ("Center", "Center")
+    elif pos == (3, 0):
+        kinds = ("Center", edge("arc"))
+    elif pos == (0, 3):
+        kinds = (edge("arc"), "Center")
+    elif pos == (0, 0):
+        kinds = (edge("arc"), edge("arc2"))
+    else:
+        return None
+    pair = ((c.First, kinds[0]), (c.Second, kinds[1]))
+    return tuple(sorted(pair))
+
+
+def set_pair_condition(sketch, index, which, kind):
+    """First (which 0) or Second (1) arc condition of a two-circle distance: re-made from the
+    centre, the near side (Min) or the far side (Max), keeping where the geometry is. Returns the
+    dimension's new index."""
+    import Sketcher
+    pair = circle_pair(sketch, index)
+    if pair is None or pair[which][1] == kind:
+        return index
+    (g1, k1), (g2, k2) = pair
+    k1, k2 = (kind, k2) if which == 0 else (k1, kind)
+    gs = sketch.Geometry
+    r1, r2 = gs[g1].Radius, gs[g2].Radius
+    d = (gs[g2].Center - gs[g1].Center).Length
+    if k1 != "Center" and k2 != "Center" and d <= r1 + r2 + 1e-9:
+        raise ValueError("FreeCAD can measure side to side only between circles that do not overlap")
+    if d <= 1e-9 and (k1, k2) != ("Center", "Center"):
+        raise ValueError("FreeCAD can't measure to the side of a circle from its own centre")
+    old = sketch.Constraints[index]
+    name, driving = old.Name, old.Driving
+    st = {key: v for key, v in styles(sketch).get(name or "", {}).items() if key not in ("arc", "arc2")}
+    if k1 == "Center" and k2 == "Center":
+        new, arcs = Sketcher.Constraint("Distance", g1, 3, g2, 3, d), {}
+    elif k1 == "Center":
+        new, arcs = Sketcher.Constraint("Distance", g1, 3, g2, 0, abs(d - r2)), {"arc": k2}
+    elif k2 == "Center":
+        new, arcs = Sketcher.Constraint("Distance", g2, 3, g1, 0, abs(d - r1)), {"arc": k1}
+    else:
+        new, arcs = Sketcher.Constraint("Distance", g1, 0, g2, 0, d - r1 - r2), {"arc": k1, "arc2": k2}
+    sketch.delConstraint(index)
+    k = sketch.addConstraint(new)
+    if not driving:
+        sketch.setDriving(k, False)
+    if name:
+        sketch.renameConstraint(k, name)
+    set_style(sketch, k, **dict(st, arc=arcs.get("arc", ""), arc2=arcs.get("arc2", "")))
+    return k
+
+
 def set_leader(sketch, index, kind):
-    ""
+    """Radius or Diameter switches the dimension itself, as SolidWorks' leader buttons do."""
     import Sketcher
     c = sketch.Constraints[index]
     if c.Type not in ("Radius", "Diameter"):
@@ -616,7 +745,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self.preview.setObjectName("SWDimensionPreview")
         self.preview.setContentsMargins(10, 4, 8, 4)
         self.column.insertWidget(self.column.indexOf(self.tabs), self.preview)
-        self.preview.hide()
+        self.preview.hide()     # fix233 (look audit U4): SolidWorks has no value line under the check and cross
 
         # ---- Value: Favorites
         g = self._tab_group(value, "Style")
@@ -639,7 +768,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
             self.fav_buttons[key] = b
         row.addStretch(1)
         g.content.addLayout(row)
-        g.content.addWidget(self.favorite)
+        g.content.addWidget(self.favorite)      # SolidWorks: the five buttons above the list (fix233)
         self._fill_favorites()
         self.favorite.activated.connect(self._favorite_picked)
 
@@ -648,9 +777,28 @@ class DimensionPage(sketchtoolpm.ToolPage):
         form = QtWidgets.QFormLayout()
         self.tolerance = QtWidgets.QComboBox(g.body)
         self.tolerance.setObjectName("SWDimensionTolerance")
-        self.tolerance.addItems(TOLERANCES)
+        self.tolerance.addItems(tolerance_types())
         self.tolerance.setCurrentText(st["tolerance"])
         form.addRow(_dim_glyph(g.body, "tolerance", "Tolerance Type", self.tolerance), self.tolerance)
+        # Fit types (option FwDimFitTolerances): Classification, Hole fit, Shaft fit
+        from .drawdimpm import HOLE_FITS
+        self.fit_class = QtWidgets.QComboBox(g.body)
+        self.fit_class.setObjectName("SWDimensionFitClass")
+        self.fit_class.addItems(FIT_CLASSES)
+        self.fit_class.setCurrentText(st.get("fit_class") or "User Defined")
+        self.hole_fit = QtWidgets.QComboBox(g.body)
+        self.hole_fit.setObjectName("SWDimensionHoleFit")
+        self.hole_fit.addItems(HOLE_FITS)
+        self.hole_fit.setCurrentText(st.get("hole_fit", ""))
+        self.shaft_fit = QtWidgets.QComboBox(g.body)
+        self.shaft_fit.setObjectName("SWDimensionShaftFit")
+        self._fill_shafts(st.get("shaft_fit", ""))
+        self.fit_rows = []
+        for label, w in (("Classification", self.fit_class), ("Hole Fit", self.hole_fit), ("Shaft Fit", self.shaft_fit)):
+            lab = QtWidgets.QLabel(label, g.body)
+            w.setToolTip(label)
+            form.addRow(lab, w)
+            self.fit_rows.append((lab, w))
         self.plus = self._spin(g, st["plus"], 0.0, 1e4)
         self.plus.setObjectName("SWDimensionMaxVariation")
         form.addRow(_dim_glyph(g.body, "plus", "Maximum Variation", self.plus), self.plus)
@@ -677,7 +825,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self.value.setKeyboardTracking(False)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.value, 1)
-
+        # SolidWorks' configurations button beside the value (a part with 2+ configurations):
         # This Configuration, All Configurations, Specify Configurations...
         self.config_scope = None
         self.config_button = QtWidgets.QToolButton(g.body)
@@ -699,7 +847,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
         if several:
             self.config_scope = "this"
         form.addRow(_dim_glyph(g.body, "value", "Value", self.value), row)
-
+        # an equation on the value: type = "Width" * 2 (empty removes it), as in SolidWorks' value box
         self.equation = QtWidgets.QLineEdit(g.body)
         self.equation.setObjectName("SWDimensionEquation")
         self.equation.setPlaceholderText('= "Width" * 2')
@@ -718,7 +866,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
             e.setObjectName("SWDimensionText" + label.split()[0])
             e.hide()            # the four parts of the one box below
             self.texts[key] = e
-
+        # SolidWorks 2024: one box with <DIM> in it; lines above and below the <DIM> line are the
         # text above and below, text on its line goes before and after (fix233, look audit U4)
         self.text_box = QtWidgets.QPlainTextEdit(g.body)
         self.text_box.setObjectName("SWDimensionTextBox")
@@ -766,7 +914,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
 
         # ---- Value: Dual Dimension
         g = self._tab_group(value, "Dual Dimension")
-
+        # SolidWorks: the tick is in the group's title (fix233, look audit U4)
         self.dual = QtWidgets.QCheckBox("Dual Dimension", g.header)
         self.dual.setObjectName("SWDimensionDual")
         self.dual.setChecked(st["dual"])
@@ -812,15 +960,40 @@ class DimensionPage(sketchtoolpm.ToolPage):
         g = self._tab_group(leaders, "Arc Condition")
         self.arc_group = g
         self.arcs = {}
+        self.arc_label = QtWidgets.QLabel("First arc condition:", g.body)
+        self.arc_label.setObjectName("SWDimensionArcFirstLabel")
+        self.arc_label.setVisible(False)
+        g.content.addWidget(self.arc_label)
         row = QtWidgets.QHBoxLayout()
+        first = QtWidgets.QButtonGroup(g.body)
         for key in ("Center", "Min", "Max"):
             b = QtWidgets.QRadioButton(key, g.body)
             b.setObjectName("SWDimensionArc" + key)
             b.clicked.connect(lambda checked=False, k=key: self._arc(k))
+            first.addButton(b)
             row.addWidget(b)
             self.arcs[key] = b
         row.addStretch(1)
         g.content.addLayout(row)
+        # Second arc condition (option FwDimSecondArcCondition): a distance between two circles
+        self.arc2_label = QtWidgets.QLabel("Second arc condition:", g.body)
+        self.arc2_label.setObjectName("SWDimensionArcSecondLabel")
+        self.arc2_label.setVisible(False)
+        g.content.addWidget(self.arc2_label)
+        self.arcs2 = {}
+        row2 = QtWidgets.QHBoxLayout()
+        second = QtWidgets.QButtonGroup(g.body)
+        for key in ("Center", "Min", "Max"):
+            b = QtWidgets.QRadioButton(key, g.body)
+            b.setObjectName("SWDimensionArc2" + key)
+            b.clicked.connect(lambda checked=False, k=key: self._arc_pair(1, k))
+            b.setVisible(False)
+            second.addButton(b)
+            row2.addWidget(b)
+            self.arcs2[key] = b
+        row2.addStretch(1)
+        g.content.addLayout(row2)
+        self._arc_button_groups = (first, second)
 
         # ---- Other: Override Units
         g = self._tab_group(other, "Override Units")
@@ -856,8 +1029,11 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self.driven.setObjectName("SWDimensionDriven")
         g.content.addWidget(self.driven)
 
-        for w in (self.tolerance, self.unit, self.precision, self.tol_precision, self.dual_precision):
+        for w in (self.tolerance, self.unit, self.precision, self.tol_precision, self.dual_precision,
+                  self.shaft_fit):
             w.currentIndexChanged.connect(self._changed)
+        for w in (self.fit_class, self.hole_fit):
+            w.currentIndexChanged.connect(self._fit_changed)
         for w in (self.plus, self.minus):
             w.valueChanged.connect(self._changed)
         for e in self.texts.values():
@@ -870,6 +1046,22 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self.name.editingFinished.connect(self._rename)
         self._tab(0)
         self.refresh()
+
+    def _fill_shafts(self, keep):
+        was = self.shaft_fit.blockSignals(True)
+        try:
+            self.shaft_fit.clear()
+            choices = shaft_choices(self.fit_class.currentText(), self.hole_fit.currentText())
+            self.shaft_fit.addItems(choices)
+            self.shaft_fit.setCurrentText(keep if keep in choices else (choices[1] if len(choices) > 1 and
+                                          self.fit_class.currentText() != "User Defined" else ""))
+        finally:
+            self.shaft_fit.blockSignals(was)
+
+    def _fit_changed(self, *args):
+        """Classification or hole fit changed: the shaft list follows (SOLIDWORKS)."""
+        self._fill_shafts(self.shaft_fit.currentText())
+        self._changed()
 
     def _spin(self, g, value, lo, hi):
         b = QtWidgets.QDoubleSpinBox(g.body)
@@ -884,7 +1076,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
         b = QtWidgets.QComboBox(g.body)
         b.setObjectName(name)
         if document:
-
+            # SolidWorks' first entry: the document's decimals, ".12 (Document)"
             try:
                 from . import docstyle
                 n = int(docstyle.part_style(self.sketch.Document)["precision"])
@@ -938,19 +1130,36 @@ class DimensionPage(sketchtoolpm.ToolPage):
             self.name.setText("%s@%s" % (shown_name(s, i), s.Label))
             self.driven.setChecked(not c.Driving)
             tol = self.tolerance.currentText()
+            fit_rows = tol in FITS and fits_on() and not angle
+            for lab, w in self.fit_rows:
+                lab.setVisible(fit_rows)
+                w.setVisible(fit_rows)
             self.plus.setEnabled(tol in ("Bilateral", "Limit", "Symmetric"))
             self.minus.setEnabled(tol in ("Bilateral", "Limit"))
-            self.tol_precision.setEnabled(tol in ("Bilateral", "Limit", "Symmetric"))
+            self.tol_precision.setEnabled(tol in ("Bilateral", "Limit", "Symmetric") or
+                                          tol in ("Fit with tolerance", "Fit (tolerance only)"))
             self.dual_precision.setEnabled(self.dual.isChecked() and not angle)
             self.dual.setEnabled(not angle)
             self.unit.setEnabled(self.override.isChecked() and not angle)
             self.override.setEnabled(not angle)
             self.font_button.setEnabled(not self.doc_font.isChecked())
             cond = arc_condition(s, i)
-            for key, b in self.arcs.items():
-                b.setChecked(bool(cond) and cond[0] == key)
-                b.setEnabled(bool(cond))
-            self.arc_group.setVisible(bool(cond))
+            pair = circle_pair(s, i) if second_arc_on() else None
+            if pair is not None:
+                for row, (_g, now) in zip((self.arcs, self.arcs2), pair):
+                    for key, b in row.items():
+                        b.setChecked(now == key)
+                        b.setEnabled(True)
+                        b.setVisible(True)
+            else:
+                for key, b in self.arcs.items():
+                    b.setChecked(bool(cond) and cond[0] == key)
+                    b.setEnabled(bool(cond))
+                for b in self.arcs2.values():
+                    b.setVisible(False)
+            self.arc_label.setVisible(pair is not None)
+            self.arc2_label.setVisible(pair is not None)
+            self.arc_group.setVisible(bool(cond) or pair is not None)
             round_ = c.Type in ("Radius", "Diameter")
             shown = st["leader"] or c.Type
             for key, b in self.leaders.items():
@@ -1012,7 +1221,9 @@ class DimensionPage(sketchtoolpm.ToolPage):
                 "arrows": next((k for k, r in self.arrows.items() if r.isChecked()), "Smart"),
                 "override": self.override.isChecked(), "unit": self.unit.currentData(),
                 "doc_font": self.doc_font.isChecked(),
-                "font": style_of(self.sketch, self.index).get("font", "")}
+                "font": style_of(self.sketch, self.index).get("font", ""),
+                "fit_class": self.fit_class.currentText(), "hole_fit": self.hole_fit.currentText(),
+                "shaft_fit": self.shaft_fit.currentText()}
 
     def _changed(self, *args):
         self._edit(lambda: set_style(self.sketch, self.index, **self._style_now()))
@@ -1094,7 +1305,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
                 except ValueError:
                     for p, e in engine.items():
                         if p in self._paths():
-                            self.sketch.setExpression(p, e)
+                            self.sketch.setExpression(p, e)      # SolidWorks: the old equation stays
                     self.sketch.Document.recompute()
                     raise
             else:
@@ -1154,7 +1365,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
         except Exception:
             over = False
         if over:
-
+            # SolidWorks says so on the status bar (Over Defined) and colours the sketch: never silently
             # (dimension review 11-19, owner call 1). Tick Driven again to take it back.
             self.show_note("This dimension over-defines the sketch: tick Driven to make it driven again.", True)
             try:
@@ -1168,7 +1379,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
     def _symbol(self, sym):
         box = getattr(self, "text_box", None)
         if box is not None:
-            box.insertPlainText(sym)
+            box.insertPlainText(sym)        # at the cursor in the one text box (SolidWorks)
             return
         e = self.texts["after"]
         for w in self.texts.values():
@@ -1234,8 +1445,16 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self._edit(work)
 
     def _arc(self, key):
+        if second_arc_on() and circle_pair(self.sketch, self.index) is not None:
+            return self._arc_pair(0, key)
+
         def work():
             self.index = set_arc_condition(self.sketch, self.index, key)
+        self._edit(work)
+
+    def _arc_pair(self, which, key):
+        def work():
+            self.index = set_pair_condition(self.sketch, self.index, which, key)
         self._edit(work)
 
     def _font(self):
@@ -1260,6 +1479,9 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self._filling = True
         try:
             self.tolerance.setCurrentText(st["tolerance"])
+            self.fit_class.setCurrentText(st.get("fit_class") or "User Defined")
+            self.hole_fit.setCurrentText(st.get("hole_fit", ""))
+            self._fill_shafts(st.get("shaft_fit", ""))
             self.plus.setValue(st["plus"])
             self.minus.setValue(st["minus"])
             for box, key in ((self.precision, "precision"), (self.tol_precision, "tol_precision"),
@@ -1325,8 +1547,8 @@ class DimensionPage(sketchtoolpm.ToolPage):
 
     # ---------------------------------------------------------------- picks
     def selection_changed(self):
-        ""
-
+        """SolidWorks closes the page (keeping its work) when the pick moves off the dimension;
+        another single dimension picked shows that one."""
         if not alive(self):
             return
         k = picked_dimension(self.sketch)
@@ -1339,7 +1561,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
             sketchtoolpm.ToolPage.accept(self)
 
     def accept(self):
-
+        # SolidWorks' OK leaves nothing picked, so the page does not come straight back
         try:
             Gui.Selection.removeObserver(self.observer)
         except Exception as _fw_err:
@@ -1413,8 +1635,8 @@ def _smart_dimension_running():
 
 
 class _Opener(QtCore.QObject):
-    ""
-
+    """Opens the page for one picked dimension, and for each dimension Smart Dimension places
+    (once its Modify box is closed, as SolidWorks shows the Dimension PropertyManager then)."""
 
     def __init__(self):
         super().__init__()

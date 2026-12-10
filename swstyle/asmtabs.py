@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The assembly CommandManager one for one with Ati's SolidWorks 2024 (commands/swreg/cm-options.txt,
+AssyContext): Assembly, Layout, Sketch, Sketch Ink, Markup, Evaluate, Render Tools, Add-Ins, and
+the Routing tabs Piping and Tubing, in SolidWorks' order. Sketch Ink, Render Tools, Piping and
+Tubing start hidden, as in SolidWorks; right-click the tab row > Tabs shows or hides any of them
+(kept apart from the part tabs' choice, as SolidWorks keeps one set per document type).
 
-
-
-
-
-
-
-
-
+Also here: Layout (the assembly's layout sketch, Insert > Layout and the Layout tab's first
+button) and Make Part from Block (a part made from a block of the layout, put in the assembly
+where the block is).
+"""
 
 _FW_SEEN = set()
 
@@ -32,7 +32,7 @@ from . import asmcore as ac
 
 PREFS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/CommandManager"
 DEFAULT_HIDDEN = ("Sketch Ink", "Render Tools", "Electrical", "Piping", "Tubing", "User Defined Route")
-FC_TITLE = "FreeCAD Assembly"
+FC_TITLE = "FreeCAD Assembly"     # the extra tab: FreeCAD's own Assembly commands (not SolidWorks', kept for FreeCAD users)
 ORDER = ("Assembly", "Layout", "Sketch", "Sketch Ink", "Markup", "Evaluate", "Render Tools", "Add-Ins",
          "Electrical", "Piping", "Tubing", "User Defined Route", "MBD", FC_TITLE)
 SEP = ("sep",)
@@ -174,7 +174,7 @@ def register():
 
 # --------------------------------------------------------------------- FreeCAD's own Assembly commands
 # The extra "FreeCAD Assembly" tab: every stock Assembly workbench command, so a FreeCAD user keeps them
-
+# (Export ASMT and Solve Assembly have no SolidWorks button at all). key, label, FreeCAD command, tip, caption
 FC_ASSEMBLY = (
     ("FCA_Solve", "Solve Assembly", "Assembly_SolveAssembly", "FreeCAD's solver on the active assembly.", "Solve\nAssembly"),
     ("FCA_Activate", "Activate Assembly", "Assembly_ActivateAssembly", "Makes the picked assembly the active one.",
@@ -254,7 +254,7 @@ def _register_freecad():
 
 # --------------------------------------------------------------------- the tabs
 def assembly_tab():
-    ""
+    """Ati's Assembly tab, with SolidWorks' flyouts."""
     from . import asmui
     out = []
     for e in asmui.ASSEMBLY:
@@ -304,7 +304,7 @@ EVALUATE = (
     ("stack", (("CompareDocuments", None), ("AsmDesignChecker", ("AsmDesignCheck", "AsmDesignCheckFile",
                                                                   "AsmDesignBuild", "AsmDesignLearn")))),
     SEP,
-
+    # SolidWorks' last group (the brand-only connector left out): SimulationXpress, Costing,
     # SustainabilityXpress, On Demand Manufacturing, Previous Release Check (evaltools' commands,
     # on the assembly's whole shape)
     ST("EV_Simulation", "FloXpress", "DriveWorksXpress"), ST("EV_Costing", "EV_Sustainability", "EV_OnDemand"),
@@ -350,7 +350,7 @@ USER_ROUTE = (
 )
 
 
-
+# a part's DimXpert scheme tools: SolidWorks' assembly MBD tab has no General Profile Tolerance or
 # scheme copy/import (they work on a part's own faces), so here they would be greyed for good
 PART_ONLY_MBD = ("MBD_GenProfile", "MBD_CopyScheme", "MBD_ImportScheme")
 
@@ -400,7 +400,7 @@ def _fix_keys(layout):
 
 
 def every_tab(part_tabs):
-    ""
+    """[(title, layout)] of every assembly tab, in SolidWorks' order."""
     from . import cmtabs
     part = dict(part_tabs)
     for t, lay in cmtabs.all_tabs():
@@ -413,7 +413,7 @@ def every_tab(part_tabs):
         elif t in cmtabs.TABS:
             tabs[t] = cmtabs.TABS[t]
     mbd = part.get("MBD Dimensions") or cmtabs.TABS.get("MBD Dimensions")
-    if mbd:
+    if mbd:                                     # the part's MBD Dimensions tab, titled MBD in an assembly as SolidWorks
         tabs["MBD"] = _without(mbd, PART_ONLY_MBD)
     return [(t, _fix_keys(tabs[t])) for t in ORDER if t in tabs]
 
@@ -434,7 +434,7 @@ def set_hidden(titles):
 def assembly_tabs(part_tabs):
     off = set(hidden())
     tabs = [t for t in every_tab(part_tabs) if t[0] not in off or t[0] == "Assembly"]
-    tabs = [t for t in tabs if t[0] != FC_TITLE] + [t for t in tabs if t[0] == FC_TITLE]
+    tabs = [t for t in tabs if t[0] != FC_TITLE] + [t for t in tabs if t[0] == FC_TITLE]   # the extra tab after SolidWorks' own
     return tuple(tabs)
 
 
@@ -522,7 +522,7 @@ def can_toggle_layout():
 
 
 def toggle_layout(asm=None):
-    ""
+    """SolidWorks' Layout button: opens the layout sketch (made the first time), or closes it."""
     asm = asm or ac.assembly_of(App.ActiveDocument)
     if asm is None:
         return None
@@ -567,7 +567,7 @@ def make_part_from_block(asm, sketch, name, folder=None, constraint="On Block"):
     base = asm.Document.FileName
     folder = folder or (os.path.dirname(base) if base else App.getUserAppDataDir())
     part_name = name.split("-")[0] if "-" in name else name
-
+    # SolidWorks makes a virtual part (kept inside the assembly) while the assembly has no file; a
     # FreeCAD link to another document needs a saved assembly, so the part's body goes in the
     # assembly's own document, hidden, and the component links to it.
     virtual = not base
@@ -622,10 +622,10 @@ def _insertion(sketch, rec):
 
 
 def _tie(comp, sketch, name, base, constraint, part_sketch, angle=0.0):
-    ""
-
-
-
+    """Block-to-Part Constraint, SolidWorks' way: On Block, the part sits on its block and moves
+    with it in the layout plane and off it; Project, it follows the block in the layout plane
+    only (its distance off the plane is its own). Either way the part's sketch keeps the block's
+    shape (Edit Block in the layout changes the part)."""
     if BLOCK_PROP not in comp.PropertiesList:
         comp.addProperty("App::PropertyString", BLOCK_PROP, "FreeCAD", "The layout block this component follows")
         comp.setEditorMode(BLOCK_PROP, 2)
@@ -843,7 +843,7 @@ def start_make_part():
     if sk is None:
         return None
     gdoc = Gui.getDocument(asm.Document.Name)
-    if gdoc.getInEdit() is not None:
+    if gdoc.getInEdit() is not None:          # the layout sketch closes, as SolidWorks does
         gdoc.resetEdit()
         asm.Document.recompute()
     if Gui.Control.activeDialog():
@@ -852,3 +852,19 @@ def start_make_part():
     OPEN[:] = [p]
     Gui.Control.showDialog(p)
     return p
+
+
+try:        # the assembly's MBD tab gets Balloon (off by default: mbdballoon, Balloons3D)
+    import sys as _fw_sys
+    from . import mbdballoon as _fw_mbdballoon
+    _fw_mbdballoon.install_asm(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("asmtabs.py:mbdballoon install", _fw_err)
+
+
+try:        # the assembly's MBD tab gets Note, Surface Finish, Weld Symbol (off by default: mbdasmrefs)
+    import sys as _fw_sys
+    from . import mbdasmrefs as _fw_mbdasmrefs
+    _fw_mbdasmrefs.install_asm(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("asmtabs.py:mbdasmrefs install", _fw_err)

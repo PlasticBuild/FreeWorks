@@ -1,33 +1,33 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Plane PropertyManager (Insert > Reference Geometry > Plane).
 
+Pick up to three references (faces, planes, edges, axes, vertices, points) and
+give each a constraint, as in SolidWorks; the plane shows at once and the
+message says when it is fully defined. The check keeps it (one Undo), the
+cross takes it back. The plane is FreeCAD's datum plane (PartDesign::Plane)
+in the active body, attached to the references:
 
+    Offset distance from a plane or face  -> on the face, moved along its normal
+                                             (Flip offset; Number of planes)
+    At an angle to a plane, through an edge or axis
+                                          -> on the face, turned about the edge
+    Perpendicular to a plane, through an edge (an angle of 90)
+    Parallel to a plane, through a point  -> on the face, moved to the point
+    Mid Plane between two parallel planes -> on the first, half way to the second
+    Through three points                  -> FreeCAD's three-point plane
+    Through an edge or axis and a point   -> the same
+    Normal to a curve (at a point on it)  -> FreeCAD's normal-to-edge plane
+    Tangent to a cylinder, at a point     -> FreeCAD's tangent plane
+    Mid Plane of two planes at an angle   -> the bisector, through the line they meet on
+    Through an edge, parallel or perpendicular to another edge, through two edges in one plane,
+    or through a point parallel to two edges  -> on the first edge (normal-to-edge), turned as made
+    Parallel to Screen, through a point   -> at the point, facing the view as it was picked
+    Flip normal (first reference)         -> the plane turned over
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Offset distance, the three-point and line-and-point planes, normal to curve
+and tangent planes follow the model. Angle, parallel-through-point and mid
+plane hold the offset worked out when the plane was made.
+"""
 
 _FW_SEEN = set()
 
@@ -79,7 +79,7 @@ CONSTRAINTS = {
     "Project": ("Project", "Constraint_PointOnObject"),
     "ParallelScreen": ("Parallel to Screen", "Constraint_Parallel"),
 }
-
+# the constraints SolidWorks offers for each kind of reference
 OFFERED = {
     "plane": ("Coincident", "Parallel", "Perpendicular", "Distance", "Angle", "MidPlane"),
     "line": ("Coincident", "Perpendicular", "Parallel"),
@@ -89,7 +89,7 @@ OFFERED = {
 }
 
 
-
+# SolidWorks' opening Message, also shown while one edge alone is picked (installed SW 2024 read, no period)
 START_MESSAGE = "Select references and constraints"
 
 
@@ -124,7 +124,7 @@ def kind_of(obj, sub):
             return "plane"
         if name in ("Cylinder", "Cone"):
             return "cylinder"
-
+        # SolidWorks takes a plane tangent to any curved face (sphere, torus, spline) at a point
         return "cylinder" if name in ("Sphere", "Toroid", "BSplineSurface", "BezierSurface",
                                       "SurfaceOfRevolution", "SurfaceOfExtrusion", "OffsetSurface") else None
     if s.ShapeType == "Edge":
@@ -172,12 +172,12 @@ def _frame_of(obj):
 
 
 def datum_ref(obj, sub, body):
-    ""
-
-
-
-
-
+    """A pick for a datum (plane, axis, point, coordinate system) going in body, as a reference the
+    datum can be attached to. SolidWorks takes any edge, face, vertex or sketch centerline of the part;
+    FreeCAD's attachment reads a reference in its own body's or part's coordinates, so a pick in
+    another moved body (or a closed sketch's centerline, drawn by sketchcenterlines outside the body)
+    came out off by that body's placement. Such a pick becomes the same element of a hidden
+    SubShapeBinder of it in body (one per object, reused), which follows the object's changes."""
     try:
         if obj is None or body is None or not sub or not body.isDerivedFrom("PartDesign::Body"):
             return obj, sub
@@ -275,7 +275,7 @@ def _line_in_plane(refs):
 
 
 def defaults(refs, distance=10.0, angle=45.0):
-    ""
+    """SolidWorks' first guess at the constraints, made again after each pick."""
     kinds = sorted(r.kind for r in refs)
     guess = {
         ("plane",): {"plane": "Distance"},
@@ -332,7 +332,7 @@ class Recipe:
 
 
 def recipe(refs):
-    ""
+    """_recipe, with the first reference's Flip normal (the plane turned over, as SolidWorks does)."""
     rec = _recipe(refs)
     picked = [r for r in refs if r.kind]
     rec.flip_normal = bool(picked and picked[0].flip_normal)
@@ -408,7 +408,7 @@ def _recipe(refs):
         def middle(base):
             n = base.Rotation.multVec(Z)
             if abs(abs(n.dot(nb)) - 1.0) > 1e-6:
-
+                # two planes at an angle: SolidWorks' Mid Plane is the bisector, through the line
                 # where they meet, half way round from the first to the second
                 d = n.cross(nb)
                 d.normalize()
@@ -436,7 +436,7 @@ def _recipe(refs):
         point = next(r for r in picked if r.kind == "point")
         rec = Recipe([curve.support(), point.support()], "NormalToEdge")
         if not curve.on_curve:
-
+            # SolidWorks keeps the plane's origin at the point unless Set origin on curve is on;
             # FreeCAD puts it on the curve, so it is slid across the plane to the point
             at = _point_of(point.obj, point.sub)
 
@@ -474,7 +474,7 @@ def _recipe(refs):
             return [base.inverse().multiply(App.Placement(a, App.Rotation(Z, m)))]
         return Recipe([plane.support()], "FlatFace", make_offset=through_points)
     if combo == [("curve", "Coincident")]:
-
+        # the plane the circle or arc lies in (SolidWorks: Coincident to a planar curve)
         edge = shape_of(*picked[0].support()).Edges[0]
         if type(edge.Curve).__name__ in ("Circle", "ArcOfCircle", "Ellipse", "ArcOfEllipse"):
             return Recipe([picked[0].support()], "Concentric")
@@ -487,13 +487,13 @@ def _recipe(refs):
         face = next(r for r in picked if r.kind == "cylinder")
         point = next(r for r in picked if r.kind == "point")
         if face.along_normal and _sketch_point(point):
-
+            # SolidWorks' Project along sketch normal: the point goes onto the face along its sketch's
             # normal (FreeCAD's tangent plane takes the nearest location: the other option)
             return Recipe([face.support(), point.support()], "TangentPlane",
                           make_offset=lambda base: [_along_normal(face, point, base)])
         return Recipe([face.support(), point.support()], "TangentPlane")
     if combo == [("cylinder", "Tangent")]:
-
+        # SolidWorks shows a tangent plane on the first pick already; Flip takes the other side
         face = picked[0]
         whole = face.obj.Shape          # one shape read: a component (App::Link) makes a new one each time (asmax-fix01)
         shape = whole.getElement(face.sub).Faces[0] if face.sub else shape_of(face.obj, face.sub).Faces[0]
@@ -534,9 +534,9 @@ def _frame(at, x, n):
 
 
 def _two_lines(picked, combo):
-    ""
-
-
+    """SolidWorks' planes from two edges or axes (Coincident to one, Parallel or Perpendicular to the
+    other, or Coincident to both), or through a point Parallel to two lines. The plane is attached to
+    the first line (it follows it) and placed from the other references as they were when made."""
     lines = [r for r in picked if r.kind == "line"]
     if len(lines) != 2:
         return None
@@ -585,7 +585,7 @@ def _two_lines(picked, combo):
 
 
 def _sketch_point(ref):
-    ""
+    """The point reference is a sketch's point (SolidWorks then offers the projection options)."""
     return ref is not None and ref.kind == "point" and getattr(ref.obj, "TypeId", "") == "Sketcher::SketchObject"
 
 
@@ -757,7 +757,7 @@ class _RefBox(QtWidgets.QWidget):
         self.on_curve.setObjectName("SWPlaneOriginOnCurve%d" % (index + 1))
         lay.addWidget(self.on_curve)
         self.on_curve.toggled.connect(lambda on: panel.set_on_curve(self.index, on))
-
+        # SolidWorks' projection options for a plane on a curved face at a sketch point
         self.nearest = QtWidgets.QRadioButton("Project onto nearest location on surface", self)
         self.nearest.setObjectName("SWPlaneProjectNearest%d" % (index + 1))
         self.along = QtWidgets.QRadioButton("Project along sketch normal", self)
@@ -768,7 +768,7 @@ class _RefBox(QtWidgets.QWidget):
             w.setVisible(False)
         self.along.toggled.connect(lambda on: panel.set_along_normal(self.index, on))
         self.flip_normal.toggled.connect(lambda on: panel.set_flip_normal(self.index, on))
-        self._k = 1.0
+        self._k = 1.0                   # mm per unit shown: a Distance is in the part's unit (SolidWorks)
         self.value.valueChanged.connect(lambda v: panel.set_value(self.index, v * self._k))
         self.flip.toggled.connect(lambda on: panel.set_flip(self.index, on))
         self.count.valueChanged.connect(lambda n: panel.set_count(self.index, n))
@@ -782,10 +782,10 @@ class _RefBox(QtWidgets.QWidget):
             except Exception as _fw_err:
                 _fw_log("refplane.py:sw_name", _fw_err)
                 self.pick.addItem(ref.name())
-        _mark(self.pick, active, need=need)
+        _mark(self.pick, active, need=need)   # pink while the plane still waits for it (SolidWorks)
         offered = OFFERED.get(ref.kind, ()) if ref is not None else ()
         try:
-            from . import refplanelook
+            from . import refplanelook          # SolidWorks' order, Set origin on curve under Perpendicular
             refplanelook.order(self, offered, ref is not None and ref.kind in ("curve", "line"))
         except Exception as _fw_err:
             _fw_log("refplane.py:order", _fw_err)
@@ -803,8 +803,8 @@ class _RefBox(QtWidgets.QWidget):
             self.flip.blockSignals(False)
         self.count.setVisible(valued)
         self.count_label.setVisible(valued)
-
-
+        # SolidWorks shows Flip normal under the first reference
+        # SolidWorks shows Flip normal on the empty page too; ticked before a pick, the first
         # reference picked takes it (no greyed control: Ati's rule)
         self.flip_normal.setVisible(self.index == 0)
         self.flip_normal.setEnabled(True)
@@ -874,7 +874,7 @@ def current():
 
 
 class _Escape(QtCore.QObject):
-    ""
+    """Esc in the graphics area is the cross, as in SolidWorks."""
 
     def __init__(self, panel):
         super().__init__()
@@ -893,7 +893,7 @@ class _Escape(QtCore.QObject):
 
 
 class PlanePanel:
-    ""
+    """The task dialog, dressed as SolidWorks' Plane PropertyManager."""
 
     def __init__(self, doc, body, picks=()):
         global _current
@@ -927,7 +927,7 @@ class PlanePanel:
                 pmboxes.bind(box.pick, lambda row, i=i: self.clear_ref(i), lambda i=i: self.clear_ref(i))
             except Exception as _fw_err:
                 _fw_log("refplane.py:769", _fw_err)
-
+        # SolidWorks keeps Flip normal in its own Options group under the three references
         options = QtWidgets.QWidget()
         options.setWindowTitle("Options")
         QtWidgets.QVBoxLayout(options).addWidget(self.boxes[0].flip_normal)
@@ -988,8 +988,8 @@ class PlanePanel:
             self._focus_value()
 
     def _focus_value(self):
-        ""
-
+        """pkg108: after a reference is picked the keyboard goes to the shown value field of the
+        last filled box (Distance / Angle), number selected, as SolidWorks."""
         def go():
             try:
                 for b in reversed(self.boxes):
@@ -1009,7 +1009,7 @@ class PlanePanel:
             return
         for i, r in enumerate(self.refs):
             if r is not None and r.obj == obj and r.sub == sub:
-                self.refs[i] = None
+                self.refs[i] = None             # a second pick takes it out, as in SolidWorks
                 self.active = i
                 return
         slot = self.active if self.refs[self.active] is None else \
@@ -1135,7 +1135,7 @@ class PlanePanel:
     def _show(self):
         for i, box in enumerate(self.boxes):
             box.show_ref(self.refs[i], i == self.active, need=i == self.active and self.refs[i] is None and not self.ok)
-            box.setVisible(True)
+            box.setVisible(True)             # pkg124: SolidWorks shows all three reference boxes from the start
 
     # --- check and cross
     def getStandardButtons(self):
@@ -1195,7 +1195,7 @@ class PlanePanel:
 
 
 # --------------------------------------------------------------------------- every reference kept
-
+# FreeCAD attaches the datum plane to one reference (or a mode's own set); SolidWorks keeps all of
 # them and rebuilds the plane from them. So each plane keeps its references and constraints too
 # (plain properties, safe in stock FreeCAD), and after each recompute a plane whose offset was
 # worked out from the other references (angle, parallel through a point, mid plane, tangent) is
@@ -1221,11 +1221,11 @@ def remember(plane, refs, index=0):
     _keep_dims(plane, refs)
 
 
-
+# SolidWorks' D1@Plane1 (the offset distance) and D1@Plane2 (the angle): dimensions equations,
 # configurations and design tables drive. Each reference with a value keeps it in a property of its
 # own, SWPlaneD1, SWPlaneD2 (refdims-fix01); the kept references read it back, so a value an equation
 # or a configuration writes moves the plane at the next rebuild. (The plane's Length and Width are only
-
+# its display size: no dimension in SolidWorks.)
 DIM_TYPES = {"Distance": "App::PropertyLength", "Angle": "App::PropertyAngle"}
 
 
@@ -1387,7 +1387,7 @@ class PlaneCommand:
     def Activated(self):
         doc = App.ActiveDocument
         body = body_of(doc)
-
+        # no body (an imported part, a plain Part solid): SolidWorks still adds the plane, so it
         # goes in the document (Part::DatumPlane) instead of asking for an active body
         picks = _picks_before(doc)
         QtCore.QTimer.singleShot(0, lambda: Gui.Control.showDialog(PlanePanel(doc, body, picks)))

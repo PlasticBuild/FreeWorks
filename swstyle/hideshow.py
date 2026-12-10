@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' heads-up Hide/Show Items flyout: a grid of toggle buttons, pressed while that kind of
+item shows (View Planes, View Axes, View Origins, View Sketches, Sketch Dimensions...), in the order
+of SolidWorks' View > Hide / Show menu (swmenus.py, copied from SolidWorks 2024 on Ati's PC). It
+was a 29-row text list with no pressed state, its first rows greyed with nothing picked.
 
-
-
-
-
-
-
-
-
+A click toggles that kind and the flyout stays open, so several kinds can be switched in one go;
+a click outside or Esc closes it. FreeCAD's Toggle Visibility, Show and Hide (for the picked items)
+and Show All follow under the grid as plain rows, only when they can do something, so none shows
+dead.
+"""
 
 _FW_SEEN = set()
 
@@ -25,10 +25,10 @@ def _fw_log(site, err):
 
 from PySide import QtCore, QtWidgets
 
-COLUMNS = 2
+COLUMNS = 2          # SolidWorks 2024 (live read 11-20): a palette 2 buttons wide, about 16 rows, no text
 BUTTON = 26
 MARGIN = 6
-
+# SolidWorks' View > Hide / Show order; None = a new row (the menu's separators)
 GRID = ("HideAllTypes", None,
         "ViewAllAnnotations", "ToggleAxisCross", "ViewTemporaryAxes", "ViewCameras", "ViewCenterOfMass",
         "ViewBoundingBox", "ViewCoordinateSystems", "ViewCurves", "ViewDimensionNames", "ViewLights",

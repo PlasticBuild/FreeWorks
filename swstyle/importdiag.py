@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Import Diagnostics (Tools > Evaluate > Import Diagnostics) for imported bodies.
 
+An imported STEP or IGES body is a plain Part::Feature in FreeCAD. The PropertyManager lists
+what is wrong with it, as SolidWorks does:
 
+- Faulty Faces: faces OpenCascade's checker finds invalid (bad trims, self-crossing edges...).
+- Gaps Between Faces: loops of edges that only one face uses, where the body is open.
 
-
-
-
-
-
-
-
-
-
+Attempt to Heal All fixes the faces, sews faces that nearly meet, fills the gaps that are left
+and makes a solid when the faces close up. Each problem in the list has its own Attempt to Heal
+on a right click, and a faulty face can also be removed. The body's shape is changed in place,
+as SolidWorks changes the imported feature; the cross takes everything back.
+"""
 
 _FW_SEEN = set()
 
@@ -285,7 +285,7 @@ def set_shape(obj, shape):
 
 # ---------------------------------------------------------------- the PropertyManager
 class ImportDiagnosticsPanel:
-    ""
+    """SolidWorks' Import Diagnostics PropertyManager."""
 
     def __init__(self, obj=None):
         self.obj = obj
@@ -528,7 +528,7 @@ class _Cmd:
         run()
 
     def IsActive(self):
-
+        # on as in SolidWorks; with nothing imported the page says so
         return App.ActiveDocument is not None and not Gui.Control.activeDialog()
 
 

@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Modify Configurations box, one for one, on the part's configuration table.
 
+One box for every way in: Configure Feature (a feature: Suppress, its own values and the
+dimensions of its sketch), Configure Dimension (one sketch dimension), Configure Equation (a
+global variable) and Configure Material (the part's material per configuration). A row per
+configuration and the last row <Creates a new configuration.>; a column per parameter.
 
+The columns use the same names as the ConfigurationManager, This configuration edits and design
+tables (configs.py): Suppress_<feature>, <feature>_<value>, <sketch>_<dimension>, Var_<variable>
+and Material, so every route sees the same values.
 
-
-
-
-
-
-
-
-
-
-
+Table views, as SolidWorks: right-click a column header to Hide it or Show all; Save Table View...
+keeps the visible columns under a name (in the part); the Table view list switches between them.
+"""
 
 _FW_SEEN = set()
 
@@ -81,8 +81,8 @@ def _value_column(obj, prop, header=None):
 
 
 def _length_unit(doc):
-    ""
-
+    """(symbol, size in mm) of the part's length unit: the table shows and takes lengths in it, as SolidWorks does
+    (its cells keep mm, the numbers the configurations' expressions read)."""
     try:
         from . import unitspage
         sym, k = unitspage.length_unit(doc)
@@ -124,7 +124,7 @@ def _typed_length(text, k):
 
 
 def dimension_names(sk):
-    ""
+    """[(constraint index, SolidWorks name, constraint name or "")] of a sketch's driving dimensions."""
     out, n = [], 0
     for i, c in enumerate(sk.Constraints):
         if c.Type not in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle"):
@@ -137,8 +137,8 @@ def dimension_names(sk):
 
 
 def _named(sk, index, wanted):
-    ""
-
+    """The constraint's name, giving it SolidWorks' D<n> when it has none (configured values need
+    a name to follow the table)."""
     c = sk.Constraints[index]
     if c.Name:
         return c.Name
@@ -182,8 +182,8 @@ _REVOLVES = ("PartDesign::Revolution", "PartDesign::Groove")
 
 
 def _shown_value(feature, prop):
-    ""
-
+    """Whether SolidWorks has a dimension for this value now: an extrude's depth only for a Blind
+    direction, its draft angle only with draft on; a revolve's angle only for a Blind angle."""
     t = feature.TypeId
     kind = str(getattr(feature, "Type", ""))
     if t in _EXTRUDES:
@@ -199,16 +199,17 @@ def _shown_value(feature, prop):
                            else getattr(feature, prop))) > 1e-9
             return on and (first if prop == "TaperAngle" else second)
     if t in _REVOLVES:
+        from . import revside          # FreeCAD 26.3: two sides are SideType, not Type "TwoAngles"
         if prop == "Angle":
-            return kind in ("Angle", "TwoAngles")
+            return revside.angle_used(feature)
         if prop == "Angle2":
-            return kind == "TwoAngles"
+            return revside.angle2_used(feature)
     return True
 
 
 def feature_columns(feature):
-    ""
-
+    """Configure Feature's columns: Suppress, the feature's dimensions (named D1@Feature, D2@Feature
+    as SolidWorks names them, never the property names), then its sketch dimensions."""
     from . import partextras
     out, n = [], 0
     for p in partextras.feature_values(feature):
@@ -365,8 +366,8 @@ class ModifyConfigurations(QtWidgets.QDialog):
         self._fit()
 
     def _fit(self):
-        ""
-
+        """SolidWorks sizes the box to its columns (up to the screen): every header and value shown, no sideways
+        scroll bar (at 550 x 240 the fourth column was cut off)."""
         g = self.grid
         try:
             g.resizeColumnsToContents()
@@ -598,9 +599,9 @@ class ModifyConfigurations(QtWidgets.QDialog):
 
 
 def _rebuild_kept(t, names):
-    ""
-
-
+    """SolidWorks rebuilds a configuration the Configure table changed, so its mass properties (a property linked to
+    "SW-Mass@@Long@Part1.SLDPRT") are its new ones: each changed one is rebuilt in the table's own Undo step, its mass
+    properties kept, and the shown one rebuilt again."""
     if not names:
         return
     from . import customprops

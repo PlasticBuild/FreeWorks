@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Draft types Parting Line and Step Draft (FreeCAD's Draft has the Neutral Plane
+type only).
 
+You pick a Direction of Pull (a plane or a flat face) and the Parting Lines (edges). For each
+parting edge the face next to it on the pull side is drafted (Other Face: the face on its other
+side), tapering in the direction of pull by the draft angle:
 
+- Parting Line: each face turns about its own parting edge, so the parting line stays where it
+  is (faces whose edges sit at different heights each turn about their own height).
+- Step Draft: every face turns about the Direction of Pull plane itself, which leaves steps where
+  the parting line is not flat.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Face propagation Along Tangent takes the faces joined tangentially too. The drafting itself is
+FreeCAD's PartDesign Draft, run per height in a hidden scratch document (multiradius'), so the
+result is the one FreeCAD's own Draft makes. Parting edges must lie square to the direction of
+pull (each edge at one height) for now.
+"""
 
 _FW_SEEN = set()
 
@@ -214,9 +214,9 @@ def _edge_line(edge):
 
 
 def _hinge(n, d, line, angle, outward=False):
-    ""
-
-
+    """A parting edge that is not level (it climbs along the pull): SolidWorks turns the face about
+    the edge itself, so the parting line stays where it is, by as much as it takes for the face to
+    lean the draft angle off the pull. (axis, turn angle in degrees), or None for a level edge."""
     import math
     if line is None:
         return None

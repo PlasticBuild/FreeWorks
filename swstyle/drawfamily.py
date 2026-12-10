@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Family Table on a drawing (Insert > Tables > Family Table, 2025 SP1): a tabulated drawing.
+One drawing shows a part family: the dimensions that change between configurations show a letter (A, B, C)
+and the table lists each configuration with that letter's value. The values come from the model's
+design table (configmanager), and the table follows it on Update Table or a rebuild.
 
-
-
-
-
-
-
-
-
+Rough match (the SolidWorks help read is still pending, drawings/sw-read-1113): the PM has Table Template,
+Table Position, Configurations (which rows), Columns (which design table parameters, each with its letter)
+and Options (Display dimensions as letters, Show parameter names), then Border and Layer like the other
+tables. Picking a dimension on the sheet ties it to the column picked in the list; a dimension whose value
+matches one parameter in the configuration shown is tied to it on its own."""
 
 _FW_SEEN = set()
 
@@ -31,7 +31,7 @@ from . import drawviews as DV
 from . import drawtables as DT
 
 KIND = "FamilyTable"
-LETTERS = "ABCDEFGHJKLMNPRSTUVWXYZ"
+LETTERS = "ABCDEFGHJKLMNPRSTUVWXYZ"      # SolidWorks-style letters, I O Q left out (read as numbers)
 
 
 def letter(n):

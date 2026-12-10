@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Tool first on every CommandManager button (PM thread; NO DEAD CONTROLS, greyed counts as dead).
 
+A button whose command cannot run yet (nothing picked, no sketch open, no study...) is not greyed: it is wrapped in a
+FreeWorks command SWStyle_TF_<native>, live whenever no other page is open. Clicked while its command can run, the
+wrapper just runs it (through featureflow, so every SolidWorks flow stays). Clicked before, SolidWorks' way:
 
+- sketch tools (dimensions, relations, sketch patterns, blocks, Quick Snaps...) with no sketch open ask for a plane
+  or face, open a sketch there and start the tool (fwsketch.sketchfirst); inside a sketch, a tool that still waits for
+  a pick says what to pick in the status bar and starts as soon as the pick is made;
+- the others open a PropertyManager named after the command that says what it needs ("Select a component.",
+  "Create a study first."), with a button for the step that makes it possible where there is one. A pick that fits
+  starts the command at once; OK with nothing yet says in red what is still missing.
 
-
-
-
-
-
-
-
-
-
-
-
-
+catalog keys stay as they are: register() puts each wrapper first in its button's natives and re-points the
+CommandManager's bindings. The Features tab in an empty part is the Features thread's solidfirstlive (not here).
+"""
 
 _FW_SEEN = set()
 
@@ -78,6 +78,11 @@ NEEDS = {
     "FCA_Activate": ("Select a FreeCAD assembly.", "any", []),
     "FCA_Simulation": ("Activate a FreeCAD assembly first.", None, [("Activate Assembly", "Assembly_ActivateAssembly")]),
     "Sketch3DPlane": _3D, "RepairSketch": _3D, "SketchChamfer": _3D,
+    # greyed with nothing picked before (sketch thread dead-control sweep 12-09): the page waits for the plane
+    "Sketch3DOnPlane": ("Select a plane or a flat face: the 3D sketch draws on it first.", "any", []),
+    # grey in a part with no body before (dead-control sweep 12-09): it is a base feature, it needs profiles first
+    "BossBoundary": ("Sketch the profiles first: Boundary Boss/Base joins two or more sketches or curves.", None,
+                     [("Sketch", "PartDesign_NewSketch")]),
     "PenDraw": _INK, "PenEraser": _INK, "PenSelect": _INK, "PenPowerModify": _INK, "PenRuler": _INK,
     "PenProtractor": _INK,
     "WE_PrimaryMember": _WELD, "WE_SecondaryMember": _WELD, "WE_InsertConnection": _WELD,
@@ -111,10 +116,10 @@ for _k in ("SIM_Duplicate", "SIM_Fixed", "SIM_Roller", "SIM_Hinge", "SIM_Elastic
 for _k in ("SM_CrossBreak", "SM_SweptFlange", "SM_Corners", "SM_ClosedCorner", "SM_WeldedCorner", "SM_CornerRelief",
            "SM_FormingTool", "SM_Gusset", "SM_Stamp", "SM_Vent", "SM_NormalCut", "SM_BendNotch", "SM_Unfold", "SM_Fold",
            "SM_Flatten", "SM_NoBends", "SM_UnfoldUpdate"):
-    NEEDS[_k] = _SHEETMETAL
+    NEEDS[_k] = _SHEETMETAL         # SolidWorks greys these until the part has a sheet metal body
 NEEDS["SM_CornerTrim"] = _FLATTENED
 NEEDS["SM_BendTableNew"] = NEEDS["SM_BendTableFile"] = _SHEETMETAL     # bendtable-1126 (Edit/Insert > Bend Table)
-
+# SolidWorks 2024 keeps these two live with no sheet metal: they start their own way
 NEEDS["SM_SweptFlange"] = ("Select an open profile sketch and a path.", "sketch", [])
 NEEDS["SM_FormingTool"] = ("Select the stopping face of the forming tool.", "any", [])
 NEEDS["SM_Convert"] = ("Select a face of a solid to stay fixed.", "any", [])
@@ -300,15 +305,15 @@ OPEN = []
 
 
 class WaitPanel:
-    ""
-
+    """SolidWorks' PropertyManager of a command that waits for what it needs: the need, a button for the step
+    that makes it possible, OK that says in red what is still missing."""
 
     def __init__(self, native, key, hint, pick, actions):
         self.native, self.key, self.hint, self.pick = native, key, hint, pick
         self.title = _label(native, key)
         self.form = QtWidgets.QWidget()
         self.form.setObjectName("SWToolFirst")
-
+        # SolidWorks: the page's first group is the yellow Message box itself (as Rib, Insert Component), not a
         # group named after the command holding a Message box (frame scan, PM thread 11-20)
         self.form.setWindowTitle("Message")
         self.form.setProperty("swstyle_pm_title", self.title)

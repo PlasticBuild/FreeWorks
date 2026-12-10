@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks assemblies on FreeCAD's Assembly workbench: components and mates.
 
+An assembly is FreeCAD's Assembly object in its own document. A component is an App::Link to
+a part's body in the part's own file, named the SolidWorks way, "Plate<1>", "Plate<2>". The
+first component inserted is fixed ("(f)" in the tree), as SolidWorks fixes it.
 
+A mate is one of FreeCAD's joints, made from the two picked faces, edges or points and named
+the SolidWorks way, "Coincident1". The joint keeps the SolidWorks mate type in FwMateType:
 
+    Coincident, Distance, Tangent   -> Distance joint (0 for Coincident and Tangent)
+    Parallel, Perpendicular, Angle  -> the joint of that name
+    Concentric                      -> Cylindrical (Slider with Lock rotation)
+    Lock                            -> Fixed
 
+Each reference holds the picked element twice ([element, element]): FreeCAD then puts the
+joint's frame on the face's centre or the circle's axis, the way SolidWorks mates whole faces,
+instead of on the vertex nearest the click.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+defined() says which components are fully defined: every mate gives equations between its two
+components; a component is fully defined when no motion that keeps them all is left for it
+(the rank of their Jacobian). That gives SolidWorks' "(-)" without asking the solver.
+"""
 
 _FW_SEEN = set()
 
@@ -47,7 +47,7 @@ JOINT = {"Coincident": "Distance", "Distance": "Distance", "Tangent": "Distance"
          "Rack Pinion": "RackPinion", "Screw": "Screw", "Profile Center": "Revolute",
          "Universal Joint": "Perpendicular"}
 ADVANCED = ("Profile Center", "Symmetric", "Width", "Path Mate", "Linear/Linear Coupler", "Distance Range",
-            "Angle Range")
+            "Angle Range")    # the Advanced Mates FreeWorks makes
 SLOT_PROP = "FwSlot"         # Slot: the constraint and its value
 VIRTUAL = ("Distance Range", "Angle Range", "Slot", "Path Mate", "Linear/Linear Coupler", "Cam", "InPlace")     # rows of their own; FreeCAD solves hidden joints for them
 SYMMETRIC_PROP = "FwSymmetric"       # Symmetric: the first entity ("component element") and the sign used
@@ -55,7 +55,7 @@ LIMITS = ("Distance Range", "Angle Range")    # limits set on the joint that let
 LIMIT_PROP = "FwLimit"               # Distance/Angle Range: host joint, min, max, zero offsets
 LIMITED_PROP = "FwLimitedBy"         # on the host joint: the range mates that set its limits
 WIDTH_PROP = "FwWidth"               # Width: the four picks ("component element") and the constraint
-MECHANICAL = ("Cam", "Gear", "Hinge", "Rack Pinion", "Screw", "Universal Joint", "Slot")
+MECHANICAL = ("Cam", "Gear", "Hinge", "Rack Pinion", "Screw", "Universal Joint", "Slot")    # the Mechanical Mates FreeWorks makes
 COUPLED = ("Gear", "Rack Pinion", "Screw")      # they couple motion (only while a component is dragged)
 NAMES = {"Gear": "GearMate", "Rack Pinion": "RackPinionMate", "Screw": "ScrewMate",
          "Profile Center": "ProfileCenter", "Distance Range": "LimitDistance",
@@ -92,7 +92,14 @@ def assembly_of(doc=None):
         key = ("assembly_of", doc.Name, g if g >= 0 else len(doc.Objects), g >= 0)
     except Exception:
         return _assembly_of(doc)
-    found = tickcache.get(key, lambda: _assembly_of(doc))
+    if g >= 0:
+        # asmgen's count moves on every object created, deleted or rebuilt: the answer is kept until then
+        # (kept for one pass of the event loop only, a document without an assembly was walked object by
+        # object on every rollback tick and tree paint)
+        from . import docgen
+        found = docgen.cached(key, lambda: _assembly_of(doc))
+    else:
+        found = tickcache.get(key, lambda: _assembly_of(doc))
     if found is not None:
         try:
             found.Name      # deleted since
@@ -146,9 +153,9 @@ _COMPS = {}     # (document, assembly) -> (change count, previews, components): 
 
 
 def components(asm):
-    ""
-
-
+    """The assembly's components, in tree order (not the one Insert Components still moves
+    with the pointer: SolidWorks lists it once it is placed). Kept while the document's change
+    count (asmgen) stays the same: a 300-component build asked for them thousands of times."""
     try:
         from . import asmgen
         g = asmgen.gen(asm.Document)
@@ -231,8 +238,8 @@ def is_flexible(comp):
 
 
 def set_flexible(asm, comp, flexible=True):
-    ""
-
+    """SolidWorks' Solve as Flexible / Rigid: flexible, the subassembly's own components move
+    with their mates in this assembly; rigid, it moves as one piece."""
     if not is_subassembly(comp) or is_flexible(comp) == flexible:
         return False
     fixed = comp in grounded(asm)
@@ -311,9 +318,9 @@ def _keep_flexible_holds(asm):
 
 
 def _load_parts(asm):
-    ""
-
-
+    """A part FreeCAD loaded only in part with its assembly (the objects the assembly shows) is
+    loaded fully: a change made to it there would not rebuild or be saved. SolidWorks opens the
+    components resolved. Lightweight and Large Design Review keep them as they are."""
     try:
         from . import saveas
         if saveas.open_mode(asm.Document) in ("Lightweight", "Large Design Review"):
@@ -343,8 +350,8 @@ def _load_parts(asm):
 
 
 def _front(doc):
-    ""
-
+    """FreeCADGui.reload gives the reloaded part a window of its own and makes it the active one: the assembly
+    opened (SolidWorks: the assembly's window, its parts load with no window brought up) is the active window again."""
     try:
         import FreeCADGui
         from PySide import QtWidgets
@@ -403,9 +410,9 @@ def _opened_file(doc):
 
 
 def _refresh_mates(asm):
-    ""
-
-
+    """The mates read their faces again: a part changed while the assembly was closed (saved, so
+    nothing is touched) leaves the mates on where its faces were, and solving keeps the old places.
+    SolidWorks rebuilds the assembly onto the part as it is now."""
     changed = False
     for j in joint_group(asm).Group:
         proxy = getattr(j, "Proxy", None)
@@ -434,9 +441,9 @@ def _own_grounds(asm):
 
 
 def _hold_flexible(asm, comp):
-    ""
-
-
+    """A fixed subassembly made flexible: FreeCAD takes the subassembly's own hold away (it can
+    hold only rigid ones). SolidWorks keeps it fixed and its components move with its mates, so
+    the hold goes on the components its own file fixes (its first one when it fixes none)."""
     src = getattr(comp, "LinkedObject", None)
     mine = sub_components(comp)
     if src is None or not mine:
@@ -476,7 +483,7 @@ def source_label(obj):
             if target in components(holder.LinkedObject):
                 if target.Document is obj.Document:
                     # a virtual subassembly: its components share this document's labels
-
+                    # (Pin<1>004); SolidWorks shows Pin<1>
                     import re
                     return re.sub(r"(<\d+>)\d{3}$", r"\1", target.Label)
                 return target.Label          # FreeCAD's copy links the subassembly's own component
@@ -548,7 +555,7 @@ def insert(asm, target, placement=None):
     if placement is not None and not first:
         link.Placement = placement
     if sub:
-        link.Rigid = True
+        link.Rigid = True       # SolidWorks inserts a subassembly rigid
     if first:
         fix(asm, link)
         asm.Document.recompute()
@@ -608,14 +615,14 @@ def fix(asm, comp):
     joint.Label = "Fixed (%s)" % comp.Label
     if App.GuiUp:
         _ja().ViewProviderGroundedJoint(joint.ViewObject)
-        _quiet(joint, tree=False)
+        _quiet(joint, tree=False)       # SolidWorks shows (f) on the component instead
     return joint
 
 
 def _quiet(joint, tree=True):
-    ""
-
-
+    """No joint frames or lock in the 3D view, as SolidWorks shows none for a mate. A mate keeps
+    its row (and stays visible, so the row is not greyed): its frame markers are taken out of
+    its view instead; FreeCAD makes them again when the file opens, so refresh calls this again."""
     if not App.GuiUp:
         return
     try:
@@ -642,7 +649,7 @@ def quiet_all(asm):
                 for joint in g.Group:
                     _quiet(joint)
     if App.GuiUp:
-        for o in asm.Group:
+        for o in asm.Group:     # FreeCAD's Exploded_Views folder: SolidWorks lists exploded views in the
             if o.TypeId == "Assembly::ViewGroup" and o.ViewObject is not None:      # ConfigurationManager only
                 try:
                     if o.ViewObject.ShowInTree:
@@ -652,9 +659,9 @@ def quiet_all(asm):
 
 
 class temp_ground:
-    ""
-
-
+    """Components held still for one solve or one motion calculation (hidden FreeCAD grounded
+    joints, taken out again after). SolidWorks solves an assembly with nothing fixed, and its
+    motors turn a component relative to the ground; FreeCAD needs a grounded component for both."""
 
     def __init__(self, asm, comps):
         self.asm, self.comps, self.joints = asm, [c for c in comps if c is not None], []
@@ -733,11 +740,11 @@ def _ref_geometry(comp, sub):
 
 
 def _tangent_datum(joint):
-    ""
-
-
-
-
+    """asmpkg350: SolidWorks' Tangent of a round face and an origin plane. FreeCAD's solver sees no face on
+    an origin plane and lays the two joint frames into one plane (the pin stood up, or did not move). The
+    round face's frame is set on its line nearest the plane, facing the plane: the same planar solve then
+    holds the round face on the plane, on the side it is on now (shown and kept as Tangent).
+    True when set."""
     import UtilsAssembly
     try:
         refs = [(joint.Reference1, 1), (joint.Reference2, 2)]
@@ -781,16 +788,16 @@ def _tangent_datum(joint):
 
 
 def hold_reference(asm, obj):
-    ""
-
-
+    """A sketch of the assembly (or its centerlines) picked for a mate stays where it is, as SolidWorks
+    keeps assembly sketch geometry: FreeCAD's solver would move anything a joint names that is not
+    grounded. A hidden grounded joint holds it (no row in the tree)."""
     try:
         if obj is None or obj in components(asm) or obj in grounded(asm):
             return None
         if obj.TypeId in ("App::Link", "Assembly::AssemblyLink", "Assembly::AssemblyObject"):
             return None
         # asmpkg349: the assembly's own reference geometry too (its Top/Front/Right planes, axes and origin
-
+        # point, and Plane1 / Axis1 / Point1 / Coordinate System1 made in the assembly): SolidWorks mates to them
         # every day, and FreeCAD's solver moved the reference instead of the component (nothing happened)
         if not (obj.isDerivedFrom("Part::Part2DObject") or obj.isDerivedFrom("Part::Feature")
                 or obj.isDerivedFrom("App::Origin") or obj.isDerivedFrom("App::DatumElement")
@@ -886,9 +893,9 @@ def element(comp, sub):
 
 
 def _datum_face(comp, sub):
-    ""
-
-
+    """asmpkg350: a flat face standing in for an origin plane (FreeCAD's Top/Front/Right planes have no
+    shape): SolidWorks offers and checks the same mates on them as on any flat face (Tangent, Parallel,
+    Perpendicular, Distance, Angle, not only Coincident and Lock)."""
     g = _datum_plane(comp, sub)
     if g is None:
         return None
@@ -972,8 +979,8 @@ def _geometry(shape):
 
 
 def allowed(s1, s2, refs=None):
-    ""
-
+    """The mates SolidWorks offers for two picked shapes (standard, then mechanical); refs
+    ((component, element) twice) let it see a slot the picks belong to."""
     out = _allowed(s1, s2)
     if s1 is not None and s2 is not None and sorted((s1.ShapeType, s2.ShapeType)) == ["Edge", "Vertex"]:
         out = out + ("Path Mate",)      # a vertex on a path
@@ -1032,9 +1039,9 @@ def _allowed(s1, s2):
 
 
 def profile(shape):
-    ""
-
-
+    """A profile SolidWorks' Profile Center centres: ("circle", centre, normal) for a circular
+    edge or a flat face bounded by one, ("rect", centre, normal, edge direction) for a flat
+    face bounded by four straight edges at right angles; else None."""
     if shape is None:
         return None
     if shape.ShapeType == "Edge":
@@ -1062,8 +1069,8 @@ def _kind(shape, g):
 
 
 def first_choice(s1, s2):
-    ""
-
+    """SolidWorks' pick when the mate pop-up opens: Concentric for two round faces, Tangent for
+    a round face and a flat one, else Coincident."""
     options = allowed(s1, s2)
     for kind in ("Concentric", "Tangent", "Coincident"):
         if kind in options:
@@ -1120,7 +1127,7 @@ def joint_type(kind, lock_rotation=False, reverse=False):
 
 
 def _straight_edges(*refs):
-    ""
+    """True for two straight edges (SolidWorks' Coincident of two lines: one on the other's line)."""
     try:
         for c, sub in refs:
             e = element(c, sub if isinstance(sub, str) else (sub or [""])[0])
@@ -1142,7 +1149,7 @@ def _reverse(kind, value):
 
 
 def pinion_diameter(s1, s2):
-    ""
+    """SolidWorks' first Pinion pitch diameter: the picked round face's or edge's diameter."""
     for s in (s1, s2):
         g = geometry(s)
         if g is not None and g[0] == "axis" and len(g) > 3 and g[3] > 0:
@@ -1151,7 +1158,7 @@ def pinion_diameter(s1, s2):
 
 
 def gear_diameters(s1, s2):
-    ""
+    """SolidWorks' first Gear ratio: the picked round faces' or edges' diameters."""
     out = []
     for s in (s1, s2):
         g = geometry(s)
@@ -1192,13 +1199,14 @@ class _no_creation_solve:
 
 
 def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False, name=None, side=None, ball=False,
-             offsets=None):
+             offsets=None, *, preserve_pose=False):
     """Makes the mate; ref = (component, element). value is the distance (mm) or angle (deg).
     side: a Distance's side (+1/-1) taken over from a mate it re-makes; None measures it.
     ball: a Coincident of two points one of which is a straight edge's middle (Select Midpoint):
     FreeCAD's Ball joint, the two joint frames' origins meeting.
     offsets: {1|2: App.Vector} a side's joint frame moved off its vertex, in its part's axes (a Select
     Midpoint edge: the vertex at its start and the way to its middle).
+    preserve_pose: bind the saved connectors without a pre-solve or placement change.
     Returns the joint."""
     import UtilsAssembly
     JO = _ja()
@@ -1229,7 +1237,12 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
     joint.Label = name or _next_mate_name(asm, kind)
     set_value(joint, kind, value)
     with _no_creation_solve():      # solved once below: FreeCAD's own solve here doubled the time
-        joint.Proxy.setJointConnectors(joint, [[ref1[0], [ref1[1], ref1[1]]], [ref2[0], [ref2[1], ref2[1]]]])
+        connectors = [[obj, [sub, sub]] for obj, sub in (ref1, ref2)]
+        if preserve_pose:
+            joint.Reference1, joint.Reference2 = connectors
+            joint.Proxy.updateJCSPlacements(joint)
+        else:
+            joint.Proxy.setJointConnectors(joint, connectors)
         for i, off in (offsets or {}).items():
             jref = joint.Reference1 if i == 1 else joint.Reference2
             mine = ref1 if i == 1 else ref2
@@ -1238,6 +1251,11 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
         if offsets:
             joint.Proxy.updateJCSPlacements(joint)
         if kind == "Distance":
+            if preserve_pose and side is None:
+                first = UtilsAssembly.getJcsGlobalPlc(joint.Placement1, joint.Reference1)
+                second = UtilsAssembly.getJcsGlobalPlc(joint.Placement2, joint.Reference2)
+                axis = first.Rotation.multVec(V(0, 0, 1))
+                side = -1 if (second.Base - first.Base).dot(axis) < -1e-6 else 1
             set_distance_side(joint, side)  # held on the side the components are on now
             set_value(joint, kind, value)
         elif kind == "Rack Pinion":
@@ -1246,6 +1264,9 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
             _tangent_datum(joint)
     if kind == "Concentric" and lock_rotation:
         keep_turn(joint, before)
+    if preserve_pose:
+        _quiet(joint)
+        return joint
     if flip:
         joint.Proxy.flipOnePart(joint)
     if kind == "Universal Joint":
@@ -1268,7 +1289,7 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
         if not ok and kind == "Concentric":
             ok = _misaligned(asm, joint, before)
             if not ok and _all_hold(asm, inner=True):
-
+                # last: SolidWorks takes a Concentric that already holds and agrees with the others
                 # (a rigid rod-and-piston subassembly on the crank pin and in the bore): FreeCAD's
                 # solver gives up on the freedom held twice (and drives the parts off on the next
                 # recompute), so the mate is kept out of the solve and checked after each one instead
@@ -1334,9 +1355,9 @@ def _turn(plc, before):
 
 
 def _angle_frames(joint):
-    ""
-
-
+    """FreeCAD's Angle is the angle between the mate's two frames, and a face's frame can face into
+    its part (a pad's side): then 30 between the frames is 150 between the faces. The second frame
+    is turned over so both face out of their faces, as SolidWorks measures. True when turned."""
     import UtilsAssembly
     z = App.Vector(0, 0, 1)
     flips = 0
@@ -1370,10 +1391,10 @@ def _angle_frames(joint):
 
 
 def _angle_nearest(asm, joint, before, ok):
-    ""
-
-
-
+    """SolidWorks' Angle mate turns the component the near way from where it is, also from parallel
+    faces (where FreeCAD's solver finds no direction and gives up), to the angle between the faces
+    (FreeCAD measures between its frames, which can face into a part: 150 for 30). Tries the turn
+    about each axis the component may turn about and keeps the smallest. True when solved."""
     import math
     import UtilsAssembly
     try:
@@ -1454,11 +1475,11 @@ def _angle_nearest(asm, joint, before, ok):
 
 
 def keep_turn(joint, before=None):
-    ""
-
-
-
-
+    """SolidWorks' Concentric with Lock rotation keeps the turn the components have now about
+    their axis. FreeCAD's Slider lines up the two faces' own frames, whose x axes come from
+    each face's seam: a part turned (or flipped over) to meet them. The second frame is given
+    the turn that makes the two agree once the axes are in line (the nearer way along them).
+    before: the placements before FreeCAD's own connect moved one onto the other."""
     try:
         def frame(which):
             comp = getattr(joint, "Reference%d" % which)[0]
@@ -1577,9 +1598,9 @@ def _line_plane(joint):
 
 
 def _line_on_plane(asm, joint, before):
-    ""
-
-
+    """An edge standing across a face (a post's upright edge on a plate): FreeCAD's solver cannot
+    start from square-on. SolidWorks turns the free part the least way so the edge lies along the
+    face: do that first, then solve again. True when the mate then holds."""
     try:
         (c_ln, p_ln, d), (c_pl, p_pl, n) = _line_plane(joint)
         fixed = set(grounded(asm))
@@ -1604,9 +1625,9 @@ def _line_on_plane(asm, joint, before):
 
 
 def _point_on_plane(asm, joint, before):
-    ""
-
-
+    """FreeCAD 1.1's point-in-plane solve leaves the part that owns the plane where it is (it
+    reports solved): the free part is first slid along the plane's normal onto the point, the
+    least move as SolidWorks makes it, and solved again. True when the mate then holds."""
     try:
         pt, pl = _point_plane(joint)
         gap, n = _point_plane_gap(joint)
@@ -1649,7 +1670,7 @@ def _presolved(asm, joint, before):
                 moving, m_plc, m_ref, f_plc, f_ref = c1, joint.Placement1, joint.Reference1, joint.Placement2, joint.Reference2
             move = _least_move(joint, moving is c2)
             if move is not None:
-
+                # SolidWorks moves the component the least way onto the mate: a face slides along
                 # its normal, an axis across itself, and a turn only lines up the normals (axes);
                 # matching FreeCAD's whole joint frames spun the part round as well (a rod put on
                 # a crank web came out upside down)
@@ -1797,10 +1818,10 @@ def _axis_dir(joint):
 
 
 def _held_by_concentric(asm, joint):
-    ""
-
-
-
+    """Both components of the new mate are already tied by an exact Concentric on a parallel axis
+    (or one is fixed and the other has one): a second Concentric off its axis would only over
+    define. A Concentric on a crossing axis (a piston on its pin, then in its bore) holds other
+    freedoms: SolidWorks solves the two together."""
     refs = [r[0] for r in (joint.Reference1, joint.Reference2) if r and r[0] is not None]
     fixed = set(grounded(asm))
     mine = _axis_dir(joint)
@@ -1849,12 +1870,34 @@ def _movement(asm, before, info=None):
     return total
 
 
+def _round_distance(joint):
+    """A mate other than Concentric with a cylindrical face in it (param MateCoaxialGuard, on by default): trying
+    it the other way round (flipOnePart + solve) crashes FreeCAD's assembly solver (a Distance between two
+    round faces, a Coincident of a round face and a vertex...)."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("MateCoaxialGuard", True):
+            return False
+        if mate_type(joint) == "Concentric":
+            return False
+        for r in (joint.Reference1, joint.Reference2):
+            el = element(r[0], r[1][0])
+            g = geometry(el)
+            if g is not None and g[0] == "axis" and getattr(el, "ShapeType", "Face") == "Face":
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def _optimize(asm, joint, before):
     """Optimize component placement when adding mates: of the two alignments the one that moves
     the components least (the mate is solved now; it is tried the other way round too)."""
     from . import asmoptions
     if not asmoptions.optimize_placement():
         return
+    if _round_distance(joint):
+        return      # RC1 crash guard: a mate on a round face tried the other way round crashes FreeCAD's
+                    # assembly solver
     import UtilsAssembly
     first = _save_placements(asm)
     info = {}
@@ -1883,7 +1926,7 @@ def _optimize(asm, joint, before):
         m = _movement(asm, before)
         if m < best - 1e-6:
             best, keep = m, _save_placements(asm)
-
+    # SolidWorks' least move: the free component turned only to line up the axes (normals) the
     # nearer way and slid onto the other pick; FreeCAD's whole-frame match (either way round)
     # could also turn it end for end (a yoke inserted ears down came back upright)
     fixed = set(grounded(asm))
@@ -1907,9 +1950,9 @@ def _optimize(asm, joint, before):
 
 
 def _held_by_other(asm, joint, comp):
-    ""
-
-
+    """True when another mate in force holds comp: the least move then breaks that mate, and
+    FreeCAD's solver can crash pulling it back (a Concentric right after a Coincident); the
+    solved placement already keeps the other mate, as in SolidWorks."""
     try:
         for j in joint_group(asm).Group:
             if j is joint or not hasattr(j, "JointType") or getattr(j, "Suppressed", False):
@@ -1923,9 +1966,9 @@ def _held_by_other(asm, joint, comp):
 
 
 def _keep_along(asm, joint, before):
-    ""
-
-
+    """A Concentric (or two lines' Coincident) leaves a component free along the axis: SolidWorks
+    leaves it where it was along it, FreeCAD's solver slides it to the other pick's middle (a pin
+    mated to a hole jumped into it). Slid back along the axis when the other mates allow it."""
     try:
         fixed = set(grounded(asm))
         moved = [c for c in components(asm) if c.Name in before and c not in fixed
@@ -1990,10 +2033,10 @@ def _set_redundant(joint, on):
 
 
 def _square_from_parallel(asm, joint, before):
-    ""
-
-
-
+    """A Perpendicular from two exactly parallel picks (two flat faces lying on each other, or a
+    suggested Coincident switched to Perpendicular): FreeCAD's solver has no direction to turn
+    from there and fails. SolidWorks turns the moving component square; so does this: tip it
+    a few degrees and solve again. False (and nothing moved) when that does not hold either."""
     try:
         fixed = set(grounded(asm))
         parts = [_part_of(asm, joint.Reference2), _part_of(asm, joint.Reference1)]
@@ -2020,10 +2063,10 @@ def _square_from_parallel(asm, joint, before):
 
 
 def _lay_tangent(asm, joint, before):
-    ""
-
-
-
+    """asmpkg350: SolidWorks' Tangent of a round face and a plane from a pin standing on the plane, or
+    tilted to it: SolidWorks turns the component the least way that lays its axis parallel to the plane,
+    then holds it on the plane. FreeCAD's solver gives up from there. The round face's component is
+    turned (about its own middle), then solved. False (and nothing moved) when that does not hold."""
     try:
         refs = [joint.Reference1, joint.Reference2]
         geo = [_ref_geometry(r[0], r[1][0]) for r in refs]
@@ -2097,9 +2140,9 @@ def _part_of(asm, ref):
 
 
 def _hold_pose(asm, joint, before):
-    ""
-
-
+    """Lock: the two components keep the place they have to each other now (SolidWorks' Lock
+    "maintains the position and orientation between two components"); FreeCAD's Fixed joint
+    would snap their mate frames together, so its second offset takes up the difference."""
     def back():
         for comp, plc in before or []:
             comp.Placement = plc    # where they were before FreeCAD's connect and solve moved them
@@ -2130,18 +2173,18 @@ DIST_SIDE_PROP = "FwDistanceSide"    # Distance: +1/-1, FreeCAD's signed distanc
 
 
 def distance_side(joint):
-    ""
-
-
+    """SolidWorks' Distance is not signed: it holds on the side the components are on when it is
+    made, and Flip dimension puts them on the other. FreeCAD's Distance is signed along the first
+    pick's axis, so the side found when the mate was made is kept as +1 or -1."""
     side = getattr(joint, DIST_SIDE_PROP, 0)
     return -1 if side < 0 else 1
 
 
 def _facing_side(joint, z1):
-    ""
-
-
-
+    """Two flat faces turned to each other (their outward normals opposite, as a gear's bottom on a
+    housing's top): SolidWorks' Distance holds them apart, the gap between the two outsides, even
+    when the part was put in overlapping the other. +1/-1 along z1 (the first pick's JCS axis),
+    or None when the picks are not two opposed flat faces."""
     try:
         s1 = element(joint.Reference1[0], joint.Reference1[1][0])
         s2 = element(joint.Reference2[0], joint.Reference2[1][0])
@@ -2187,7 +2230,7 @@ def set_distance_side(joint, side=None):
 
 
 def distance_value(joint):
-    ""
+    """The Distance mate's value as SolidWorks shows it (negative with Flip dimension)."""
     v = getattr(joint, "Distance", 0.0)
     return float(getattr(v, "Value", v)) * distance_side(joint)
 
@@ -2340,8 +2383,8 @@ def _signs(asm, joint):
 
 
 def _kept(asm, joint, signs):
-    ""
-
+    """Every mate holds, and every other mate keeps its alignment (a mate turned round onto its
+    other side still "holds": SolidWorks' flip turns only the flipped mate over)."""
     if not all(satisfied(m) for m in mates(asm) if not getattr(m, "Suppressed", False)):
         return False
     for m in mates(asm):
@@ -2353,9 +2396,9 @@ def _kept(asm, joint, signs):
 
 
 def flip(asm, joint):
-    ""
-
-
+    """Flip Mate Alignment: the component turned over onto the other side of the mate, as
+    SolidWorks turns it about an axis its other mates allow (FreeCAD turns it about the mate
+    frame's x axis only, which its other mates can forbid: then nothing flipped)."""
     import UtilsAssembly
     before = _save_placements(asm)
     _unsuppress(joint)
@@ -2551,7 +2594,7 @@ def satisfied(joint, tol=1e-3):
     success for mates that contradict each other (two Coincident mates on parallel faces 10 mm
     apart), so each mate is checked again on the real geometry."""
     if _exploded_now(joint):
-        return True
+        return True         # an exploded view is a look: SolidWorks leaves the mates alone until Collapse
     kind = mate_type(joint)
     if kind == "Path Mate":
         from . import asmpath
@@ -2592,10 +2635,12 @@ def satisfied(joint, tol=1e-3):
     if kind == "Slot":
         return slot_holds(joint, tol)
     if kind == "Screw":
-        kind = "Concentric"
+        kind = "Concentric"     # SolidWorks' Screw holds the two concentric
     if g1 is None or g2 is None or kind in ("Lock",) + MECHANICAL:
         return True     # a mechanical mate couples motion only: nothing to hold where they are
     t1, t2 = g1[0], g2[0]
+    if kind in ("Coincident", "Distance") and _offset_frames(joint):
+        return _offset_holds(joint, t1, t2, kind, tol)
     value = abs(float(getattr(joint, "Distance", 0) or 0))
     if kind in ("Coincident", "Tangent", "Distance"):
         target = 0.0 if kind != "Distance" else value
@@ -2639,9 +2684,35 @@ def satisfied(joint, tol=1e-3):
     return True
 
 
-def _mark(joint, ok):
-    ""
+def _offset_frames(joint):
+    """True when a side's mate frame is moved off its element (Offset1/Offset2): the element alone no longer
+    says where the mate holds (a SOLIDWORKS plane the part opened without, taken from a parallel face; a
+    circle's centre carried by its vertex)."""
+    for k in (1, 2):
+        off = getattr(joint, "Offset%d" % k, None)
+        if off is not None and off.Base.Length > 1e-9:
+            return True
+    return False
 
+
+def _offset_holds(joint, t1, t2, kind, tol):
+    import UtilsAssembly
+    try:
+        f1 = UtilsAssembly.getJcsGlobalPlc(joint.Placement1, joint.Reference1)
+        f2 = UtilsAssembly.getJcsGlobalPlc(joint.Placement2, joint.Reference2)
+    except Exception:
+        return True
+    target = abs(float(getattr(joint, "Distance", 0) or 0)) if kind == "Distance" else 0.0
+    if "plane" in (t1, t2):
+        p, o = (f1, f2) if t1 == "plane" else (f2, f1)
+        n = p.Rotation.multVec(V(0, 0, 1))
+        return abs(abs(n.dot(o.Base - p.Base)) - target) < tol * 10
+    return abs((f2.Base - f1.Base).Length - target) < tol * 10
+
+
+def _mark(joint, ok):
+    """Flags a mate that could not be solved and leaves it out of the solve (suppressed), so
+    the rest of the assembly keeps solving, as SolidWorks keeps it in the tree with its error."""
     if hasattr(joint, ERROR_PROP) and getattr(joint, ERROR_PROP) != (not ok):
         setattr(joint, ERROR_PROP, not ok)
     if not ok:
@@ -2666,10 +2737,10 @@ def _mesh_turn(comp, axis, deg, centre):
 
 
 def follow_cross(asm, moved):
-    ""
-
-
-
+    """SolidWorks' Universal Joint passes a shaft's turn to the other shaft about its own axis. FreeCAD
+    holds it as a Perpendicular between two arms (cross()), and its static solve shares a typed turn
+    between both shafts. The other shaft is turned here until its arm is square to the first arm again,
+    so the solve has nothing to undo (the smaller of the two turns that do it). Returns those it turned."""
     out = []
     if moved is None:
         return out
@@ -2711,11 +2782,11 @@ def follow_cross(asm, moved):
 
 
 def follow_mesh(asm, moved, before):
-    ""
-
-
-
-
+    """SolidWorks' Gear and Rack Pinion mates follow a component turned or moved with Move / Rotate
+    Component: FreeCAD couples them only in its own drag, its solve leaves the meshing part where it is
+    (Screw is held by screw_follow after the solve).
+    The meshing part is turned (or slid) to match the move of moved (its placement was before); the
+    solve that follows does the rest. Returns the components it moved."""
     if moved is None or before is None:
         return []
     out = []
@@ -2775,9 +2846,9 @@ def follow_mesh(asm, moved, before):
 
 
 def solve(asm, before=None):
-    ""
-
-
+    """Solves; True when FreeCAD's solver found a position for every mate. When it found none
+    the components stay where they were, as SolidWorks leaves them (FreeCAD's solver would
+    leave them half way)."""
     import UtilsAssembly
     if before is None:
         before = _save_placements(asm)
@@ -2841,9 +2912,9 @@ def _retried_key(asm, errs):
 
 
 def _retry_errors(asm, before, comps):
-    ""
-
-
+    """SolidWorks re-checks a mate with an error on every rebuild: once the mate it fought with
+    is deleted, suppressed or edited, it solves again and its error goes. Here the mates switched
+    off for an error are tried again whenever the other mates changed since they last failed."""
     errs = [j for j in mates(asm) if (mate_error(j) or is_redundant(j)) and getattr(j, "Suppressed", False)
             and not getattr(j, "FwUserSuppressed", False) and not is_misaligned(j)]
     tag = (asm.Document.Name, asm.Name)
@@ -2979,12 +3050,12 @@ def _why(k):
 
 
 def _solve_cluster(asm, changed):
-    ""
-
-
-
-
-
+    """SolidWorks solves only the components a change reaches: here the mates joined to what
+    changed (a moved component, an edited or new mate), through components that are not fixed,
+    are solved and the rest of the assembly sits out (its mates suppressed for this one solve).
+    FreeCAD's solver takes the whole assembly as one system: 300 mates in 20 separate stacks
+    took 15 s a solve, one stack takes a few ms. None (a whole solve) when the change cannot be
+    traced to components and mates, or reaches most of the assembly."""
     try:
         group = joint_group(asm)
         if group is None:
@@ -3064,10 +3135,10 @@ def _solve_cluster(asm, changed):
 
 
 class quiet_edit:
-    ""
-
-
-
+    """Edit Assembly (FreeCAD's setEdit) solves the whole assembly first: 9-15 s at 300 mates,
+    though an assembly just opened or rebuilt already holds. SolidWorks opens it as it is. When
+    every mate holds already, the mates sit out that one solve (suppressed for it, their touched
+    state put back), so nothing moves and the edit opens at once."""
 
     def __init__(self, asm):
         self.asm, self.out, self.token = asm, [], None
@@ -3116,7 +3187,7 @@ class quiet_edit:
 
 def _solve_now_real(asm, comps):
     if comps:
-
+        # nothing fixed (every component floated): SolidWorks still solves the mates; FreeCAD
         # needs one component held, so the first is held for this solve
         with temp_ground(asm, comps[:1]):
             return asm.solve()
@@ -3127,9 +3198,9 @@ def _solve_now_real(asm, comps):
 
 
 def _solve_nudged(asm, result):
-    ""
-
-
+    """FreeCAD's solver can fail on placements it solves a hair away (a crank at one exact angle,
+    "vector::_M_range_check"): the free components are turned 1e-4 rad and solved once more, as
+    SolidWorks solves it; when that fails too everything is put back."""
     fixed = set(grounded(asm))
     free = [c for c in components(asm) if c not in fixed]
     if not free:
@@ -3174,7 +3245,7 @@ def _solved(asm, before, result):
         # FreeCAD's solver can give up on mates that hold the same freedom twice though they
         # agree (a rigid rod-and-piston subassembly on the crank pin and in the bore), or throw
         # at its very end on a flexible subassembly (an index out of range) after placing every
-
+        # component right. SolidWorks takes mates that agree: every mate holds, so it is solved
         result = 0
     if result == 0 and not all(satisfied(j) for j in mates(asm)
                                 if (not getattr(j, "Suppressed", False) and not mate_error(j)) or is_redundant(j)):
@@ -3198,12 +3269,12 @@ def _part_for(asm, joint):
 
 
 def couple(asm, joint):
-    ""
-
-
-
-
-
+    """What FreeCAD needs besides its own joint for SolidWorks' Rack Pinion and Screw:
+    - Rack Pinion: the rack first, and the rack on a Slider along its edge (FreeCAD turns the
+      pinion only when the rack slides on one; held by flat faces it does not). Made after the
+      solve, so the Slider starts where the rack's other mates hold it.
+    - Screw: SolidWorks' Screw holds the two concentric too (FreeCAD's Screw only couples).
+    True when it made a hidden joint (the assembly wants solving again)."""
     kind = mate_type(joint)
     for old in _part_for(asm, joint):
         asm.Document.removeObject(old.Name)
@@ -3272,11 +3343,11 @@ def _screw_store(joint, state=None):
 
 
 def screw_follow(asm):
-    ""
-
-
-
-
+    """SolidWorks' Screw holds always: a turn of one component moves the other along the axis
+    (the travel per turn), and a push along the axis turns it. FreeCAD's solver couples a screw
+    only while a component is dragged, so after any other solve (Rotate Component, a typed
+    move, a motor) the one that moved drives the other here. Returns the states to keep once
+    the solve is taken."""
     keep = []
     fixed = set(grounded(asm))
     for joint in mates(asm):
@@ -3362,8 +3433,8 @@ def _faces(joint_or_refs):
 
 
 def picked_value(kind, refs):
-    ""
-
+    """SolidWorks' value between the picks: the distance between the two parallel flat faces
+    (signed along the first face's normal), or the angle between their normals (degrees)."""
     g1, g2 = _faces(refs)
     if kind == "Distance Range":
         return g1[2].dot(g2[1] - g1[1])
@@ -3397,7 +3468,7 @@ def limit_host(asm, kind, refs, skip=None):
             continue
         comps = {j.Reference1[0], j.Reference2[0]}
         if comps != {c1, c2}:
-
+            # asmpkg351: SolidWorks limits the two picked components whatever lets them move: a lever on a
             # pin that is locked to the base (the Concentric is lever-pin, the range lever-base)
             a1, a2 = _rigid_set(asm, c1), _rigid_set(asm, c2)
             r1, r2 = j.Reference1[0], j.Reference2[0]
@@ -3460,8 +3531,8 @@ def _rate(kind, host, refs):
 
 
 def make_limit(asm, kind, refs, low, high, joint=None):
-    ""
-
+    """SolidWorks' Distance or Angle range mate: low..high between the picks. Kept as its own
+    row (LimitDistance1); the limits themselves go on the host joint. Returns (mate, message)."""
     host = limit_host(asm, kind, refs)
     if host is None and kind == "Distance Range" and _free_range_ok(refs):
         return _make_free_range(asm, refs, low, high, joint)
@@ -3521,9 +3592,9 @@ def _new_limit(asm, kind, joint):
 
 
 def _make_free_range(asm, refs, low, high, joint):
-    ""
-
-
+    """SolidWorks' Distance range between two parallel faces whose components no single
+    sliding mate joins (a vise jaw held by flat faces): the range holds at every solve (a move
+    past it is refused, as SolidWorks stops there) and a drag past it comes back to its end."""
     joint = _new_limit(asm, "Distance Range", joint)
     joint.Reference1 = (refs[0][0], [refs[0][1]])
     joint.Reference2 = (refs[1][0], [refs[1][1]])
@@ -3588,10 +3659,10 @@ def _range_side(joint, now=None):
 
 
 def _carried(asm, comp, other):
-    ""
-
-
-
+    """pkg309: comp and the components mated to it that are free to go along (reached through mates,
+    not through a fixed component or the other side of the range). SolidWorks' solver takes a pin in a
+    block's hole along when the block stops at a range's end; moving the block alone left the solve to
+    split the difference (the block came to rest past the range's end)."""
     fixed = set(grounded(asm))
     by = {}
     for j in list(mates(asm)) + list(parts(asm)):
@@ -3649,9 +3720,9 @@ def range_clamp(asm):
 
 
 def limit_move(asm, joint, kind, target):
-    ""
-
-
+    """SolidWorks' Limit Distance/Angle value: where the two picks are put, inside the range.
+    target is the signed picked value; the host joint's moving component goes along (distance)
+    or about (angle) the host's axis by the difference, then the assembly solves."""
     data = limit_values(joint)
     if data is not None and data[0] is None and kind == "Distance Range":
         return _free_move(asm, joint, target)
@@ -3759,10 +3830,10 @@ def _side(plane, ref):
 
 
 def make_symmetric(asm, plane, entities, joint=None):
-    ""
-
-
-
+    """SolidWorks' Symmetric: the second entity mirrors the first about the symmetry plane.
+    FreeCAD has no joint between three components: the second entity is held at the first's
+    distance on the other side by FreeCAD's Distance to the plane, set again at each solve
+    (so it follows the first on rebuild, not while the first is dragged)."""
     import UtilsAssembly
     JO = _ja()
     before = _save_placements(asm)
@@ -3837,9 +3908,9 @@ def symmetric_holds(joint, tol=1e-3):
 
 
 def width_ok(width, tab):
-    ""
-
-
+    """Width selections: two parallel flat faces of one component; Tab selections: two parallel
+    flat faces of another component, parallel to them, or (as SolidWorks) one cylindrical face
+    whose axis runs along the width faces (given twice: round_tab)."""
     if len(width) != 2 or len(tab) != 2 or width[0][0] is not width[1][0] or tab[0][0] is not tab[1][0] \
             or width[0][0] is tab[0][0]:
         return False
@@ -3936,9 +4007,9 @@ def _round_holds(joint, tol=1e-3):
 
 
 def make_width(asm, width, tab, mode="centered", value=50.0, flip=False, joint=None):
-    ""
-
-
+    """SolidWorks' Width: the tab's mid-plane where the constraint puts it between the width
+    faces (Centered: on the width faces' mid-plane). FreeCAD's Distance between the first width
+    face and the first tab face, each frame moved along its normal onto those planes."""
     import UtilsAssembly
     JO = _ja()
     before = _save_placements(asm)
@@ -3967,7 +4038,7 @@ def make_width(asm, width, tab, mode="centered", value=50.0, flip=False, joint=N
         joint.Proxy.setJointType(joint, want)
     if mode == "free":
         # Free: the tab's faces parallel to the groove's (FreeCAD's Parallel), kept between the
-
+        # groove's faces by FreeWorks after each solve and drag (FreeCAD has no range joint)
         joint.Proxy.setJointConnectors(joint, [[width[0][0], [width[0][1]] * 2], [tab[0][0], [tab[0][1]] * 2]])
         _restore_placements(asm, before)
         joint.Offset1 = joint.Offset2 = App.Placement()
@@ -4102,13 +4173,13 @@ def _frame(comp, joint, which):
 
 
 def cross(joint):
-    ""
-
-
-
-
-
-
+    """SolidWorks' Universal Joint couples the turn of one shaft to the other's about its own
+    axis, as the cross of a universal joint does. FreeCAD has no universal joint; its
+    Perpendicular between an arm on each shaft is that cross: the first arm square to both
+    shafts, the second square to its shaft and to the first. Each arm turns with its shaft, so
+    turning one turns the other, with a universal joint's uneven speed. It holds no position
+    (unless Define joint point puts both axes through a point: set_joint_point); the shafts'
+    other mates hold them."""
     a = _axis_now(joint.Reference1[0], joint.Reference1[1][0])
     b = _axis_now(joint.Reference2[0], joint.Reference2[1][0])
     if a is None or b is None:
@@ -4134,7 +4205,7 @@ def cross(joint):
     return True
 
 
-JOINT_POINT_PROP = "FwJointPoint"
+JOINT_POINT_PROP = "FwJointPoint"     # Universal Joint: SolidWorks' Define joint point
 
 
 def joint_point(joint):
@@ -4247,7 +4318,7 @@ def rezero(asm):
 
 
 def rack_first(joint):
-    ""
+    """FreeCAD's rack and pinion takes the rack first; SolidWorks takes the picks either way."""
     r1, r2 = getattr(joint, "Reference1", None), getattr(joint, "Reference2", None)
     if not r1 or not r2 or r1[0] is None or r2[0] is None or not r1[1] or not r2[1]:
         return []           # no picks yet (add_mate sets the value again once they are in)
@@ -4300,9 +4371,9 @@ def sync_flexible(asm):
 
 
 def _sync_flexible(asm):
-    ""
-
-
+    """A flexible subassembly solves with this assembly from FreeCAD's copies of its mates: a
+    mate changed in the subassembly's own file (a new distance, suppressed) reaches its copy
+    here, as SolidWorks rebuilds a flexible subassembly with its file's mates."""
     for sub in components(asm):
         if not is_flexible(sub):
             continue
@@ -4405,9 +4476,9 @@ def circle_edge(comp, elem):
 
 
 def make_hinge(asm, joint, planes, limits=None):
-    ""
-
-
+    """SolidWorks' Hinge: the joint's two round picks share one axis and the two flat faces
+    (planes: [(component, face)], one on each component) lie on each other; FreeCAD's Revolute
+    with each frame moved along the axis onto its face. limits: (min deg, max deg) or None."""
     import UtilsAssembly
     before = _save_placements(asm)
     refs = [(joint.Reference1[0], joint.Reference1[1][0]), (joint.Reference2[0], joint.Reference2[1][0])]
@@ -4469,8 +4540,8 @@ def hinge_angle_refs(joint):
 
 
 def hinge_angle(joint, refs):
-    ""
-
+    """SolidWorks' hinge angle: between the Angle Selections' faces, about the hinge's axis
+    (degrees, signed; first the face on the hinge's first component)."""
     f1 = joint.Reference1[0].Placement.multiply(joint.Placement1)
     z = f1.Rotation.multVec(V(0, 0, 1))
     by = {c: e for c, e in refs}
@@ -4495,7 +4566,7 @@ def hinge_limits(joint, limits, angle_refs=None):
         set_limits(joint, limits)
         return
     raw = hinge_angle(joint, refs)
-    sign = -1.0 if raw < 0 else 1.0
+    sign = -1.0 if raw < 0 else 1.0       # SolidWorks shows the angle between them as positive
     now = raw * sign
     own = _host_value("Angle Range", joint)
     ends = sorted(own + sign * (float(v) - now) for v in limits)
@@ -4536,9 +4607,9 @@ def _hinge_off_by(joint):
 
 
 def _angle_range_clamp(asm, joint):
-    ""
-
-
+    """asmpkg351: SolidWorks stops a Limit Angle at its end: a component turned past it (Move/Rotate,
+    a typed placement, another mate) goes back to the nearer end before the solve (FreeCAD's solver
+    keeps a joint's limits only while dragging, and fails from outside them). True when moved."""
     data = limit_values(joint)
     if data is None or data[0] is None or getattr(joint, "Suppressed", False):
         return False
@@ -4564,8 +4635,8 @@ def _angle_range_clamp(asm, joint):
 
 
 def _hinge_clamp(asm, joint):
-    ""
-
+    """SolidWorks stops a Hinge with angle limits at its limit: a turn past it goes back to the
+    nearer end (FreeCAD's solver keeps the Revolute's limits only while dragging). True when moved."""
     if mate_type(joint) != "Hinge" or getattr(joint, "Suppressed", False) or _hinge_off_by(joint) < 1e-6:
         return False
     lo, hi = sorted((float(joint.AngleMin), float(joint.AngleMax)))
@@ -4854,7 +4925,7 @@ def prefix(asm, comp, state=None, over=None):
 
 
 def assembly_state(asm):
-    ""
+    """SolidWorks' status bar word for the assembly: Over Defined, Fully Defined or Under Defined."""
     if any(mate_error(j) for j in mates(asm)):
         return "Over Defined"
     state = defined(asm)
@@ -5003,12 +5074,12 @@ def slot_values(joint):
 
 
 def make_slot(asm, refs, mode="Free", value=0.0, joint=None):
-    ""
-
-
-
-
-
+    """SolidWorks' Slot: a pin (round face) held in a straight slot, its axis on the slot's
+    middle plane and square to the slot's run; Free along it, or held at its centre, at a
+    distance or a percentage along it. FreeCAD has no slot joint: FreeCAD's Distance between
+    the pin and a flat side (a line in a plane) holds the axis on the middle plane; a
+    Perpendicular holds it square (Free), or a second line in a plane across the slot holds it
+    at its place. Free does not stop the pin at the slot's ends. Returns (mate, message)."""
     import UtilsAssembly
     found = slot_refs(refs)
     if found is None:
@@ -5064,9 +5135,9 @@ def make_slot(asm, refs, mode="Free", value=0.0, joint=None):
 
 
 def slot_free_clamp(asm):
-    ""
-
-
+    """pkg304: SolidWorks' Free Slot stops the pin at the slot's ends: a pin dragged past an end
+    is put back at that end's arc (FreeCAD's joints only hold it on the slot's middle plane).
+    True when something moved."""
     fixed = set(grounded(asm))
     moved = False
     for joint in mates(asm):

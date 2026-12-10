@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Installs the SolidWorks-style shell into FreeCAD's main window and removes it.
 
-
-
-
-
-
-
+Nothing here replaces a FreeCAD command, document object or task panel. The
+shell hides FreeCAD's toolbars and menu bar (their shortcuts keep working),
+puts its own top bar, left pane, model tabs and view chrome around the native
+3D view, and hands every native widget back on disable or when the window
+closes, before FreeCAD saves its layout.
+"""
 from . import editobj
+from .i18n import command_label, tr
 
 _FW_SEEN = set()
 
@@ -88,7 +89,7 @@ def _tangent_snap_tool():
 
 
 class FrameHelper(QtCore.QObject):
-    ""
+    """SolidWorks draws its own title row; resizing and moving go to the OS."""
 
     MARGIN = 5
 
@@ -152,8 +153,21 @@ class FrameHelper(QtCore.QObject):
                     mw.setGeometry(geo)
                     mw.show()
 
+    def enable_caption(self):
+        """macOS with the title row under a transparent title bar (macwindow.py): the window is dragged from the
+        row's blank space and a double-click zooms it, as the native title bar did; the system keeps its own
+        frame, edges and resizing."""
+        self.caption_only = True
+        from . import events
+        events.register("shell", (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick,
+                                  QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonRelease), self.eventFilter)
+
+    caption_only = False
+
     def _edges(self, gp):
         mw = self.mw
+        if self.caption_only:
+            return Qt.Edges()       # the native frame resizes the window
         if not mw.isVisible() or mw.isMaximized() or mw.isFullScreen():
             return Qt.Edges()
         r = mw.frameGeometry()
@@ -246,7 +260,7 @@ class FrameHelper(QtCore.QObject):
 
     # ------------------------------------------------------------------ titledrag-1127
     # Ati 11-27: grabbing a blank spot of the top bar did not move the window (0.3.3 had no move either: the
-
+    # window is frameless and only resizing went to the OS). SolidWorks' title row moves the window, a double-click
     # maximizes or restores, and dragging a maximized window down restores it under the pointer.
     CAPTION = ("QatRow",)
     _press = None
@@ -301,12 +315,12 @@ SEARCH_LIST_QSS = ("QListWidget#SWCommandSearchList { background: ${base}; borde
 
 
 class CommandSearch(QtCore.QObject):
-    ""
-
-
-
-
-
+    """SolidWorks' Search Commands: the box in the title row (ribbon.SearchBox) and the matching
+    commands in a list under it, SolidWorks names first, then FreeCAD's own. Enter runs the one
+    picked, a click runs that one; the list is a child of the main window and never takes the
+    focus from the box. As in SolidWorks (Ati's video, commands/search-video): commands that
+    cannot run now stay listed, greyed; the hovered one shows its help in the status bar and the
+    eyeglasses (Show command location, cmdlocate.py); nonsense gives "No results found"."""
 
     NO_RESULTS = "No results found"
 
@@ -329,7 +343,7 @@ class CommandSearch(QtCore.QObject):
         self.list.itemClicked.connect(self._run_item)
         self.list.setMouseTracking(True)
         self.list.itemEntered.connect(self._hovered)
-        self.list.viewport().installEventFilter(self)
+        self.list.viewport().installEventFilter(self)      # drag a result onto the CommandManager (SolidWorks)
         self._press = None
         self.dragged = []            # (catalog key, drop action) of results dragged, for checks
         self.locate = QtWidgets.QToolButton(self.list.viewport())
@@ -403,9 +417,9 @@ class CommandSearch(QtCore.QObject):
         return None
 
     def eventFilter(self, obj, event):
-        ""
-
-
+        """SolidWorks lets a search result be dragged onto the CommandManager, where it becomes a button on that tab
+        (the drop is cmcustom's, the same as the Customize dialog's; it listens just for this drag when Customize is
+        closed). A plain click still runs the result."""
         try:
             t = event.type()
             if t == QtCore.QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
@@ -452,9 +466,9 @@ class CommandSearch(QtCore.QObject):
         self.located.append((name, cmdlocate.show(self.shell, name)))
 
     def _build_index(self):
-        ""
-
-
+        """(label, name, tip, pixmap, SolidWorks?, also) for every command, each once: a FreeCAD
+        command the CommandManager carries is listed under its SolidWorks name, and its FreeCAD
+        name (also) still finds it."""
         infos = {}
         for name in Gui.listCommands():
             try:
@@ -471,7 +485,7 @@ class CommandSearch(QtCore.QObject):
             if lazycmds.state(cmd) == "none":
                 continue             # this installation has no such command (its workbench is not installed): no dead row
             also = " ".join(infos[n][0].lower() for n in (cmd.natives or ()) if n in infos)
-            index.append((cmd.label, "sw:" + cmd.key, cmd.tip or "", "", True, also))
+            index.append((command_label(cmd), "sw:" + cmd.key, tr(cmd.tip or ""), "", True, cmd.label.lower() + " " + also))
         labels = {e[0].lower() for e in index}
         for name, (text, tip, pixmap) in infos.items():
             # searchdup-1121: the sketch-first / tool-first wrappers are the CommandManager command itself
@@ -485,8 +499,8 @@ class CommandSearch(QtCore.QObject):
         self._tabs = None
 
     def _tab_of(self, name):
-        ""
-
+        """searchdup-1121: where a search result's button is, as SolidWorks' results say it ("Surfaces",
+        "Drawing > Sketch"), or for a FreeCAD command its workbench ("Sketcher", "Part"); "" if unknown."""
         if getattr(self, "_tabs", None) is None:
             self._tabs = {}
             try:
@@ -523,8 +537,8 @@ class CommandSearch(QtCore.QObject):
         return QtGui.QIcon()
 
     def typed(self, text, box):
-        ""
-
+        """The commands matching the text, those whose name starts with it first, SolidWorks'
+        before FreeCAD's in each group; nothing for an empty box."""
         self.box = box
         if self._index is None:
             try:
@@ -667,7 +681,7 @@ class CommandSearch(QtCore.QObject):
             if not icon.isNull():
                 item.setIcon(icon)
             if not runnable:
-
+                # SolidWorks keeps a command that cannot run now in the list, greyed
                 item.setForeground(dim)
             self.list.addItem(item)
         if not self.list.count():
@@ -675,8 +689,8 @@ class CommandSearch(QtCore.QObject):
             item.setFlags(Qt.NoItemFlags)
             item.setForeground(dim)
             self.list.addItem(item)
-
-
+            # SolidWorks sends a search with no command to the help and the knowledge base: the same
+            # words, searched in FreeWorks Help and on the FreeCAD forum
             words = text
             for label, key in (("Search Help for \"%s\"" % words, "help:"), ("Search Community for \"%s\"" % words, "community:")):
                 row = QtWidgets.QListWidgetItem(label)
@@ -824,8 +838,8 @@ class Shell(QtCore.QObject):
         self.context = None
         self.gestures = None
         self.viewkeys = None
-        self.view_selector = None
-        self.orientation = None
+        self.view_selector = None    # SolidWorks' box in the 3D view (Space)
+        self.orientation = None      # SolidWorks' Orientation box at the top left of the view
         self.sketch_exit = None
         self.flyout = None
         self.rollback = None
@@ -875,7 +889,7 @@ class Shell(QtCore.QObject):
         if call in ("pm_ok", "pm_cancel"):
             return self.pm_button(call) is not None
         if call == "previous_view":
-
+            # SolidWorks keeps Previous View live on the heads-up bar and in View > Modify; with no
             # earlier view a click does nothing
             return self._view() is not None
         if call in ("scene_menu", "menu", "view_selector", "orientation", "redraw"):
@@ -929,12 +943,12 @@ class Shell(QtCore.QObject):
             try:
                 if act.isChecked():
                     if i == 0:
-                        i = 6
+                        i = 6        # FreeCAD's "As is": each part's own Flat Lines, SolidWorks' Shaded With Edges
                     if i == 6:
                         try:
                             from . import hlv
                             if hlv.shaded():
-                                return 5
+                                return 5     # SolidWorks' Shaded sits on Flat lines (hlv)
                         except Exception as _fw_err:
                             _fw_log("shell.py:shaded", _fw_err)
                     return i
@@ -1030,7 +1044,7 @@ class Shell(QtCore.QObject):
                 App.Console.PrintError("FreeCAD: viewport: %s\n" % error)
             return True
         if call.startswith("draw_style:"):
-
+            # SolidWorks' Display Style: one of FreeCAD's draw styles by index (see catalog). The
             # group action is triggered itself: runCommand("Std_DrawStyle", n) leaves the view as is.
             index = int(call[len("draw_style:"):])
             if drawing_display_style(DRAW_STYLE_NAMES.get(index)):
@@ -1063,7 +1077,7 @@ class Shell(QtCore.QObject):
                     return True
         return False
 
-
+    # -- SolidWorks' Orientation box and View Selector (Space) -------------------------
     def toggle_orientation(self):
         """Space: the Orientation box at the top left of the 3D view with the View Selector in the
         view; Space again takes both away."""
@@ -1112,8 +1126,8 @@ class Shell(QtCore.QObject):
             return None
 
     def _normal_to_datum(self):
-        ""
-
+        """Normal To on a sketch or a datum plane (FreeCAD's Align to Selection skips them, hidden
+        or not): the view looks straight at it, as SolidWorks does."""
         try:
             sel = Gui.Selection.getSelectionEx()
             if len(sel) != 1 or sel[0].SubElementNames and any(sel[0].SubElementNames):
@@ -1140,7 +1154,7 @@ class Shell(QtCore.QObject):
                 _fw_log("shell.py:919", _fw_err)
 
     def previous_view(self):
-        ""
+        """SolidWorks' Previous View (Ctrl+Shift+Z): back through the last 10 views."""
         view, key = self._view(), self._view_key()
         if view is None or not key:
             return
@@ -1148,7 +1162,7 @@ class Shell(QtCore.QObject):
             text = self.views.previous(key, view.getCamera())
             if text:
                 try:
-                    from . import camanim
+                    from . import camanim       # eased like SolidWorks' other view moves
                     if camanim.animate_change(lambda v: v.setCamera(text), view):
                         return
                 except Exception as _fw_err:
@@ -1198,7 +1212,9 @@ class Shell(QtCore.QObject):
                     return
                 from . import menunotready
                 menunotready.tell(b.cmd.label, menunotready.text_for(getattr(b, "native", None), b.cmd.label))
-        act = menu.addAction(b.icon(), b.cmd.label)
+        _action = getattr(QtGui, "QAction", None) or QtWidgets.QAction
+        act = _action(b.icon(), command_label(b.cmd), menu)    # made here: PySide can hand back a stale layout-item
+        menu.addAction(act)                                    # wrapper from menu.addAction (flyout row crashed)
         act.setEnabled(b.enabled or instead is not None)
         act.setToolTip(b.tooltip().replace("<br>", "\n").replace("<b>", "").replace("</b>", ""))
         if b.checked:
@@ -1218,23 +1234,23 @@ class Shell(QtCore.QObject):
         if button.binding.cmd.key in ("Undo", "Redo") and button.kind == "qat":
             return self._history_menu(menu, button.binding.cmd.key)
         if call == "scene_menu":
-
+            # SolidWorks' Apply Scene list (favourites, preview card on hover, Manage Favorites)
             from . import scenemenu
             return scenemenu.fill(menu)
         if button.binding.cmd.key == "ViewOrientation" and button.kind == "hud":
-
+            # SolidWorks 2024's View Orientation flyout: the standard views as buttons, not a list
             from . import orientation
             return orientation.fill_flyout(self, menu)
         if button.binding.cmd.key == "HideShowItems" and button.kind == "hud":
-
+            # SolidWorks' Hide/Show Items flyout: a grid of toggles, pressed while that kind shows
             from . import hideshow
             return hideshow.fill_flyout(self, menu, button.flyout_keys)
         if button.binding.cmd.key in ("DisplayStyle", "ViewSettings") and button.kind == "hud" and button.flyout_keys:
-
+            # SolidWorks' heads-up Display Style / View Settings: a strip of icon buttons, the one in use pressed
             from . import hudstrip
             return hudstrip.fill_flyout(self, menu, button.flyout_keys)
         if button.binding.cmd.key == "ViewSettings":
-
+            # SolidWorks' View Settings: toggles, each with a check when on
             from . import viewsettings
             for text, is_on, turn in viewsettings.entries():
                 act = menu.addAction(text)
@@ -1250,7 +1266,7 @@ class Shell(QtCore.QObject):
             if swap and key != button.binding.cmd.key and button.kind in ("grid", "hud") and alive(button):
                 self.rebind(button, key)
                 if button.kind == "grid":
-
+                    # cmtabs-1120: SolidWorks keeps the last pick of a small flyout button (new parts too)
                     try:
                         App.ParamGet(FLYOUT_LAST).SetString(button.flyout_keys[0], key)
                     except Exception as _fw_err:
@@ -1260,13 +1276,13 @@ class Shell(QtCore.QObject):
         last = None
         for key in button.flyout_keys:
             if key == "QuickSnaps":
-                continue
+                continue        # cmfly-1126: SolidWorks lists the snaps only
             if in_2d and key in SKETCH3D_ONLY:
                 continue        # fix230: a 3D-sketch-only tool, greyed in a 2D sketch: left out
             if key == "QSTangent" and not _tangent_snap_tool():
-                continue
+                continue        # qssnaps-1121: SolidWorks lists Tangent Snap only while a line or arc tool runs (read 17)
             if button.binding.cmd.key == "SmartDimension" and key != "SmartDimension" and not in_2d:
-                continue
+                continue        # flyouts-1126b: outside a sketch SolidWorks lists Smart Dimension alone (read 16b)
             if groups:
                 group = groups.get(key, groups["*"])
                 if last is not None and group != last:
@@ -1274,11 +1290,11 @@ class Shell(QtCore.QObject):
                 last = group
             act = self._add_binding_action(menu, key, chosen)
             if act is not None and key == "ProjectedCurve" and button.binding.cmd.key == "Curves":
-                act.setText("Project Curve")
+                act.setText("Project Curve")        # flyouts-1126b: the SolidWorks 2024 flyout's wording (read 17)
         return menu
 
     def _history_menu(self, menu, which):
-        ""
+        """Undo/Redo history like the SolidWorks flyout: pick a step to go back to it."""
         doc = App.ActiveDocument
         names = list(getattr(doc, "UndoNames" if which == "Undo" else "RedoNames", []) or []) if doc else []
         command = "Std_" + which
@@ -1304,7 +1320,7 @@ class Shell(QtCore.QObject):
             _fw_log("shell.py:1015", _fw_err)
         button.binding = self.binding(key)
         button.binding.changed.connect(button.update)
-        button._lines = [button.binding.cmd.label]
+        button._lines = [command_label(button.binding.cmd)]
         button.setToolTip(button.binding.tooltip())
         button.update()
 
@@ -1405,9 +1421,9 @@ class Shell(QtCore.QObject):
         QtCore.QTimer.singleShot(60, place)
 
     def span_rect(self):
-        ""
-
-
+        """spandisp-1127: SolidWorks' Span Displays (2012 What's New, "Spanning and Fitting to Displays"): the main
+        window spans two displays. Side by side: both widths, at the height of the display with the smallest
+        vertical resolution; one above the other: both heights, at the narrower width. None with one display."""
         mw = self.window
         here = self._area()
         others = []
@@ -1441,8 +1457,8 @@ class Shell(QtCore.QObject):
             and abs(g.width() - r.width()) <= 16 and abs(g.height() - r.height()) <= 16
 
     def span_displays(self):
-        ""
-
+        """Span Displays (title bar, between Minimize and Maximize): the window across two displays; again: back to
+        its size before (SolidWorks' Restore). With one display there is nothing to span: maximize / restore."""
         mw = self.window
         rect = self.span_rect()
         if rect is None:
@@ -1512,12 +1528,12 @@ class Shell(QtCore.QObject):
         return bars
 
     def _update_native_page(self, force=False):
-        ""
+        """One extra tab with the active workbench's own toolbars.
 
-
-
-
-
+        Part Design and Sketcher are already covered by the Features and Sketch
+        tabs; every other workbench (Part, TechDraw, FEM, ...) gets its tools
+        here, the way SolidWorks add-ins get a CommandManager tab.
+        """
         try:
             wb = Gui.activeWorkbench()
             name = wb.name()
@@ -1752,7 +1768,7 @@ class Shell(QtCore.QObject):
         mw.addDockWidget(Qt.LeftDockWidgetArea, self.left_dock)
         self._leave_overlay()
         self.left_pane.adopt()
-
+        # SolidWorks: the FeatureManager and the PropertyManager share one pane of one width,
         # wide enough for a PropertyManager, so opening a feature does not make it jump.
         mw.resizeDocks([self.left_dock], [scaled(getattr(leftpane, "start_width", lambda: leftpane.PANE_WIDTH)())], Qt.Horizontal)
         getattr(leftpane, "watch_width", lambda d: None)(self.left_dock)    # pkg445: pane width kept between sessions
@@ -1771,13 +1787,13 @@ class Shell(QtCore.QObject):
             mw.addToolBarBreak(Qt.BottomToolBarArea)
         mw.addToolBar(Qt.BottomToolBarArea, self.bottom_tb)
 
-
-
+        # Right end of the status bar in SolidWorks' order: 'Editing Part', then the
+        # unit system. FreeCAD's own items that SolidWorks lacks are hidden.
         self.status_info = chrome.StatusInfo()
         mw.statusBar().addPermanentWidget(self.status_info)
         self.status_units = chrome.UnitsButton()
         mw.statusBar().addPermanentWidget(self.status_units)
-
+        # then SolidWorks' rebuild icon, shown while the model needs a rebuild
         self.status_rebuild = chrome.RebuildIndicator()
         mw.statusBar().addPermanentWidget(self.status_rebuild)
         self._status_hidden = []
@@ -1792,73 +1808,74 @@ class Shell(QtCore.QObject):
         mw.installEventFilter(self)
         mw.setStyleSheet((self._qss or "") + style.qss())
         style.signals.theme_changed.connect(self._retheme)
+        icons.signals.changed.connect(self._refresh_icons)
         self._mdi_bar = mw.findChild(QtWidgets.QTabBar, "mdiAreaTabBar")
         if self._mdi_bar is not None:
             self._mdi_bar.hide()
 
         self.overlay = chrome.ViewOverlay(self)
-
+        # SolidWorks 2026: the CommandManager tabs on the graphics area's top strip (tabstrip.py)
         try:
             from . import tabstrip
             QtCore.QTimer.singleShot(0, lambda: tabstrip.install(self))
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: tab row on the graphics area: %s\n" % error)
-
+        # docbuttons-1121: SolidWorks' document window buttons at the graphics area's top right
         try:
             from . import docbuttons
             QtCore.QTimer.singleShot(0, lambda: docbuttons.install(self))
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: document window buttons: %s\n" % error)
-
+        # SolidWorks' flyout feature tree at the top left of the 3D view while a PropertyManager is up
         self.flyout = flyouttree.FlyoutTree(self)
-
-
+        # SolidWorks' rollback bar in the feature tree
+        # SolidWorks' FeatureManager order (features under the part, History ... Origin first);
         # before the rollback bar, which goes on it
         self.feature_manager = fmtree.FeatureManager(self)
         self.rollback = rollbackbar.RollbackBar(self)
-
+        # SolidWorks' freeze bar (Options > General), on the same tree; after the rollback bar so
         # its pointer is asked first
         self.freeze = freezeview.FreezeBar(self)
-
+        # SolidWorks' context toolbar next to the pointer after a pick
         self.context = contextbar.ContextBar(self)
-
+        # SolidWorks' mouse gestures: right-drag for a ring of commands
         self.gestures = gestures.Gestures(self)
-
+        # SolidWorks' right-click while a sketch tool runs (End chain, Switch to arc...); it rides
         # on the gestures' right-button replay
         try:
             from . import sketchtoolmenu
             sketchtoolmenu.install(self)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: sketch tool menu not added: %s\n" % error)
-
+        # SolidWorks' arrow keys and Esc in the 3D view
         self.viewkeys = viewkeys.ViewKeys(self)
         self.view_selector = viewselector.ViewSelector(self)
         self.orientation = orientation.OrientationBox(self)
         self.view_selector.hidden.connect(self.orientation.selector_hidden)
         self.orientation.selector_toggled.connect(self._selector_toggled)
-
+        # SolidWorks' pencil pointer while a sketch tool runs
         self.pencil = pencil.PencilCursor(self)
         # the picked plane shown in the 3D view
         self.planes = planes.PickedPlane(self)
         # "(-) Sketch1" / "(+) Sketch1" in the feature tree
         self.sketch_status = sketchstatus.SketchStatus(self)
-
+        # SolidWorks' PropertyManager for picked sketch geometry: Existing and Add Relations
         self.relations_pm = relationspm.RelationsPM(self)
-
+        # SolidWorks' selection breadcrumbs at the top left of the 3D view
         self.breadcrumbs = breadcrumbs.Breadcrumbs(self)
-
+        # SolidWorks' face hover: orange edges around the face, no fill
         self.face_hover = facehover.FaceHover(self)
-
+        # SolidWorks' Shift+click adds; in a sketch a plain click picks only what is under the pointer
         from . import multipick
         self.multi_pick = multipick.MultiPick(self)
-
+        # SolidWorks' picked face: one flat blue at every angle (FreeCAD lights its selection fill)
         try:
             from . import flatselect
             self.flat_select = flatselect.FlatSelection(self)
         except Exception as error:
             self.flat_select = None
             App.Console.PrintWarning("FreeCAD: flat selection fill not set up: %s\n" % error)
-
+        # SolidWorks' default part scene behind the Light theme's 3D view (a grid of its colours)
         try:
             from . import scenebg
             self.scene_background = scenebg.SceneBackground(self)
@@ -1868,7 +1885,7 @@ class Shell(QtCore.QObject):
         self.sketch_origin = sketchorigin.SketchOrigin(self)
         # a file opened and not edited closes without asking to save it
         self.clean_open = cleanopen.CleanOpen(self)
-
+        # SolidWorks' exit sketch without saving: each sketch's content is kept as its editing starts
         try:
             watcher = sketchexit.Watcher()
             Gui.addDocumentObserver(watcher)
@@ -1876,9 +1893,15 @@ class Shell(QtCore.QObject):
         except Exception as error:
             self.sketch_exit = None
             App.Console.PrintWarning("FreeCAD: exit sketch without saving is off: %s\n" % error)
-        if paths.params().GetBool("Frameless", True):
+        if paths.frameless():
             self.frame.enable()
         self.topbar.qat.set_frameless_controls(self.frame.active)
+        if not self.frame.active:
+            try:
+                from . import macwindow     # macOS: one title row under a transparent title bar
+                macwindow.install(self)
+            except Exception as error:
+                App.Console.PrintLog("FreeCAD: unified title bar: %s\n" % error)
         self.topbar.qat.update_maximize_icon()
 
         for owner, name, slot in ((mw, "workbenchActivated", self._workbench_changed),
@@ -1889,9 +1912,9 @@ class Shell(QtCore.QObject):
                 self._signals.append((signal, slot))
 
     def _leave_overlay(self):
-        ""
-
-
+        """FreeCAD 1.1 floats the Tasks panel over the 3D view (a dark box on the
+        right); SolidWorks keeps the PropertyManager in the left pane. The overlay
+        layout is in the parameter groups style.OVERLAYS, which disable() restores."""
         mw = self.window
         if not any(_in_overlay(d, mw) for d in mw.findChildren(QtWidgets.QDockWidget)):
             return
@@ -2172,6 +2195,11 @@ class Shell(QtCore.QObject):
                 except Exception as error:
                     App.Console.PrintWarning("FreeCAD: PropertyManager look not removed: %s\n" % error)
             pane.release()
+        try:
+            from . import winpanes      # sidebyside-050: the pane back in the main window before it goes
+            winpanes.home()
+        except Exception as _fw_err:
+            _fw_log("shell.py:winpanes-home", _fw_err)
         dock = getattr(self, "left_dock", None)
         if dock is not None and alive(dock):
             self.window.removeDockWidget(dock)
@@ -2198,12 +2226,25 @@ class Shell(QtCore.QObject):
         self.topbar = None
 
     def _hide_status_extras(self):
-        ""
-
-        for widget in chrome.freecad_status_items(self.window.statusBar()):
+        """FreeCAD's navigation style indicator and viewport size button have no place
+        in SolidWorks' status bar; hidden while the style is on, shown again by disable()."""
+        bar = self.window.statusBar()
+        for widget in chrome.freecad_status_items(bar):
             if widget not in self._status_hidden:
                 self._status_hidden.append(widget)
-                widget.hide()
+            if not widget.isHidden():
+                widget.hide()       # FreeCAD 26.3 shows its items again whenever it lays the bar out
+        # FreeCAD 26.3's right-click menu on the status bar turns its items on and off, which the
+        # hiding above would undo (a dead control); SolidWorks' status bar has no such menu
+        if bar.contextMenuPolicy() == Qt.CustomContextMenu:
+            self._status_menu_policy = Qt.CustomContextMenu
+            bar.setContextMenuPolicy(Qt.PreventContextMenu)
+        try:
+            chrome.keep_status_last(bar, (getattr(self, "status_info", None),
+                                          getattr(self, "status_units", None),
+                                          getattr(self, "status_rebuild", None)))
+        except Exception as _fw_err:
+            _fw_log("shell.py:keep_status_last", _fw_err)
 
     def _undo_status(self):
         for name in ("status_info", "status_units", "status_rebuild"):
@@ -2216,6 +2257,10 @@ class Shell(QtCore.QObject):
             if alive(widget):
                 widget.show()
         self._status_hidden = []
+        policy = getattr(self, "_status_menu_policy", None)
+        if policy is not None:
+            self.window.statusBar().setContextMenuPolicy(policy)
+            self._status_menu_policy = None
 
     def _undo_menubar(self):
         heights = getattr(self, "_menubar_heights", None)
@@ -2250,9 +2295,24 @@ class Shell(QtCore.QObject):
         if search is not None:
             search.retheme()
 
+    def _refresh_icons(self):
+        if not self.enabled:
+            return
+        for widget in self.window.findChildren(QtWidgets.QWidget):
+            if not alive(widget):
+                continue
+            refresh = getattr(widget, "refresh_icons", None)
+            if callable(refresh):
+                refresh()
+            if isinstance(widget, QtWidgets.QAbstractItemView):
+                widget.viewport().update()
+            else:
+                QtWidgets.QWidget.update(widget)
+
     def _undo_style(self):
         try:
             style.signals.theme_changed.disconnect(self._retheme)
+            icons.signals.changed.disconnect(self._refresh_icons)
         except (RuntimeError, TypeError) as _fw_err:
             _fw_log("shell.py:1826", _fw_err)
         style.restore_palette()
@@ -2307,7 +2367,7 @@ class Shell(QtCore.QObject):
         if self._tick % 3 == 0:
             self._hide_status_extras()
             try:
-                from . import nodocstate
+                from . import nodocstate     # nothing open: no CommandManager, Manager Pane or units, as SolidWorks
                 nodocstate.sync(self)
             except Exception as _fw_err:
                 _fw_log("shell.py:nodocstate", _fw_err)
@@ -2371,15 +2431,21 @@ class Shell(QtCore.QObject):
         return None
 
     def tasks_wanted(self):
-        ""
-
-
+        """SolidWorks keeps the FeatureManager tree up while a sketch is edited and
+        shows a PropertyManager only while a sketch tool runs; every other dialog
+        (Extrude, Fillet...) takes the pane."""
         try:
             if not Gui.Control.activeDialog():
                 return False
         except Exception as _fw_err:
             _fw_log("shell.py:1978", _fw_err)
             return False
+        try:
+            from . import winpanes      # sidebyside-050: the PropertyManager belongs to the tiled window it opened in
+            if winpanes.dialog_elsewhere():
+                return False
+        except Exception as _fw_err:
+            _fw_log("shell.py:winpanes", _fw_err)
         if not self.in_sketch():
             return True
         box = self._sketch_tool()
@@ -2407,11 +2473,11 @@ class Shell(QtCore.QObject):
         self._was_dialog = want
 
     def _tool_only(self, on):
-        ""
-
-
-
-
+        """While a sketch tool runs SolidWorks shows that tool's PropertyManager
+        alone. FreeCAD's sketch dialog brings its solver messages, constraint
+        list and element list along, which nearly doubled the pane's width;
+        they are hidden until the tool ends. FreeCAD sizes its task panel only
+        when a dialog opens or closes, so the panel is sized again here."""
         page = self.left_pane.pages.get("Tasks") if self.left_pane is not None else None
         if on:
             if page is None or not alive(page):
@@ -2429,7 +2495,7 @@ class Shell(QtCore.QObject):
             return
         view = page.widget() if page is not None and alive(page) and hasattr(page, "widget") else None
         if view is not None and alive(view) and _class(view).endswith("TaskView"):
-
+            # capped at the pane width: SolidWorks keeps one PropertyManager width, pages squeeze to it
             # (PM pkg90 makes the pages fit); uncapped, the pane grew 300 -> 365 over a session and never shrank
             view.setMinimumWidth(min(view.minimumSizeHint().width(), scaled(leftpane.PANE_WIDTH)))
 
@@ -2453,7 +2519,7 @@ class Shell(QtCore.QObject):
             target = "ExitSketch" if in_sketch else "Sketch"
             if sketch_button.binding.cmd.key != target:
                 self.rebind(sketch_button, target)
-                sketch_button._lines = self.binding(target).cmd.caption.split("\n")
+                sketch_button._lines = command_label(self.binding(target).cmd, large=True).split("\n")
                 sketch_button.flyout_keys = () if in_sketch else (
                     ("Sketch", "Sketch3D", "EditSketch") if getattr(sketch_button, "_fw_page_title", "") == "Sketch Ink"
                     else ("Sketch", "Sketch3D", "Sketch3DOnPlane"))
@@ -2510,6 +2576,12 @@ class Shell(QtCore.QObject):
         key = icon.cacheKey()
         for i in range(tree.topLevelItemCount()):
             item = tree.topLevelItem(i)
+            if not isinstance(item, QtWidgets.QTreeWidgetItem):
+                # deadfix050f: a stale layout-item wrapper came back for the row ("'QSpacerItem' object has
+                # no attribute 'icon'") and stopped the rest of this tick; drop them, the next tick does the row
+                from . import pmfields
+                pmfields.purge_layout_items()
+                continue
             if item.icon(0).cacheKey() != key:
                 item.setIcon(0, icon)
 
@@ -2545,8 +2617,8 @@ DRAW_STYLE_NAMES = {2: "Wireframe", 3: "Hidden Lines Removed", 4: "Shaded", 5: "
 
 
 def drawing_display_style(name, probe=False):
-    ""
-
+    """On a drawing, SolidWorks' View > Display sets the picked views (or every view on the sheet):
+    drawselect.display_style(name). True when handled; probe=True only asks whether a drawing is in front."""
     try:
         from . import drawings
         if not drawings.in_drawing():

@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Circular Sketch Pattern PropertyManager.
 
+Pick the entities to pattern, set the centre, the number of instances (the
+original counts as one), the total angle and Equal spacing; the copies appear
+at once and follow every change, the check keeps them (one Undo), the cross
+takes them back.
 
-
-
-
-
-
-
-
-
-
-
-
+As in SolidWorks the pattern is tied together: a construction line runs from
+the centre to each instance, the lines are Equal ("Dimension radius" puts a
+length on the first one), the angle between neighbours is one dimension that
+the others follow ("Dimension angular spacing"; FreeCAD keeps the others as
+angles bound to the first by an expression), each copy is Equal to its
+original, and the relations among the picked entities are copied too.
+"""
 
 _FW_SEEN = set()
 
@@ -32,12 +32,14 @@ import re
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from . import unitbox
+from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchPattern"
 SPACING_NAME = "PatternSpacing"
+GENERAL = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"
+RIGID_KEY = "FwCircularPatternRigid"      # off: copies keep their turn from their own spokes (0.4.0)
 _COPYABLE = ("Coincident", "Horizontal", "Vertical", "Parallel", "Perpendicular", "Tangent", "Equal",
              "PointOnObject", "Symmetric")
 
@@ -83,11 +85,11 @@ def _delete(sketch, i):
 
 
 def drop_redundant(sketch, start):
-    ""
-
-
-
-
+    """A fully defined seed gives a fully defined pattern, never an over-defined one (SolidWorks 2025:
+    a sketch pattern can fully define the sketch). Of what the pattern added (index >= start), a
+    redundant relation goes and a redundant dimension becomes a driven one, as SolidWorks' would.
+    When the solver names one of the seed's own relations instead, the pattern's relations are
+    tried from the last one back: one whose removal adds no freedom was redundant, and goes."""
     try:
         sketch.RedundantConstraints
     except Exception:
@@ -288,9 +290,9 @@ def _free_name(sketch, base):
 
 def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse=False,
                  dim_radius=True, dim_spacing=True, skip=(), centre_point=None, _drop=None, _learn=False):
-    ""
-
-
+    """Adds count-1 rotated copies of entities about centre (sketch x, y); returns the
+    new geometry ids per instance ([] for an instance in skip: SolidWorks' Instances to Skip,
+    numbered 1 .. count-1 from the original; its site keeps its spoke, so the spacing holds)."""
     C = dimtools._constraint
     import Part
     from .fwsketch import helpers as _helpers
@@ -312,6 +314,9 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
     tags = []                                    # (index in cons, template key) for the first copy
     learnt = {}                                  # constraint index: template key, learnt copy only
     gap_ids = []                                 # gap angles to tie to the spacing, after the clean-up
+    turns = []                                   # (index in cons) of the rigid turns
+    turn_ids = []
+    rigid = (not _learn) and App.ParamGet(GENERAL).GetBool(RIGID_KEY, False)
     spacing_name = None
     cx, cy = centre
     at_origin = abs(cx) < 1e-9 and abs(cy) < 1e-9
@@ -319,7 +324,7 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
     if at_origin:
         centre_ref = (-1, 1)
     elif centre_point is not None:
-
+        # SolidWorks: the pattern goes round the picked point itself, so it follows that point
         # (fix305: a second point of its own, tied to nothing, let the picked one walk away)
         centre_ref = (int(centre_point[0]), int(centre_point[1]))
     else:
@@ -419,6 +424,39 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
             geo = sketch.Geometry
             first_k = count - 1 if _learn else 1
             seen = {}
+            if rigid:
+                # SolidWorks: each instance is the seed turned, so a copy keeps its turn from the
+                # seed, not from its own spoke (a spoke follows the seed about the centre while an
+                # H/V seed stays put, and a free seed line turned without its copies)
+                # turns of one spacing only (a skipped site breaks the chain), so each is a plain
+                # follower of the spacing dimension; a full circle also links round the closing gap
+                maps = {0: None}
+                maps.update({k: mapping for k, mapping, _t in sites if mapping is not None})
+                links = []                       # (from k, to k): to is from turned by one step
+                held = set()                     # copies a link turns with the seed
+                k = 1
+                while k in maps:
+                    links.append((k - 1, k))
+                    held.add(k)
+                    k += 1
+                if abs(abs(total_deg) - 360.0) < 1e-9 and equal:
+                    k = count - 1
+                    while k in maps and k not in held:
+                        links.append((k, (k + 1) % count))
+                        held.add(k)
+                        k -= 1
+                locks = [x for x in locks if x[2] not in held]
+                for f, t in links:
+                    for g in entities:
+                        if dimtools._kind(original[g]) != "line":
+                            continue
+                        a = g if maps[f] is None else maps[f][g]
+                        b = g if maps[t] is None else maps[t][g]
+                        turns.append(len(cons))
+                        if step > 0:
+                            cons.append(C("Angle", a, b, math.radians(step)))
+                        else:
+                            cons.append(C("Angle", b, a, math.radians(-step)))
             for g, n, k in locks:
                 q = seen.get(k, 0)
                 seen[k] = q + 1
@@ -450,6 +488,7 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
             # run: a delete below an expression meant moving every expression, one recompute each
             # (review 1119 pat2)
             gap_ids = [base + j for j in gaps]
+            turn_ids = [base + j for j in turns]
         elif equal and len(anchors) > 2:
             # no spacing dimension, yet the spacing stays equal (tester SK9-08: a radius edit
             # left 42/48 degree gaps): construction chords between neighbours are Equal; on equal
@@ -478,7 +517,7 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
         # solves reliably; with a corner left to the lengths the spacing could not be edited
         return {learnt[i] for i in _search(sketch, first_new, ("Equal", "Parallel")) if i in learnt}
     gone = drop_redundant(sketch, first_new) or []
-    if spacing_name and gap_ids:
+    if spacing_name and (gap_ids or turn_ids):
         import bisect
         gone = sorted(gone)
         hidden = []
@@ -487,13 +526,24 @@ def make_pattern(sketch, entities, centre, count, total_deg, equal=True, reverse
                 continue
             try:
                 j = i - bisect.bisect_left(gone, i)
-
+                # fix305: SolidWorks shows the one spacing angle; the other gaps are hidden followers
                 # (<name>_t<k>: exprkeep takes them with it when it is deleted)
                 sketch.renameConstraint(j, _free_name(sketch, "%s_t%d" % (spacing_name, j)))
                 hidden.append(j)
                 sketch.setExpression(".Constraints[%d]" % j, ".Constraints.%s" % spacing_name)
             except Exception as _fw_err:
                 _fw_log("sketchpattern.py:gap expression", _fw_err)
+        for i in turn_ids:
+            if i in gone:
+                continue
+            try:
+                j = i - bisect.bisect_left(gone, i)
+                # a copy's turn is a hidden follower of the spacing, like the other gaps
+                sketch.renameConstraint(j, _free_name(sketch, "%s_t%d" % (spacing_name, j)))
+                hidden.append(j)
+                sketch.setExpression(".Constraints[%d]" % j, ".Constraints.%s" % spacing_name)
+            except Exception as _fw_err:
+                _fw_log("sketchpattern.py:rigid turn", _fw_err)
         if hidden:
             try:
                 sketch.setVirtualSpace(hidden, True)
@@ -523,7 +573,7 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
         self.skip_active = False
         self._filling = True
         g = self.group("Parameters")
-
+        # SolidWorks' centre box: click it, then a point (or an arc/circle: its centre) to pattern about
         self.centre_active = False
         self.centre_box = QtWidgets.QListWidget(g.body)
         self.centre_box.setObjectName("SWPatternCentre")
@@ -543,7 +593,7 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
         self.angle = self._number(g, p.GetFloat("Angle", 360.0), "°", -360.0, 360.0, "Total angle")
         self.equal = QtWidgets.QCheckBox("Equal spacing", g.body)
         self.equal.setChecked(p.GetBool("EqualSpacing", True))
-
+        # SolidWorks' Radius and Arc Angle: where the centre is, seen from the entities (fix67);
         # changing them moves the centre, moving the centre changes them
         self.radius = self._number(g, 0.0, " mm", 0.0, 1e6, "Radius")
         self.radius.setObjectName("SWCircularPatternRadius")
@@ -572,7 +622,7 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
         self.callout.setObjectName("SWToolInfo")
         g.content.addWidget(self.callout)
         self.view_callout = None
-        try:
+        try:                # SolidWorks' callout in the view by the pattern: Instances / Spacing, click to type
             from . import filletpm
             view = filletpm._view_widget()
             if view is not None:

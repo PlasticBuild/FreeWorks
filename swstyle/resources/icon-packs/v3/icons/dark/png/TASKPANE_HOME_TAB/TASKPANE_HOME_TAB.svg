@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" stroke-linejoin="round" stroke-linecap="round"><defs>
+<linearGradient id="a1" x1="14%" y1="0%" x2="63%" y2="100%"><stop offset="0" stop-color="#cfdfeb" /><stop offset="0.43" stop-color="#63d7d4" /><stop offset="1" stop-color="#afbcc4" /></linearGradient>
+<linearGradient id="a2" x1="14%" y1="0%" x2="63%" y2="100%"><stop offset="0" stop-color="#f5ddae" /><stop offset="0.43" stop-color="#d28a38" /><stop offset="1" stop-color="#dfbb78" /></linearGradient>
+<linearGradient id="a3" x1="14%" y1="0%" x2="63%" y2="100%"><stop offset="0" stop-color="#cae5c8" /><stop offset="0.43" stop-color="#3cd47e" /><stop offset="1" stop-color="#99cd95" /></linearGradient>
+<radialGradient id="ball" cx="0.35" cy="0.3" r="0.75"><stop offset="0" stop-color="#e1e8eb" /><stop offset="0.45" stop-color="#8ec2e5" /><stop offset="1" stop-color="#539dd0" /></radialGradient>
+<radialGradient id="ballr" cx="0.35" cy="0.3" r="0.75"><stop offset="0" stop-color="#e1e8eb" /><stop offset="0.45" stop-color="#e5997f" /><stop offset="1" stop-color="#d64e33" /></radialGradient>
+<linearGradient id="sky" x1="14%" y1="0%" x2="63%" y2="100%"><stop offset="0" stop-color="#b8d9ef" /><stop offset="0.43" stop-color="#41d8d3" /><stop offset="1" stop-color="#c6e4f8" /></linearGradient>
+<linearGradient id="floor" x1="14%" y1="0%" x2="63%" y2="100%"><stop offset="0" stop-color="#b5c1c9" /><stop offset="0.43" stop-color="#d9e8e8" /><stop offset="1" stop-color="#8899a4" /></linearGradient>
+</defs><g transform="translate(-0.8178 -0.3864) scale(1.05556)"><path stroke="#354b5c" stroke-width="1.218" stroke-linejoin="round" fill="url(#a1)" d="M6 15 L16 6 L26 15 V27 H6 Z" /><path fill="none" stroke="#d7685c" stroke-width="2.214" stroke-linecap="round" stroke-linejoin="round" d="M3.5 16 L16 4.5 L28.5 16" /><path fill="url(#a2)" stroke="#354b5c" stroke-width="1.151" d="M13 19h4.62l1.38 1.38v6.62h-6z" /></g></svg>

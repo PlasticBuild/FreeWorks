@@ -1,11 +1,11 @@
-""
+"""Clicks on the reference triad (bottom left of the graphics area), as in SolidWorks:
 
+- an axis: the view turns so that axis points at you; the same axis again turns the view 180 degrees
+- Shift: 90 degrees about that axis; Ctrl+Shift: 90 degrees the other way
+- Alt: the arrow-key step (15 degrees) about that axis; Ctrl+Alt: the other way
 
-
-
-
-
-
+gestures.py hands it the left presses on the 3D view; a press off the arrows goes on to FreeCAD.
+"""
 
 _FW_SEEN = set()
 

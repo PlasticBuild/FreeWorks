@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' No Bends (Sheet Metal tab).
 
-
-
-
-
+For a part made sheet metal with Insert Bends: rolls the part back to before its bends were inserted,
+so the solid can be changed there; click again to put the bends back. As in SolidWorks the button stays
+pressed while the part is rolled back, and the sheet metal commands grey out.
+"""
 
 _FW_SEEN = set()
 

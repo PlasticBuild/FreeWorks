@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Task Pane tab "Design Library".
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Top: the buttons Add to Library, Add File Location, Create New Folder, then the library folders
+(Design Library, with SolidWorks' own sub-folders: annotations, assemblies, features, parts, routing,
+smart components; the FreeCAD Parts Library when it is installed; the locations added). Bottom: the
+files of the folder picked.
+- a double-click (or a drag onto the view) puts a file in the active document: a component in an
+  assembly, an imported body in a part; with no document open it opens the file;
+- Add to Library saves a copy of the active document into the folder picked;
+- Create New Folder makes "New Folder" there.
+- Add to Library with features picked makes a library feature (a body holding the features and
+  their sketches); a library feature dragged onto a face of a part goes on that face (its sketches
+  attached there, its features after the tip). With a component picked in an assembly, its part
+  goes in.
+- A part dragged into an assembly lands where it is dropped.
+"""
 
 _FW_SEEN = set()
 
@@ -42,15 +42,183 @@ ROLE = Qt.UserRole + 1
 MIME = "application/x-freeworks-library"
 PARAM = "User parameter:BaseApp/Preferences/Mod/FreeWorks/DesignLibrary"
 FORMING_CATEGORIES = ("embosses", "extruded flanges", "lances", "louvers", "ribs")
-SUBFOLDERS = ("annotations", "assemblies", "features", "forming tools", "motion", "parts", "routing", "smart components")
+SUBFOLDERS = ("annotations", "assemblies", "features", "forming tools", "motion", "parts", "routing", "smart components")   # extapps111: + motion (SolidWorks 2024 lists it)
 FILES = (".fcstd", ".step", ".stp", ".iges", ".igs", ".brep", ".brp", ".stl")
 
 
-def library_root():
+# SolidWorks' Design Library for drawings: notes, symbols and blocks picked on a sheet go into the library with Add
+# to Library (an annotation file, or a block file for one block), they show in the library's file list, and one
+# dragged onto a drawing sheet is placed where it is dropped. Off (as shipped): the library takes and shows models
+# and features only, as before.
+ANNOT_LIBRARY = False
+ANNOT_EXT = ".fwannot"          # one or more sheet annotations (notes, symbols), placed as they were
+BLOCK_EXT = ".fwblock"          # a block (drawblocks' own block file), placed as a block
 
+
+def library_files():
+    """The file types the library lists."""
+    return FILES + ((ANNOT_EXT, BLOCK_EXT) if ANNOT_LIBRARY else ())
+
+
+def is_annotation_file(path):
+    return bool(ANNOT_LIBRARY) and os.path.splitext(str(path or ""))[1].lower() in (ANNOT_EXT, BLOCK_EXT)
+
+
+def add_annotations(objs, folder, name=None):
+    """Add to Library of sheet annotations: one block -> a block file; else the annotations, kept where they are to
+    one another (round their middle), in an annotation file. The file written, or None."""
+    import json
+    from . import drawblocks as DB
+    objs = [o for o in objs if getattr(o, "TypeId", "") == "TechDraw::DrawViewSymbol"]
+    if not objs or not folder or not os.path.isdir(folder):
+        return None
+    one_block = len(objs) == 1 and getattr(objs[0], "SWAnnotation", "") == "Block"
+    base = (name or (objs[0].SWBlockName if one_block else "") or objs[0].Label or "Annotation").strip().replace("/", "_").replace("\\", "_")
+    if one_block:
+        return DB.save_block(objs[0], os.path.join(folder, base + BLOCK_EXT))
+    at = (sum(float(getattr(o.X, "Value", o.X)) for o in objs) / len(objs),
+          sum(float(getattr(o.Y, "Value", o.Y)) for o in objs) / len(objs))
+    members = [DB.member_of(o, at) for o in objs]
+    path = os.path.join(folder, base + ANNOT_EXT)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"FreeWorksAnnotation": 1, "name": base, "members": members}, fh)
+    return path
+
+
+def _unique_label(doc, label):
+    have = {o.Label for o in doc.Objects}
+    if label not in have:
+        return label
+    n = 2
+    while "%s (%d)" % (label, n) in have:
+        n += 1
+    return "%s (%d)" % (label, n)
+
+
+def insert_annotation(path, page, at):
+    """A library annotation or block file placed on page at sheet point at (mm), in one undo step. The objects
+    made."""
+    import json
+    from . import drawblocks as DB
+    if page is None or not path or not os.path.isfile(path):
+        return []
+    doc = page.Document
+    made = []
+    doc.openTransaction("Insert from Design Library")
+    try:
+        if path.lower().endswith(BLOCK_EXT):
+            name, members = DB.load_block(path)
+            have = DB.blocks_in(doc)
+            base, n = name, 1
+            while name in have and have[name] != members:
+                n += 1
+                name = "%s-%d" % (base, n)
+            made.append(DB.place_block(page, name, members, at))
+        else:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            for m in data.get("members", []):
+                s = doc.addObject("TechDraw::DrawViewSymbol", m.get("name") or "Symbol")
+                s.Symbol = m["symbol"]
+                page.addView(s)
+                s.X, s.Y = at[0] + float(m.get("dx", 0.0)), at[1] + float(m.get("dy", 0.0))
+                s.Scale = float(m.get("scale", 1.0))
+                s.Rotation = float(m.get("rotation", 0.0))
+                DB._set_props(s, m.get("props", {}))
+                s.Label = _unique_label(doc, m.get("label") or s.Name)
+                made.append(s)
+    finally:
+        doc.commitTransaction()
+    doc.recompute()
+    return made
+
+
+class _SheetDropper(QtCore.QObject):
+    """Library annotations dropped on a drawing sheet (the sheet's view port)."""
+
+    def eventFilter(self, obj, event):
+        if not isinstance(event, QtCore.QEvent):
+            return False
+        t = event.type()
+        if t not in (QtCore.QEvent.DragEnter, QtCore.QEvent.DragMove, QtCore.QEvent.Drop):
+            return False
+        md = event.mimeData()
+        if not md.hasFormat(MIME):
+            return False
+        path = bytes(md.data(MIME)).decode()
+        if not is_annotation_file(path):
+            return False
+        if t != QtCore.QEvent.Drop:
+            event.acceptProposedAction()
+            return True
+        page = _page_of_port(obj)
+        view = obj.parent()
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        if page is not None and isinstance(view, QtWidgets.QGraphicsView):
+            from . import drawings as D
+            at = D.to_sheet(view.mapToScene(pos))
+            QtCore.QTimer.singleShot(0, lambda p=path, g=page, a=at: insert_annotation(p, g, a))
+        event.acceptProposedAction()
+        return True
+
+
+def _page_of_port(port):
+    try:
+        doc = App.getDocument(port.property("swLibraryDoc"))
+        return doc.getObject(port.property("swLibraryPage"))
+    except Exception:
+        return None
+
+
+_sheet_dropper = None
+
+
+def watch_sheets():
+    """The open drawing sheets take library annotations (ANNOT_LIBRARY)."""
+    global _sheet_dropper
+    if not ANNOT_LIBRARY:
+        return 0
+    from . import drawings as D
+    if _sheet_dropper is None:
+        _sheet_dropper = _SheetDropper(Gui.getMainWindow())
+    n = 0
+    for doc in App.listDocuments().values():
+        for page in [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]:
+            view = D.page_view(page)
+            port = view.viewport() if view is not None else None
+            if port is None:
+                continue
+            port.setProperty("swLibraryDoc", doc.Name)
+            port.setProperty("swLibraryPage", page.Name)
+            if not port.property("swLibrarySheetDrops"):
+                port.setAcceptDrops(True)
+                port.installEventFilter(_sheet_dropper)
+                port.setProperty("swLibrarySheetDrops", True)
+                n += 1
+    return n
+
+
+def _annotation_to_sheet(path, doc):
+    """Insert (double-click) of a library annotation: on the drawing's shown sheet, in its middle."""
+    pages = [o for o in (doc.Objects if doc is not None else []) if o.TypeId == "TechDraw::DrawPage"]
+    if not pages:
+        _tell("Insert from Design Library", "Drag the annotation onto a drawing sheet.")
+        return None
+    try:
+        from . import drawings as D
+        page = next((p for p in pages if D.page_view(p) is not None), pages[0])
+    except Exception:
+        page = pages[0]
+    tpl = getattr(page, "Template", None)
+    at = (float(getattr(tpl, "Width", 0) or 0) / 2.0, float(getattr(tpl, "Height", 0) or 0) / 2.0)
+    return insert_annotation(path, page, at)
+
+
+def library_root():
+    # Tools > Options > File Locations "Design Library" in SolidWorks: a Root parameter here
     root = App.ParamGet(PARAM).GetString("Root", "") or os.path.join(App.getUserAppDataDir(), "FreeWorks", "Design Library")
     try:
-        for sub in SUBFOLDERS:
+        for sub in SUBFOLDERS:          # SolidWorks' own sub-folders, also in a library made before one was added
             os.makedirs(os.path.join(root, sub), exist_ok=True)
         for sub in FORMING_CATEGORIES:  # extapps108: the forming tools' category folders
             os.makedirs(os.path.join(root, "forming tools", sub), exist_ok=True)
@@ -86,7 +254,7 @@ def remove_location(path):
     App.ParamGet(PARAM).SetString("Locations", ";".join(p for p in locations() if p != path))
 
 
-
+# extapps95: SolidWorks' right-click on a Design Library folder: Forming Tools Folder and Assemblies Folder mark which folder holds
 # the forming tools and the assemblies (the library's own "forming tools" and "assemblies" folders until one is marked)
 MARKS = {"forming": ("FormingToolsFolder", "forming tools"), "assemblies": ("AssembliesFolder", "assemblies")}
 
@@ -132,7 +300,7 @@ def files_in(folder):
     except Exception:
         return []
     return [os.path.join(folder, n) for n in names
-            if os.path.isfile(os.path.join(folder, n)) and os.path.splitext(n)[1].lower() in FILES]
+            if os.path.isfile(os.path.join(folder, n)) and os.path.splitext(n)[1].lower() in library_files()]
 
 
 def new_folder(parent):
@@ -146,7 +314,7 @@ def new_folder(parent):
 
 
 def add_to_library(doc, folder, name=None):
-    ""
+    """SolidWorks' Add to Library: a copy of the document in the library folder."""
     if doc is None or not folder or not os.path.isdir(folder):
         return None
     base = name or (os.path.splitext(os.path.basename(doc.FileName))[0] if doc.FileName else doc.Label)
@@ -177,7 +345,7 @@ def rename_path(path, new_name):
 
 
 def trash(path):
-    ""
+    """Delete as SolidWorks' Design Library does (to the Recycle Bin): never removed for good."""
     if not path or not os.path.exists(path):
         return False
     try:
@@ -339,8 +507,8 @@ def add_features(features, folder, name=None):
 
 
 def add_selection(folder, name=None):
-    ""
-
+    """Add to Library as SolidWorks does it: the features picked, else the component picked (its
+    part), else the active document."""
     sel = Gui.Selection.getSelection() if App.GuiUp else []
     if sel:
         return add_items(sel, folder, name)
@@ -420,8 +588,8 @@ def _source(path):
 
 
 def _classes_back(doc):
-    ""
-
+    """A file FreeWorks saved gets its classes back only after the open returns (cleanfiles, on a timer):
+    a library file read straight away needs them now (a forming tool is known by its class)."""
     try:
         from . import cleanfiles
         cleanfiles.restore(doc)
@@ -430,9 +598,9 @@ def _classes_back(doc):
 
 
 def insert(path, doc=None, pick=None, point=None, pm=True):
-    ""
-
-
+    """A library file into the active document: a component in an assembly (at point, where it
+    was dropped; the first component of an assembly is fixed at the origin, as in SolidWorks), a library feature on the face picked (pick = (object, "FaceN")), a body in a
+    part."""
     doc = doc or App.ActiveDocument
     if toolbox.is_toolbox(path):
         from . import powertrans
@@ -441,6 +609,8 @@ def insert(path, doc=None, pick=None, point=None, pm=True):
         return _toolbox_drop(path, doc, pick, point)
     if not path or not os.path.isfile(path):
         return None
+    if is_annotation_file(path):
+        return _annotation_to_sheet(path, doc)
     ext = os.path.splitext(path)[1].lower()
     if doc is not None and kind(path) == "forming tool" and not _assembly_doc(doc):
         return _form_drop(path, doc, pick, point)
@@ -456,7 +626,7 @@ def insert(path, doc=None, pick=None, point=None, pm=True):
             _tell("Insert Library Feature", "A library feature goes on a face of a part's body.")
             return None
         if pm and App.GuiUp:
-
+            # SolidWorks' Library Feature PropertyManager: references, locating dimensions, options
             from . import libfeature
             return libfeature.open_insert(path, body, face_obj, face_name, point)
         return insert_feature(path, body, face_obj, face_name, point)
@@ -495,7 +665,7 @@ def insert(path, doc=None, pick=None, point=None, pm=True):
             doc.commitTransaction()
         return link
     if pm and App.GuiUp and not Gui.Control.activeDialog():
-
+        # SolidWorks: a part dragged into a part opens Insert Part, linked to the library file
         try:
             from . import insertpart, simplefeature as sf
             if not [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]:
@@ -506,7 +676,7 @@ def insert(path, doc=None, pick=None, point=None, pm=True):
                     _fw_log("designlib.py:insert-body", _fw_err)
             made = sf.make(insertpart.INSERT_PART, doc, File=path)
             if made is not None:
-                made.Label = os.path.splitext(os.path.basename(path))[0] + "->"
+                made.Label = os.path.splitext(os.path.basename(path))[0] + "->"     # SolidWorks' "Block->"
                 return made
         except Exception as error:
             App.Console.PrintWarning("Insert Part: %s\n" % error)
@@ -541,7 +711,7 @@ def _assembly_doc(doc):
 
 
 def _form_drop(path, doc, pick, point):
-    ""
+    """SolidWorks: a forming tool dragged onto a sheet metal face starts the Form Tool feature there."""
     from . import smformingtool as ft
     title = getattr(ft, "APPLY_TITLE", "Form Tool")
     if pick is None or not str(pick[1]).startswith("Face"):
@@ -581,8 +751,8 @@ def _form_drop(path, doc, pick, point):
 
 
 class AddPanel(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Add to Library PropertyManager: Items to Add, Save To (file name, Design Library
+    folder), Options (description). OK adds the items picked."""
 
     def __init__(self, items, parent=None):
         super().__init__(parent or (Gui.getMainWindow() if App.GuiUp else None))
@@ -666,6 +836,10 @@ class AddPanel(QtWidgets.QDialog):
 def add_items(items, folder, name=None):
     """Add to Library of the items picked: features make a library feature, a component or body
     its part file."""
+    if ANNOT_LIBRARY:
+        syms = [o for o in items if o.TypeId == "TechDraw::DrawViewSymbol"]
+        if syms:
+            return add_annotations(syms, folder, name)
     feats = [o for o in items if o.TypeId.startswith("PartDesign::") and o.TypeId != "PartDesign::Body"]
     if feats:
         return add_features(feats, folder, name)
@@ -683,7 +857,7 @@ DESCRIPTIONS = "descriptions.txt"
 
 
 def set_description(path, text):
-    ""
+    """The description SolidWorks shows as the file's tooltip in the Design Library."""
     try:
         with open(os.path.join(os.path.dirname(path), DESCRIPTIONS), "a", encoding="utf-8") as f:
             f.write("%s\t%s\n" % (os.path.basename(path), text.replace("\n", " ")))
@@ -743,7 +917,7 @@ def _toolbox_drop(url, doc, pick, point):
     doc.openTransaction("Insert Toolbox Component")
     try:
         if comp is None:
-
+            # empty space: put in there at its default size, unmated, as SolidWorks does
             made = toolbox.drop_free(url, asm, point)
         else:
             made = toolbox.drop(url, asm, (comp, name), point)
@@ -755,7 +929,7 @@ def _toolbox_drop(url, doc, pick, point):
         _tell("Toolbox", "No round hole there to size the fastener from.")
         return None
     if App.GuiUp:
-        toolbox.open_fastener(asm, made[:1])
+        toolbox.open_fastener(asm, made[:1])        # SolidWorks shows the part's PM to size it
     return made
 
 
@@ -869,6 +1043,11 @@ class Files(QtWidgets.QListWidget):
 
     def startDrag(self, actions):
         watch_views()
+        if ANNOT_LIBRARY:
+            try:
+                watch_sheets()
+            except Exception as _fw_err:
+                _fw_log("designlib.py:watch sheets", _fw_err)
         from . import taskpane
         done = taskpane.shut_on_drag_out(self)
         try:
@@ -893,7 +1072,7 @@ def page(pane):
         b.setText(tip)
         b.setToolTip(tip)
         b.setAutoRaise(True)
-
+        # SolidWorks shows these four as icons only (the words in the tooltip)
         sp = {"add": QtWidgets.QStyle.SP_FileDialogNewFolder, "location": QtWidgets.QStyle.SP_DirLinkIcon,
               "folder": QtWidgets.QStyle.SP_FileDialogNewFolder, "refresh": QtWidgets.QStyle.SP_BrowserReload,
               "back": QtWidgets.QStyle.SP_ArrowBack, "forward": QtWidgets.QStyle.SP_ArrowForward, "up": QtWidgets.QStyle.SP_ArrowUp,
@@ -1012,7 +1191,7 @@ def page(pane):
             return
         words = find.text().strip().lower()
         if toolbox.is_toolbox(folder):
-            if not words:
+            if not words:       # extapps155: SolidWorks lists the folders inside (the standards, the categories) before the parts
                 for sub, label in toolbox.children(folder):
                     fi = QtWidgets.QListWidgetItem(provider.icon(QtWidgets.QFileIconProvider.Folder), label)
                     fi.setData(ROLE, sub)
@@ -1029,7 +1208,7 @@ def page(pane):
                 files.addItem(it)
             return
         try:
-            from . import smformlib
+            from . import smformlib         # the forming tools folder: FreeWorks' own tools, made on first look
             here = os.path.normcase(os.path.abspath(folder))
             root = os.path.normcase(os.path.abspath(smformlib.folder()))
             if here == root or here.startswith(root + os.sep):     # extapps108: the category folders below it too
@@ -1069,7 +1248,7 @@ def page(pane):
                         FileName = it.data(ROLE)
                     pm = asminsert.thumbnail(_Doc, 40)
                     if pm is not None:
-                        it.setIcon(QtGui.QIcon(pm))
+                        it.setIcon(QtGui.QIcon(pm))     # the picture the file saved, as SolidWorks shows
                 except RuntimeError:
                     return      # the row was deleted meanwhile
                 except Exception as _fw_err:
@@ -1109,7 +1288,7 @@ def page(pane):
     files.itemDoubleClicked.connect(open_item)
 
     def set_view(mode):
-        ""
+        """SolidWorks' Large Icons | Small Icons | List, Large Icons | List, Small Icons for the lower list."""
         big, listed = ("Large" in mode), mode.startswith("List")
         files.setViewMode(QtWidgets.QListView.ListMode if listed else QtWidgets.QListView.IconMode)
         files.setIconSize(QtCore.QSize(40, 40) if big else QtCore.QSize(20, 20))
@@ -1139,8 +1318,8 @@ def page(pane):
                 _tell("Create Part", str(error))
 
     def file_menu(pos):
-        ""
-
+        """A library file's right-click: Open, Rename, Delete, Properties (SolidWorks' Design Library);
+        a Toolbox fastener's: Add to Favorites / Remove from Favorites."""
         it = files.itemAt(pos)
         url = it.data(ROLE) if it is not None else None
         if url and not toolbox.is_toolbox(url) and os.path.isfile(url):
@@ -1189,7 +1368,7 @@ def page(pane):
 
     def do_add():
         # panesweep-1121: with no library folder picked (or a file picked) the button did nothing at all; as in
-
+        # SolidWorks it now adds to the picked file's folder, else the library's top folder, and says so if it can't
         folder = selected()
         if folder and os.path.isfile(folder):
             folder = os.path.dirname(folder)
@@ -1198,7 +1377,7 @@ def page(pane):
         if App.ActiveDocument is None and not Gui.Selection.getSelection():
             _tell("Add to Library", "Nothing was added: open a part or assembly, or pick its features, first.")
             return None
-
+        # designlib-1127: the button opens the Add to Library PM, as SolidWorks does (it saved at once before)
         dlg = add_panel()
         dlg.select(folder)
 
@@ -1260,10 +1439,10 @@ def page(pane):
         return True
 
     def folder_menu(pos):
-        ""
-
-
-
+        """SolidWorks' right-click on a Design Library folder (2024): Add Existing Folder..., Open Folder..., Forming
+        Tools Folder, Assemblies Folder, New Folder, Delete, Rename, Properties. The library's own top folder cannot
+        be deleted or renamed here, so those two rows are left out there; a folder added with Add File Location also
+        has Remove File Location (the folder itself stays)."""
         it = tree.itemAt(pos)
         path = it.data(0, ROLE) if it is not None else None
         if not path or toolbox.is_toolbox(path) or not os.path.isdir(path):

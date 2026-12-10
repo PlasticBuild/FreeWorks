@@ -1,30 +1,30 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sustainability (Evaluate > Sustainability, Tools > Xpress Products > SustainabilityXpress),
+as a Task Pane tab of its own, laid out top to bottom as SolidWorks lays it out:
 
+- Material: Class and Name (the part's material at the start), Find Similar... (the materials of the
+  class listed with their four impacts against the current one; Accept takes the picked one), and
+  Recycled content (%).
+- Manufacturing: Region (North America, Europe, Asia, Japan, South America), Process (the processes
+  that fit the material class), Built to last (years), and the part's mass.
+- Transportation and Use: Use region, Truck / Train / Ship / Airplane distances (from the regions, or
+  your own), and Energy used per year in use (kWh) for parts that draw power.
+- End of Life: Recycled / Incinerated / Landfill (%), always adding up to 100.
+- Environmental Impact: Carbon Footprint (kg CO2e), Total Energy Consumed (MJ), Air Acidification
+  (kg SO2e) and Water Eutrophication (kg PO4e), each a pie split into Material, Manufacturing,
+  Transportation and Use, and End of Life, with the baseline beside it once one is set.
+- Set Baseline, Import Baseline (from another part's report data), Generate Report (HTML), Close.
 
+On an assembly the page is SolidWorks' assembly Sustainability: the Components list (each part with its
+material, how many, its mass and carbon; untick one to leave it out; Open Part shows the part's own page,
+where its material and process are set), the Assembly Process (Region, Energy to assemble per assembly in
+kWh, Built to last), Transportation and Use and End of Life for the whole assembly, and the same four
+impacts summed over the parts.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The settings and the baseline are kept in the part (Document Meta "FwSustainability"). The numbers are
+estimates from generic life-cycle factors (per kg of material, per kg made, per tonne-km, per kWh);
+they compare designs, they are not a certified life-cycle assessment.
+"""
 
 _FW_SEEN = set()
 
@@ -170,7 +170,7 @@ def settings(doc):
     from . import material
     part = material.current(doc)[1] or ""
     if part and part != out.get("part_material", "") and find(part) is not None:
-
+        # the part got a material (or another one) since the pane was last used: follow it, as SolidWorks does
         out["klass"], out["material"] = find(part)[:2]
     out["part_material"] = part
     if not out["material"]:
@@ -905,7 +905,7 @@ if Gui is not None:
                 self.auto.setChecked(bool(s["auto_distance"]))
                 for k, w in self.modes.items():
                     w.setValue(float(s[k]))
-                    w.setEnabled(not s["auto_distance"])
+                    w.setEnabled(not s["auto_distance"])     # context-gated as in SolidWorks
                 for k, w in self.eol.items():
                     w.setValue(float(s[k]))
             finally:

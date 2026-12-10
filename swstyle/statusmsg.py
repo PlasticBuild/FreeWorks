@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""One line of text at the left of the status bar, as in SolidWorks.
 
+FreeCAD 1.1 writes some of its status text (the "Preselected: ..." line while the pointer is over an
+item) into its own label at the left of the status bar, not as a status bar message. FreeWorks'
+prompts and hints are status bar messages, drawn in the same place, so the two could show on top of
+each other. The rule here: the newest text wins.
 
-
-
-
-
-
-
-
-
-
-
+- busy() is True while FreeCAD's line is live (the pointer is over an item, or it was written in the
+  last few seconds); the prompts wait for it.
+- FreeCAD leaves its preselection line behind after the pointer moves off; it is cleared then, so the
+  prompt comes back.
+- A status bar message shown while FreeCAD's line is there (a button hint, a prompt) clears that line.
+"""
 import time
 
 try:

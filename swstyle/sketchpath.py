@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Make Path for a sketch (Tools > Sketch Tools > Make Path, and Sketch Tools > in the sketch
+right-click): the picked sketch entities, joined end to end, become one path. A pick on any entity of a
+path then picks the whole path, as SolidWorks does (a path is what Path Mate and Belt/Chain follow).
+Dissolve Path breaks it up again.
 
-
-
-
-
-
-
+The sketch keeps its paths in SWSketchPaths, one row per path: "Path1|tag,tag,..." with the geometry tags,
+so a path keeps its entities when others are deleted (an entity that is gone simply leaves the path).
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 
@@ -175,7 +175,7 @@ def make_path():
         _status("Make Path: the picked entities must join end to end")
         return None
     taken = [n for n, idx in paths(sketch) if set(idx) & set(picked)]
-    rows = [r for r in _rows(sketch) if r.partition("|")[0] not in taken]
+    rows = [r for r in _rows(sketch) if r.partition("|")[0] not in taken]   # SolidWorks: a new path takes them over
     used = {r.partition("|")[0] for r in _rows(sketch)}
     k = 1
     while "Path%d" % k in used and "Path%d" % k not in taken:

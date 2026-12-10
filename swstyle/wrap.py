@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Wrap: a closed sketch wrapped onto a face, raised from it (Emboss), sunk into it
+(Deboss) or only drawn on it (Scribe).
 
+On a cylindrical face the sketch is unrolled onto the cylinder without stretching: a point's
+distance across the sketch, measured from the cylinder's axis, becomes the same distance round the
+cylinder, and its height along the axis stays its height. The wrap starts on the side of the
+cylinder that faces the sketch. Each closed region of the sketch (holes kept, as letters need)
+becomes a band between two cylinders, with sides that run square to the face; Emboss adds it,
+Deboss takes it away, Scribe splits the face along its edges. On a flat face the sketch is
+projected onto the face square to it.
 
-
-
-
-
-
-
-
-
-
-
-
+Spline Surface (SolidWorks' method for any face: cones, spheres, freeform) lays each region on the
+face along the sketch's normal (or the Pull Direction) and thickens it along the face's normal.
+"""
 
 _FW_SEEN = set()
 
@@ -60,8 +60,8 @@ def _regions(sketch, scribe=False):
 
 
 def strokes(sketch):
-    ""
-
+    """SolidWorks' Scribe with single-line fonts: the sketch's open curves and its zero-area
+    loops (a stroke font's letters, each stroke there and back) as single lines, each stroke once."""
     out = []
     seen = []
     for w in sketch.Shape.Wires:
@@ -301,8 +301,8 @@ def _outward(face):
 
 
 def accuracy_tolerance(obj):
-    ""
-
+    """SolidWorks' Accuracy slider of the Spline Surface method (1 coarse ... 10 fine): the
+    tolerance the wrapped band is made to, 4e-2 mm at 1 down to 1e-5 mm at 10."""
     level = min(max(int(getattr(obj, "Accuracy", 8)), 1), 10)
     return 10.0 ** (-1.0 - 0.4 * level)
 
@@ -318,8 +318,8 @@ def _thick(patch, offset, tol=1e-4):
 
 
 def _spline_tools(obj, base, face, sketch):
-    ""
-
+    """SolidWorks' Spline Surface method on any face (cones, spheres, freeform): each region
+    is laid on the face along the sketch's normal, then thickened along the face's own normal."""
     place = sketch.getGlobalPlacement()
     direction = place.Rotation.multVec(V(0, 0, 1))
     if (face.CenterOfMass - place.Base).dot(direction) < 0:
@@ -411,7 +411,7 @@ SPEC = sf.Spec(
     _compute, refine=False, first_pick="Sketch")          # Scribe keeps its split faces; the others refine themselves
 
 
-
+# SolidWorks' Source Sketch box takes a sketch only (a 2D or 3D sketch), never a feature of the part
 [f for f in SPEC.fields if f.name == "Sketch"][0].kinds = ("Sketcher::",)
 
 

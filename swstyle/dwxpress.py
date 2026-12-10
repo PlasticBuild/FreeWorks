@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' DriveWorksXpress (Tools > Xpress Products, Evaluate tab): design automation for a
+part or an assembly, as its wizard runs:
 
+- Model Selection: the active saved part or assembly, and the folder new models go to.
+- Capture: the dimensions (sketch dimensions and feature sizes), the features (suppressed or not)
+  and the custom properties that the rules drive, in the model and in each part an assembly uses.
+- Form Design: the inputs the person fills in: Numeric, Text, Drop-down list and Check box.
+- Rules: one per captured item, written like SolidWorks' (an Excel-style formula over the form's
+  inputs: =Width*2, =IF(Holes>4, "Heavy", "Light"), "Plate-" & Width), plus a file name rule
+  for each model.
+- Run: the form; Create makes the new models: each captured value set by its rule, rebuilt and
+  saved to the output folder under its file name rule; an assembly's copy uses the parts' copies.
+  The model itself is left as it was.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+The project is kept beside the model as <model>.dwxpress.json (SolidWorks keeps a DriveWorksXpress
+database), so it is found again the next time the model is opened."""
 
 _FW_SEEN = set()
 
@@ -808,7 +808,7 @@ OPEN = []
 
 def can_start():
     d = App.ActiveDocument
-
+    # live on an unsaved model too, as in SolidWorks: start() asks for the save first
     return d is not None and not (Gui and Gui.Control.activeDialog())
 
 

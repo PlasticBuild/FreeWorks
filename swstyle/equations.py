@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Tools > Equations: the Equations, Global Variables, and Dimensions box, on FreeCAD
+expressions.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Global Variables are cells of a spreadsheet named Equations (column A the name, column B the value
+  or expression, B aliased with the name); every expression in the part can use them by name.
+- Equations are FreeCAD expressions on a dimension: "D1@Sketch1" (a sketch's first dimension),
+  "Length@Boss-Extrude1" or "Pad.Length" on the left, "Width" * 2 on the right. Names in double quotes
+  are SolidWorks' way to name a global variable or a dimension; they become FreeCAD references.
+- Features: a feature's suppression as an equation ("Fillet1" = iif("Width" > 50; "suppressed";
+  "unsuppressed")), on the feature's Suppressed property.
+- Views: Equation View (the three sections), Sketch Equation View (equations on sketch dimensions),
+  Dimension View (every dimension of the part with its value) and Ordered View (every equation, in
+  FreeCAD's solve order). Automatically rebuild recomputes on each change; Import... and Export...
+  read and write SolidWorks' text form ("name" = value, one a line); Link to external file keeps that
+  file and reads it again each time the box opens. Comments are kept in the document.
+"""
 
 _FW_SEEN = set()
 
@@ -133,9 +133,9 @@ def _solve(doc, s, rebuild):
 
 
 def set_variable(doc, name, value, rebuild=True):
-    ""
-
-
+    """Adds or changes a global variable; value is a number or an expression ("Width" * 2). One that names a
+    variable not made yet is kept, in red, and solved as soon as that variable is made (SolidWorks takes the rows
+    in any order)."""
     if not _alias_ok(name):
         raise ValueError("A global variable name starts with a letter and has letters, digits and _ only")
     s = sheet(doc, create=True)
@@ -170,7 +170,7 @@ def set_variable(doc, name, value, rebuild=True):
                 raise ValueError(_refused(name, error))
     s.set("B%d" % row, text if _is_number(text) else "=" + text)
     if not _is_number(text) and (s.getContents("B%d" % row) or "").startswith("'"):
-        s.set("B%d" % row, raw)
+        s.set("B%d" % row, raw)                               # FreeCAD kept it as text: SolidWorks refuses it
         if not raw:
             s.clear("A%d" % row)
         raise ValueError("The equation for \"%s\" was not accepted: there is a syntax error in it" % name)
@@ -184,7 +184,7 @@ def set_variable(doc, name, value, rebuild=True):
     _solve(doc, s, rebuild)
     loop = _cycle(doc, (s.Name, "B%d" % row))                 # through a dimension: FreeCAD does not flag it
     if ("Invalid" in s.State and not broken) or loop:
-
+        # SolidWorks refuses an equation it cannot solve (a circular reference): the old value comes back,
         # so one bad entry never stops every other variable from updating
         circular = loop or _circular(s, row) or "cycl" in _status(s).lower()
         status = _status(s)
@@ -197,7 +197,7 @@ def set_variable(doc, name, value, rebuild=True):
 
 
 def pending(doc):
-    ""
+    """{name: SolidWorks text} of the variables and equations that name something not made yet."""
     try:
         got = json.loads(dict(doc.Meta).get(META_PENDING, "") or "{}")
         return got if isinstance(got, dict) else {}
@@ -375,7 +375,7 @@ def _same(a, b):
 
 
 def _cycle(doc, start):
-    ""
+    """True when the equation at start leads back to itself, through dimensions or variables (SolidWorks: circular)."""
     g = _graph(doc)
     keys = list(g)
     seen, todo = set(), [k for k in keys if _same(k, start)]
@@ -392,7 +392,7 @@ def _cycle(doc, start):
 
 
 def _refused(name, error):
-    ""
+    """SolidWorks' reason for refusing an equation, in words."""
     text = str(error)
     m = re.search(r"Property '([^']+)' not found", text) or re.search(r"[Ii]dentifier '?([^' ]+)'? not found", text)
     if m:
@@ -405,8 +405,8 @@ def _refused(name, error):
 
 
 def accept_expression(doc, obj, path, expr, name):
-    ""
-
+    """Puts an equation on a dimension the SolidWorks way: one that cannot be solved (an unknown name, a syntax
+    error, a circular reference) is refused and the old equation stays."""
     if not expr:
         obj.setExpression(path, None)
         return
@@ -448,7 +448,7 @@ def _var_error(got):
 
 
 def broken(obj):
-    ""
+    """Why an object's equations cannot be solved now ("" when they can): SolidWorks shows such rows in red."""
     try:
         if "Invalid" in obj.State:
             return _status(obj) or "this equation cannot be solved"
@@ -458,9 +458,9 @@ def broken(obj):
 
 
 def errors(doc):
-    ""
-
-
+    """[(name, why)] of the rows the Equations box shows in red: an equation naming a variable not made yet, a
+    variable with no value, an equation that cannot be solved. SolidWorks marks the part's Equations folder in
+    the FeatureManager while there is one (eqerr-fix01: the tree asks here)."""
     out = []
     if doc is None:
         return out
@@ -484,8 +484,8 @@ SAFE = "gv_"     # a name FreeCAD reads as a unit or function (W, m, s, sin) is 
 
 
 def _set_alias(s, row, name):
-    ""
-
+    """The cell's alias: the name itself, or gv_<name> when FreeCAD will not take it (SolidWorks
+    takes any name: the Equations dialog and expressions still show the plain name)."""
     try:
         s.setAlias("B%d" % row, name)
     except ValueError:
@@ -502,8 +502,8 @@ def alias_of(doc, name):
 
 
 def rename_variable(doc, old, new):
-    ""
-
+    """SolidWorks' Equations dialog: a new name typed over a global variable's. The equations that
+    use it follow, and so do other variables built on it."""
     new = new.strip().strip('"')
     if new == old:
         return False
@@ -584,15 +584,15 @@ def _by_label(doc, label):
 
 
 def _dim_name(n, cname):
-    ""
-
+    """SolidWorks names a dimension by its own name once it has one (Width@Sketch1), else D<n>. A name of
+    the D<number> form is left as D<n> (its place), since that is how D-names are read back."""
     if cname and not re.match(r"^D\d+$", cname):
         return cname
     return "D%d" % n
 
 
 def _sketch_dims(sk):
-    ""
+    """[(constraint index, name)] of a sketch's dimensions, in order: D1, D2... as SolidWorks numbers them."""
     out = []
     for i, c in enumerate(sk.Constraints):
         if c.Type in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle"):
@@ -609,9 +609,9 @@ FEATURE_DIMS = {"PartDesign::Pad": ("Length", "Length2"), "PartDesign::Pocket": 
 
 
 def shown_dim(obj, prop):
-    ""
-
-
+    """SolidWorks shows a feature's dimension only where the feature uses it: a one-direction extrude has no
+    D2, an Up To Face one no depth, an Equal distance chamfer one distance, a Through All hole no depth
+    (dimshown-fix01). A value an equation already drives stays listed."""
     p = prop.lstrip(".")
     try:
         if any(path.lstrip(".") == p for path, _e in getattr(obj, "ExpressionEngine", []) or []):
@@ -632,7 +632,7 @@ def shown_dim(obj, prop):
             return bool(obj.Direction2) and not bool(getattr(obj, "Symmetric", False))
         kind = getattr(obj, "SWStyleKind", "")
         if kind:
-
+            # a FreeWorks feature: a value its PropertyManager shows only for one type (Split Line's
             # Angle is Silhouette's alone) is a dimension only then
             from . import simplefeature
             spec = simplefeature.SPECS.get(kind)
@@ -644,10 +644,10 @@ def shown_dim(obj, prop):
     return True
 
 
-
+# SolidWorks dimensions FreeCAD keeps no dimension property for (refdims-fix01): a reference plane's
 # offset distance or angle (D1@Plane1, refplane.plane_dims); an axis, point or coordinate system has none
 # (their Length is only the display size); a Helix/Spiral's values as its PropertyManager shows them
-
+# (pitch or height, revolutions, start angle, taper angle); a FreeWorks feature with none of FreeCAD's
 # value properties (Sweep's circular profile diameter, thin thickness): the lengths and angles its
 # PropertyManager shows, in its order.
 HELIX_DIMS = {"Pitch and Revolution": ("Pitch", "Revolutions"), "Height and Revolution": ("Height", "Revolutions"),
@@ -679,7 +679,7 @@ def extra_dims(obj, make=True):
         kind = getattr(obj, "SWStyleKind", "")
         if t.startswith("PartDesign::") and t not in FEATURE_DIMS and t != "PartDesign::Body" and \
                 any(p in obj.PropertiesList for p in _VALUE_PROPS):
-
+            # a FreeWorks feature with FreeCAD-named values (Parting Line Draft: Angle, Angle2; Split
             # Line): D1 and D2 as Auto-create names them, so the Dimension View lists them too
             first = next((p for p in _VALUE_PROPS[:8] if p in obj.PropertiesList), None)
             if first is None:
@@ -740,7 +740,7 @@ def dimension_path(doc, name):
 
 
 def sw_name(obj, path):
-    ""
+    """SolidWorks' name for a dimension: D1@Sketch1, Length@Boss-Extrude1, or Fillet1 for suppression."""
     p = path.lstrip(".")
     if p == "Suppressed":
         return obj.Label
@@ -780,8 +780,8 @@ def _measured_body(doc):
 
 
 def file_property(doc, name):
-    ""
-
+    """SolidWorks' File Properties in an equation ($PRP:"SW-Mass"): a live FreeCAD expression on the
+    part's body (g, mm, mm^2, mm^3, g/mm^3: the part's MMGS values)."""
     body = _measured_body(doc)
     if body is None:
         return None
@@ -801,8 +801,8 @@ def file_property(doc, name):
 
 
 def measure_selection():
-    ""
-
+    """Measure... in the Value / Equation list: the distance between the two picked entities (or a
+    picked edge's length, a circle's diameter), as SolidWorks' Measure inserts it."""
     import FreeCADGui as Gui
     subs = [shp for sel in Gui.Selection.getSelectionEx() for shp in (sel.SubObjects or [getattr(sel.Object, "Shape", None)])
             if shp is not None]
@@ -848,7 +848,7 @@ def _calls(text, names):
 
 
 def _radians_in(text):
-    ""
+    """SolidWorks' radians -> FreeCAD's degrees: sin(x) -> sin((x) * 1 rad), asin(x) -> (asin(x) / 1 rad)."""
     calls = _calls(text, TRIG + ARC)
     if not calls:
         return text
@@ -871,7 +871,7 @@ def _closes(text, i):
 
 
 def _radians_out(text):
-    ""
+    """The other way: FreeCAD's wrapped trig back to SolidWorks' radian form."""
     changed = True
     while changed:
         changed = False
@@ -900,7 +900,7 @@ def _radians_out(text):
 
 
 def convert_angles(doc, old, new):
-    ""
+    """Angular equation units changed: every equation keeps its SolidWorks text, read the new way."""
     if old == new:
         return 0
     n = 0
@@ -924,7 +924,7 @@ def convert_angles(doc, old, new):
     return n
 
 
-
+# SolidWorks' equation functions FreeCAD names otherwise (or lacks): name -> FreeCAD form of its argument(s)
 SW_FUNCTIONS = {
     "sqr": "sqrt(%s)", "atn": "atan(%s)", "arcsin": "asin(%s)", "arccos": "acos(%s)", "int": "trunc(%s)",
     "sgn": "((%s) > 0 ? 1 : ((%s) < 0 ? -1 : 0))", "sec": "(1 / cos(%s))", "cosec": "(1 / sin(%s))",
@@ -981,9 +981,9 @@ def _cond(text):
 
 
 def _logic(text):
-    ""
-
-
+    """SolidWorks' and, or, not in an IIF condition (any case; not binds tightest, then and, then or),
+    which FreeCAD has none of: a or b -> (a ? 1 : (b ? 1 : 0)), a and b -> (a ? (b ? 1 : 0) : 0),
+    not a -> (a ? 0 : 1)."""
     ors = _split_word(text, "or")
     if len(ors) > 1:
         out = "0"
@@ -1006,8 +1006,8 @@ def _logic(text):
 
 
 def _sw_functions(text):
-    ""
-
+    """iif(a; b; c) anywhere (nested, ; or , between the arguments) -> (a ? b : c), and SolidWorks'
+    sqr, atn, int, sgn, sec, cosec, cotan, arcsin, arccos, arcsec, arccosec, arccotan -> FreeCAD."""
     calls = _calls(text, ["iif"] + list(SW_FUNCTIONS))
     if not calls:
         return text
@@ -1025,7 +1025,7 @@ def _sw_functions(text):
 
 
 def _doc_length(doc):
-    ""
+    """(symbol, size in mm) of the part's length unit: SolidWorks reads every number of an equation in it."""
     try:
         from . import unitspage
         sym, k = unitspage.length_unit(doc)
@@ -1074,7 +1074,7 @@ def _variable_kind(doc, name):
 
 
 def _in_doc_units(ref, kind, sym):
-    ""
+    """A length or angle in an equation as SolidWorks has it: a plain number in the part's units."""
     if kind == "len":
         return "(%s / 1 %s)" % (ref, sym)
     if kind == "deg":
@@ -1083,12 +1083,12 @@ def _in_doc_units(ref, kind, sym):
 
 
 def to_freecad(doc, text, units=None, target=None, missing=None):
-    ""
-
-
-
-
-
+    """SolidWorks' right side -> a FreeCAD expression: "Width" -> Equations.Width, "D1@Sketch1" ->
+    <<Sketch1>>.Constraints.Name, iif(a; b; c) -> (a ? b : c), "suppressed" -> 1.
+    As in SolidWorks, every number is in the part's units: a dimension or a length variable is read as its
+    number in the part's length unit ("D1@Sketch1" + 5 adds 5 of them), a length typed with its unit is
+    turned into that unit (0.5cm), and the result goes to target, (object, path), in the part's unit (a
+    plain 2 in an inch part is 2 in). A dimension of target's own object is named from inside it."""
     sym, _k = _doc_length(doc)
     out = _lengths_in(text.strip().lstrip("="), sym)
     sole = _SOLE.fullmatch(out) is not None
@@ -1140,22 +1140,22 @@ _FUNCTION = re.compile(r"\b(%s)(?=\s*\()" % "|".join(sorted(FUNCTIONS, key=len, 
 
 
 def _lower_functions(text):
-    ""
-
+    """SolidWorks takes a function name in any case (SIN, Sqr, IIF); FreeCAD only in lower case.
+    Not inside <<labels>> or "names"."""
     parts = re.split(r'(<<[^>]*>>|"[^"]*")', text)
     for k in range(0, len(parts), 2):
         t = _FUNCTION.sub(lambda m: m.group(1).lower(), parts[k])
-        t = re.sub(r"(?<![\w.])pi(?![\w.(])", "pi", t, flags=re.I)
-        t = t.replace("<>", "!=")
-        parts[k] = re.sub(r"(?<![<>=!])=(?!=)", "==", t)
+        t = re.sub(r"(?<![\w.])pi(?![\w.(])", "pi", t, flags=re.I)   # SolidWorks' pi, PI
+        t = t.replace("<>", "!=")                        # SolidWorks' not equal
+        parts[k] = re.sub(r"(?<![<>=!])=(?!=)", "==", t)  # SolidWorks' a = b in IIF
     return "".join(parts)
 
 
 def _lengths_in(text, sym="mm"):
-    ""
-
-
-
+    """SolidWorks takes a length with its unit inside an equation ("Width" / 7 + 0.5cm): the value
+    in the document's units, numbers without a unit being those units. FreeCAD would refuse a number
+    plus a length, so 0.5cm becomes (0.5cm / 1in) in an inch part, a plain number of inches. Not inside
+    <<labels>> or "names"."""
     if not _LENGTH.search(text):
         return text
     if "?" not in text and _SOLE.fullmatch(text):
@@ -1175,7 +1175,7 @@ _REF_BARE = re.compile(r"(%s)\s*/\s*1\s*(?:%s|deg)\b" % (_REF, _UNITS))
 
 
 def _lengths_out(text):
-    ""
+    """(0.5cm / 1mm), or FreeCAD's own spelling of it 0.5 cm / 1 mm -> 0.5cm: the form SolidWorks shows."""
     text = _LENGTH_FC.sub(lambda m: "%s%s" % (m.group(1), m.group(2)), text)
     text = _LENGTH_FC_BARE.sub(lambda m: "%s%s" % (m.group(1), m.group(2)), text)
     return re.sub(r"(?<![\w.])(%s)\s+(%s)\b(?!\s*/)" % (_NUM, _UNITS), r"\1\2", text)     # 2 in -> 2in
@@ -1244,8 +1244,8 @@ def _reciprocal_at(text, s):
 
 
 def _functions_out(text):
-    ""
-
+    """FreeCAD's spelling of SolidWorks' functions back to their names: 1 / cos(x) -> sec(x), acos(1 / x) ->
+    arcsec(x), sqrt -> sqr, atan -> atn, asin -> arcsin, acos -> arccos, trunc -> int, the sign test -> sgn(x)."""
     changed = True
     while changed:
         changed = False
@@ -1277,8 +1277,8 @@ def _functions_out(text):
 
 
 def _degrees_in(text):
-    ""
-
+    """SolidWorks' arcsin, arccos, atn in degrees are plain numbers (arcsin(1) + 5 = 95); FreeCAD's asin
+    gives an angle, which a length or a number can't be added to: asin(x) -> (asin(x) / 1 deg)."""
     calls = _calls(text, ARC)
     if not calls:
         return text
@@ -1291,7 +1291,7 @@ def _degrees_in(text):
 
 
 def _degrees_out(text):
-    ""
+    """(asin(x) / 1 deg) -> asin(x): the form SolidWorks' equations show."""
     changed = True
     while changed:
         changed = False
@@ -1309,11 +1309,11 @@ def _degrees_out(text):
 
 
 def to_sw(doc, expr, units=None, owner=None):
-    ""
-
+    """A FreeCAD expression shown SolidWorks' way: Equations.Width -> "Width", <<Sketch1>>.Constraints.W -> "D1@Sketch1".
+    owner: the object the expression is on (its own dimensions are named from inside it: .Constraints[4])."""
     sym = _doc_length(doc)[0]
     expr = _units_out(expr, sym)
-    for name in FILE_PROPERTIES:
+    for name in FILE_PROPERTIES:            # SW-Mass and SW-Density first: they hold SW-Volume's text
         fc = file_property(doc, name)
         if not fc:
             continue
@@ -1325,7 +1325,7 @@ def to_sw(doc, expr, units=None, owner=None):
     out = re.sub(r"\b%s\.(\w+)" % SHEET,
                  lambda m: '"%s"' % (m.group(1)[len(SAFE):] if m.group(1).startswith(SAFE) else m.group(1)), expr)
     # inside the Equations sheet a variable names another by its bare alias (Depth = Width / 4):
-
+    # SolidWorks writes it in quotes, "Width" / 4, and reads it back only so
     try:
         names = [n for _r, n, _raw in _rows(sheet(doc))]
     except Exception:
@@ -1351,10 +1351,10 @@ def to_sw(doc, expr, units=None, owner=None):
     out = re.sub(r'("[^"]+")\s*/\s*1\s*(?:%s|deg)\b' % re.escape(sym), r"\1", out)
     out = _lengths_out(_degrees_out(out))
     m = re.match(r"^\(?\s*(.+?)\s*\?\s*1\s*:\s*0\s*\)?$", out)
-    if m:
+    if m:                                   # a suppression, SolidWorks' way
         out = 'iif(%s; "suppressed"; "unsuppressed")' % m.group(1)
     else:
-        out = _ternary_out(out)
+        out = _ternary_out(out)             # a ? b : c -> iif(a; b; c), as SolidWorks shows it
         out = _logic_out(out)
     out = _quote_variables(doc, out)
     if (units or angle_units(doc)) == "Radians":
@@ -1421,8 +1421,8 @@ def _iif_args(text):
 
 
 def _logic_words(text):
-    ""
-
+    """_logic's forms back to SolidWorks' words: iif(a; iif(b; 1; 0); 0) -> a and b, iif(a; 1; b) -> a or b,
+    iif(a; 0; 1) -> not a, iif(a; 1; 0) -> a. Anything else is left as it is."""
     args = _iif_args(text)
     if args is None:
         return text
@@ -1513,8 +1513,8 @@ def _balanced(text):
 
 
 def _quote_variables(doc, text):
-    ""
-
+    """Inside the Equations sheet a variable names another by its bare alias (Width / 2): shown
+    SolidWorks' way, "Width" / 2."""
     try:
         names = {alias_of(doc, n): n for n, _r, _v in variables(doc)}
     except Exception:
@@ -1560,13 +1560,13 @@ def set_equation(doc, left, right):
         raise ValueError("No dimension called %s" % left)
     obj, path = got
     if right.strip() and _names_itself(doc, left, right, obj, path):
-
+        # SolidWorks refuses it: the value would grow at every rebuild
         raise ValueError("The equation for \"%s\" was not accepted: it refers back to itself (a circular reference)" % left)
     if right.strip() and missing_names(doc, right, target=(obj, path)):
         _set_pending(doc, left, right.strip().lstrip("=").strip())
         return obj, path
     _set_pending(doc, left, None)
-
+    # SolidWorks refuses one it cannot solve (a circular reference, also through other dimensions or variables,
     # or a syntax error) and the old equation stays
     accept_expression(doc, obj, path, to_freecad(doc, right, target=(obj, path)) if right.strip() else None, left)
     return obj, path
@@ -1576,10 +1576,10 @@ _GONE = ("No attribute named", "not found", "Unknown", "Invalid object", "no suc
 
 
 def park_broken(doc):
-    ""
-
-
-
+    """An equation whose dimension or global variable was deleted: SolidWorks keeps the equation, in red, and the
+    dimension keeps its value (the part still rebuilds). The equation's text is kept with the ones waiting for a name
+    (pending: it is solved again as soon as that name exists, an Undo of the delete or a variable made again) and its
+    FreeCAD expression comes off, so the feature does not fail. Returns how many were parked."""
     done = 0
     for obj, path, expr in list(equations(doc)):
         try:
@@ -1591,7 +1591,7 @@ def park_broken(doc):
         try:
             left = sw_name(obj, path)
             text = to_sw(doc, expr, owner=obj)
-            text = re.sub(r'"Constraints\.([^"@]+)@', r'"\1@', text or "")
+            text = re.sub(r'"Constraints\.([^"@]+)@', r'"\1@', text or "")    # a deleted dimension keeps its SolidWorks name
             if not missing_names(doc, text or ""):
                 continue            # its names are all there (one of them is in error itself): left as it is
             _set_pending(doc, left, (text or expr).strip().lstrip("=").strip())
@@ -1653,7 +1653,7 @@ def evaluate(obj, path):
     if p == "Suppressed":
         return "Suppressed" if v else "Unsuppressed"
     if p.startswith("Constraints") and isinstance(v, (int, float)):
-
+        # a sketch dimension with its unit, as the part's other dimensions show (SolidWorks: 70mm)
         try:
             c = obj.Constraints[int(m.group(2))] if m.group(2) else next(c for c in obj.Constraints if c.Name == m.group(1))
             if c.Type == "Angle":
@@ -1689,7 +1689,7 @@ def _number(obj, path):
 
 
 def linked_values(doc):
-    ""
+    """The names of the part's linked values (SolidWorks' Link Values: shared by name, part-wide)."""
     meta = doc.Meta
     return sorted(k[len(META_LINKED):] for k in meta if k.startswith(META_LINKED))
 
@@ -1719,8 +1719,8 @@ def link_value(obj, path, name):
 
 
 def unlink_value(obj, path):
-    ""
-
+    """SolidWorks' Unlink Value: the dimension keeps its value and goes its own way. The linked
+    value goes when no dimension uses it any more."""
     doc = obj.Document
     expr = dict(getattr(obj, "ExpressionEngine", []) or []).get(path, "")
     name = _variable_name(expr.split(".", 1)[1]) if expr.startswith(SHEET + ".") else None
@@ -1748,7 +1748,7 @@ def _variable_name(alias):
 
 
 def dimensions(doc):
-    ""
+    """[(SolidWorks name, object, path, value)] of every dimension of the part (Dimension View)."""
     out = []
     for o in doc.Objects:
         extra = extra_dims(o, False)
@@ -1781,8 +1781,8 @@ def set_comment(doc, key, text):
 
 # ---------------------------------------------------------------------- import / export
 def all_rows(doc):
-    ""
-
+    """[(name, SolidWorks text, comment)] of every global variable and equation, as the box lists them (one
+    still waiting for a name shows as typed)."""
     wait = pending(doc)
     out = []
     for name, raw, _e in variables(doc):
@@ -1800,7 +1800,7 @@ def all_rows(doc):
 
 
 def export_text(doc, names=None):
-    ""
+    """SolidWorks' equation file: "name"= value 'comment, one a line; names: only these (Export's list)."""
     lines = []
     for name, text, note in all_rows(doc):
         if names is not None and name not in names:
@@ -1829,8 +1829,8 @@ def read_lines(text):
 
 
 def import_text(doc, text, names=None):
-    ""
-
+    """SolidWorks' equation file: "name"= value; a name that is a dimension becomes an equation,
+    any other a global variable; names: only these (Import's list). Returns how many lines were read."""
     n = 0
     for name, right, note in read_lines(text):
         if names is not None and name not in names:
@@ -1869,7 +1869,7 @@ def _stamp_link(doc, path):
 
 
 def reread_linked(doc):
-    ""
+    """SolidWorks reads a linked equations file again when the part opens: an edited file updates the part."""
     try:
         path = linked_file(doc)
         if not path or not os.path.isfile(path):
@@ -1942,8 +1942,8 @@ if Gui is not None:
                  "pi", "iif( ; ; )")
 
     def completions(doc):
-        ""
-
+        """What the Value / Equation cell offers as you type: the global variables and dimensions
+        (in double quotes), then SolidWorks' functions."""
         out = ['"%s"' % v[0] for v in variables(doc)]
         out += ['"%s"' % d[0] for d in dimensions(doc)]
         return out + list(FUNCTIONS) + ['$PRP:"%s"' % n for n in FILE_PROPERTIES] + [MEASURE]
@@ -1965,7 +1965,7 @@ if Gui is not None:
             self.done.popup().installEventFilter(self)
 
         def eventFilter(self, watched, event):
-
+            # SolidWorks: Enter finishes the cell. With the list dropped down but nothing picked in it, the list
             # took the Enter and only closed itself (a second Enter was needed): the cell is finished now
             if watched is self.done.popup() and event.type() == QtCore.QEvent.KeyPress \
                     and event.key() in (Qt.Key_Return, Qt.Key_Enter) and not watched.currentIndex().isValid():
@@ -1982,7 +1982,7 @@ if Gui is not None:
             token = self._token()
             if not token:
                 if text[:self.cursorPosition()].strip() == "=":
-
+                    # SolidWorks: an "=" in the cell drops down everything it can take (global variables,
                     # dimensions, functions, file properties, Measure...)
                     self.done.setCompletionPrefix("")
                     self.done.complete()
@@ -1996,7 +1996,7 @@ if Gui is not None:
                 self.done.popup().hide()
 
         def insert_word(self, word):
-            if word == MEASURE:
+            if word == MEASURE:         # SolidWorks: Measure... inserts the measured value
                 got = measure_selection()
                 word = ("%g" % got) if got is not None else ""
                 if got is None:
@@ -2023,8 +2023,8 @@ if Gui is not None:
             return _Completing(completions(self.dialog.doc), parent)
 
     def _view_icon(i):
-        ""
-
+        """Drawn icons for the view buttons (0-3) and Rebuild (4), in the SolidWorks manner: a sum sign
+        for equations, a pencil for sketch equations, a dimension arrow, a numbered list, a traffic light."""
         from . import hidpi as _hidpi   # hidpi-1119: drawn at the screen's scale
         pm = _hidpi.canvas(40, 40)
         pm.fill(Qt.transparent)
@@ -2062,7 +2062,7 @@ if Gui is not None:
                 p.drawText(QtCore.QRect(2, y - 2, 12, 12), Qt.AlignCenter, str(row + 1))
                 p.setPen(QtGui.QPen(dark, 3))
                 p.drawLine(17, y + 4, 37, y + 4)
-        else:
+        else:                       # Rebuild: SolidWorks' traffic light
             p.setPen(QtGui.QPen(dark, 2))
             p.setBrush(QtGui.QColor(60, 60, 60))
             p.drawRoundedRect(QtCore.QRectF(12, 2, 16, 36), 4, 4)
@@ -2105,7 +2105,7 @@ if Gui is not None:
                 b = QtWidgets.QToolButton()
                 b.setText(name)
                 b.setToolTip(name)
-                b.setIcon(_view_icon(i))
+                b.setIcon(_view_icon(i))                      # SolidWorks: icon-only view buttons
                 b.setIconSize(QtCore.QSize(20, 20))
                 b.setToolButtonStyle(Qt.ToolButtonIconOnly)
                 b.setAutoRaise(True)
@@ -2122,7 +2122,7 @@ if Gui is not None:
             self.rebuild_button.setIconSize(QtCore.QSize(20, 20))
             self.rebuild_button.setAutoRaise(True)
             self.rebuild_button.clicked.connect(self._rebuild_now)
-            bar.addSpacing(12)
+            bar.addSpacing(12)      # equations-1119: Rebuild sits in the bottom row, as in SolidWorks
             self.filter = QtWidgets.QLineEdit()
             self.filter.setObjectName("SWEqFilter")
             self.filter.setClearButtonEnabled(True)
@@ -2161,7 +2161,7 @@ if Gui is not None:
             low = QtWidgets.QHBoxLayout()
             self.auto = QtWidgets.QCheckBox("Automatically rebuild")
             self.auto.setObjectName("SWEqAutoRebuild")
-            self.auto.setChecked(App.ParamGet(PARAMS).GetBool("EquationsAutoRebuild", True))
+            self.auto.setChecked(App.ParamGet(PARAMS).GetBool("EquationsAutoRebuild", True))    # SolidWorks keeps it
             self.auto.toggled.connect(lambda on: App.ParamGet(PARAMS).SetBool("EquationsAutoRebuild", bool(on)))
             low.addWidget(self.auto)
             low.addWidget(self.rebuild_button)
@@ -2426,7 +2426,7 @@ if Gui is not None:
             return item
 
         def _mark(self, item, why):
-            ""
+            """SolidWorks: an equation that cannot be solved shows in red, the reason on the pointer."""
             if not why:
                 return item
             for c in range(4):
@@ -2484,7 +2484,7 @@ if Gui is not None:
             self.tree.clear()
             doc = self.doc
             ordered = self.view == 3 and not self.solve.isChecked()
-
+            # SolidWorks: with Automatic solve order off the rows of Ordered View are dragged into the order to solve in
             self.tree.setProperty("rowsDraggable", ordered)
             self.tree.setRootIsDecorated(self.view != 3)
             if self.view == 3:
@@ -2656,7 +2656,7 @@ if Gui is not None:
                     set_comment(doc, name, text)
                     return
                 elif kind[0] == "var" and col == 0:
-                    rename_variable(doc, kind[1], text)
+                    rename_variable(doc, kind[1], text)       # SolidWorks: the name cell can be typed over
                 elif kind[0] == "var" and col == 1:
                     set_variable(doc, kind[1], text.lstrip("= ").strip() or "0", self.auto.isChecked())
                 elif kind[0] == "pend" and col == 1:
@@ -2740,7 +2740,7 @@ if Gui is not None:
             if not path:
                 return
             if picked:
-
+                # SolidWorks: Import Equations lists the file's equations; the ticked ones come in
                 try:
                     with open(path, encoding="utf-8") as f:
                         rows = read_lines(f.read())
@@ -2762,7 +2762,7 @@ if Gui is not None:
 
         def _export(self, path=None, names=None, link=False):
             if path is None:
-
+                # SolidWorks: Export Equations lists the equations; the ticked ones go in the file
                 box = _Pick(self, "Export Equations", "SWEqExportPick", all_rows(self.doc), "Export")
                 if not box.exec():
                     return
@@ -2831,7 +2831,7 @@ if Gui is not None:
             set_linked_file(self.doc, linked)
             if linked:
                 try:
-                    export_file(self.doc, linked)
+                    export_file(self.doc, linked)        # SolidWorks: the box's changes go to the linked file too
                 except OSError as error:
                     self.status.setText(str(error))
             meta = dict(self.doc.Meta)
@@ -2844,8 +2844,8 @@ if Gui is not None:
             super().accept()
 
         def _fold(self):
-            ""
-
+            """SolidWorks: OK leaves one Equations step in the Undo list, whatever was edited in the box. The box's own
+            steps (its Undo / Redo) are stepped back and the result is put again as one step: each object as it was at OK."""
             doc = self.doc
             n = sum(1 for _b, _a, edited in self._steps if edited)
             if n < 2 or self._foreign or n >= 20 or doc.UndoCount < n:
@@ -3007,3 +3007,8 @@ def register():
             cmd.tip = "Global variables, equations and dimensions of the part."
     except Exception as _fw_err:
         _fw_log("equations.py:1389", _fw_err)
+    try:
+        from . import asmequations          # asmequations-050: mate and component dimensions in an assembly (off)
+        asmequations.install()
+    except Exception as _fw_err:
+        _fw_log("equations.py:asmequations", _fw_err)

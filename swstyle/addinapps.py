@@ -131,9 +131,10 @@ class AppMenu:
             if pending_sep:
                 menu.addSeparator()
                 pending_sep = False
-            act = menu.addAction(_icon(cmd.icon), cmd.label)
+            from .i18n import command_label, tr
+            act = menu.addAction(_icon(cmd.icon), command_label(cmd))
             act.setObjectName("FWAddInApp_" + key)
-            act.setToolTip(cmd.tip or "")
+            act.setToolTip(tr(cmd.tip or ""))
             try:
                 act.setEnabled(bool(Gui.Command.get(native).isActive()))
             except Exception:
@@ -142,10 +143,10 @@ class AppMenu:
         return menu
 
 
-
+# addintabs2-1127 (Ati 11-27 16:16Z): the CommandManager tabs that are not SolidWorks' default set (Basic Modeling
 # Tools, Freeshape, Sketch Ink, Surfaces, Sheet Metal, Structure System, Weldments, Mold Tools, ... and the Addon
 # Manager workbenches' own tabs) start hidden; the Add-Ins tab has a "More Tabs" button that lists them with a tick,
-
+# a click turns one on or off, and the choice is kept (cmtabs.set_hidden), as SolidWorks' Add-Ins bring their tabs.
 TABS_KEY = "AI_MoreTabs"
 TABS_COMMAND = "SWStyle_AddInMoreTabs"
 TABS_TIP = "Turns the extra CommandManager tabs on and off (Sheet Metal, Weldments, Surfaces, Mold Tools, Freeshape, " \
@@ -153,7 +154,7 @@ TABS_TIP = "Turns the extra CommandManager tabs on and off (Sheet Metal, Weldmen
 
 
 def optional_tabs():
-    ""
+    """[(title, shown)] of the tabs that are not in SolidWorks' default set and exist on this install."""
     from . import cmtabs
     try:
         every = [t[0] for t in cmtabs.all_tabs()]

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The snap decision for one pointer move while a FreeWorks tool runs: the port of the FreeWorks
+SnapManager (Sketcher C++) to Python over the stock sketch API.
 
-
-
-
-
-
-
-
+Priority, as SolidWorks: 0 Ctrl held = no snapping; 2 the point or curve near the pointer
+(vertices, midpoints, quadrants, intersections, the part's edges and corners, tangent and normal
+points of a circle seen from the anchor, where the drawing direction crosses a curve); 3 guide
+lines (direction from the anchor, level with / plumb to a point, a line's extension, their
+crossings); 4 Shift = length in grid steps; 5 grid.
+"""
 
 _FW_SEEN = set()
 
@@ -51,6 +51,48 @@ MODEL_BASE = -1000000  # snap targets on the 3D model: geo ids from here down
 MAX_WOKEN = 3
 ENTRIES_MAX_AGE = 2.0      # seconds an unchanged sketch's entries are kept between moves (no change watch)
 ENTRIES_WATCHED_AGE = 30.0  # the same while the change watch below tells of every geometry change
+SHARED_ENTRIES = "FwSharedEntries"   # Mod/Sketcher/Snap bool, default on: see Snapper.entries / warm
+_SHARED = {}                # watched entries key -> (time read, entries list), shared by every tool's Snapper (4 kept)
+
+
+GC_FREEZE = "FwGcFreeze"    # Mod/Sketcher/Snap bool, default on: see Snapper._hold_gc
+_GC_HELD = [0]
+
+
+def gc_freeze_on():
+    try:
+        return App.ParamGet(SNAP_GROUP).GetBool(GC_FREEZE, True)
+    except Exception:
+        return False
+
+
+def _release_gc():
+    _GC_HELD[0] = max(0, _GC_HELD[0] - 1)
+    if _GC_HELD[0] == 0:
+        import gc
+        gc.unfreeze()
+
+
+def shared_entries_on():
+    try:
+        return App.ParamGet(SNAP_GROUP).GetBool(SHARED_ENTRIES, True)
+    except Exception:
+        return False
+
+
+def _same_entries(old, new):
+    """The re-read entries hold the same geometry as the kept list (cheap: no boxes, no shapes)."""
+    if len(old) != len(new):
+        return False
+    try:
+        for (i, g), (j, h) in zip(old, new):
+            if i != j or type(g) is not type(h):
+                return False
+            if g is not h and not g.isSame(h, 1e-9, 1e-9):
+                return False
+    except Exception:
+        return False
+    return True
 RECENT_COUNT = 4
 
 
@@ -80,6 +122,16 @@ class _ChangeWatch:
 
     def slotDeletedDocument(self, doc):
         _CHANGES[0] += 1
+
+
+GEOMETRY_CACHE = "FwGeometryCache"     # Mod/Sketcher/Snap: false reads sk.Geometry on every geometry() call again
+
+
+def geometry_cache_on():
+    try:
+        return App.ParamGet(SNAP_GROUP).GetBool(GEOMETRY_CACHE, True)
+    except Exception:
+        return True
 
 
 def watch_changes():
@@ -117,8 +169,9 @@ class Params:
     def __init__(self):
         p = App.ParamGet(SNAP_GROUP)
         self.snap = p.GetBool("Snap", True)
+        self.shift_turns_on = p.GetBool("ShiftTurnsOnSnapping", False)   # Shift switches snapping on while it is off
         objects = p.GetBool("SnapToObjects", True)     # the older single switch: the default of each below
-
+        # SolidWorks' Options > Relations/Snaps, one switch per sketch snap
         self.endpoints = p.GetBool("SnapToEndPoints", objects)        # End points and sketch points
         self.centers = p.GetBool("SnapToCenterPoints", objects)       # Center Points
         self.nearest = p.GetBool("SnapToNearest", objects)            # Nearest (on the curve)
@@ -146,7 +199,7 @@ class Params:
         self.alignment_adds_relation = p.GetBool("AlignmentAddsRelation", False)
         self.length = p.GetBool("SnapToLength", True)
         self.midpoint_guides = p.GetBool("MidpointGuides", True)
-
+        # SolidWorks' level/upright band (PC recheck 11-11): 1 px off over 186 px snaps, 2 px does
         # not; parallel, perpendicular, tangent and the angle steps keep the wider 1.5 degrees
         self.hv_angle = math.radians(p.GetFloat("AxisBandAngle", 0.5))
         self.band_angle = math.radians(p.GetFloat("DirectionBandAngle", 1.5))
@@ -155,8 +208,8 @@ class Params:
 
 
 def toggle_snaps():
-    ""
-
+    """SolidWorks' F3: sketch snaps on or off (Mod/Sketcher/Snap Snap, the Sketch options' Enable
+    snapping), at once in a running tool too. Returns the new state."""
     p = App.ParamGet(SNAP_GROUP)
     on = not p.GetBool("Snap", True)
     p.SetBool("Snap", on)
@@ -177,8 +230,8 @@ def toggle_snaps():
 
 
 def refresh_params():
-    ""
-
+    """fix286: a Quick Snap picked while a sketch tool runs (SolidWorks' right-click > Quick Snaps in the
+    Line tool) changes the switches at once: the running tool's snapper reads them again."""
     try:
         from . import toolbase
         running = toolbase.active()
@@ -211,6 +264,69 @@ def inference_suppressed():
     return bool(FORCED[0]) or bool(modifiers() & QtCore.Qt.ControlModifier)
 
 
+CTRL_ALL_GROUP = "User parameter:BaseApp/Preferences/Mod/Sketcher/Snap"
+CTRL_ALL_OPTION = "FwCtrlSuppressesAllRelations"
+
+
+def ctrl_all_on():
+    """Options > Sketch > Relations/Snaps "Ctrl suppresses automatic relations in every tool"
+    (off by default): SolidWorks' Ctrl while sketching adds no automatic relation in any tool,
+    also the ones a tool finds by itself (a start on an existing end point, an arc end level
+    with its centre). The tool's own relations (a rectangle's sides, a tangent arc) stay."""
+    try:
+        import FreeCAD as App
+        return App.ParamGet(CTRL_ALL_GROUP).GetBool(CTRL_ALL_OPTION, False)
+    except Exception:
+        return False
+
+
+def _snap_option(key):
+    try:
+        import FreeCAD as App
+        return App.ParamGet(CTRL_ALL_GROUP).GetBool(key, False)
+    except Exception:
+        return False
+
+
+QUADRANT_CENTER_OPTION = "FwQuadrantKeepsCenter"
+NORMAL_CENTER_OPTION = "FwNormalLineThroughCenter"
+QUICK_LEVEL_OPTION = "FwQuickParallelLevelLines"
+SW2024_LINES_OPTION = "FwInferenceLinesSW2024"
+
+
+def sw2024_inference_lines():
+    """(off by default) Inference lines as SolidWorks 2024 draws them (Ati's 12-04 screenshot): the
+    candidate line solid pale yellow and the relation in use dotted slate grey, both across the whole
+    view, and the line being drawn in the sketch blue (scene.py takes the look)."""
+    return _snap_option(SW2024_LINES_OPTION)
+
+
+def quadrant_keeps_center():
+    """(off by default) A line leaving a circle's quadrant along the circle (tangent there) keeps the
+    Vertical/Horizontal to the circle's centre, as SolidWorks (sw-snap-01 s03)."""
+    return _snap_option(QUADRANT_CENTER_OPTION)
+
+
+def normal_line_through_center():
+    """(off by default) A line leaving an arc's end along its radius gets the arc's centre On the
+    line, as SolidWorks (sw-snap-01 s05)."""
+    return _snap_option(NORMAL_CENTER_OPTION)
+
+
+AXIS_LINE_OPTION = "FwIntersectionOnAxisLine"
+
+
+def intersection_on_axis_line():
+    """(off by default) An end snapped where a curve crosses a sketch line lying on the X or Y axis
+    gets both On relations (SolidWorks' Intersection), not only the one to the crossing curve."""
+    return _snap_option(AXIS_LINE_OPTION)
+
+
+def all_suppressed():
+    """Ctrl (or a typed point) suppresses also the relations a tool finds outside seek()."""
+    return ctrl_all_on() and inference_suppressed()
+
+
 def shift_held():
     return bool(modifiers() & QtCore.Qt.ShiftModifier)
 
@@ -219,10 +335,10 @@ SHOWN_SOLIDS_MAX = 12
 
 
 def _shown_solids(sketch):
-    ""
-
-
-
+    """SolidWorks infers every body of the part, not only the face sketched on: a sketch outside a
+    Body (on a plane, or on one part's face) also snaps to the other solids shown at the top of the
+    document. A Body's sketch snaps to them too (model_targets), and its relation to one goes through
+    the Body's hidden ExtRef binder (references.add), which does not make that solid "used"."""
     out = []
     try:
         objects = sketch.Document.Objects
@@ -274,6 +390,10 @@ class Snapper:
         self.last_guides = G.GuideResult((0.0, 0.0))
         self._model_found = False
         self._model_targets = []        # (source object, ModelElement)
+        try:
+            QtCore.QTimer.singleShot(0, self.warm)      # snapwarm050: the grid index before the first move
+        except Exception as _fw_err:
+            _fw_log("fwsketch/snap.py: warm timer", _fw_err)
 
     def set_reference(self, point):
         self.reference = point
@@ -300,7 +420,7 @@ class Snapper:
         if body is None:
             candidates += _shown_solids(sk)
         elif body.TypeId == "PartDesign::Body":
-
+            # SolidWorks infers every body shown; outside the Body the snap is kept through the
             # hidden ExtRef binder (convertentities.binder_for), so the relation still follows it
             outside = [o for o in _shown_solids(sk) if o is not body]
             candidates += outside
@@ -345,9 +465,64 @@ class Snapper:
         if key is not None and cached is not None and cached[0] == key \
                 and now - cached[1] < (ENTRIES_WATCHED_AGE if watched else ENTRIES_MAX_AGE):
             return cached[2]
+        # snapwarm050: the SAME list for every tool while the sketch is unchanged (watched), so the
+        # inference engine's grid index (built once per entries list: ~70-100 ms at 1500 lines) is not
+        # built again on the first pointer move of each new tool, nor when the 30 s age runs out
+        share = watched and key is not None and shared_entries_on()
+        if share:
+            hit = _SHARED.get(key)
+            if hit is not None and now - hit[0] < ENTRIES_WATCHED_AGE:
+                self._entries_cache = (key, hit[0], hit[1])
+                return hit[1]
         out = self._read_entries()
+        if share:
+            old = _SHARED.get(key, (None, None))[1]
+            if old is None and cached is not None and cached[0] == key:
+                old = cached[2]
+            if old is not None and _same_entries(old, out):
+                out = old           # unchanged: keep the list (and its grid index)
+            _SHARED[key] = (now, out)
+            while len(_SHARED) > 4:     # a few recent sketch states (a tool's own exclusions make another key)
+                _SHARED.pop(min(_SHARED, key=lambda k: _SHARED[k][0]))
         self._entries_cache = (key, now, out)
         return out
+
+    def _hold_gc(self):
+        """Python's full garbage collection pass walks every object FreeCAD holds; in a sketch tool it
+        landed on a pointer move now and then (PC 12-05: 80-400 ms hover spikes, cProfile: 92 ms charged
+        to one small object's __init__). While a tool's Snapper lives, the objects that existed when it
+        started are moved out of the collector's sight (gc.freeze); they are given back when the last
+        Snapper goes (gc.unfreeze). New garbage is still collected as usual."""
+        if not gc_freeze_on() or getattr(self, "_gc_held", False):
+            return
+        import gc
+        import weakref
+        if _GC_HELD[0] == 0:
+            gc.freeze()
+        _GC_HELD[0] += 1
+        self._gc_held = True
+        weakref.finalize(self, _release_gc)
+
+    def warm(self):
+        """Read the entries and build the inference grid index now (idle, just after the tool starts),
+        not on the first pointer move (PC 12-05: first move 80-400 ms, then ~3 ms)."""
+        try:
+            if self.sketch is None or not shared_entries_on():
+                return
+            self._hold_gc()
+            try:
+                # the line tools' first move imports it (dynamic mirror preview): ~17 ms once a session
+                from .. import dimcommands  # noqa: F401
+            except Exception as _fw_err:
+                _fw_log("fwsketch/snap.py: warm import", _fw_err)
+            entries = self.entries()
+            nearby = getattr(I, "nearby", None)
+            if nearby is not None and entries:
+                nearby(entries, (0.0, 0.0), 1.0)
+        except ReferenceError:
+            return
+        except Exception as _fw_err:
+            _fw_log("fwsketch/snap.py: warm", _fw_err)
 
     def _read_entries(self):
         sk = self.sketch
@@ -365,8 +540,8 @@ class Snapper:
         return out
 
     def _spline_poles(self):
-        ""
-
+        """Control-point circles of splines and the hidden lines of a Proportional spline: FreeWorks
+        hides them (splineedit), so no target."""
         sk = self.sketch
         key = (sk.GeometryCount, sk.ConstraintCount)
         cached = getattr(self, "_poles_cache", None)
@@ -390,6 +565,25 @@ class Snapper:
         self._poles_cache = (key, poles)
         return poles
 
+    def _sketch_geometry(self):
+        """sk.Geometry, read once while the change watch sees no write to it. sk.Geometry copies every
+        entity on each read: geometry() did that for one entity several times per pointer move (1500
+        lines: 3 ms a read, about 12 ms a move). Without the watch it is read every time, as before."""
+        sk = self.sketch
+        if not geometry_cache_on() or not watch_changes():
+            return sk.Geometry
+        try:
+            doc = sk.Document
+            key = (_CHANGES[0], sk.GeometryCount, doc.UndoCount, doc.RedoCount, id(sk))
+        except Exception:
+            return sk.Geometry
+        cached = getattr(self, "_geometry_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        geos = sk.Geometry
+        self._geometry_cache = (key, geos)
+        return geos
+
     def geometry(self, geo):
         if is_model_geo(geo):
             i = MODEL_BASE - geo
@@ -398,7 +592,8 @@ class Snapper:
         if geo == I.GEO_UNDEF or geo in (I.H_AXIS, I.V_AXIS):
             return None
         if geo >= 0:
-            return self.sketch.Geometry[geo] if geo < len(self.sketch.Geometry) else None
+            geos = self._sketch_geometry()
+            return geos[geo].copy() if geo < len(geos) else None      # a copy: a caller may change it
         ext = self.sketch.ExternalGeo
         i = -geo - 1
         return ext[i] if i < len(ext) else None
@@ -412,9 +607,12 @@ class Snapper:
         t = self.model_targets()
         if not 0 <= i < len(t):
             return None
-        obj, el = t[i]
-        if M.is_silhouette(el):
+        return self.resolve_model_target(*t[i], pos)
 
+    def resolve_model_target(self, obj, el, pos):
+        """Reference the original model object and element, independently of snap list order."""
+        if M.is_silhouette(el):
+            # SolidWorks ties the relation to the Silhouette Edge; a hidden outline object
             # (silhouette.py, as Add Relations uses) stands in for it
             return self._silhouette_reference(obj, el, pos)
         name, rpos = M.reference_target(el, pos)
@@ -482,8 +680,13 @@ class Snapper:
         """'Horizontal', 'Vertical' or None for a drawing direction, as the snap and the H/V
         relation share it."""
         n = length(direction)
-        if not n > 0.0 or not self.p.hv_lines:
-            return None          # Horizontal/vertical lines off: no H/V snap and no H/V relation
+        if not n > 0.0:
+            return None
+        if not self.p.hv_lines:
+            # Horizontal/vertical lines off: no H/V snap and no H/V relation, unless the Parallel or
+            # Perpendicular Quick Snap took a level/upright line (FwQuickParallelLevelLines)
+            if not (self._level_reference(G.HORIZONTAL) or self._level_reference(G.VERTICAL)):
+                return None
         screen = self.pixel_size > 0.0
         if screen and n < self.p.min_direction_pixels * self.pixel_size:
             return None
@@ -491,11 +694,15 @@ class Snapper:
         tol = self.p.hv_angle
         angle = math.atan2(abs(direction[1]), abs(direction[0]))
         nearer_h = abs(direction[1]) <= abs(direction[0])
+        kind = None
         if angle <= tol or (nearer_h and abs(direction[1]) <= band):
-            return "Horizontal"
-        if math.pi / 2 - angle <= tol or (not nearer_h and abs(direction[0]) <= band):
-            return "Vertical"
-        return None
+            kind = "Horizontal"
+        elif math.pi / 2 - angle <= tol or (not nearer_h and abs(direction[0]) <= band):
+            kind = "Vertical"
+        if kind is not None and not self.p.hv_lines and \
+                not self._level_reference(G.HORIZONTAL if kind == "Horizontal" else G.VERTICAL):
+            return None
+        return kind
 
     # --- queries ----------------------------------------------------------------------------
     def guide_query(self, cursor, allow_point=True, allow_edge=True, allow_angle=True):
@@ -531,9 +738,9 @@ class Snapper:
         return d
 
     def _on_a_point(self, d):
-        ""
-
-
+        """fix299 (Interface automatic-relations run): an axis and a point's plumb line (or two dotted lines)
+        crossing put the end exactly on a point, the origin 4 px off, with no relation: it looked tied but
+        dragged away. Landing on a point is that point's snap, with its Coincident (SolidWorks)."""
         try:
             tiny = max(1e-7, 1e-3 * self.pixel_size)
             q = I.Query(d.position, tiny, filter=self.p.filter)
@@ -560,7 +767,7 @@ class Snapper:
         self.current_direction = G.Guide()
         self.current_candidates = []
         self.last_guides = G.GuideResult(cursor)
-        if not p.snap:
+        if not p.snap and not (p.shift_turns_on and shift_held()):
             return Decision(cursor, DISABLED)
         if inference_suppressed():
             return Decision(cursor, SUPPRESSED)
@@ -646,9 +853,9 @@ class Snapper:
         return d
 
     def _aligned_on_point(self, guides, d, pos):
-        ""
-
-
+        """SolidWorks: where a point's level and plumb alignments cross, the pointer is on that point
+        itself, so it lands there as a point snap and gets its Coincident (it used to land on the
+        point with no relation: a loose end on top of another)."""
         h = [(g.geo, g.pos) for g in guides.guides if g.kind == G.ALIGN_H and g.pos != I.NONE]
         v = [(g.geo, g.pos) for g in guides.guides if g.kind == G.ALIGN_V and g.pos != I.NONE]
         both = [k for k in h if k in v]
@@ -679,8 +886,34 @@ class Snapper:
         if k == G.ARC_TANGENT:
             return self.p.tangent
         if k in (G.HORIZONTAL, G.VERTICAL):
-            return self.p.hv_lines
+            return self.p.hv_lines or self._level_reference(k)
         return True
+
+    def _level_reference(self, kind):
+        """Option FwQuickParallelLevelLines (off by default): with Horizontal/vertical lines off
+        (the Parallel or Perpendicular Quick Snap), a line along or across a level/upright line the
+        pointer woke still snaps. The guide finder calls that direction Horizontal/Vertical (SolidWorks'
+        rule for level lines), which the switch would otherwise drop, so the Quick Snap did nothing."""
+        if not _snap_option(QUICK_LEVEL_OPTION) or not (self.p.parallel or self.p.perpendicular):
+            return False
+        for geo in list(getattr(self, "woken", ()) or ()):
+            try:
+                g = self.geometry(geo)
+            except Exception:
+                continue
+            if type(g).__name__ != "LineSegment":
+                continue
+            dx, dy = abs(g.EndPoint.x - g.StartPoint.x), abs(g.EndPoint.y - g.StartPoint.y)
+            if dx <= 1e-9 and dy <= 1e-9:
+                continue
+            level = dy <= 1e-9 * max(dx, 1.0)
+            upright = dx <= 1e-9 * max(dy, 1.0)
+            if not (level or upright):
+                continue
+            along = (kind == G.HORIZONTAL) == level      # the new line runs along the woken line
+            if (along and self.p.parallel) or (not along and self.p.perpendicular):
+                return True
+        return False
 
     def _snap_length(self, d, allow_angle):
         p = self.p
@@ -764,9 +997,9 @@ class Snapper:
         return False
 
     def _quick_jump(self, cursor, near, d):
-        ""
-
-
+        """A Midpoint, Center Point or Quadrant Quick Snap, SolidWorks' way: the pointer over a
+        curve jumps to that curve's midpoint, centre or nearest quadrant (not only when it is
+        already near the point)."""
         try:
             from .. import quicksnaps
             key = quicksnaps.ONE_SHOT.key
@@ -822,7 +1055,8 @@ class Snapper:
             return True
         if self.reference is None or is_model_geo(entry[0]):
             return False
-        if type(g) in (Part.Circle, Part.ArcOfCircle):
+        if type(g) in (Part.Circle, Part.ArcOfCircle) or (key == "Tangent" and G.is_tangent_curve(g)
+                                                          and G.curve_tangent_on()):
             want = G.CirclePoint.TANGENT if key == "Tangent" else G.CirclePoint.NORMAL
             cands = [cp for cp in G.circle_points(self.reference, entry) if cp.kind == want]
             if not cands:
@@ -867,9 +1101,9 @@ class Snapper:
         return pts
 
     def _mirror_midpoint(self, cursor, d):
-        ""
-
-
+        """SolidWorks: a line dragged across the origin (or a woken point) lights that point when the
+        pointer reaches the mirror of the start, and the end lands there with a Midpoint relation
+        (Engine Cover 2:41-2:44). Only over empty space, the axes or the grid: a real point wins."""
         if not getattr(self, "mirror_midpoint", False) or self.reference is None or not self.pixel_size > 0.0:
             return False
         if d.winner not in (FREE, AXIS, AXIS_GRID, GRID) and not (d.winner == SKETCH_CURVE and d.geo in (I.H_AXIS, I.V_AXIS)):
@@ -898,9 +1132,9 @@ class Snapper:
             return False
 
     def _align_on_curve(self, cursor, entry, d):
-        ""
-
-
+        """On a curve (or along the drawing direction lying on it), the point also slides to where a
+        dotted inference line from a woken point crosses that curve, as SolidWorks does: drawing up from
+        the origin, the end stops level with a circle's centre the pointer passed over."""
         if not self.p.guides.alignments or not self.pixel_size > 0.0:
             return False
         q = self.guide_query(cursor)
@@ -955,7 +1189,7 @@ class Snapper:
         if self.reference is None or not self.p.guides.directions or not self.pixel_size > 0.0:
             return None
         if is_model_geo(entry[0]):
-
+            # SolidWorks infers tangent and normal points on sketch arcs and circles only; a line
             # ending on a part's round edge gets Coincident there (tester E14B-03: toe to crown)
             return None
         best, found = self.p.radius * self.pixel_size, None
@@ -1009,12 +1243,12 @@ class Snapper:
         if w in (MIDPOINT, QUADRANT, INTERSECTION, SKETCH_POINT, TANGENT_POINT, NORMAL_POINT, SKETCH_CURVE, AXIS, AXIS_GRID):
             active.append(d.position)
         elif w == LINE_MIDPOINT and self.reference is not None:
-
+            # the lit point is the one at the line's middle (SolidWorks shows it orange)
             active.append(((d.position[0] + self.reference[0]) / 2.0, (d.position[1] + self.reference[1]) / 2.0))
         elif w in (ALIGNMENT, EXTENSION, PARALLEL, PERPENDICULAR, ARC_TANGENT, ARC_RADIAL, ANGLE_STEP,
                    AXIS_ALIGN, AXIS_ALIGN_GRID) and self.last_guides.crossing:
             active.append(d.position)
-
+        # SolidWorks marks the quadrants of the circles and arcs the pointer woke with small yellow
         # diamonds while a tool runs (triple clamp 2:20, 13:44); the other hints stay hollow dots
         quads = []
         if self.pixel_size > 0.0:
@@ -1046,7 +1280,7 @@ class Snapper:
         locked = [None]
 
         def across(a, b, lines):
-
+            # SolidWorks draws an inference line from the point it comes from to a little past the
             # pointer, never across the whole view (tester E13-13 on the dark floor)
             along = sub(b, a)
             n = length(along)
@@ -1104,10 +1338,10 @@ class Snapper:
         if d.winner in (SKETCH_CURVE, AXIS, AXIS_GRID) and d.geo in (I.H_AXIS, I.V_AXIS) \
                 and dist(d.position, (0.0, 0.0)) > 2.0 * self.p.radius * self.pixel_size \
                 and not any(dist(a, (0.0, 0.0)) <= 1e-9 for a, _ in snaps):
-
+            # level with (or plumb over) the origin: the sketch has no axis lines, so SolidWorks draws
             # the dotted line from the origin to the pointer (Beginners-1 0:24, Engine Cover 2:41)
             segment((0.0, 0.0), d.position)
-
+        # before the first point is placed SolidWorks shows the preview and the badge only: no
         # candidate directions; after it, each one a short line to the pointer's foot on it
         for c in (self.current_candidates if self.reference is not None else ()):
             if locked[0] is not None:
@@ -1123,4 +1357,14 @@ class Snapper:
                 if length(along) > 0.0:
                     across(a, b, candidates)
                     toward(d.position, (-along[1], along[0]), candidates)
+        if box is not None and sw2024_inference_lines():
+            # SolidWorks 2024 (Ati's shot, line from a circle's quadrant): the candidate through the
+            # point and the relation in use both run across the whole view
+            def full(lines):
+                out = []
+                for a, b in lines:
+                    seg = G.line_across_box(a, sub(b, a), box)
+                    out.append(seg if seg is not None else (a, b))
+                return out
+            candidates, relations = full(candidates), full(relations)
         return candidates, relations, snaps

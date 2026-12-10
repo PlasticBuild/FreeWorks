@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The keyboard side of the right-click menus, as in SolidWorks (Windows menus):
 
-
-
-
-
-
-
+- every item has an access letter: the first free first letter of its words, else its first free letter.
+  A menu opened from the keyboard (Shift+F10, the Menu key) shows them underlined; a menu opened with the
+  mouse keeps plain text (Windows hides the underlines then) and the letters still work.
+- an item that runs a FreeCAD command shows that command's key on the right (Del, Ctrl+C, F...), taken
+  live from FreeCAD, so a key changed in Customize shows changed.
+"""
 
 _FW_SEEN = set()
 
@@ -25,7 +25,7 @@ from PySide import QtCore, QtGui, QtWidgets
 
 CHEVRON = "»"
 LETTER = "swMnemonic"
-SILENT = "swSilentLetter"
+SILENT = "swSilentLetter"      # mbletters-1127: a letter that picks an item SolidWorks shows without one
 # items that run a FreeCAD command without being one of the catalog's (their text says which)
 TEXT_COMMANDS = {"Delete": "Std_Delete", "Delete...": "Std_Delete", "Copy": "Std_Copy", "Paste": "Std_Paste",
                  "Cut": "Std_Cut", "Zoom to Fit": "Std_ViewFitAll", "Undo": "Std_Undo", "Redo": "Std_Redo",
@@ -63,8 +63,8 @@ def _wanted(a):
 
 
 def menu_letter(a, menu, kind=None):
-    ""
-
+    """SolidWorks' letter for this item in this very menu (swletters.BY_MENU, by the menu's title), or None:
+    the same text can take another letter in another menu (Features > Fillet/Round F, Surface > Fillet/Round U)."""
     try:
         from . import swletters
         title = label_of(menu.title()).strip() if menu is not None else ""
@@ -86,7 +86,7 @@ def menu_letter(a, menu, kind=None):
 
 
 def doc_kind():
-    ""
+    """"none", "part", "assembly" or "drawing": which of SolidWorks' menu bars the letters come from."""
     try:
         import FreeCAD as App
         if App.ActiveDocument is None:
@@ -101,7 +101,7 @@ def doc_kind():
 
 
 def sw_letter(a):
-    ""
+    """SolidWorks' own access letter for this item's text (swletters, from its menus), or None."""
     try:
         from . import swletters
     except ImportError:
@@ -113,8 +113,8 @@ def sw_letter(a):
 
 
 def _bar_letter(a, menu, kind):
-    ""
-
+    """mnemonics-1126: (letter or None, True) when SolidWorks has this item in this very menu of this menu bar
+    (swletters.BAR), else (None, False)."""
     try:
         from . import swletters
         bar = getattr(swletters, "BAR", {}).get(kind or "", {}).get(label_of(menu.title()).strip() if menu is not None else "")
@@ -132,16 +132,16 @@ def _bar_letter(a, menu, kind):
 
 
 def assign(menu, silent=None):
-    ""
-
-
-
-
+    """{action: letter} for the menu's items, in order, each letter used once: SolidWorks' own letter
+    first where it has the same item (swletters), then the first free first letter of a word.
+    mbletters-1127: an item SolidWorks has in this very menu of this menu bar WITHOUT a letter gets none drawn;
+    when silent is a dict it gets {action: first letter} there, where that letter is free (Windows lets the
+    first letter pick an item that has no access letter)."""
     used, out = set(), {}
     bare = []
     wanted = [a for a in menu.actions() if _wanted(a)]
     kind = doc_kind() if wanted else None      # once a menu: it walks every object of the document
-
+    # mnemonics-1126: first the items SolidWorks has in this very menu of this menu bar, with its letter there (it
     # shares some: Open... and Open Recent are both O, the key then moves between them); then the same menu's
     # letter from another menu bar, only where it is still free
     borrowed = []
@@ -153,7 +153,7 @@ def assign(menu, silent=None):
             used.add(u.upper())
             out[a] = u.upper()
         else:
-            bare.append(a)
+            bare.append(a)          # mbletters-1127: SolidWorks shows it with no letter
     for a in borrowed:
         u = menu_letter(a, menu, kind)
         if u is not None and u.upper() not in used:
@@ -176,8 +176,8 @@ def assign(menu, silent=None):
                 used.add(u)
                 out[a] = u
                 break
-
-
+    # mnemonics-1126: every letter of its words is taken: no underline (SolidWorks leaves such items without one)
+    # rather than a second item on a letter; only SolidWorks' own shared letters share
     if silent is not None:
         for a in bare:
             first = next((c.upper() for c in label_of(a.text()) if c.isalnum()), None)
@@ -192,7 +192,7 @@ def _with_mark(text, letter):
     return _marked(text, letter) + tab + keys
 
 
-
+# winhelp-1126: rows whose SolidWorks letter is not the first word-start one: Two View - &Vertical, Close Al&l
 AT = {"Align Between Lines": 16, "Align Parallel/Concentric": 10, "All Annotations": 4, "Close All": 8,
       "D-Cubed Debug...": 8, "Filter Features": 7, "Horizontal to Sheet Counterclockwise": 21, "Intersect...": 8,
       "Key Properties...": 12, "Offset On Surface": 13, "Save Sheet Format...": 16, "Save to This PC": 8,
@@ -223,7 +223,7 @@ def command_of(a):
 
 
 def _style_key(name):
-    ""
+    """The SolidWorks key the style gives name (keys.KEYS), for a command FreeCAD has not keyed yet."""
     try:
         from . import keys
         return next((k for n, k in keys.KEYS if n == name), "")
@@ -262,8 +262,8 @@ def _event_keys(event):
 
 
 def _key_hits(menu, event):
-    ""
-
+    """rclook-1127: right-click menus draw no key text (as SolidWorks) but a command's key still works while
+    the menu is open: the items whose key (KEY, not set as a shortcut) is this key press."""
     if event.key() in (QtCore.Qt.Key_Shift, QtCore.Qt.Key_Control, QtCore.Qt.Key_Alt, QtCore.Qt.Key_Meta):
         return []
     text = _event_keys(event)
@@ -406,11 +406,11 @@ def _decorate(menu, keyboard, depth, keys=True):
             continue
         key = key_for(a)
         if key:
-            a.setProperty(KEY, key)
+            a.setProperty(KEY, key)     # rclook-1127: not drawn beside it (SolidWorks); works while the menu is open
     menu.setProperty("swLetters", not keyboard)      # drawn underlines: Qt itself takes the letters
     try:
         from . import rctips
-        rctips.apply(menu)
+        rctips.apply(menu)      # the one-line description in the status bar, as SolidWorks
     except Exception as _fw_err:
         _fw_log("rcaccel.py:264", _fw_err)
     menu.installEventFilter(_filter())
@@ -550,7 +550,7 @@ def install_keys():
     _KEYS.append(f)
     try:
         from . import keyfallback
-        keyfallback.install()
+        keyfallback.install()     # SolidWorks' keys whose command FreeCAD has no action for yet
     except Exception as error:
         import FreeCAD
         FreeCAD.Console.PrintLog("FreeCAD: key fallback: %s\n" % error)
@@ -564,7 +564,7 @@ def install_keys():
 
 
 # --------------------------------------------------------------------------- the other house menus
-
+# right-click menus FreeWorks builds outside rcmenus (the tree, the rollback bar, the panes...)
 HOUSE = ("SWFeatureMenu", "SWRollbackMenu", "SWSheetTabMenu", "SWDisplayManagerMenu", "SWConfigurationMenu",
          "SWAppearanceMenu", "SWDisplayModeMenu", "SWConfigScopeMenu", "SWOrientationMenu")
 _RECENT = {"at": 0.0}
@@ -583,8 +583,8 @@ def keyboard_recent():
 
 
 def decorate_bar(menu):
-    ""
-
+    """A menu-bar menu as it opens: SolidWorks' access letters work (a letter picks the item) and are drawn
+    when the menu was opened from the keyboard (Alt+letter, arrows), not when a mouse button opened it."""
     try:
         keyboard = keyboard_recent() or QtWidgets.QApplication.mouseButtons() == QtCore.Qt.NoButton
         decorate(menu, keyboard=keyboard, keys=False)

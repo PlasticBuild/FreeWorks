@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' DisplayManager: the left pane's fifth tab. Three buttons at its top pick what it lists:
 
+- View Appearances: every appearance in the part (part, bodies, features, faces) with its colour;
+  double-click (or Edit Appearance...) opens Appearances on it, Remove Appearance takes it off;
+- View Decals: the part's decals (Edit Decal...: the Decals PropertyManager, Hide/Show, Remove);
+- View Scene, Lights, and Cameras: the scene (Edit Scene... = the Edit Scene PropertyManager: background,
+  floor reflections and shadows, floor position; Apply Scene = the scene list), the lights
+  (Ambient and Directional1-3 = FreeCAD's ambient light, headlight, fill light and backlight; each
+  opens a light PropertyManager: On, Edit Color..., Brightness, Longitude/Latitude) and the cameras
+  (double-click = Camera View; Add Camera on the folder).
 
-
-
-
-
-
-
-
-
-
+Lights are FreeCAD's own View settings, so every open view follows them at once."""
 
 _FW_SEEN = set()
 
@@ -39,7 +39,7 @@ MODES = (("appearances", "DISPMGR_APPEAR", "View Appearances"),
          ("decals", "DISPMGR_DECAL", "View Decals"),
          ("scene", "DISPMGR_SCENE", "View Scene, Lights, and Cameras"))
 VIEW = "User parameter:BaseApp/Preferences/View"
-
+# SolidWorks' default lights and the FreeCAD light behind each: (name, parameter prefix, scene node)
 LIGHTS = (("Ambient", "AmbientLight", None),
           ("Directional1", "Headlight", ""),
           ("Directional2", "FillLight", "filllight"),
@@ -134,7 +134,7 @@ def _direction(text):
 
 
 def to_lonlat(d):
-    ""
+    """SolidWorks' Longitude/Latitude (degrees) of a light shining along d."""
     x, y, z = (-c for c in d)                    # where the light is, seen from the model
     n = math.sqrt(x * x + y * y + z * z) or 1.0
     x, y, z = x / n, y / n, z / n
@@ -212,7 +212,7 @@ def _restore(saved):
 
 
 class LightPanel:
-    ""
+    """SolidWorks' light PropertyManager (Basic): On, Edit Color..., Brightness, Light Position."""
 
     def __init__(self, name):
         self.name = name
@@ -237,7 +237,7 @@ class LightPanel:
         self.colour_button = QtWidgets.QPushButton("Edit Color...")
         self.colour_button.clicked.connect(self.pick_colour)
         g.addWidget(self.colour_button, 1, 0, 1, 3)
-
+        # SolidWorks' Basic sliders: Ambient, Brightness, Specularity (the Ambient light has its one amount)
         self.terms = None
         if self.prefix != "AmbientLight":
             from . import lightterms
@@ -384,7 +384,7 @@ def _swatch(rgbt):
     return QtGui.QIcon(pix)
 
 
-
+# SolidWorks' DisplayManager rows carry the picture of what they are: a lit ball in the appearance's
 # colour, the light's kind, a camera, the scene itself (they were flat colour squares, or nothing)
 LIGHT_ICONS = {"Ambient": "FW_DM_AmbientLight", "Directional": "FW_DM_DirectionalLight", "Point": "FW_DM_PointLight",
                "Spot": "FW_DM_SpotLight", "Sun": "FW_DM_SunLight"}
@@ -483,12 +483,18 @@ class Page(QtWidgets.QWidget):
             row.addWidget(b)
             self.buttons[mode] = b
         row.addStretch(1)
+        self.sort_box = None
+        try:
+            from . import dmsort          # dmsort-050: History / Alphabetical / Hierarchy, as SolidWorks
+            self.sort_box = dmsort.add_sort(self, row)
+        except Exception as _fw_err:
+            _fw_log("displaymanager.py:sort", _fw_err)
         lay.addWidget(bar)
         self.title = QtWidgets.QLabel(self)
         self.title.setObjectName("SWDisplayManagerTitle")
         self.title.setContentsMargins(6, 2, 6, 2)
         lay.addWidget(self.title)
-
+        # SolidWorks' link at the top of each view: Open Appearance / Decal / Scene Library (the Task Pane)
         self.library = QtWidgets.QPushButton(self)
         self.library.setObjectName("SWDisplayManagerLibrary")
         self.library.setFlat(True)
@@ -542,12 +548,25 @@ class Page(QtWidgets.QWidget):
         self.library.setText(LIBRARY[self.mode][0])
         self.library.setIcon(icons.family(LIBRARY[self.mode][1]))
         doc = App.ActiveDocument
+        if self.sort_box is not None and alive(self.sort_box):
+            self.sort_box.setVisible(self.mode == "appearances")
         if self.mode == "appearances":
-            for label, rgbt, level, obj, sub, stored in appearance_rows(doc):
+            def make_item(row):
+                label, rgbt, level, obj, sub, stored = row
                 item = QtWidgets.QTreeWidgetItem([label])
                 item.setIcon(0, _ball(rgbt))
                 item.setData(0, ROLE, ("appearance", level, obj.Name, sub, stored))
-                self.tree.addTopLevelItem(item)
+                return item
+            rows = appearance_rows(doc)
+            try:
+                from . import dmsort
+                if dmsort.fill(self, rows, make_item, _ball, ROLE):
+                    return
+            except Exception as _fw_err:
+                _fw_log("displaymanager.py:sortfill", _fw_err)
+                self.tree.clear()
+            for row in rows:
+                self.tree.addTopLevelItem(make_item(row))
         elif self.mode == "decals":
             found = decals(doc)
             for d in found:
@@ -617,12 +636,15 @@ class Page(QtWidgets.QWidget):
         return None
 
     def activate(self, item):
-        ""
+        """A double-click: what SolidWorks opens for the row."""
         data = item.data(0, ROLE) or ("none",)
         doc = App.ActiveDocument
         if data[0] == "appearance" and doc is not None:
             obj = doc.getObject(data[2])
             return obj is not None and edit_appearance(data[1], obj, data[3])
+        if data[0] == "appgroup" and doc is not None:
+            from . import dmsort
+            return dmsort.edit_group(doc, data)
         if data[0] == "light":
             return edit_light(data[1])
         if data[0] == "xlight" and doc is not None:
@@ -648,8 +670,8 @@ class Page(QtWidgets.QWidget):
             return False
 
     def camera_view(self, cam):
-        ""
-
+        """SolidWorks' Camera View is a switch: on looks through the camera, on again goes back to the
+        view as it was."""
         from . import cameras
         if cam is None or Gui.ActiveDocument is None:
             return False
@@ -712,6 +734,9 @@ class Page(QtWidgets.QWidget):
             level, sub, stored = data[1], data[3], data[4]
             out.append(("Edit Appearance...", lambda: edit_appearance(level, obj, sub), obj is not None))
             out.append(("Remove Appearance", lambda: remove_appearance(level, obj, sub), bool(stored)))
+        elif data[0] == "appgroup" and doc is not None:
+            from . import dmsort
+            out.extend(dmsort.entries(doc, data))
         elif data[0] == "light":
             name = data[1]
             out.append(("Edit Light...", lambda: edit_light(name), True))
@@ -727,7 +752,7 @@ class Page(QtWidgets.QWidget):
                         lambda: (setattr(o, "On", not on), self.refresh()), o is not None))
             out.append(("Delete", lambda: (self._delete_light(o), self.refresh()), o is not None))
         elif data[0] == "lightfolder":
-
+            # SolidWorks' Lights folder: the four Add ... Light commands
             for kind, text in (("Directional", "Add Directional Light"), ("Spot", "Add Spot Light"),
                                ("Point", "Add Point Light"), ("Sun", "Add Sunlight")):
                 out.append((text, lambda k=kind: self.add_light(k), doc is not None and not Gui.Control.activeDialog()))
@@ -737,7 +762,7 @@ class Page(QtWidgets.QWidget):
             out.append(("Apply Scene", lambda: self.scene_menu().popup(QtGui.QCursor.pos()), True))
         elif data[0] == "camera" and doc is not None:
             cam = doc.getObject(data[1])
-
+            # a tick while the view looks through it, as SolidWorks' Camera View
             out.append(("Camera View", lambda: self.camera_view(cam), cam is not None, self.looking_through(cam)))
             out.append(("Edit Camera...", lambda: self.edit_camera(cam),
                         cam is not None and not Gui.Control.activeDialog()))
@@ -764,7 +789,7 @@ class Page(QtWidgets.QWidget):
         return panel
 
     def edit_added_light(self, obj):
-        ""
+        """SolidWorks' light PropertyManager for an added light, in the task pane."""
         from . import viewextras
         if obj is None or not hasattr(viewextras, "edit_light") or Gui.Control.activeDialog():
             return False

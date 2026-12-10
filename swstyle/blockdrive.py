@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Blocks driving parts in an assembly layout, as in SolidWorks.
 
+Make Part from Block makes a part from a block of the assembly's layout sketch and puts it in the
+assembly where the block is. SolidWorks keeps the part tied to its block:
 
+- On Block (the default Block to Part Constraint): the part follows the block. Move or turn the
+  block in the layout and the component moves with it; change the block's shape (Edit Block) and
+  the part's sketch changes too.
+- Project: the part's sketch follows the block's shape, but the component stays free to move (it
+  is only the block's projection).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Each component made this way carries FwBlockLayout (the layout sketch), FwBlockName (the block
+instance), FwBlockMode ("On Block" or "Project") and FwBlockPose0 (the block's insertion point and
+angle when the part was made). A timer keeps the components of the active assembly in step: the
+component's placement is the layout sketch's placement times the block's move since then. The
+part's sketch follows the block's entities while it still holds only them (no entities of its own
+added), so the user's own sketch work is never overwritten.
+"""
 
 _FW_SEEN = set()
 

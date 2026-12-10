@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' mate folders: Add to New Folder (a mate's right-click menu, or the Mate PM's
+"Add to new folder" option) puts mates in Folder1 under Mates; Dissolve Folder and Delete take
+the folder away and leave its mates in Mates.
 
-
-
-
-
-
+FreeCAD solves only the joints straight in its joint group (a joint in a sub-group is not
+solved), so the mates stay there: the folder is a row of its own that lists them, and the
+FeatureManager tree shows them under it."""
 
 _FW_SEEN = set()
 
@@ -234,9 +234,9 @@ def _next_comp_name(asm):
 
 
 def make_component_folder(asm, comps=()):
-    ""
-
-
+    """SolidWorks' Add to New Folder (components picked) / Create New Folder (empty): a folder row
+    among the components. The components stay the assembly's own (FreeCAD solves only those);
+    the folder lists them and the tree shows them under it."""
     folder = asm.newObject("App::FeaturePython", "ComponentFolder")
     Folder(folder)
     folder.addProperty("App::PropertyBool", COMP_FOLDER_PROP, "FreeCAD", "A folder of components")

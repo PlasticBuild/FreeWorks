@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Hole Specification: the Hole Wizard's Type tab, then Positions.
 
+SolidWorks opens the Hole Wizard on its Type tab: the hole type (Counterbore,
+Countersink, Hole, Straight Tap, Tapered Tap), Standard, Type, Size, Fit, End
+Condition and Options. The Positions tab then asks for a face and places one
+hole per click; leaving it makes the hole. Every SolidWorks recording in the
+study set picks the type first and the positions after.
 
+FreeCAD's Hole wants its points first. Here the Type tab is our own panel; its
+choices are kept (SolidWorks remembers the last hole too). Positions opens a
+sketch on the face with the Point tool (holewizard.py), and leaving that sketch
+makes the Hole from the kept choices, with no second panel, named the
+SolidWorks way (CBore for M5 Socket Head Cap Screw1, M6 Tapped Hole1...).
+Editing a Hole later opens FreeCAD's own Hole panel ("Hole Specification").
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The sizes and fastener data are FreeCAD's own (PartDesign Hole); nothing is
+made up here except drill and dowel diameter lists.
+"""
 
 _FW_SEEN = set()
 
@@ -44,7 +44,7 @@ from . import holedata
 
 
 def _error_css():
-    ""
+    """SolidWorks' red error line, readable on the dark look too (propertymanager.error_css)."""
     try:
         from . import propertymanager
         return propertymanager.error_css()
@@ -57,7 +57,7 @@ ICON = "FEATURES_HOLE_WIZARD"
 PANEL = "SWHoleSpec"
 
 KINDS = ("Counterbore", "Countersink", "Hole", "Straight Tap", "Tapered Tap")
-
+# SolidWorks' other four Hole Type buttons: the slots are our own feature (holeslot.py), with the
 # tables of their round kinds; Legacy Hole (holelegacy.py) is sized by hand
 SLOT_KINDS = ("Legacy Hole", "Counterbore Slot", "Countersink Slot", "Slot")
 LATER_KINDS = ()
@@ -70,7 +70,7 @@ def _base(kind):
     return BASE.get(kind, kind)
 NOT_YET = "Not in FreeCAD yet"
 NO_FAVORITE = "No Favorite Selected"
-
+# SolidWorks' hole Options per hole type. Head clearance deepens the counterbore; the three
 # countersinks are cut by holeoptions.py (a Hole Options feature after the Hole).
 OPTIONS = {
     "Counterbore": ("Head clearance", "Near side countersink", "Under head countersink", "Far side countersink"),
@@ -106,7 +106,7 @@ DRILLS = [1.0, 1.5, 2.0, 2.5, 3.0, 3.3, 3.5, 4.0, 4.2, 4.5, 5.0, 5.5, 6.0, 6.5, 
 DOWELS = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 13.0, 16.0, 20.0, 25.0]
 INCH_DRILLS = ["1/16", "3/32", "1/8", "5/32", "3/16", "7/32", "1/4", "9/32", "5/16", "11/32", "3/8",
                "13/32", "7/16", "15/32", "1/2", "9/16", "5/8", "11/16", "3/4", "13/16", "7/8", "15/16", "1"]
-
+# FreeCAD ThreadFit names for SolidWorks' Close / Normal / Loose.
 FITS = {"ISOMetricProfile": ("Fine", "Medium", "Coarse"), "UNC": ("Close", "Normal", "Loose")}
 FIT_NAMES = ("Close", "Normal", "Loose")
 
@@ -115,7 +115,7 @@ DEFAULT = {"kind": "Hole", "standard": "ISO", "type": "Drill sizes", "size": "Ø
            "end": "Blind", "depth": 10.0, "tdepth": 0.0, "cosmetic": True,
            "thread_option": "cosmetic", "thread_callout": True, "thread_class": "2B"}
 
-THREAD_OPTIONS = ("cosmetic", "remove", "tapdrill")
+THREAD_OPTIONS = ("cosmetic", "remove", "tapdrill")     # SolidWorks' tap Options radios
 THREAD_CLASSES = ("1B", "2B", "3B")                      # ANSI Inch internal thread classes
 
 
@@ -138,7 +138,7 @@ def params():
 
 
 def enabled():
-    ""
+    """Off switch: Mod/FreeWorks/HoleWizard SolidWorksOrder false = the old face-first flow."""
     return params().GetBool("SolidWorksOrder", True)
 
 
@@ -151,12 +151,30 @@ def last():
     return spec
 
 
+# SolidWorks' Legacy Hole sizes before any is typed (SW read 1127b, item 4: Counterdrilled opens at
+# Diameter 20, Depth 100, C-Drill Diameter 40, C-Drill Depth 20, C-Drill Angle 118°)
+LEGACY_FIRST = {"legacy_dia": 10.0, "legacy_head_dia": 16.0, "legacy_head_depth": 5.0, "legacy_angle": 90.0,
+                "legacy_taper": 5.0, "depth": 10.0}
+LEGACY_TYPE_DEFAULTS = {"Counterdrilled": {"legacy_dia": 20.0, "depth": 100.0, "legacy_head_dia": 40.0,
+                                           "legacy_head_depth": 20.0, "legacy_angle": 118.0}}
+
+
+def _legacy_type_defaults(spec):
+    """A Legacy Hole type picked: its SolidWorks sizes go into the ones still at their first value
+    (a size the user typed stays)."""
+    for key, value in LEGACY_TYPE_DEFAULTS.get(spec.get("legacy_type"), {}).items():
+        now = spec.get(key)
+        if not now or any(abs(float(now) - float(d.get(key, LEGACY_FIRST.get(key, -1)))) < 1e-9
+                          for d in [LEGACY_FIRST] + list(LEGACY_TYPE_DEFAULTS.values())):
+            spec[key] = value
+
+
 def remember(spec):
     params().SetString("Last", json.dumps(spec))
 
 
 def favorites():
-    ""
+    """SolidWorks' Favorites: name -> hole specification, kept between sessions."""
     try:
         data = json.loads(params().GetString("Favorites", "") or "{}")
         return data if isinstance(data, dict) else {}
@@ -223,7 +241,7 @@ def is_data(spec):
     if kind == "Countersink":
         return kind_type not in CSK
     if kind == "Hole":
-
+        # extapps109: an ANSI Inch screw clearance is SolidWorks' own (read live), not FreeCAD's table
         return kind_type not in ("Screw Clearances",) or holedata.is_inch(spec.get("standard"))
     return False
 
@@ -262,7 +280,7 @@ def thread_of(spec):
 
 
 def _show_size(thread, size):
-    ""
+    """M5x0.8 -> M5 for coarse metric (SolidWorks lists M5)."""
     if thread == "ISOMetricProfile":
         return size.split("x")[0]
     return size
@@ -356,7 +374,7 @@ def _metric_pitch(d):
 
 
 def tap_depths(spec):
-    ""
+    """SolidWorks' Blind (2*DIA): thread 2 x nominal, tap drill a few pitches deeper."""
     d, pitch = nominal(spec)
     thread = round(2 * d, 2)
     return round(thread + max(3 * pitch, 1.0), 1), thread
@@ -461,7 +479,7 @@ def apply(hole, spec):
         hole.ThreadType = "None"
         hole.Diameter = float(spec["cdia"])
     if "Reversed" in hole.PropertiesList:
-        hole.Reversed = bool(spec.get("reverse"))
+        hole.Reversed = bool(spec.get("reverse"))      # SolidWorks' Reverse Direction (pkg166)
     through = spec.get("end") == "Through All"
     hole.DepthType = "ThroughAll" if through else "Dimension"
     depth = max(float(spec.get("depth") or 10.0), 0.01)
@@ -472,6 +490,7 @@ def apply(hole, spec):
     if is_tap(spec):
         hole.Threaded = True
         hole.ModelThread = thread_option(spec) == "remove"
+        _native_texture(hole, spec)
         if kind == "Tapered Tap":
             hole.Tapered = True
             hole.TaperedAngle = NPT_TAPER
@@ -496,8 +515,8 @@ SPEC_PROPERTY = "HoleWizardSpec"
 
 
 def store(hole, spec):
-    ""
-
+    """Keep the Hole Wizard choices on the feature (standard, type, size, fit...) as JSON, as a
+    SolidWorks hole carries its Hole Wizard data: Smart Fasteners and Edit Feature read it back."""
     if SPEC_PROPERTY not in hole.PropertiesList:
         hole.addProperty("App::PropertyString", SPEC_PROPERTY, "Hole Wizard",
                          "Hole Wizard choices: standard, type, size, fit (JSON)")
@@ -517,7 +536,7 @@ def stored(hole):
 
 
 def tree_name(spec):
-    ""
+    """SolidWorks' name for the new hole feature (without the number)."""
     if spec["kind"] == LEGACY:
         return "Hole"
     if spec["kind"] in BASE:
@@ -677,8 +696,8 @@ def scope_solids(base):
 
 
 def apply_scope(hole, spec):
-    ""
-
+    """SolidWorks' Feature Scope on the Type tab (multibody parts): All bodies, or Selected bodies
+    (Auto-select, or the bodies ticked). The hole cuts the chosen bodies only."""
     try:
         from . import multibody
         everything = bool(spec.get("scope_all", True))
@@ -734,9 +753,26 @@ def entry_edges(feature, sketch, radius):
     return names
 
 
-def add_cosmetic_threads(feature, sketch, spec):
-    ""
+def _native_texture(hole, spec):
+    """FreeCAD 26.3 Hole: CosmeticThread (on by default) puts FreeCAD's thread picture on a tapped hole. FreeCAD's
+    Cosmetic Thread already draws the thread the SolidWorks way, so the picture follows its settings: on only for the
+    Cosmetic thread option with Tools > Options Cosmetic Threads Shaded on, off for Tap drill diameter (SolidWorks
+    draws nothing). Switch Mod/FreeWorks HoleThreadTextureGuard (default on)."""
+    if "CosmeticThread" not in hole.PropertiesList:
+        return
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("HoleThreadTextureGuard", True):
+            return
+        from . import cosmeticthread
+        shaded = App.ParamGet(cosmeticthread.PARAMS).GetBool("Shaded", False)
+        hole.CosmeticThread = bool(thread_option(spec) == "cosmetic" and shaded and not hole.ModelThread)
+    except Exception as _fw_err:
+        _fw_log("holespec.py:native thread texture", _fw_err)
 
+
+def add_cosmetic_threads(feature, sketch, spec):
+    """SolidWorks' "Cosmetic thread" option of a tapped hole: a Cosmetic Thread on each hole's top edge,
+    the tap's size and thread depth (THRU for Through All)."""
     try:
         from . import cosmeticthread, simplefeature as sf
     except Exception:
@@ -834,9 +870,9 @@ def _drop(obj, show):
 
 
 def sync_threads(hole, spec):
-    ""
-
-
+    """Edit Feature: the hole's Cosmetic Threads follow the new size and end (SolidWorks keeps them
+    under the hole); they go when the hole is no longer a tap or Cosmetic thread is off, and come
+    when it becomes one."""
     try:
         from . import cosmeticthread, simplefeature as sf
     except Exception:
@@ -859,7 +895,7 @@ def sync_threads(hole, spec):
     tip = body.Tip if body is not None else None
     if not threads:
         if body is not None and tip is not picked:
-            body.Tip = picked
+            body.Tip = picked          # the threads go right after the hole, as under it in SolidWorks
         made = add_cosmetic_threads(picked, sketch, spec)
         if body is not None and tip is not picked and tip is not None:
             body.Tip = tip
@@ -922,8 +958,8 @@ def _new_simple(spec, sf, after, picks, values):
 
 
 def make_on_points(body, points, spec):
-    ""
-
+    """SolidWorks' 3D Sketch positions: a hole at each (object, "FaceN", point), drilled along the
+    face's normal there, on its own datum plane and point sketch. Returns the holes."""
     import Part
     doc = body.Document
     holes = []
@@ -961,7 +997,7 @@ def make_on_points(body, points, spec):
         if hole is not None:
             holes.append(hole)
     if len(holes) > 1:
-
+        # SolidWorks: one Hole Wizard feature for all the holes, whatever faces they are on
         try:
             from . import holegroup
             members = [o for o in body.Group if o.Name not in before]
@@ -982,9 +1018,9 @@ def make_on_points(body, points, spec):
 
 
 def sketch_positions(sketch):
-    ""
-
-
+    """SolidWorks 2024's Existing 2D Sketch: the sketch's points, the end points of its lines, arcs
+    and splines and the centres of its circles (construction ones too), each once, in the sketch's
+    own coordinates, in the sketch's order."""
     out = []
 
     def add(p):
@@ -1058,7 +1094,7 @@ def callout_lines(hole):
     if not spec:
         return None
     if spec.get("kind") == LEGACY:
-        return legacy_callout(hole)
+        return legacy_callout(hole)         # hwfix-01: SolidWorks calls a Legacy Hole out too
     kind = _base(spec["kind"])
     try:
         d = data_dims(spec) if is_data(spec) or is_tap(spec) else {}
@@ -1145,13 +1181,13 @@ def legacy_callout(hole):
     return lines
 
 
-
+# SolidWorks' Tolerance/Precision group: per callout value, a tolerance type and a unit precision
 TOL_TYPES = ("None", "Basic", "Bilateral", "Limit", "Symmetric", "MIN", "MAX")
 PRECISIONS = (".12 (Document)", ".1", ".12", ".123", ".1234")
 
 
 def callout_values(spec):
-    ""
+    """The values of the hole's callout that take a tolerance, as SolidWorks lists them."""
     kind = _base(spec.get("kind", "Hole")) if spec.get("kind") != LEGACY else "Hole"
     through = spec.get("end") == "Through All"
     try:
@@ -1310,7 +1346,7 @@ def _length(parent, name):
 
 
 def section_picture(ltype, values, w=220, h=150):
-    ""
+    """The Legacy Hole's section drawn with its sizes written on it, as SolidWorks shows it."""
     from PySide import QtGui
     pix = QtGui.QPixmap(w, h)
     pix.fill(QtGui.QColor(255, 255, 255))
@@ -1373,8 +1409,8 @@ def section_picture(ltype, values, w=220, h=150):
 
 
 class _FoldHeader(QtWidgets.QWidget):
-    ""
-
+    """A SolidWorks group header inside the page: a line above, the bold title, a chevron at the right
+    that folds the group (pkg124 look pass, SW 2024 Hole Specification captures)."""
 
     def __init__(self, label, body):
         super().__init__(label.parentWidget())
@@ -1511,7 +1547,7 @@ class HoleSpecPanel:
         self.tabs.addTab(QtGui.QIcon(_kind_icon("Counterbore")), "Type")
         self.tabs.addTab(Gui.getIcon("Sketcher_CreatePoint") if hasattr(Gui, "getIcon") else QtGui.QIcon(),
                          "Positions")
-        self.tabs.setExpanding(False)
+        self.tabs.setExpanding(False)       # SolidWorks: two compact tabs at the left (2026 video frame)
         lay.addWidget(self.tabs, 0, QtCore.Qt.AlignLeft)
         self.pages = QtWidgets.QStackedWidget(self.form)
         lay.addWidget(self.pages)
@@ -1579,7 +1615,7 @@ class HoleSpecPanel:
             label = QtWidgets.QLabel(text, self.legacy_box)
             llay.addRow(label, field)
             self.legacy_fields[key], self.legacy_labels[key] = field, label
-
+        # SolidWorks' Legacy Hole: a section picture with its sizes, then Section Dimensions (a
         # Value / Dimension table edited in place); the form rows above stay as the values' store
         for key in self.legacy_fields:
             self.legacy_fields[key].hide()
@@ -1657,7 +1693,7 @@ class HoleSpecPanel:
         self.end.setObjectName(PANEL + "End")
         self.end.setToolTip("How deep the hole goes")
         self.end.addItems(list(holeends.ENDS))
-
+        # SolidWorks: the Reverse Direction button before the end condition list
         self.end_flip = QtWidgets.QToolButton(page)
         self.end_flip.setObjectName(PANEL + "ReverseDirection")
         self.end_flip.setCheckable(True)
@@ -1771,7 +1807,7 @@ class HoleSpecPanel:
         self.face_note.setWordWrap(True)
         lay.addWidget(self.face_note)
         lay.addStretch(1)
-
+        # SolidWorks: Favorite, Hole Type, Hole Specifications, End Condition and Options are folding groups
         _fold(lay, ("Favorite", "Hole Type", "Hole Specifications", "End Condition"),
               stop=(self.options, self.tolerance, self.face_note))
         _fold(olay, ("Options",))
@@ -1798,7 +1834,7 @@ class HoleSpecPanel:
     def _fill_legacy(self, ltype, shown, spec):
         """Section Dimensions: one row per size the hole type has, then Depth (blind holes)."""
         rows = [(key, self.legacy_labels[key].text(), self.legacy_fields[key]) for key in shown]
-
+        # SolidWorks lists Depth for every end condition; past Blind its value comes from the end
         # condition, and a click on it says so instead of editing it
         self._legacy_derived = (spec.get("end") or "Blind") != "Blind"
         if getattr(self, "depth", None) is not None:
@@ -1829,12 +1865,12 @@ class HoleSpecPanel:
                 and self._legacy_rows[row][0] == "depth")
 
     def _legacy_locked(self, row, column):
-        ""
+        """SolidWorks: a derived value (Depth past Blind) answers a click with a warning, not an edit."""
         if self._legacy_is_locked(row, column):
             QtWidgets.QMessageBox.warning(self.legacy_table.window(), "FreeCAD", self.LEGACY_LOCKED)
 
     def _legacy_locked_click(self, row, column):
-
+        # a second click on the selected cell is SolidWorks' edit gesture
         if self._legacy_is_locked(row, column) and getattr(self, "_legacy_last_cell", None) == (row, column):
             self._legacy_last_cell = None
             self._legacy_locked(row, column)
@@ -1856,7 +1892,7 @@ class HoleSpecPanel:
             from . import safe_later as _sl; _sl.later(0, lambda: self._changed("value"), self, "end")
             return
         field.setValue(v)
-
+        # an equation typed in the cell (SW: 22+35) shows its value once entered
         unit = " °" if "angle" in key or "taper" in key else " mm"
         self.legacy_table.blockSignals(True)
         item.setText(("%g" % field.value()) + unit)
@@ -1882,7 +1918,7 @@ class HoleSpecPanel:
         self.positions_note.setObjectName(PANEL + "PositionsNote")
         self.positions_note.setWordWrap(True)
         lay.addWidget(self.positions_note)
-
+        # SolidWorks' 3D Sketch: holes on any face, each along the face's normal where it was clicked
         self.sketch3d = QtWidgets.QPushButton("3D Sketch", page)
         self.sketch3d.setObjectName(PANEL + "Sketch3D")
         self.sketch3d.setCheckable(True)
@@ -1890,7 +1926,7 @@ class HoleSpecPanel:
                                  "hole; it goes in along the face's normal there")
         self.sketch3d.toggled.connect(self._sketch3d)
         lay.addWidget(self.sketch3d)
-
+        # SolidWorks 2024: Existing 2D Sketch, a hole at each point and end point of a sketch
         self.existing2d = QtWidgets.QPushButton("Existing 2D Sketch", page)
         self.existing2d.setObjectName(PANEL + "Existing2D")
         self.existing2d.setCheckable(True)
@@ -1979,6 +2015,8 @@ class HoleSpecPanel:
                 if names[1]:
                     self.legacy_labels["legacy_head_depth"].setText(names[1])
                 self.legacy_labels["legacy_angle"].setText("C-Drill Angle" if ltype == "Counterdrilled" else "C-Sink Angle")
+                if getattr(self, "depth", None) is not None:
+                    self.depth.setValue(float(spec.get("depth") or 10.0))     # the table's Depth row shows it now
                 self._fill_legacy(ltype, shown, spec)
             self.kind_buttons[spec["kind"]].setChecked(True)
             spec["standard"] = self._fill(self.standard, standards(spec["kind"]), spec.get("standard"))
@@ -2081,15 +2119,15 @@ class HoleSpecPanel:
 
     # ----------------------------------------------------------- Tolerance/Precision
     def _tolerance_group(self, page):
-        ""
-
+        """SolidWorks' Tolerance/Precision group: the callout value, its tolerance type (with the
+        variations it needs) and its unit precision; the hole callout shows them."""
         self.tolerance = QtWidgets.QWidget(page)
         tl = QtWidgets.QVBoxLayout(self.tolerance)
         tl.setContentsMargins(0, 0, 0, 0)
         tl.addWidget(_bold(self.tolerance, "Tolerance/Precision"))
         inner = QtWidgets.QWidget(self.tolerance)
         il = QtWidgets.QVBoxLayout(inner)
-        il.setContentsMargins(30, 0, 0, 0)
+        il.setContentsMargins(30, 0, 0, 0)          # SolidWorks: in line with the boxes
         il.addWidget(QtWidgets.QLabel("Callout value", inner))
         self.tol_value = QtWidgets.QComboBox(inner)
         self.tol_value.setObjectName(PANEL + "CalloutValue")
@@ -2128,8 +2166,8 @@ class HoleSpecPanel:
         self.tol_precision.activated.connect(lambda i: self._tol_changed())
 
     def _scope_group(self, page):
-        ""
-
+        """SolidWorks' Feature Scope (shown in a multibody part only): All bodies / Selected bodies,
+        Auto-select, and the bodies the hole cuts."""
         self.scope = QtWidgets.QWidget(page)
         self.scope.setObjectName(PANEL + "FeatureScope")
         sl = QtWidgets.QVBoxLayout(self.scope)
@@ -2161,7 +2199,7 @@ class HoleSpecPanel:
             self.scope_list.addItem(item)
         (self.scope_all if self.spec.get("scope_all", True) else self.scope_some).setChecked(True)
         self.scope_auto.setChecked(bool(self.spec.get("scope_auto", True)))
-        self.scope.setVisible(len(solids) > 1)
+        self.scope.setVisible(len(solids) > 1)         # SolidWorks shows it in a multibody part only
         self._scope_shown()
         self.scope_all.toggled.connect(lambda on: self._scope_changed())
         self.scope_auto.toggled.connect(lambda on: self._scope_changed())
@@ -2242,7 +2280,7 @@ class HoleSpecPanel:
         lay.addWidget(_bold(page, "Favorite"))
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(2)
-        row.setContentsMargins(30, 0, 0, 0)
+        row.setContentsMargins(30, 0, 0, 0)      # SolidWorks: in line with the boxes
         self.fav_buttons = {}
         for key, tip in (("Defaults", "Apply Defaults / No Favorites"), ("Add", "Add or Update Favorite"),
                          ("Delete", "Delete Favorite"), ("Save", "Save Favorite"), ("Load", "Load Favorite")):
@@ -2271,7 +2309,7 @@ class HoleSpecPanel:
         self.favorite.activated.connect(lambda i: self._fav_apply())
 
     def _fill_favorites(self):
-
+        # hwfix-01: SolidWorks keeps favorites per hole type: the list shows this type's, and a favorite of
         # another type is not shown as the current one (it went stale when the type changed)
         kind = self.spec.get("kind")
         names = sorted(n for n, d in favorites().items() if (d or {}).get("kind", kind) == kind)
@@ -2362,7 +2400,7 @@ class HoleSpecPanel:
         remember(self.spec)
 
     def _restore_defaults(self):
-        ""
+        """Show custom sizing: back to FreeCAD's sizes for this hole (SolidWorks' button)."""
         self.spec["cdia"] = 0.0
         self._custom_defaults()
         self._load()
@@ -2391,7 +2429,7 @@ class HoleSpecPanel:
         remember(self.spec)
 
     def _option(self, key, on):
-        ""
+        """An Options check box: its fields appear with SolidWorks-like defaults."""
         if self._busy:
             return
         spec = self.spec
@@ -2436,6 +2474,7 @@ class HoleSpecPanel:
             spec["reverse"] = self.end_flip.isChecked()
         elif what == "legacy":
             spec["legacy_type"] = self.legacy_type.currentText()
+            _legacy_type_defaults(spec)
         else:
             for key, field in self.legacy_fields.items():
                 spec[key] = field.value()
@@ -2457,7 +2496,7 @@ class HoleSpecPanel:
                 spec[key + "_dia"] = self.option_fields[key][0].value()
                 spec[key + "_angle"] = self.option_fields[key][1].value()
         if what in ("standard", "type", "size"):
-            spec["tdepth"] = 0.0
+            spec["tdepth"] = 0.0           # a new size gets SolidWorks' Blind (2*DIA) again
             spec["cdia"] = 0.0
             for key in ("near", "under", "far"):
                 spec[key + "_dia"] = 0.0
@@ -2466,7 +2505,7 @@ class HoleSpecPanel:
             self._load()
         remember(spec)
         if self.hole is not None and not self.done:
-
+            # pkg247: editing a hole previews each change on the model, as SolidWorks does; Cancel
             # takes it back (the edit's transaction is aborted)
             QtCore.QTimer.singleShot(0, self._preview_edit)
 
@@ -2490,8 +2529,8 @@ class HoleSpecPanel:
             self.face_note.setText("")
 
     def _take_typed(self):
-        ""
-
+        """A number still being typed counts when a tab or the green check is clicked, as in SolidWorks
+        (the fields take their value when the typing ends; a click on a tab does not end it)."""
         try:
             from . import pmvalues as _fw_pmv
             _fw_pmv.hide_lists()
@@ -2507,7 +2546,7 @@ class HoleSpecPanel:
     def _tab(self, index):
         self._take_typed()
         if index == 1 and self.hole is not None:
-
+            # Edit Feature's Positions tab: the hole's own sketch (SolidWorks edits the points there)
             self.tabs.setCurrentIndex(0)
             self._edit_positions()
             return
@@ -2742,7 +2781,7 @@ class HoleSpecPanel:
             return
         if tab == 1 and not self.sketch3d.isChecked() and sub.startswith("Face") and points and \
                 not sketchstart._is_flat(entry.Object, sub) and _placeable(entry.Object, sub):
-
+            # SolidWorks: a click on a round face starts a 3D sketch, each hole square to the face where clicked
             self.sketch3d.setChecked(True)
         if tab == 1 and self.sketch3d.isChecked() and sub.startswith("Face"):
             if points:
@@ -2799,7 +2838,7 @@ class HoleSpecPanel:
             return buttons.value
 
     def accept(self):
-        ""
+        """OK on the Type tab goes on to Positions, as SolidWorks needs a position."""
         self._take_typed()
         if self.hole is not None:
             self._apply()
@@ -2833,7 +2872,7 @@ class HoleSpecPanel:
             QtCore.QTimer.singleShot(0, lambda: make_on_points(body, points, spec))
             return True
         if self.sketch is not None:
-
+            # SolidWorks: with a sketch selected first, OK makes the holes on its points.
             sketch, spec = self.sketch, dict(self.spec)
             remember(spec)
             self.done = True
@@ -2874,8 +2913,8 @@ def show(body, face=None, on_positions=None, sketch=None):
 
 
 def _no_header(form, tries=10):
-    ""
-
+    """SolidWorks' Hole Specification has the Type / Positions tabs right under OK and Cancel: the
+    task box's own title bar (the page title again) is hidden."""
     try:
         group = form.parentWidget()
         while group is not None and not group.inherits("QSint::ActionGroup"):

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""dimtext-1127 (View/display): sketch dimension text in the graphics area as SolidWorks writes it.
 
+FreeCAD writes a dimension driven by an expression as "⌀23.5 (ƒ𝑥)": fewer decimals than the dimensions beside it
+("47.00") and its own (ƒ𝑥) mark. SolidWorks puts Σ in front of every equation-driven dimension and keeps the
+document's decimals: "ΣØ23.50". A diameter's sign is Ø, driving or driven (FreeCAD: ⌀ when driving, Ø when driven).
 
-
-
-
-
-
-
+Only the label text of FreeCAD's own dimension node changes, after each redraw of the sketch (fwsketch/glyphs.paint
+runs dimdisplay.paint then; install() adds this pass after it). The constraint, its value and its expression stay
+as they are, and the double-click still opens the Modify box."""
 
 _FW_SEEN = set()
 
@@ -58,7 +58,7 @@ def _driven_by_expression(sketch):
 
 
 def text_for(old, kind, equation, places=None):
-    ""
+    """The SolidWorks text for FreeCAD's label text old ("" = leave it)."""
     if not old or "=" in old:
         return ""          # FreeCAD's "name = value" display: the user asked for names
     new = old

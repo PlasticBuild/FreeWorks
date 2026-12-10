@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Zoom to Area and Zoom In/Out as view tools that stay on.
 
+In SolidWorks both are tools like Rotate and Pan: picked once (View > Modify, the heads-up
+toolbar), they work on every left drag in the graphics area until Esc, the same button again, or
+another view tool.
 
+- Zoom to Area: a left drag draws a box; letting go zooms to it.
+- Zoom In/Out: a left drag up zooms in, down zooms out, about the middle of the view.
 
-
-
-
-
-
-
-
+They share viewextras.DragMode's single slot, so only one view tool is on at a time.
+"""
 
 _FW_SEEN = set()
 
@@ -168,7 +168,7 @@ def _make(kind):
 
                 def change(v):
                     # FreeCAD's own boxZoom animation zoomed without the pan (the box's middle stayed off to the
-
+                    # side): it runs with that off, and the move is eased as SolidWorks' other view moves
                     grp = App.ParamGet("User parameter:BaseApp/Preferences/View")
                     was = grp.GetBool("UseNavigationAnimations", True)
                     try:

@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Lightweight and resolved components the SolidWorks way.
 
+- Tree icons: envelope components are drawn see-through blue with a dashed frame, SpeedPak components carry the SpeedPak mark (red while out of date), and a lightweight component's icon carries SolidWorks' feather; an out of date
+  lightweight component (its part changed since it was made lightweight) has a red feather when
+  Options > Performance > Check out-of-date lightweight components is Indicate.
+- The top assembly's right-click: Set Lightweight to Resolved and Set Resolved to Lightweight.
+- Options > Performance, Assemblies group (SolidWorks' rows):
+  Automatically load components lightweight, Always resolve sub-assemblies,
+  Check out-of-date lightweight components (Don't Check / Indicate / Always Resolve),
+  Resolve lightweight components (Prompt / Always), Rebuild assembly on load (Prompt / Always /
+  Never).
+- Edit Part on a lightweight component resolves it first (Prompt asks, Always just does it).
+- Opening an assembly: components load lightweight when the option says so (sub-assemblies stay
+  resolved with Always resolve sub-assemblies), out of date ones resolve with Always Resolve, and
+  an assembly that needs a rebuild is rebuilt, asked about, or left as Rebuild assembly on load
+  says.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD always loads a whole part, so lightweight is a state FreeWorks keeps on the component
+(asmcomp.set_lightweight); the part file's time is kept with it to tell when it went out of date."""
 
 _FW_SEEN = set()
 
@@ -61,7 +61,7 @@ RESOLVE_SUBS = "PerfAlwaysResolveSubs"
 CHECK_OOD = "PerfCheckOutOfDate"
 RESOLVE_MODE = "PerfResolveLightweight"
 REBUILD_ON_LOAD = "PerfRebuildOnLoad"
-RESOLVE_ON_EXPAND = "PerfResolveOnExpand"
+RESOLVE_ON_EXPAND = "PerfResolveOnExpand"   # SolidWorks resolves a lightweight component expanded in the tree;
                                             # 2026 added the option to keep it lightweight
 CHECK_CHOICES = ("Don't Check", "Indicate", "Always Resolve")
 RESOLVE_CHOICES = ("Prompt", "Always")
@@ -99,7 +99,7 @@ def resolve_mode():
 
 
 def mark_cosmetic():
-    ""
+    """SolidWorks 2026 Options > Performance: the opposite of saveas' smart save prompts."""
     from . import paths
     return not paths.params().GetBool("SmartSavePrompts", True)
 
@@ -140,7 +140,7 @@ def stamp(comp):
         comp.setEditorMode(STAMP_PROP, 2)
     setattr(comp, STAMP_PROP, _file_time(_part_doc(comp)))
     try:
-        comp.purgeTouched()
+        comp.purgeTouched()         # FreeWorks' own state: nothing to rebuild
     except Exception as _fw_err:
         _fw_log("asmlight.py:131", _fw_err)
 
@@ -250,8 +250,8 @@ def expanded_component(view, index):
 
 
 def on_expanded(view, index):
-    ""
-
+    """SolidWorks: a lightweight component expanded in the tree is resolved (unless Options >
+    Performance turns that off, SolidWorks 2026)."""
     if not resolve_on_expand():
         return False
     comp = expanded_component(view, index)
@@ -281,7 +281,7 @@ def after_open(doc, chosen=None):
         return {}
     out = {}
     comps = ac.components(asm)
-    need = _needs_rebuild(doc)
+    need = _needs_rebuild(doc)          # before FreeWorks marks anything
     if auto_lightweight() and chosen in (None, "Resolved"):
         made = []
         for c in comps:
@@ -342,7 +342,7 @@ _ICONS = {}
 
 
 def feather_icon(base, red=False):
-    ""
+    """The component icon with SolidWorks' lightweight feather over its upper right."""
     if not isinstance(base, QtGui.QIcon) or base.isNull():
         return base
     key = (base.cacheKey(), red)
@@ -400,7 +400,7 @@ def _compose(base, key, paint):
 
 
 def envelope_icon(base):
-    ""
+    """An envelope component's icon: see-through and blue, as SolidWorks draws envelopes."""
     def paint(p, src, size):
         p.setOpacity(0.5)
         p.drawPixmap(QtCore.QRect(0, 0, size, size), src)
@@ -676,8 +676,29 @@ def _patch_options():
     optionspages._fw_asm_perf = True
 
 
+class _SmartFollow:
+    """Smart Fasteners follow their holes after a rebuild (toolbox.follow_holes), with Mod/FreeWorks
+    SmartFastenerFollowHole on (off by default). The Toolbox is loaded only when the setting is on."""
+
+    def slotRecomputedDocument(self, doc):
+        try:
+            if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SmartFastenerFollowHole", False):
+                return
+            from . import toolbox
+            toolbox.follow_holes(doc)
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: smart fasteners follow: %s\n" % error)
+
+
+def _patch_smart_follow():
+    if getattr(App, "_fw_smart_follow", None) is None:
+        App._fw_smart_follow = _SmartFollow()
+        App.addDocumentObserver(App._fw_smart_follow)
+
+
 def install():
-    for fn in (_patch_lightweight_stamp, _patch_tree, _patch_menus, _patch_edit, _patch_open, _patch_options):
+    for fn in (_patch_lightweight_stamp, _patch_tree, _patch_menus, _patch_edit, _patch_open, _patch_options,
+               _patch_smart_follow):
         try:
             fn()
         except Exception as error:

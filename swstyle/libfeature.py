@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' library features, past designlib's file handling.
 
+Making one (Add to Library with features picked): each sketch's references to the part around it
+(its external geometry) become the library feature's References ("Edge<1>", "Face<1>"), and the
+dimensions and relations to them its Locating Dimensions; the other dimensions are its own (the
+Dimensions list). Both are kept on the library body (LibReferences, LibLocating as JSON).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Putting one in (a drop on a face): the Library Feature PropertyManager.
+    Library Feature   its name; Link to library part; Configuration
+    Dimensions        Override dimension values: the feature's own sizes
+    Locating Dimensions   the values that place it
+    References        pick the edges the library feature asks for, in turn
+    Options           Dissolve library feature
+OK puts the features after the tip, the sketches on the face, the references and locating
+dimensions on the edges picked. The features keep FwLibraryFeature (the instance) and
+FwLibrarySource; right-click a member: Edit Library Feature, Update Library Feature (linked, when
+the file is newer), Dissolve Library Feature (they become plain features).
+"""
 
 _FW_SEEN = set()
 
@@ -252,8 +252,8 @@ def apply_references(copies, lib_body, picks, values=None):
 
 
 def _side(sk, rec, geo):
-    ""
-
+    """A locating DistanceX / DistanceY keeps its size and takes the side of the new reference the
+    feature was dropped on, as SolidWorks places it (the library's sign belongs to the old edge)."""
     if rec["type"] not in ("DistanceX", "DistanceY"):
         return
     F, FP, S, SP, _T, _TP = rec["a"]
@@ -311,8 +311,8 @@ def row_of(obj):
 
 
 class LibraryRow:
-    ""
-
+    """SolidWorks' Library Feature row: one row in the tree with the instance's features nested
+    under it. It sits after the last member in the body and passes that shape on unchanged."""
 
     def __init__(self, obj):
         obj.Proxy = self
@@ -794,7 +794,7 @@ if App.GuiUp:
             lay.addWidget(self.msg)
             Gui.Selection.clearSelection()
             Gui.Selection.addObserver(self)
-
+            # libprev-fix01: SolidWorks previews the library feature where OK puts it, and moves it as the
             # references, locating dimensions and overridden sizes change
             self.overlay = None
             self._timer = QtCore.QTimer(self.form)

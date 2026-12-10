@@ -1,15 +1,15 @@
-""
+"""Send to a slicer, as SolidWorks' Print3D does: one 3MF with each part's name, its colour and the plates, for Orca
+Slicer, Bambu Studio and PrusaSlicer.
 
-
-
-
-
-
-
-
-
-
-
+- Names: each part's FreeCAD label.
+- Colours: the filament slots of the 3D Slicer panel when parts are given slots there; otherwise each FreeCAD colour
+  becomes a filament slot of that colour (as many as the printer takes; a colour beyond that prints with the nearest).
+- Plates: the 3D Slicer panel's plates when it has the parts on them; otherwise the parts as they stand in FreeCAD,
+  moved together onto the middle of the plate.
+Orca Slicer and Bambu Studio get their own project 3MF, written by the slicer's own program (plates, objects, the
+filament of each object and the filaments' colours). PrusaSlicer gets a 3MF in the form it reads its own projects:
+names and the extruder of each object, one file per plate (PrusaSlicer opens one bed layout at a time); a colour
+reaches it as the extruder its parts print with, since PrusaSlicer colours by the filament of each extruder."""
 import os
 import shutil
 import tempfile

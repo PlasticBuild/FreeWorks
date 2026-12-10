@@ -1,10 +1,10 @@
-""
+"""Every setting of a slicer preset, on pages: its Process, Filament and Printer tabs, their pages (Quality,
+Strength, Speed...) and groups, with units, short descriptions and choices. The list is the add-on's own, built from
+the user's own copy of the slicer at run time (slicerlayout, slicerprusa): none ships with the add-on.
 
-
-
-
-
-
+A dialog in the SolidWorks Options style: pages on the left, the page's groups on the right,
+a search box, and "Show advanced settings" like the slicers' Advanced switch. Changed values
+are bold with a reset arrow; OK hands back the changes as overrides of the preset."""
 import json
 import os
 

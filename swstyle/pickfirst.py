@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Tool first, as in SolidWorks: a command clicked with nothing picked opens its PropertyManager with the
+selection box active, instead of asking for a selection first.
 
+ask(title, label, kinds, then) is for commands that work on the current selection: it opens a PM with one
+selection box (active at once; a pick goes in, a second click takes it out, Delete removes the highlighted
+row). OK puts the picks back as the selection and calls then(), so the command runs exactly as it does when
+the picks were made first. kinds says what the box takes: "Edge", "Face", "Vertex", "Object" (a whole
+object), "Sketch" (a sketch object), "Whole" (any pick, kept as its whole object) or a predicate
+(obj, sub) -> bool.
 
-
-
-
-
-
-
-
-
-
-
+register() adds tool-first commands for FreeCAD commands that are greyed or ask for a selection first
+(Planar Surface, Ruled Surface, Defeature, Slicing, Edit Material).
+"""
 
 _FW_SEEN = set()
 
@@ -71,7 +71,7 @@ class PickPanel:
         self.picks = []
         self.form = QtWidgets.QWidget()
         self.form.setObjectName("SWPickPanel")
-
+        # box: the group is titled with the box's name and has no heading above it (SolidWorks' Planar
         # Surface: Bounding Entities)
         self.form.setWindowTitle(label if box else title)
         self.form.setProperty("swstyle_pm_title", title)
@@ -351,10 +351,10 @@ def _ready(kinds, minimum, maximum):
 
 
 class DefeaturePanel(PickPanel):
-    ""
-
-
-
+    """SolidWorks' part Defeature: Method Remove details (the faces to take off, FreeCAD's Defeaturing)
+    or Silhouette (SolidWorks 2025: the bodies replaced by a simple solid: a bounding box, a cylinder,
+    or the outline on a plane as a polygon or a tight fit, with or without its internal loops), and
+    the output: Save as New Document or Create New Configuration (defeatsil.py)."""
 
     def __init__(self, title, label, kinds, then, minimum=1, maximum=0):
         from . import defeatsil
@@ -448,7 +448,7 @@ class DefeaturePanel(PickPanel):
         if n is None:
             return
         self.normal = n
-        self.plane.setText(pmboxes.sw_name(("%s@%s" % (sub.split(".")[-1], obj.Label)) if sub else obj.Label))
+        self.plane.setText(pmboxes.sw_name(("%s@%s" % (sub.split(".")[-1], obj.Label)) if sub else obj.Label))      # pick-450: SolidWorks' Face<1>
 
     def _body(self):
         doc = App.ActiveDocument
@@ -550,20 +550,20 @@ class NativeCommand:
     def _run(self):
         doc = App.ActiveDocument
         if self.native == "Part_MakeFace":
-
+            # SolidWorks' Planar Surface takes edges of surfaces and sketches together (planarsurface)
             from . import planarsurface
             return planarsurface.from_selection()
         before = set(o.Name for o in doc.Objects) if doc is not None else set()
         Gui.runCommand(self.native, 0)
         new = [o for o in doc.Objects if o.Name not in before and hasattr(o, "Shape")] if doc is not None else []
-        if new and self.feature:
+        if new and self.feature:       # named as SolidWorks names it in the tree: Surface-Plane1, ...
             from . import naming
             new[-1].Label = naming.next_label(doc, self.feature)
 
     def Activated(self):
         if _ready(self.kinds, self.minimum, self.maximum):
             if self.native == "Part_MakeFace":
-
+                # SolidWorks opens Planar Surface with the picks in Bounding Entities and waits for OK
                 from . import planarsurface
                 return planarsurface.open_page()
             return self._run()
@@ -573,11 +573,11 @@ class NativeCommand:
                                                       self.minimum, self.maximum))
             return None
         ask(self.title, self.label, self.kinds, self._run, self.minimum, self.maximum,
-            box=self.native == "Part_MakeFace")
+            box=self.native == "Part_MakeFace")     # Planar Surface: one Bounding Entities group (SolidWorks)
 
 
 class EditMaterialCommand:
-    ""
+    """SolidWorks' Edit Material works on the part: it opens the part's Material dialog, picked or not."""
 
     def GetResources(self):
         return {"MenuText": "Edit Material", "ToolTip": "Sets the part's material.", "Pixmap": "Std_SetMaterial"}

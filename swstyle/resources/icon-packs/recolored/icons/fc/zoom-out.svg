@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:ns1="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:ns2="http://www.inkscape.org/namespaces/inkscape" xmlns:ns3="http://www.w3.org/1999/xlink" xmlns:ns5="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" ns1:docname="zoom-out.svg" ns2:version="0.48.5 r10040" ns1:version="0.32" id="svg11300" height="64" width="64" ns2:output_extension="org.inkscape.output.svg.inkscape" version="1.1">
+  <defs id="defs3">
+    <linearGradient id="linearGradient3253">
+      <stop style="stop-color:#70c3ec;stop-opacity:1;" offset="0" id="stop3255" />
+      <stop style="stop-color:#1995c4;stop-opacity:1;" offset="1" id="stop3257" />
+    </linearGradient>
+    <radialGradient ns2:collect="always" ns3:href="#linearGradient3253" id="radialGradient3270" gradientUnits="userSpaceOnUse" gradientTransform="matrix(-0.3741544,0.4236661,-0.5825572,-0.5144765,35.157782,16.985792)" cx="18.195206" cy="17.38835" fx="18.195206" fy="17.38835" r="27.986706" />
+    <linearGradient id="linearGradient11979">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop11981" />
+      <stop style="stop-color:#71a5c7;stop-opacity:1" offset="1" id="stop11983" />
+    </linearGradient>
+    <ns2:perspective ns1:type="inkscape:persp3d" ns2:vp_x="0 : 24 : 1" ns2:vp_y="0 : 1000 : 0" ns2:vp_z="48 : 24 : 1" ns2:persp3d-origin="24 : 16 : 1" id="perspective5736" />
+    <linearGradient id="linearGradient2846">
+      <stop id="stop2848" offset="0.0000000" style="stop-color:#8f9ca7;stop-opacity:1.0000000;" />
+      <stop id="stop2850" offset="1.0000000" style="stop-color:#4f5f6a;stop-opacity:1.0000000;" />
+    </linearGradient>
+    <linearGradient id="linearGradient2366">
+      <stop id="stop2368" offset="0" style="stop-color:#f5f7f5;stop-opacity:1;" />
+      <stop style="stop-color:#f5f7f5;stop-opacity:0.21904762;" offset="0.50000000" id="stop2374" />
+      <stop id="stop2370" offset="1.0000000" style="stop-color:#f5f7f5;stop-opacity:1.0000000;" />
+    </linearGradient>
+    <linearGradient id="linearGradient4467">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop4469" />
+      <stop style="stop-color:#f5f7f5;stop-opacity:0.24761905;" offset="1.0000000" id="stop4471" />
+    </linearGradient>
+    <linearGradient id="linearGradient4454">
+      <stop style="stop-color:#71a5c7;stop-opacity:0.20784314;" offset="0.0000000" id="stop4456" />
+      <stop style="stop-color:#71a5c7;stop-opacity:0.67619050;" offset="1.0000000" id="stop4458" />
+    </linearGradient>
+    <linearGradient id="linearGradient4440">
+      <stop style="stop-color:#83919c;stop-opacity:1;" offset="0" id="stop4442" />
+      <stop id="stop4448" offset="0.50000000" style="stop-color:#b4bec6;stop-opacity:1.0000000;" />
+      <stop style="stop-color:#6e7d88;stop-opacity:1.0000000;" offset="1.0000000" id="stop4444" />
+    </linearGradient>
+    <radialGradient gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.914812,0.01265023,-0.00821502,0.213562,2.253914,27.18889)" r="10.31934" fy="35.127438" fx="23.070683" cy="35.127438" cx="23.070683" id="radialGradient2097" ns3:href="#linearGradient2091" ns2:collect="always" />
+    <linearGradient gradientUnits="userSpaceOnUse" y2="34.976799" x2="27.900846" y1="22.851799" x1="16.874998" id="linearGradient7922" ns3:href="#linearGradient7916" ns2:collect="always" />
+    <linearGradient y2="50.939667" x2="45.380436" y1="45.264122" x1="46.834816" gradientUnits="userSpaceOnUse" id="linearGradient7186" ns3:href="#linearGradient2871" ns2:collect="always" />
+    <linearGradient y2="26.649363" x2="53.588623" y1="23.667896" x1="18.935766" gradientUnits="userSpaceOnUse" id="linearGradient7184" ns3:href="#linearGradient2402" ns2:collect="always" />
+    <linearGradient y2="50.939667" x2="45.380436" y1="45.264122" x1="46.834816" gradientUnits="userSpaceOnUse" id="linearGradient7182" ns3:href="#linearGradient2871" ns2:collect="always" />
+    <linearGradient y2="20.60858" x2="15.984863" y1="36.061237" x1="62.513836" gradientUnits="userSpaceOnUse" id="linearGradient7180" ns3:href="#linearGradient2380" ns2:collect="always" />
+    <linearGradient gradientTransform="matrix(-1,0,0,-1,47.93934,50.02474)" y2="23.554308" x2="22.374878" y1="13.604306" x1="13.435029" gradientUnits="userSpaceOnUse" id="linearGradient7189" ns3:href="#linearGradient7179" ns2:collect="always" />
+    <linearGradient gradientUnits="userSpaceOnUse" y2="23.554308" x2="22.374878" y1="13.604306" x1="13.435029" id="linearGradient7185" ns3:href="#linearGradient7179" ns2:collect="always" />
+    <linearGradient gradientTransform="translate(-18.01785,-13.57119)" gradientUnits="userSpaceOnUse" y2="48.547989" x2="45.918697" y1="36.422989" x1="34.892849" id="linearGradient4975" ns3:href="#linearGradient1322" ns2:collect="always" />
+    <linearGradient id="linearGradient1322">
+      <stop style="stop-color:#71a5c7" offset="0.0000000" id="stop1324" />
+      <stop style="stop-color:#5b9ecf;stop-opacity:1.0000000;" offset="1.0000000" id="stop1326" />
+    </linearGradient>
+    <linearGradient id="linearGradient2316">
+      <stop id="stop2318" offset="0" style="stop-color:#1c2b36;stop-opacity:1;" />
+      <stop id="stop2320" offset="1" style="stop-color:#f5f7f5;stop-opacity:0.65979379;" />
+    </linearGradient>
+    <linearGradient id="linearGradient7179" ns2:collect="always">
+      <stop id="stop7181" offset="0" style="stop-color:#f5f7f5;stop-opacity:1;" />
+      <stop id="stop7183" offset="1" style="stop-color:#f5f7f5;stop-opacity:0;" />
+    </linearGradient>
+    <linearGradient y2="26.048164" x2="52.854095" y1="26.048164" x1="5.9649177" gradientUnits="userSpaceOnUse" id="linearGradient1491" ns3:href="#linearGradient2797" ns2:collect="always" />
+    <linearGradient id="linearGradient2797" ns2:collect="always">
+      <stop id="stop2799" offset="0" style="stop-color:#f5f7f5;stop-opacity:1;" />
+      <stop id="stop2801" offset="1" style="stop-color:#f5f7f5;stop-opacity:0;" />
+    </linearGradient>
+    <linearGradient y2="26.048164" x2="52.854095" y1="26.048164" x1="5.9649177" gradientUnits="userSpaceOnUse" id="linearGradient1493" ns3:href="#linearGradient2797" ns2:collect="always" />
+    <linearGradient id="linearGradient2402">
+      <stop id="stop2404" offset="0" style="stop-color:#71a5c7;stop-opacity:1;" />
+      <stop id="stop2406" offset="1" style="stop-color:#609ac1;stop-opacity:1;" />
+    </linearGradient>
+    <linearGradient id="linearGradient2871" ns2:collect="always">
+      <stop id="stop2873" offset="0" style="stop-color:#4589b9;stop-opacity:1;" />
+      <stop id="stop2875" offset="1" style="stop-color:#4589b9;stop-opacity:1" />
+    </linearGradient>
+    <linearGradient gradientTransform="translate(-48.77039,-5.765705)" gradientUnits="userSpaceOnUse" y2="24.842253" x2="37.124462" y1="30.748846" x1="32.647972" id="linearGradient2696" ns3:href="#linearGradient2690" ns2:collect="always" />
+    <linearGradient id="linearGradient2690" ns2:collect="always">
+      <stop id="stop2692" offset="0" style="stop-color:#9dc1d9;stop-opacity:1;" />
+      <stop id="stop2694" offset="1" style="stop-color:#9dc1d9;stop-opacity:0;" />
+    </linearGradient>
+    <linearGradient gradientTransform="translate(-48.77039,-5.765705)" gradientUnits="userSpaceOnUse" y2="24.842253" x2="37.124462" y1="31.455952" x1="36.713837" id="linearGradient2688" ns3:href="#linearGradient2682" ns2:collect="always" />
+    <linearGradient id="linearGradient2682">
+      <stop id="stop2684" offset="0" style="stop-color:#5093c2;stop-opacity:1;" />
+      <stop id="stop2686" offset="1" style="stop-color:#7caed1;stop-opacity:0;" />
+    </linearGradient>
+    <linearGradient id="linearGradient2380">
+      <stop id="stop2382" offset="0" style="stop-color:#98bdd6;stop-opacity:1" />
+      <stop id="stop2384" offset="1" style="stop-color:#71a5c7;stop-opacity:1" />
+    </linearGradient>
+    <linearGradient y2="19.115122" x2="15.419417" y1="10.612206" x1="13.478554" gradientTransform="translate(-48.30498,-6.043298)" gradientUnits="userSpaceOnUse" id="linearGradient1486" ns3:href="#linearGradient2831" ns2:collect="always" />
+    <linearGradient id="linearGradient2831">
+      <stop id="stop2833" offset="0" style="stop-color:#4589b9;stop-opacity:1;" />
+      <stop style="stop-color:#6798bb;stop-opacity:1;" offset="0.33333334" id="stop2855" />
+      <stop id="stop2835" offset="1" style="stop-color:#79abcd;stop-opacity:0;" />
+    </linearGradient>
+    <linearGradient y2="26.194071" x2="37.065414" y1="29.729605" x1="37.128052" gradientTransform="matrix(-1,0,0,-1,-1.24248,40.0817)" gradientUnits="userSpaceOnUse" id="linearGradient1488" ns3:href="#linearGradient2847" ns2:collect="always" />
+    <linearGradient id="linearGradient2847" ns2:collect="always">
+      <stop id="stop2849" offset="0" style="stop-color:#4589b9;stop-opacity:1;" />
+      <stop id="stop2851" offset="1" style="stop-color:#4589b9;stop-opacity:0;" />
+    </linearGradient>
+    <radialGradient r="15.644737" fy="36.421127" fx="24.837126" cy="36.421127" cx="24.837126" gradientTransform="matrix(1,0,0,0.536723,0,16.87306)" gradientUnits="userSpaceOnUse" id="radialGradient1503" ns3:href="#linearGradient8662" ns2:collect="always" />
+    <linearGradient id="linearGradient8662" ns2:collect="always">
+      <stop id="stop8664" offset="0" style="stop-color:#1c2b36;stop-opacity:1;" />
+      <stop id="stop8666" offset="1" style="stop-color:#1c2b36;stop-opacity:0;" />
+    </linearGradient>
+    <linearGradient id="linearGradient7916">
+      <stop id="stop7918" offset="0" style="stop-color:#f5f7f5;stop-opacity:1;" />
+      <stop id="stop7920" offset="1.0000000" style="stop-color:#f5f7f5;stop-opacity:0.34020618;" />
+    </linearGradient>
+    <linearGradient id="linearGradient2091" ns2:collect="always">
+      <stop id="stop2093" offset="0" style="stop-color:#1c2b36;stop-opacity:1;" />
+      <stop id="stop2095" offset="1" style="stop-color:#1c2b36;stop-opacity:0;" />
+    </linearGradient>
+    <radialGradient ns2:collect="always" ns3:href="#linearGradient3253" id="radialGradient2695" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.97170193,0.00229703,-0.00584891,0.35910699,59.357114,-51.534761)" cx="44.286785" cy="6.4023118" fx="44.286785" fy="6.4023118" r="27.986706" />
+    <linearGradient gradientTransform="matrix(2.0691035,0,0,0.6520811,-241.80774,-9.561598)" ns2:collect="always" ns3:href="#linearGradient3873" id="linearGradient3879" x1="126.79221" y1="22.888617" x2="131.8111" y2="34.041721" gradientUnits="userSpaceOnUse" />
+    <linearGradient ns2:collect="always" id="linearGradient3873">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop3875" />
+      <stop style="stop-color:#d1d9dd;stop-opacity:1" offset="1" id="stop3877" />
+    </linearGradient>
+    <radialGradient ns2:collect="always" ns3:href="#linearGradient3857" id="radialGradient3163" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.57142881,0.57142866,-0.9230769,0.92307704,56.905976,-22.610628)" cx="43.783218" cy="41.446495" fx="43.783218" fy="41.446495" r="12.458333" />
+    <linearGradient ns2:collect="always" id="linearGradient3857">
+      <stop style="stop-color:#47b7d9;stop-opacity:1" offset="0" id="stop3859" />
+      <stop style="stop-color:#1a9cc5;stop-opacity:1" offset="1" id="stop3861" />
+    </linearGradient>
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3863" id="linearGradient3869" x1="139.61827" y1="38.502964" x2="140.73358" y2="44.079514" gradientUnits="userSpaceOnUse" />
+    <linearGradient ns2:collect="always" id="linearGradient3863">
+      <stop style="stop-color:#47b7d9;stop-opacity:1" offset="0" id="stop3865" />
+      <stop style="stop-color:#2bb2db;stop-opacity:1" offset="1" id="stop3867" />
+    </linearGradient>
+    <linearGradient gradientTransform="matrix(1.7932228,0,0,1.7932228,-206.36667,-43.044388)" y2="44.079514" x2="140.73358" y1="38.502964" x1="139.61827" gradientUnits="userSpaceOnUse" id="linearGradient3908" ns3:href="#linearGradient3863" ns2:collect="always" />
+    <linearGradient gradientTransform="matrix(2.0691035,0,0,0.6520811,-241.80774,-9.561598)" ns2:collect="always" ns3:href="#linearGradient3873-6" id="linearGradient3879-3" x1="126.79221" y1="22.888617" x2="131.8111" y2="34.041721" gradientUnits="userSpaceOnUse" />
+    <linearGradient ns2:collect="always" id="linearGradient3873-6">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop3875-7" />
+      <stop style="stop-color:#d1d9dd;stop-opacity:1" offset="1" id="stop3877-5" />
+    </linearGradient>
+    <linearGradient y2="34.041721" x2="131.8111" y1="22.888617" x1="126.79221" gradientTransform="matrix(2.0691035,0,0,0.6520811,-274.80774,5.438402)" gradientUnits="userSpaceOnUse" id="linearGradient3896" ns3:href="#linearGradient3873-6" ns2:collect="always" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3873" id="linearGradient4043" gradientUnits="userSpaceOnUse" gradientTransform="matrix(2.0691034,0,0,0.48906084,-241.80772,-5.9211985)" x1="126.79221" y1="22.888617" x2="131.8111" y2="34.041721" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3873-6" id="linearGradient4045" gradientUnits="userSpaceOnUse" gradientTransform="matrix(2.0691035,0,0,0.6520811,-275.80774,6.438402)" x1="126.79221" y1="22.888617" x2="131.8111" y2="34.041721" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3873-62" id="linearGradient4043-5" gradientUnits="userSpaceOnUse" gradientTransform="matrix(2.2070436,0,0,0.6520811,-258.52824,-9.561598)" x1="126.79221" y1="22.888617" x2="131.8111" y2="34.041721" />
+    <linearGradient ns2:collect="always" id="linearGradient3873-62">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop3875-9" />
+      <stop style="stop-color:#d1d9dd;stop-opacity:1" offset="1" id="stop3877-1" />
+    </linearGradient>
+    <linearGradient y2="34.041721" x2="131.8111" y1="22.888617" x1="126.79221" gradientTransform="matrix(2.3449838,0,0,0.69283617,-309.24875,4.2783024)" gradientUnits="userSpaceOnUse" id="linearGradient4062" ns3:href="#linearGradient3873-62" ns2:collect="always" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3873-0" id="linearGradient4043-7" gradientUnits="userSpaceOnUse" gradientTransform="matrix(2.3449838,0,0,0.69283617,-277.24875,-11.721698)" x1="126.79221" y1="22.888617" x2="131.8111" y2="34.041721" />
+    <linearGradient ns2:collect="always" id="linearGradient3873-0">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop3875-93" />
+      <stop style="stop-color:#d1d9dd;stop-opacity:1" offset="1" id="stop3877-6" />
+    </linearGradient>
+    <linearGradient y2="34.041721" x2="131.8111" y1="22.888617" x1="126.79221" gradientTransform="matrix(2.3449838,0,0,0.6520811,-309.24875,6.4384024)" gradientUnits="userSpaceOnUse" id="linearGradient4096" ns3:href="#linearGradient3873-0" ns2:collect="always" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3873-2" id="linearGradient4043-6" gradientUnits="userSpaceOnUse" gradientTransform="matrix(2.3449838,0,0,0.65208112,-277.24875,-9.561598)" x1="126.79221" y1="22.888617" x2="131.8111" y2="34.041721" />
+    <linearGradient ns2:collect="always" id="linearGradient3873-2">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop3875-6" />
+      <stop style="stop-color:#d1d9dd;stop-opacity:1" offset="1" id="stop3877-18" />
+    </linearGradient>
+    <linearGradient y2="34.041721" x2="131.8111" y1="22.888617" x1="126.79221" gradientTransform="matrix(2.3449838,0,0,0.65208112,-310.24875,6.4384025)" gradientUnits="userSpaceOnUse" id="linearGradient4130" ns3:href="#linearGradient3873-2" ns2:collect="always" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3873-20" id="linearGradient4043-9" gradientUnits="userSpaceOnUse" gradientTransform="matrix(2.2070436,0,0,0.65208112,-258.52824,-9.561598)" x1="126.79221" y1="22.888617" x2="131.8111" y2="34.041721" />
+    <linearGradient ns2:collect="always" id="linearGradient3873-20">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop3875-2" />
+      <stop style="stop-color:#d1d9dd;stop-opacity:1" offset="1" id="stop3877-3" />
+    </linearGradient>
+    <linearGradient y2="34.041721" x2="131.8111" y1="22.888617" x1="126.79221" gradientTransform="matrix(2.2070436,0,0,0.65208112,-290.52824,4.438402)" gradientUnits="userSpaceOnUse" id="linearGradient4164" ns3:href="#linearGradient3873-20" ns2:collect="always" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3873-22" id="linearGradient4043-59" gradientUnits="userSpaceOnUse" gradientTransform="matrix(2.0691034,0,0,0.48906084,-241.80772,-5.9211985)" x1="126.79221" y1="22.888617" x2="131.8111" y2="34.041721" />
+    <linearGradient ns2:collect="always" id="linearGradient3873-22">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop3875-8" />
+      <stop style="stop-color:#d1d9dd;stop-opacity:1" offset="1" id="stop3877-9" />
+    </linearGradient>
+    <linearGradient y2="34.041721" x2="131.8111" y1="22.888617" x1="126.79221" gradientTransform="matrix(2.0691034,0,0,0.48906084,-257.80772,-37.921198)" gradientUnits="userSpaceOnUse" id="linearGradient4198" ns3:href="#linearGradient3873-22" ns2:collect="always" />
+  </defs>
+  <ns1:namedview stroke="#4589b9" ns2:window-y="27" ns2:window-x="0" ns2:window-height="837" ns2:window-width="1600" ns2:showpageshadow="false" ns2:document-units="px" ns2:grid-bbox="true" showgrid="true" ns2:current-layer="layer1" ns2:cy="49.895209" ns2:cx="39.922297" ns2:zoom="5.656854" ns2:pageshadow="2" ns2:pageopacity="0.0" borderopacity="0.25490196" bordercolor="#666666" pagecolor="#ffffff" id="base" fill="#71a5c7" ns2:snap-bbox="true" ns2:snap-nodes="false" ns2:window-maximized="1">
+    <ns2:grid type="xygrid" id="grid3070" empspacing="2" visible="true" enabled="true" snapvisiblegridlinesonly="true" />
+  </ns1:namedview>
+  <metadata id="metadata4">
+    <rdf:RDF>
+      <ns5:Work rdf:about="">
+        <dc:format>image/svg+xml</dc:format>
+        <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage" />
+        <dc:creator>
+          <ns5:Agent>
+            <dc:title>Martin Ruskov</dc:title>
+          </ns5:Agent>
+        </dc:creator>
+        <dc:source>http://commons.wikimedia.org/wiki/Tango_icon</dc:source>
+        <ns5:license rdf:resource="http://creativecommons.org/licenses/by-sa/2.0/" />
+      </ns5:Work>
+      <ns5:License rdf:about="http://creativecommons.org/licenses/by-sa/2.0/">
+        <ns5:permits rdf:resource="http://web.resource.org/cc/Reproduction" />
+        <ns5:permits rdf:resource="http://web.resource.org/cc/Distribution" />
+        <ns5:requires rdf:resource="http://web.resource.org/cc/Notice" />
+        <ns5:requires rdf:resource="http://web.resource.org/cc/Attribution" />
+        <ns5:permits rdf:resource="http://web.resource.org/cc/DerivativeWorks" />
+        <ns5:requires rdf:resource="http://web.resource.org/cc/ShareAlike" />
+      </ns5:License>
+    </rdf:RDF>
+  </metadata>
+  <g ns2:groupmode="layer" ns2:label="Layer 1" id="layer1" transform="translate(0,16)">
+    <path ns1:nodetypes="ccccc" ns2:connector-curvature="0" id="rect3057" d="m 32.131959,23.304845 7.172892,-7.172891 21.518673,21.518702 -7.172891,7.172868 z" style="fill:url(#linearGradient3908);fill-opacity:1;stroke:#166e89;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dashoffset:2.04" />
+    <path ns2:connector-curvature="0" id="path3865" d="M 58.681573,38.333467 40.749345,20.401248" style="fill:none;stroke:#47b7d9;stroke-width:2;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" />
+    <path transform="matrix(1.826087,0,0,1.8260868,-62.739135,-73.260863)" d="m 59,44.5 a 11.5,11.5 0 1 1 -23,0 11.5,11.5 0 1 1 23,0 z" ns1:ry="11.5" ns1:rx="11.5" ns1:cy="44.5" ns1:cx="47.5" id="path3055" style="fill:url(#radialGradient3163);fill-opacity:1;stroke:#166e89;stroke-width:1.09523809;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:2.04" ns1:type="arc" />
+    <path transform="matrix(1.6521739,0,0,1.6521739,-54.47826,-65.521736)" d="m 59,44.5 a 11.5,11.5 0 1 1 -23,0 11.5,11.5 0 1 1 23,0 z" ns1:ry="11.5" ns1:rx="11.5" ns1:cy="44.5" ns1:cx="47.5" id="path3055-1" style="fill:none;stroke:#47b7d9;stroke-width:1.21052635;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:2.04" ns1:type="arc" />
+    <rect style="fill:url(#linearGradient4043);fill-opacity:1;stroke:#166e89;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0" id="rect3871" width="30" height="6" x="9" y="5" />
+  </g>
+</svg>

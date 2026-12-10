@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' drawing tables on TechDraw: Bill of Materials, Hole Table, Revision Table (with Add Revision and the
+Revision Symbol) and General Table.
 
-
-
-
-
+Each table is a spreadsheet in the drawing shown on the sheet (TechDraw's spreadsheet view), so its cells can be
+edited; the BOM and the Hole Table fill themselves from the model and are made again with Update Table.
+"""
 
 _FW_SEEN = set()
 
@@ -127,7 +127,7 @@ def make_table(page, rows, at, label, kind, widths=None):
 
 
 def hide_data(sheet):
-    ""
+    """SolidWorks lists only the table under the sheet: its spreadsheet stays out of the tree."""
     try:
         sheet.ViewObject.Visibility = False
         if getattr(sheet.ViewObject, "ShowInTree", False):
@@ -151,7 +151,7 @@ def _span(v, rows):
 
 
 def title_of(table):
-    ""
+    """The title row's text above the header (SolidWorks' revision table: REVISIONS), else ""."""
     return str(getattr(table, "SWTitleRow", "") or "")
 
 
@@ -185,7 +185,7 @@ def fill(sheet, rows, widths=None, title=""):
             sheet.set(_cell(c, r + top), "'" + text if text[:1] in "=+-0123456789" or (text and not text.strip())
                       else text)
     if title:
-
+        # SolidWorks' revision table: REVISIONS in a row of its own across the table, above the header
         ncols = max([len(r) for r in rows] or [1])
         sheet.set("A1", "'" + title if title[:1] in "=+-0123456789" else title)
         try:
@@ -282,7 +282,7 @@ def set_rows(table, rows, widths=None):
         rows = upper_rows(table.Document, rows)
     still = None
     if not getattr(table, "SWAttachedToAnchor", False) and getattr(table, "SWAnchorCorner", ""):
-        try:
+        try:     # SolidWorks' Stationary corner: the table grows and shrinks away from it
             from . import drawtableedit
             still = (table.SWAnchorCorner, drawtableedit.corner_point(table, table.SWAnchorCorner))
         except Exception as _fw_err:
@@ -311,6 +311,7 @@ def set_rows(table, rows, widths=None):
             drawtableedit.attach_to_anchor(table)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: table anchor: %s\n" % error)
+    sync_revision_symbols(table)
 
 
 # --------------------------------------------------------------------------- Bill of Materials
@@ -343,7 +344,7 @@ def _mass(obj):
         shape = obj.Shape
         name, dens = _material(obj)
         if dens is None or dens <= 0:
-            dens = 1e-6
+            dens = 1e-6              # SolidWorks' density for a part with no material: 1000 kg/m^3
         return shape.Volume * dens
     except Exception as _fw_err:
         _fw_log("drawtables.py:257", _fw_err)
@@ -403,8 +404,8 @@ def _bom_description(base, config):
 
 
 def _part_number(doc, config, base):
-    ""
-
+    """SolidWorks' PART NUMBER: the document's name, or what the configuration's Bill of Materials
+    options give (Configuration Name / User Specified)."""
     try:
         from . import configs
         return configs.bom_name(doc, config)
@@ -452,7 +453,7 @@ def _is_toolbox(base):
 
 
 def _filtered(items, filters):
-    ""
+    """SolidWorks 2023's BOM filter: the rows of the kinds hidden left out."""
     filters = set(filters or ())
     if not filters:
         return items
@@ -476,8 +477,8 @@ MISSING_IDENT = {}    # the last bom_rows' kept missing rows: {item identity: it
 
 
 def shown_pn(name):
-    ""
-
+    """The PART NUMBER a BOM row shows for an item: SolidWorks prints the document's name (or the configuration's
+    own part number) on each configuration's row; the configuration is only in the item's identity."""
     return BARE.get(name, name)
 
 
@@ -488,17 +489,230 @@ def _ident(name, config):
     return long
 
 
+# SolidWorks' BOM row right-click > Dissolve: a subassembly's row is replaced by the rows of its components (one level,
+# their quantities counted per instance), and the BOM keeps it so through updates. Off (as shipped): no menu entry.
+BOM_DISSOLVE = False
+DISSOLVED = set()      # while a BOM is made again: the row keys (_row_key) of its dissolved subassemblies
+DISSOLVE_TYPES = ("Top-level only", "Indented")      # the BOM types that show subassembly rows
+
+
+def _is_assembly(obj):
+    o = getattr(obj, "LinkedObject", None) or obj
+    return getattr(o, "TypeId", "") == "Assembly::AssemblyObject"
+
+
+def dissolved(t):
+    """The row keys of the BOM's dissolved subassemblies."""
+    return [k for k in list(getattr(t, "SWBomDissolved", []) or []) if k]
+
+
+def _set_dissolved(t, keys):
+    if "SWBomDissolved" not in t.PropertiesList:
+        t.addProperty("App::PropertyStringList", "SWBomDissolved", "FreeCAD",
+                      "Dissolve: the subassemblies whose components the BOM lists in their place")
+    t.SWBomDissolved = list(keys)
+
+
+def _row_object(key):
+    try:
+        dn, on = key.split("#", 1)
+        return App.getDocument(dn).getObject(on)
+    except Exception:
+        return None
+
+
+def dissolve_key(t, r):
+    """The row key of BOM row r (1 = the first item row) when it is a subassembly that can be dissolved, else None."""
+    if getattr(t, "SWTable", "") != "BOM" or getattr(t, "SWBomType", "") not in DISSOLVE_TYPES:
+        return None
+    keys = list(getattr(t, "SWBomRowKeys", []) or [])
+    if r < 1 or r > len(keys) or not keys[r - 1]:
+        return None
+    return keys[r - 1] if _is_assembly(_row_object(keys[r - 1])) else None
+
+
+def dissolve_row(t, r):
+    """Dissolve on BOM row r: the subassembly's components take its place, now and at every update."""
+    key = dissolve_key(t, r)
+    if key is None:
+        return False
+    _set_dissolved(t, dissolved(t) + [key])
+    update_table(t)
+    return True
+
+
+def restore_dissolved(t):
+    """The BOM's dissolved subassemblies back as rows of their own."""
+    if not dissolved(t):
+        return False
+    _set_dissolved(t, [])
+    update_table(t)
+    return True
+
+
+# SolidWorks' Restructure: in an Indented BOM, drag a component's row onto a subassembly's row (or onto a row of the
+# top level, or the header) and the component moves there in the model, where it is in space, as Reorganize
+# Components moves it (asmreorg: mates among the moved components go with them, mates across the levels are removed).
+# Off (as shipped): dragging a BOM row does nothing new.
+BOM_RESTRUCTURE = False
+
+
+def _comp_key(c):
+    """The BOM row key of the part (or subassembly) a component stands for."""
+    base = getattr(c, "LinkedObject", None) or c
+    if getattr(c, "LinkCopyOnChange", "Disabled") != "Disabled" and getattr(c, "LinkCopyOnChangeSource", None):
+        base = c.LinkCopyOnChangeSource
+    keys = {_row_key(base)}
+    try:
+        from . import asmreorg
+        keys.add(_row_key(asmreorg._part_of(c)[0]))
+    except Exception as _fw_err:
+        _fw_log("drawtables.py:comp_key", _fw_err)
+    return keys
+
+
+def bom_structure(t):
+    """[(row key, depth, parent row key or None)] per item row of an Indented BOM as it shows (hidden rows left out):
+    the model's indented items, matched to the table's rows by key and order."""
+    view = t.Document.getObject(getattr(t, "SWBomView", "") or "")
+    if view is None:
+        return []
+    DISSOLVED.clear()
+    if BOM_DISSOLVE:
+        DISSOLVED.update(dissolved(t))
+    try:
+        items = bom_items(view, "Indented", getattr(t, "SWBomGrouping", CONFIG_GROUPING[0]))
+    finally:
+        DISSOLVED.clear()
+    made, stack = {}, []
+    for it in items:
+        depth, key = it[3], _row_key(it[4])
+        del stack[depth:]
+        made.setdefault(key, []).append((key, depth, stack[-1] if stack else None))
+        while len(stack) < depth:
+            stack.append(None)
+        stack.append(key)
+    out, used = [], {}
+    for key in list(getattr(t, "SWBomRowKeys", []) or []):
+        n = used.get(key, 0)
+        used[key] = n + 1
+        got = made.get(key, [])
+        out.append(got[n] if n < len(got) else (key, None, None))
+    return out
+
+
+def restructure_plan(t, r, to):
+    """What dragging BOM row r onto row to (0: the header, the top level) does: (top assembly, components, target:
+    the top assembly or a subassembly component), None when it moves nothing, or a message when it can't."""
+    if getattr(t, "SWTable", "") != "BOM" or getattr(t, "SWBomType", "") != "Indented":
+        return "Restructure works in an Indented BOM."
+    try:
+        srt = json.loads(getattr(t, "SWBomSort", "") or "{}") or {}
+    except Exception:
+        srt = {}
+    if isinstance(srt, dict) and srt.get("keys"):
+        return "Restructure needs the BOM in assembly order: remove its Sort first."
+    rows = bom_structure(t)
+    if not 1 <= r <= len(rows) or not 0 <= to <= len(rows) or r == to:
+        return None
+    view = t.Document.getObject(getattr(t, "SWBomView", "") or "")
+    srcs = [o for o in DV.source_shapes(view) if o.TypeId == "Assembly::AssemblyObject"] if view else []
+    if not srcs:
+        return "Restructure needs a BOM of an assembly."
+    asm = srcs[0]
+    from . import asmcore as ac
+    key, depth, parent = rows[r - 1]
+    if depth is None or depth > 1:
+        return "Restructure moves components of the top assembly and of its subassemblies."
+    if to == 0:
+        goal = None
+    else:
+        tkey, tdepth, tparent = rows[to - 1]
+        if tdepth == 0 and _is_assembly(_row_object(tkey)):
+            goal = tkey                                  # onto a subassembly: into it
+        elif tdepth in (0, 1):
+            goal = tparent                               # onto a component: beside it
+        else:
+            return "Restructure moves components into the top assembly or one of its subassemblies."
+    if goal == parent:
+        return None
+    subs = [c for c in ac.components(asm) if ac.is_subassembly(c)]
+
+    def holder(k):
+        hits = [c for c in subs if k in _comp_key(c)]
+        if len(hits) != 1:
+            return "The subassembly is used %d times: Restructure needs it once." % len(hits) if hits else \
+                "The subassembly is not in the top assembly."
+        return hits[0]
+    if parent is None:
+        if _is_assembly(_row_object(key)):
+            return "A subassembly can't be moved into another one."
+        comps = [c for c in ac.components(asm) if not ac.is_subassembly(c) and key in _comp_key(c)]
+    else:
+        h = holder(parent)
+        if isinstance(h, str):
+            return h
+        comps = [m for m in ac.sub_components(h) if key in _comp_key(m)]
+    if goal is None:
+        target = asm
+    else:
+        target = holder(goal)
+        if isinstance(target, str):
+            return target
+    if not comps:
+        return None
+    return asm, comps, target
+
+
+def restructure(t, r, to):
+    """Drag BOM row r onto row to: the components move in the model, and the BOM updates. Returns (moved, mates
+    removed), None, or a message."""
+    if not BOM_RESTRUCTURE:
+        return None
+    plan = restructure_plan(t, r, to)
+    if not isinstance(plan, tuple):
+        return plan
+    asm, comps, target = plan
+    from . import asmreorg
+    doc = asm.Document
+    doc.openTransaction("Restructure")
+    try:
+        got = asmreorg.reorganize(asm, comps, target)
+    except Exception as error:
+        doc.abortTransaction()
+        return "Restructure: %s" % error
+    doc.commitTransaction()
+    update_table(t)
+    return got
+
+
+# SolidWorks' $NEVER_EXPAND_IN_BOM (design tables, dtstates050): a subassembly whose configuration says Yes is one
+# BOM item at every BOM type, its components not listed. Off (as shipped): subassemblies expand as before.
+BOM_NEVER_EXPAND = False
+
+
+def never_expand(c):
+    """Whether the subassembly component c is used in a configuration marked never expand in BOM."""
+    base = getattr(c, "LinkedObject", None) or c
+    try:
+        from . import asmconfigure
+        return bool(asmconfigure.never_expand(base.Document, configuration(c)))
+    except Exception as _fw_err:
+        _fw_log("drawtables.py:never expand", _fw_err)
+        return False
+
+
 def bom_items(view, bom_type="Top-level only", grouping=CONFIG_GROUPING[0], filters=None):
-    ""
-
-
-
+    """[name, description, qty, depth, object] of the view's model in BOM order. grouping: SolidWorks' Part
+    Configuration Grouping (each configuration its own item, all of a part's configurations one item, or the
+    configurations of the same name one item). Flattened (SolidWorks 2025): every part and subassembly of
+    every level in one level, each with its total quantity. filters: BOM_FILTERS keys hidden."""
     items = []
     index = {}
     view_doc = [None, False]
 
     def add(obj, depth):
-
+        # SolidWorks: a BOM item is a source document in a configuration, its PART NUMBER the
         # document's name (or the configuration's Bill of Materials part number), never the
         # body's label: two parts whose bodies are both "Body" stay two items
         base = getattr(obj, "LinkedObject", None) or obj
@@ -510,7 +724,7 @@ def bom_items(view, bom_type="Top-level only", grouping=CONFIG_GROUPING[0], filt
         home = getattr(view_doc[0], "Document", None)
         if source is home and view_doc[1]:
             # a body of the drawn document itself (a multibody part, a virtual component): its own item;
-
+            # a single-body part's drawing lists the part by its document name (SolidWorks)
             name = base.Label
             key_doc = (key_doc, base.Name)
         else:
@@ -539,8 +753,15 @@ def bom_items(view, bom_type="Top-level only", grouping=CONFIG_GROUPING[0], filt
                     continue
                 if c.TypeId == "Assembly::AssemblyObject" or getattr(getattr(c, "LinkedObject", None), "TypeId", "") \
                         == "Assembly::AssemblyObject":
+                    if DISSOLVED and bom_type in DISSOLVE_TYPES and \
+                            _row_key(getattr(c, "LinkedObject", None) or c) in DISSOLVED:
+                        walk(getattr(c, "LinkedObject", None) or c, depth)     # Dissolve: its components instead
+                        continue
                     if bom_type == "Top-level only":
                         add(c, depth)
+                        continue
+                    if BOM_NEVER_EXPAND and never_expand(c):     # $NEVER_EXPAND_IN_BOM: one item, not walked
+                        add(c, 0 if bom_type == "Flattened" else depth)
                         continue
                     if bom_type == "Indented":
                         add(c, depth)
@@ -551,9 +772,9 @@ def bom_items(view, bom_type="Top-level only", grouping=CONFIG_GROUPING[0], filt
                     walk(getattr(c, "LinkedObject", None) or c, depth + 1)
                     continue
                 if _suppressed(c):
-                    continue
+                    continue                     # SolidWorks: a suppressed component is not in the BOM
                 if _not_component(c):
-                    continue
+                    continue                     # an assembly-level sketch, plane, axis...: SolidWorks lists components only
                 try:
                     if c.Shape.isNull():
                         continue
@@ -601,7 +822,7 @@ def cut_list_items(part_doc):
         desc = props.get("Description", "")
         item = typed.get(repr(key))
         if item is not None and getattr(item, "Description", ""):
-            desc = item.Description
+            desc = item.Description         # SolidWorks: the item's DESCRIPTION, as typed in Cut List Properties
         if props.get("Length"):
             desc = "%s, LENGTH %g" % (desc, props["Length"])
         LAST_CUT_PROPS["Cut-List-Item%d" % n] = props
@@ -610,7 +831,7 @@ def cut_list_items(part_doc):
 
 
 LAST_CUT_PROPS = {}    # cut list item name -> its cut list properties (as cut_list_items read them last)
-
+# SolidWorks 2025: a weldment BOM can stand in for the cut list: "Calculate quantity using BOM quantity" with a cut
 # list property as the BOM quantity (the total LENGTH of the item's members, say, not how many there are)
 CUT_QTY_PROPS = ("LENGTH", "ANGLE1", "ANGLE2")
 
@@ -644,17 +865,43 @@ def with_cut_lists(items, home=None, qty_prop=""):
     return out
 
 
-
+# SolidWorks' BOM Column type (the pop-up of a column's header letter): what a column shows
 BOM_COLUMN_TYPES = ("Item No.", "Part Number", "Quantity", "Custom Property", "User Defined")
-
+# FW-Material / FW-Mass: the system properties (SolidWorks' SW-Material / SW-Mass, listed under FW- names as the other
 # system properties), the material applied to the part and its mass; the plain names are the user's custom properties
 BOM_PROPERTIES = ("Description", "FW-Material", "FW-Mass", "Material", "Weight", "Mass", "Vendor", "Finish", "Cost",
                   "Revision", "Sheet Metal Gauge", "Sheet Metal Thickness", "Bounding Box Length", "Bounding Box Width")
+# The BOM column property list's system properties (as SOLIDWORKS's SW-File Name, SW-Configuration Name...): each row
+# shows its own component's value (customprops' linked values, its configuration for Configuration Name). Off: not
+# offered, and a column with such a name shows the component's custom property of that name only (as before).
+BOM_SYSTEM_PROPS = False
+BOM_SYSTEM_NAMES = ("File Name", "Configuration Name", "Folder Name", "Title", "Author", "Subject", "Keywords",
+                    "Comments", "Created Date", "Last Saved Date", "Last Saved By", "Volume", "Density",
+                    "Surface Area")
+
+
+def system_property(name):
+    """The linked value name ("File Name") behind a BOM system property ("FW-File Name", "SW-File Name"), else
+    None (also while BOM_SYSTEM_PROPS is off)."""
+    if not BOM_SYSTEM_PROPS:
+        return None
+    low = str(name or "").strip().lower()
+    if low[:3] not in ("fw-", "sw-"):
+        return None
+    return next((n for n in BOM_SYSTEM_NAMES if n.lower() == low[3:].strip()), None)
+
+
+def bom_property_names():
+    """The property names the BOM column picker offers before the models' own."""
+    names = list(BOM_PROPERTIES)
+    if BOM_SYSTEM_PROPS:
+        names += ["FW-" + n for n in BOM_SYSTEM_NAMES if "FW-" + n not in names]
+    return names
 
 
 def qty_title():
-    ""
-
+    """extapps84: the BOM's quantity column header: System Options > Drawings > Override quantity column name in
+    BOM's Name to use when ticked, else SolidWorks' QTY."""
     try:
         from . import optionspages
         if optionspages.stored("Drawings", "Override quantity column name in BOM", False):
@@ -673,7 +920,7 @@ def default_columns(template="bom-standard"):
     cols = [{"type": "Item No.", "title": "ITEM NO."}, {"type": "Part Number", "title": "PART NUMBER"},
             {"type": "Custom Property", "prop": "Description", "title": "DESCRIPTION"}]
     if template == "bom-material":
-
+        # SolidWorks' bom-material column is the SW-Material system property (FW-Material): the applied material
         cols.append({"type": "Custom Property", "prop": "FW-Material", "title": "MATERIAL"})
     elif template == "bom-weight":
         cols.append({"type": "Custom Property", "prop": "Weight", "title": "WEIGHT"})
@@ -705,8 +952,8 @@ def _col_index(cols, kind):
 
 
 def mass_text(kg, obj=None):
-    ""
-
+    """A mass in the document's mass unit, as SolidWorks writes Weight/SW-Mass: grams in MMGS / CGS, kilograms in
+    MKS, pounds in IPS (it was grams always, File handling's File Properties audit)."""
     grams = float(kg) * 1000.0
     try:
         from . import customprops
@@ -718,9 +965,9 @@ def mass_text(kg, obj=None):
 
 
 def property_value(obj, name, config=None):
-    ""
-
-
+    """A BOM Custom Property column's value for a part in a configuration: its configuration's own property
+    (File > Properties > Configuration Specific), else the custom one, else Description, Material, Weight/Mass
+    as FreeWorks knows them, else ""."""
     if obj is None:
         return ""
     low = name.lower()
@@ -736,6 +983,15 @@ def property_value(obj, name, config=None):
             return str(got)
     except Exception as _fw_err:
         _fw_log("drawtables.py:570", _fw_err)
+    what = system_property(name)
+    if what is not None:                    # a system property (the model's own custom one of that name came first)
+        try:
+            from . import customprops
+            got = customprops._linked(obj.Document, what, config, 0)
+            return "" if got is None else str(got)
+        except Exception as _fw_err:
+            _fw_log("drawtables.py:system property", _fw_err)
+            return ""
     if low == "material":
         return _material(obj)[0]
     if low in ("weight", "mass"):
@@ -756,8 +1012,8 @@ SHEET_METAL_PROPERTIES = ("Sheet Metal Gauge", "Sheet Metal Thickness", "Bend Ra
 
 
 def sheet_metal_value(obj, name):
-    ""
-
+    """A sheet metal cut list property of the part (SolidWorks: Sheet Metal Gauge when the part uses a gauge
+    table, Sheet Metal Thickness, Bounding Box Length...), else ""."""
     doc = obj.Document
     low = name.lower()
     if low in ("sheet metal gauge", "gauge"):
@@ -884,7 +1140,7 @@ def bom_rows(view, bom_type="Top-level only", start=1, step=1, template="bom-sta
         LAST_IDENT[name] = item
         name = shown_pn(name)
         row = [item, name, desc]
-
+        # SW: the template's MATERIAL / WEIGHT columns are Custom Property columns (Material, Weight): the part's
         # own property wins (a configuration's, then the Custom one, linked values evaluated), else the
         # applied material / the mass
         cfg = it[5] if obj is not None and len(it) > 5 else None
@@ -954,8 +1210,8 @@ def bom_widths(template):
 
 
 def anchor(page, kind):
-    ""
-
+    """SolidWorks' table anchor points on the sheet format: the BOM over the title block on the right, the
+    hole table in the top left, the revision table in the top right."""
     w, h = D.sheet_size(page)
     return {"BOM": (w - 75, 72), "Hole": (75, h - 25), "Revision": (w - 70, h - 20),
             "General": (w / 2, h - 20), "Bend": (75, h - 25), "Punch": (75, h - 25), "Weld": (w - 80, 120), "CutList": (w - 80, h - 30),
@@ -997,8 +1253,8 @@ def model_configurations(view):
 
 
 def config_quantities(view, bom_type, grouping, names):
-    ""
-
+    """{configuration: {part number: quantity}} of the view's model: each configuration shown in turn (as
+    SolidWorks counts a BOM's Configurations), the active one shown again after."""
     t, have, active = model_configurations(view)
     out = {}
     if t is None:
@@ -1157,9 +1413,9 @@ def _property_documents(view):
 
 
 def _property_signature(view):
-    ""
-
-
+    """What the BOM's columns read from the parts besides their shape: the file and configuration properties
+    (kept in each document's Meta), its name and Label2. SolidWorks' BOM follows an edited property; the
+    shape signature alone left the old Description in the table."""
     out = []
     for d in _property_documents(view):
         try:
@@ -1215,9 +1471,9 @@ def cut_list_part(t):
 
 
 def refresh_cut_list(t):
-    ""
-
-
+    """A weldment cut list made again when its rows are not the part's rows any more (SolidWorks updates cut
+    lists with the model; PC 11-11: members edited to 280, the table kept 220 as the bodies' sizes, faces and
+    names did not change the signature). True when it changed."""
     part = cut_list_part(t)
     if part is None:
         return False
@@ -1279,14 +1535,14 @@ def dress_cut_rows(t, rows, part=None):
             r = (list(r) + ["-"] * n)[:n]
             r[1] = "0"
             if getattr(t, "SWStrikeout", True):
-                r[2] = "".join(ch + "\u0336" for ch in r[2])
+                r[2] = "".join(ch + "\u0336" for ch in r[2])      # struck through, as SolidWorks shows them
             rows.append(r)
     return rows
 
 
 def auto_update_tables(doc):
-    ""
-
+    """SolidWorks keeps BOMs, hole, bend and punch tables up to date with the model: a table whose model changed
+    since it was made (or last seen) is made again. Returns the tables updated."""
     done = []
     try:
         if DV.relink_weldment_views(doc):   # a frame edit made the member bodies again: the views follow
@@ -1294,7 +1550,7 @@ def auto_update_tables(doc):
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: weldment views: %s\n" % error)
     try:
-        refresh_bend_notes(doc)
+        refresh_bend_notes(doc)             # bend notes stay on their bend lines, as SolidWorks
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: bend notes update: %s\n" % error)
     try:
@@ -1353,8 +1609,8 @@ def auto_update_tables(doc):
 
 
 def _keep_table_signature(t, sig):
-    ""
-
+    """A bend table keeps its model signature in the file, so a part edited while the drawing was closed still
+    updates it when the drawing opens (SolidWorks)."""
     if getattr(t, "SWTable", "") != "Bend":
         return
     try:
@@ -1366,7 +1622,77 @@ def _keep_table_signature(t, sig):
         _fw_log("drawtables.py:1120", _fw_err)
 
 
+# A table split horizontally stays one table, as SOLIDWORKS: Update Table makes the rows again across the pieces
+# (each piece keeps its row count, the last piece takes what is over), instead of putting every row back in the
+# first piece while the split-off pieces keep their old rows. Off: a split-off piece is a table of its own.
+SPLIT_TABLES_FOLLOW = False
+
+
+def split_pieces(t):
+    """The pieces split off t horizontally, in order (live ones only)."""
+    doc = t.Document
+    out = []
+    for n in list(getattr(t, "SWSplitPieces", []) or []):
+        p = doc.getObject(n)
+        if p is not None and getattr(p, "SWSplitOf", "") == t.Name:
+            out.append(p)
+    return out
+
+
+def flow_rows(rows, counts):
+    """rows (header first) shared out over pieces holding counts body rows each; the last takes the rest.
+    Returns one row list (header first) per piece."""
+    head, body = rows[:1], rows[1:]
+    out, i = [], 0
+    for k, n in enumerate(counts):
+        take = body[i:] if k == len(counts) - 1 else body[i:i + max(0, n)]
+        out.append(head + take)
+        i += len(take)
+    return out
+
+
+def _gather_split(t, pieces):
+    """The pieces' rows back in t (before an update reads t's rows)."""
+    from . import drawtableedit as TE
+    rs = rows_of(t)
+    for p in pieces:
+        rs += [(r + [""] * len(rs[0]))[:len(rs[0])] for r in rows_of(p)[1:]]
+    TE.write(t, rs, None, None, [m for m in TE.merges(t) if int(m.split(",")[0]) == 0 and int(m.split(",")[2]) == 0])
+
+
+def _flow_split(t, pieces, counts):
+    from . import drawtableedit as TE
+    parts = flow_rows(rows_of(t), counts)
+    for p, rs in zip([t] + pieces, parts):
+        TE.write(p, rs, None, None, [m for m in TE.merges(p) if int(m.split(",")[2]) < len(rs)])
+        if "SWSplitBody" in p.PropertiesList and p is not pieces[-1]:
+            p.SWSplitBody = len(rs) - 1
+
+
 def update_table(t):
+    """Update Table, with a horizontally split table's pieces made again too (SPLIT_TABLES_FOLLOW)."""
+    if SPLIT_TABLES_FOLLOW and getattr(t, "SWSplitOf", ""):
+        root = t.Document.getObject(t.SWSplitOf)
+        if root is not None and t in split_pieces(root):
+            return update_table(root)           # a piece: the whole table is made again
+    pieces = split_pieces(t) if SPLIT_TABLES_FOLLOW else []
+    if not pieces:
+        return _update_table(t)
+    counts = [int(getattr(o, "SWSplitBody", 0) or 0) for o in [t] + pieces]
+    try:
+        _gather_split(t, pieces)
+    except Exception as _fw_err:
+        _fw_log("drawtables.py:split gather", _fw_err)
+        return _update_table(t)
+    out = _update_table(t)
+    try:
+        _flow_split(t, pieces, counts)
+    except Exception as _fw_err:
+        _fw_log("drawtables.py:split flow", _fw_err)
+    return out
+
+
+def _update_table(t):
     """Update Table: a BOM or Hole Table made again from the model."""
     doc = t.Document
     kind = getattr(t, "SWTable", "")
@@ -1399,15 +1725,21 @@ def update_table(t):
                 ws = drawtableedit.widths(t)
             else:
                 ws = bom_widths(template)
-            rows = bom_rows(view, t.SWBomType, t.SWBomStart, t.SWBomStep, template,
-                            getattr(t, "SWBomNumbering", "Detailed"), keep,
-                            old if getattr(t, "SWBomKeepMissing", False) else False,
-                            getattr(t, "SWBomCutList", False), getattr(t, "SWBomFollowOrder", True),
-                            getattr(t, "SWBomGrouping", CONFIG_GROUPING[0]),
-                            getattr(t, "SWBomStrikeout", False), cols, user,
-                            list(getattr(t, "SWBomFilter", []) or []),
-                            getattr(t, "SWBomCutQty", "") if getattr(t, "SWBomCutList", False) else "",
-                            old_ident=bom_ident(t))
+            DISSOLVED.clear()
+            if BOM_DISSOLVE:
+                DISSOLVED.update(dissolved(t))
+            try:
+                rows = bom_rows(view, t.SWBomType, t.SWBomStart, t.SWBomStep, template,
+                                getattr(t, "SWBomNumbering", "Detailed"), keep,
+                                old if getattr(t, "SWBomKeepMissing", False) else False,
+                                getattr(t, "SWBomCutList", False), getattr(t, "SWBomFollowOrder", True),
+                                getattr(t, "SWBomGrouping", CONFIG_GROUPING[0]),
+                                getattr(t, "SWBomStrikeout", False), cols, user,
+                                list(getattr(t, "SWBomFilter", []) or []),
+                                getattr(t, "SWBomCutQty", "") if getattr(t, "SWBomCutList", False) else "",
+                                old_ident=bom_ident(t))
+            finally:
+                DISSOLVED.clear()
             ident = dict(MISSING_IDENT)
             ident.update(LAST_IDENT)
             cfg = list(getattr(t, "SWBomConfigurations", []) or [])
@@ -1427,6 +1759,17 @@ def update_table(t):
         view = doc.getObject(t.SWHoleView)
         if view is not None:
             write_hole_rows(t, all_hole_rows(view, hole_origin(t, view), more_sets(t), **hole_options(t))[0])
+            if HOLE_ORIGIN_DRAG:
+                try:
+                    watch_hole_origins()
+                    follow_origin_indicator(t, view)
+                except Exception as _fw_err:
+                    _fw_log("drawtables.py:hole origin follows", _fw_err)
+            if HOLE_TAGS_FOLLOW:
+                try:
+                    sync_hole_tags(t, view)
+                except Exception as _fw_err:
+                    _fw_log("drawtables.py:hole tags follow", _fw_err)
     elif kind == "Bend":
         view = doc.getObject(t.SWTableView)
         if view is not None and not _drawn(view):
@@ -1513,7 +1856,7 @@ def _border_group(panel):
     grid.addWidget(panel.box_border, 0, 1)
     grid.addWidget(QtWidgets.QLabel("Grid border:", box), 1, 0)
     grid.addWidget(panel.grid_border, 1, 1)
-
+    # SolidWorks' Border group: [ ] Use document settings over the two thickness combos; ticked, the combos
     # take the drawing's Document Properties > Tables values, and picking another thickness unticks it
     panel.border_doc = QtWidgets.QCheckBox("Use document settings", box)
     panel.border_doc.setObjectName("SWTableBorderDoc")
@@ -1600,8 +1943,8 @@ def set_attached(t, on):
 
 
 def is_assembly_view(view):
-    ""
-
+    """True when the view shows an assembly (SolidWorks: a part's BOM is Parts only; Top-level only and Indented
+    do not apply to a part)."""
     try:
         for o in DV.source_shapes(view):
             for x in (o, getattr(o, "LinkedObject", None)):
@@ -1617,18 +1960,18 @@ class BomPanel(D._Panel):
     TITLE = "Bill of Materials"
     LAYER = True
     GROUP_ORDER = ("Table Template", "Table Position", "BOM Type", "Configurations", "Part Configuration Grouping",
-                   "Keep Missing Item/Row", "Filter", "Item Numbers", "Border", "Layer")
+                   "Keep Missing Item/Row", "Filter", "Item Numbers", "Border", "Layer")     # SolidWorks' order
     PIXMAP = "TechDraw_SpreadsheetView"
 
     def grouping_text(self):
-        ""
+        """The Part Configuration Grouping picked (its full SolidWorks text)."""
         return next((CONFIG_GROUPING[n] for n, b in enumerate(self.grouping) if b.isChecked()), CONFIG_GROUPING[0])
 
     def build(self):
         self.say("Click a view to make its Bill of Materials (then click where the table goes, unless it is "
                  "attached to the anchor point).")
         _template_group(self, BOM_TEMPLATES, "bom-standard")
-        _position_group(self, False)
+        _position_group(self, False)        # SolidWorks 2024 (live reads 11-19, 11-20): Attach to anchor point off
         box, lay = D._group("BOM Type", self.form)
         self.bom_type = QtWidgets.QButtonGroup(box)
         for n, k in enumerate(BOM_TYPES):
@@ -1639,10 +1982,10 @@ class BomPanel(D._Panel):
             b.setChecked(n == 0)
         self.numbering = QtWidgets.QComboBox(box)
         self.numbering.setObjectName("SWBomNumbering")
-        self.numbering.addItems(["No numbering", "Detailed numbering", "Flat numbering"])
+        self.numbering.addItems(["No numbering", "Detailed numbering", "Flat numbering"])    # SolidWorks' list
         self.cut_list = QtWidgets.QCheckBox("Detailed cut list", box)
         self.cut_list.setObjectName("SWBomDetailedCutList")
-
+        # SolidWorks 2025: the weldment BOM in place of the cut list, its quantity from a cut list property
         self.cut_qty = QtWidgets.QCheckBox("Calculate quantity using BOM quantity", box)
         self.cut_qty.setObjectName("SWBomCutQty")
         self.cut_qty_prop = QtWidgets.QComboBox(box)
@@ -1671,7 +2014,7 @@ class BomPanel(D._Panel):
         lay.addWidget(self.cut_qty)
         lay.addWidget(self.cut_qty_prop)
         self.lay.addWidget(box)
-        box, lay = D._group("Filter", self.form)
+        box, lay = D._group("Filter", self.form)         # SolidWorks 2023: BOM filters
         self.filters = {}
         for key, text in BOM_FILTERS:
             c = QtWidgets.QCheckBox(text, box)
@@ -1702,7 +2045,7 @@ class BomPanel(D._Panel):
         box, lay = D._group("Part Configuration Grouping", self.form)
         self.grouping = []
         for n, k in enumerate(CONFIG_GROUPING):
-
+            # a radio and its label wrapped as SolidWorks wraps it: the one-line labels made the pane 425 px wide
             row = QtWidgets.QHBoxLayout()
             b = QtWidgets.QRadioButton("", box)
             b.setObjectName("SWBomGrouping%d" % n)
@@ -1747,7 +2090,7 @@ class BomPanel(D._Panel):
         self.view = None
         self.table = None
         if type(self) is BomPanel:
-            pre = D.preselected_view(self.page)
+            pre = D.preselected_view(self.page)          # SolidWorks uses a view picked beforehand
             if pre is not None:
                 self.view = pre
                 self.fit_types()
@@ -1760,7 +2103,7 @@ class BomPanel(D._Panel):
                         pre.Label, "check the configurations, then " if several else ""))
 
     def fit_types(self):
-        ""
+        """A part's view: Parts only, the assembly types hidden (SolidWorks greys them); an assembly: all shown."""
         part = self.view is not None and not is_assembly_view(self.view)
         for b in self.bom_type.buttons():
             DL.row(b, not part or b.text() == "Parts only")
@@ -1768,7 +2111,7 @@ class BomPanel(D._Panel):
                 b.setChecked(True)
 
     def fill_configs(self):
-        ""
+        """SolidWorks' Configurations group: the model's configurations, the active one checked."""
         self.configs.clear()
         _t, names, active = model_configurations(self.view)
         for n in names:
@@ -1795,8 +2138,8 @@ class BomPanel(D._Panel):
         return out if self.configs.count() > 1 else []
 
     def finish(self):
-        ""
-
+        """OK with the view picked but no place clicked: the table goes to the sheet format's BOM anchor
+        attached to it, as SolidWorks places it, so it is never lost."""
         if self.table is None and self.view is not None:
             self.make(anchor(self.page, "BOM"), close=False)
             attach(self.table)
@@ -1842,7 +2185,7 @@ class BomPanel(D._Panel):
         self._place_top_left(p)
         return True
 
-
+    # SolidWorks: a table placed by a click hangs from the pointer by its top left corner (it never straddles the
     # pointer), and its outline follows the pointer until that click
     def _place_top_left(self, p):
         try:
@@ -1885,8 +2228,8 @@ class BomPanel(D._Panel):
 
 
 class BomEditPanel(BomPanel):
-    ""
-
+    """SolidWorks: picking a Bill of Materials shows its PropertyManager; a change of BOM type, template,
+    item numbers, grouping, configurations or border is made on that table (Update Table) at OK."""
 
     def __init__(self, page, table):
         self.edit_table = table
@@ -1901,8 +2244,8 @@ class BomEditPanel(BomPanel):
         self.say("Change the table's settings, then OK.")
 
     def corner_row(self, t):
-        ""
-
+        """SolidWorks' existing-table Table Position: Stationary corner (the corner that stays put when the table
+        grows), four buttons."""
         from . import drawtableedit as TE
         box = self.attach.parentWidget()
         lay = box.layout()
@@ -2010,7 +2353,7 @@ def apply_bom_settings(t, settings):
     try:
         if settings.get("SWBomTemplate", getattr(t, "SWBomTemplate", "")) != getattr(t, "SWBomTemplate", "") \
                 and getattr(t, "SWBomColumns", ""):
-            t.SWBomColumns = ""
+            t.SWBomColumns = ""              # SolidWorks: a new template brings its own columns
         corner = settings.get("SWAnchorCorner", "")
         if corner:
             from . import drawtableedit
@@ -2032,7 +2375,7 @@ def apply_bom_settings(t, settings):
 
 
 def edit_bom(t):
-    ""
+    """Open the Bill of Materials PM on an existing BOM (SolidWorks: picking the table)."""
     page = None
     try:
         from . import drawtableedit
@@ -2049,7 +2392,7 @@ def edit_bom(t):
 HOLE_WIDTHS = (50, 80, 80, 140)
 
 
-
+# SolidWorks' Show ANSI inch letter and number drill sizes: the drill whose size a hole is (inches)
 LETTER_DRILLS = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", (
     .234, .238, .242, .246, .250, .257, .261, .266, .272, .277, .281, .290, .295, .302, .316, .323, .332, .339,
     .348, .358, .368, .377, .386, .397, .404, .413)))
@@ -2073,11 +2416,11 @@ def ansi_drill(diameter_mm, tol=0.0006):
 
 def hole_rows(view, origin, control="Alpha", start="A", combine_sizes=False, combine_tags=False, picked=None,
               ansi=False, header=True):
-    ""
-
-
-
-
+    """TAG, X LOC, Y LOC, SIZE of the view's holes, measured from origin (view geometry). control "Alpha":
+    A1, A2, ... B1 by size (start: the first letter); "Numerical": 1, 2, 3 ... (start: the first number).
+    combine_sizes: SolidWorks' Combine same sizes, the size written once per size (with a QTY column).
+    combine_tags: Combine same tags, the holes of a size share one tag (A, B... or 1, 2...), its cell merged
+    over their rows (see tag_merges)."""
     holes = []
     every = [(c, r) for _i, c, r in DA.circles(view)]
     for i, c, r in DA.circles(view):
@@ -2086,7 +2429,7 @@ def hole_rows(view, origin, control="Alpha", start="A", combine_sizes=False, com
         if DA.part_of_hole(view, c, r, every):
             continue                       # a counterbore's rim: the hole is listed once, by its drill
         if picked and not any((V(c.x, c.y, 0) - V(q.x, q.y, 0)).Length < 1e-3 for q in picked):
-            continue
+            continue                       # SolidWorks' Holes box: only the picked holes
         holes.append((i, c, r))
     sizes = sorted({round(2 * r, 6) for _, _, r in holes})
     rows = [["TAG", "X LOC", "Y LOC", "SIZE"] + (["QTY"] if combine_sizes else [])]
@@ -2101,7 +2444,7 @@ def hole_rows(view, origin, control="Alpha", start="A", combine_sizes=False, com
         letter = "A"
     count = n0
     doc = getattr(view, "Document", None)
-
+    # SolidWorks writes locations and sizes at the document's dimension precision ("15.00", "⌀6.00 THRU" at the
     # default .12; drawings-land279); an explicit Tables > Hole precision wins
     digits = radius_digits(doc) if doc is not None else 2
     from . import optionspages as OP
@@ -2247,7 +2590,7 @@ def _origin_model_point(view, origin, tol=0.05):
 
 
 def keep_origin(t, view, origin):
-    ""
+    """The Hole Table origin follows its model vertex when the model changes, as in SolidWorks."""
     p = _origin_model_point(view, V(origin))
     if p is None:
         return
@@ -2298,7 +2641,9 @@ def make_hole_table(page, view, origin, at, control="Alpha", start="A", combine_
         write_hole_rows(t, rows)
     if _row(page.Document, "Hole", "Origin indicator", "Per Standard", "hole_origin") != "None":
         origin_indicator(page, view, origin, t)
-
+        if HOLE_ORIGIN_DRAG:
+            watch_hole_origins()
+    # the tags beside the holes, as SolidWorks puts them
     x0, y0 = D.view_position(view)
     k = DV.view_scale(view)
     n_first = len(hole_rows(view, origin, control=control, start=start, combine_sizes=combine_sizes,
@@ -2320,6 +2665,8 @@ def make_hole_table(page, view, origin, at, control="Alpha", start="A", combine_
                           'text-anchor="middle">%s</text>' % tag, 3, at2, "Hole Tag %s" % tag, "HoleTag")
         s.addProperty("App::PropertyString", "SWHoleTag", "FreeCAD", "Hole Table tag")
         s.SWHoleTag = tag
+        if HOLE_TAGS_FOLLOW:
+            link_hole_tag(s, t, hv, c, r)
         if centres:
             try:
                 DA.center_mark(hv, c, r)
@@ -2327,6 +2674,152 @@ def make_hole_table(page, view, origin, at, control="Alpha", start="A", combine_
                 _fw_log("drawtables.py:1880", _fw_err)
     page.Document.recompute()
     return t
+
+
+# --------------------------------------------------------------------------- hole tags follow the table
+# SolidWorks keeps a Hole Table's tags tied to their holes: when the model changes and the table updates, a hole that
+# moved takes its tag along (a tag the user dragged keeps its offset), a new hole gets a tag, a hole that is gone takes
+# its tag away, and a tag whose letter changed is written again. Each tag keeps its table (SWTagOf) and its hole
+# (SWTagHole: view name, centre x, y in view geometry, radius). Off: tags stay as they were placed.
+HOLE_TAGS_FOLLOW = False
+
+
+def hole_tag_at(view, c, r):
+    """Where a hole's tag goes on the sheet, as make_hole_table puts it: up and right of the hole."""
+    x0, y0 = D.view_position(view)
+    k = DV.view_scale(view)
+    return x0 + (c.x + r * 0.8) * k + 3, y0 + (c.y + r * 0.8) * k + 2
+
+
+def hole_tag_svg(tag):
+    return '<text x="0" y="1.2" font-family="osifont, Arial" font-size="3.5" text-anchor="middle">%s</text>' % tag
+
+
+def retag_svg(svg, tag):
+    """The tag's drawing with its text changed (its font and look kept); a drawing with no text: drawn new."""
+    esc = str(tag).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    out, n = re.subn(r">[^<]*</text>", lambda m: ">%s</text>" % esc, svg or "", count=1)
+    return out if n else DA.symbol_svg(hole_tag_svg(esc), 3)
+
+
+def link_hole_tag(s, t, view, c, r):
+    """The tag s belongs to table t and to the hole (c, r) of view."""
+    for name, kind, doc in (("SWTagOf", "App::PropertyString", "the table this tag belongs to"),
+                            ("SWTagHole", "App::PropertyString", "the hole: view|x|y|r (view geometry)")):
+        if name not in s.PropertiesList:
+            s.addProperty(kind, name, "FreeCAD", doc)
+    s.SWTagOf = t.Name
+    s.SWTagHole = "%s|%r|%r|%r" % (view.Name, float(c.x), float(c.y), float(r))
+    return s
+
+
+def _tag_hole(s):
+    try:
+        name, x, y, r = str(getattr(s, "SWTagHole", "") or "").split("|")
+        return name, float(x), float(y), float(r)
+    except Exception:
+        return None
+
+
+def hole_tag_places(t, view):
+    """[(view, tag, centre, radius)] of every hole in the table now, over its view and Next View's views."""
+    opts = hole_options(t)
+    origin = hole_origin(t, view)
+    rows, tags = hole_rows(view, origin, **opts)
+    out = [(view, tg, c, r) for tg, c, r in tags]
+    doc = view.Document
+    for name, org, picked in more_sets(t):
+        v = doc.getObject(name)
+        if v is None:
+            continue
+        o2 = dict(opts, picked=picked or None, start=_next_start(tags, opts.get("control", "Alpha")), header=False)
+        r2, t2 = hole_rows(v, org, **o2)
+        tags += t2
+        out += [(v, tg, c, r) for tg, c, r in t2]
+    return out
+
+
+def table_hole_tags(t, page=None):
+    """The tags of table t. Tags made before they knew their table are claimed when the sheet has this one Hole
+    Table only (else they cannot be told apart and are left alone)."""
+    doc = t.Document
+    tags = [o for o in doc.Objects if getattr(o, "SWAnnotation", "") == "HoleTag"]
+    mine = [o for o in tags if getattr(o, "SWTagOf", "") == t.Name]
+    if page is None:
+        page = next((o for o in t.InList if getattr(o, "TypeId", "") == "TechDraw::DrawPage"), None)
+    loose = [o for o in tags if not getattr(o, "SWTagOf", "") and page is not None and page in o.InList]
+    if loose:
+        others = [o for o in getattr(page, "Views", []) or []
+                  if getattr(o, "SWTable", "") == "Hole" and o is not t]
+        if not others:
+            mine += loose
+    return mine
+
+
+def match_hole_tags(olds, places, tol=1e-3):
+    """Which old tag goes with which hole now: [(old or None, place)], and the old tags left over.
+    olds: [(tag object, (view name, x, y, r) or None, text)]; places: [(view, tag, centre, radius)].
+    First the same hole (same view, centre and size); then holes that moved, nearest pairs first (same view and
+    size); then, for tags that never knew their hole, the hole that has their text."""
+    pairs = [None] * len(places)
+    used = set()
+    cands = []
+    for i, (v, tg, c, r) in enumerate(places):
+        for j, (o, h, text) in enumerate(olds):
+            if h and h[0] == v.Name and abs(h[3] - r) < 1e-6:
+                cands.append((math.hypot(h[1] - c.x, h[2] - c.y), i, j))
+    cands.sort(key=lambda k: k[0])
+    for d, i, j in cands:                       # exact ones sort first (d < tol), then the nearest moves
+        if pairs[i] is None and j not in used:
+            pairs[i] = j
+            used.add(j)
+    for i, (v, tg, c, r) in enumerate(places):
+        if pairs[i] is not None:
+            continue
+        for j, (o, h, text) in enumerate(olds):
+            if j not in used and h is None and text == tg:
+                pairs[i] = j
+                used.add(j)
+                break
+    out = [(olds[pairs[i]][0] if pairs[i] is not None else None, places[i]) for i in range(len(places))]
+    return out, [o for j, (o, h, x) in enumerate(olds) if j not in used]
+
+
+def sync_hole_tags(t, view):
+    """The table's tags made to follow its holes (see HOLE_TAGS_FOLLOW). Returns (moved, made, removed, renamed)."""
+    doc = t.Document
+    page = next((o for o in t.InList if getattr(o, "TypeId", "") == "TechDraw::DrawPage"), None)
+    if page is None:
+        return 0, 0, 0, 0
+    places = hole_tag_places(t, view)
+    olds = [(o, _tag_hole(o), str(getattr(o, "SWHoleTag", "") or "")) for o in table_hole_tags(t, page)]
+    pairs, gone = match_hole_tags(olds, places)
+    moved = made = renamed = 0
+    for o, (v, tg, c, r) in pairs:
+        if o is None:
+            s = DA.svg_symbol(page, "HoleTag", hole_tag_svg(tg), 3, hole_tag_at(v, c, r), "Hole Tag %s" % tg,
+                              "HoleTag")
+            s.addProperty("App::PropertyString", "SWHoleTag", "FreeCAD", "Hole Table tag")
+            s.SWHoleTag = tg
+            link_hole_tag(s, t, v, c, r)
+            made += 1
+            continue
+        h = _tag_hole(o)
+        if h is not None and (h[0] != v.Name or math.hypot(h[1] - c.x, h[2] - c.y) > 1e-9):
+            old_view = doc.getObject(h[0]) or v
+            ox, oy = hole_tag_at(old_view, V(h[1], h[2], 0), h[3])
+            nx, ny = hole_tag_at(v, c, r)
+            o.X, o.Y = float(o.X) + nx - ox, float(o.Y) + ny - oy      # a dragged tag keeps its offset
+            moved += 1
+        if str(getattr(o, "SWHoleTag", "") or "") != tg:
+            o.Symbol = retag_svg(str(getattr(o, "Symbol", "") or ""), tg)
+            o.SWHoleTag = tg
+            o.Label = "Hole Tag %s" % tg
+            renamed += 1
+        link_hole_tag(o, t, v, c, r)
+    for o in gone:
+        doc.removeObject(o.Name)
+    return moved, made, len(gone), renamed
 
 
 def origin_indicator(page, view, origin, table=None):
@@ -2346,11 +2839,139 @@ def origin_indicator(page, view, origin, table=None):
     return s
 
 
+# The Hole Table's origin indicator can be dragged to another vertex of its view, as in SolidWorks: it snaps there and
+# the X LOC / Y LOC columns are measured from it again. Dropped away from any vertex, it goes back. It also follows
+# its vertex when the model changes. Off (as shipped): the indicator is only a mark, as before.
+HOLE_ORIGIN_DRAG = False
+
+ORIGIN_SNAP = 5.0           # sheet mm: how near a vertex the dropped indicator must be
+
+_PLACING = set()            # indicators being placed by this code (their X / Y changes are not drags)
+
+
+def _mm(v):
+    return float(getattr(v, "Value", v))
+
+
+def origin_indicators(t):
+    """The origin indicators that mark Hole Table t."""
+    return [o for o in t.Document.Objects if getattr(o, "SWHoleOriginOf", None) == t.Name]
+
+
+def _sheet_at(view, g):
+    x0, y0 = D.view_position(view)
+    k = DV.view_scale(view)
+    return x0 + g.x * k, y0 + g.y * k
+
+
+def snap_origin(view, at, snap=ORIGIN_SNAP):
+    """The vertex of view (view geometry) nearest sheet point at, within snap mm on the sheet, else None."""
+    gx, gy = DV.to_geometry(view, at)[:2]
+    k = DV.view_scale(view)
+    best = None
+    for _i, p in DA.vertices(view):
+        d = math.hypot(p.x - gx, p.y - gy) * k
+        if d <= snap and (best is None or d < best[0]):
+            best = (d, p)
+    return V(best[1].x, best[1].y, 0) if best else None
+
+
+def _put(s, at):
+    _PLACING.add(s.Name)
+    try:
+        if abs(_mm(s.X) - at[0]) > 1e-9:
+            s.X = at[0]
+        if abs(_mm(s.Y) - at[1]) > 1e-9:
+            s.Y = at[1]
+    finally:
+        _PLACING.discard(s.Name)
+
+
+def follow_origin_indicator(t, view):
+    """The table's origin indicators go to its origin as it is now (it follows its model vertex)."""
+    at = _sheet_at(view, hole_origin(t, view))
+    for s in origin_indicators(t):
+        _put(s, at)
+
+
+def origin_moved(s):
+    """The origin indicator s was dragged: on a vertex, the table is measured from that vertex (one undo step);
+    elsewhere it goes back to the origin. The new origin (view geometry), else None."""
+    doc = s.Document
+    t = doc.getObject(getattr(s, "SWHoleOriginOf", "") or "")
+    view = doc.getObject(getattr(t, "SWHoleView", "") or "") if t is not None else None
+    if view is None:
+        return None
+    at = (_mm(s.X), _mm(s.Y))
+    cur = hole_origin(t, view)
+    home = _sheet_at(view, cur)
+    if math.hypot(at[0] - home[0], at[1] - home[1]) < 1e-6:
+        return None
+    p = snap_origin(view, at)
+    if p is None or math.hypot(p.x - cur.x, p.y - cur.y) < 1e-9:
+        _put(s, home)
+        return None
+    doc.openTransaction("Hole Table Origin")
+    try:
+        t.SWHoleOrigin = p
+        if _origin_model_point(view, V(p)) is None and "SWHoleOriginModel" in t.PropertiesList:
+            t.removeProperty("SWHoleOriginModel")        # no model vertex there: the sheet point is the origin
+        keep_origin(t, view, p)
+        _put(s, _sheet_at(view, p))
+        update_table(t)
+    finally:
+        doc.commitTransaction()
+    doc.recompute()
+    return p
+
+
+class _OriginObserver:
+    """Origin indicators dragged on the sheet (handled after the drag, outside the recompute that reported it)."""
+
+    def __init__(self):
+        self.pending = set()
+        self.scheduled = False
+
+    def slotChangedObject(self, obj, prop):
+        if not HOLE_ORIGIN_DRAG or prop not in ("X", "Y"):
+            return
+        try:
+            if not getattr(obj, "SWHoleOriginOf", "") or obj.Name in _PLACING or \
+                    getattr(obj.Document, "Restoring", False):
+                return
+            self.pending.add((obj.Document.Name, obj.Name))
+        except Exception:
+            return
+        if not self.scheduled:
+            self.scheduled = True
+            QtCore.QTimer.singleShot(0, self.flush)
+
+    def flush(self):
+        pending, self.pending, self.scheduled = self.pending, set(), False
+        for dname, name in pending:
+            try:
+                s = App.getDocument(dname).getObject(name)
+                if s is not None:
+                    origin_moved(s)
+            except Exception as _fw_err:
+                _fw_log("drawtables.py:_OriginObserver", _fw_err)
+
+
+_ORIGIN_OBS = []
+
+
+def watch_hole_origins():
+    """Start following dragged origin indicators (once; only while HOLE_ORIGIN_DRAG is on)."""
+    if HOLE_ORIGIN_DRAG and not _ORIGIN_OBS:
+        _ORIGIN_OBS.append(_OriginObserver())
+        App.addDocumentObserver(_ORIGIN_OBS[0])
+
+
 class HoleTablePanel(D._Panel):
     TITLE = "Hole Table"
     LAYER = True
     GROUP_ORDER = ("Table Template", "Table Position", "Tag Type", "Holes", "Scheme", "Border",
-                   "Layer")
+                   "Layer")      # SolidWorks' order
     PIXMAP = "TechDraw_SpreadsheetView"
     KIND = "Hole"
 
@@ -2360,7 +2981,7 @@ class HoleTablePanel(D._Panel):
         _template_group(self, ("standard hole table--letters", "standard hole table--numbers"),
                         "standard hole table--letters")
         _position_group(self, False)
-        box, lay = D._group("Tag Type", self.form)
+        box, lay = D._group("Tag Type", self.form)          # SolidWorks 2024's name for the hole tags' group
         self.alpha = QtWidgets.QRadioButton("A, B, C...", box)
         self.alpha.setObjectName("SWHoleAlpha")
         self.numeric = QtWidgets.QRadioButton("1, 2, 3...", box)
@@ -2387,7 +3008,7 @@ class HoleTablePanel(D._Panel):
         self.centres.setObjectName("SWHoleCentres")
         self.combine_tags = QtWidgets.QCheckBox("Combine same tags", box)
         self.combine_tags.setObjectName("SWHoleCombineTags")
-        self.combine_tags.setChecked(_row(self.doc, "Hole", "Combine same tags", False))
+        self.combine_tags.setChecked(_row(self.doc, "Hole", "Combine same tags", False))   # SolidWorks: A1, B1, B2
         self.ansi = QtWidgets.QCheckBox("Show ANSI inch letter and\nnumber drill sizes", box)     # two lines: fits 300 px
         self.ansi.setObjectName("SWHoleAnsi")
         lay.addWidget(self.ansi)
@@ -2395,7 +3016,7 @@ class HoleTablePanel(D._Panel):
         lay.addWidget(self.combine_sizes)
         lay.addWidget(self.centres)
         self.lay.addWidget(box)
-
+        # SolidWorks' Holes box: the hole edges (or faces: all their holes) picked, Next View for another view's
         box, lay = D._group("Holes", self.form)
         self.hole_list = QtWidgets.QListWidget(box)
         self.hole_list.setObjectName("SWHoleList")
@@ -2603,6 +3224,52 @@ def attach(t):
 
 
 REV_MULTI = ("See Sheet 1", "Linked", "Independent")
+# SolidWorks' Revision Table PM, Options: "Auto-update zone cells" (the ZONE cell of a revision's row shows the sheet
+# zone of each of its revision symbols). Off until checked on the PC.
+REV_AUTO_ZONE = False
+
+
+def revision_zones(page, rev, gone=()):
+    """The sheet zones of the revision symbols of revision rev on page, in placing order, without repeats
+    (gone: names of symbols being deleted, still listed on the page)."""
+    from . import drawannot as DA
+    out = []
+    for o in page.Views:
+        if getattr(o, "SWAnnotation", "") == "RevisionSymbol" and getattr(o, "SWRevision", "") == rev \
+                and o.Name not in gone:
+            try:
+                z = DA.sheet_zone(page, float(o.X), float(o.Y))
+            except Exception as _fw_err:
+                _fw_log("drawtables.py:revision_zones", _fw_err)
+                z = ""
+            if z and z not in out:
+                out.append(z)
+    return out
+
+
+def update_zone_cells(page, rev, gone=()):
+    """Auto-update zone cells: the ZONE cell of revision rev's row = its symbols' zones ("B3, C2"). True if set."""
+    t = revision_table(page)
+    if t is None or not getattr(t, "SWRevAutoZone", False):
+        return False
+    if getattr(t, "SWRevMultiSheet", "") == "See Sheet 1":
+        first = revision_tables(page.Document)
+        if first and first[0] is not t:
+            t = first[0]
+    rows = rows_of(t)
+    hit = [i for i in range(1, len(rows)) if len(rows[i]) > 1 and rows[i][1] == rev]
+    if not hit:
+        return False
+    zone = ", ".join(revision_zones(page, rev, gone))
+    if rows[hit[-1]][0] == zone:
+        return False
+    rows[hit[-1]][0] = zone
+    set_rows(t, rows, REV_WIDTHS)
+    if getattr(t, "SWRevMultiSheet", "") == "Linked":
+        for o in revision_tables(page.Document):
+            if o is not t and getattr(o, "SWRevMultiSheet", "") == "Linked":
+                set_rows(o, rows, REV_WIDTHS)
+    return True
 REV_HEADER = ["ZONE", "REV.", "DESCRIPTION", "DATE", "APPROVED"]
 REV_TITLE = "REVISIONS"
 
@@ -2634,19 +3301,73 @@ def _rev_rows_for(page, multi):
     return [list(REV_HEADER)]
 
 
-def make_revision_table(page, at=None, shape="Triangle", control="Alpha", auto_symbol=None, multi="See Sheet 1"):
+class _ZoneObserver:
+    """SolidWorks keeps the ZONE cell current: a revision symbol moved or deleted re-fills its revision's cell
+    (after the change, outside the recompute that reported it)."""
+    def __init__(self):
+        self.pending = {}
+        self.scheduled = False
+
+    def _queue(self, obj, gone=False):
+        if not REV_AUTO_ZONE or getattr(obj, "SWAnnotation", "") != "RevisionSymbol":
+            return
+        try:
+            pages = [o for o in obj.InList if o.TypeId == "TechDraw::DrawPage"]
+            rev = getattr(obj, "SWRevision", "")
+        except Exception:
+            return
+        for page in pages:
+            key = (page.Document.Name, page.Name, rev)
+            entry = self.pending.setdefault(key, set())
+            if gone:
+                entry.add(obj.Name)
+            if not self.scheduled:
+                self.scheduled = True
+                QtCore.QTimer.singleShot(0, self.flush)
+
+    def flush(self):
+        pending, self.pending, self.scheduled = self.pending, {}, False
+        for (dname, pname, rev), gone in pending.items():
+            try:
+                page = App.getDocument(dname).getObject(pname)
+                if page is not None and update_zone_cells(page, rev, gone):
+                    page.Document.recompute()
+            except Exception as _fw_err:
+                _fw_log("drawtables.py:_ZoneObserver", _fw_err)
+
+    def slotChangedObject(self, obj, prop):
+        if prop in ("X", "Y"):
+            self._queue(obj)
+
+    def slotDeletedObject(self, obj):
+        self._queue(obj, gone=True)
+
+
+_ZONE_OBS = []
+
+
+def watch_zones():
+    """Start keeping ZONE cells current (once; only while REV_AUTO_ZONE is on)."""
+    if REV_AUTO_ZONE and not _ZONE_OBS:
+        _ZONE_OBS.append(_ZoneObserver())
+        App.addDocumentObserver(_ZONE_OBS[0])
+
+
+def make_revision_table(page, at=None, shape="Triangle", control="Alpha", auto_symbol=None, multi="See Sheet 1",
+                        auto_zone=False):
     attach_it = at is None
     if auto_symbol is None:         # extapps83: System Options > Drawings > Enable symbol when adding new revision
         auto_symbol = bool(_drawing_option("Enable symbol when adding new revision", True))
     if at is None:
-        at = anchor(page, "Revision")
-    t = make_table(page, _rev_rows_for(page, multi), at, "Revision Table%d" % (1 + len(
+        at = anchor(page, "Revision")       # SolidWorks puts it in the top right corner
+    t = make_table(page, _rev_rows_for(page, multi), at, "Revision Table%d" % (1 + len(       # SolidWorks numbers it
         [o for o in page.Document.Objects if getattr(o, "SWTable", "") == "Revision"])), "Revision", REV_WIDTHS)
-    set_title(t, REV_TITLE)
+    set_title(t, REV_TITLE)              # SolidWorks: REVISIONS across the top, then the column headers
     for name, kind, val in (("SWRevShape", "App::PropertyString", shape),
                             ("SWRevControl", "App::PropertyString", control),
                             ("SWRevAutoSymbol", "App::PropertyBool", auto_symbol),
-                            ("SWRevMultiSheet", "App::PropertyString", multi)):
+                            ("SWRevMultiSheet", "App::PropertyString", multi),
+                            ("SWRevAutoZone", "App::PropertyBool", bool(auto_zone and REV_AUTO_ZONE))):
         t.addProperty(kind, name, "FreeCAD", "Revision Table settings")
         setattr(t, name, val)
     if attach_it:
@@ -2695,8 +3416,8 @@ def _drawing_option(text, default):
 
 
 def set_revision_property(doc, rev):
-    ""
-
+    """SolidWorks: the revision table drives the drawing's Revision property, so the title block's REV (a field
+    or a Title Block Table linked to it) follows the latest revision."""
     # extapps83: the property's name is System Options > Drawings > Custom property used as Revision
     prop = str(_drawing_option("Custom property used as Revision", "Revision") or "").strip() or "Revision"
     try:
@@ -2707,7 +3428,7 @@ def set_revision_property(doc, rev):
         _fw_log("drawtables.py:2299", _fw_err)
         return
     try:
-        from . import customprops
+        from . import customprops          # File > Properties > Custom shows the Revision too, as SolidWorks
         rows = list(customprops.read(doc))
         for i, (n, k, _v) in enumerate(rows):
             if n == prop:
@@ -2769,10 +3490,15 @@ class RevisionTablePanel(D._Panel):
         self.auto_symbol.setObjectName("SWRevAutoSymbol")
         self.auto_symbol.setChecked(bool(_drawing_option("Enable symbol when adding new revision", True)))
         lay.addWidget(self.auto_symbol)
-        self.lock_first = QtWidgets.QCheckBox("Lock first row", box)
+        self.lock_first = QtWidgets.QCheckBox("Lock first row", box)     # SolidWorks 2026
         self.lock_first.setObjectName("SWRevLockFirst")
         self.lock_first.setToolTip("The first revision row can't be edited, deleted, hidden or sorted.")
         lay.addWidget(self.lock_first)
+        self.auto_zone = QtWidgets.QCheckBox("Auto-update zone cells", box)
+        self.auto_zone.setObjectName("SWRevAutoZone")
+        self.auto_zone.setToolTip("The ZONE cell shows the sheet zone of the revision's symbols.")
+        self.auto_zone.setVisible(REV_AUTO_ZONE)
+        lay.addWidget(self.auto_zone)
         self.lay.addWidget(box)
         box, lay = D._group("Alpha/Numerical Control", self.form)
         self.alpha = QtWidgets.QRadioButton("A, B, C...", box)
@@ -2801,7 +3527,8 @@ class RevisionTablePanel(D._Panel):
     def make(self, at):
         self.table = make_revision_table(self.page, at, self.shapes.checkedButton().text(),
                                          "Numerical" if self.numeric.isChecked() else "Alpha",
-                                         self.auto_symbol.isChecked(), self.multi_style())
+                                         self.auto_symbol.isChecked(), self.multi_style(),
+                                         REV_AUTO_ZONE and self.auto_zone.isChecked())
         if self.lock_first.isChecked():
             from . import drawtableedit
             drawtableedit.lock_first_row(self.table, True)
@@ -2850,6 +3577,85 @@ def current_revision(page):
     return rows[-1][1] if len(rows) > 1 else ""
 
 
+# Revision symbols linked to their revision table row, as SOLIDWORKS: a REV typed over in the table, or rows
+# added, deleted or sorted, carry over to the symbols placed for that revision. Off: a symbol keeps the
+# letter it was placed with.
+REV_SYMBOLS_FOLLOW_TABLE = False
+
+
+def relink(rows, row, text, count):
+    """(row, text) a revision symbol now stands for: rows the table's rows (header first), row/text/count the
+    row index, revision and row count it was linked with. None: its revision is gone (the symbol is left)."""
+    revs = [r[1] if len(r) > 1 else "" for r in rows]
+    if 0 < row < len(revs) and revs[row] == text:
+        return row, text
+    found = [i for i in range(1, len(revs)) if revs[i] == text]
+    if found:
+        return min(found, key=lambda i: abs(i - row)), text          # rows moved: the same revision
+    if len(revs) == count and 0 < row < len(revs) and revs[row].strip():
+        return row, revs[row]                                         # typed over in its row
+    return None
+
+
+def _symbol_text(svg, text):
+    return re.sub(r'(<text\b[^>]*text-anchor="middle"[^>]*>)(.*?)(</text>)',
+                  lambda m: m.group(1) + DA._esc(text) + m.group(3), svg, count=1)
+
+
+def _rev_prop(s, name, kind="App::PropertyString"):
+    if name not in s.PropertiesList:
+        s.addProperty(kind, name, "FreeCAD", "the revision table row the symbol stands for")
+        s.setPropertyStatus(name, ["Hidden"])
+
+
+def link_revision_symbol(s, table, text):
+    """s linked to the last row of table whose REV is text (none: not linked)."""
+    rows = rows_of(table)
+    found = [i for i in range(1, len(rows)) if len(rows[i]) > 1 and rows[i][1] == text]
+    if not found:
+        return False
+    for n in ("SWRevTable", "SWRevRow", "SWRevRows"):
+        _rev_prop(s, n)
+    s.SWRevTable, s.SWRevRow, s.SWRevRows = table.Name, str(found[-1]), str(len(rows))
+    return True
+
+
+def sync_revision_symbols(table):
+    """The revision symbols linked to table brought in line with its rows. Returns the symbols changed."""
+    changed = []
+    if not REV_SYMBOLS_FOLLOW_TABLE or getattr(table, "SWTable", "") != "Revision":
+        return changed
+    rows = None
+    for s in table.Document.Objects:
+        if getattr(s, "SWRevTable", "") != table.Name:
+            continue
+        if rows is None:
+            rows = rows_of(table)
+        try:
+            got = relink(rows, int(s.SWRevRow or 0), getattr(s, "SWRevision", ""), int(s.SWRevRows or 0))
+            if got is None:
+                continue
+            row, text = got
+            s.SWRevRow, s.SWRevRows = str(row), str(len(rows))
+            if text != s.SWRevision:
+                s.SWRevision = text
+                s.Symbol = _symbol_text(s.Symbol, text)
+                s.Label = "Revision Symbol %s" % text
+                changed.append(s)
+        except Exception as _fw_err:
+            _fw_log("drawtables.py:revision symbols", _fw_err)
+    return changed
+
+
+def _symbol_table(page):
+    t = revision_table(page)
+    if t is not None and getattr(t, "SWRevMultiSheet", "") == "See Sheet 1":
+        first = revision_tables(page.Document)
+        if first:
+            t = first[0]                     # the revisions are kept in the first sheet's table
+    return t
+
+
 class RevisionSymbolPanel(DA._AnnotPanel):
     TITLE = "Revision Symbol"
     LAYER = True
@@ -2883,6 +3689,19 @@ class RevisionSymbolPanel(DA._AnnotPanel):
         s.SWRevision = text
         s.addProperty("App::PropertyString", "SWRevShape", "FreeCAD", "revision symbol shape")
         s.SWRevShape = shape
+        if REV_SYMBOLS_FOLLOW_TABLE:
+            try:
+                rt = _symbol_table(self.page)
+                if rt is not None:
+                    link_revision_symbol(s, rt, text)
+            except Exception as _fw_err:
+                _fw_log("drawtables.py:link revision symbol", _fw_err)
+        if REV_AUTO_ZONE:
+            try:
+                watch_zones()
+                update_zone_cells(self.page, text)
+            except Exception as _fw_err:
+                _fw_log("drawtables.py:RevisionSymbolPanel zone", _fw_err)
         return s
 
 
@@ -2945,8 +3764,8 @@ class GeneralTablePanel(D._Panel):
 
 
 class WeldmentCutListPanel(D._Panel):
-    ""
-
+    """Insert > Tables > Weldment Cut List: SolidWorks' PM (Table Template, Table Position, Keep Missing Items,
+    Item Numbers, Border, Layer); click a weldment view (or have one picked), then click where the table goes."""
     TITLE = "Weldment Cut List"
     LAYER = True
     PIXMAP = "TechDraw_SpreadsheetView"
@@ -3168,10 +3987,10 @@ def _skins(solid):
 
 
 def bends(view):
-    ""
-
-
-
+    """The bends of the view's sheet metal: (inner radius, angle in degrees, axis point, axis direction, UP/DOWN),
+    from the part's partial cylinders. A bend is a pair of faces on one axis (inner and outer, the smaller is the
+    inner); a lone round, such as a Break Corner, is no bend (SolidWorks lists bends only). UP: the bend turns
+    towards the viewer of the flat pattern, that is the side of the sheet facing the viewer is inside the bend."""
     d, _, _ = D.view_frame(view)
     flat = _flat_source(view)
     out = []
@@ -3250,8 +4069,8 @@ BEND_NOTE_TOKENS = ("<direction>", "<angle>", "<radius>", "<order>")
 
 
 def bend_note_file():
-    ""
-
+    """The bend note format file kept with FreeWorks (shared between parts and people: the first line that
+    is not empty and not a # comment is the format)."""
     import os
     return os.path.join(App.getUserAppDataDir(), "FreeWorks", BEND_NOTE_FILE)
 
@@ -3282,8 +4101,8 @@ def note_format(doc):
 
 
 def radius_digits(doc):
-    ""
-
+    """Decimal places of a bend radius in notes and the Bend Table: Document Properties > Dimensions > Unit
+    precision, as SolidWorks writes them ("R 1.00" at the default .12; drawings-land276)."""
     try:
         from . import drawdocprops as DDP
         p = str(DDP.prop(doc, "dim_precision") or ".12")
@@ -3369,8 +4188,8 @@ def line_of_bend(view, lines=None, bs=None):
 
 
 def bend_notes(page, view, style=None):
-    ""
-
+    """SolidWorks' bend notes on a flat pattern view: "UP 90° R 1" on each bend line, in the Document Properties >
+    Sheet Metal style. A bend line is matched to the bend whose axis it runs along (else the bends in order)."""
     lines = bend_lines(view)
     if not lines:
         return []
@@ -3438,9 +4257,9 @@ def bend_signature(view):
 
 
 def refresh_bend_notes(doc):
-    ""
-
-
+    """SolidWorks' bend notes follow the model: when a flat pattern view's bends change, its notes are made again
+    in their style (the signature is kept on the view, so an edit made while the drawing was closed counts too).
+    Returns the views whose notes were made again."""
     done = []
     views = [o for o in doc.Objects if getattr(o, "SWFlatPattern", False)]    # before any note is taken away
     for view in views:
@@ -3475,8 +4294,8 @@ def refresh_bend_notes(doc):
 
 
 def flat_pattern_placed(page, view):
-    ""
-
+    """After a flat pattern view is placed: its bend notes, when Document Properties shows them (SW default on),
+    and the grain direction / bounding box when Document Properties shows them."""
     made = []
     try:
         from . import drawdocprops as DDP
@@ -3539,7 +4358,7 @@ def _clear_cosmetics(view, prop):
 
 
 def _colored(view, tag, color):
-    ""
+    """A FreeWorks cosmetic line in color ('#rrggbb')."""
     try:
         from . import drawdocprops as DDP
         rgb = DDP.hex_rgb(color)
@@ -3595,7 +4414,7 @@ def show_bend_colors(view, up="#000000", down="#000000"):
 
 
 def show_bounding_box(view, on=True, color="#000000"):
-    ""
+    """The flat pattern's bounding box (SolidWorks' Bounding-Box sketch) drawn phantom on the view."""
     _clear_cosmetics(view, "SWBoundingBoxLines")
     if not on:
         return []
@@ -3683,8 +4502,8 @@ def flat_pattern_extras(view, v=None):
 
 # --------------------------------------------------------------------------- Design Table on a drawing
 def design_table_rows(model_doc):
-    ""
-
+    """SolidWorks' design table on a drawing: "Design Table for: Part", the column names, then a row per
+    configuration with its values (the part's configuration table)."""
     from . import configmanager as cm
     t = cm.table(model_doc)
     if t is None:
@@ -3803,7 +4622,7 @@ def load_table_template(path):
 
 
 def _seq_tag(n, control="Alpha", start="A"):
-    ""
+    """The n-th tag (from 0) of SolidWorks' Alpha/Numerical Control, counted from start."""
     if control == "Numerical":
         try:
             return str(int(start) + n)
@@ -3835,7 +4654,7 @@ def bend_rows(view, control="Alpha", start="A"):
 
 
 def _tags(page, view, tags, kind, table=None):
-    ""
+    """Tags beside model points (3D) in the view, as SolidWorks puts them."""
     x0, y0 = D.view_position(view)
     k = DV.view_scale(view)
     for tag, p in tags:
@@ -3952,8 +4771,8 @@ WELD_HEAD = ["ITEM NO.", "QTY.", "WELD SIZE", "SYMBOL", "WELD LENGTH", "WELD MAT
 
 
 def model_weld_rows(page, view=None):
-    ""
-
+    """The Weld Table rows from the weld beads of the sheet's models (SolidWorks lists the model's beads; view:
+    only that view's model): alike beads (size, sides, intermittent) counted together, their lengths added."""
     try:
         from . import weweld
     except Exception:
@@ -3987,12 +4806,21 @@ def model_weld_rows(page, view=None):
                 sym = "Fillet" + (", both sides" if path.get("other") else "")
                 if path.get("type", "Full length") != "Full length":
                     sym += ", %s %g-%g" % (path.get("type"), float(path.get("length", 0)), float(path.get("pitch", 0)))
-                key = (size, sym)
+                try:
+                    from . import weldbeadprops
+                    weld_mat = weldbeadprops.material(o)
+                    per_m = float(weldbeadprops.get(o).get("mass_per_length") or 0.0)
+                except Exception:
+                    weld_mat, per_m = "", 0.0
+                key = (size, sym, weld_mat)     # Weld Bead Properties: a bead's own material gets its own row
                 if key not in kinds:
                     kinds.append(key)
                 qty[key] = qty.get(key, 0) + len(beads)
-                length[key] = length.get(key, 0.0) + sum(weweld._bead_length(b) for b in beads)
-                if bead_weight(doc) == "Mass":
+                run = sum(weweld._bead_length(b) for b in beads)
+                length[key] = length.get(key, 0.0) + run
+                if bead_weight(doc) == "Mass" and per_m > 0:
+                    mass[key] = mass.get(key, 0.0) + per_m * run / 1000.0     # Weld Bead Properties: kg/m
+                elif bead_weight(doc) == "Mass":
                     vol = 0.0
                     for b in beads:
                         try:
@@ -4004,7 +4832,7 @@ def model_weld_rows(page, view=None):
         return None
     rows = [list(WELD_HEAD) + (["WELD MASS"] if mass else [])]
     for n, key in enumerate(kinds, 1):
-        row = [str(n), str(qty[key]), key[0], key[1], "%.2f" % length[key], "-"]
+        row = [str(n), str(qty[key]), key[0], key[1], "%.2f" % length[key], key[2] or "-"]
         if mass:
             row.append(mass_text(mass.get(key, 0.0)))
         rows.append(row)
@@ -4026,9 +4854,9 @@ def bead_weight(doc):
 
 
 def weld_rows(page, view=None):
-    ""
-
-
+    """ITEM NO., QTY., WELD SIZE, SYMBOL, WELD LENGTH, WELD MATERIAL: the models' weld beads (view: the model of
+    that view, as SolidWorks makes a Weld Table for a picked view), else the sheet's weld symbols, alike ones
+    counted together."""
     rows = model_weld_rows(page, view)
     if rows:
         return rows
@@ -4084,8 +4912,8 @@ def weld_signature(page, view=None):
 
 
 def refresh_weld_table(t):
-    ""
-
+    """A Weld Table made again when its model's weld beads change (SolidWorks keeps it up to date). True when
+    it was made again. The signature is kept in the file, so an edit made while the drawing was closed counts."""
     page = next((o for o in t.InList if o.TypeId == "TechDraw::DrawPage"), None)
     if page is None:
         return False
@@ -4161,7 +4989,7 @@ class BendTablePanel(D._Panel):
         _border_group(self)
         self.view = None
         self.table = None
-        pre = D.preselected_view(self.page)
+        pre = D.preselected_view(self.page)          # SolidWorks uses a flat pattern view picked beforehand
         if pre is not None and bends(pre):
             self.view = pre
             self.say("%s: click where the table goes, or OK to place it at the anchor point." % pre.Label)
@@ -4194,8 +5022,8 @@ class BendTablePanel(D._Panel):
         return True
 
     def finish(self):
-        ""
-
+        """OK with the view picked but no place clicked: the table goes to the sheet format's bend table anchor
+        (attached to it), as SolidWorks places it."""
         if self.table is None and self.view is not None:
             self.table = make_bend_table(self.page, self.view, anchor(self.page, self.KIND), *_control(self))
             _apply_border(self, self.table)
@@ -4279,7 +5107,7 @@ class WeldTablePanel(D._Panel):
             return False
         v = DV.view_at(self.page, p)
         if v is not None and v.isDerivedFrom("TechDraw::DrawViewPart"):
-            self.view = v
+            self.view = v                     # SolidWorks: the Weld Table is of a picked view's model
             self.say("Weld Table of %s: OK (attached to the anchor point) or click where it goes." % v.Label)
             return True
         if self.attach.isChecked():
@@ -4300,7 +5128,7 @@ TITLE_BLOCK_TEMPLATES = ("standard title block", "title block--compact")
 
 
 def title_block_rows(page, template="standard title block"):
-    ""
+    """SolidWorks' Title Block Table (for part drawings): label cells and the model's properties beside them."""
     from . import drawannot as DA2
     model = DA2.model_document(page)
     k = getattr(page, "Scale", 1.0) or 1.0
@@ -4462,16 +5290,16 @@ class _Command:
         try:
             from . import drawsheet
             if drawsheet.greyed_on_format(page, self.name):
-                return False
+                return False                    # SolidWorks greys it while the sheet format is edited
         except Exception as _fw_err:
             _fw_log("drawtables.py:3833", _fw_err)
         if self.name in ("FreeWorks_DrawBOM", "FreeWorks_DrawHoleTable", "FreeWorks_DrawBendTable",
                          "FreeWorks_DrawPunchTable"):
             return bool(D.views_of(page))
         if self.name == "FreeWorks_DrawWeldTable":
-            return bool(D.views_of(page))
+            return bool(D.views_of(page))           # SolidWorks: live with a view; the table lists its welds
         if self.name == "FreeWorks_DrawRevisionTable":
-            return revision_table(page) is None
+            return revision_table(page) is None          # SolidWorks: one revision table per sheet
         if self.name == "FreeWorks_DrawRevisionSymbol":
             return revision_table(page) is not None or bool(revision_tables(page.Document))   # annotab-1121: greyed until the drawing has a revision table
         if self.name == "FreeWorks_DrawUpdateTable":
@@ -4520,6 +5348,7 @@ class _Command:
 
 
 def register():
+    watch_zones()                            # Auto-update zone cells: symbols moved or deleted (REV_AUTO_ZONE)
     for name in COMMANDS:
         if name not in Gui.listCommands():
             Gui.addCommand(name, _Command(name))
@@ -4564,3 +5393,11 @@ for _name in ("make_bom", "make_hole_table", "make_bend_table", "make_punch_tabl
         globals()[_name] = _remembering(globals()[_name])
 if not getattr(update_table, "__wrapped__", None):
     update_table = _remembering(update_table, from_arg=True)
+
+
+try:    # SolidWorks: table templates keep the table's look; every table PM offers its kind's saved templates
+    from . import drawtabletmpl as _fw_tabletmpl    # (drawtabletmpl, off by default: "TableTemplateLook")
+    import sys as _fw_sys
+    _fw_tabletmpl.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawtables.py:tabletmpl install", _fw_err)

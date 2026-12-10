@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""RealView Graphics: the model's faces shaded per pixel, with a soft studio reflection.
 
+SolidWorks' RealView draws the faces smooth and glossy, lit per pixel, with the scene (a bright
+studio above, a darker floor below the horizon) reflected in them: strongly where a face turns
+away from the viewer, faintly where it faces the viewer. FreeCAD lights the faces per vertex with
+no reflection. While RealView Graphics is on (View > Display, the heads-up View Settings flyout),
+a GLSL shader goes in front of each part's face set and nowhere else: the edges, sketches,
+dimensions and the add-on's own overlays draw as before.
 
+The shader keeps FreeCAD's picked and hovered colours: they reach it as the material's emissive
+colour and are added after the shading, so a picked face shows the same blue. Parts with an image
+(texture) on them are left to FreeCAD. The reflection is in the view's axes (the studio stays
+where the viewer is), the way the default RealView scenes look on screen.
 
+The photo scenes (Rooftop, Courtyard, Urban, Retail Store, Villa Interior, Warehouse, Factory, Modern
+Garage, Fall Street, Landscape) reflect a photograph of a real place, as SolidWorks' do: small
+equirectangular pictures in resources/environments made from Poly Haven's CC0 HDRIs (LICENSE.txt
+there). The studio scenes keep the drawn studio.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Off by default: Mod/FreeWorks RealView (the RealView Graphics toggle) switches it."""
 
 _FW_SEEN = set()
 
@@ -64,7 +64,7 @@ SPECULAR = 0.22         # strength of the lights' highlights
 REFLECT = 0.70          # strength of the studio reflection at a grazing angle
 REFLECT_FACING = 0.30   # ... and where the face looks straight at the viewer
 EYE = 0.6               # the reflection's eye, in view heights in front of an orthographic view
-
+# Lock environment to model (Edit Scene, on by default as in SolidWorks): the studio the faces reflect
 # stays with the model as the view turns, so a reflection stays put on the part. The model's up (Z) and X,
 # as the camera sees them, go to the shader as two uniforms, set by a sensor on each view's camera when it
 # turns (outside drawing: no OpenGL calls from Python while Coin draws, which faulted on Intel graphics
@@ -92,7 +92,7 @@ void main() {
 # an eye just in front of the view, so a flat face in an orthographic view gets a gentle gradient.
 #
 # The appearance decides how the face takes the studio, from the material FreeCAD already sends
-
+# (appearance.py turns SolidWorks' Illumination values into it):
 #   specular amount  (luminance of the specular colour): matte 0.1 (the look's default) up to 1
 #   specular spread  (shininess): how tight the highlight is and how sharp the reflection
 #   reflection amount (ambient against diffuse colour, 0.3 + 0.4 x reflection): from about 0.45
@@ -296,10 +296,10 @@ def _rgb(packed):
 
 
 def _scene_studio():
-    ""
-
-
-
+    """(gradient, top, mid, bottom) of the scene's environment: the picked Apply Scene, or with none
+    picked SolidWorks' default scene (3 Point Faded). As in SolidWorks the faces reflect the scene's
+    environment, not the viewport's background: a dark theme or an Edit Scene background colour
+    changes what is behind the model, and chrome still mirrors the studio."""
     from . import style
     i = style.current_scene()
     _name, (top, mid, bottom), gradient = style.SCENES[i if i >= 0 else 0]
@@ -529,7 +529,7 @@ def set_locked(on):
 
 
 def env_turn():
-    ""
+    """Edit Scene > Advanced > Environment Rotation, in radians (kept in degrees, as SolidWorks shows it)."""
     import math
     return math.radians(App.ParamGet(paths.PARAM_PATH + "/Scene").GetFloat("EnvironmentRotation", 0.0))
 
@@ -739,8 +739,8 @@ def remove(doc):
 
 
 def shaded_now():
-    ""
-
+    """RealView draws only in the shaded styles (As is, Shaded, Shaded With Edges), as SolidWorks;
+    Hidden Lines, Wireframe and Cartoon keep their own look."""
     try:
         from . import viewsettings, cartoon
         if viewsettings.draw_style_index() not in viewsettings.SHADED_STYLES:

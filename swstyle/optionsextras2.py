@@ -1,37 +1,38 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""More kept System Options that now do something (features thread, features/65).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Import > Perform full entity check and repair errors: after a STEP/IGES import each new shape
+  is checked; an invalid one is repaired (Part's fix) and the report view says so.
+- Import > Solid and Surface (fh183): an IGES or STEP of loose surfaces is knit into one imported body,
+  a solid where the faces close up (Try forming solid(s)), or a surface body (Knit surface(s)).
+- Import > Automatically run Import Diagnostics - healing: when an imported shape still has
+  faulty faces or gaps, asks to run Import Diagnostics (Yes opens it).
+- Performance > Update mass properties while saving document: the mass, volume, area and centre
+  of mass are stored in the file at save (Meta FreeWorks:SavedMassProperties), read back by
+  saved_mass_properties(doc) without a rebuild.
+- Performance > Enhanced graphics performance: FreeCAD's vertex buffer objects (View UseVBO).
+- Backup/Recover > Remove backups older than 7 days (off by default): after a save, the saved
+  document's own FreeCAD backups beside it (name.FCStd1, name.FCStd2..., name.*.FCBak) older than
+  7 days are deleted. Nothing else is touched.
+- General > Restore File Associations (button): .FCStd files open in this FreeCAD again (Windows:
+  your own HKEY_CURRENT_USER file class; Linux: xdg-mime).
+- General > Check for solutions when the program crashes: when FreeCAD did not close normally last
+  time, a box at start offers FreeWorks Rx and a community search (once per crash; one marker file per
+  running FreeCAD, so a second FreeCAD or a check run never sets it off, crashnotice050).
+- Collaboration > Add shortcut menu items for multi-user environment: File > Make Read-Only and
+  Get Write Access (with Enable multi-user environment): the file's write permission off / on.
+- Messages > Automatically dismiss reference and update messages after 10 seconds: a one-button reference or
+  update message (named FW_ReferenceMessage / FW_UpdateMessage, or marked by its caller) closes itself after 10 s.
+- Backup/Recover > Auto-recover folder: a folder typed there gets a copy of each document's
+  auto-recover data every auto-recover interval (folder/<document>/).
+- Display > Show open edges of surfaces in different color: a surface body's open edges take the
+  Colors page's "Surfaces, Open Edges" colour after each rebuild (off: their own colour back).
+- Selection > Enable selection through transparency: a picked spot on a body 10 % or more
+  transparent selects what is behind it; hold Shift to pick the transparent body itself.
+- Collaboration > Enable multi-user environment + Check if files opened read-only have been
+  modified by other users + Check files every (minutes): documents opened from read-only files are
+  watched; when the file changes on disk you are asked to reload it.
+"""
 
 _FW_SEEN = set()
 
@@ -56,7 +57,7 @@ from PySide import QtCore, QtWidgets
 MASS_META = "FreeWorks:SavedMassProperties"
 IMPORT_MODULES = ("ImportGui", "Import", "Mesh")
 MESH_EXTS = (".stl", ".obj", ".off", ".ply", ".3mf", ".amf", ".bms", ".smf", ".nas", ".bdf")
-MESH_LIMIT = 50000
+MESH_LIMIT = 50000          # export87: more triangles than this stay a graphics body (as SolidWorks warns)
 log = []                    # what was done, for checks
 
 
@@ -135,10 +136,10 @@ def _knit(faces, solid):
 
 
 def knit_imported(doc, new):
-    ""
-
-
-
+    """fh183: Options > Import > Solid and Surface, as SolidWorks does it with an IGES or STEP of loose surfaces:
+    Try forming solid(s) sews the pieces and makes a solid where they close up, Knit surface(s) sews them into
+    one surface body, Do not knit leaves them. The pieces become one imported body (Imported1) in place of the
+    reader's faces one by one. Returns the new objects of the import as they are after it."""
     mode = _kept("Import", "Solid and Surface", "Try forming solid(s)")
     if mode not in ("Try forming solid(s)", "Knit surface(s)"):
         return new
@@ -226,7 +227,7 @@ def check_imported(doc, before):
         except Exception as _fw_err:
             _fw_log("optionsextras2.py:89", _fw_err)
     if faulty and _kept("Import", "Automatically run Import Diagnostics - healing", True):
-
+        # fh236: SolidWorks heals on import when this is on, and asks only about what is still faulty
         faulty = [o for o in faulty if not _auto_heal(o)]
     if faulty:
         log.append(("diagnostics", faulty[0].Label))
@@ -239,9 +240,9 @@ _READER_NAME = re.compile(r"^((Open CASCADE|OpenCASCADE|Open Cascade).*(translat
 
 
 def _name_imported(doc, objs):
-    ""
-
-
+    """imp113: a body the STEP / IGES file gives no name (the reader writes "Open CASCADE STEP translator 7.8 2",
+    an IGES file "Compound")
+    is named Imported1, Imported2..., as SolidWorks names an imported feature."""
     used = {o.Label for o in doc.Objects}
     n = 1
     for obj in objs:
@@ -285,8 +286,8 @@ UNITLESS_MESH = (".stl", ".obj", ".off", ".ply")
 
 
 def _scale_mesh_import(doc, before, ext=None):
-    ""
-
+    """imp117: Import > Mesh body options > Unit (SolidWorks'): an STL / OBJ / OFF / PLY carries no unit, so its
+    numbers are read in the unit picked (an STL written in inches comes in at its size, not 25.4 times too small)."""
     factor = MESH_UNIT_MM.get(str(_kept("Import", "Unit (STL, OBJ, OFF, PLY)", "Millimeters")), 1.0)
     if factor == 1.0 or (ext is not None and ext not in UNITLESS_MESH):
         return 0
@@ -308,8 +309,8 @@ def _scale_mesh_import(doc, before, ext=None):
 
 
 def check_mesh_imported(doc, before, ext=None):
-    ""
-
+    """export87: Import > Mesh body options > Import as (SolidWorks): Graphics Body keeps FreeCAD's mesh object;
+    Solid Body and Surface Body replace it by a Part body of its triangles (an open mesh gives a surface body)."""
     _scale_mesh_import(doc, before, ext)
     mode = str(_kept("Import", "Import as", "Graphics Body"))
     if mode not in ("Solid Body", "Surface Body"):
@@ -656,20 +657,186 @@ def restore_file_associations(dialog=None, apply=True):
 
 
 # --------------------------------------------------------------------------- crash check
-SESSION = "SessionOpen"
+# crashnotice050: one marker FILE per running FreeCAD (folder FreeWorks-sessions in the profile's data folder),
+# not one shared setting. The old shared setting (SessionOpen in user.cfg) gave false notices: a second FreeCAD
+# on the same profile saw the first one's "open" flag, user.cfg kept "open" whenever it was saved mid-session and
+# that run then ended without a clean close (a stopped check run, an exit crash after the work was done), and the
+# flag stayed set across starts. Now a start only counts a marker whose FreeCAD is gone, claims it by deleting it
+# (so one crash gives one notice, even with two FreeCADs starting at once), and never counts a FreeCAD that is
+# still running. Check runs (a .py script on the command line, FREEWORKS_QUIET or FREEWORKS_NO_SESSION set) write
+# no marker and show no notice. Old SessionOpen values are removed.
+SESSION = "SessionOpen"             # the old shared flag: only removed now
+SESSION_FOLDER = "FreeWorks-sessions"
+SESSION_EXT = ".run"
+_session = {"marker": None, "skipped": None, "found": []}
 
 
 def _fw():
     return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks")
 
 
+def session_folder():
+    return os.path.join(App.getUserAppDataDir(), SESSION_FOLDER)
+
+
+def _created(pid=None):
+    """Start time of a process as an int (Windows FILETIME), or 0 when unknown. Guards against a reused pid."""
+    if os.name != "nt":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        own = pid is None
+        handle = k32.GetCurrentProcess() if own else k32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return 0
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not k32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                return 0
+            return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        finally:
+            if not own:
+                k32.CloseHandle(handle)
+    except Exception as _fw_err:
+        _fw_log("optionsextras2.py:created", _fw_err)
+        return 0
+
+
+def process_alive(pid, created=0):
+    """True while the FreeCAD that wrote a marker still runs. When unsure, True (no false notice)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            handle = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ctypes.get_last_error() == 5             # access denied: it exists
+            try:
+                code = wintypes.DWORD()
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259:   # STILL_ACTIVE
+                    return False
+            finally:
+                k32.CloseHandle(handle)
+            if created:
+                now = _created(pid)
+                if now and now != int(created):
+                    return False                                # the pid now belongs to another program
+            return True
+        except Exception as _fw_err:
+            _fw_log("optionsextras2.py:alive", _fw_err)
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _check_run(argv=None, environ=None):
+    """A scripted check run (not a person's FreeCAD): it writes no marker and shows no notice."""
+    environ = os.environ if environ is None else environ
+    if environ.get("FREEWORKS_QUIET") or environ.get("FREEWORKS_NO_SESSION"):
+        return True
+    if argv is None:
+        import sys
+        argv = list(getattr(sys, "argv", []) or [])
+    return any(str(a).lower().endswith(".py") for a in argv[1:])
+
+
+def _read_marker(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def crashed_sessions(folder=None, alive=None):
+    """Markers left by FreeCADs that are gone, each claimed (deleted) by this call: [marker data]. A marker that
+    cannot be read is claimed too (a crash while it was written). Markers of running FreeCADs stay."""
+    folder = folder or session_folder()
+    alive = alive or process_alive
+    found = []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return found
+    own = _session.get("marker")
+    for name in names:
+        if not name.endswith(SESSION_EXT):
+            continue
+        path = os.path.join(folder, name)
+        if own and os.path.normcase(path) == os.path.normcase(own):
+            continue
+        data = _read_marker(path)
+        if data is not None and alive(data.get("pid"), data.get("created", 0)):
+            continue
+        try:
+            os.remove(path)             # the claim: only one FreeCAD can remove it
+        except OSError:
+            continue
+        found.append(data or {"file": name})
+    return found
+
+
 def crashed_last_time():
-    return _fw().GetBool(SESSION, False)
+    """True when this start found a FreeCAD that did not close normally (its marker claimed at start)."""
+    return bool(_session["found"])
 
 
-def start_session():
-    was = crashed_last_time()
-    _fw().SetBool(SESSION, True)
+def _write_marker(folder=None):
+    import time
+    folder = folder or session_folder()
+    os.makedirs(folder, exist_ok=True)
+    pid = os.getpid()
+    created = _created()
+    path = os.path.join(folder, "%d-%d%s" % (pid, created, SESSION_EXT))
+    data = {"pid": pid, "created": created, "started": time.time(), "profile": App.getUserAppDataDir()}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+    _session["marker"] = path
+    return path
+
+
+def _drop_old_flag():
+    try:
+        _fw().RemBool(SESSION)
+    except Exception as _fw_err:
+        _fw_log("optionsextras2.py:old_flag", _fw_err)
+
+
+def start_session(argv=None, environ=None):
+    _drop_old_flag()
+    if _check_run(argv, environ):
+        _session["skipped"] = True
+        return False
+    _session["skipped"] = False
+    _session["found"] = crashed_sessions()
+    was = bool(_session["found"])
+    try:
+        _write_marker()
+    except Exception as _fw_err:
+        _fw_log("optionsextras2.py:marker", _fw_err)
     app = QtWidgets.QApplication.instance()
     if app is not None:
         app.aboutToQuit.connect(_end_session)
@@ -681,15 +848,20 @@ def start_session():
 
 
 def _end_session():
-    ""
-
+    """A clean close: this FreeCAD's marker goes (also after uninstall: it is FreeWorks' own file), and the folder
+    when it is empty. Done at aboutToQuit, so a crash later in shutdown, after the work is closed, gives no notice."""
+    path = _session.get("marker")
+    if not path:
+        return
     try:
-        from . import stockrestore
-        if stockrestore.uninstalled():
-            return
-    except Exception as _fw_err:
+        os.remove(path)
+    except OSError as _fw_err:
         _fw_log("optionsextras2.py:end_session", _fw_err)
-    _fw().SetBool(SESSION, False)
+    _session["marker"] = None
+    try:
+        os.rmdir(os.path.dirname(path))     # only when empty
+    except OSError:
+        pass
 
 
 def crash_box():
@@ -842,7 +1014,7 @@ def register():
 
 # --------------------------------------------------------------------------- auto-dismiss
 # fh197: which boxes are reference and update messages is decided by the box, not by English words in its text (in an
-
+# Italian FreeCAD "riferimento" matched nothing, and FreeWorks' own software-update boxes were closed after 10 s):
 # a box named here, or one its caller marks with the "fw_dismissable" property
 DISMISS_NAMES = ("FW_ReferenceMessage", "FW_UpdateMessage")
 
@@ -1081,9 +1253,9 @@ def _busy():
 
 
 def _body_like(obj):
-    ""
-
-
+    """Selection through transparency is for see-through bodies and faces (SolidWorks): sketches,
+    planes, axes, points and other wire or datum objects stay pickable whatever their Transparency
+    (a closed sketch has a Transparency of its own and was made unpickable: video follow-along wf)."""
     try:
         if obj.isDerivedFrom("Part::Part2DObject") or obj.isDerivedFrom("Part::Datum") \
                 or obj.isDerivedFrom("App::OriginFeature") or obj.isDerivedFrom("App::Origin"):
@@ -1095,9 +1267,9 @@ def _body_like(obj):
 
 
 def _all_faces_through(vo):
-    ""
-
-
+    """SolidWorks picks through see-through faces only: a body whose faces carry their own appearances
+    (an opaque face on a see-through feature, usage run vd184) stays pickable while any face is opaque.
+    FreeCAD's object Transparency is only the first face's."""
     try:
         mats = list(vo.ShapeAppearance)
     except Exception:
@@ -1119,8 +1291,16 @@ def apply_through(doc=None, tick=False):
     else:
         docs = [App.getDocument(n) for n in App.listDocuments()]
     now = []
+    from . import docgen
     for d in docs:
-        for obj in d.Objects:
+        objects = d.Objects
+        if tick:
+            # A tick only looks for view-only changes (a body made transparent): after a document change it
+            # walks every object, else a slice of them per pass (a full walk took 120 ms on 10 000 objects)
+            key = (d.Name, on)
+            if _THROUGH_GEN.get(key) == docgen.generation():
+                objects = docgen.slice_of("through:" + d.Name, objects, THROUGH_SLICE)
+        for obj in objects:
             vo = getattr(obj, "ViewObject", None)
             if vo is None:
                 continue
@@ -1143,7 +1323,13 @@ def apply_through(doc=None, tick=False):
                 _through.discard(key)
             if key in _through:
                 now.append(obj.Name)
+        if tick:
+            _THROUGH_GEN[(d.Name, on)] = docgen.generation()    # after our own Selectable writes
     return now
+
+
+_THROUGH_GEN = {}       # (document, on) -> generation of the last full pass
+THROUGH_SLICE = 1500    # objects a tick looks at when nothing in the document changed
 
 
 def unmark(doc):
@@ -1176,6 +1362,10 @@ class _ShiftWatch(QtCore.QObject):
 def _safe_through(tick=False):
     if tick and _busy():
         return              # fh261: the 1.5 s pass waits while a file opens or rebuilds (it walked every object then)
+    if tick:
+        from . import docgen
+        if docgen.interacting():
+            return          # not during a drag or a zoom: the next tick catches up
     try:
         apply_through(tick=tick)
     except Exception as error:

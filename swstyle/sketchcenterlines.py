@@ -1,19 +1,19 @@
 # -*- coding: utf-8 -*-
-""
+"""SolidWorks draws a closed sketch's centerlines and construction geometry in the graphics area
+and lets you pick them, in parts and assemblies: for mates (Concentric to a centerline) and for
+feature references (a revolve axis). FreeCAD leaves construction geometry out of the sketch's shape,
+so outside sketch edit it is neither drawn nor pickable.
 
+Each sketch with construction geometry gets a companion object, "<Sketch>_Centerlines"
+(Part::FeaturePython, hidden in the tree), in the sketch's container (an App::Part or Assembly; a
+sketch in a Body puts it in the Body's container). Its Shape holds the construction edges in that
+container's coordinates, drawn dash-dot like SolidWorks' centerlines, and it is shown exactly while
+the sketch is shown and not being edited.
 
-
-
-
-
-
-
-
-
-
-
-
-
+Picking: the companion's EdgeN is the sketch's construction geometry GeoIds[N-1]. reference_of()
+turns a pick into the sketch's own reference: (sketch, "AxisK") for a construction line (FreeCAD's
+revolve/groove axis name), (sketch, None, geo index) otherwise.
+"""
 
 _FW_SEEN = set()
 
@@ -34,7 +34,7 @@ import Part
 SUFFIX = "_Centerlines"
 TYPE = "SWSketchCenterlines"
 _PARAM = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Sketch"
-COLOUR = (0.25, 0.25, 0.25)
+COLOUR = (0.25, 0.25, 0.25)       # SolidWorks draws a closed sketch's centerlines dark grey, dash-dot
 
 
 def enabled():

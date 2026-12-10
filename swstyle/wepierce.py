@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Pierce Point (Structure System tab): Predefine Pierce Point, in a profile's own part.
 
-
-
-
-
-
-
-
+A profile is a part in the Weldment Profiles folder (Standard and Type folders, the part named for its size)
+whose sketch is the profile. Pierce Point names sketch points of it: pick the profile (its sketch), a point
+or vertex of that sketch (Pierce Point) and which pierce point it is (the Options: Center, Top Center, ...).
+Members of that profile then run through the named point when that pierce point is picked (Primary
+Member's Pierce Point, Structural Member's Locate Profile); without one, Center is the sketch's origin and the
+others are those spots of the profile's box. The points are kept on the sketch, in its own coordinates.
+"""
 
 _FW_SEEN = set()
 
@@ -96,7 +96,7 @@ def _list(name, colour, tip):
     w.setToolTip(tip)
     w.setMaximumHeight(26)
     if colour == "#d6ecff":
-        pmboxes.mark(w, True)
+        pmboxes.mark(w, True)        # the active box: SolidWorks 2024's light blue (pmboxes)
     else:
         w.setStyleSheet("QListWidget { background: %s; }" % colour)
     return w

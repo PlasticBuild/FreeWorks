@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2025's Defeature Silhouette method for parts.
 
-
-
-
-
-
-
-
-
-
-
-
-
+The part's bodies become one simple solid:
+- Bounding box: the box around them;
+- Cylindrical: a cylinder on their longest axis;
+- Polygon outline: the outline they cast on a plane (Top Plane unless one is picked), wrapped in a
+  convex polygon and extruded through the part along the plane's normal;
+- Tight fit outline: the outline itself, extruded the same way; Keep internal loops keeps the
+  holes in it (off: the outline is filled in).
+Output, as SolidWorks offers it:
+- Save as New Document: a new part holding the silhouette (the part is not changed);
+- Create New Configuration: a Defeature feature at the end of the Body, shown in a new
+  configuration (Defeature) and suppressed in the others.
+"""
 
 _FW_SEEN = set()
 
@@ -235,7 +235,7 @@ def to_new_configuration(body, kind, normal, keep_loops, name="Defeature"):
         doc.recompute()
     finally:
         doc.commitTransaction()
-
+    # SolidWorks 2023 SP1: the new configuration is derived from the one that was active, so it
     # follows the parent's later changes
     parent = t.active()
     if not cm.add_derived(t, parent, new):

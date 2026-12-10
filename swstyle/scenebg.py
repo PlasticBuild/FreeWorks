@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' default part scene behind the Light and Dark themes' 3D view.
 
+SolidWorks 2024's default background is not a plain top-to-bottom gradient: it is bright white at
+the top left, cools to a blue grey toward the upper right, darkest (#e1e4ea) just above a soft
+horizon at about 60 % of the height, and white again below it (the floor), a little grey at the very
+bottom. It stays put on screen whatever the view (Ati's SolidWorks: shots 01, 03, 11, 12, 16 and 21
+all have it, pixel for pixel). FreeCAD's gradient has only three bands, so the Light theme's own
+scene ("3 Point Faded") draws this grid of colours, sampled from those shots, behind the model:
+a full-view patch with one colour per grid point, blended between them, drawn first with no depth,
+not pickable and left out of Zoom to Fit. Dark (Ati wants a dark 3D view there; SolidWorks' Dark
+keeps its light scene) gets the same scene with its light levels laid onto dark greys. AMOLED and
+the scenes picked by hand keep FreeCAD's gradient. Param SolidWorksBackground (default on).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+A photo scene picked with Apply Scene (Rooftop, Courtyard Background, Warehouse ...) shows its photo
+behind the model, as SolidWorks does: the view ahead of the camera in the same place the RealView
+reflections come from (resources/environments/<name>_bg.jpg, softly blurred, CC0 from Poly Haven),
+filling the view without stretching, drawn first with no depth and not pickable, with or without
+RealView.
+"""
 
 _FW_SEEN = set()
 
@@ -41,7 +41,7 @@ from . import paths, style
 SETTING = "SolidWorksBackground"
 NAME = "SWSceneBackground"
 # Rows top to bottom, columns left to right, over the whole 3D view (grey levels sampled as RGB from
-
+# Ati's SolidWorks; 15 x 13 points).
 GRID = (
     ((251, 251, 251), (254, 254, 254), (254, 254, 254), (254, 254, 254), (254, 254, 254), (254, 254, 254), (254, 254, 254), (253, 253, 253), (247, 248, 249), (238, 239, 243), (228, 231, 240), (223, 227, 236), (226, 230, 239), (232, 235, 240), (235, 239, 242)),
     ((254, 254, 254), (254, 254, 254), (254, 254, 254), (254, 254, 254), (254, 254, 254), (254, 254, 254), (254, 254, 254), (249, 251, 250), (243, 244, 246), (232, 235, 240), (225, 229, 238), (222, 226, 235), (225, 229, 238), (231, 234, 239), (234, 237, 242)),
@@ -59,7 +59,7 @@ GRID = (
 )
 # Dark (Ati 21:55Z: the 3D view is dark in Dark): the same scene, its light levels laid onto the Dark
 # theme's greys, so the bright top left, the darker band over the horizon and the floor stay where
-
+# SolidWorks has them. Grey 220 (the darkest band) -> DARK_LOW, 254 (white) -> DARK_HIGH.
 DARK_LOW = (0x24, 0x26, 0x2A)
 DARK_HIGH = (0x45, 0x48, 0x4F)
 OWN_SCENES = (-1, 0)        # the theme's own scene, or 3 Point Faded picked by hand (the same scene)
@@ -87,9 +87,9 @@ def wanted():
 
 
 def options_background():
-    ""
-
-
+    """vd213: Options > Colors > Background appearance set to Plain, Gradient or Image file: the view shows that
+    (FreeCAD's Viewport Background colour, its Top/Bottom Gradient colours, or the picture), as SolidWorks does,
+    not the document scene. 'Use document scene background' keeps the scene."""
     import os
     try:
         fw = paths.params()
@@ -112,7 +112,7 @@ def _ray_again(userdata, action):
 
 
 def grid(theme=None):
-    ""
+    """The colours (0..1) for the theme: SolidWorks' own in Light, laid onto dark greys in Dark."""
     theme = theme or style.current_theme()
     out = []
     for row in GRID:

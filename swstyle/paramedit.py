@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-""
+"""SolidWorks' editable Parameters boxes for FreeWorks' sketch tool pages (fix57).
 
-
-
-
-
-
-
-
+In SolidWorks the Parameters of the Circle, Arc, Rectangle, Slot, Polygon, Ellipse and Point
+PropertyManagers show the entity being placed and, once it is placed, the last one: a value
+typed there changes that entity at once (the tool stays on). Here each box is wired to the
+last placement of the running FreeWorks tool (toolbase.Tool.placements): centres and corners
+are dragged by the solver (Sketch.movePoint, so relations hold), sizes are set on the geometry.
+A value held by a dimension does not change, as in SolidWorks.
+"""
 
 _FW_SEEN = set()
 
@@ -109,7 +109,8 @@ def read(kind, sketch, ids):
                 return {}
             c1, c2 = G[caps[0]].Center, G[caps[1]].Center
             return {"sx": c1.x, "sy": c1.y, "ex": c2.x, "ey": c2.y, "length": (c2 - c1).Length,
-                    "width": 2.0 * G[caps[0]].Radius}
+                    "width": 2.0 * G[caps[0]].Radius, "cx": 0.5 * (c1.x + c2.x), "cy": 0.5 * (c1.y + c2.y),
+                    "clength": (c2 - c1).Length}
         if kind == "rect":
             sides = _of(sketch, ids, "LineSegment", False)[:4]
             if len(sides) < 4:
@@ -299,6 +300,19 @@ def write(kind, sketch, ids, key, value, values=None):
             p = c1 + d * (value / d.Length)
             return (_solve_with(sketch, _pins([(caps[1], MID, p.x, p.y), (caps[0], MID, c1.x, c1.y)]))
                     or _move(sketch, caps[1], MID, p.x, p.y))
+        if key in ("cx", "cy"):      # the slot moves as a whole (ShapeRelations' centre Parameters)
+            dx = value - 0.5 * (c1.x + c2.x) if key == "cx" else 0.0
+            dy = value - 0.5 * (c1.y + c2.y) if key == "cy" else 0.0
+            return _solve_with(sketch, _pins([(caps[0], MID, c1.x + dx, c1.y + dy),
+                                              (caps[1], MID, c2.x + dx, c2.y + dy)]))
+        if key == "clength":        # longer or shorter about the centre
+            d = c2 - c1
+            if d.Length < 1e-9 or value <= 1e-9:
+                return False
+            m = (c1 + c2) * 0.5
+            half = d * (0.5 * value / d.Length)
+            a, b = m - half, m + half
+            return _solve_with(sketch, _pins([(caps[0], MID, a.x, a.y), (caps[1], MID, b.x, b.y)]))
         if key == "width":
             return _set_radius(sketch, caps[0], 0.5 * value)
         return False
@@ -417,7 +431,7 @@ def editing(fields):
 
 
 def placed_values(page, kind):
-    ""
+    """The last placed entity's Parameters (shown between placements, as SolidWorks does)."""
     tool = _tool(page)
     sketch = getattr(page, "sketch", None) or getattr(tool, "sketch", None)
     if tool is None or sketch is None:

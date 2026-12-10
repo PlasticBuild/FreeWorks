@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: editing a drawing table as SolidWorks does (its table right-click menu).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+A click on a table cell (Shift+click extends to a range) makes it the current cell; double-click edits its text.
+  Insert      Column Right, Column Left, Row Above, Row Below
+  Delete      Table, Column, Row
+  Merge Cells / Unmerge a Cell (the current range / the merged cell)
+  Sort        Ascending, Descending (by the current column, the header row stays)
+  Split       Horizontally Above / Below, Vertically Left / Right (the rest goes into a new table beside it;
+              the header row is repeated as SolidWorks does)
+  Merge Tables (the picked tables of one kind become one)
+  Move Column Left / Right, Formatting > Column Width..., Row Height..., Entire Table... (text size, lines)
+  Lock Column Width, Lock Row Height (an update keeps them), Table Header Top / Bottom
+  Anchor > Top Left, Top Right, Bottom Left, Bottom Right (the corner held at its place), Attach to Anchor
+  Set as Anchor (on the sheet format): where tables of a kind attach (Bill of Materials, Hole Table, ...)
+Tables are TechDraw spreadsheet views (drawtables): one spreadsheet unit is a pixel, 25.4 / 96 mm on the sheet.
+"""
 
 _FW_SEEN = set()
 
@@ -377,6 +377,10 @@ def write(t, rows, col_widths=None, row_heights=None, merged=None):
     apply_formats(t)
     sheet.recompute()
     t.Document.recompute()
+    try:
+        DT.sync_revision_symbols(t)          # revision symbols follow their row (DT.REV_SYMBOLS_FOLLOW_TABLE)
+    except Exception as _fw_err:
+        _fw_log("drawtableedit.py:revision symbols", _fw_err)
 
 
 def _physical_n(t, r, nr):
@@ -459,7 +463,7 @@ def delete_column(t, c):
     write(t, rs, ws, _row_heights(t), m)
 
 
-
+# SolidWorks 2026: a revision table's first row can be locked (Lock First Row): it can't be edited, deleted, hidden or
 # sorted away, so the release row stays while later revisions come and go
 LOCK_FIRST = "SWRevLockFirst"
 
@@ -718,8 +722,8 @@ def bom_view_rows(t, rs):
 
 
 class SortDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' table Sort dialog: Sort by, Then by, Then by (each Ascending / Descending), Do not change item
+    numbers (a BOM)."""
 
     def __init__(self, t, column=0, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -786,6 +790,28 @@ def _copy_table(t, rs, ws, label):
     return new
 
 
+def _split_prop(o, name, kind, value):
+    if name not in o.PropertiesList:
+        o.addProperty(kind, name, "FreeCAD", "split table: its pieces and their row counts")
+        o.setPropertyStatus(name, ["Hidden"])
+    setattr(o, name, value)
+
+
+def link_split(t, new, kept, moved):
+    """new (split off t below kept body rows, holding moved) recorded as a piece of t's first piece, right after
+    t, so Update Table shares the rows out again (DT.SPLIT_TABLES_FOLLOW)."""
+    doc = t.Document
+    root = doc.getObject(getattr(t, "SWSplitOf", "") or "") if getattr(t, "SWSplitOf", "") else None
+    root = root if root is not None and t.Name in list(getattr(root, "SWSplitPieces", []) or []) else t
+    names = list(getattr(root, "SWSplitPieces", []) or [])
+    at = names.index(t.Name) + 1 if t is not root else 0
+    names.insert(at, new.Name)
+    _split_prop(root, "SWSplitPieces", "App::PropertyStringList", names)
+    _split_prop(t, "SWSplitBody", "App::PropertyInteger", kept)
+    _split_prop(new, "SWSplitBody", "App::PropertyInteger", moved)
+    new.SWSplitOf = root.Name
+
+
 def split(t, mode, r, c):
     """mode: "Horizontally Above" / "Horizontally Below" (at row r), "Vertically Left" / "Vertically Right" (at
     column c). The part split off goes into a new table beside it."""
@@ -798,7 +824,13 @@ def split(t, mode, r, c):
             return None
         keep, rest = rs[:cut], rs[:1] + rs[cut:]
         write(t, keep, ws, None, [m for m in merges(t) if int(m.split(",")[2]) < cut])
-        return _copy_table(t, rest, ws, t.Label + " (split)")
+        new = _copy_table(t, rest, ws, t.Label + " (split)")
+        if DT.SPLIT_TABLES_FOLLOW:
+            try:
+                link_split(t, new, len(keep) - 1, len(rest) - 1)
+            except Exception as _fw_err:
+                _fw_log("drawtableedit.py:split link", _fw_err)
+        return new
     cut = c if mode.endswith("Left") else c + 1
     if cut <= 0 or cut >= len(rs[0]):
         return None
@@ -944,7 +976,7 @@ def edit_cell(t, r, c, text):
 # --------------------------------------------------------------------------- overridden and locked cells
 OVERRIDES = "SWBomOverrides"   # {"column title|part key": {"value": typed, "original": the model's}}
 CELL_LOCKS = "SWLockedCells"   # {"column title|part key" (BOM body) or "r,c": the text kept}
-OVERRIDE_COLOR = (0, 0, 255)
+OVERRIDE_COLOR = (0, 0, 255)   # SolidWorks shows an overridden BOM value in blue
 
 
 def _store_json(t, name, value, doc):
@@ -1201,10 +1233,10 @@ def format_rects(page):
 
 
 def format_anchor(page, kind):
-    ""
-
-
-
+    """SolidWorks' anchor point of a table kind on the sheet format, and the table corner that goes there:
+    the BOM's and weldment cut list's bottom right on the title block's top right corner; the revision table's top right in the
+    border's top right corner; the hole, bend, punch, weld and general tables' top left in the border's top left
+    corner. None when the format has no border rectangle (then the old fixed point is used)."""
     rects = format_rects(page)
     if not rects:
         return None
@@ -1287,8 +1319,8 @@ CORNERS = ("Top Left", "Top Right", "Bottom Left", "Bottom Right")
 
 
 def doc_anchor(t):
-    ""
-
+    """Options > Document Properties > Tables > <kind> > Anchor, when it was set for this document (or as the
+    default for new ones); "" when it never was, so a table keeps SolidWorks' own corner for its kind."""
     page = DOC_ANCHOR_PAGE.get(getattr(t, "SWTable", ""))
     if page is None:
         return ""
@@ -1301,8 +1333,8 @@ def doc_anchor(t):
 
 
 def anchor_corner(t):
-    ""
-
+    """The table's anchor corner: as set, else the Document Properties Anchor row, else SolidWorks' own for the
+    kind of table."""
     kind = getattr(t, "SWTable", "")
     return getattr(t, "SWAnchorCorner", "") or doc_anchor(t) or ("Bottom Right" if kind in ("BOM", "TitleBlock") else
                                                 "Top Left" if kind in ("Hole", "General", "Bend", "Punch")
@@ -1382,13 +1414,28 @@ COMMANDS = {
     "FreeWorks_DrawTableSaveAs": ("Save As...", "Save the table as a CSV or text file."),
     "FreeWorks_DrawTableSaveTemplate": ("Save as Template...",
                                         "Save the table as a table template (General Table > Table Template)."),
+    "FreeWorks_DrawTableDissolve": ("Dissolve", "List the subassembly's components in its place (the BOM keeps it "
+                                                "through updates)."),
+    "FreeWorks_DrawTableRestoreDissolved": ("Restore Restructured Components",
+                                            "Show the dissolved subassemblies as rows of their own again."),
     "FreeWorks_DrawSetAsAnchor": ("Set as Anchor", "On the sheet format: tables of a kind attach at the point "
                                   "clicked last."),
 }
 
+# SolidWorks' table right-click menu, for the right-click thread: (label, command), (label, [entries]), None
+BOM_ONLY = ("Hide", "Show", "Sort...", "Restore Original Value")     # SolidWorks shows these on a Bill of Materials only
+REV_ONLY = ("Lock First Row",)          # on a Revision Table only (SolidWorks 2026)
+DISSOLVE_ONLY = ("Dissolve", "Restore Restructured Components")    # BOM Dissolve (drawtables.BOM_DISSOLVE)
 
-BOM_ONLY = ("Hide", "Show", "Sort...", "Restore Original Value")
-REV_ONLY = ("Lock First Row",)
+
+def _dissolve_shown(t, label):
+    """Dissolve only on a subassembly's row, Restore only on a BOM with dissolved subassemblies; neither when off."""
+    if t is None or not DT.BOM_DISSOLVE:
+        return False
+    if label == "Dissolve":
+        cur = current()
+        return cur is not None and cur[0] is t and DT.dissolve_key(t, cur[1]) is not None
+    return bool(DT.dissolved(t))
 _FOR = [None]                             # the table the menu is being built for
 
 
@@ -1404,6 +1451,8 @@ class _TableMenu(list):
                 continue
             if e is not None and not rev and e[0] in REV_ONLY:
                 continue
+            if e is not None and e[0] in DISSOLVE_ONLY and not _dissolve_shown(t, e[0]):
+                continue
             yield e
 
 
@@ -1418,6 +1467,8 @@ TABLE_MENU = _TableMenu([
                 ("Row", "FreeWorks_DrawTableDeleteRow")]),
     ("Hide", [("Column", "FreeWorks_DrawTableHideColumn"), ("Row", "FreeWorks_DrawTableHideRow")]),
     ("Show", [("Hidden Columns", "FreeWorks_DrawTableShowColumns"), ("Hidden Rows", "FreeWorks_DrawTableShowRows")]),
+    ("Dissolve", "FreeWorks_DrawTableDissolve"),
+    ("Restore Restructured Components", "FreeWorks_DrawTableRestoreDissolved"),
     ("Merge Cells", "FreeWorks_DrawTableMergeCells"),
     ("Unmerge a Cell", "FreeWorks_DrawTableUnmergeCell"),
     ("Sort...", "FreeWorks_DrawTableSort"),
@@ -1627,7 +1678,7 @@ class _Command:
                 if "fwtbt" in (flt or "") and not os.path.splitext(path)[1]:
                     path += ".fwtbt"
             if path.lower().endswith(".fwtbt"):
-                DT.save_table_template(t, path)
+                DT.save_table_template(t, path)        # SolidWorks' Save As > table template
             else:
                 save_table(t, path)
             return
@@ -1702,6 +1753,10 @@ class _Command:
                 show_columns(t)
             elif n == "FreeWorks_DrawTableShowRows":
                 show_rows(t)
+            elif n == "FreeWorks_DrawTableDissolve":
+                DT.dissolve_row(t, r0)
+            elif n == "FreeWorks_DrawTableRestoreDissolved":
+                DT.restore_dissolved(t)
             elif n == "FreeWorks_DrawTableSplitAbove":
                 split(t, "Horizontally Above", r0, c0)
             elif n == "FreeWorks_DrawTableSplitBelow":
@@ -1763,10 +1818,108 @@ def _editing_format(page):
 LAST_POINT = []      # the last sheet point clicked (Set as Anchor)
 
 
+# --------------------------------------------------------------------------- Restructure (Indented BOM)
+ROW_DRAG = []      # the BOM row being dragged: (table, row, the table's X and Y at the press)
+
+
+def _whole_row(cur, t, r):
+    return cur is not None and cur[0] is t and cur[1] == r and cur[3] == r and cur[2] == 0 and \
+        cur[4] == size(t)[1] - 1
+
+
+def row_drag_start(page, hit, before, shift=False):
+    """A press on the picked row (Select > Row, or the row picked by a drag along it) of an Indented BOM starts
+    dragging the row (drawtables.BOM_RESTRUCTURE). True when it did."""
+    del ROW_DRAG[:]
+    if not DT.BOM_RESTRUCTURE or shift or hit is None:
+        return False
+    t, r, _c = hit
+    if not _is_bom(t) or getattr(t, "SWBomType", "") != "Indented" or r < 1 or not _whole_row(before, t, r):
+        return False
+    ROW_DRAG[:] = [(t, r, float(getattr(t.X, "Value", t.X)), float(getattr(t.Y, "Value", t.Y)))]
+    set_current(t, r, 0, r, size(t)[1] - 1)          # the row stays picked while it is dragged
+    try:
+        gv = D.page_view(page)
+        if gv is not None:
+            _drop_watch().watch(page, gv.viewport())
+    except Exception as _fw_err:
+        _fw_log("drawtableedit.py:row_drag", _fw_err)
+    return True
+
+
+def _say(text):
+    App.Console.PrintWarning("FreeCAD: Restructure: %s\n" % text)
+    try:
+        Gui.getMainWindow().statusBar().showMessage(text, 6000)
+    except Exception as _fw_err:
+        _fw_log("drawtableedit.py:say", _fw_err)
+
+
+def row_drop(page, p):
+    """The release of a row drag at sheet point p: over another row of the same BOM, the dragged component moves
+    there in the model (drawtables.restructure) and the table stays where it was; anywhere else, nothing new (the
+    table may have been moved)."""
+    if not ROW_DRAG:
+        return None
+    t, r, x, y = ROW_DRAG.pop()
+    now = (t.X, t.Y)
+    t.X, t.Y = x, y                                  # where the rows were when the drag began
+    hit = cell_at(t, p) if p is not None else None
+    if hit is None or hit[0] == r:
+        t.X, t.Y = now
+        return None
+    got = DT.restructure(t, r, hit[0])
+    if isinstance(got, str):
+        _say(got)
+    elif got:
+        moved, removed = got
+        if removed:
+            _say("%d mate(s) between the levels were removed." % removed)
+    return got
+
+
+class _RowDrop(QtCore.QObject):
+    """Waits for the mouse release that ends a BOM row drag on the sheet."""
+
+    def watch(self, page, viewport):
+        self.page, self.viewport = page, viewport
+        viewport.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        try:
+            if isinstance(event, QtCore.QEvent) and event.type() == QtCore.QEvent.MouseButtonRelease:
+                obj.removeEventFilter(self)
+                p = None
+                gv = obj.parent()
+                if isinstance(gv, QtWidgets.QGraphicsView):
+                    sp = gv.mapToScene(event.pos())
+                    p = (sp.x() / D.REZ, -sp.y() / D.REZ)
+                page = self.page
+                QtCore.QTimer.singleShot(0, lambda: row_drop(page, p))
+        except Exception as _fw_err:
+            _fw_log("drawtableedit.py:row_drop", _fw_err)
+        return False
+
+
+_DROP = []
+
+
+def _drop_watch():
+    if not _DROP:
+        _DROP.append(_RowDrop())
+    return _DROP[0]
+
+
 def sheet_press(page, p, shift=False):
     """drawselect's sheet click hook: the point, and the table cell under it."""
     LAST_POINT[:] = [p]
+    before = current() if DT.BOM_RESTRUCTURE else None
     hit = remember(page, p, shift)
+    if before is not None:
+        try:
+            row_drag_start(page, hit, before, shift)
+        except Exception as _fw_err:
+            _fw_log("drawtableedit.py:row_drag_start", _fw_err)
     try:
         from . import drawtablecells
         drawtablecells.on_press(page, hit)
@@ -1788,8 +1941,14 @@ def _open_bom_pm():
 
 
 def bom_pm(page, hit):
-    ""
+    """SolidWorks: picking a Bill of Materials shows its PropertyManager; picking the empty sheet closes it."""
     from . import drawtables as DT
+    try:                # a Hole Table, Revision Table or Table picked: its PM (drawtablepick, off unless TablePickPM)
+        from . import drawtablepick
+        if drawtablepick.on_pick(page, hit):
+            return
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: table PM: %s\n" % error)
     pm = _open_bom_pm()
     if hit is None:
         if pm is not None and Gui.Control.activeDialog():
@@ -1806,7 +1965,7 @@ def bom_pm(page, hit):
 
 
 def sheet_double_click(page, p):
-    ""
+    """A double-click on a table cell edits its text (SolidWorks). True when it was a table."""
     hit = remember(page, p)
     if hit is None:
         return False

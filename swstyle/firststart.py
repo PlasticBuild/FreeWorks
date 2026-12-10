@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The Light / Dark choice on FreeCAD's first-start page picks the FreeWorks theme.
 
-
-
-
-
-
-
+FreeCAD's Start page opens with a Theme row (FreeCAD Light, FreeCAD Dark) on a new profile and
+again under "Open First Start Setup". Those buttons only apply FreeCAD's own preference pack, which
+the look overrides at the next start. Here they are named after FreeWorks, show the FreeWorks theme
+that is on, and a click switches the FreeWorks theme (style.set_theme) right after FreeCAD's pack
+is applied, so the panes, the 3D view and the sketch colours follow at once.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
@@ -15,7 +15,7 @@ from . import paths, style
 
 WIDGET = "ThemeSelectorWidget"
 HOOKED = "swFreeWorksTheme"
-
+# FreeCAD's button text (in English, or the translation) -> the FreeWorks theme
 BUTTONS = (("FreeCAD Light", "Light"), ("FreeCAD Dark", "Dark"))
 _timer = None
 
@@ -25,7 +25,7 @@ def _translated(text):
 
 
 def _theme_of(button):
-    ""
+    """The FreeWorks theme a Start page button stands for, or None (Classic, or not a theme)."""
     hooked = button.property(HOOKED)
     if hooked:
         return hooked

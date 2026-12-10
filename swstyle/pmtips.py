@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""Tooltips for PropertyManager fields that have none, in SolidWorks' style: the field's title in
+bold, then one line on what it does (our own words). A field is named by its own text (check box,
+radio button, button), else by the label beside it or the group it is in. Fields with a tooltip of
+their own keep it."""
 
 _FW_SEEN = set()
 

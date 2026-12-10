@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Align Grid/Origin (Tools > Sketch Tools > Align > Grid/Origin).
 
+The Modify Sketch Grid/Origin PropertyManager moves the sketch's origin to a
+picked point and turns its X axis along a picked line or edge; the grid, the
+origin arrows and what counts as horizontal and vertical follow. The sketch
+itself stays where it is: every entity keeps its place on the part, so the
+features built on the sketch do not change.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD keeps a sketch's axes in its placement, so the placement (the
+attachment offset of an attached sketch) takes the new origin and the
+geometry is moved back by the same amount. Relations and dimensions that
+lean on the old axes keep meaning what they meant: the old axes stay in the
+sketch as two locked construction lines, and with a turn, Horizontal and
+Vertical become Parallel to them, a dimension along X or Y becomes the
+length of a locked-direction construction leg, and an angle from the X axis
+an angle from the old X axis. Each changed relation keeps its place, name
+and driving state, so expressions on named dimensions still work. Reset
+goes back to the sketch's first origin.
+"""
 
 _FW_SEEN = set()
 

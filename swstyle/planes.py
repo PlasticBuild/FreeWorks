@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The picked plane shown in the 3D view, as in SolidWorks.
 
-
-
-
-
-
-
-
-
-
-
-
+Pick Top Plane, Front Plane or Right Plane in SolidWorks' tree and the plane appears
+in the 3D view: a light blue square sized to the part, with handles and its name in
+a corner. FreeCAD draws nothing for a picked origin plane while the origin is hidden,
+which it is by default. This module draws the picked planes over the model, sized to
+the body's shape, and takes them away when the pick ends. 
+Shown planes (View > Hide / Show > Planes) are drawn the SolidWorks way too (Ati's reference,
+2026-10-28): a thin blue outline with no fill, the name written along the top edge in the plane
+itself, and dotted lines where two shown planes cross. FreeCAD's own small coloured squares are
+made invisible but stay pickable. Nothing in the document changes.
+Mod/FreeWorks PickedPlane false switches it off.
+"""
 
 _FW_SEEN = set()
 
@@ -36,7 +36,7 @@ ANNOTATION = "SWStylePickedPlane"
 PLANE = "App::Plane"
 DATUMS = ("PartDesign::Plane", "Part::DatumPlane")    # the person's own planes (Plane1...)
 ORIGIN = "App::Origin"
-
+# a picked plane, as SolidWorks 2024 draws it: no fill, a thin light blue outline (sampled
 # #5aa1f3 to #6fb4f5), round dots on the corners and edge middles, the name in the plane
 LINE = {False: "0.353 0.631 0.953", True: "0.502 0.706 1.0"}
 DOT = 7                      # the handle dots, in pixels across
@@ -44,7 +44,7 @@ MARGIN = 0.12                # the plane reaches this much past the part, in par
 LEAST = 25.0                 # half size of the plane when the body has no shape yet, in mm
 TEXT_IN = 0.04               # the name sits this far inside the corner, in parts of the size
 TEXT_SIZE = 0.055            # a shown plane's name, in parts of the plane's size
-
+# a shown plane: SolidWorks' outline blue (sampled #5b8cef on the light view), lighter on dark views
 SHOWN_LINE = {False: "0.357 0.549 0.937", True: "0.502 0.659 1.0"}
 CROSS_LINE = {False: "0.1 0.1 0.1", True: "0.72 0.72 0.72"}      # dotted, where two shown planes cross
 MUTE = "SWPlaneMute"         # the node that makes FreeCAD's own drawing of a shown plane invisible
@@ -101,8 +101,8 @@ def _datum_coords(plane):
 
 
 def manual_box(plane):
-    ""
-
+    """An origin plane's own size once its handles were dragged (SWPlaneBox: umin, umax, vmin, vmax in
+    the plane's coordinates), else None: it is sized to the part (SolidWorks: a resized plane keeps its size)."""
     try:
         box = [float(x) for x in (getattr(plane, "SWPlaneBox", None) or [])]
     except Exception:
@@ -141,7 +141,7 @@ def extents(plane):
     if not us:
         return o, u, v, -LEAST, LEAST, -LEAST, LEAST
     umin, umax, vmin, vmax = min(us), max(us), min(vs), max(vs)
-
+    # sized to the part, however small (SolidWorks); LEAST is only for a body with no shape yet
     size = max(umax - umin, vmax - vmin)
     if size < 1e-6:
         return o, u, v, -LEAST, LEAST, -LEAST, LEAST
@@ -211,7 +211,7 @@ def inventor(planes, shown=()):
              "LightModel { model BASE_COLOR }"]
     plain = [p for p in shown if p not in planes]
     for p in shown:
-        if is_datum(p):
+        if is_datum(p):            # a shown Plane1: SolidWorks' outline and name, in its own frame
             o, u, v = extents(p)[:3]
             lines += ["Separator {", "Transform { translation %s rotation %s }" % (_p(o), _frame(u, v)),
                       _local(p, dark).split("\n", 1)[1], "}"]
@@ -258,8 +258,8 @@ def _dot_marker():
 
 
 def _name_in_plane(plane):
-    ""
-
+    """Inventor lines writing the plane's name in the plane itself, along its top left edge, so it
+    turns and foreshortens with the plane (SolidWorks' picked plane, like a shown one)."""
     o, u, v, umin, umax, vmin, vmax = extents(plane)
     size = max(umax - umin, vmax - vmin)
     h = TEXT_SIZE * size
@@ -300,8 +300,17 @@ def picked_planes(doc_name):
 def shown_planes(doc_name):
     """The origin planes FreeCAD shows (View > Hide / Show > Planes, or the origin shown)."""
     doc = App.getDocument(doc_name)
-    return [o for o in doc.Objects if (o.TypeId == PLANE and _origins(o) and drawn_by_freecad(o))
-            or (o.TypeId in DATUMS and _datum_shown(o))]
+    # the planes and datums are kept for the documents' generation; only their few visibilities are read
+    # each pass (the pass walked every object, 40 ms on 10 000 objects)
+    # (a shown origin's or plane's Visibility is a document property too: a change moves the generation)
+    from . import docgen
+    origin_planes = docgen.cached(("shown_origin_planes", doc.Name), lambda: [
+        o for o in docgen.objects_of_type(doc, PLANE) if _origins(o) and drawn_by_freecad(o)])
+    datums = [o for o in docgen.objects_of_type(doc, *DATUMS) if _datum_shown(o)]
+    if not datums:
+        return list(origin_planes)
+    names = {o.Name for o in origin_planes} | {o.Name for o in datums}
+    return [o for o in docgen.objects_of_type(doc, PLANE, *DATUMS) if o.Name in names]
 
 
 def _datum_shown(plane):
@@ -386,8 +395,8 @@ def _mute_datum(plane, on):
 
 
 def mute(plane, on=True, dark=False):
-    ""
-
+    """Puts the SolidWorks drawing in place of FreeCAD's own small square for a shown plane (it
+    stays pickable and highlights as FreeCAD's did), or gives FreeCAD's back."""
     if is_datum(plane):
         try:
             return _mute_datum(plane, on)
@@ -501,12 +510,12 @@ class PickedPlane(QtCore.QObject):
         except Exception as _fw_err:
             _fw_log("planes.py:380", _fw_err)
         try:
-            from . import originaxes
+            from . import originaxes      # no origin axis lines through the part (SolidWorks)
             originaxes.start()
         except Exception as _fw_err:
             _fw_log("planes.py:385", _fw_err)
         try:
-            from . import datumsize
+            from . import datumsize       # new planes sized to the model (SolidWorks)
             datumsize.start()
         except Exception as _fw_err:
             _fw_log("planes.py:datumsize", _fw_err)
@@ -535,7 +544,7 @@ class PickedPlane(QtCore.QObject):
             self._mute(name, shown)
             if any(is_datum(p) or _origins(p) for p in picked):
                 try:
-                    from . import planehandles
+                    from . import planehandles      # its handles drag to resize it (SolidWorks)
                     planehandles.watch(name)
                 except Exception as _fw_err:
                     _fw_log("planes.py:handles", _fw_err)

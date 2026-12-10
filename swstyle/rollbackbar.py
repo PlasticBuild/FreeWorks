@@ -1,36 +1,36 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' rollback bar in the FeatureManager tree.
 
+SolidWorks draws a blue bar across the FeatureManager tree under the last feature. Drag it up
+with the hand pointer and the part rolls back: the features under the bar turn grey and drop
+out of the model, and a new feature goes in at the bar. A right-click on the bar offers Roll
+Forward, Roll to Previous and Roll to End, and Rollback on a feature's pop-up toolbar puts the
+bar just above that feature.
 
+PartDesign has the same idea in a body's Tip: the body's shape is the Tip's, and a new feature
+goes in right after the Tip. So the bar is drawn over FreeCAD's own tree, for each body open
+in it, just above the first solid feature after the Tip, and moving the bar moves the Tip the
+way FreeCAD's Set Tip does: the new Tip shown, the old one hidden and the part rebuilt, in one
+Undo step. The bar stops under the body's first solid feature: with no Tip at all FreeCAD would
+add a new feature at the end of the body, not at the bar. Not while a feature or a sketch is
+being edited.
 
+Grey text means rolled back, as in SolidWorks. FreeCAD greys the whole row of anything
+hidden, and a body hides every feature but its Tip, so the features above the bar would look
+rolled back too. So in a body the text of every row above the bar is drawn as usual and the
+text under the bar grey, whatever is shown. Icons stay FreeCAD's: a hidden sketch or plane
+keeps its grey icon (SolidWorks fades the icon of a hidden one too), only a feature's own icon
+is drawn as usual above the bar (that a body shows one feature at a time is FreeCAD's own
+business) and grey under it. Rows with an error, a rebuild due or suppressed keep FreeCAD's
+look and marks. FreeCAD's own look comes back when the bar is turned off.
 
+A click on the bar picks it (it is drawn darker); then Up and Down move it one feature at a time,
+each a rebuild of its own (SolidWorks' arrow key navigation of the rollback bar). Escape or a click
+anywhere else lets go of it.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+A body opens in the tree the first time it shows up, as SolidWorks always lists a part's
+features. Mod/FreeWorks RollbackBar false turns all of this off.
+"""
 
 _FW_SEEN = set()
 
@@ -54,7 +54,7 @@ from .widgets import alive
 Qt = QtCore.Qt
 
 PARAM = "RollbackBar"
-
+# Ati's SolidWorks 2024 picture at 200 %: 5 px of #368EC4 over 1 px of #23129D, across the tree
 LIGHT = QtGui.QColor(54, 142, 196)
 DARK = QtGui.QColor(35, 18, 157)
 LIGHT_PX, DARK_PX = 2.5, 0.5     # logical pixels
@@ -62,7 +62,7 @@ GRAB = 4                         # px from the bar's middle where the hand point
 TICK = 250                       # ms between looks at the tree and the bodies' Tips
 BODY = "PartDesign::Body"
 MENU = (("RollForward", "Roll Forward"), ("RollToPrevious", "Roll to Previous"), ("RollToEnd", "Roll to End"),
-        ("DeleteBelow", "Delete Features Below Rollback"))
+        ("DeleteBelow", "Delete Features Below Rollback"))   # SolidWorks 2025
 
 
 def _role(value):
@@ -78,7 +78,7 @@ def enabled():
 
 # --------------------------------------------------------------------------- bodies and Tips
 def arrow_keys():
-    ""
+    """Options > FeatureManager > Arrow key navigation (on, as in SolidWorks)."""
     try:
         from . import optionspages
         return optionspages.stored("Fixed", "Arrow key navigation", False)
@@ -118,7 +118,7 @@ def body_of(obj):
 
 
 def editing():
-    ""
+    """A feature dialog or a sketch is open: SolidWorks does not roll back then either."""
     try:
         if Gui.Control.activeDialog():
             return True
@@ -130,10 +130,10 @@ def editing():
 
 
 def tip_before(body, feature):
-    ""
-
-
-
+    """The Tip that puts the bar just above a solid feature: the solid feature before it. Above the
+    first one: the object right before it in the body (its sketch), so the whole part rolls back as
+    in SolidWorks and a new feature still goes in at the bar; None when there is nothing before it
+    (a Tip of None would send a new feature to the end of the body), where the bar does not go."""
     solids = solid_features(body)
     names = [obj.Name for obj in solids]
     if feature.Name not in names:
@@ -142,7 +142,7 @@ def tip_before(body, feature):
     if k > 0:
         return solids[k - 1]
     # above the first feature: no Tip. A sketch as the Tip put the Body itself in error ("Linked
-
+    # object is not a PartDesign feature", a red mark and a What's Wrong row SolidWorks never
     # shows); a new feature still goes in at the bar (_NewAboveFirst)
     return None
 
@@ -154,8 +154,8 @@ T_FROZEN = "The rollback bar cannot go above the Freeze bar: move the Freeze bar
 
 
 def above_freeze(body, tip):
-    ""
-
+    """True when the bar under tip (None: above the first feature) would roll back a frozen feature:
+    SolidWorks stops the rollback bar at the Freeze bar."""
     try:
         from . import freezebar
         if not freezebar.enabled():
@@ -183,10 +183,10 @@ HIDDEN = "SWRolledBackHidden"      # the body's items the bar hid (shown again w
 
 
 def hide_below(body):
-    ""
-
-
-
+    """SolidWorks hides everything under the rollback bar (sketches, planes and features alike) and
+    shows it again on roll forward. FreeCAD's Tip only decides the body's shape: a sketch under the
+    bar stayed on screen (Ati 11-22). The items hidden here are kept on the body, so a part saved
+    rolled back still shows them again when it is rolled forward after reopening."""
     try:
         below = {o.Name for o in Rolls.below(body)}
         tip = body.Tip
@@ -329,8 +329,8 @@ class Rolls:
         return group[names.index(tip.Name) + 1:]
 
     def delete_below(self, body, ask=True):
-        ""
-
+        """SolidWorks 2025: deletes every feature under the rollback bar, as one Undo step. The bar
+        stays where it is, now at the end."""
         items = self.below(body)
         if not items:
             return False
@@ -373,9 +373,9 @@ ROLLS = Rolls()
 
 
 class _NewAboveFirst:
-    ""
-
-
+    """Rolled back above a first feature that has nothing before it the body has no Tip, and FreeCAD
+    would add a new feature at the end, under the rolled back ones. SolidWorks puts it at the bar:
+    the new object moves to the top of the body's history."""
 
     def slotCreatedObject(self, obj):
         doc = obj.Document
@@ -423,8 +423,8 @@ def _watch_new():
 
 
 def can_roll_back(feature):
-    ""
-
+    """Rollback for a feature picked in the tree: any solid feature of the body, the first one too
+    (SolidWorks rolls back above the first feature: only the origin and planes stay)."""
     if not enabled() or editing():
         return False
     body = body_of(feature)
@@ -436,7 +436,7 @@ def can_roll_back(feature):
         return False
     before = tip_before(body, feature)
     if above_freeze(body, before):
-        return False
+        return False                # frozen: the rollback bar stops at the Freeze bar (SolidWorks)
     return before is None or before.Name != body.Tip.Name
 
 
@@ -445,8 +445,8 @@ def roll_back_to(feature):
 
 
 def step_back_feature():
-    ""
-
+    """Rollback with nothing picked: the feature the bar is under now (the body's Tip), so the bar
+    goes up one feature, as one drag step of SolidWorks' bar. None when the bar is at the top."""
     if Gui.Selection.getSelection():
         return None
     body = None
@@ -468,7 +468,7 @@ def mark_error_roll(body):
 
 
 def bar_tip(body):
-    ""
+    """The bar's tooltip: SolidWorks explains it only after Stop and Repair rolled the part back."""
     if body is not None and Rolls.key(body) in ROLLS.errors:
         from .stoprepair import ROLLBACK_TIP
         return ROLLBACK_TIP
@@ -524,8 +524,8 @@ def _recomputing():
 
 
 def body_rows(tree, every=False):
-    ""
-
+    """(document, body, model index) for each body row in the tree whose document is open; with
+    every, also the ones inside folded rows. The SolidWorks-ordered tree (fmtree) knows its own."""
     own = getattr(tree, "fm_body_rows", None)
     if own is not None:
         return own(every)
@@ -597,7 +597,7 @@ def body_children(tree, body, index):
         rows.append((child, None))
         text = child.data(Qt.DisplayRole)
         if text in folder_labels:
-
+            # a SolidWorks folder: the bar also goes between the features inside it
             rows.extend((model.index(k, 0, child), child) for k in range(model.rowCount(child)))
     objs = []
     for child, _in in rows:
@@ -610,7 +610,7 @@ def body_children(tree, body, index):
                 and (obj.Name in solid or (_in is None and rolled)):
             back = True         # any item after the Tip (a sketch or plane under the bar too)
         elif not back and obj is not None and treefolders.is_folder(obj):
-
+            # a folder whose features are all rolled back is rolled back too: SolidWorks greys it and
             # the bar goes above it, right after the last live feature
             inside = [objs[j] for j in range(k + 1, len(rows)) if rows[j][1] == child
                       and objs[j] is not None and objs[j].Name in solid]
@@ -621,7 +621,7 @@ def body_children(tree, body, index):
 
 
 def folder_back(folder):
-    ""
+    """A folder of a body whose features are all rolled back: SolidWorks greys its row too."""
     try:
         if not enabled():
             return False
@@ -640,8 +640,8 @@ def folder_back(folder):
 
 
 def folders_to_open(tree, body, index):
-    ""
-
+    """The folded folders of the body the bar has to go into: a live feature and a rolled-back one
+    in the same folder (SolidWorks opens it, the bar then sits between them)."""
     out, seen = [], {}
     for child, obj, back in body_children(tree, body, index):
         parent = child.parent()
@@ -683,7 +683,7 @@ def layout(tree, doc, body, index):
         if obj is None:
             continue
         if obj.Name not in solid_names:
-
+            # a sketch or plane row of its own: the bar may go above it too (SolidWorks), the Tip is
             # the last solid feature before it
             k = order.get(obj.Name)
             if k is not None and obj.TypeId != "App::Origin":
@@ -691,7 +691,7 @@ def layout(tree, doc, body, index):
                 gaps.append((top, before[-1] if before else None))
             continue
         if first:
-            gaps.append((top, None))
+            gaps.append((top, None))        # above the first feature: SolidWorks lets the bar go there
         else:
             gaps.append((top, solids[solid_names.index(obj.Name) - 1]))
         first = False
@@ -815,6 +815,14 @@ _MARKS = {}
 def _mark(name, dpr):
     """One of FreeCAD's small marks on a tree icon, 10 px as FreeCAD draws them."""
     key = (name, dpr)
+    if key not in _MARKS and name == "overlay_recompute":
+        try:
+            from . import treerebuild       # treerebuild-050: SolidWorks' rebuild symbol (off by default)
+            own = treerebuild.mark_pixmap(dpr)
+            if own is not None:
+                _MARKS[key] = own
+        except Exception as _fw_err:
+            _fw_log("rollbackbar.py:treerebuild", _fw_err)
     if key not in _MARKS:
         pixmap = None
         try:
@@ -839,9 +847,9 @@ def _mark(name, dpr):
 
 
 def _marks(obj, body):
-    ""
-
-
+    """The marks FreeCAD draws in colour on top of a greyed icon (Tree.cpp): a sketch's 'not fully
+    constrained'. Not the Tip's green arrow: SolidWorks puts no mark on the last feature, the
+    rollback bar alone shows where the model ends."""
     out = []
     if obj.TypeId == "Sketcher::SketchObject" and not getattr(obj, "FullyConstrained", True):
         out.append("Sketcher_NotFullyConstrained")
@@ -882,7 +890,7 @@ def row_icon(tree, obj, body, grey, quiet=False):
     marks = [_mark(name, dpr) for name in _marks(obj, body)]
     status = _status_mark(obj)
     if quiet and status == "overlay_recompute":
-
+        # asmpkg347: SolidWorks puts no rebuild mark on a feature under the rollback bar or suppressed.
         # The rollback hold (rollbackhold) leaves those touched on purpose: they rebuild when the bar moves down.
         status = None
     status = _mark(status, dpr) if status else None
@@ -1000,8 +1008,8 @@ class RollbackBar(QtCore.QObject):
 
     # ------------------------------------------------------------ the tree
     def _find_tree(self):
-        ""
-
+        """The tree the bars go on: the SolidWorks-ordered one (fmtree) over FreeCAD's tree when it
+        is up, else FreeCAD's."""
         pane = getattr(self.shell, "left_pane", None)
         tree = pane.tree_widget() if pane is not None and alive(pane) else None
         if tree is None and self.tree is not None and alive(self.tree):
@@ -1064,6 +1072,12 @@ class RollbackBar(QtCore.QObject):
         if not enabled():
             self.detach()
             return
+        try:
+            from . import docgen
+            if docgen.interacting():
+                return          # not during a drag or a zoom in the view: the next tick catches up
+        except Exception as _fw_err:
+            _fw_log("rollbackbar.py:interacting", _fw_err)
         if _recomputing():
             self._looks_last = None      # one full pass when the rebuild ends
             return
@@ -1095,7 +1109,16 @@ class RollbackBar(QtCore.QObject):
 
     @staticmethod
     def _looks_sig():
-        """What the grey-under-the-bar looks hang on: each open document's bodies, their Tip and size."""
+        """What the grey-under-the-bar looks hang on: each open document's bodies, their Tip and size
+        (kept for the documents' generation: it walked every object of every document 4 times a second)."""
+        try:
+            from . import docgen
+            return docgen.cached(("rollback_looks",), RollbackBar._looks_sig_now)
+        except Exception:
+            return RollbackBar._looks_sig_now()
+
+    @staticmethod
+    def _looks_sig_now():
         out = []
         for doc in App.listDocuments().values():
             for obj in doc.Objects:
@@ -1105,7 +1128,7 @@ class RollbackBar(QtCore.QObject):
         return tuple(out)
 
     def _open_new_bodies(self, tree):
-        ""
+        """SolidWorks always lists the features: a body opens the first time it shows up."""
         self._opened = [p for p in self._opened if p.isValid()]
         for doc, body, index in body_rows(tree):
             if any(p == index for p in self._opened):
@@ -1120,7 +1143,7 @@ class RollbackBar(QtCore.QObject):
         self._looks_soon()
 
     def _open_folders(self, body):
-        ""
+        """The bar went into a folded folder: SolidWorks opens it so the bar shows between its features."""
         tree = self.tree
         if tree is None or not alive(tree):
             return
@@ -1206,7 +1229,7 @@ class RollbackBar(QtCore.QObject):
         key = (obj.Document.Name, obj.Name)
         colour = _fg(index)
         palette = self.source.palette()
-        grey = back or bool(getattr(obj, "Suppressed", False))
+        grey = back or bool(getattr(obj, "Suppressed", False))     # SolidWorks greys a suppressed feature too
         if grey:
             wrong = colour != palette.color(QtGui.QPalette.Disabled, QtGui.QPalette.Text)
         else:
@@ -1215,7 +1238,7 @@ class RollbackBar(QtCore.QObject):
         if not wrong and known is not None and (len(known) < 4 or known[3] != _icon_key(index)):
             wrong = True
         if not wrong and known is None and _is_tip(obj, body):
-            wrong = True
+            wrong = True        # FreeCAD's icon of the Tip carries its green arrow: the plain one, as SolidWorks
         if not wrong and known is None and grey and _status_mark(obj) == "overlay_recompute":
             wrong = True        # asmpkg347: FreeCAD's icon of a held (touched) feature under the bar carries its rebuild mark
         if wrong:
@@ -1464,7 +1487,7 @@ class RollbackBar(QtCore.QObject):
 
     # ------------------------------------------------------------ the menu
     def open_menu(self, key, global_pos):
-        ""
+        """Roll Forward, Roll to Previous and Roll to End, as on SolidWorks' bar."""
         body = self._body(key)
         if body is None:
             return None

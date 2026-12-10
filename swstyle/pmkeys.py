@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks habits in the PropertyManager fields.
 
+- Fillet, Chamfer, Shell and Draft keep taking picks after a size is typed. FreeCAD's panels
+  end picking whenever a value changes (setSelectionMode(none) / setButtons(none)), so in
+  SolidWorks order (size first, then edges) the edges were never added and OK failed.
+- Enter in a field takes the value and is OK, as in SolidWorks.
+- Extrude and Cut start with the depth used last time.
+- OK on a Fillet or Chamfer with nothing picked keeps the PropertyManager open (SolidWorks does
+  nothing) instead of FreeCAD's "Fillet not possible on selected shapes" box.
+- OK on a Revolve or Cut-Revolve with no Axis of Revolution, or with an axis it cannot revolve
+  about, keeps the PropertyManager open with a hint instead of FreeCAD's "Input error" box.
 
-
-
-
-
-
-
-
-
-
-
-
+install(view) is idempotent; propertymanager calls it on every refresh of the panel.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -40,7 +40,6 @@ PICKED_DRESSUPS = {"PartDesign::Fillet": "Select items to fillet",
                    "PartDesign::Chamfer": "Select items to chamfer"}
 REVOLVES = ("PartDesign::Revolution", "PartDesign::Groove")
 NO_AXIS = "Select an axis of revolution"
-WAITING = "Select reference"     # FreeCAD's axis list while it waits for a pick
 DEPTHS = {"PartDesign::Pad": "LastExtrudeDepth", "PartDesign::Pocket": "LastCutDepth"}
 _new = set()        # (document, name) of Extrudes and Cuts made since the panel last looked
 _keepers = {}       # id(view) -> PickKeeper
@@ -122,21 +121,18 @@ def nothing_picked():
     return hint if base is None or not base[1] else None
 
 
-def _axis_waiting():
-    for combo in Gui.getMainWindow().findChildren(QtWidgets.QComboBox, "axis"):
-        if _alive(combo) and combo.currentText().endswith(("\u2026", "...")):
-            return True
-    return False
-
-
 def no_axis():
     """The hint to show when the open Revolve has no usable axis, else None."""
     obj = _editing()
     if obj is None or obj.TypeId not in REVOLVES:
         return None
-    if _axis_waiting():
+    from . import revolvepm
+    if revolvepm.waiting_for_axis(obj):
         return NO_AXIS
     try:
+        axis = obj.ReferenceAxis
+        if not axis or axis[0] is None:
+            return NO_AXIS
         if "Touched" in obj.State:
             obj.Document.recompute()
         if obj.isValid():
@@ -186,9 +182,9 @@ REQUIRED_BOXES = ("SWStyle_SweepProfile", "SWStyle_SweepPath", "SWStyle_LoftProf
 
 
 def empty_box(window):
-    ""
-
-
+    """The hint when the page still waits for a pick in an empty selection box (the pink one):
+    OK then would hand FreeCAD a feature without its path or profile (Sweep: "No spine linked",
+    a modal error; Loft on the PC: a crash), where SolidWorks just says what it needs (pkg99)."""
     if window is None:
         return None
     try:
@@ -222,8 +218,8 @@ ADDSUB = ("PartDesign::Pad", "PartDesign::Pocket", "PartDesign::Revolution", "Pa
 
 
 def _crosses_itself(shape, tol=1e-6):
-    ""
-
+    """True when a wire of a profile crosses or touches itself away from the ends its edges share
+    (a bow-tie), which SolidWorks refuses as a self-intersecting contour."""
     for wire in shape.Wires:
         edges = wire.Edges
         if len(edges) < 3 or len(edges) > 400:
@@ -266,10 +262,10 @@ def _profiles(obj):
 
 
 def bad_result():
-    ""
-
-
-
+    """rv31: the hint when the open Extrude, Revolve, Sweep or Loft would leave a feature SolidWorks
+    refuses: a profile that crosses itself, no solid at all (a bow-tie swept), or an invalid,
+    self-intersecting solid (a path tighter than the profile). FreeCAD builds those without an error,
+    so OK kept them in the tree. Else None (FreeCAD's own errors keep their own message)."""
     obj = _editing()
     if obj is None or obj.TypeId not in ADDSUB:
         return None
@@ -299,9 +295,9 @@ FAILED_WORDS = (("Finding axis failed", "Place the hole first: a point or a circ
 
 
 def failed_result():
-    ""
-
-
+    """pkg429: the reason, in the page's warning box, when the open feature is in error, else None.
+    FreeCAD's own pages (Hole on a face with no positions) took OK, kept the page open and said
+    nothing; SolidWorks says why in the PropertyManager."""
     obj = _editing()
     if obj is None or not getattr(obj, "TypeId", "").startswith("PartDesign::") or obj.TypeId == "PartDesign::Body":
         return None
@@ -331,7 +327,7 @@ BLOCKED = "Correct the value marked in red first."
 
 
 def missing(window):
-    ""
+    """What a page whose OK is not ready still needs, in SolidWorks' words where we know them."""
     hint = empty_box(window)
     if hint:
         return hint
@@ -363,8 +359,8 @@ def rebuilding():
 
 
 def when_idle(fn, widget=None, tries=0):
-    ""
-
+    """Run fn now, or as soon as the rebuild in progress is done (as SolidWorks finishes the
+    preview before it takes OK). A widget that is gone by then cancels it."""
     if rebuilding() and tries < 1200:          # 3 minutes at most
         QtCore.QTimer.singleShot(150, lambda: when_idle(fn, widget, tries + 1))
         return False
@@ -375,9 +371,9 @@ def when_idle(fn, widget=None, tries=0):
 
 
 def accept(native):
-    ""
-
-
+    """The green check: press the panel's OK unless SolidWorks would just wait for picks, or a
+    field on the page cannot be read (pmmessage). OK is never greyed (NO DEAD CONTROLS): pressed
+    before the page is ready it says in red what is still missing."""
     if rebuilding():
         when_idle(lambda: accept(native), native)
         return
@@ -413,9 +409,9 @@ def accept(native):
 
 
 def take_typed():
-    ""
-
-
+    """A number still being typed when the check is clicked counts, as in SolidWorks: the page's
+    fields take a value when the typing ends, and a click on the check does not end it (the Rib
+    PM's Thickness typed as 6 and OK'd built a 10 mm rib)."""
     try:
         from PySide import QtWidgets
         for dock in Gui.getMainWindow().findChildren(QtWidgets.QDockWidget):
@@ -435,7 +431,7 @@ ANGLE_RANGE = "Please enter a number greater than or equal to 0\u00b0 and less t
 
 
 def _balloon(field, text):
-    ""
+    """SolidWorks' field check: a balloon tip at the field, the text left selected, focus kept."""
     try:
         edit = field.lineEdit()
         QtWidgets.QToolTip.showText(field.mapToGlobal(QtCore.QPoint(field.width() // 2, field.height())), text, field,
@@ -448,9 +444,9 @@ def _balloon(field, text):
 
 
 def _refused_key(field, event):
-    ""
-
-
+    """SolidWorks refuses a negative depth and a revolve angle outside 0 to 360 with a balloon at the
+    field (live read 14). FreeCAD's fields dropped the minus sign or the digit that goes over 360
+    without a word (-5 became 5, 720 became 72): the key is refused with SolidWorks' balloon instead."""
     try:
         name = field.objectName()
         text = event.text()
@@ -481,13 +477,13 @@ def _refused_key(field, event):
         return False
 
 
-DEPTH_MIN = 0.0001
+DEPTH_MIN = 0.0001      # mm, the low end of SolidWorks' depth range (DEPTH_RANGE)
 
 
 def _depth_floor(field, event):
-    ""
-
-
+    """SolidWorks: Down, Page Down or a wheel notch toward you stops a depth box at its smallest
+    positive value; the side is flipped with Reverse Direction, never by stepping below zero.
+    FreeCAD's quantity box stepped 5 mm to -5 mm. True when the step was taken here."""
     try:
         if field.objectName() not in NO_NEGATIVE:
             return False
@@ -547,7 +543,7 @@ class EnterKey(QtCore.QObject):
         elif kind in (QtCore.QEvent.KeyPress, QtCore.QEvent.Wheel) and _depth_floor(field, event):
             return True
         elif kind == QtCore.QEvent.KeyPress and event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
-
+            # SolidWorks: Enter in a field takes the typed value AND is OK ("type 40 and press Enter" finishes the
             # Extrude in its tutorials; walks of T1, T5-T7 and the mug all expected it). Before, the first Enter
             # only took the value and a second one was needed.
             if self._typing(field):
@@ -581,7 +577,7 @@ class EnterKey(QtCore.QObject):
 
 
 def _own_feature(obj):
-    ""
+    """FreeWorks' own Part feature (Flatten, the surface features...): a python feature of ours."""
     try:
         return obj.TypeId.endswith("Python") and type(obj.Proxy).__module__.split(".")[0] in ("swstyle", "smcore")
     except Exception:
@@ -594,7 +590,7 @@ def install(view):
             and not _own_feature(obj):
         return
     if obj is None:
-
+        # FreeWorks' own pages (Fillet, Plane, Linear Pattern...) edit no object: their fields
         # get the Enter key too (pkg106: Enter in the Fillet radius never reached OK)
         from . import pmconfirm
         if not pmconfirm.open():
@@ -675,9 +671,9 @@ _observer = None
 
 
 class WheelGuard(QtCore.QObject):
-    ""
-
-
+    """The mouse wheel over a PM's spin box or drop-down that is not being edited scrolls the panel, as in SolidWorks:
+    Qt's own fields took the wheel (and the focus) and changed their value or choice under the pointer while the
+    user only meant to scroll a long PM. The field being edited (it has the focus) still steps with the wheel."""
 
     @staticmethod
     def _in_pane(widget):
@@ -762,13 +758,13 @@ class WheelGuard(QtCore.QObject):
             return False
 
 
-
+# SolidWorks writes a PM value with its unit right after the number: "10.00mm", "45.00deg". Qt's boxes here were
 # given " mm" and "°" (and FreeCAD's own quantity boxes write "°"), so one panel showed three spellings.
 SW_SUFFIX = {" mm": "mm", " in": "in", "°": "deg", " °": "deg", " deg": "deg"}
 
 
 def sw_suffix(suffix):
-    ""
+    """The suffix as SolidWorks spells it ("mm", "deg"); any other suffix as it is."""
     return SW_SUFFIX.get(suffix, suffix) if isinstance(suffix, str) else suffix
 
 
@@ -776,7 +772,7 @@ _qt_set_suffix = {}
 
 
 def _wrap_suffix():
-    ""
+    """Every spin box written by FreeWorks code takes the SolidWorks spelling of its unit."""
     for cls in (QtWidgets.QDoubleSpinBox, QtWidgets.QSpinBox):
         if cls in _qt_set_suffix:
             continue
@@ -801,7 +797,7 @@ def _deg_text(box):
         text = edit.text()
         if box.property("fw_bare_units"):
             # bareunits-1121: a sketch entity's PM (Line Properties, Circle, Point) writes a length with no unit
-
+            # and an angle with the degree sign, "53.06442274" and "40.66173321°" (SW 2025 beginner video, Dark)
             spelled = text.replace(" °", "°").replace(" deg", "°").replace("deg", "°")
             for unit in (" mm", "mm", " in", "in"):
                 if spelled.endswith(unit):
@@ -809,7 +805,7 @@ def _deg_text(box):
                     break
         else:
             spelled = text.replace(" °", "deg").replace("°", "deg")
-            for unit in (" mm", " in"):
+            for unit in (" mm", " in"):          # some FreeCAD unit schemas write "40.00 mm": SolidWorks writes 40.00mm
                 if spelled.endswith(unit):
                     spelled = spelled[:-len(unit)] + unit.strip()
         if spelled != text:

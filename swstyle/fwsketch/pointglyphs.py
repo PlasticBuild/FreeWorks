@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Coincident and Concentric relation glyphs in the sketch being edited.
 
+FreeCAD draws no glyph for a Coincident constraint; SolidWorks draws a green square beside the point
+(a rectangle's centre on the origin, a point on another point) and a Concentric square beside two
+circles or arcs that share their centre. Line chains whose ends meet are merged points in SolidWorks:
+no glyph there, as SolidWorks.
 
-
-
-
-
-
-
-
-
-
+The squares are painted by a see-through Qt widget over the 3D view (no Coin node is added or kept),
+in FreeCAD's glyph colour and size, and follow View > Hide/Show > Sketch Relations, the constraint's
+own Hide/Show flag and the SolidWorksGlyphs setting like the other glyphs. glyphs.paint() calls
+update() after each sketch redraw; the widget moves its squares again whenever the view repaints
+(pan, zoom, rotate)."""
 
 _FW_SEEN = set()
 
@@ -36,7 +36,7 @@ COINCIDENT, CONCENTRIC, SYMMETRIC = "Coincident", "Concentric", "Symmetric"
 EQUAL_CURVATURE = "Equal Curvature"     # fix316: at an Equal Curvature joint (fwsketch/eqcurv.py)
 START, END, MID = 1, 2, 3
 GREEN = (0.0, 0.6, 0.0)      # used only when the glyph colour is not set
-OFFSET = 4
+OFFSET = 4                   # logical pixels right of and below the point (SolidWorks: lower right)
 
 
 def _colour():
@@ -71,9 +71,9 @@ def _shown(sketch, i, kind=None):
 
 
 def relations(sketch):
-    ""
-
-
+    """[(constraint index, kind, (geo, pos))]: the Coincident constraints SolidWorks shows a glyph for.
+    Concentric: two circles or arcs whose centres coincide. Coincident: a point onto a sketch point, a
+    centre or the origin. Two curve ends meeting (a line chain) are merged in SolidWorks: left out."""
     out = []
     try:
         geos = sketch.Geometry
@@ -102,7 +102,7 @@ def relations(sketch):
     except Exception as _fw_err:
         _fw_log("fwsketch/pointglyphs.py:equal curvature", _fw_err)
     try:
-
+        # SolidWorks' Symmetric: a square by each of the two points. FreeCAD's own glyph goes by the
         # first one (glyphs.paint_symmetric); this square is the second point's
         from . import glyphs
         for i, second in glyphs.symmetric_points(sketch):
@@ -113,7 +113,7 @@ def relations(sketch):
 
 
 def symbol(p, kind, u):
-    ""
+    """The symbol on a 16-unit square (black on the square, as SolidWorks)."""
     if kind == SYMMETRIC:
         from . import glyphs
         glyphs._symbol(p, "Constraint_Symmetric", u)
@@ -136,7 +136,7 @@ def square(kind, side, colour):
     u = side / 16.0
     p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0), max(1.0, 1.4 * u)))
     p.setBrush(QtCore.Qt.NoBrush)
-    symbol(p, kind, u)
+    symbol(p, kind, u)          # SolidWorks: a black symbol on the green square
     p.end()
     return img
 
@@ -273,6 +273,11 @@ def update(view, sketch):
     o = _overlay(view) if items or _state.get("overlay") is not None else None
     if o is not None:
         o.set_items(ids, items)
+    try:        # relcallouts-050: option RelationCallouts (off by default), the relations' callouts
+        from . import callouts
+        callouts.attach(view, sketch)
+    except Exception as _fw_err:
+        _fw_log("fwsketch/pointglyphs.py:callouts", _fw_err)
     return items
 
 

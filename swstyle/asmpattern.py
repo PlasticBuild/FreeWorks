@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The rest of SolidWorks' Linear Component Pattern flyout: Circular, Sketch Driven and Curve
+Driven Component Pattern and Mirror Components.
 
-
-
-
-
-
-
-
-
-
-
+Circular Component Pattern copies components round an axis: a picked round face, circular edge or
+straight edge (else the assembly's Z axis), Angle and Instances, Equal spacing on (360deg shared
+out) or off (Angle between instances), Reverse direction. Mirror Components copies components to
+the other side of a plane: one of the assembly's planes or a picked flat face. A copy is the same
+part turned to face the other way: of SolidWorks' four mirror-copy orientations the one that looks
+most like the mirror image (for a symmetric part, the mirror image); an opposite-hand version of a
+non-symmetric part is not made. Pattern and mirror copies are fixed where they land, as
+the linear pattern's are.
+"""
 
 _FW_SEEN = set()
 
@@ -40,8 +40,8 @@ _ONE_PICK = _fw_re.compile(r"^(Edge|Face|Vertex)\d+@(.+)$")
 
 
 def shown_pick(raw):
-    ""
-
+    """A one-element pick box reads as SolidWorks': "Edge<1>@Plate-1" for the document's "Edge7@Plate<1>"
+    (PM thread 11-27). A datum's name (Axis1, Front Plane) stays as it is."""
     m = _ONE_PICK.match(raw or "")
     if m is None:
         return raw or ""
@@ -74,9 +74,9 @@ def mark_active(box, on=True):
         __import__("FreeCAD").Console.PrintLog("FreeCAD asmpattern.mark_active: %s\n" % _fw_err)
 
 def click_box(panel, key, widget):
-    ""
-
-
+    """asmpkg364: SolidWorks: the pick box the user clicks takes the next picks. A click in Components to
+    Pattern makes an edge or round face pick add its component (it went to the axis or direction box
+    because the pick could be one); a click in a reference box makes the pick replace that reference."""
     panel.__dict__.setdefault("_fw_boxes", []).append(widget)
 
     class F(QtCore.QObject):
@@ -147,7 +147,7 @@ def circular_moves(point, direction, angle, count, equal, second, skipped):
     return out
 
 
-FLIPS = ((1, 1, -1), (1, -1, 1), (-1, 1, 1), (-1, -1, -1))
+FLIPS = ((1, 1, -1), (1, -1, 1), (-1, 1, 1), (-1, -1, -1))   # SolidWorks' four mirror-copy orientations
 
 
 def _reflection(n):
@@ -182,14 +182,14 @@ def hand_placement(seed_placement, point, normal, key):
     return App.Placement(m)
 
 
-MIRROR_TYPES = ("Center of mass", "Bounding box center", "Component origin")
+MIRROR_TYPES = ("Center of mass", "Bounding box center", "Component origin")   # SolidWorks' Mirror type
 
 
 def mirrored_placement(placement, point, normal, flip=FLIPS[0], ref=None):
-    ""
-
-
-
+    """The copy's placement on the other side of the plane (point, normal): its axes mirrored
+    with one or all flipped (flip), so it stays a turn, not inside out. ref: the component's own
+    point (its centre of mass or bounding box centre, in its own frame) that lands on its mirror
+    image; None: the component origin does (SolidWorks' Mirror type)."""
     n = V(normal).normalize()
     base = V(placement.Base)
     d = (base - point).dot(n)
@@ -235,8 +235,8 @@ def _points(shape, most=300):
 
 
 def best_flip(comp, point, normal):
-    ""
-
+    """The orientation whose copy looks most like the true mirror image of the component (for a
+    part symmetric about one of its own planes it is the mirror image), as SolidWorks offers it."""
     try:
         local = comp.LinkedObject.Shape
         mirror = local.transformed(comp.Placement.toMatrix()).mirror(V(point), V(normal))
@@ -256,9 +256,9 @@ def best_flip(comp, point, normal):
 
 
 def opposite_hand(asm, comp, point, normal, name=None):
-    ""
-
-
+    """SolidWorks' Create opposite hand version: a new part, the true mirror image of the
+    component's part (FreeCAD's Part Mirroring of it, in the part's own document), inserted where
+    the mirror image falls. Returns the new component."""
     target = comp.LinkedObject
     own = App.Placement(getattr(target, "Placement", App.Placement()))
     local = comp.Placement.inverse()                 # the plane in the component's own frame
@@ -285,7 +285,7 @@ def opposite_hand(asm, comp, point, normal, name=None):
 TRANSFER = ("Solid bodies", "Surface bodies", "Axes", "Planes", "Cosmetic threads", "Custom properties",
             "Absorbed sketches", "Unabsorbed sketches", "Hole Wizard data", "Sheet metal information")
 TRANSFER_ON = ("Solid bodies", "Surface bodies", "Axes", "Planes", "Cosmetic threads", "Custom properties",
-               "Hole Wizard data", "Sheet metal information")
+               "Hole Wizard data", "Sheet metal information")      # SolidWorks' defaults
 LAST_FILES = []
 
 
@@ -302,7 +302,7 @@ def _free_path(folder, name):
 
 
 def _transfer(src_doc, new_doc, base, normal, what):
-    ""
+    """SolidWorks' Import features of the opposite hand part: the picked kinds, mirrored."""
     import Part
     made = []
     for o in src_doc.Objects:
@@ -428,10 +428,10 @@ def _new_hand_doc(title):
 
 def opposite_hand_file(asm, comp, point, normal, name=None, folder=None, break_link=False,
                        transfer=TRANSFER_ON, visual=True):
-    ""
-
-
-
+    """SolidWorks' opposite hand version as a new part file: a derived mirror of the component's
+    part (it follows the original), or with Break link to original part a plain copy of the
+    mirror image. Saved next to the assembly (or in folder), never over another file. Returns the
+    new component."""
     import os
     target = comp.LinkedObject
     folder = folder or (os.path.dirname(asm.Document.FileName) if asm.Document.FileName else "")
@@ -514,11 +514,11 @@ def opposite_hand_file(asm, comp, point, normal, name=None, folder=None, break_l
 
 def mirror_components(asm, comps, point, normal, opposite=(), flips=None, names=None, mirror_type=None,
                       hand=None):
-    ""
-
-
-
-
+    """Mirror copies; components in opposite get an opposite hand version instead. flips: the
+    orientation picked for a component (else the one most like its mirror image); names: the
+    opposite hand parts' names; mirror_type: SolidWorks' Mirror type (default Component origin, as
+    before); hand: the Opposite-Hand Version options (None: in the part's own document, as a derived
+    configuration; {"files": True, ...}: a new part file, see opposite_hand_file)."""
     out = []
     for comp in comps:
         if comp in opposite:
@@ -596,7 +596,7 @@ class _Panel:
         lay.addWidget(self.list)
         mark_active(self.list)        # the box the picks go into at open
         click_box(self, "comps", self.list)
-
+        # SolidWorks: the box is as tall as its list (no blank bands above and below it)
         box.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
         return box
 
@@ -656,13 +656,13 @@ class CircularPatternPanel(_Panel):
         self.axis = None            # (point, direction, label) of a picked axis
         box, lay = asmpm._box("Direction 1", "Circular Pattern", "ASSEMBLIES_CIRCULAR_PATTERN")
         row = QtWidgets.QHBoxLayout()
-
+        # SW read 040b (ASM-R6): the axis box opens empty; the pattern waits for an axis
         self.axis_box = QtWidgets.QLineEdit("")
         self.axis_box.setObjectName("FW_PatternAxisPick")
         self.axis_box.setReadOnly(True)
         self.axis_box.setStyleSheet(asmpm.PICK_STYLE.replace("QListWidget", "QLineEdit"))
         self.axis_box.setToolTip("Pattern Axis: pick a round face, a circular edge or a straight edge")
-        self.reverse = asmpm.reverse_button("FW_PatternReverse")
+        self.reverse = asmpm.reverse_button("FW_PatternReverse")     # SolidWorks: left of the axis box
         row.addWidget(self.reverse)
         row.addWidget(self.axis_box, 1)
         click_box(self, "axis", self.axis_box)
@@ -672,7 +672,7 @@ class CircularPatternPanel(_Panel):
         self.angle.setRange(0.001, 360.0)
         self.angle.setDecimals(2)
         self.angle.setSuffix("deg")
-        self.angle.setValue(15.0)
+        self.angle.setValue(15.0)           # SW read 040b: 15.00deg, 2 instances, Equal spacing off
         self.count = QtWidgets.QSpinBox()
         self.count.setObjectName("FW_PatternCount")
         self.count.setRange(2, 1000)
@@ -686,7 +686,7 @@ class CircularPatternPanel(_Panel):
         form.addRow("Instances:", self.count)
         lay.addLayout(form)
         lay.addWidget(self.equal)
-
+        # SolidWorks' Direction 2: the other way round the same axis (Symmetric: the same values)
         box2, lay2 = asmpm._box("Direction 2")
         self.symmetric = QtWidgets.QCheckBox("Symmetric")
         self.symmetric.setObjectName("FW_PatternSymmetric")
@@ -759,7 +759,7 @@ class CircularPatternPanel(_Panel):
             if self.editing is not None and not self.preview.hidden:
                 self.preview.hide_old(asmcpattern.instances(self.editing))
             if self.axis is None:
-                self.preview.show(self.comps, [])
+                self.preview.show(self.comps, [])       # no axis yet: no preview (SolidWorks)
                 return
             point, direction = self.pattern_axis()
             moves = circular_moves(point, direction, self.angle.value(), self.count.value(),
@@ -817,7 +817,7 @@ class CircularPatternPanel(_Panel):
 
     def load(self, v):
         if v.get("axis_label"):
-            try:
+            try:        # SolidWorks 2024: a missing axis reference gets a substitute on the same axis
                 from . import asmcpattern
                 got, how = asmcpattern.substitute_axis(self.asm, v["axis_label"], v["axis_point"], v["axis"])
                 if how != "ok":
@@ -842,7 +842,7 @@ class CircularPatternPanel(_Panel):
         self.skip.set(v.get("skip", []))
 
     def _equal(self, on):
-        ""
+        """SolidWorks: Equal spacing shares out 360deg; off, Angle is between two instances."""
         self.angle.setValue(360.0 if on else 360.0 / max(2, self.count.value()))
 
     def take_reference(self, ref, shape):
@@ -860,8 +860,8 @@ class CircularPatternPanel(_Panel):
         return True
 
     def take_datum(self, found):
-        ""
-
+        """pkg310: an axis picked in the tree (the Origin's X, Y or Z axis, a reference axis) is the
+        Pattern Axis, as in SolidWorks."""
         kind, point, direction, label = found
         if kind != "axis":
             return
@@ -883,7 +883,7 @@ class CircularPatternPanel(_Panel):
     def accept(self):
         if self.comps and self.axis is None:
             self._need_axis()
-            return False
+            return False            # SolidWorks waits for the Pattern Axis
         Gui.Selection.removeObserver(self)
         self._end_preview(keep_old=False)
         if self.comps:
@@ -915,17 +915,17 @@ class CircularPatternPanel(_Panel):
 
 
 class MirrorPanel(_Panel):
-    ""
-
-
-
-
-
-
-
-
-
-
+    """SolidWorks' Mirror Components, in its steps (the arrows at the top: Back / Next; OK at any
+    step makes it with what is set):
+    Step 1: Selections - Mirror plane, Components to Mirror.
+    Step 2: Set Orientation - each component: its orientation (the four mirror-copy turns) or
+      Create opposite hand version; Mirror type (Center of mass, Bounding box center, Component
+      origin: the point that lands on its mirror image).
+    Step 3: Opposite-Hand Version (with an opposite hand component) - Create new files or Create
+      new derived configuration; Add prefix / Add suffix; Place files in one folder; Break link to
+      original part.
+    Step 4: Import Features - what the new part takes from the original (Transfer), and
+      Propagate visual properties."""
 
     STEPS = ("Step 1: Selections", "Step 2: Set Orientation", "Step 3: Opposite-Hand Version", "Step 4: Import Features")
 
@@ -957,7 +957,7 @@ class MirrorPanel(_Panel):
         # Step 1
         box, lay = asmpm._box("Selections")
         lay.addWidget(QtWidgets.QLabel("Mirror plane:"))
-
+        # SolidWorks: a pick box for any plane or flat face (the tree's Front/Top/Right Plane among them)
         self.plane_box = QtWidgets.QLineEdit("")
         self.plane_box.setObjectName("FW_MirrorPlane")
         self.plane_box.setReadOnly(True)
@@ -1078,7 +1078,7 @@ class MirrorPanel(_Panel):
             self._add(comp)
         self.form = [head, box, seeds, orient, files, imp, prop]
         self._files_shown()
-
+        # SolidWorks: Mirror plane is the active box at open; once a plane is in, Components to Mirror
         mark_active(self.plane_box, self.plane is None)
         mark_active(self.sel_list, self.plane is not None)
         mark_active(self.list, False)
@@ -1270,7 +1270,7 @@ class MirrorPanel(_Panel):
     def set_plane(self, plane, label):
         self.plane = plane
         show_pick(self.plane_box, label)
-        mark_active(self.plane_box, False)
+        mark_active(self.plane_box, False)      # SolidWorks goes on to Components to Mirror
         mark_active(self.sel_list, True)
         self._user_box = "comps"                # asmpkg364: so the next flat face is a component, not the plane
         if hasattr(self, "preview_changed"):
@@ -1282,7 +1282,7 @@ class MirrorPanel(_Panel):
     def accept(self):
         if self.comps and self.plane is None:
             self._need_plane()
-            return False
+            return False            # SolidWorks waits for the Mirror plane
         Gui.Selection.removeObserver(self)
         if self.comps:
             doc = self.asm.Document
@@ -1329,8 +1329,8 @@ def centroid(comp):
 
 
 def sketch_points(shape):
-    ""
-
+    """A sketch's points (SolidWorks' Sketch Driven pattern uses them): the vertices on no edge,
+    else every vertex once."""
     on_edges = [v.Point for e in shape.Edges for v in e.Vertexes]
     alone = [v.Point for v in shape.Vertexes if all((v.Point - q).Length > 1e-6 for q in on_edges)]
     pts = alone or [v.Point for v in shape.Vertexes]
@@ -1402,12 +1402,12 @@ def _normal_at(face, p):
 
 def curve_pattern(asm, comps, edge, count, spacing=None, equal=True, tangent=False, reverse=False,
                   offset=False, normal_face=None):
-    ""
-
-
-
-
-
+    """SolidWorks' Curve Driven Component Pattern: each instance moved along the curve as far as
+    its station is from the curve's start. Alignment: Tangent to curve also turns it as the curve
+    turns, Align to seed keeps the seed's direction. Curve method: Transform curve moves the seed
+    as the curve's start moves to the station; Offset curve keeps the seed's offset from the
+    curve square to it (with Align to seed too). Face normal: the turn also follows the normal of
+    the face the curve lies on."""
     out = []
     for comp in comps:
         for move in curve_moves(comp, edge, count, spacing, equal, tangent, reverse, offset, normal_face):
@@ -1515,17 +1515,18 @@ def _chord_step(path, s, pitch, sign=1.0):
 
 
 def chain_pattern(asm, comps, wire, spacing, count, fill=False, kind="Distance", links=None, plane=None,
-                  flip=False, reverse=False, group2=(), linear=False):
-    ""
-
-
-
-
-
-
+                  flip=False, reverse=False, group2=(), linear=False, keep_seed=False):
+    """SolidWorks' Chain Component Pattern. Distance: copies along the path spacing apart (along
+    it) from where the seed sits, each turned as the path turns. Distance Linkage: each link's
+    first pin on the last one's second pin (links = {comp: (pin1, pin2)}, the pitch straight
+    between them). Connection Linkage: as Distance Linkage, the links taken in turn from Chain
+    Group 1 and Chain Group 2. Path alignment plane: the links keep its normal as their up (Flip
+    alignment turns it over). Fill path: as many as the path holds. linear: Distance's Spacing Method
+    Linear distance (spacing straight from the last link), else Distance along path."""
     out = []
     for comp in comps:
-        for src, move in chain_moves(comp, wire, spacing, count, fill, kind, links, plane, flip, reverse, group2, linear):
+        for src, move in chain_moves(comp, wire, spacing, count, fill, kind, links, plane, flip, reverse, group2, linear,
+                                     keep_seed):
             placement = move.multiply(src.Placement)
             link = ac.insert(asm, src.LinkedObject, placement)
             link.Placement = placement
@@ -1536,8 +1537,10 @@ def chain_pattern(asm, comps, wire, spacing, count, fill=False, kind="Distance",
 
 
 def chain_moves(comp, wire, spacing, count, fill=False, kind="Distance", links=None, plane=None,
-                flip=False, reverse=False, group2=(), linear=False):
-    """[(source component, move)] of each chain link after the seed (link = move x source)."""
+                flip=False, reverse=False, group2=(), linear=False, keep_seed=False):
+    """[(source component, move)] of each chain link after the seed (link = move x source). keep_seed (Distance
+    only, SOLIDWORKS's Alignment method "Align to seed"): every link keeps the seed's orientation instead of
+    turning tangent to the path."""
     path = _Path(wire)
     if path.length < 1e-9:
         return []
@@ -1574,7 +1577,7 @@ def chain_moves(comp, wire, spacing, count, fill=False, kind="Distance", links=N
                 t = (b - a).normalize()
                 p = a
             elif linear:
-                s = _chord_step(path, s, spacing, sign)
+                s = _chord_step(path, s, spacing, sign)    # SolidWorks' Linear distance: straight from the last link
                 p, t = path.at(s)
                 t = t * sign
             else:
@@ -1584,6 +1587,8 @@ def chain_moves(comp, wire, spacing, count, fill=False, kind="Distance", links=N
             if not path.closed and not (-1e-6 <= s <= path.length + 1e-6):
                 break
             turn = _frame(t, up).multiply(r0.inverted()) if up is not None else App.Rotation(t0, t)
+            if keep_seed and not linkage:
+                turn = App.Rotation()       # Align to seed: moved along the path, not turned
             src = seeds[i % len(seeds)]
             base = p0 if src is comp else centroid(src) - (centroid(comp) - p0)    # asmpkg368: a Group 2 link sits on the path as the seed does
             move = App.Placement(p - base, App.Rotation()).multiply(App.Placement(V(), turn, base))
@@ -1622,9 +1627,9 @@ def _circle_axis(points, direction, tol=1e-3):
 
 
 def component_pattern_moves(comp):
-    ""
-
-
+    """pkg310: SolidWorks' Pattern Driven takes a component pattern as its driving pattern too. For a
+    seed or an instance of a linear/circular/driven component pattern: [(placement taking the seed onto
+    each instance)], in the pattern's order; else []."""
     from . import asmcpattern
     try:
         seed = getattr(comp, asmcpattern.SEED_PROP, None) or comp
@@ -1649,12 +1654,12 @@ def component_pattern_moves(comp):
 
 
 def driving_instances(face_comp, face_name):
-    ""
-
-
+    """SolidWorks' Pattern Driven: the driving pattern's instances, from the picked face of its
+    seed: every face of the component like it. [(placement taking the seed face onto it)]; a
+    ring of them turns round its centre (a circular pattern), a row moves (a linear one)."""
     moves = component_pattern_moves(face_comp)
     if moves:
-        return moves
+        return moves            # pkg310: a component pattern drives it (SolidWorks' "or Component")
     seed = face_comp.getSubObject(face_name)
     if seed is None or seed.isNull() or seed.ShapeType != "Face":
         return []
@@ -1803,8 +1808,8 @@ class _DrivenPanel(_Panel):
 
 
 class _TakeOver(QtCore.QObject):
-    ""
-
+    """A box that belongs to an option stays live (SolidWorks greys it; FreeWorks has no dead
+    controls): clicking, typing or scrolling in it turns its option to the state it needs."""
 
     def __init__(self, widget, option, value):
         super().__init__(widget)
@@ -1930,7 +1935,7 @@ class CurvePatternPanel(_DrivenPanel):
         box, lay = asmpm._box("Direction 1", "Curve Driven Pattern", "ASSEMBLIES_CURVE_DRIVEN_PATTERN")
         row = QtWidgets.QHBoxLayout()
         self.curve_box = self._pick_box("FW_PatternCurve", "", "Pattern Direction: pick an edge or a sketch curve")
-        self.reverse = asmpm.reverse_button("FW_PatternReverse")
+        self.reverse = asmpm.reverse_button("FW_PatternReverse")     # SolidWorks: left of the direction box
         row.addWidget(self.reverse)
         row.addWidget(self.curve_box, 1)
         lay.addLayout(row)
@@ -1981,7 +1986,7 @@ class CurvePatternPanel(_DrivenPanel):
         self.normal_face = None
         _takes_over(self.normal_box, self.face_normal, True)
         lay.addWidget(self.normal_box)
-
+        # Direction 2: a second curve (SolidWorks: the seed, or every Direction 1 instance, along it)
         box2, lay2 = asmpm._box("Direction 2")
         self.edge2 = None
         self.active = 0
@@ -2172,7 +2177,7 @@ class CurvePatternPanel(_DrivenPanel):
 
 
 class ChainPatternPanel(_DrivenPanel):
-
+    # SW read 040b (ASM-R5): groups Pitch Method, Chain Path, Chain Group 1 (Chain Group 2 for Connection
     # Linkage), Options; Chain Group 1 holds the Spacing Method, the two unlabelled path link boxes and the Path
     # Alignment Plane; Options holds Synchronize configuration (no Synchronize movement row)
     NO_SYNC_MOVEMENT = True
@@ -2194,7 +2199,7 @@ class ChainPatternPanel(_DrivenPanel):
         self.kinds["Distance"].setChecked(True)
         pbox, play = asmpm._box("Chain Path")
         row = QtWidgets.QHBoxLayout()
-        self.reverse = asmpm.reverse_button("FW_ChainReverse")
+        self.reverse = asmpm.reverse_button("FW_ChainReverse")      # SolidWorks: left of the path box
         row.addWidget(self.reverse)
         self.path_box = self._pick_box("FW_ChainPath", "", "Pick the path: a sketch (its chain of edges)")
         row.addWidget(self.path_box, 1)
@@ -2225,7 +2230,7 @@ class ChainPatternPanel(_DrivenPanel):
         self.along.setObjectName("FW_ChainAlongPath")
         self.linear = QtWidgets.QRadioButton("Linear distance")
         self.linear.setObjectName("FW_ChainLinearDistance")
-        self.linear.setChecked(True)
+        self.linear.setChecked(True)                         # SolidWorks' default
         mg = QtWidgets.QButtonGroup(seeds)
         for b in (self.along, self.linear):
             mg.addButton(b)
@@ -2234,7 +2239,20 @@ class ChainPatternPanel(_DrivenPanel):
         self._chain_form = form
         form.addRow("Spacing:", self.spacing)
         lay1.addLayout(form)
+        # Distance: SOLIDWORKS's Alignment method (Tangent to path, as before, or Align to seed)
+        self.align_label = QtWidgets.QLabel("Alignment method:")
+        lay1.addWidget(self.align_label)
+        self.tangent = QtWidgets.QRadioButton("Tangent to path")
+        self.tangent.setObjectName("FW_ChainTangent")
+        self.tangent.setChecked(True)
+        self.to_seed = QtWidgets.QRadioButton("Align to seed")
+        self.to_seed.setObjectName("FW_ChainAlignSeed")
+        ag = QtWidgets.QButtonGroup(seeds)
+        for b in (self.tangent, self.to_seed):
+            ag.addButton(b)
+            lay1.addWidget(b)
 
+        # asmpkg371: SolidWorks' two boxes, Path link 1 and Path link 2 (one pin each); SW read 040b: no labels
         self.link_box = self._pick_box("FW_ChainLinks", "", "Path link 1: a round face or circular edge of the link's first pin")
         lay1.addWidget(self.link_box)
         self.link_box2 = self._pick_box("FW_ChainLinks2", "", "Path link 2: a round face or circular edge of the link's second pin")
@@ -2276,7 +2294,7 @@ class ChainPatternPanel(_DrivenPanel):
             return          # (the type buttons are made before the rest of the PM)
         k = self.kind()
         linkage = k != "Distance"
-        for w in (self.spacing, self.method_label, self.along, self.linear):
+        for w in (self.spacing, self.method_label, self.along, self.linear, self.align_label, self.tangent, self.to_seed):
             w.setVisible(not linkage)           # a linkage's links set the spacing: those rows are not shown
         label = self._chain_form.labelForField(self.spacing) if hasattr(self, "_chain_form") else None
         if label is not None:
@@ -2285,12 +2303,12 @@ class ChainPatternPanel(_DrivenPanel):
             w.setVisible(linkage)
         from . import asmpm
         try:
-            asmpm.group_visible(self.group2_box, k == "Connection Linkage")
+            asmpm.group_visible(self.group2_box, k == "Connection Linkage")   # asmpkg371: with its title bar (SW shows
         except RuntimeError:                                                # Chain Group 2 for Connection Linkage only)
             pass
 
     def _set_pin(self, slot, point, label):
-        ""
+        """asmpkg371: Path link 1 / 2 filled; after link 1 the next pick goes to link 2, as in SolidWorks."""
         self._slots[slot] = point
         box = (self.link_box, self.link_box2)[slot]
         show_pick(box, label)
@@ -2309,6 +2327,7 @@ class ChainPatternPanel(_DrivenPanel):
                 "path": self.path_box.text(), "spacing": self.spacing.value(), "count": self.count.value(),
                 "fill": self.fill.isChecked(), "reverse": self.reverse.isChecked(), "flip": self.flip.isChecked(),
                 "spacing_method": "Linear distance" if self.linear.isChecked() else "Distance along path",
+                "align_method": "Align to seed" if self.to_seed.isChecked() else "Tangent to path",
                 "align": list(self.align) if self.align is not None else None, "align_label": pick_raw(self.plane_box),
                 "pins": [list(p) for p in self.pins], "group2": [c.Name for c in self.group2],
                 "pin_labels": [pick_raw(self.link_box), pick_raw(self.link_box2)],
@@ -2330,6 +2349,7 @@ class ChainPatternPanel(_DrivenPanel):
         self.flip.setChecked(bool(v.get("flip")))
         # a pattern made before the Spacing Method rows spaced its links along the path
         (self.linear if v.get("spacing_method") == "Linear distance" else self.along).setChecked(True)
+        (self.to_seed if v.get("align_method") == "Align to seed" else self.tangent).setChecked(True)
         if v.get("align"):
             self.align = V(*v["align"])
             show_pick(self.plane_box, v.get("align_label", ""))
@@ -2345,7 +2365,7 @@ class ChainPatternPanel(_DrivenPanel):
                 self.group2_list.addItem(c.Label)
 
     def take_driving(self, label, shape, sketch, whole, comp):
-        box = user_box(self)
+        box = user_box(self)        # asmpkg368: the box the user clicked takes the pick, as in SolidWorks
         if box == "group2" and comp is not None and sketch is None:
             if comp not in self.comps and comp not in self.group2:
                 self.group2.append(comp)
@@ -2404,7 +2424,8 @@ class ChainPatternPanel(_DrivenPanel):
                                   lambda seed: asmcpattern.numbered(chain_pattern(
                                       self.asm, [seed], self.wire, self.spacing.value(), self.count.value(),
                                       self.fill.isChecked(), k, links, self.align, self.flip.isChecked(),
-                                      self.reverse.isChecked(), self.group2, self.linear.isChecked())),
+                                      self.reverse.isChecked(), self.group2, self.linear.isChecked(),
+                                      self.to_seed.isChecked())),
                                   self.values(), (), label)
             finally:
                 doc.commitTransaction()
@@ -2599,9 +2620,9 @@ def _seed_centre(asm, feat):
 
 
 def refollow_driven(asm, feat, v):
-    ""
-
-
+    """SolidWorks rebuilds a Pattern Driven component pattern from its driving pattern as it is
+    now: instances move, new ones come for new holes, ones without a hole go. Returns the new
+    values to keep, or None when nothing changed."""
     from . import asmcpattern
     doc = asm.Document
     comp = doc.getObject(v.get("comp", "")) if v.get("comp") else None
@@ -2653,9 +2674,9 @@ def refollow_driven(asm, feat, v):
 
 
 def refollow(feat, v):
-    ""
-
-
+    """A curve or sketch driven pattern whose driving sketch changed: its instances' moves made
+    again from the sketch as it is now (SolidWorks updates the pattern with the sketch). Returns
+    the new values to keep, or None when nothing changed."""
     from . import asmcpattern
     import Part
     kind = getattr(feat, asmcpattern.KIND_PROP, "")
@@ -2741,7 +2762,8 @@ def refollow(feat, v):
             for i, (src, m) in enumerate(chain_moves(seed, wire, v.get("spacing", 25.0), v.get("count", 4),
                                                      v.get("fill", False), k, links, V(*v["align"]) if v.get("align") else None,
                                                      v.get("flip", False), v.get("reverse", False), group2,
-                                                     v.get("spacing_method") == "Linear distance")):
+                                                     v.get("spacing_method") == "Linear distance",
+                                                     v.get("align_method") == "Align to seed")):
                 own["(%d)" % (i + 2)] = m if src is seed else m.multiply(src.Placement).multiply(seed.Placement.inverse())
             moves[seed.Name] = own
         v = dict(v, stamp=stamp, wire=wire.exportBrepToString())

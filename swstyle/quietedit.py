@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Close FreeCAD's own edit panel of an existing feature without the rebuild its Cancel does.
 
-
-
-
-
-
-
-
+When a FreeWorks page takes over the edit of a feature, FreeCAD's own panel has just opened. That
+panel already rebuilt the feature for its preview, which marks every later feature for rebuild,
+and its Cancel then rebuilds the whole part (seconds on a big part) to put back what nothing
+changed. Here the panel is closed, its edit step is dropped from the undo list, and the features
+it only marked are left as they were, so opening a PropertyManager costs no rebuild, as in
+SolidWorks.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -73,7 +73,7 @@ def close(obj):
         if tx_now:
             # the panel's edit step: dropped, as Cancel does. The tree's double-click opens that
             # step before the edit starts (tx_now == tx_then), and kept, it was an Undo step of its
-
+            # own besides the FreeWorks page's (two Undo steps for one edit)
             App.closeActiveTransaction(True)
         gdoc.resetEdit()
     except Exception:

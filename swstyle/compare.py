@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Compare (Tools > Compare > Documents / Features / Geometry, the Utilities
+compare): two open documents side by side.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Pick the reference document and the modified one, then Run Comparison. Three tabs:
+- Documents: the file properties (author, dates, comment, company, licence and the custom
+  properties) of each, the differing ones marked;
+- Features: the features of each, matched by name: those only in one of them, and those in
+  both whose kind or settings differ, with what differs;
+- Geometry: the volume and surface area of the visible bodies of each, and how much volume was
+  removed from the reference and added in the modified one; Show Differences draws the removed
+  volume red and the added volume green in the modified document's view;
+- BOM: the parts each document holds (assembly components and bodies) with their quantities;
+- 3D PMI: the dimensions of each (named sketch dimensions and dimension annotations).
+Save Report writes the results as a page in the reports folder, which Report Manager lists.
+"""
 
 _FW_SEEN = set()
 
@@ -424,7 +424,7 @@ def compare(tab=0):
 
 
 class ReportManager(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Report Manager: the saved comparison reports, newest first; open or delete."""
 
     def __init__(self):
         super().__init__(Gui.getMainWindow())
@@ -567,8 +567,8 @@ def overlay_images(a, b):
 
 
 class DrawCompareWindow(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' DrawCompare: two drawing sheets, laid one over the other; what is only in the
+    reference shows red, only in the modified green."""
 
     def __init__(self):
         super().__init__(Gui.getMainWindow())

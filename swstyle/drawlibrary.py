@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
-
+"""SolidWorks' Design Library on a drawing: annotations (notes, symbols) and blocks kept in the library's
+annotations folder, dragged from the Task Pane onto a sheet. designlib.py (the assemblies thread's) is
+extended at run time: its file list takes .fwblock / .svg files, and its drag also arms the sheets as drop
+targets. A dropped annotation file lands where it is dropped: a note or symbol as itself (SolidWorks drops a
+saved note as a note), a block as a block instance, a table template (.fwtbt, a title-block or general table) as
+a table. Dropped onto a view, the annotations attach to that view (they move with it); on empty sheet, to the
+sheet. A note linked to a property ($PRP...) reads the property of the drawing it is dropped on."""
 
 _FW_SEEN = set()
 
@@ -152,8 +152,8 @@ def relink(page, o):
 
 
 def insert_table(path, page, at):
-    ""
-
+    """A table template from the library: a table at the drop point (SolidWorks drops a saved table or title
+    block table where it is dropped)."""
     from . import drawtables as T
     try:
         with open(path, encoding="utf-8") as f:

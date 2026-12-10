@@ -1,8 +1,8 @@
-""
-
-
-
-
+"""SolidWorks 2025: right-click a 2D sketch > Convert to 3D Sketch. The sketch's entities (lines,
+arcs, circles, points, splines and the other curves as splines through their points) become a
+new 3D sketch in the same place, construction kept and touching ends shared. The 2D sketch is
+kept, hidden, so the features made from it go on working (rough match: SolidWorks' read is
+pending)."""
 
 _FW_SEEN = set()
 

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Fastening Feature: Mounting Boss, Snap Hook, Snap Hook Groove and Lip/Groove.
+(Vent is smvent.py.)
 
-
-
-
-
+Each is a PartDesign feature with a PropertyManager made by simplefeature; here is only the
+shape each one adds or cuts.
+"""
 import math
 import re
 
@@ -41,7 +41,7 @@ def _pick_props(obj):
 
 
 def set_pick(obj, point):
-    ""
+    """Keeps where the face was clicked (SolidWorks puts a Mounting Boss or Snap Hook at the click)."""
     _pick_props(obj)
     obj.PickPoint = [V(point)] if point is not None else []
 
@@ -112,8 +112,8 @@ def _prism(points, depth):
 
 
 class PointPanel(sf.Panel):
-    ""
-
+    """The page as made from the fields; a click that fills the face box also keeps where on the face
+    it was, as SolidWorks places the boss or hook at the click."""
 
     def addSelection(self, doc, name, sub, point):
         try:
@@ -311,8 +311,8 @@ def _hook_in(o):
 
 
 class GroovePanel(sf.Panel):
-    ""
-
+    """A pick of the Snap Hook feature (in the tree or on the hook) puts the feature in the box, as
+    SolidWorks lists it, not the body it is in."""
 
     def _picked(self, doc_name, name, sub):
         field = self.active
@@ -543,9 +543,9 @@ def _edited_lips(master):
 
 
 def sync_lips(master):
-    ""
-
-
+    """SolidWorks makes the groove and the mating lip in one PropertyManager. A FreeCAD body feature can
+    only change its own body, so each other body picked under Lip Selection gets a Lip feature that
+    follows this one's Width, Height and Gap (and is taken out when its picks are cleared)."""
     doc = master.Document
     from . import naming
     wanted = _lip_bodies(master) if _master_of(master) is None else {}

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Guide lines for sketch snapping: SolidWorks' inference lines.
 
+While a tool runs, the pointer is pulled onto dotted guide lines: the drawing direction from the
+tool's anchor (its previous click) snaps to horizontal, vertical, parallel or perpendicular to a
+line the pointer passed over; the pointer snaps level with, or straight above or below, another
+point; and onto the extension of a line. Where two guides cross, the crossing is the snap point.
+Direction guides stand for a relation of the new element, alignment guides for the point relation
+between the two points; extension and angle-step guides only place the point.
 
-
-
-
-
-
-
-
-
+Pure 2D geometry in sketch coordinates. Same rules as the FreeWorks C++ (SnapGuides) it replaces.
+"""
 
 import math
 
@@ -219,7 +219,7 @@ def _angle_step_guide(entries, q, drawn):
         if deviation > best[0]:
             return
         if deviation > hv and min(abs(math.cos(snapped)), abs(math.sin(snapped))) < 1e-9:
-            return
+            return      # a level/upright step: only in SolidWorks' tighter H/V band
         best[0] = deviation
         guide.kind, guide.origin = ANGLE_STEP, q.anchor
         guide.direction = (math.cos(snapped), math.sin(snapped))
@@ -325,7 +325,7 @@ def find_direction_guide(entries, q):
     angle = math.atan2(abs(drawn[1]), abs(drawn[0]))
     nearer_h = abs(drawn[1]) <= abs(drawn[0])
     hv = getattr(q, "hv_tolerance", None)
-    hv = q.angle_tolerance if hv is None else hv
+    hv = q.angle_tolerance if hv is None else hv    # level/upright: SolidWorks' tighter band
     if angle <= hv or (nearer_h and abs(drawn[1]) <= q.axis_band):
         guide.kind = HORIZONTAL
         guide.direction = (-1.0 if drawn[0] < 0.0 else 1.0, 0.0)
@@ -375,7 +375,7 @@ def find_direction_guide(entries, q):
         offer(ARC_RADIAL, math.pi / 2 - dev, radial, e[0], pos, True)
 
     if guide.valid() and guide.kind in (PARALLEL, PERPENDICULAR):
-
+        # along or across a level/upright line is level/upright: SolidWorks makes it Horizontal or
         # Vertical, not Parallel/Perpendicular, and only in its tighter band (else no snap)
         d = guide.direction
         if abs(d[1]) <= 1e-9 or abs(d[0]) <= 1e-9:
@@ -539,10 +539,84 @@ def find_guides(entries, q):
     return result
 
 
+CURVE_TANGENT_OPTION = "FwTangentSnapCurves"     # Mod/Sketcher/Snap, off by default
+CURVE_TYPES = ("Ellipse", "ArcOfEllipse", "BSplineCurve", "ArcOfParabola", "ArcOfHyperbola")
+_CURVE_SAMPLES = 96
+
+
+def curve_tangent_on():
+    """Tangent snap also on ellipses, elliptical arcs, splines, parabolas and hyperbolas (SOLIDWORKS'
+    Tangent sketch snap). Off: circles and arcs only, as before."""
+    try:
+        import FreeCAD as App
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(CURVE_TANGENT_OPTION, False)
+    except Exception:
+        return False
+
+
+def is_tangent_curve(g):
+    return g is not None and type(g).__name__ in CURVE_TYPES
+
+
+def _d1(g, t):
+    try:
+        p, d = g.getD1(t)
+        return (p.x, p.y), (d.x, d.y)
+    except Exception:
+        p = g.value(t)
+        d = g.tangent(t)[0]
+        return (p.x, p.y), (d.x, d.y)
+
+
+def curve_tangent_points(anchor, g):
+    """The points of curve g where a line from anchor touches it (the line along the curve's tangent there)."""
+    try:
+        a, b = g.FirstParameter, g.LastParameter
+    except Exception:
+        return []
+    if not (b > a) or math.isinf(a) or math.isinf(b):
+        return []
+
+    def f(t):
+        q, d = _d1(g, t)
+        r = sub(q, anchor)
+        n = length(r) * length(d)
+        return cross(r, d) / n if n > 0.0 else 0.0
+
+    ts = [a + (b - a) * k / _CURVE_SAMPLES for k in range(_CURVE_SAMPLES + 1)]
+    vals = [f(t) for t in ts]
+    out = []
+    for k in range(_CURVE_SAMPLES):
+        f0, f1 = vals[k], vals[k + 1]
+        if f0 == 0.0:
+            root = ts[k]
+        elif f0 * f1 < 0.0:
+            lo, hi, flo = ts[k], ts[k + 1], f0
+            for _ in range(60):
+                mid = 0.5 * (lo + hi)
+                fm = f(mid)
+                if (fm < 0.0) == (flo < 0.0):
+                    lo, flo = mid, fm
+                else:
+                    hi = mid
+            root = 0.5 * (lo + hi)
+        else:
+            continue
+        q, d = _d1(g, root)
+        if length(sub(q, anchor)) <= _tol(length(q)) * 1e3:
+            continue        # the line's own start on the curve: no tangent line from there
+        if all(not same_point(q, o) for o in out):
+            out.append(q)
+    return out
+
+
 def circle_points(anchor, entry):
-    """Tangent and normal points of a circle or arc for lines from anchor, inside the arc's range."""
+    """Tangent and normal points of a circle or arc for lines from anchor, inside the arc's range (with the
+    curve tangent option, tangent points of ellipses, splines and conics too)."""
     points = []
     g = entry[1]
+    if g is not None and is_tangent_curve(g) and curve_tangent_on():
+        return [CirclePoint(CirclePoint.TANGENT, q) for q in curve_tangent_points(anchor, g)]
     if g is None or type(g) not in (Part.Circle, Part.ArcOfCircle):
         return points
     center, radius = xy(g.Center), g.Radius

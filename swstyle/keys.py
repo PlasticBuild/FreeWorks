@@ -1,28 +1,28 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' default keys while the style is on.
 
+Ctrl+1 to Ctrl+8 turn the view to Front, Back, Left, Right, Top, Bottom,
+Isometric and Normal To (the first seven through namedviews.py, so an Update Standard
+Views turn is kept; they sit in View > Orientation, which FreeCAD needs for a key). F zooms to fit, Z zooms out and Shift+Z in,
+Ctrl+Shift+Z goes back to the previous view, G opens the magnifying glass, Space opens the Orientation box at
+the top left of the view with the View Selector around the model (orientation.py,
+viewselector.py), S the shortcut bar at the pointer, Ctrl+B rebuilds (the
+traffic light: it works whenever a part is open), Ctrl+Q rebuilds everything and
+Ctrl+Y redoes. F5 shows the Selection Filter toolbar, F6 turns the chosen filters
+on and off, and E, V and X filter edges, vertices and faces (selfilter.py). The
+arrow keys and Esc in the 3D view are in viewkeys.py.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD keys in the way give way while the style is on: Space toggled
+visibility, Ctrl+B was box zoom, Ctrl+Q quit, S made a symmetric relation and
+started FreeCAD's S, B / S, F / S, D / S, G sequences, Z started fifteen Z, ...
+sketcher sequences, G started some forty G, ... sketcher sequences, Ctrl+Shift+Z redid on Linux, F5 refreshed, F6 debugged a
+macro, E and V made Equal and Vertical relations, V started FreeCAD's V, F /
+V, S / V, O ... view sequences, Shift+Left and Shift+Right rolled the view and
+Ctrl with an arrow floated a panel over the 3D view. The keys go through
+FreeCAD's own Shortcut preferences (Tools > Customize > Keyboard shows them);
+style.py writes them with the rest of the look and puts the old keys back when
+the style is switched off.
+"""
 
 _FW_SEEN = set()
 
@@ -47,8 +47,8 @@ SHORTCUT = "User parameter:BaseApp/Preferences/Shortcut"
 
 # (command, key); an empty key takes FreeCAD's own key off that command.
 KEYS = (
-
-
+    # SolidWorks' Close is Ctrl+W everywhere; FreeCAD takes Qt's first Close key, which is Ctrl+F4 on Windows
+    # SolidWorks Ctrl+W closes the whole document (a drawing too, not only its sheet window)
     ("SWStyle_CloseDocument", "Ctrl+W"),
     ("Std_CloseActiveWindow", ""),
     # the standard views through namedviews.py, which keeps an Update Standard Views turn
@@ -76,7 +76,7 @@ KEYS = (
     ("Std_SelForward", ""),
     ("Std_LinkSelectLinked", ""),
     ("Std_LinkSelectLinkedFinal", ""),
-
+    # SolidWorks' Selection Filter (selfilter.py); FreeCAD's Refresh gives up F5
     ("SWStyle_SelectionFilterToolbar", "F5"),
     ("Std_Refresh", ""),
     ("SWStyle_ToggleSelectionFilters", "F6"),
@@ -121,7 +121,7 @@ KEYS = (
     ("Sketcher_Offset", ""),
     ("Sketcher_SelectVerticalAxis", ""),
     ("Sketcher_SwitchVirtualSpace", ""),
-
+    # SolidWorks' G opens the magnifying glass (magnify.py); FreeCAD's G, ... sketcher sequences would hold G back
     ("SWStyle_MagnifiedSelection", "G"),
     ("Sketcher_CarbonCopy", ""),
     ("Sketcher_CompCreateArc", ""),
@@ -177,9 +177,9 @@ KEYS = (
     ("Std_DockOverlayToggleRight", ""),
     ("Std_DockOverlayToggleTop", ""),
     ("Std_DockOverlayToggleBottom", ""),
-
+    # SolidWorks 2024's other default keys (Customize > Keyboard on Ati's PC; commands in swkeys.py)
     ("SWStyle_BrowseRecentDocuments", "R"),
-
+    # SolidWorks' Print (filecmds.py): FreeCAD's Qt print box cannot open on stock FreeCAD
     ("SWStyle_Print", "Ctrl+P"),
     ("Std_Print", ""),
     ("FreeWorks_Line", "L"),
@@ -189,21 +189,21 @@ KEYS = (
     ("Sketcher_Translate", ""),
     ("SWStyle_SearchHelp", "H"),
     ("SWStyle_Welcome", "Ctrl+F2"),
-
+    # F1 opens the FreeWorks User Guide at the page for what is on screen (helpguide.py); FreeCAD's
     # online help stays in Help > FreeCAD without a key
     ("FreeWorks_ContextHelp", "F1"),
     ("Std_OnlineHelp", ""),
-
+    # SolidWorks' Ctrl+F1 Task Pane, Shift+F3 Toggle Notes Upper Case, Ctrl+D Toggle radial dimension display
     ("SWStyle_TaskPaneKey", "Ctrl+F1"),
     ("SWStyle_ToggleNotesUpperCase", "Shift+F3"),
     ("SWStyle_ToggleRadialDisplay", "Ctrl+D"),
-    ("SWStyle_SelectAnnotationView", "'"),
+    ("SWStyle_SelectAnnotationView", "'"),      # SolidWorks' Others > Select Annotation View (keyboard read 11-20)
     ("SWStyle_Redraw", "Ctrl+R"),
     ("SWStyle_RebuildAllConfigurations", "Ctrl+Shift+B"),
     ("SWStyle_ForceRebuildAllConfigurations", "Ctrl+Shift+Q"),
     ("SWStyle_CopyAppearance", "Ctrl+Shift+C"),
     ("SWStyle_PasteAppearance", "Ctrl+Shift+V"),
-    ("Std_SetAppearance", ""),
+    ("Std_SetAppearance", ""),                  # Ctrl+D is not an appearance key in SolidWorks
     ("SWStyle_FindModify", "Ctrl+F"),
     ("SWStyle_ExpandCollapseTree", "C"),
     ("SWStyle_CollapseAllItems", "Shift+C"),
@@ -229,22 +229,22 @@ KEYS = (
     ("SWStyle_FlatTreeView", "Ctrl+T"),
     ("SWStyle_DisplayPane", "F8"),
     ("FreeWorks_DrawSpellChecker", "F7"),
-
+    # SolidWorks' assembly keys from its menus: View > Display > Display SpeedPak Graphics Circle, Take Snapshot
     ("SWStyle_SpeedPakGraphicsCircle", "Alt+S"),
     ("SWStyle_TakeSnapshot", "Alt+Space"),
-
+    # FreeCAD 1.1's single letters on SolidWorks' own A (line/arc in the line tool) and D (breadcrumbs): the
     # Sketcher's Horizontal/Vertical and Dimension, TechDraw's Dimension, the Assembly's Distance joint and New Assembly.
-
+    # FreeCAD's other letters (P parallel, B ball joint, Shift+H ...) have no SolidWorks key and stay.
     ("Sketcher_ConstrainHorVer", ""),
     ("TechDraw_Dimension", ""),
     ("Sketcher_Dimension", ""),
     ("Assembly_CreateJointDistance", ""),
     ("Assembly_CreateAssembly", ""),
-
+    # kbmap-1127: the rest of FreeCAD 1.1's letters on SolidWorks' keys. SolidWorks' command always took the key
     # (C, H, I, L, N, T, Q, F, G, R, S, W, X, Z, E, V: checked in every mode), so FreeCAD's key never ran its
     # command, yet its menu row and tip still showed it. They are taken off; each command stays in its menu and
     # toolbar, and Customize > Keyboard can give it a free key. Their own two-key sequences that start with one
-
+    # of SolidWorks' keys (Q, P / Q, S in a sketch; FEM's S, x / R, x / F, G) never got past the first key either.
     ("Sketcher_ConstrainCoincidentUnified", ""), ("Sketcher_ConstrainHorizontal", ""),
     ("Sketcher_ConstrainDistanceX", ""), ("Sketcher_ConstrainDistanceY", ""),
     ("Sketcher_ConstrainPerpendicular", ""), ("Sketcher_ConstrainTangent", ""),
@@ -259,8 +259,8 @@ KEYS = (
     ("FEM_ResultsPurge", ""), ("FEM_ResultShow", ""), ("FEM_PostFilterGlyph", ""),
     # Ctrl+Shift+Tab shows the hidden bodies in the 3D view (swkeys.HoverKeys)
     ("Std_ActivatePrevWindow", ""),
-    ("SWStyle_BrowseOpenDocuments", "Ctrl+Tab"),
-    ("SWStyle_SaveAs", "Ctrl+Shift+S"),
+    ("SWStyle_BrowseOpenDocuments", "Ctrl+Tab"),       # SolidWorks: Window > Browse Open Documents
+    ("SWStyle_SaveAs", "Ctrl+Shift+S"),     # fckeys-1126: FreeCAD's Save As key (SolidWorks has none on it)
     ("SWStyle_Save", "Ctrl+S"),                         # swsave.py: a new drawing's first Save is Save As
     ("Std_Save", ""),
     ("Std_ActivateNextWindow", ""),
@@ -276,11 +276,11 @@ KEYS = (
     ("Std_AxisCross", ""),
 )
 
-
+# The Space menu, in SolidWorks' order.
 ORIENTATION = ("ViewFront", "ViewBack", "ViewLeft", "ViewRight", "ViewTop", "ViewBottom",
                "ViewIsometric", "ViewTrimetric", "ViewDimetric", "NormalTo")
 # The S key's shortcut bar outside and inside a sketch: (keys, rows).
-
+# The S key's shortcut bars as SolidWorks 2024 ships them (read from Ati's SolidWorks: Toolbars\uiPopupPallette*TB_c,
 # with each flyout's commands from Toolbars\Flyouts, and the layout seen on Ati's screen 2026-11-01).
 # (entries, buttons per row); an entry is a catalog key or (shown key, flyout keys). Every bar ends with a
 # "Search All Commands" box under the buttons.
@@ -311,7 +311,7 @@ SKETCH_BAR = ((SELECT,
                ("Trim", ("Trim", "Extend")),
                ("Convert", ("Convert", "SilhouetteEntities", "IntersectionCurve")),
                "Offset"), (4, 3, 3, 3))
-
+# SolidWorks 2024's drawing shortcut bar (uiPopupPalletteDrawingTB): Select, Smart Dimension, Note, Balloon,
 # the view flyout, Center Mark, Centerline, Hole Callout, Surface Finish, Weld Symbol, Geometric Tolerance,
 # Datum Feature, Revision Cloud
 DRAWING_BAR = ((SELECT,
@@ -393,8 +393,8 @@ class BarSearch(QtWidgets.QLineEdit):
 
 
 class ShortcutBar(QtWidgets.QMenu):
-    ""
-
+    """SolidWorks' shortcut bar: the S key's grid of commands at the pointer. A popup menu, so a
+    click elsewhere or Esc closes it; a button runs its command and closes it."""
 
     def __init__(self, shell, mode, parent=None):
         super().__init__(parent or shell.window)
@@ -446,7 +446,7 @@ class ShortcutBar(QtWidgets.QMenu):
         self._search_first = False
         try:
             # Customize > Shortcut Bars: Show Command Search in the shortcut bars / Activate Command Search when the
-
+            # shortcut bar is launched (SolidWorks 2024, job 81)
             from . import customizedlg
             shown = customizedlg.option("ShortcutBarSearch")
             self.search.setVisible(bool(shown))
@@ -464,6 +464,69 @@ class ShortcutBar(QtWidgets.QMenu):
         if self._search_first:
             QtCore.QTimer.singleShot(0, lambda: self.search.setFocus(Qt.PopupFocusReason))
 
+    # SW help (Shortcut Bars): arrow keys move through the tools, Alt + Down opens the selected tool's menu, Enter runs it,
+    # Esc dismisses the bar (QMenu already does). Off by default: Customize option ShortcutBarArrowKeys.
+    _kbd = None
+
+    def _kbd_enabled(self):
+        try:
+            from . import customizedlg
+            return bool(customizedlg.option("ShortcutBarArrowKeys", False))
+        except Exception:
+            return False
+
+    def _kbd_set(self, row, col):
+        keys = self.rows[row]
+        col = max(0, min(col, len(keys) - 1))
+        for b in self.buttons:
+            b.setDown(False)
+        target = self.button(keys[col])
+        if target is not None:
+            target.setDown(True)
+        self._kbd = (row, col)
+
+    def _kbd_step(self, d_row, d_col):
+        """Next enabled tool from the current one in the arrow's direction (None when there is none)."""
+        if not self.rows:
+            return
+        if self._kbd is None:
+            for r, keys in enumerate(self.rows):
+                for c, key in enumerate(keys):
+                    if self.button(key).isEnabled():
+                        return self._kbd_set(r, c)
+            return
+        r, c = self._kbd
+        while True:
+            r, c = r + d_row, c + d_col
+            if r < 0 or r >= len(self.rows) or c < 0:
+                return
+            if c >= len(self.rows[r]):
+                if d_col:
+                    return
+                c = len(self.rows[r]) - 1
+            if self.button(self.rows[r][c]).isEnabled():
+                return self._kbd_set(r, c)
+
+    def keyPressEvent(self, e):
+        if self._kbd_enabled() and not self.search.hasFocus():
+            k, alt = e.key(), bool(e.modifiers() & Qt.AltModifier)
+            if k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and not (alt and k == Qt.Key_Down):
+                self._kbd_step({Qt.Key_Up: -1, Qt.Key_Down: 1}.get(k, 0), {Qt.Key_Left: -1, Qt.Key_Right: 1}.get(k, 0))
+                e.accept()
+                return
+            current = self.button(self.rows[self._kbd[0]][self._kbd[1]]) if self._kbd is not None else None
+            if current is not None and alt and k == Qt.Key_Down:
+                arrow = getattr(current, "arrow", None)
+                if arrow is not None:
+                    arrow.click()
+                e.accept()
+                return
+            if current is not None and k in (Qt.Key_Return, Qt.Key_Enter) and current.isEnabled():
+                current.click()
+                e.accept()
+                return
+        super().keyPressEvent(e)
+
     def mousePressEvent(self, e):
         # sbarmenu-1127: a popup gets no ContextMenu event, so the right press opens the menu here
         if e.button() == Qt.RightButton:
@@ -479,7 +542,7 @@ class ShortcutBar(QtWidgets.QMenu):
         super().mouseReleaseEvent(e)
 
     def _customize_menu(self, pos):
-        ""
+        """SolidWorks' right-click on the shortcut bar: Customize... (the Shortcut Bars tab)."""
         menu = QtWidgets.QMenu(self)
         menu.setObjectName("SWShortcutBarMenu")
         act = menu.addAction("Customize...")
@@ -617,7 +680,7 @@ def _assembly():
 
 
 def bar_mode():
-    ""
+    """sketch, drawing, assembly or part: SolidWorks' four shortcut bars."""
     from . import contextbar
     if contextbar.sketch_in_edit() is not None:
         return "sketch"
@@ -631,7 +694,7 @@ def bar_mode():
         try:
             from . import asmtools
             if asmtools.editing() is not None:
-                return "part"
+                return "part"          # Edit Part in the assembly: SolidWorks shows the part's bar
         except Exception as _fw_err:
             _fw_log("keys.py:573", _fw_err)
         return "assembly"
@@ -647,7 +710,7 @@ def show_shortcut_bar(pos=None):
     bar = ShortcutBar(shell, mode)
     bar.setAttribute(Qt.WA_DeleteOnClose, True)
     pos = pos or QtGui.QCursor.pos()
-
+    # The pointer lands on the first button, as in SolidWorks.
     bar.popup(pos - QtCore.QPoint(BUTTON[0] // 2 + 4, BUTTON[1] // 2 + 4))
     return bar
 
@@ -703,13 +766,13 @@ class ShortcutBarCommand(_Command):
 
 class CloseDocumentCommand(_Command):
     MENU, TIP = "Close", "Closes the active document (Ctrl+W)"
-    FOR_EDIT = True
+    FOR_EDIT = True     # SolidWorks closes the document from inside a sketch too
 
     def Activated(self):
         doc = App.ActiveDocument
         try:
             if Gui.ActiveDocument is not None and Gui.ActiveDocument.getInEdit() is not None:
-                Gui.ActiveDocument.resetEdit()
+                Gui.ActiveDocument.resetEdit()      # leave the sketch/feature first, as SolidWorks does
                 QtWidgets.QApplication.processEvents()
         except Exception as _fw_err:
             _fw_log("keys.py:652", _fw_err)
@@ -762,12 +825,12 @@ def _remember_normal(key):
 
 
 def flip_view():
-    ""
-
+    """Looks at the same spot from the other side: the camera turns half a turn about its up axis,
+    keeping the focal point (SolidWorks' second Normal To)."""
     try:
         from . import camanim
         if camanim.animate_change(lambda view: _flip_now()):
-            return True
+            return True             # SolidWorks turns round in the same eased half second
     except Exception as _fw_err:
         _fw_log("keys.py:flip-anim", _fw_err)
     return _flip_now()
@@ -795,11 +858,11 @@ def _is_plane(obj):
 
 
 def feature_sketch(obj, depth=0):
-    ""
-
-
-
-
+    """The sketch or plane that Normal To turns to for a whole feature picked in the tree. SolidWorks' Normal To on
+    a feature row looks straight at the feature's sketch plane. Returns the feature's profile sketch (a Body: its
+    tip feature's sketch; a Structural Member: the sketch of its first path segment), or None when the feature has no
+    sketch. With None, the row leaves Normal To out, because FreeCAD's Align to Selection does nothing for a whole
+    feature (NO DEAD CONTROLS)."""
     try:
         if obj is None or depth > 3:
             return None
@@ -875,7 +938,7 @@ def _datum_picked():
             return None         # a face, edge or vertex
         leaf = sel[0].Object.getSubObject(sub, retType=1) if sub else sel[0].Object
         leaf = leaf if leaf is not None else sel[0].Object
-        return feature_sketch(leaf)
+        return feature_sketch(leaf)         # a whole feature picked: its sketch plane, as SolidWorks
     except Exception as _fw_err:
         _fw_log("keys.py:771", _fw_err)
     return None
@@ -935,7 +998,7 @@ def look_along(direction, up):
     try:
         from . import camanim
         if camanim.animate_to(Gui.ActiveDocument.ActiveView, App.Rotation(*q), fit=False):
-            return True
+            return True         # SolidWorks eases the turn (camanim.py)
     except Exception as _fw_err:
         _fw_log("keys.py:look_along", _fw_err)
     turned = coin.SbRotation(q[0], q[1], q[2], q[3])
@@ -961,14 +1024,14 @@ class NormalToCommand(_Command):
         now = _view_direction()
         if first is not None and now is not None and abs(now.dot(first)) > 0.9998:
             # already looking straight at it (or at its back): each press looks from the other side, as in
-
+            # SolidWorks (tested on the view itself: FreeCAD animates the turn, so a camera
             # remembered right after the first press was still mid-turn and the flip never came)
             if flip_view():
                 NORMAL_TO["flips"] += 1
                 return
         second = normals[1] if len(normals) > 1 else None
         if first is not None and second is not None and abs(first.dot(second)) < 0.9998:
-
+            # SolidWorks: the first face looks at you, the second one points up
             if look_along(App.Vector(-first.x, -first.y, -first.z), second):
                 _remember_normal(key)
                 return
@@ -979,7 +1042,7 @@ class NormalToCommand(_Command):
                 from . import camanim
                 wait = 400
                 if camanim.animate_to(Gui.ActiveDocument.ActiveView, datum.getGlobalPlacement().Rotation, fit=False):
-                    wait = camanim.DURATION_MS + 150
+                    wait = camanim.DURATION_MS + 150        # SolidWorks' eased turn
                 else:
                     Gui.ActiveDocument.ActiveView.setCameraOrientation(datum.getGlobalPlacement().Rotation.Q)
                 QtCore.QTimer.singleShot(wait, lambda: _remember_normal(key))
@@ -987,13 +1050,13 @@ class NormalToCommand(_Command):
             except Exception as _fw_err:
                 _fw_log("keys.py:841", _fw_err)
         if first is None and not Gui.Selection.getSelectionEx():
-
-
+            # nothing picked and no sketch open: SolidWorks turns the view to the nearest global X, Y or Z
+            # direction (SW read NT-NONE, Help "Normal To": "orient a model normal to the nearest global XYZ")
             if _nearest_axes_view():
                 QtCore.QTimer.singleShot(400, lambda: _remember_normal(key))
                 return
         # FreeCAD calls Align to Selection active with nothing picked, where it does nothing: inside
-
+        # a sketch with nothing picked SolidWorks looks straight at the sketch.
         names = ("Std_AlignToSelection", "Sketcher_ViewSketch")
         if not Gui.Selection.getSelectionEx():
             names = names[::-1]
@@ -1003,7 +1066,7 @@ class NormalToCommand(_Command):
                 if command is not None and command.isActive():
                     try:
                         from . import camanim
-                        ran = camanim.animate_command(name)
+                        ran = camanim.animate_command(name)      # SolidWorks' eased turn
                     except Exception as _fw_err:
                         _fw_log("keys.py:normal-anim", _fw_err)
                         ran = False
@@ -1036,7 +1099,7 @@ class ZoomFitCommand(_Command):
         return res
 
     def Activated(self):
-
+        # SolidWorks animates Zoom to Fit (camanim.py); a drawing sheet or other window: FreeCAD's
         try:
             from . import camanim, namedviews
             view = Gui.ActiveDocument.ActiveView if Gui.ActiveDocument is not None else None
@@ -1070,14 +1133,14 @@ class PreviousViewCommand(_Command):
 
 
 def rebuild(force=False):
-    ""
-
-
+    """SolidWorks' Rebuild: recomputes the features that changed (every feature with force), then
+    opens What's Wrong when a feature failed, as SolidWorks does after a rebuild with errors.
+    Returns the number of features recomputed."""
     doc = App.ActiveDocument
     if doc is None:
         return 0
-
-
+    # SolidWorks: Rebuild (the traffic light, Ctrl+B) inside a sketch exits the sketch, keeping
+    # its changes, and rebuilds the part (SolidWorks' help lists it among the ways to exit a
     # sketch). Ati 00:19Z: "the stop light still doesn't work like it should".
     try:
         gdoc = Gui.ActiveDocument
@@ -1118,10 +1181,10 @@ def rebuild(force=False):
 
 
 class RebuildCommand(_Command):
-    ""
-
-
-
+    """SolidWorks' Rebuild (the traffic light, Ctrl+B). FreeCAD's Refresh is grey whenever nothing
+    is marked for a recompute, which with FreeCAD recomputing after each change is nearly always;
+    SolidWorks' button works whenever a part is open, and inside a sketch exits the sketch (keeping
+    its changes) and rebuilds the part."""
     MENU, TIP = "Rebuild", "Rebuilds the features that changed (Ctrl+B)"
     count = 0
 
@@ -1135,7 +1198,7 @@ class RebuildCommand(_Command):
 
 class ForceRebuildCommand(_Command):
     MENU, TIP = "Forced Rebuild", "Rebuilds every feature of the part (Ctrl+Q)"
-
+    # SolidWorks: Ctrl+Q inside a sketch exits the sketch, keeping its changes, and rebuilds
     # every feature (fwsketch fix132). In any other edit (a feature's PropertyManager) it stays grey.
     FOR_EDIT = True
     count = 0
@@ -1166,7 +1229,7 @@ class WhatsWrongCommand(_Command):
         return App.ActiveDocument is not None
 
 
-
+# SolidWorks' Selection Filter commands with keys (selfilter.py). FreeCAD gives a command its key only
 # once the command sits in a menu or toolbar, so they go in a View > Selection Filter submenu.
 SELECTION_FILTER_KEYED = ("SWStyle_SelectionFilterToolbar", "SWStyle_ToggleSelectionFilters", "SWStyle_ClearAllFilters",
                           "SWStyle_SelectAllFilters", "SWStyle_FilterVertices", "SWStyle_FilterEdges",
@@ -1202,8 +1265,8 @@ class _Group:
 
 
 class OrientationMenu(_Group):
-    ""
-
+    """SolidWorks' View > Modify > Orientation: the standard views (Ctrl+1 to Ctrl+7) and the
+    named view tools (namedviews.py)."""
     MENU, TIP = "Orientation", "Standard views, New View, Update and Reset Standard Views"
     NAMES = tuple("SWStyle_Standard" + key for key in ("Front", "Back", "Left", "Right", "Top", "Bottom", "Isometric",
                                                        "Trimetric", "Dimetric")) + \
@@ -1275,12 +1338,12 @@ def menu_items(have):
         items.append({"insert": "SWStyle_SelectionFilterMenu", "menuItem": "Std_OrthographicCamera"})
     if items:
         items.append({"insert": "Separator", "menuItem": "Std_OrthographicCamera"})
-
+    # Right after Recompute (Refresh), as SolidWorks' Edit menu has Rebuild and Forced Rebuild:
     # "append" would put them at the end of the menu.
     for name in ("SWStyle_Rebuild", "SWStyle_ForceRebuild"):
         if name in have:
             items.append({"insert": name, "menuItem": "Std_BoxSelection"})
-
+    # File > Close is SolidWorks' document Close (Ctrl+W); FreeCAD's window Close leaves the menu
     if "SWStyle_CloseDocument" in have:
         items.append({"insert": "SWStyle_CloseDocument", "menuItem": "Std_CloseActiveWindow"})
         items.append({"remove": "Std_CloseActiveWindow"})

@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Extra CommandManager tabs for the FreeCAD tools SolidWorks has no button for (Ati: users must never
+lose a FreeCAD feature, and the extra tabs stay, merged into the SolidWorks-style interface).
 
+- 2D Drafting   Draft: lines, curves and shapes; text and dimensions; move/mirror/offset/trim/arrays;
+                layers, groups, working plane and snaps
+- Part Tools    Part, PartDesign and OpenSCAD: primitives, booleans, compounds, split and join,
+                mirror/offset, refine, containers
+- Mesh Tools    Mesh: booleans, trim and repair, split and merge, checks, export
+- FreeCAD Utilities  Spreadsheet cell tools, FreeCAD's own Assembly tools, Part datums, Surface sections,
+                Material editor, tree view options, Robot, self-tests (in assemblies too)
 
-
-
-
-
-
-
-
-
-
-
-
-
+They start hidden, as SolidWorks has no such tabs: right-click the tab row (Tabs) to show one. Each
+tab's workbench loads the first time the tab is shown (addintabs does that), buttons this install
+has no command for are dropped then, and Add-Ins > All FreeCAD Tools still lists everything.
+"""
 
 _FW_SEEN = set()
 
@@ -254,7 +254,7 @@ TREE = ("FCX_TSyncView", "FCX_TSyncSel", "FCX_TSyncPlace", "FCX_TPreSel", "FCX_T
 DATUMS = ("FCX_DatumCS", "FCX_DatumPlane", "FCX_DatumLine", "FCX_DatumPoint")
 TESTS = ("FCX_Test", "FCX_TestAll", "FCX_TestBase", "FCX_TestDoc")
 
-
+# grouped the way SolidWorks groups its tabs: make, annotate, change, organize
 TABS = {
     "2D Drafting": (
         L("FCX_DLine", ("FCX_DLine", "FCX_DWire", "FCX_DBSpline", "FCX_DBezier", "FCX_DCubicBezier")),
@@ -332,7 +332,7 @@ SOURCES["Utilities"] = (("SpreadsheetWorkbench", ("Spreadsheet", "SpreadsheetGui
 PREFIXES = {"Utilities": ("Spreadsheet_", "Robot_", "Test_", "Assembly_", "Surface_", "Material_"), "Draft": ("Draft_",), "PartTools": ("Part_", "OpenSCAD_"), "MeshTools": ("Mesh_", "Points_")}
 TAB_SOURCE = {"2D Drafting": "Draft", "Part Tools": "PartTools", "Mesh Tools": "MeshTools", "FreeCAD Utilities": "Utilities"}
 ORDER = ("2D Drafting", "Part Tools", "Mesh Tools", "FreeCAD Utilities")
-ASM = ("FreeCAD Utilities",)
+ASM = ("FreeCAD Utilities",)          # also in assemblies (FreeCAD's own Assembly tools are on it)      # after the SolidWorks tabs, before Add-Ins
 SEEN = "FCExtraTabsSeen"
 SHAPES = ("Box", "Cylinder", "Sphere", "Cone", "Ellipsoid", "Torus", "Prism", "Wedge")   # FreeCAD's action order
 

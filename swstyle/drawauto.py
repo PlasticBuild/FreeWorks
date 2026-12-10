@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' automatic drawing creation (2025 FD, 2026 "Auto-Generate Drawing", beta there), as a rough match
+without the AI: one command makes the whole drawing of the active part or assembly.
 
-
-
-
-
-
-
-
-
-
-
+- The sheet size: the smallest sheet of the drafting standard's series (ANSI A..E, ISO A4..A0) on which the
+  standard views fit at 1:2 or larger (else the biggest), the sheet scale picked as Make Drawing does.
+- Views: Standard 3 View (Front, Top, Right projected) and an Isometric view in the free corner. A part with a
+  hole gets Section View A-A of the front view cut through the hole, beside the views where it fits.
+- A part: Model Items (the dimensions marked for drawing) and hole callouts on the views.
+- An assembly: a Bill of Materials (Top-level only, at its anchor), Auto Balloon on the isometric view and a
+  Revision Table (SolidWorks inserts these three on an assembly).
+File > Auto-Generate Drawing, and the part / assembly right-click "Auto-Generate Drawing".
+"""
 
 _FW_SEEN = set()
 
@@ -98,7 +98,7 @@ def auto_generate(source=None, path=None):
         return None
     LAST.clear()
     was = newdoc.ASK_SHEET_FORMAT
-    newdoc.ASK_SHEET_FORMAT = False
+    newdoc.ASK_SHEET_FORMAT = False           # the sheet size is picked here, as SolidWorks suggests one
     try:
         doc = D.make_drawing(source, path, palette=False, template="")
     finally:
@@ -360,8 +360,8 @@ def _wait_redrawn(view, before, seconds=20.0):
 
 
 def _section(page, front, shapes, views):
-    ""
-
+    """Section View A-A of the front view through its first hole, where it fits on the sheet next to the views
+    (SolidWorks' generated drawing shows the inside of a part with holes in a section). Returns it, or None."""
     from . import drawings as D
     from . import drawviews as DV
     found = holes(shapes)
@@ -415,7 +415,7 @@ def _section(page, front, shapes, views):
             if fits(r):
                 try:
                     sec = DV.make_section(page, front, kind, line, at)
-                    if at not in aligned:
+                    if at not in aligned:     # out of line with the view: SolidWorks' Break Alignment
                         try:
                             from . import drawviewcmds as VC
                             VC.break_alignment(sec)
@@ -479,8 +479,8 @@ def _radius_of(dim):
 
 
 def _drop_hole_diameters(page, calls):
-    ""
-
+    """A hole gets its callout, not a diameter dimension as well (SolidWorks' generated drawing): the Model Items
+    diameter / radius dimensions of the hole sizes that have a callout are taken off. Returns how many."""
     sizes = [r for r in (_radius_of(c) for c in calls) if r is not None]
     if not sizes:
         return 0

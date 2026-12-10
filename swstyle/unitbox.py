@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""SolidWorks' number boxes take a value typed with its unit or as arithmetic: "1in" in a
+millimetre box is 25.4 mm, "2*15" is 30, "0.5rad" in an angle box is 28.65 deg. Qt's QDoubleSpinBox
+takes digits only, so the PropertyManager pages use this one: the same box, with a unit-aware
+validator. A box's unit comes from its suffix (" mm", "°" or " deg"); a box without one takes
+arithmetic only."""
 import re
 
 import FreeCAD as App
@@ -73,7 +73,7 @@ class UnitSpinBox(QtWidgets.QDoubleSpinBox):
         return super().valueFromText(text)
 
     def textFromValue(self, value):
-        ""
+        """Two decimals as SolidWorks writes them ("10.00mm"); more only when the value has them (12.125mm)."""
         text = super().textFromValue(value)
         try:
             from .pmspin import trim

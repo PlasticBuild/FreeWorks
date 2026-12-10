@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Cam mate, in Python: a follower (a vertex, or a round face: a roller) kept
+touching the cam's faces as the cam turns.
 
-
-
-
-
-
+FreeCAD has no cam joint. After each solve and while a component is dragged, the follower is
+slid along the way its own mates let it move (the axis of a Concentric/Slider mate to another
+component) until it touches the cam; with no such mate, it is moved the shortest way onto the
+cam."""
 import FreeCAD as App
 
 from . import asmcore as ac
@@ -19,14 +19,73 @@ def refs_of(joint):
     return (joint.Reference1[0], joint.Reference1[1][0]), (joint.Reference2[0], joint.Reference2[1][0])
 
 
+PATH_PROP = "CamPath"      # the other faces of the cam path (Select Tangency), as element names
+
+
+def path_of(joint):
+    """The cam path's other faces (Select Tangency), as element names; () when only the picked face."""
+    return tuple(getattr(joint, PATH_PROP, None) or ())
+
+
+def tangent_chain(comp, sub, tol=1e-3):
+    """The picked face and every face joined to it through tangent edges (SOLIDWORKS's Select Tangency on
+    the cam path), as element names, the picked face first. A face meeting it at an angle (a cam's flat
+    top and bottom) is not taken."""
+    try:
+        shape = comp.getLinkedObject(True).Shape
+    except Exception:
+        return [sub]
+    if not sub.startswith("Face"):
+        return [sub]
+    faces = shape.Faces
+    try:
+        start = int(sub[4:]) - 1
+        faces[start]
+    except (ValueError, IndexError):
+        return [sub]
+    edge_faces = {}
+    for i, f in enumerate(faces):
+        for e in f.Edges:
+            edge_faces.setdefault(e.hashCode(), []).append(i)
+    edges = {e.hashCode(): e for f in faces for e in f.Edges}
+
+    def tangent(i, j, e):
+        try:
+            p = e.valueAt(0.5 * (e.FirstParameter + e.LastParameter))
+            ni = faces[i].normalAt(*faces[i].Surface.parameter(p))
+            nj = faces[j].normalAt(*faces[j].Surface.parameter(p))
+            return abs(ni.dot(nj)) > 1.0 - tol
+        except Exception:
+            return False
+    seen, todo = [start], [start]
+    while todo:
+        i = todo.pop()
+        for e in faces[i].Edges:
+            h = e.hashCode()
+            for j in edge_faces.get(h, ()):
+                if j not in seen and tangent(i, j, edges[h]):
+                    seen.append(j)
+                    todo.append(j)
+    return ["Face%d" % (k + 1) for k in seen]
+
+
+def set_path(joint, names):
+    """Store the cam path's other faces on the mate (names past the picked face); [] clears it."""
+    if PATH_PROP not in joint.PropertiesList:
+        if not names:
+            return
+        joint.addProperty("App::PropertyStringList", PATH_PROP, "FreeCAD", "Cam path: the other faces (Select Tangency)")
+    joint.CamPath = list(names)
+
+
 def is_cam(ref):
     s = ac.element(*ref)
     return s is not None and s.ShapeType == "Face" and s.Surface.TypeId != "Part::GeomPlane"
 
 
 def follower_kind(ref):
-    ""
-
+    """'point' (a vertex), 'roller' (a round face or circular edge: its axis and radius), 'plane'
+    (a flat face: SolidWorks' cam follower may be a cylinder, a plane or a point) or None."""
     s = ac.element(*ref)
     if s is None:
         return None
@@ -83,7 +142,7 @@ def make(asm, cam, follower, joint=None):
         n = 1
         while "%s%d" % (stem, n) in taken:
             n += 1
-        joint.Label = "%s%d" % (stem, n)
+        joint.Label = "%s%d" % (stem, n)     # SolidWorks: CamMateTangent1 (a roller), CamMateCoincident1
         if App.GuiUp and joint.ViewObject is not None:
             joint.ViewObject.Proxy = 0
     joint.Reference1 = (cam[0], [cam[1]])
@@ -123,13 +182,12 @@ def _profile_axis(face):
     return axis
 
 
-def _cam_solid(cam):
-    ""
-
-
+def _cam_solid(cam, path=()):
+    """The cam's own solid: the slab of the component across the cam path's faces (the picked one, and
+    the faces Select Tangency added)."""
     import Part
     comp, sub = cam
-    key = (comp.Document.Name, comp.Name, sub)
+    key = (comp.Document.Name, comp.Name, sub, tuple(path))
     pl = App.Placement(comp.Placement)
     hit = _SLABS.get(key)
     try:
@@ -148,7 +206,9 @@ def _cam_solid(cam):
         face = ac.element(comp, sub)
         axis = _profile_axis(face) if face is not None else None
         if axis is not None and solid.ShapeType == "Solid":
-            ts = [v.Point.dot(axis) for v in face.Vertexes] or [face.BoundBox.Center.dot(axis)]
+            more = [ac.element(comp, n) for n in path if n != sub]
+            ts = [v.Point.dot(axis) for f in [face] + [m for m in more if m is not None] for v in f.Vertexes]
+            ts = ts or [face.BoundBox.Center.dot(axis)]
             lo, hi = min(ts), max(ts)
             if hi - lo > 1e-6:
                 c = solid.BoundBox.Center
@@ -171,7 +231,7 @@ def _gap(joint, shift=V()):
     """How far the follower (moved by shift) is from touching the cam: < 0 inside it."""
     import Part
     cam, fol = refs_of(joint)
-    solid = _cam_solid(cam)
+    solid = _cam_solid(cam, path_of(joint))
     s = ac.element(*fol)
     if follower_kind(fol) == "point":
         p = V(s.Point) + shift
@@ -231,7 +291,7 @@ def touch(asm, joint, fixed):
         return False
     d = slide_axis(asm, comp)
     if d is not None:
-        bb = _cam_solid(cam).BoundBox
+        bb = _cam_solid(cam, path_of(joint)).BoundBox
         at = ac.element(*fol)
         kind = follower_kind(fol)
         at = V(at.Point) if kind == "point" else _plane_of(at)[0] if kind == "plane" else V(ac.geometry(at)[1])
@@ -259,7 +319,7 @@ def touch(asm, joint, fixed):
     else:
         import Part
         s = ac.element(*fol)
-        solid = _cam_solid(cam)
+        solid = _cam_solid(cam, path_of(joint))
         p = V(s.Point) if follower_kind(fol) == "point" else V(ac.geometry(s)[1])
         q = V(solid.distToShape(Part.Vertex(p))[1][0][0])
         n = q - p

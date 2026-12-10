@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: more of SolidWorks' drawing view right-click, added at run time to the right-click thread's
+drawmenu (drawmenu.py itself is not changed).
 
-
-
-
-
-
+  Show in Exploded State / Show in Collapsed State: on a view of an assembly that has an exploded view, after
+  Hide (the canvas and the tree row). It sets the view's exploded view as the Drawing View PM's "Show in exploded
+  or model break state" does (the assemblies thread's asmdrawing.apply_view).
+"""
 
 _FW_SEEN = set()
 
@@ -76,13 +76,13 @@ def _insert(out, item):
 
 
 def edit_view(v):
-    ""
+    """Tree > Edit Feature on a drawing view: SolidWorks opens that view's Drawing View PM."""
     from . import drawselect
     return drawselect.open_for(v)
 
 
 def zoom_to_sheet(page):
-    ""
+    """Tree > Zoom to Selection on a sheet: SolidWorks shows the sheet and fits it in the window."""
     from . import drawings as D, newdoc
     try:
         newdoc.show_sheet(page)

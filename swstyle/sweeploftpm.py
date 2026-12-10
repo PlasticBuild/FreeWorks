@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sweep and Loft PropertyManagers on FreeCAD's Pipe and Loft panels.
 
+FreeCAD only takes a click when one of its buttons ("Object", "Add Section") is pressed first,
+so clicking the path or the next profile did nothing. SolidWorks' boxes take picks straight
+away, the active one light blue, a required empty one pink:
 
+- Sweep: Profile and Path boxes at the top. With the profile already picked (pick first) the
+  Path box waits for the click; after it the preview appears. Clicking a box makes it take
+  the next pick again.
+- Loft: one Profiles box listing every profile in order. It takes picks the whole time the page
+  is open: each sketch clicked is added at the end, and a profile clicked again comes out.
 
+FreeCAD's own buttons do the work underneath (pressed for you, then hidden), so Undo, OK and
+Cancel behave as before. "Recompute on change" and the Preview box are hidden as on the other
+feature pages.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Boxes as SolidWorks (sweep): "Profile and Path", "Options" (Profile orientation Follow Path /
+Keep normal constant, Profile twist None / Natural / Specify direction vector = FreeCAD's
+Standard / Fixed / Frenet / Binormal modes) and "Guide Curves" (a pick box: the guide drives the
+profile as FreeCAD's Auxiliary mode). FreeCAD's Corner transition and Transform mode have no
+SolidWorks control and are hidden. Loft: "Profiles" and "Options" (Close loft, Ruled, Merge).
+"""
 
 _FW_SEEN = set()
 
@@ -52,7 +52,7 @@ _alive = extrudepm._alive
 
 
 def _box_style(box, colour):
-    ""
+    """BLUE = the active box (SolidWorks' pink), PINK = still needs a pick, WHITE = plain."""
     pmboxes.mark(box, colour == BLUE, need=(colour == PINK))
 
 
@@ -184,7 +184,7 @@ def _combo(parent, name, items, tip=""):
     c = QtWidgets.QComboBox(parent)
     c.setObjectName(name)
     c.addItems(items)
-
+    # a long entry ("Follow Path and 1st Guide Curve") must not widen the pane past SolidWorks' 300 px
     c.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
     c.setMinimumContentsLength(12)
     c.setToolTip(tip)
@@ -240,7 +240,7 @@ class SweepBoxes(QtCore.QObject):
                             panel.findChild(QtWidgets.QWidget, "listWidgetReferences")])
         if _retitle(panel, "Pipe Parameters", "Profile and Path"):
             self.title.hide()
-        _hide_row(panel.findChild(QtWidgets.QComboBox, "comboBoxTransition"))
+        _hide_row(panel.findChild(QtWidgets.QComboBox, "comboBoxTransition"))   # no such SW control
         self.options = self.guides = None
         try:
             self.options = SweepOptions(view, panel, feature)
@@ -281,7 +281,7 @@ class SweepBoxes(QtCore.QObject):
             self.feature.Document.recompute()
         except Exception as error:
             App.Console.PrintLog("FreeCAD: sweep box: %s\n" % error)
-
+        # FreeCAD's own field keeps the old name and sync() fills the box from it: SolidWorks' box empties
         edit = self.profile_edit if which == "profile" else self.path_edit
         if edit is not None and _alive(edit):
             edit.clear()
@@ -300,9 +300,9 @@ class SweepBoxes(QtCore.QObject):
             self.timer.stop()
             return
         if _page_open(self.feature):
-            whole_sketches(self.feature)
+            whole_sketches(self.feature)     # SolidWorks takes the sketch, not the clicked edge
         prof, path = self._text(self.profile_edit), self._text(self.path_edit)
-
+        # SolidWorks lists the picked edges, not only their feature ("Boss-Extrude1: Edge4, Edge7")
         prof = _link_text(getattr(self.feature, "Profile", None)) or prof
         path = _group_text(getattr(self.feature, "Spine", None)) or _link_text(getattr(self.feature, "Spine", None)) or path
         _set_items(self.profile, [prof] if prof else [])
@@ -322,8 +322,8 @@ class SweepBoxes(QtCore.QObject):
 
 
 def _group_text(link):
-    ""
-
+    """A path picked as a chain of edges: SolidWorks' one SelectionManager row, "Open Group<1>"
+    (or Closed Group<1>); '' when the picks are not one chain (the edges are listed instead)."""
     try:
         if not link or link[0] is None:
             return ""
@@ -359,7 +359,7 @@ AUXILIARY = 3
 
 
 class SweepOptions(QtCore.QObject):
-    ""
+    """SolidWorks' Options box on FreeCAD's Section Orientation form."""
 
     def __init__(self, view, panel, feature):
         super().__init__(panel)
@@ -385,7 +385,7 @@ class SweepOptions(QtCore.QObject):
         stacked = False
         if label is not None and isinstance(lay, QtWidgets.QBoxLayout) and isinstance(out, QtWidgets.QBoxLayout) \
                 and lay is not out and lay.indexOf(label) >= 0:
-
+            # SolidWorks: "Profile orientation:" over its list, as Profile twist (one row was 328 px wide)
             lay.removeWidget(label)
             top = max(0, out.indexOf(lay)) if out.indexOf(lay) >= 0 else 0
             out.insertWidget(top, label)
@@ -453,8 +453,8 @@ def _links_set(f, prop):
 
 
 class GuideCurves(QtCore.QObject):
-    ""
-
+    """SolidWorks' Guide Curves box: a pick box on FreeCAD's Section Transformation form. A guide
+    picked makes FreeCAD's Auxiliary mode drive the profile along it."""
 
     def __init__(self, view, panel, feature, boxes):
         super().__init__(panel)
@@ -508,8 +508,8 @@ class GuideCurves(QtCore.QObject):
         self.sync()
 
     def _next_pick(self, obj, sub=""):
-        ""
-
+        """Profile and path picked and no box waiting: the status bar asks for the guide curves, so the
+        next sketch or edge clicked (in the view or the flyout tree) is a guide, as in SolidWorks."""
         f = self.feature
         if self.boxes.active is not None or not _links_set(f, "Profile") or not _links_set(f, "Spine"):
             return False
@@ -559,9 +559,9 @@ class GuideCurves(QtCore.QObject):
             else:
                 f.AuxiliarySpine = link
                 want = AUXILIARY
-
-
-
+                # SolidWorks' guide curve pulls the profile out to it (the profile grows and shrinks
+                # along the guide); FreeCAD's Auxiliary mode only turns it. FreeWorks' own Sweep
+                # does the SolidWorks shape, so the pick moves the feature over (the guide comes too).
                 try:
                     from . import loftsweep
                     if f.TypeId in ("PartDesign::AdditivePipe", "PartDesign::SubtractivePipe") and _links_set(f, "Spine"):
@@ -611,7 +611,7 @@ class LoftBoxes(QtCore.QObject):
         self.profiles = _list(panel, "SWStyle_LoftProfiles", 4, "Profiles: click each sketch in order; click one again to take it out")
         lay.insertWidget(0, self.title)
         lay.insertWidget(1, self.profiles)
-
+        # SolidWorks' Move Up / Move Down beside the Profiles box (look audit Z7), as the Surface-Loft has
         self.order_row = QtWidgets.QWidget(panel)
         row = QtWidgets.QHBoxLayout(self.order_row)
         row.setContentsMargins(0, 0, 0, 0)
@@ -732,7 +732,7 @@ class LoftBoxes(QtCore.QObject):
         self.sync()
 
     def addSelection(self, doc, name, sub, pnt):
-        ""
+        """A profile clicked again comes out (SolidWorks); FreeCAD would refuse it."""
         if not self.active or self.removing or not _alive(self.panel):
             return
         obj = App.getDocument(doc).getObject(name) if doc in App.listDocuments() else None
@@ -744,7 +744,7 @@ class LoftBoxes(QtCore.QObject):
             QtCore.QTimer.singleShot(0, lambda: self._remove(doc, name, sub))
             return
         if obj.TypeId == "Sketcher::SketchObject" and pnt is not None and any(pnt):
-
+            # SolidWorks: the profile's connector goes to its vertex nearest the click (features/165)
             QtCore.QTimer.singleShot(250, lambda o=obj, p=App.Vector(*pnt): connector_at_click(o, p))
         if obj.TypeId == "Sketcher::SketchObject":
             self.whole_timer.start()
@@ -842,11 +842,11 @@ def _page_open(feature):
 
 
 def _whole(link):
-    ""
-
-
-
-
+    """(object, []) for a one-contour sketch picked by one of its edges, else None: SolidWorks' Profile box
+    takes the sketch (FreeCAD's task keeps the clicked edge, and a loft or sweep of one edge of a closed
+    contour fails with "Wire is not closed"). A click near a corner of that contour picks its vertex: the sketch
+    too (a sweep of one vertex fails with "At least one section is needed"). A sketch point of its own (a loft's
+    end at a point) is left as it is."""
     try:
         obj, subs = link[0], [x for x in (link[1] or []) if x]
         if obj is None or obj.TypeId != "Sketcher::SketchObject" or not subs:
@@ -900,7 +900,7 @@ def connector_at_click(sketch, point):
 
 
 def _loft_options(panel):
-    ""
+    """SolidWorks' Options box: Close loft, Ruled surface, Merge result under one title."""
     ruled = panel.findChild(QtWidgets.QCheckBox, "checkBoxRuled")
     closed = panel.findChild(QtWidgets.QCheckBox, "checkBoxClosed")
     merge = panel.findChild(QtWidgets.QCheckBox, "SWStyle_MergeResult")
@@ -960,14 +960,14 @@ def install(view):
         return
     cls(view, panel, feat)
     try:
-
-
+        # SolidWorks' boxes FreeCAD's page lacks (constraints, guides, thin, scope...): choosing
+        # one moves the feature to FreeWorks' Loft/Sweep
         from . import loftsweep
         (loftsweep.add_sweep_boxes if feat.TypeId in PIPES else loftsweep.add_loft_boxes)(panel, feat)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: loft/sweep extra boxes: %s\n" % error)
     if feat.TypeId in PIPES:
-
+        # SolidWorks 2024's Sweep: Profile and Path, Guide Curves, then Options
         _put_before(view, "Guide Curves", "Options")
 
 
@@ -1011,9 +1011,9 @@ PINK = "#ffd6e7"
 
 
 class ProfilePicker:
-    ""
-
-
+    """Sweep or Loft started with nothing picked: SolidWorks opens the PropertyManager with the
+    Profile box active and waits for the sketch (FreeCAD showed its "Select feature" list). The
+    first sketch picked starts the feature on it; the full page then takes over."""
 
     def __init__(self, native):
         from . import sketchstart
@@ -1092,7 +1092,7 @@ class ProfilePicker:
                 Gui.runCommand(native, 0)
             self._finish(start)
             return
-
+        # SolidWorks also takes a model face, or an edge loop of one object, as the profile
         faces = [x for x in subs if x.startswith("Face")]
         edges = [x for x in subs if x.startswith("Edge")]
         if len(faces) == 1 and not edges or edges and len(edges) == len(subs):
@@ -1191,7 +1191,7 @@ def run_first(native):
     if sketchstart._body() is None:
         return False
     if selection:
-
+        # a model face (or the edges of one face) picked first: SolidWorks takes it as the profile
         # and opens its PropertyManager (FreeCAD opened its own page on the face)
         if len(selection) != 1:
             return False
@@ -1210,9 +1210,9 @@ def run_first(native):
 
 
 def start_empty(native):
-    ""
-
-
+    """SolidWorks opens the whole Sweep / Loft PropertyManager at once, its Profile box taking the first pick
+    (look audit Z4): the feature is made with no profile yet (not recomputed, so no error shows) and its page
+    opens; the page's own Profile box takes the sketch. Cancel takes the feature away again."""
     from . import sketchstart
     body = sketchstart._body()
     if body is None or native not in FEATURE_TYPES:

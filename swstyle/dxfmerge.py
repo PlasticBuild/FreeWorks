@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-
+# FreeWorks drawings: DXF End points merge (written by Kimi from the Drawings spec, kimi-chunk2, reviewed).
 """Merge nearly coincident DXF line and polyline endpoints."""
 
 import math

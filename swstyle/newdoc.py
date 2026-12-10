@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' New Document box (New, Ctrl+N): Part, Assembly or Drawing.
 
-
-
-
-
-
-
-
+SolidWorks asks what to make before it makes a document: three large tiles,
+the one picked last already picked, a line about it under them, OK and Cancel;
+a double-click on a tile is OK. Part opens a new document with a Body in it,
+ready for a sketch, as SolidWorks' Part1 is. Assembly makes an assembly with
+FreeCAD's Assembly workbench, Drawing a drawing sheet with TechDraw's default
+template. Each is numbered the SolidWorks way: Part1, Part2, Assem1, Draw1.
+"""
 
 _FW_SEEN = set()
 
@@ -33,7 +33,7 @@ from .widgets import ui_font
 
 Qt = QtCore.Qt
 
-
+# key, label, SolidWorks icon, FreeCAD icon, name stem, line under the tiles
 KINDS = (
     ("Part", "Part", "PART_TAB", "PartDesign_Body", "Part",
      "A single solid part: sketches and features in one Body."),
@@ -42,14 +42,24 @@ KINDS = (
     ("Drawing", "Drawing", "", "TechDraw_PageDefault", "Draw",
      "A 2D drawing sheet with views of a part or an assembly."),
 )
+LIBRARY_TEMPLATES = {
+    "sldmat": "Material Database",
+    "sldclr": "Color Palette",
+    "sldstd": "ISO Drafting Standard",
+    "sldmtnfvt": "Linear Damper Favorite",
+    "sldsffvt": "Surface Finish Favorite",
+    "sldtbt": "General Table Template",
+    "sldrevtbt": "Revision Table Template",
+    "sldbomtbt": "Bill of Materials Table Template",
+}
 LAST = "NewDocumentKind"
-VIEW = "NewDocumentView"
+VIEW = "NewDocumentView"          # "novice" or "advanced", as SolidWorks remembers it
 LIST_VIEW = "NewDocumentListView"  # Advanced: "icons", "list" or "details"
 _counts = {}
 
 
 def templates_folder():
-    """Where the Advanced box's template tabs come from: one folder per tab, FCStd files inside.
+    """Where the Advanced box's template tabs come from: one folder per tab, templates inside.
     The Templates tab always holds the built-in Part, Assembly and Drawing."""
     folder = os.path.join(App.getUserAppDataDir(), "FreeWorks", "Templates")
     try:
@@ -81,16 +91,21 @@ def template_tabs():
         entries = []
         if name == "Templates":
             entries = [(k[1], k[0]) for k in KINDS]
+        elif name == "Libraries":
+            entries = [(label, extension) for extension, label in LIBRARY_TEMPLATES.items()]
         try:
             for f in sorted(os.listdir(os.path.join(folder, name))):
-                if f.lower().endswith(".fcstd"):
+                if f.lower().endswith((".fcstd", ".prtdot", ".asmdot", ".drwdot")):
                     entries.append((os.path.splitext(f)[0], os.path.join(folder, name, f)))
         except OSError as _fw_err:
             _fw_log("newdoc.py:87", _fw_err)
         tabs.append((name, entries))
     mbd = mbd_entries()
     if mbd:
-        tabs.insert(1, ("MBD", mbd))
+        # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
+        tabs.insert(1, ("MBD", mbd))           # fh269: SolidWorks' New box (Advanced): Templates, MBD
+    if "Libraries" not in names:
+        tabs.append(("Libraries", [(label, extension) for extension, label in LIBRARY_TEMPLATES.items()]))
     return tabs
 
 
@@ -98,8 +113,8 @@ MBD_PREFIX = "mbd:"
 
 
 def mbd_entries():
-    ""
-
+    """fh269: the MBD tab of the New box (SW read 040, TUTORIAL-TAB): a part or an assembly made for 3D annotations,
+    which opens on the MBD Dimensions tab (MBD in an assembly). Left out while the FreeCAD MBD add-in is off."""
     try:
         from . import addins
         if not addins.module_active("mbd"):
@@ -133,8 +148,37 @@ def default_part_template():
 
 
 def make_from_template(path):
-    ""
-
+    # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
+    """A new document from a template file: the file's contents, unsaved, named like a new document
+    (Part1, Assem1, Draw1: SolidWorks names a new document by its type, not by its template)."""
+    extension = os.path.splitext(os.fspath(path))[1].lower()
+    if extension == ".prtdot":
+        from swfiles.native_part_template import open_template
+        doc = open_template(path, new_name=_next_name(STEMS["Part"]))
+        stamp_standard(doc)
+        if App.GuiUp:
+            Gui.activateWorkbench("PartDesignWorkbench")
+            body = next(obj for obj in doc.RootObjects if obj.TypeId == "PartDesign::Body")
+            Gui.getDocument(doc.Name).ActiveView.setActiveObject("pdbody", body)
+            QtCore.QTimer.singleShot(200, _trimetric)
+        return doc
+    if extension == ".drwdot":
+        from . import drawtemplates
+        doc = drawtemplates.open_drawing_template(path)
+        if App.GuiUp:
+            show_sheet(next(obj for obj in doc.Objects if obj.TypeId == "TechDraw::DrawPage"))
+        return doc
+    if extension == ".asmdot":
+        from swfiles.assembly import open_assembly_template
+        doc = open_assembly_template(path, new_name=_next_name(STEMS["Assembly"]))
+        stamp_standard(doc)
+        if App.GuiUp:
+            from . import asmcore, asmui
+            Gui.activateWorkbench("AssemblyWorkbench")
+            asmui.activate(asmcore.assembly_of(doc))
+            asmui.refresh()
+            QtCore.QTimer.singleShot(200, _trimetric)
+        return doc
     # Open a copy, never the template itself: opening the template and clearing its FileName crashed
     # FreeCAD the second time the same template was used (drawings-land112). The copy has the new
     # document's own name, so each New from one template is its own document.
@@ -152,7 +196,7 @@ def make_from_template(path):
     shutil.copyfile(path, copy)
     doc = App.openDocument(copy)
     try:
-        doc.FileName = ""
+        doc.FileName = ""        # unsaved: the first Save asks where it goes, as SolidWorks' Part2
     except Exception as _fw_err:
         _fw_log("newdoc.py:124", _fw_err)
     doc.Label = name
@@ -163,10 +207,10 @@ def make_from_template(path):
 
 
 def stamp_standard(doc):
-    ""
-
-
-
+    """fh255: a new document keeps the drafting standard it was made with, as SolidWorks' templates carry
+    theirs. A document with none read the system default each time, so picking another default later (the
+    first-start box, or a Document Properties change made on another document) changed the standard of
+    parts made before. (A drawing's own Document Properties standard comes first: options._read_standard.)"""
     try:
         from . import migrate, options
         if migrate.doc_meta(doc) in options.STANDARDS:
@@ -267,7 +311,7 @@ class NewDocumentDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
         self.setObjectName("SWNewDocument")
-        self.setWindowTitle("New FreeCAD Document")
+        self.setWindowTitle("New FreeCAD Document")      # startup-1120 N3: SW "New SOLIDWORKS Document"
         self.setFont(ui_font())
         self.chosen = None
         lay = QtWidgets.QVBoxLayout(self)
@@ -284,7 +328,7 @@ class NewDocumentDialog(QtWidgets.QDialog):
             b.setText(label)
             b.setIcon(_icon(sw, fc))
             b.setIconSize(QtCore.QSize(100, 100))
-
+            # SolidWorks: the picked kind gets a grey box behind its picture only (a lighter one
             # while hovered); the name sits under the box in bold
             b.setToolButtonStyle(Qt.ToolButtonIconOnly)
             b.setCheckable(True)
@@ -296,7 +340,7 @@ class NewDocumentDialog(QtWidgets.QDialog):
             b.setVisible(b.isEnabled())      # a kind FreeCAD cannot make is left out, not greyed
             self.group.addButton(b)
             self.tiles[key] = b
-
+            # SolidWorks: each tile sits in its own column with its description always shown under it,
             # thin vertical lines between the columns
             if row.count():
                 sep = QtWidgets.QFrame(self)
@@ -316,7 +360,7 @@ class NewDocumentDialog(QtWidgets.QDialog):
             desc.setObjectName("SWNewTileText" + key)
             desc.setWordWrap(True)
             desc.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-            desc.setFixedWidth(self.TILE + 100)
+            desc.setFixedWidth(self.TILE + 100)      # startup-1120 N4c: SolidWorks' wider columns (two-line text)
             desc.setEnabled(b.isEnabled())
             desc.setVisible(b.isEnabled())
             name.setVisible(b.isEnabled())
@@ -326,20 +370,20 @@ class NewDocumentDialog(QtWidgets.QDialog):
         self.novice = QtWidgets.QWidget(self)
         self.novice.setLayout(QtWidgets.QVBoxLayout())
         self.novice.layout().setContentsMargins(0, 0, 0, 0)
-
+        # startup-1120 N4d: SolidWorks centres the tile row in the box (the lines between the columns end
         # under the text, not at the box's foot)
         self.novice.layout().addStretch(1)
         self.novice.layout().addLayout(row)
         self.novice.layout().addStretch(1)
         self.line = QtWidgets.QLabel(self)
         self.line.setWordWrap(True)
-        self.line.setVisible(False)
+        self.line.setVisible(False)         # kept for callers; SolidWorks shows the text under every tile
         self.novice.layout().addWidget(self.line)
-
-        self.tutorials = QtWidgets.QPushButton("FreeCAD Tutorials", self.novice)
+        # SolidWorks 2026: a wide Tutorials button under the tiles; here it opens FreeWorks' Tutorials
+        self.tutorials = QtWidgets.QPushButton("FreeCAD Tutorials", self.novice)    # startup-1120 N4e: SW "SOLIDWORKS Tutorials"
         self.tutorials.setObjectName("SWNewTutorials")
         self.tutorials.setIcon(_mortarboard())
-
+        # startup-1120 N4: SolidWorks' Tutorials is a wide centred button, large mortarboard, large text
         self.tutorials.setIconSize(QtCore.QSize(40, 40))
         self.tutorials.setMinimumHeight(56)
         self.tutorials.setMinimumWidth(300)
@@ -351,7 +395,7 @@ class NewDocumentDialog(QtWidgets.QDialog):
         self.novice.layout().addSpacing(8)
         self.novice.layout().addWidget(self.tutorials, 0, Qt.AlignHCenter)
         lay.addWidget(self.novice)
-
+        # Advanced: SolidWorks' template tabs with a preview beside them
         self.advanced = QtWidgets.QWidget(self)
         adv = QtWidgets.QHBoxLayout(self.advanced)
         adv.setContentsMargins(0, 0, 0, 0)
@@ -372,6 +416,10 @@ class NewDocumentDialog(QtWidgets.QDialog):
             for label, target in entries:
                 item = QtWidgets.QListWidgetItem(label)
                 item.setData(Qt.UserRole, target)
+                if target in LIBRARY_TEMPLATES:
+                    item.setIcon(icons.family("STANDARD_NEW"))
+                    lst.addItem(item)
+                    continue
                 kind = target if target in self.tiles else _kind_of_template(target)
                 if str(target).startswith(MBD_PREFIX) and not available(kind):
                     continue                     # fh269: left out rather than greyed
@@ -388,7 +436,7 @@ class NewDocumentDialog(QtWidgets.QDialog):
                 continue
             self.tabs.addTab(lst, name)
             self.lists.append(lst)
-
+        # SolidWorks' Advanced view buttons over the template list: Large Icons, List, List Details
         views = QtWidgets.QWidget(self.tabs)
         vl = QtWidgets.QHBoxLayout(views)
         vl.setContentsMargins(0, 0, 4, 0)
@@ -409,7 +457,7 @@ class NewDocumentDialog(QtWidgets.QDialog):
             self.view_buttons[mode] = vb
         self.tabs.setCornerWidget(views, Qt.TopRightCorner)
         adv.addWidget(self.tabs, 1)
-
+        # startup-1120 N5c: SolidWorks' Preview is a group box as tall as the template list, beside it
         group = QtWidgets.QGroupBox("Preview", self.advanced)
         group.setObjectName("SWNewPreviewGroup")
         group.setFixedWidth(200)
@@ -429,7 +477,7 @@ class NewDocumentDialog(QtWidgets.QDialog):
         self.switch.setObjectName("SWNewSwitch")
         self.switch.clicked.connect(self.toggle_view)
         bottom.addWidget(self.switch)
-
+        # startup-1120 N5: SolidWorks' Advanced has a Tutorials button beside Novice
         self.tutorials_small = QtWidgets.QPushButton("Tutorials", self)
         self.tutorials_small.setObjectName("SWNewTutorialsAdvanced")
         self.tutorials_small.setIcon(_mortarboard())
@@ -444,7 +492,7 @@ class NewDocumentDialog(QtWidgets.QDialog):
         buttons.rejected.connect(self.reject)
         buttons.helpRequested.connect(self._help)
         for sb in buttons.buttons():
-            sb.setIcon(QtGui.QIcon())
+            sb.setIcon(QtGui.QIcon())       # SolidWorks: plain text OK / Cancel / Help, no glyphs
         bottom.addWidget(buttons)
         lay.addLayout(bottom)
         self.group.buttonToggled.connect(self._toggled)
@@ -496,6 +544,8 @@ class NewDocumentDialog(QtWidgets.QDialog):
 
     def _set_view(self, view):
         advanced = view == "advanced"
+        if not advanced and self.chosen in LIBRARY_TEMPLATES:
+            self._toggled(self.group.checkedButton(), True)
         self.novice.setVisible(not advanced)
         self.advanced.setVisible(advanced)
         self.switch.setText("Novice" if advanced else "Advanced")
@@ -507,12 +557,12 @@ class NewDocumentDialog(QtWidgets.QDialog):
                 if self.lists[0].item(i).data(Qt.UserRole) == self.chosen:
                     self.lists[0].setCurrentRow(i)
                     break
-        self._sw_size()
+        self._sw_size()         # startup-1120 N4/N5: one size for Novice and Advanced, as SolidWorks
 
     def _sw_size(self):
-        ""
-
-
+        """SolidWorks 2024's New box: about 730 x 520 at 100% scaling, the same in Novice and Advanced (a dialog
+        size, not a share of the screen: Qt scales it with the display); never smaller than its contents,
+        never larger than the screen."""
         try:
             screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
             sw, sh = screen.width(), screen.height()
@@ -528,7 +578,11 @@ class NewDocumentDialog(QtWidgets.QDialog):
         if item is None:
             return
         target = item.data(Qt.UserRole)
-        if target in self.tiles:
+        if target in LIBRARY_TEMPLATES:
+            self.template = None
+            self.chosen = target
+            self.preview.setPixmap(item.icon().pixmap(QtCore.QSize(96, 96)))
+        elif target in self.tiles:
             self.template = None
             self.chosen = target
             self.tiles[target].setChecked(True)
@@ -697,9 +751,9 @@ def set_doc_units(doc, index):
 
 
 def user_units(doc):
-    ""
-
-
+    """A new document with no template: the user's own unit system (Tools > Options > General > Unit system), as
+    SolidWorks' default templates carry the units picked for them. FreeCAD started it in the live unit system,
+    which follows the active document, so a new assembly made while an inch part was open came out in inches."""
     try:
         i = App.ParamGet(UNITS_PARAMS).GetInt("UserSchema", 0)
         if set_doc_units(doc, i):
@@ -710,9 +764,9 @@ def user_units(doc):
 
 
 def _template_units(doc, path):
-    ""
-
-
+    """A new document made from a template takes the template's unit system, as SolidWorks' new documents take
+    their template's Document Properties > Units. Read from the file itself: a template opened hidden came back
+    with the user's unit system, not its own."""
     try:
         import re
         import zipfile
@@ -736,6 +790,11 @@ def apply_template(doc, path):
     assembly it brought, if any."""
     if not path or not os.path.isfile(path):
         return None
+    if os.fspath(path).lower().endswith(".asmdot"):
+        from swfiles.assembly import open_assembly_template
+        from . import asmcore
+        open_assembly_template(path, document=doc, new_name=doc.Name)
+        return asmcore.assembly_of(doc)
     before = {o.Name for o in doc.Objects}
     doc.mergeProject(path)
     try:
@@ -747,7 +806,7 @@ def apply_template(doc, path):
         App.closeDocument(src.Name)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: template properties: %s\n" % error)
-    _template_units(doc, path)
+    _template_units(doc, path)          # the template's Document Properties > Units (SolidWorks)
     asm = next((o for o in doc.Objects if o.Name not in before and o.TypeId == "Assembly::AssemblyObject"), None)
     if asm is not None and asm.Label == os.path.splitext(os.path.basename(path))[0]:
         asm.Label = doc.Label            # the template's assembly takes the new document's name
@@ -766,8 +825,8 @@ def up_axis_choice():
 
 
 def apply_up_axis(doc):
-    ""
-
+    """SolidWorks 2025: a new part or assembly takes the Up axis chosen in Default Templates (Z-up: the standard
+    views turn so Z points up). A template that already keeps its own view orientation is left as it is."""
     if up_axis_choice() != "Z" or doc is None:
         return False
     try:
@@ -781,19 +840,21 @@ def apply_up_axis(doc):
 
 
 def make(kind):
-    ""
+    """Makes the document SolidWorks' New box would for kind; returns it."""
     stem = STEMS[kind]
     template = default_part_template() if kind == "Part" else ""
     if template:
         # Default Templates > Parts: the new part is a copy of the template, so its Document
-
+        # Properties, units, custom properties and features all come with it (SolidWorks); merging the
         # template into an empty part left them out and doubled its rows (Body001, Top Plane001)
         doc = make_from_template(template)
         FROM_TEMPLATE.add(doc.Name)
+        if os.path.splitext(os.fspath(template))[1].lower() == ".prtdot":
+            return doc
         Gui.activateWorkbench("PartDesignWorkbench")
         try:
             from . import material, multibody
-            from . import surfacebodies
+            from . import surfacebodies     # SolidWorks: Surface Bodies above Solid Bodies
             surfacebodies.ensure_folder(doc)
             multibody.ensure_folder(doc)
             # right after the open the rows' Python side may not be back yet: look at their properties
@@ -819,9 +880,9 @@ def make(kind):
     if kind == "Part":
         Gui.activateWorkbench("PartDesignWorkbench")
         try:
-
+            # SolidWorks' tree: Solid Bodies, then Material, above the features
             from . import material, multibody
-            from . import surfacebodies
+            from . import surfacebodies     # SolidWorks: Surface Bodies above Solid Bodies
             surfacebodies.ensure_folder(doc)
             multibody.ensure_folder(doc)
             material.make(doc)
@@ -856,14 +917,14 @@ def make(kind):
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: Model View at new drawing: %s\n" % error)
     if kind in ("Part", "Assembly"):
-        apply_up_axis(doc)
-
+        apply_up_axis(doc)          # SolidWorks 2025: Default Templates > Up axis (Y-up / Z-up)
+    # SolidWorks opens a new part in its Trimetric view; the new view exists a moment later.
     # (FreeCAD's views take no "ViewIsometric" message: that printed "Unknown view command" and
     # left the part in the Top view)
     QtCore.QTimer.singleShot(200, _trimetric)
     if kind == "Part":
         # FreeCAD opens an empty document with its camera about 4 mm tall, so the 50 mm planes and
-
+        # the origin ran far off the view (tester, 2026-11-01). SolidWorks opens a new part with
         # the three planes whole in the middle of the view.
         QtCore.QTimer.singleShot(700, lambda name=doc.Name: frame_new_part(name))
     return doc
@@ -873,8 +934,8 @@ PART_VIEW = 2.4     # camera height per plane side: the planes fill about the mi
 
 
 def frame_new_part(name=None):
-    ""
-
+    """An empty part's view as SolidWorks opens one: centred on the origin, tall enough for the
+    default planes. A part that already has a solid keeps its view."""
     try:
         doc = App.getDocument(name) if name else App.ActiveDocument
         gdoc = Gui.getDocument(doc.Name)
@@ -919,7 +980,7 @@ def _trimetric():
             continue
 
 
-
+# SolidWorks' default sheet format for a new drawing: A (ANSI) Landscape
 SHEET_FORMAT = ("ASME", "ANSIA_Landscape.svg")
 
 
@@ -927,9 +988,9 @@ SHEET_FORMAT_METRIC = ("ISO", "A3_Landscape_ISO5457_minimal.svg")
 
 
 def _sheet_format():
-    ""
-
-
+    """The sheet a new drawing starts on follows the drafting standard, as SolidWorks' metric and inch
+    templates do: ANSI gets A (ANSI) Landscape, ISO and the other metric standards A3 (ISO).
+    (A new profile's standard is ISO with MMGS units, and the inch ANSI sheet came up there.)"""
     try:
         from . import options
         if options._read_standard() != "ANSI":
@@ -944,7 +1005,7 @@ def sheet_template():
         path = os.path.join(root, "Mod", "TechDraw", "Templates", *_sheet_format())
         if os.path.isfile(path):
             try:
-                from . import drawsheet
+                from . import drawsheet          # FreeWorks' own sheet format of the same size (drawings-land177)
                 return drawsheet.own_format(path) or path
             except Exception as _fw_err:
                 _fw_log("newdoc.py:660", _fw_err)
@@ -957,11 +1018,11 @@ def sheet_template():
         return None
 
 
-ASK_SHEET_FORMAT = None
+ASK_SHEET_FORMAT = None     # None: as SolidWorks, except inside a check (SWCHECK_OUT set); True/False forces it
 
 
 def ask_sheet_format(page):
-    ""
+    """SolidWorks' Sheet Format/Size box on every new drawing (drawings-land02); Cancel keeps A (ANSI) Landscape."""
     want = ASK_SHEET_FORMAT
     if want is None:
         want = not os.environ.get("SWCHECK_OUT")
@@ -979,10 +1040,10 @@ def ask_sheet_format(page):
 
 
 def new_sheet(doc, show=True):
-    ""
+    """Sheet1 with the A (ANSI) Landscape sheet format, shown, as SolidWorks' new drawing."""
     if not any(o.TypeId == "TechDraw::DrawPage" for o in doc.Objects):
         try:
-            from . import drawtree
+            from . import drawtree          # SolidWorks' Annotations folder, first in the drawing's tree
             drawtree.ensure_folder(doc)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: Annotations folder: %s\n" % error)
@@ -1043,12 +1104,12 @@ def _source_shape(doc):
 
 
 def _saved(source, what):
-    ""
-
+    """SolidWorks saves the part before it makes a drawing or an assembly of it (the new document
+    refers to the part's file): asks to save an unsaved part, as SolidWorks does. False on Cancel."""
     if source.FileName:
         return True
     if what == "a drawing":
-        try:
+        try:                            # SolidWorks' box: "Save this file?" with Save and Insert / Cancel
             from . import drawings
             return drawings.save_source_first(source)
         except Exception as error:
@@ -1063,7 +1124,7 @@ def _saved(source, what):
     if box.clickedButton() is not save:
         return False
     try:
-        from . import drawings
+        from . import drawings          # the FreeWorks Save As box (Std_SaveAs's native box crashed here, PC 11-13)
         return drawings.save_model(source)
     except Exception as error:
         App.Console.PrintError("FreeCAD: %s not saved: %s\n" % (source.Label, error))
@@ -1071,9 +1132,9 @@ def _saved(source, what):
 
 
 def _save_drawing(doc, source, path=None):
-    ""
-
-
+    """The drawing's views link to the part's file, and FreeCAD keeps such a link only in a saved
+    file: the new drawing is saved next to the part, under the part's name, as SolidWorks offers
+    on its first save. path (checks) skips the file box."""
     if path is None:
         start = os.path.join(os.path.dirname(source.FileName), source.Label + " Drawing.FCStd")
         path, _ = QtWidgets.QFileDialog.getSaveFileName(Gui.getMainWindow(), "Save Drawing As", start,
@@ -1111,8 +1172,8 @@ def _serial_projections():
 
 
 def make_drawing_from(source=None, path=None):
-    ""
-
+    """SolidWorks' Make Drawing from Part/Assembly: a new drawing on the default sheet format with
+    the part's standard three views, Front, Top and Right, third angle."""
     source = source or source_document()
     if source is None:
         return None
@@ -1124,7 +1185,7 @@ def make_drawing_from(source=None, path=None):
     except Exception:
         make = None
     if make is not None:
-
+        # drawings-land23: SolidWorks' way, the Sheet Format box then an EMPTY sheet with the View
         # Palette open on the part (no automatic Front/Top/Right: ChatGPT D05/D07)
         try:
             return make(source, path)
@@ -1162,14 +1223,14 @@ def make_drawing_from(source=None, path=None):
         group.X, group.Y = width * 0.42, height * 0.58
         doc.recompute()
     show_sheet(page)
-
+    # the whole sheet in the window, as SolidWorks opens a drawing
     QtCore.QTimer.singleShot(300, lambda: Gui.SendMsgToActiveView("ViewFit"))
     return doc
 
 
 def make_assembly_from(source=None, path=None):
-    ""
-
+    """SolidWorks' Make Assembly from Part/Assembly: a new assembly whose Begin Assembly already
+    has the part picked."""
     source = source or source_document()
     if source is None:
         return None
@@ -1184,7 +1245,7 @@ def make_assembly_from(source=None, path=None):
     doc = App.newDocument(name)
     doc.Label = name
     user_units(doc)
-
+    # the components are links to the part's file, kept only in a saved assembly. SolidWorks opens an
     # untitled Assembly1 at once and asks where it goes at the first Save: a holding file until then
     # (asmpm.hold, as a new assembly from File > New; its first Save relinks the components)
     if path:
@@ -1224,8 +1285,13 @@ def ask():
     box = NewDocumentDialog()
     if box.exec() != QtWidgets.QDialog.Accepted or box.chosen is None:
         return None
-    paths.params().SetString(LAST, box.chosen)
     try:
+        if box.chosen in LIBRARY_TEMPLATES:
+            from swfiles.native_supporting import new_library
+
+            new_library(box.chosen)
+            return box.chosen
+        paths.params().SetString(LAST, box.chosen)
         if box.template and str(box.template).startswith(MBD_PREFIX):
             make(box.chosen)                  # fh269: MBD tab: the document, then the MBD tab shown
             QtCore.QTimer.singleShot(400, lambda kind=box.chosen: mbd_tab(kind))
@@ -1242,6 +1308,13 @@ def ask():
 def _kind_of_template(path):
     if str(path).startswith(MBD_PREFIX):
         return path[len(MBD_PREFIX):]
+    extension = os.path.splitext(os.fspath(path))[1].lower()
+    if extension == ".prtdot":
+        return "Part"
+    if extension == ".drwdot":
+        return "Drawing"
+    if extension == ".asmdot":
+        return "Assembly"
     try:
         from . import fcstdinfo
         k = fcstdinfo.kind(path)

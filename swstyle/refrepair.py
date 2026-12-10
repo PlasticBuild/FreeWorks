@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Keep fillets and other edge/face features alive when a feature goes in before them.
 
+SolidWorks: roll back above Fillet1, add a cut, roll forward, and Fillet1 still
+rounds the same edges. FreeCAD moves Fillet1 onto the new feature but often
+loses its edge references ("?Edge1"), and Fillet1 fails. The edges are still
+there, so this finds each lost edge or face again by its geometry, taken from
+the feature the reference used to point into, and re-links it.
+Only references FreeCAD already marked lost are touched; one that cannot be
+matched exactly is left as it is.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+A dimension edit (the block made longer) moves and resizes the edges, so FreeCAD can lose them
+too ("Invalid edge link"), and the whole part stops rebuilding there. SolidWorks keeps the
+fillet on the same corner. For that, each good rebuild remembers what each referenced edge or
+face is like (its kind, direction, the faces beside it, where it sits in the part's box), and a
+lost one is found again as the single element that is like it and sits nearest the same place.
+"""
 
 _FW_SEEN = set()
 

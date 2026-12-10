@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The rest of SolidWorks' Section View PropertyManager (sectionview.py has Section 1 and the
+graphics-only clip):
 
+- Section Method: Planar or Zonal. Planar with Section 2 and Section 3 on cuts away the region on
+  the removed side of every plane at once (a corner cutaway). Zonal: the planes split the model into
+  zones; tick the zones to remove (or click a zone in the view).
+- Section Options: Graphics-only section (the quick clip; off: the cut is worked out from the
+  solids, so the cut faces are real), Show cosmetic threads (the thread's diameter drawn where the
+  plane cuts it).
+- Section 2 and Section 3: each with its plane (Front / Top / Right or a picked plane or flat
+  face), Reverse Section Direction, Offset Distance, X Rotation and Y Rotation.
+- Section by Body (ticked in its header, as SolidWorks 2024): the bodies picked into its box, then
+  Exclude selected (those bodies are not cut) or Include selected (only those are). In an assembly it
+  is Section by Component, as SolidWorks: components are picked, and each component is cut and
+  coloured as itself (the assembly is not one shape in one colour).
+- Transparently Section Components (assemblies, ticked in its header, as SolidWorks 2024): the
+  components picked into its box (Include selected, the default) or all the others (Exclude
+  selected) keep their cut-away part on screen, see-through at the Transparency set (0.9).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+With more than one plane, zones, bodies picked or Graphics-only off, the view clips the whole model
+and draws the cut solids itself (still display only: no feature, nothing saved).
+"""
 
 _FW_SEEN = set()
 
@@ -39,6 +39,7 @@ import json
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 try:
     from pivy import coin
@@ -104,8 +105,8 @@ def active_frames(settings):
 
 
 def extra_sheets(section):
-    ""
-
+    """While the PropertyManager is open, Section 2 and Section 3 show their planes too, as SolidWorks
+    does: the same translucent sheet with a solid outline as Section 1 (which keeps the handles)."""
     from . import sectionview as sv
     node = getattr(section, "extra_sheets", None)
     if node is None or coin is None:
@@ -133,7 +134,7 @@ def extra_sheets(section):
         lines = sv._base_color(sv.PLANE_LINE)
         lines.addChild(pick)
         dashed = coin.SoDrawStyle()
-        dashed.linePattern = 0xFFFF
+        dashed.linePattern = 0xFFFF       # a solid outline, as Section 1's (SolidWorks 2024)
         dashed.lineWidth = 1.5
         lines.addChild(dashed)
         ring = coin.SoCoordinate3()
@@ -419,7 +420,7 @@ def solid_caps(section):
     cache = getattr(section, "_whole", None)
     if cache is None or cache.get("doc") != (doc.Name if doc is not None else None):
         cache = section._whole = {"doc": doc.Name if doc is not None else None}
-    cap_col = s.color if s.keep_cap_color else None
+    cap_col = s.color if s.keep_cap_color else None      # SolidWorks 2024: the part's colour unless Keep cap color
     used = set()
     in_asm = _assembly(doc) is not None
     for name, shape, colour in shown_with_names(doc, gdoc):
@@ -545,7 +546,7 @@ def _component_colour(comp, vobj):
     from . import sectionview as sv
     try:
         if getattr(vobj, "OverrideMaterial", False):
-            c = vobj.ShapeMaterial.DiffuseColor
+            c = linkmat.get(vobj).DiffuseColor
             return (c[0], c[1], c[2])
     except Exception as _fw_err:
         _fw_log("sectionmore.py:linkcolour", _fw_err)
@@ -648,7 +649,7 @@ class ExtraBoxes:
         s = panel.settings
         defaults(s)
         self.target = 0                    # where a pick goes: 0 / 1 / 2 (a section's plane) or "bodies"
-
+        # Drawing Section View: the letter the section gets on a drawing (SolidWorks' first group)
         self.label_box = QtWidgets.QWidget()
         self.label_box.setWindowTitle("Drawing Section View")
         self.label_box.setObjectName("SWSectionLabelBox")
@@ -668,7 +669,7 @@ class ExtraBoxes:
         self.zonal = QtWidgets.QRadioButton("Zonal")
         self.planar.setObjectName("SWSectionPlanar")
         self.zonal.setObjectName("SWSectionZonal")
-        for radio in (self.planar, self.zonal):
+        for radio in (self.planar, self.zonal):        # one above the other, as SolidWorks 2024
             row = QtWidgets.QHBoxLayout()
             row.setContentsMargins(8, 0, 0, 0)
             row.addWidget(radio)
@@ -698,7 +699,7 @@ class ExtraBoxes:
         self.sections = []
         for i, sec in enumerate(s.extra, 2):
             self.sections.append(self._section_box(i, sec))
-
+        # Section by Body (SolidWorks 2024: ticked in its header; the bodies box, then the two choices)
         self.in_assembly = _assembly(App.ActiveDocument) is not None
         group = "Section by Component" if self.in_assembly else "Section by Body"
         self.bodies_box = QtWidgets.QWidget()
@@ -744,9 +745,9 @@ class ExtraBoxes:
             panel.form.append(self.trans_box)
 
     def _trans_box(self):
-        ""
-
-
+        """Transparently Section Components (SolidWorks 2024, assemblies, after Section by Component):
+        ticked in its header; the components box, Exclude selected / Include selected (the default)
+        and the Transparency (0.9)."""
         box = QtWidgets.QWidget()
         box.setWindowTitle(TRANS_GROUP)
         box.setObjectName("SWSectionTrans")
@@ -887,7 +888,7 @@ class ExtraBoxes:
         row.addWidget(ref, 1)
         lay.addLayout(row)
         spins = {}
-
+        # each field with its glyph at the left and "0.00mm" / "0.00°", as Section 1 (SolidWorks: the three
         # sections' rows look the same)
         for key, tip, unit, rng in (("offset", "Offset Distance", "mm", 1e7), ("rx", "X Rotation", "°", 360),
                                     ("ry", "Y Rotation", "°", 360)):
@@ -1115,7 +1116,7 @@ class _Focus(QtCore.QObject):
 
 
 def picked(controller, doc, obj, sub, pnt=None):
-    ""
+    """A pick while the panel is open, routed as SolidWorks does. True when it was used here."""
     panel = controller.panel
     boxes = getattr(panel, "extra_boxes", None)
     if boxes is None:

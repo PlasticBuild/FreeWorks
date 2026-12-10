@@ -1,41 +1,41 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Corner Relief (Sheet Metal tab > Corners).
 
+A relief cut where two bends meet, as in SolidWorks:
+- Corner Type: 2 Bend Corner or 3 Bend Corner. Scope: Corners (each listed with its relief type) filled
+  by Collect all corners, or by Define Corner: pick the faces at a corner (Face<1>, Face<2>) and click
+  New Corner.
+  - 2 Bend Corner: two bends start from the same flat face and cross.
+  - 3 Bend Corner: a bend whose end meets a bend on each of its two sides (an L with a flange on the side
+    of each leg). The relief is centred on the end of the middle bend, in the flat.
+    SolidWorks' 3 Bend Corner list: Rectangular, Circular, Tear, Full Round or Suitcase.
+    - Rectangular or Circular, sized like the others; Tangent to bend makes it as wide as the middle bend,
+      so it takes out both inside corners of the notch.
+    - Tear: hairline tears along the middle bend's two bend lines, across the side bends.
+    - Full Round: a slot as wide as the middle bend, ending in a half circle in the middle bend's end.
+    - Suitcase: a slot as wide as the middle bend with rounded corners, with SolidWorks' three options
+      (buttons): Default Suitcase; Extend the gap into the bend area (twice as deep into the middle bend);
+      Fill in some gap (half as deep).
+- Each corner has its own relief (the Corners list shows its type; SolidWorks' API calls a feature with
+  several "Mixed"): with a corner selected in the list, Relief Options shows and changes that corner's;
+  with none selected, an option changed goes to every corner and to the corners added after it.
+- Relief Options, a drop-down as in SolidWorks: Rectangular, Circular, Tear, Obround or Constant Width
+  (Full Round is kept for reliefs made before; the list shows it only on those).
+  - Rectangular, Circular and Obround: Centered on bend lines (on: the relief sits on the crossing of the
+    two bends' centre lines; off: it starts from the crossing of the bend lines on the flat face); Ratio
+    to thickness (the size is a ratio of the sheet thickness) or a size in mm.
+  - Rectangular and Circular: Tangent to bend (the relief reaches at least the far bend lines).
+  - Rectangular: Add filleted corners, with the fillet radius.
+- Defaults as in SolidWorks: Rectangular, 0.75 mm (0.0295in), Centered on bend lines, Ratio to thickness,
+  Tangent to bend and Add filleted corners all off.
+  - Obround: Slot width (0 = the slot length).
+  - Tear: hairline tears along both bend lines, across the other bend (no material taken out).
+  - Constant Width: a slot one sheet thickness wide, from the bend lines' crossing across the corner.
+  - Full Round: the corner where the bends cross, cut out to a quarter circle as wide as the bends.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The relief is cut the way it is made: both bends are unfolded (FreeWorks' own Unfold), the shape is cut
+through the flat, and the bends are folded back.
+"""
 
 _FW_SEEN = set()
 
@@ -65,8 +65,8 @@ COMMAND = "SWStyle_SMCornerRelief"
 TITLE = "Corner Relief"
 GROUP = "Corner Relief"
 TYPES = ("Rectangular", "Circular", "Tear", "Obround", "Constant Width", "Full Round", "Suitcase")
-LISTED = TYPES[:5]
-SIZE = 0.75
+LISTED = TYPES[:5]                                 # SolidWorks' 2 Bend Corner list
+SIZE = 0.75                                        # SolidWorks' default size, 0.0295in
 THREE_TYPES = ("Rectangular", "Circular", "Tear", "Full Round", "Suitcase")   # the 3 Bend Corner reliefs
 SUITCASE = ("Default Suitcase", "Extend the gap into the bend area", "Fill in some gap")   # its options
 SUITCASE_DEPTH = 0.5            # Default Suitcase: half a middle-bend width deep; Extend / Fill add / take the Distance
@@ -77,7 +77,7 @@ TEAR_NECK, TEAR_REACH, TEAR_DEPTH = 0.3, 0.65, 0.6     # 3 Bend Tear swallowtail
 OPTIONS = ("ReliefType", "CenteredOnBendLines", "RelativeToThickness", "Ratio", "Size", "TangentToBend",
            "AddFilletCorners", "FilletRadius", "SlotWidth", "SuitcaseOption")   # what each corner can have its own of
 V = App.Vector
-
+# SolidWorks' own Corner Relief strings (sldresu.dll 22012-22041, 30531)
 MESSAGE = "Create corner relief by selecting sheet metal body and collect all corners or manually define corner"
 PICK_TWO = "Select two bend faces for new corner"
 PICK_THREE = "Select three bend faces for new corner"
@@ -291,7 +291,7 @@ def _plain3(kind, at, k, side, suitcase, size=0.0):
     middle bend's end (negative: into the middle bend) and dv across it from its middle line."""
     h = k.L / 2
     if kind == "Tear":
-
+        # as SolidWorks' flat pattern (pkg169): a swallowtail. From a neck in the gap two horns run diagonally into
         # the middle bend out to its bend lines, with the notch's point at the middle of the bend's end.
         m = h - 1e-3                                # just inside the middle bend's bend lines
         n = TEAR_NECK * h
@@ -303,7 +303,7 @@ def _plain3(kind, at, k, side, suitcase, size=0.0):
                                     Part.makeLine(at(0, h), at(side, h)), Part.makeLine(at(side, h), at(side, -h)),
                                     Part.makeLine(at(side, -h), at(0, -h))]))
     # Suitcase
-
+    # as SolidWorks' flat pattern: the gap's end cut straight across the middle bend. Extend the gap into the bend
     # area goes the Distance deeper, Fill in some gap the Distance less deep.
     i = SUITCASE.index(suitcase) if suitcase in SUITCASE else 0
     depth = SUITCASE_DEPTH * k.L + (0.0, size, -size)[i]
@@ -537,7 +537,7 @@ class Panel:
         (self.three if obj.Scope == "3 Bend Corner" else self.two).setChecked(True)
         row.addWidget(self.two)
         row.addWidget(self.three)
-        for w in (self.two, self.three):
+        for w in (self.two, self.three):     # as SolidWorks: an existing relief keeps its corner type (greyed)
             w.setEnabled(bool(new))
         kind_box.layout().addRow(row)
         scope = _box("Scope")
@@ -556,7 +556,7 @@ class Panel:
         f.addRow(self.error)
         define = _box("Define Corner")
         d = define.layout()
-
+        # as SolidWorks: ONE box that takes the corner's bend faces, Face<1>, Face<2> (and Face<3>)
         self.face_list = _list("SWSMReliefFaces", "#d6ecff", PICK_TWO, rows=3)
         from . import pmboxes
         pmboxes.mark(self.body, False)      # the body fills itself; the picks go to the faces box (one pink box)
@@ -659,8 +659,8 @@ class Panel:
         self.suitcase.button(i).setChecked(True)
 
     def _types(self, current):
-        ""
-
+        """The drop-down: SolidWorks' list (for a 3 Bend Corner: Rectangular, Circular, Tear, Full Round and
+        Suitcase); on a 2 Bend Corner, Full Round only on a relief that already has it."""
         listed = list(THREE_TYPES if self.is_three() else LISTED)
         if current == "Full Round" and not self.is_three():
             listed.append(current)
@@ -744,7 +744,7 @@ class Panel:
         kind = self.kind_now()
         sized = kind in SIZED
         three = self.is_three()
-
+        # 3 Bend Corner: Centered on bend lines and Tangent to bend show greyed, Centered ticked on Circular (as SolidWorks)
         self.centered.setVisible(sized)
         self.centered.setEnabled(not three)
         if three:
@@ -820,7 +820,7 @@ class Panel:
             del self.faces[hit]
         elif len(self.faces) < most:
             self.faces.append(pick)
-        else:
+        else:                       # as SolidWorks: no more faces than the corner has bends
             self.error.setText(TOO_MANY % most)
             self.error.show()
         self._show_faces()
@@ -887,8 +887,8 @@ class Panel:
         self._report()
 
     def _report(self):
-        ""
-
+        """The red line under Collect all corners: SolidWorks' failure text, with what went wrong. With no corner
+        yet there is no red line (the Message says what to do), but OK is refused."""
         if "Invalid" in self.obj.State:
             why = self.obj.getStatusString()
             self.error.setText(FAILED + ("\n" + why if why and why != FAILED else ""))

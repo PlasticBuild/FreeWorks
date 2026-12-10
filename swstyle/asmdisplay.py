@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Display states and the Display Pane in an assembly, as SolidWorks has them.
 
-
-
-
-
-
-
-
-
-
-
-
+- Display Pane (the >> at the top right of the FeatureManager): each component row gets
+  Hide/Show, Display Mode, Appearance and Transparency; the assembly's top row Display Mode,
+  Appearance and Transparency for all its components. Transparency is the component's own
+  (Change Transparency: an override material, never the part's).
+- Display states keep, per component, hide/show, transparency, the override colour and the
+  display mode, besides what the part's states keep.
+- Link Display States to configurations (the Display States window's check box, on by default as
+  in SolidWorks): each configuration has its own display state ("<name> Display State-1"),
+  made the first time it is shown; Show Configuration switches to it, and the look changed in a
+  configuration stays with it.
+"""
 
 _FW_SEEN = set()
 
@@ -30,6 +30,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 LINK_KEY = "SWDisplayStatesLinked"
 PER_CONFIG = "SWDisplayStateOf"
@@ -144,7 +145,7 @@ def install_pane():
             vo = obj.ViewObject
             try:
                 if vo.OverrideMaterial:
-                    m = vo.ShapeMaterial
+                    m = linkmat.get(vo)
                     return tuple(m.DiffuseColor[:3]) + (m.Transparency,)
             except Exception as _fw_err:
                 _fw_log("asmdisplay.py:141", _fw_err)
@@ -191,7 +192,7 @@ def install_states():
             src = _source_vo(obj)
             if not hasattr(vo, "OverrideMaterial"):
                 continue                # a subassembly: its parts carry their own looks
-            item["c"] = {"o": bool(vo.OverrideMaterial), "mat": _rgbt(vo.ShapeMaterial),
+            item["c"] = {"o": bool(vo.OverrideMaterial), "mat": _rgbt(linkmat.get(vo)),
                          "t": bool(asmmenu.transparent(obj)),
                          "m": compmode.get(obj), "i": 1,
                          # the component's own appearance as kept (asmappearance): without it a state
@@ -223,7 +224,7 @@ def install_states():
                 m = App.Material()
                 m.DiffuseColor = tuple(c["mat"][:3])
                 m.Transparency = c["mat"][3]
-                vo.ShapeMaterial = m
+                linkmat.put(vo, m)
             if bool(vo.OverrideMaterial) != c["o"]:
                 vo.OverrideMaterial = c["o"]
             if c.get("i") or c.get("m"):
@@ -254,7 +255,7 @@ def install_states():
 
 
 def linked(doc):
-    ""
+    """SolidWorks' Link Display States to configurations (on unless turned off)."""
     try:
         return doc.Meta.get(LINK_KEY, "1") != "0"
     except Exception:
@@ -288,8 +289,8 @@ def _set_state_of(doc, config, state):
 
 
 def _new_name(doc, config):
-    ""
-
+    """A configuration's first display state: "<config> Display State-1" in an assembly; a part's is
+    SolidWorks' "<<config>>_Display State 1" (displaystates.default_name)."""
     from . import displaystates as ds
     try:
         is_asm = any(o.TypeId == "Assembly::AssemblyObject" for o in doc.Objects)
@@ -350,7 +351,7 @@ def install_configs():
     def show(t, name, *more, **named):
         doc = t.sheet.Document
         old = t.active()
-
+        # parts too: SolidWorks links a part's display states to its configurations the same way
         asm = old != name
         if asm:
             try:
@@ -396,10 +397,10 @@ def install_configs():
 
 # ----------------------------------------------------------------------------- Display State table
 class DisplayStateTable(QtWidgets.QDialog):
-    ""
-
-
-
+    """SolidWorks 2025's Display State table: one row per component, one column per display
+    state, each cell the component's Hide/Show in that state. A change shows at once in the
+    active state's column (the graphics area follows); OK keeps the changes, Cancel puts every
+    state back as it was."""
 
     def __init__(self, doc):
         super().__init__(Gui.getMainWindow())
@@ -413,7 +414,7 @@ class DisplayStateTable(QtWidgets.QDialog):
         self.note.setObjectName("SWDisplayStateTableNote")
         self.note.setWordWrap(True)
         if not ds.names(doc):
-            ds.add(doc)
+            ds.add(doc)         # SolidWorks always has one: the look now becomes Display State-1
         self.before_data = ds._data(doc)
         self.before_vis = {c.Name: bool(c.ViewObject.Visibility) for c in self.comps() if c.ViewObject is not None}
         self.states = ds.names(doc)

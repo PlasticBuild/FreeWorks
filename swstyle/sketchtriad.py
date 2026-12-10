@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' move triad on a picked sketch.
 
-
-
-
-
-
-
-
+Pick a sketch in the FeatureManager tree (or in the view, outside an edit) and SolidWorks draws an
+orange X/Y triad at the sketch origin; dragging an arm moves the whole sketch along that axis, the
+model following, in one Undo step (Escape puts it back). Here the arms move the sketch's
+AttachmentOffset in its own plane (Placement for a sketch that is not attached). While dragging, a
+ruler runs beside the arm from where the sketch started; with the pointer on the ruler the move snaps
+to its marks, off it the move follows the pointer (SolidWorks' triad ruler, as Instant3D's).
+"""
 
 _FW_SEEN = set()
 
@@ -43,7 +43,7 @@ from . import instant3d
 
 ARM_PX = 60                       # arm length on screen
 HIT_PX = 9                        # pointer this close to an arm grabs it
-COLOR = (1.0, 0.55, 0.0)
+COLOR = (1.0, 0.55, 0.0)          # SolidWorks' triad orange
 HOVER = (1.0, 0.8, 0.2)
 STEP = 0.01                       # mm the move is rounded to
 RULER_GAP_PX = 30                 # ruler this far beside the arm

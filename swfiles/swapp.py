@@ -104,7 +104,7 @@ def setup_helper_python(ask=True):
         from PySide import QtGui
         box = QtGui.QMessageBox.question(
             None, "FreeCAD",
-            "To open and save SolidWorks files, FreeCAD talks to SolidWorks through a small helper "
+            "To save SOLIDWORKS files through the other CAD program, FreeCAD needs a small helper "
             "(pywin32, about 10 MB, downloaded once from the Python Package Index).\n\nSet it up now?",
             QtGui.QMessageBox.Yes | QtGui.QMessageBox.No, QtGui.QMessageBox.Yes)
         if box != QtGui.QMessageBox.Yes:
@@ -120,7 +120,7 @@ def setup_helper_python(ask=True):
                            timeout=900, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            creationflags=_flags())
         if r.returncode != 0:
-            warn("setting up the SolidWorks helper failed:\n%s" % r.stdout.decode(errors="replace")[-2000:])
+            warn("setting up the CAD helper failed:\n%s" % r.stdout.decode(errors="replace")[-2000:])
             return None
     except Exception as exc:
         warn("setting up the helper failed: %s" % exc)
@@ -132,32 +132,131 @@ def com_python():
     ""
     global _python
     if _python is None:
+        own = params().GetString("ComPython", "") or os.environ.get("FREEWORKS_COM_PYTHON", "")
+        known = _remembered()
+        if known and (not own or os.path.normcase(own) == os.path.normcase(known)):       # found in an earlier session: checking it again can take half a minute (pywin32 import)
+            _python = known
+            return _python
         _python = next((p for p in candidates() if _can_drive(p)), "")
+        if _python:
+            _remember(_python)
         if not _python and on_windows() and solidworks_installed():
             _python = setup_helper_python() or ""
+            if _python:
+                _remember(_python)
         if not _python:
-            warn("no Python with pywin32 found to drive SolidWorks; set one in "
-                 "Mod/FreeWorks/SolidWorksFiles ComPython, or run: python -m pip install pywin32")
+            warn("no Python with pywin32 found to drive the other CAD program; set one in Tools > Edit parameters > "
+                 "Preferences > Mod > FreeWorks > SolidWorksFiles > ComPython, or run: python -m pip install pywin32")
     return _python or None
+
+
+def _state_path():
+    """A small file kept between sessions: FreeCADCmd (and a FreeCAD that does not exit cleanly) never writes
+    user.cfg, so a parameter alone is not remembered."""
+    return os.environ.get("FREEWORKS_SWAPP_STATE") or os.path.join(App.getUserAppDataDir(), "FreeWorks",
+                                                                     "swapp-state.json")
+
+
+def _state():
+    try:
+        with open(_state_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _keep(**values):
+    data = _state()
+    data.update(values)
+    path = _state_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(path + ".tmp", path)
+    except Exception:
+        pass
+
+
+def _remembered():
+    """The python that drove the other CAD program in an earlier session, while it is still there."""
+    try:
+        path = params().GetString("ComPythonFound", "")
+    except Exception:
+        path = ""
+    path = path or _state().get("python", "")
+    return path if path and os.path.isfile(path) else ""
+
+
+def _remember(path):
+    try:
+        params().SetString("ComPythonFound", path or "")
+        save = getattr(App, "saveParameter", None)
+        if save:
+            save()
+    except Exception:
+        pass
+    _keep(python=path or "")
+
+
+def _forget(python):
+    """A remembered python that could not run the helper: look again next time."""
+    global _python
+    if python and python == _remembered():
+        _remember("")
+        _python = None
 
 
 class HelperError(RuntimeError):
     pass
 
 
+# Reads made while a part opens. Each has a native fallback (the file's own history, the decoded shape), so a busy
+# or stuck SolidWorks must not hold the open: these wait OpenReadTimeout seconds (60), and after one goes unanswered
+# the next few minutes' opens do not ask at all. Saves keep the long wait, with Cancel.
+OPEN_READS = ("tree", "export-step")
+QUIET_AFTER_TIMEOUT = 300.
+PROBE_WAIT = 20     # after an unanswered read (this session or an earlier one), until one is answered again
+_busy_until = 0.
+
+
+def open_read_timeout():
+    try:
+        return max(5, int(params().GetInt("OpenReadTimeout", 60)))
+    except Exception:
+        return 60
+
+
 def run(command, args, label="Working with the other CAD program...", timeout=900):
     """Runs `swhelper.py command args...` and returns its JSON result. Shows a progress box
-    with Cancel in the GUI. Raises HelperError with the helper's message on failure."""
-    python = com_python()
+    with Cancel in the GUI. Raises HelperError with the helper's message on failure. An open read (OPEN_READS)
+    waits open_read_timeout() at most, and is not tried while the other CAD program is known to be busy."""
+    global _busy_until
+    quick = command in OPEN_READS
+    if quick:
+        state = _state()
+        if time.time() < max(_busy_until, float(state.get("busy_until", 0) or 0)):
+            raise HelperError("it did not answer a moment ago and may be busy, so it was not asked again")
+        timeout = min(timeout, open_read_timeout())
+        if state.get("unanswered"):
+            timeout = min(timeout, PROBE_WAIT)
+    begun = time.time()
+    python = com_python()       # the first call looks for a python with pywin32: that time counts too
+    waited = time.time() - begun
+    if quick:
+        limit, timeout = timeout, max(1., timeout - (time.time() - begun))
     if not python:
-        raise HelperError("No Python that can drive SolidWorks was found (pywin32 is needed).")
+        raise HelperError("No Python that can drive the other CAD program was found (pywin32 is needed).")
     fd, out = tempfile.mkstemp(prefix="fw-sw-", suffix=".json")
     os.close(fd)
     os.remove(out)
     cmd = [python, "-I", HELPER, command, out] + [str(a) for a in args]
     log = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, creationflags=_flags())
-    cancelled = _wait(proc, label, timeout)
+    cancelled = _wait(proc, label, timeout, quiet=quick)
+    App.Console.PrintLog("FreeCAD swhelper %s: %.1f s (helper search %.1f s, limit %s)\n" % (
+        command, time.time() - begun, waited, "%d s" % timeout if quick else "none"))
     log.seek(0)
     text = log.read()
     log.close()
@@ -170,6 +269,10 @@ def run(command, args, label="Working with the other CAD program...", timeout=90
                 fh.write(text)
         except Exception:
             pass
+    if cancelled == "timeout" and quick:
+        _busy_until = time.time() + QUIET_AFTER_TIMEOUT
+        _keep(busy_until=_busy_until, unanswered=True)      # the next session's opens do not wait the full minute
+        raise HelperError("it did not answer within %d s and may be busy" % limit)
     if cancelled:
         raise HelperError("Cancelled.")
     result = None
@@ -179,15 +282,36 @@ def run(command, args, label="Working with the other CAD program...", timeout=90
                 result = json.load(fh)
         finally:
             os.remove(out)
+    if result is None and ("No module named" in text or "ImportError" in text):
+        _forget(python)         # pywin32 gone from the remembered python
     if result is None or not result.get("ok"):
         why = (result or {}).get("error") or (text.strip().splitlines() or ["no answer from the other CAD program"])[-1]
         App.Console.PrintLog("FreeCAD swhelper %s:\n%s\n" % (command, text))
         raise HelperError(why)
+    if quick and _state().get("unanswered"):
+        _keep(busy_until=0, unanswered=False)
     return result
 
 
-def _wait(proc, label, timeout):
-    """Waits for the helper; True when the user cancelled or it timed out."""
+def _stop(proc):
+    """Stop our own helper and anything it started: on Windows a venv's python.exe is a launcher that runs the real
+    interpreter as its child, which proc.kill() alone would leave waiting on the other CAD program."""
+    if on_windows():
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10, creationflags=_flags())
+        except Exception:
+            pass
+    try:
+        proc.kill()
+        proc.wait(5)
+    except Exception:
+        pass
+
+
+def _wait(proc, label, timeout, quiet=False):
+    """Waits for the helper (our own helper process, never SolidWorks itself); True when the user cancelled,
+    "timeout" when it timed out (quiet: the caller says so)."""
     start = time.time()
     dialog = None
     if App.GuiUp:
@@ -203,12 +327,13 @@ def _wait(proc, label, timeout):
                 from PySide import QtGui
                 QtGui.QApplication.processEvents()
                 if dialog.wasCanceled():
-                    proc.kill()
+                    _stop(proc)
                     return True
             if time.time() - start > timeout:
-                proc.kill()
-                warn("The other CAD program did not answer within %d s" % timeout)
-                return True
+                _stop(proc)
+                if not quiet:
+                    warn("The other CAD program did not answer within %d s" % timeout)
+                return "timeout"
             time.sleep(0.05)
     finally:
         if dialog is not None:

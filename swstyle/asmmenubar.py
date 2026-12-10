@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-""
+"""SolidWorks' menu bar in an assembly: File, Edit, View, Insert and Tools as SolidWorks shows
+them while an assembly is active (menus-sldresu.txt MENU 26). swmenus.py builds the part menus;
+this module swaps in the assembly lists when an assembly is the active document, and adds the
+assembly-only entries ("fw:" targets) that run FreeWorks' Python.
 
-
-
-
-
-
+While a component is being edited in context (Edit Part), SolidWorks shows the part menus, so
+the part lists stay."""
 
 _FW_SEEN = set()
 
@@ -41,7 +41,7 @@ def W(name):
     return "fw:" + name
 
 
-
+# Tools > Routing (SolidWorks Routing: piping and tubing)
 ROUTING_TOOLS = ("Routing Tools", (("Create Connection Point...", W("route_cpoint")), S,
                                     ("Cable/Wire Library Wizard...", W("elec:library"))))
 ROUTING_ASM = ("Routing", (
@@ -102,7 +102,7 @@ def _part_entries(menu, titles):
 
 
 def _renamed(menu, names):
-    ""
+    """The part menu's entries with some labels changed (SolidWorks' assembly wording)."""
     out = []
     for e in menu[1]:
         if isinstance(e, tuple) and e[0] in names:
@@ -115,9 +115,9 @@ def _renamed(menu, names):
 
 # --------------------------------------------------------------------------- the menus
 def _with_publish(entries):
-    ""
-
-
+    """Publish to 3D Viewer after Print3D... (where SolidWorks has Publish to eDrawings). When the part
+    File menu already has it (insertextras' SWStyle_PublishViewer), the one entry runs the assembly
+    publisher (exploded views, component list), so File shows it once."""
     entries = list(entries)
     if any(isinstance(e, tuple) and str(e[0]).startswith("Publish to 3D Viewer") for e in entries):
         return tuple((e[0], W("publish_view")) if isinstance(e, tuple) and str(e[0]).startswith("Publish to 3D Viewer")
@@ -135,7 +135,7 @@ def _file():
                                            "Make Assembly from Part": "Make Assembly from Assembly",
                                            "MakeDrawing": "Make Drawing from Assembly",
                                            "MakeAssembly": "Make Assembly from Assembly"}))
-
+    # SolidWorks: Reload..., Replace..., Find References..., Derive Component Part..., Properties...
     out = []
     for e in entries:
         out.append(e)
@@ -226,11 +226,11 @@ def _view():
                 if r == "Cartoon":              # viewrows-1126: MENU 26, after Simulation Display (View/display pkg156)
                     rows.append(("Optimize Zoom/Pan/Rotate", C("SWStyle_OptimizeZoomPanRotate")))
                 if r == "SectionView":
-
+                    # SolidWorks' assembly Display: Take Snapshot sits after Section View (viewrows-1126: the
                     # command itself; catalog key TakeSnapshot is Save Camera)
                     rows.append(("Take Snapshot", C("SWStyle_TakeSnapshot")))
                 if r == "Isolate":
-
+                    # SolidWorks' assembly View > Display: the two Isolates, then the SpeedPak circle
                     rows += [("Isolate including suppressed", W("iso_supp")), S,
                              ("Display SpeedPak Graphics Circle", C("SWStyle_SpeedPakGraphicsCircle")),
                              ("Display Graphics Components", C("SWStyle_DisplayGraphicsComponents"))]   # off the Assembly tab (look pass 11-08)
@@ -240,7 +240,7 @@ def _view():
 
 
 def _insert():
-
+    # SolidWorks' assembly list (MENU 26), in its order
     reference = ("Reference Geometry", (
         "Plane", "Axis", ("Coordinate System...", W("ref_cs")), ("Point...", W("ref_point")),
         ("Center of Mass", "CenterOfMass"), ("Mate Reference...", W("mate_reference")),
@@ -265,7 +265,7 @@ def _insert():
             ("Insert Part from Block...", W("part_from_block")),
             ("Assembly from Selected Components...", W("form_subassembly")),
             ("Insert from Design Library", W("partsupply")),     # pkg258: no product name
-            ("Copy with Mates...", "CopyWithMates"),
+            ("Copy with Mates...", "CopyWithMates"),            # SolidWorks' order (MENU 26)
         )),
         ("Mate...", "Mate"),
         ("Mate Controller...", W("mate_controller")),
@@ -316,7 +316,7 @@ def _insert():
 def _tools():
     sketch = _part_entries(swmenus.TOOLS, ("Sketch Entities", "Sketch Tools", "Sketch Settings", "Blocks",
                                            "Spline Tools", "Dimensions", "Relations", "Quick Snaps"))
-
+    # toolsins-1126: SolidWorks' assembly Tools > Dimensions (MENU 26) has no Baseline, Chain or Symmetric
     sketch = tuple(_without(_without(_without(e, "Baseline"), "Chain"), "Symmetric") if e[0] == "Dimensions" else e
                    for e in sketch)
     return ("&Tools", (
@@ -367,11 +367,11 @@ def _tools():
         )),
         S,
         ("Component", (("Rotate", "RotateComponent"), ("Move", "MoveComponent"), ("Preview Window", "ComponentPreview"),
-                       ("Prefix/Suffix...", W("prefix_suffix")))),
+                       ("Prefix/Suffix...", W("prefix_suffix")))),     # SolidWorks 2024: component name prefix and suffix
         S,
     ) + sketch + (
         S,
-
+        # the part menu's list (SolidWorks 2024 dump, rcmenus pkg63) less the two that only work on a part, so in an
         # assembly they could only be greyed (NO DEAD CONTROLS, rcmenus pkg187)
         _without(_without(_part(swmenus.TOOLS, "MBD Dimension"), "General Profile Tolerance"), "Import Scheme..."),
         S,
@@ -380,9 +380,9 @@ def _tools():
         S,
         "ImportDiagnostics", "DeviationAnalysis", "SymmetryCheck",
         S,
-        ("Large Assembly Settings", "LargeAssemblyMode"),
+        ("Large Assembly Settings", "LargeAssemblyMode"),    # one check item, as SolidWorks (its settings: Options > Assemblies)
         S,
-        ("Defeature...", C("SWStyle_AsmDefeature")),
+        ("Defeature...", C("SWStyle_AsmDefeature")),     # SolidWorks 2024: Tools > Defeature in an assembly
         ("Make Multibody Part", W("multibody")),
         ("Make Smart Component...", W("make_smart")),
         S,
@@ -421,7 +421,7 @@ def _assembly():
     try:
         from . import asmtools
         if asmtools.editing():
-            return None
+            return None             # Edit Part: the part's menus, as SolidWorks
     except Exception as _fw_err:
         _fw_log("asmmenubar.py:400", _fw_err)
     return ac.assembly_of(App.ActiveDocument)
@@ -764,7 +764,7 @@ def new_assembly(asm, path=None):
     this one, inserted at the origin as a subassembly."""
     from . import asmcomp
     if path is None:
-
+        # SolidWorks: a new virtual subassembly [Assem1^Top], kept in this assembly's document
         sub = asmcomp.virtual_assembly(asm.Document)
         link = ac.insert(asm, sub, App.Placement())
         asmcomp.mark_virtual(asm, link)
@@ -800,14 +800,14 @@ def _front(doc):
 
 # --------------------------------------------------------------------------- Make Multibody Part
 def multibody_part(asm, name=None, linked=False, solids=True, surfaces=True):
-    ""
-
-
+    """Tools > Make Multibody Part: a new part with one body per shown component, where the
+    assembly shows it. SolidWorks 2024: linked (each body follows its component in the assembly:
+    a binder on it) and Bodies to transfer (solid bodies, surface bodies)."""
     from . import asmtools, asmcomp, asmdefrules
     keep = App.ActiveDocument
     doc = App.newDocument(name or (asm.Document.Label + "_Multibody"))
     if linked:
-
+        # a link to another file needs this part saved first: next to the assembly, as SolidWorks
         # saves the new part before it links it
         import os
         folder = os.path.dirname(asm.Document.FileName or "")
@@ -873,8 +873,8 @@ def _split_label(label):
 
 
 def add_prefix_suffix(comps, prefix="", suffix="", remove=False):
-    ""
-
+    """SolidWorks 2024: a prefix and a suffix on the component names (before the instance number).
+    remove takes them off again. Returns the components renamed."""
     done = []
     for c in comps:
         base, num = _split_label(c.Label)
@@ -970,7 +970,7 @@ def _unit_path(asm, unit):
 
 
 class MultibodyPanel:
-    ""
+    """SolidWorks 2024's Make Multibody Part PM: Link to assembly, Bodies to transfer."""
 
     def __init__(self, asm):
         from . import asmpm
@@ -1291,8 +1291,8 @@ def show_envelopes(asm, top, on):
 
 # --------------------------------------------------------------------------- Edit Table
 def edit_table(asm, window=False):
-    ""
-
+    """Edit Table / Edit Table in New Window: the table opens in its own window, as SolidWorks
+    opens the table."""
     from . import configmanager
     t = configmanager.table(asm.Document)
     if t is None:
@@ -1311,8 +1311,8 @@ def _has_shapes(doc):
 
 
 def _yields_dialog():
-    ""
-
+    """No PropertyManager open, or one that gives way to another command (Begin Assembly /
+    Insert Component, as SolidWorks closes it for the next command)."""
     if not Gui.Control.activeDialog():
         return True
     try:
@@ -1340,7 +1340,7 @@ def item(name, label):
     if name == "mate_reference":          # parts and assemblies
         from . import asmrefgeom
         doc = App.ActiveDocument
-
+        # SolidWorks opens it in an empty assembly too, and in place of Begin Assembly / Insert Component
         return _item(label, (_has_shapes(doc) or ac.assembly_of(doc) is not None) and _yields_dialog(),
                      lambda: (_close_yielding(), asmrefgeom.edit_mate_reference(doc=doc)))
     if name == "asset_publisher":         # parts and assemblies
@@ -1398,7 +1398,7 @@ def item(name, label):
         return _item(label, free and run is not None, run)
     asm = ac.assembly_of(App.ActiveDocument)
     if asm is None:
-        if name == "envelope_publisher":
+        if name == "envelope_publisher":   # SolidWorks lists it in a part, off: nothing to envelope
             return _item(label, False, lambda: None)
         return None
     if name.startswith("compare:"):
@@ -1497,7 +1497,7 @@ def item(name, label):
     if action in ("edit_table", "edit_table_window"):
         from . import configmanager
         return _item(label, configmanager.table(doc) is not None, lambda: edit_table(asm, action == "edit_table_window"))
-    if action == "partsupply":
+    if action == "partsupply":       # SolidWorks' online supplier parts: FreeWorks opens the Design Library pane
         from . import taskpane
         return _item(label, True, lambda: taskpane.open_tab(1))
     if action == "new_assembly":
@@ -1505,8 +1505,8 @@ def item(name, label):
     if action == "form_subassembly":
         from . import asmcomp
         can = [c for c in picked if not ac.is_subassembly(c)]
-        return _item(label, bool(can), lambda: _transaction(doc, "Form New Subassembly",
-                                                            lambda: asmcomp.form_new_subassembly(asm, can)))
+        from . import asmmenu       # asmpkg378: as the right-click row, it asks for the origin first (SW read 1127b)
+        return _item(label, bool(can), lambda: asmmenu.form_new_subassembly(can[0], asm, can))
     if action == "volume_select":
         return _item(label, Gui.ActiveDocument is not None, lambda: VolumeSelect(asm))
     if action == "select":
@@ -1571,7 +1571,7 @@ def item(name, label):
     if action == "multibody":
         return _item(label, bool(ac.components(asm)), lambda: open_multibody(asm))
     if action == "replace":
-        from . import asmreplacecomp
+        from . import asmreplacecomp     # the PM opens with nothing picked too, as SolidWorks
         return _item(label, True, lambda: asmreplacecomp.start(one))
     if action == "derive":
         # live always (no greyed control): with no part component picked it says what to do first
@@ -1608,7 +1608,7 @@ def _derive_first():
 
 
 def _reorg(asmreorg, asm, picked):
-    box = asmreorg.ReorganizePanel(asm)
+    box = asmreorg.ReorganizePanel(asm)     # SolidWorks 2025: a PropertyManager, not a dialog
     box.pick(picked)
     return box
 
@@ -1650,7 +1650,7 @@ built = []          # (title, assembly?) at each open, for checks
 
 
 def _part_insert(entries):
-    ""
+    """A part's Insert menu: Reference Geometry gets Mate Reference, as in SolidWorks."""
     out = []
     for e in entries:
         if isinstance(e, tuple) and e[0] == "Reference Geometry" and isinstance(e[1], tuple) and \
@@ -1661,8 +1661,8 @@ def _part_insert(entries):
 
 
 def _part_tools(entries):
-    ""
-
+    """A part's Tools menu as SolidWorks' (MENU 12): Asset Publisher...
+    after Xpress Products (with the Publish to ... rows), then Routing, Design Checker, Find/Modify."""
     # Envelope Publisher is left out: a part has no subassembly to envelope, so it could only be greyed
     PUB = [("Asset Publisher...", W("asset_publisher"))]
     if any(isinstance(e, tuple) and e[0] == "Asset Publisher..." for e in entries):
@@ -1683,7 +1683,7 @@ def _part_tools(entries):
             out.insert(i, DESIGN_CHECKER)
         else:
             out += [DESIGN_CHECKER]
-
+    # Find/Modify > Find and Replace Annotation..., Find/Modify Features..., Simplify... (SolidWorks)
     out = [PART_FIND_MODIFY if e == "FindModify" else e for e in out]
     return tuple(out)
 

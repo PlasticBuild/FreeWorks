@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A value typed in a feature's page goes into the configuration shown, when that value is set per
+configuration.
 
-
-
-
-
-
-
-
-
-
+SolidWorks: a dimension set "This configuration" and then changed in the feature's PropertyManager
+changes in the configuration shown. Here such a property follows a configuration table cell through an
+expression, so a number typed in FreeCAD's own Extrude, Cut, Revolve or Pattern page was written to
+the property and the next rebuild put the cell's value straight back. While a page is open, this
+watches those properties. A typed value that differs from its cell goes into the shown configuration's
+cell, the way simplefeature.put_value does for the add-on's own pages. Cancel takes the cell back with the
+page's undo step.
+"""
 
 import FreeCAD as App
 
@@ -100,7 +100,7 @@ def install():
 
 
 # FreeCAD's own pages: a field whose property follows an expression is read-only (it shows the f(x)
-
+# mark and takes no typing). SolidWorks lets the configured dimension be typed in the page.
 FIELDS = {
     "PartDesign::Pad": {"lengthEdit": "Length", "lengthEdit2": "Length2", "offsetEdit": "Offset",
                         "taperEdit": "TaperAngle", "taperEdit2": "TaperAngle2"},

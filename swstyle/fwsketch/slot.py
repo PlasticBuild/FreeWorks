@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Straight Slot and Centerpoint Straight Slot on stock FreeCAD (DrawSketchHandlerSlot.h with
+package 30's Centerpoint method).
 
-
-
-
-
-
-
-
-
+Straight: click one end centre, click the other end centre (angle snapping from the first), click
+the width. Two half-circle caps joined by two lines, Tangent at the four joins, the caps Equal.
+Centerpoint: click the centre, click one end centre (the other mirrors it about the centre), click
+the width. The same, plus SolidWorks' construction centerline from end centre to end centre with
+the centre point as its Midpoint. The first click's relations go to the first cap's centre
+(Straight) or the centre point (Centerpoint), the second click's to the second cap's centre; an
+alignment (Horizontal, Vertical, Parallel, Perpendicular) goes to the first side line."""
 
 import math
 
@@ -89,6 +89,16 @@ def add_straight_slot(sketch, start, second, radius, centerpoint=None, construct
 
 
 GENERAL = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"   # the Slot page's options
+
+
+def align_on_centerline():
+    """SolidWorks puts a straight slot's Horizontal / Vertical (and any alignment from the second click)
+    on the construction centerline, not on a side (sw-snap-02 t01, t03 auto_on: Horizontal on the
+    centerline). Off by default: the side line takes it. Mod/Sketcher/General FwSlotAlignCenterline."""
+    try:
+        return App.ParamGet(GENERAL).GetBool("FwSlotAlignCenterline", False)
+    except Exception:
+        return False
 
 
 def slot_add_dimensions():
@@ -239,7 +249,7 @@ class SlotTool(SketchTool):
         def body():
             first = add_straight_slot(sk, start, second, radius, centre, self.construction, self.add_geometry)
             if centre is None:
-
+                # SolidWorks' straight slot has the construction centerline from end centre to end centre too
                 axis = self.add_geometry(Part.LineSegment(V(start), V(second)), True)
                 sk.addConstraint([Sketcher.Constraint("Coincident", axis, I.START, first, I.MID),
                                   Sketcher.Constraint("Coincident", axis, I.END, first + 1, I.MID)])
@@ -252,7 +262,8 @@ class SlotTool(SketchTool):
             else:
                 self.add_relations(sug0, first, I.MID)
             self.add_relations(rest, first + 1, I.MID)
-            self.add_relations(align, first + 2, I.NONE)   # alignments go to the side, not the cap
+            # alignments go to the side, not the cap; to the centerline as in SolidWorks (FwSlotAlignCenterline)
+            self.add_relations(align, axis if align_on_centerline() else first + 2, I.NONE)
             # solved by transaction() right after (review 1119 perf3: one solve a tool action)
             return first
 

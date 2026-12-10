@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""More System Options rows given what FreeCAD can do (Options audit, features/153):
 
+Colors: Current color scheme (the FreeWorks look), Default scene (the viewport scene), Use specified
+color for Shaded With Edges mode (edge colour: the set colour, or each part's own colour darkened),
+Icon color (Classic: FreeCAD's own icons for FreeCAD's commands, from the next start).
+General: Automatically edit macro after recording (the new macro opens in the editor), Stop VSTA
+debugger on macro exit (FreeCAD's macro debugger stops when a macro run ends), Use English language
+feature and file names (new features keep their English names in a translated FreeCAD).
+View: Mouse speed (the 3D mouse's overall speed). Backup/Recover: Save backup files in the same
+location as the original (off: the backups go to a Backups folder in FreeCAD's user data).
+Import: Enable 3D Interconnect (imported assemblies keep their structure as linked parts),
+Solid and Surface (sheets from an import are knit and made solid, knit only, or left).
+Search: Indexing performance (the file search list is kept ready: always, or when idle).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Rows act on change (the user's own later changes of the same FreeCAD setting stay), except the
+ones read at the moment they matter (macro, import, backup, search).
+"""
 
 _FW_SEEN = set()
 
@@ -42,7 +42,6 @@ except ImportError:
 SCHEME = ("Colors", "Current color scheme", "Default")
 SCENE = ("Colors", "Default scene", "00 3 point faded")
 SHADED_EDGES = ("Fixed", "Use specified color for Shaded With Edges mode", True)
-ICON_COLOR = ("Colors", "Icon color", "Default")
 EDIT_MACRO = ("Fixed", "Automatically edit macro after recording", False)
 STOP_DEBUG = ("General", "Stop VSTA debugger on macro exit", True)
 ENGLISH = ("Fixed", "Use English language feature and file names", False)
@@ -52,7 +51,7 @@ INTERCONNECT = ("Import", "Enable 3D Interconnect", True)
 SOLIDS = ("Import", "Solid and Surface", "Try forming solid(s)")
 INDEXING = ("Search", "Indexing performance", "Index only when computer is idle")
 
-
+# extapps82: SolidWorks' colour schemes set the Dynamic Highlight colour; the look stays on Colors > Background
 HIGHLIGHTS = {"Default": 0xFF8000FF, "Orange Highlight": 0xFF8000FF, "Blue Highlight": 0x3399FFFF,
               "Green Highlight": 0x2DB84DFF}
 SCENES = {"00 3 point faded": 0, "01 3 point white": 2, "02 Plain white": 1, "03 Studio room": 3}
@@ -82,33 +81,7 @@ def _changed(row):
     return value
 
 
-STOCK_ICONS = "FreeCAD stock icons (next start)"      # stockicons-1127
-
-
-def is_classic_icons():
-    """Icon color = FreeCAD stock icons: startup leaves FreeCAD's own icons on its commands.
-    v2audit-1127: the old "Classic" choice is gone; a saved Classic becomes Default (the V2 pack)."""
-    try:
-        value = str(_kept(ICON_COLOR))
-        if value == "Classic":
-            from . import optionspages
-            optionspages.set_stored(ICON_COLOR[0], ICON_COLOR[1], "Default")
-            App.Console.PrintLog("FreeCAD: Icon color Classic -> Default (V2)\n")
-            return False
-        return value == STOCK_ICONS
-    except Exception:
-        return False
-
-
-def is_stock_icons():
-    ""
-
-    try:
-        return str(_kept(ICON_COLOR)) == STOCK_ICONS
-    except Exception:
-        return False
-
-
+# MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
 # ---------------------------------------------------------------- colours
 def _apply_colours(first=False):
     from . import style
@@ -219,8 +192,8 @@ def _hook_actions():
 
 # ---------------------------------------------------------------- English names, edge colours of new parts
 def _translated_ui():
-    lang = _param("General").GetString("Language", "English")
-    return bool(lang) and lang != "English"
+    from . import optionslanguage
+    return optionslanguage.interface_is_translated()
 
 
 class _DocObserver:

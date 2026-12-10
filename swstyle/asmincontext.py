@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Part features that take other components while a part is edited in the context of the
+assembly (SolidWorks' Join, Cavity, Combine, Intersect... picked in the assembly).
 
-
-
-
-
-
-
+FreeCAD lets a part feature link only objects of its own file, and a link to the assembly would
+loop (the assembly holds this part). So a component picked for such a feature goes in through
+a reference in the edited part: a SubShapeBinder of the other part, placed where the assembly
+has that component now (asmextref.follow_binders, after each solve and here). The feature shows
+the -> external reference mark like any other in-context reference."""
 
 _FW_SEEN = set()
 

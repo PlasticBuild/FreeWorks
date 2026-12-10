@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' View Selector.
 
+Space (or the View Selector button in the Orientation box) draws a translucent chamfered box
+around the model in the 3D view, as SolidWorks 2024 does: six eight-sided faces, twelve strips
+along the edges and eight six-sided corners. The three faces turned away from the viewer slide out
+behind the box as panels (in Isometric: Left at the upper left, Back at the upper right, Bottom
+below, as on Ati's SolidWorks 2024), so they can be picked; the near faces stay in place,
+see-through. A click on a
+face, strip or corner turns the view to look from there: the faces run FreeCAD's Front, Back,
+Left, Right, Top and Bottom (so Ctrl+1..6, the Orientation box and the selector agree), the
+strips and corners are the views between them, the front-right-top corner being Isometric. The
+facet under the pointer is tinted. Escape, Space again, a pick or a click elsewhere in the view
+takes the box away.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The box lives in FreeCAD's scene (Coin) with the view's own depth, so the model hides the parts
+of the box behind it, as in SolidWorks. With an orthographic camera the box gets a slight
+perspective of its own, as SolidWorks' has, by moving its near vertices out and its far ones in
+across the view. It is not part of the model: Zoom to Fit ignores it (SoSkipBoundingGroup),
+FreeCAD's picking ignores it (the box picks itself from the pointer), and it is taken out of the
+scene when hidden. As in SolidWorks the box is drawn around the whole model (twice its bounding
+radius) and the view zooms out, the model centred, so the box fits the view; the zoom and pan from
+before come back when the box goes (after a pick the model stays centred).
+"""
 
 _FW_SEEN = set()
 
@@ -48,18 +48,18 @@ from .widgets import alive
 Qt = QtCore.Qt
 
 SETTING = "ViewSelector"          # the Orientation box's View Selector button, on by default
-A, B = 1.75, 2.25
+A, B = 1.75, 2.25                 # edge and corner cut planes of the unit box (half-size 1); SolidWorks
                                   # 2024: thin edge bands, small corner facets (corner ~0.22 of the box wide)
 EXPLODE = 0.80                    # far faces pushed out (behind the box) by this much of the half-size
-EYE = 12.0
+EYE = 12.0                        # own perspective: eye this many half-sizes from the middle (SolidWorks
                                   # draws the box all but parallel: its sides stay parallel in Isometric)
-SIZE = 0.40
+SIZE = 0.40                       # a face's side as a share of the view's shorter side (SolidWorks 2024:
                                   # the box, chamfers included, about 0.6 of the view's height in Isometric;
                                   # measured again on shot 21 once the box is drawn near-parallel)
 MODEL_MARGIN = 2.0                # the box's half-size, in radii of the model's bounding sphere
-FILL = (0.14, 0.15, 0.18)
+FILL = (0.14, 0.15, 0.18)         # SolidWorks' translucent grey
 FILL_ON_DARK = (0.78, 0.81, 0.86)  # on a dark viewport the box is light instead
-FILL_TRANSPARENCY = 0.89
+FILL_TRANSPARENCY = 0.89          # SolidWorks 2024: a face lets ~90 % of the background through
 PANEL_TRANSPARENCY = 0.74         # the slid-out panels: ~#bbbcc0 over white
 HOVER = (0.18, 0.50, 0.93)        # the facet under the pointer: selection blue
 HOVER_TRANSPARENCY = 0.55
@@ -365,7 +365,7 @@ class ViewSelector(QtCore.QObject):
         faces = coin.SoIndexedFaceSet()
         for node in (offset, material, binding, faces):
             fills.addChild(node)
-
+        # the lines on top of the see-through faces and the model, full strength, as SolidWorks draws
         # them: the faces, drawn after them, washed them grey
         lines = coin.SoAnnotation()
         colour = coin.SoBaseColor()
@@ -445,9 +445,9 @@ class ViewSelector(QtCore.QObject):
 
     # -- the view while the box is up ----------------------------------------------------
     def _frame(self):
-        ""
-
-
+        """SolidWorks draws its box around the whole model and zooms out so the box fits the
+        view, the model small in the middle. The view's zoom and pan from before are kept for
+        hide()."""
         self._half = None
         self._saved = None
         self._centre = None
@@ -489,8 +489,8 @@ class ViewSelector(QtCore.QObject):
         cam.focalDistance.setValue(distance)
 
     def _restore(self, centred):
-        ""
-
+        """The zoom and pan from before the box, in the view's orientation now; after a pick
+        the model stays in the middle, as in SolidWorks."""
         saved, self._saved = self._saved, None
         self._half = None
         if saved is None or self.view is None:
@@ -556,7 +556,7 @@ class ViewSelector(QtCore.QObject):
         for w in widgets:
             w.installEventFilter(self)
             self._watched.append(w)
-
+        # SolidWorks: Escape takes the box away wherever the keyboard is (Ctrl+Space from the
         # FeatureManager, or after the Orientation box closed and focus went to another widget)
         app = QtWidgets.QApplication.instance()
         if app is not None:
@@ -763,7 +763,7 @@ class ViewSelector(QtCore.QObject):
             is_panel = False
             out = 0.0
             if kind == "face":
-
+                # SolidWorks slides a face out behind the box to a panel as it turns away from the
                 # viewer, and back in as it turns toward it: never all at once
                 out = _smooth((far - GROW[0]) / (GROW[1] - GROW[0]))
                 is_panel = far > NEAR

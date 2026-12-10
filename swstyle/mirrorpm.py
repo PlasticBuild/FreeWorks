@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Mirror PropertyManager (Insert > Pattern/Mirror > Mirror).
 
+SolidWorks starts empty: pick the Mirror Face/Plane, then the Features to
+Mirror (in the tree, or a face the feature made) or the Bodies to Mirror.
+Nothing is mirrored until both are given. FreeCAD's own Mirrored command
+mirrors the whole body about the XY plane at once.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+This page builds FreeCAD's PartDesign::Mirrored in the active body:
+    Mirror Face/Plane  -> MirrorPlane (a flat face, an origin or datum plane)
+    Features to Mirror -> Originals (TransformMode "Features")
+    Bodies to Mirror   -> TransformMode "Whole shape"
+What FreeCAD's Mirrored cannot do swaps in FreeWorks' own Mirror feature (patterns.MIRROR)
+while the page is open: Faces to Mirror (a boss's or pocket's faces closed off and mirrored),
+a Secondary Mirror Face/Plane, and Geometry pattern off with Up To / Through All features
+(made again on the other side). Partial preview draws the copies as a ghost over the part as
+it was; Full preview shows the result. Propagate visual properties gives the copies the
+originals' colour. The check keeps it as one Undo step, the cross or Esc takes it back.
+"""
 
 _FW_SEEN = set()
 
@@ -84,9 +84,9 @@ def _hole_group(obj):
 
 
 def is_feature(obj, body):
-    ""
-
-
+    """A feature the Features to Mirror / Pattern box takes: a solid feature, or a Hole Wizard feature
+    with 3D sketch positions, which SolidWorks mirrors and patterns as one feature (Refgeom usage run 11-27:
+    it has no shape of its own to add, so the box ignored it)."""
     return obj in features_of(body) or (_hole_group(obj) and obj in body.Group)
 
 
@@ -105,8 +105,8 @@ PATTERN_TYPES = ("PartDesign::LinearPattern", "PartDesign::PolarPattern", "PartD
 
 
 def is_pattern(obj, body):
-    ""
-
+    """A FreeCAD pattern in the body: SolidWorks mirrors a pattern as a feature (FreeCAD's own
+    Mirrored cannot take one, so FreeWorks' Mirror copies its instances)."""
     return obj is not None and obj.TypeId in PATTERN_TYPES and obj in body.Group
 
 
@@ -188,9 +188,9 @@ def body_of_obj(obj):
 
 
 def free_body(obj, body):
-    ""
-
-
+    """A body outside the active PartDesign body that Bodies to Mirror takes whole: a surface body
+    (Surface-Loft, Knit ...), an imported solid, or another body. SolidWorks mirrors these as new
+    bodies."""
     try:
         if obj is None or obj is body or not hasattr(obj, "Shape") or obj.Shape.isNull() or not obj.Shape.Faces:
             return False
@@ -274,14 +274,14 @@ class _Ghost:
     def remove(self):
         if self.root is not None:
             try:
-                self.view.getSceneGraph().removeChild(self.root)
+                from . import scenedetach; scenedetach.detach_later(self.view.getSceneGraph(), self.root)   # issue #17: not mid-traversal
             except Exception as _fw_err:
                 _fw_log("mirrorpm.py:250", _fw_err)
             self.root = None
 
 
 class _Escape(QtCore.QObject):
-    ""
+    """Esc in the graphics area is the cross, as in SolidWorks."""
 
     def __init__(self, panel):
         super().__init__()
@@ -341,7 +341,7 @@ class _PickBox(QtWidgets.QWidget):
 
 
 class MirrorPanel:
-    ""
+    """The task dialog, dressed as SolidWorks' Mirror PropertyManager."""
 
     def __init__(self, doc, body, picks=()):
         global _current
@@ -377,7 +377,7 @@ class MirrorPanel:
             "faces": _PickBox(self, "faces", "Faces to Mirror", "SWMirrorFaces", 44),
             "bodies": _PickBox(self, "bodies", "Bodies to Mirror", "SWMirrorBodies", 26),
         }
-
+        # SolidWorks' Bodies to Mirror options: Merge solids (the copy fuses with the body it came from)
         # and Knit surfaces (a surface body and its copy become one surface)
         bodies_box = self.boxes["bodies"]
         self.merge = QtWidgets.QCheckBox("Merge solids", bodies_box)
@@ -397,19 +397,19 @@ class MirrorPanel:
         first = self.boxes["plane"]
         first.setProperty("swstyle_pm_title", TITLE)
         first.setProperty("swstyle_pm_icon", "FEATURES_MIRROR")
-
+        # SolidWorks has no Message box here: what is missing shows above the first pick box
         self.message = QtWidgets.QLabel("", first)
         self.message.setObjectName("SWMirrorMessage")
         self.message.setWordWrap(True)
         first.layout().insertWidget(0, self.message)
-
+        # SolidWorks: Mirror seed only under the secondary plane, greyed until one is picked (pkg125)
         self.seed_only = QtWidgets.QCheckBox("Mirror seed only", self.boxes["plane2"])
         self.seed_only.setObjectName("SWMirrorSeedOnly")
         self.seed_only.setToolTip("Mirror only the original features about the secondary plane, not the first copy")
         self.seed_only.setVisible(False)
         self.seed_only.toggled.connect(lambda on: self.update())
         seed_row = QtWidgets.QHBoxLayout()
-        seed_row.setContentsMargins(30, 0, 0, 0)
+        seed_row.setContentsMargins(30, 0, 0, 0)       # in line with the box (SolidWorks 2024)
         seed_row.addWidget(self.seed_only)
         self.boxes["plane2"].layout().addLayout(seed_row)
         options = QtWidgets.QWidget()
@@ -417,7 +417,7 @@ class MirrorPanel:
         lay = QtWidgets.QVBoxLayout(options)
         m = lay.contentsMargins()
         lay.setContentsMargins(m.left() + 30, m.top(), m.right(), m.bottom())    # in line with the boxes
-        self.geometry = QtWidgets.QCheckBox("Geometry Pattern", options)
+        self.geometry = QtWidgets.QCheckBox("Geometry Pattern", options)        # SolidWorks' capital P here
         self.geometry.setObjectName("SWMirrorGeometryPattern")
         self.geometry.setChecked(False)
         self.geometry.setToolTip("Copy the features' geometry as it is. Off: Up To / Through All features are made again on the other side.")
@@ -447,7 +447,7 @@ class MirrorPanel:
         for obj, sub in picks:
             self._add(obj, sub)
         if self.plane is None:
-            self.active = "plane"
+            self.active = "plane"       # SolidWorks: the empty Mirror Face/Plane box takes the next pick
         self.update()
         Gui.Selection.clearSelection()
         Gui.Selection.addObserver(self)
@@ -505,8 +505,8 @@ class MirrorPanel:
         return next((i for i, s in enumerate(solids) if body_holds(s, element)), None)
 
     def _add_solid(self, obj, sub):
-        ""
-
+        """A pick in Bodies to Mirror: the body it is on (one solid of a multibody part), or the whole
+        part when it has one body (SolidWorks takes bodies in this box, never features)."""
         if obj is self.mirror or body_of_obj(obj) is not self.body:
             return False
         i = self._solid_of(obj, sub)
@@ -518,7 +518,7 @@ class MirrorPanel:
             return True
         same = [p for p in self.solids if self._solid_of(*p) == i]
         if same:
-            self.solids.remove(same[0])
+            self.solids.remove(same[0])     # a second pick takes it out, as in SolidWorks
         else:
             self.solids.append((obj, sub))
             self.whole = False
@@ -535,7 +535,7 @@ class MirrorPanel:
             return
         if free_body(obj, self.body) and not (self.active in ("plane", "plane2") and sub and is_plane(obj, sub)):
             if obj in self.free:
-                self.free.remove(obj)
+                self.free.remove(obj)       # a second pick takes it out, as in SolidWorks
             else:
                 self.free.append(obj)
             self.active = "plane" if self.plane is None else "bodies"
@@ -551,7 +551,7 @@ class MirrorPanel:
         if self.active == "features" and self.plane is not None and refpattern.is_datum(obj) and \
                 self.plane != (obj, "") and self.plane2 != (obj, "") and \
                 not (self.mirror is not None and obj in (getattr(self.mirror, refpattern.COPIES, None) or [])):
-
+            # SolidWorks mirrors reference geometry too: a plane, axis or point in Features to Mirror
             seeds = self._ref_seeds()
             if obj in seeds:
                 seeds.remove(obj)
@@ -572,7 +572,7 @@ class MirrorPanel:
         if self.active == "faces" and sub.startswith("Face"):
             key = (obj, sub)
             if key in self.faces:
-                self.faces.remove(key)
+                self.faces.remove(key)      # a second pick takes it out, as in SolidWorks
             else:
                 self.faces.append(key)
                 self.whole = False
@@ -593,14 +593,14 @@ class MirrorPanel:
         if feature is None or feature.TypeId == "PartDesign::Mirrored":
             return
         if feature in self.features:
-            self.features.remove(feature)
+            self.features.remove(feature)       # a second pick takes it out, as in SolidWorks
         else:
             self.features.append(feature)
             self.whole = False
         self.active = "features"
 
     def remove_item(self, key, row):
-        ""
+        """Delete in a box: the item at row goes (SolidWorks)."""
         if key == "plane":
             self.plane = None
             self.active = "plane"
@@ -643,12 +643,12 @@ class MirrorPanel:
 
     # --- the mirror
     def needs_own(self):
-        ""
-
+        """FreeWorks' own Mirror feature: faces, a secondary plane, or Geometry pattern off
+        with features FreeCAD would only copy."""
         if self.faces or self.solids or self.plane2 is not None:
             return True
         if any(is_pattern(f, self.body) for f in self.features):
-            return True
+            return True             # FreeCAD's Mirrored takes no pattern: FreeWorks' own Mirror
         from . import patterns
         if any(patterns.odd_profile(f) for f in self.features):
             return True             # nor a Selected Contours / From Offset seed (it copies nothing)
@@ -660,14 +660,14 @@ class MirrorPanel:
         from . import patterns
         return patterns.MIRROR.type if self.needs_own() else "PartDesign::Mirrored"
 
-
+    # --- Feature Scope (multibody parts, SolidWorks): the bodies the mirrored features change
     def _scope_page(self):
         try:
             solids = list(self.body.Tip.Shape.Solids) if self.body.Tip is not None else []
         except Exception:
             solids = []
         if len(solids) < 2:
-            return None
+            return None             # SolidWorks shows Feature Scope in a multibody part only
         page = QtWidgets.QWidget()
         page.setWindowTitle("Feature Scope")
         page.setObjectName("SWMirrorFeatureScope")
@@ -749,10 +749,45 @@ class MirrorPanel:
         except Exception as _fw_err:
             _fw_log("mirrorpm.py:drop scope", _fw_err)
 
-    def _make(self):
+    def _native_pattern_selection(self):
+        from swfiles.native_pattern_mirror import is_pattern_mirror
+        if (not self.features
+                or self.whole or self.free or self.solids or self.faces or self.plane2
+                or not self.plane or self.plane[1] or self._ref_seeds()):
+            return False
+        edited = getattr(self, "edited", None)
+        if edited is not None and not is_pattern_mirror(edited):
+            return False
+        pattern = self.before if self.mirror is not None else self.body.Tip
+        if pattern not in self.features or pattern.TypeId != "PartDesign::LinearPattern":
+            return False
+        seeds = list(pattern.Originals)
+        if len(seeds) != 1 or self.features not in ([pattern], [pattern, seeds[0]], [seeds[0], pattern]):
+            return False
+        pocket = seeds[0]
+        if pocket.TypeId != "PartDesign::Pocket" or pattern.BaseFeature != pocket:
+            return False
+        plane = self.plane[0]
+        from swfiles.native_obround_pocket_profile import eligible_pattern_mirror, mirror_axis
+        axis = mirror_axis(self.body, plane)
+        if axis and eligible_pattern_mirror(self.body, pattern, plane, self.mirror):
+            if axis == "x":
+                return self.features == [pattern] and not self.geometry.isChecked()
+            return not self.geometry.isChecked() or self.features == [pattern]
+        if self.geometry.isChecked() or self.features[0] != pattern:
+            return False
+        if not self.doc.Meta.get("FreeWorksNativePatternMirror"):
+            from swfiles.native_pattern_mirror_author import eligible_for_panel
+            return eligible_for_panel(self.doc, self.body, pattern, plane, self.mirror)
+        support = pocket.Profile[0].AttachmentSupport
+        return (plane in self.body.Group and plane.TypeId == "PartDesign::Plane"
+                and bool(support) and support[0][0] == plane)
+
+    def _make(self, native_pattern=False):
         from . import patterns
-        wanted = self.wanted_type()
-        if self.mirror is not None and self.mirror.TypeId != wanted:
+        from swfiles.native_pattern_mirror import create, is_pattern_mirror
+        wanted = "PartDesign::FeaturePython" if native_pattern else self.wanted_type()
+        if self.mirror is not None and (self.mirror.TypeId != wanted or is_pattern_mirror(self.mirror) != native_pattern):
             self._drop_scope()
             if getattr(self, "edited", None) is self.mirror:
                 self.mirror = self.edited = patterns.replace_feature(self.body, self.mirror, wanted, patterns.MIRROR, "Mirror")
@@ -763,13 +798,18 @@ class MirrorPanel:
                 self.doc.openTransaction(TITLE)
                 self.opened = True
             self.before = self.body.Tip
-            self.mirror = self.body.newObject(wanted, "Mirror")
-            if wanted == patterns.MIRROR.type:
+            if native_pattern:
+                from . import naming
+                self.mirror = create(self.body, self.features, self.plane[0], naming.next_label(self.doc, "Mirror"),
+                                     geometry=self.geometry.isChecked())
+            else:
+                self.mirror = self.body.newObject(wanted, "Mirror")
+            if wanted == patterns.MIRROR.type and not native_pattern:
                 sf.Feature(self.mirror, patterns.MIRROR)
                 if self.mirror.Label == "Mirror":
                     try:
                         from . import naming
-                        self.mirror.Label = naming.next_label(self.doc, "Mirror")
+                        self.mirror.Label = naming.next_label(self.doc, "Mirror")      # Mirror1, as in SolidWorks
                     except Exception as _fw_err:
                         _fw_log("mirrorpm.py:635", _fw_err)
                 if self.mirror.ViewObject is not None:
@@ -792,6 +832,9 @@ class MirrorPanel:
             return out
         try:
             point, normal = patterns.mirror_plane(*self.plane)
+            from swfiles.native_pattern_mirror import is_pattern_mirror, removed_material
+            if is_pattern_mirror(self.mirror):
+                return [removed_material(self.mirror.BaseFeature).mirror(point, normal)]
             planes2 = [patterns.mirror_plane(*self.plane2)] if self.plane2 is not None else []
             tools = []
             for f in self.features:
@@ -946,11 +989,20 @@ class MirrorPanel:
 
     def update(self):
         missing = check(self.plane, list(self.features) + list(self.free), self.whole, self.faces, self.solids)
+        from swfiles.native_pattern_mirror import is_pattern_mirror
+        native_pattern = self._native_pattern_selection()
+        if is_pattern_mirror(getattr(self, "edited", None)) and not native_pattern:
+            self.ok = False
+            self.message.setText(missing or "Select the original datum plane and the linear pattern, optionally followed by its Pocket.")
+            self.message.setStyleSheet(_error_css())
+            self._preview()
+            self._show()
+            return
         if missing:
             self._drop_free()
             self._drop()
             self.doc.recompute()
-            self.message.setText("")
+            self.message.setText("")             # pkg124: SolidWorks shows no prompt in the page, the blue box waits
             try:
                 Gui.getMainWindow().statusBar().showMessage(missing, 0)
             except Exception as _fw_err:
@@ -973,10 +1025,14 @@ class MirrorPanel:
                 self._free_mirrors()
             else:
                 self._drop_free()
-            m = self._make()
+            m = self._make(native_pattern)
             try:
                 obj, sub = self.plane
-                if m.TypeId == "PartDesign::Mirrored":
+                if native_pattern:
+                    m.Originals = list(self.features)
+                    m.MirrorPlane = (obj, [sub])
+                    m.GeometryPattern = self.geometry.isChecked()
+                elif m.TypeId == "PartDesign::Mirrored":
                     if self._whole_pd():
                         m.Originals = []
                         m.TransformMode = "Whole shape"
@@ -1113,7 +1169,7 @@ class MirrorPanel:
         self.knit.setEnabled(any(not o.Shape.Solids for o in self.free if hasattr(o, "Shape")))
         if has_bodies:
             self._open_bodies()
-
+        # Secondary Mirror Face/Plane and Faces to Mirror start folded, as SolidWorks (1366x768 look
         # check, features-416); one holding a pick opens, so an edited mirror shows what it uses
         if self.plane2 is not None:
             self._open_bodies(key="plane2")
@@ -1121,8 +1177,8 @@ class MirrorPanel:
             self._open_bodies(key="faces")
 
     def _open_bodies(self, tries=6, key="bodies"):
-        ""
-
+        """Bodies to Mirror starts folded (SolidWorks); a body in it opens the group, as SolidWorks
+        shows a picked surface body in its box (PM thread, pmrp8)."""
         try:
             from . import pmlayout
             box = self.boxes[key]
@@ -1182,6 +1238,10 @@ class MirrorPanel:
             if helper is not None and self.body.Tip is helper:      # Feature Scope: its step shows the part
                 self.mirror.ViewObject.Visibility = False
                 helper.ViewObject.Visibility = True
+            from swfiles.native_pattern_mirror import is_pattern_mirror
+            if is_pattern_mirror(getattr(self, "edited", None)) and self.body.Tip != self.mirror:
+                self.mirror.ViewObject.Visibility = False
+                self.body.Tip.ViewObject.Visibility = True
         except Exception as _fw_err:
             _fw_log("mirrorpm.py:1031", _fw_err)
         self.doc.commitTransaction()
@@ -1233,7 +1293,7 @@ class MirrorCommand:
         doc = App.ActiveDocument
         body = refplane.body_of(doc)
         if body is None:
-
+            # SolidWorks 2025: a weldment / multibody part without a Part Design body mirrors its bodies
             # (structure system members included) with Bodies to Mirror
             # (structure system members included) with Bodies to Mirror; a part of surface bodies only too
             if any(o.TypeId != "PartDesign::Body" and free_body(o, None) for o in doc.Objects):
@@ -1288,8 +1348,8 @@ def mirror_bodies(doc, plane, bodies):
 
 
 class BodiesMirrorPanel:
-    ""
-
+    """Mirror in a part without a Part Design body (a weldment, a multibody part): Mirror Face/Plane and
+    Bodies to Mirror, as SolidWorks' Mirror PropertyManager shows them for bodies."""
 
     def __init__(self, doc, picks=()):
         self.doc = doc
@@ -1375,9 +1435,9 @@ class BodiesMirrorPanel:
 
 
 def preselected(doc):
-    ""
-
-
+    """What was picked before the tool, in order. A feature picked in the tree and then one of its
+    own edges or faces in the view stay two picks, as in SolidWorks: FreeCAD's resolved selection
+    folds them into one entry (the edge only), so the complete selection is read first."""
     picks = []
     try:
         entries = [e for e in Gui.Selection.getCompleteSelection() if getattr(e, "Object", None) is not None

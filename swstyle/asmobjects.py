@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' smaller Edit and Insert entries of the assembly menus.
 
-
-
-
-
-
-
-
-
-
+- Insert > Object...: a file put in the model (Create from File; Link keeps a link instead of a
+  copy). It shows as a tag in the graphics area and in the tree; double-click opens it in its
+  own program. Edit > Object > Display Content / Display as Icon / Reset Size act on it.
+- Insert > Hyperlink...: the text shown and the address; double-click opens the address.
+- Insert > Picture...: an image placed facing the view at the model's centre.
+- Edit > Copy to Adobe Illustrator: the view as vector graphics (SVG) on the clipboard.
+- Edit > Flip Normal: a picked reference plane (or surface) turns to face the other way.
+- Edit > Appearance > Sketch/Curve Color...: the colour of the picked sketches and curves.
+"""
 
 _FW_SEEN = set()
 

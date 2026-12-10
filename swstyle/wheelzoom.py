@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
+# MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
 ""
 
 
@@ -23,6 +24,7 @@
 
 
 
+import sys
 import math
 
 import FreeCAD as App
@@ -35,15 +37,15 @@ Qt = QtCore.Qt
 
 VIEW = "User parameter:BaseApp/Preferences/View"
 NAVIGATION = "Gui::SolidWorksNavigationStyle"
-REVERSE = "ReverseWheelZoom"
+REVERSE = "ReverseWheelZoom"         # addon parameter: SolidWorks' Reverse mouse wheel zoom direction
 ARROW_STEP = "ArrowKeyStep"          # addon parameter: degrees per arrow key
 NOTCH = 120.0                        # one wheel notch, in Qt's eighths of a degree
 # How fast zooming in brings the spot under the pointer to the middle: for a zoom by exp(z) its
 # distance from the middle shrinks by exp(-PULL * z), 18% a notch with FreeCAD's zoom step of 0.2.
-
-PULL = 0.0
+# An estimate of SolidWorks' feel, to compare side by side.
+PULL = 0.0      # SolidWorks keeps the spot exactly under the pointer zooming in (coordinator, 11-19)
 REACH = 8.0                          # the point zoomed about stays within this many view sizes
-
+# look audit VC-2 (11-26): SolidWorks zooms x1.2 a notch (live read 11-20); FreeCAD's default Zoom step
 # 0.2 gives exp(0.2) = x1.22. With FreeCAD's step at its default the notch is sent a little shorter so
 # one notch is x1.2; a Zoom step the user changed in FreeCAD's preferences is used as it is.
 SW_NOTCH = math.log(1.2)
@@ -51,11 +53,13 @@ FREECAD_STEP = 0.2
 
 
 def reverse():
-    return paths.params().GetBool(REVERSE, False)
+    # macOS scrolls "naturally" (the content follows the fingers), which turned the zoom the other way round
+    # there: reversed by default on macOS, so pushing away zooms in as in the other Mac CAD programs
+    return paths.params().GetBool(REVERSE, sys.platform == "darwin")
 
 
 def about_centre():
-    ""
+    """SolidWorks' Zoom about screen center is FreeCAD's Zoom at cursor turned round."""
     return not App.ParamGet(VIEW).GetBool("ZoomAtCursor", True)
 
 
@@ -69,11 +73,11 @@ def arrow_step():
 
 
 def plan(delta, pos, size, invert=True, step=0.2, reversed_=False, centre_only=False):
-    ""
+    """The wheel event FreeCAD should get for SolidWorks' zoom, as (delta, (x, y)), or None.
 
-
-
-
+    delta: Qt's angle delta (positive: the wheel turned away from the user). pos: the pointer in
+    the view, in pixels with y down. size: the view's (width, height). invert and step: FreeCAD's
+    Invert zoom and Zoom step preferences."""
     width, height = size
     if not delta or width < 2 or height < 2:
         return None
@@ -88,7 +92,7 @@ def plan(delta, pos, size, invert=True, step=0.2, reversed_=False, centre_only=F
     if centre_only:
         return sent, (cx, cy)
     if zoom_out:
-        return sent, (cx, cy)
+        return sent, (cx, cy)       # SolidWorks 2024 (live read 11-20): zooming out is about the middle
     z = abs(step) * amount / NOTCH          # FreeCAD zooms by exp(z)
     if z < 1e-9:
         reach = 1.0 + PULL
@@ -110,8 +114,8 @@ def _navigation_ok(view):
 
 
 class WheelZoom:
-    ""
-
+    """Turns the wheel events of the active 3D view into SolidWorks' zoom. ViewKeys passes them on:
+    its filter sits first on the view, ahead of FreeCAD's."""
 
     def __init__(self):
         self._sending = False
@@ -156,7 +160,7 @@ class WheelZoom:
 
 # --------------------------------------------------------------------------- View menu
 class ZoomAboutScreenCenterCommand:
-    ""
+    """SolidWorks' View > Modify > Zoom About Screen Center."""
 
     def GetResources(self):
         return {
@@ -195,9 +199,9 @@ def menu_items(have):
 
 # --------------------------------------------------------------------------- Options > View
 class ViewPage:
-    ""
-
-
+    """SolidWorks' System Options > View, the parts FreeCAD can do. Only a value changed on the page
+    is written: FreeCAD's Navigation page shows Zoom at cursor too, and a page saved after it must
+    not undo a change made there."""
 
     def __init__(self):
         self.form = QtWidgets.QWidget()

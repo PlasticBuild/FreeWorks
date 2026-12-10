@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""SolidWorks' tool pages switch to the entity just drawn: once a line is placed the Insert Line
+page becomes "Line Properties" (Existing Relations, Add Relations, Options, Parameters,
+Additional Parameters of that line), and an arc's page lists the arc's relations the same way
+(Ati's SolidWorks 2026 recording 0:47-0:52). The groups here are built once by a tool page and
+filled for the last entity drawn; every box acts on that entity at once, as one undo step.
+"""
 
 _FW_SEEN = set()
 
@@ -65,7 +65,7 @@ class CurrentEntity(QtCore.QObject):
             self.params.setObjectName("SWGroup_CurrentParameters")
             self.more = page.group("Additional Parameters")
             self.more.setObjectName("SWGroup_CurrentAdditional")
-            self.more.toggle()
+            self.more.toggle()          # SolidWorks shows it folded
         self.groups = [g for g in (self.rel_group, self.add_group, self.params, self.more) if g is not None]
         for g in self.groups:
             g.hide()
@@ -84,7 +84,24 @@ class CurrentEntity(QtCore.QObject):
             return None
         return items[0] if items else None
 
+    def items(self):
+        """Every entity followed: one, or the whole shape just drawn (follow with a tuple)."""
+        geos = getattr(self, "geos", None) or ((self.geo,) if self.geo is not None else ())
+        if len(geos) <= 1:
+            one = self.item()
+            return [one] if one is not None else []
+        try:
+            return list(R.items_of(self.sketch(), ["Edge%d" % (g + 1) for g in geos]))
+        except Exception as _fw_err:
+            _fw_log("currententity.py:items", _fw_err)
+            return []
+
     def show_for(self, geo):
+        if isinstance(geo, (tuple, list)):
+            self.geos = tuple(geo)
+            geo = geo[0] if geo else None
+        else:
+            self.geos = None
         self.geo = geo
         if self.item() is None:
             self.hide()
@@ -100,12 +117,17 @@ class CurrentEntity(QtCore.QObject):
             if self.active():
                 self.hide()
             return
+        if isinstance(geo, (tuple, list)) and not geo:
+            if self.active():
+                self.hide()
+            return
         try:
             sk = self.sketch()
-            sig = (geo, len(sk.Constraints), len(sk.Geometry), bool(sk.getConstruction(geo)))
+            first = geo[0] if isinstance(geo, (tuple, list)) else geo
+            sig = (geo, len(sk.Constraints), len(sk.Geometry), bool(sk.getConstruction(first)))
         except Exception:
             return
-        if geo != self.geo:
+        if geo != (getattr(self, "geos", None) if isinstance(geo, (tuple, list)) else self.geo):
             self.show_for(geo)
         elif sig != getattr(self, "_sig", None):
             self.fill()
@@ -113,6 +135,7 @@ class CurrentEntity(QtCore.QObject):
 
     def hide(self):
         self.geo = None
+        self.geos = None
         for g in self.groups:
             g.hide()
 
@@ -126,18 +149,19 @@ class CurrentEntity(QtCore.QObject):
             return
         sk = self.sketch()
         self._filling = True
+        items = self.items() or [item]
         try:
             self.list.clear()
             try:
-                for _, name in R.existing_relations(sk, [item], dimensions=True):
+                for _, name in R.existing_relations(sk, items, dimensions=True, any_of=len(items) > 1):
                     self.list.addItem(name)
             except Exception as _fw_err:
                 _fw_log("currententity.py:list", _fw_err)
             try:
-                self.state.setText(R.defined_state(sk, [item]))
+                self.state.setText(R.defined_state(sk, items))
             except Exception as _fw_err:
                 _fw_log("currententity.py:state", _fw_err)
-            keys = [k for k in R.relations_for([item])] + ["Fix"]
+            keys = [k for k in R.relations_for(items)] + ["Fix"]
             keys = list(dict.fromkeys(keys))
             if [b.key for b in self.buttons] != keys:
                 for b in self.buttons:
@@ -204,7 +228,7 @@ class CurrentEntity(QtCore.QObject):
         if item is None:
             return
         try:
-            added, message = R.add_relation(self.sketch(), key, [item])
+            added, message = R.add_relation(self.sketch(), key, self.items() or [item])
         except Exception as error:
             added, message = False, str(error)
         if not added:
@@ -281,3 +305,56 @@ def last_placed(page, types):
     except Exception as _fw_err:
         _fw_log("currententity.py:last_placed", _fw_err)
     return None
+
+
+# --------------------------------------------------------------------------- shapes (off by default)
+SHAPE_SETTING = "ShapeRelations"    # Mod/FreeWorks/SketchTools: Rectangle, Slot and Polygon pages
+
+
+def shape_relations_on():
+    """Existing Relations / Add Relations for the shape just drawn on the Rectangle, Slot and Polygon
+    pages, and the Slot's Parameters as centre, length and width (as SOLIDWORKS' pages, per the 12-04
+    read). Off by default until the side-by-side SOLIDWORKS check (SW-GUI-CHECKS E) confirms it."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchTools").GetBool(
+            SHAPE_SETTING, False)
+    except Exception:
+        return False
+
+
+def last_shape(page, types):
+    """The geo ids of the tool's last placement whose type is one of types (construction left out),
+    as a tuple, else None."""
+    try:
+        from . import paramedit
+        tool = paramedit._tool(page)
+        sketch = page.sketch
+        ids = paramedit.last_group(tool, sketch) if tool is not None else []
+        out = tuple(g for g in ids if type(sketch.Geometry[g]).__name__ in types
+                    and not sketch.getConstruction(g))
+        return out or None
+    except Exception as _fw_err:
+        _fw_log("currententity.py:last_shape", _fw_err)
+    return None
+
+
+def attach_shape(page, before):
+    """Adds the relations groups to a shape page when the setting is on (before: the group they go above)."""
+    if not shape_relations_on() or before is None or getattr(page, "shape_current", None) is not None:
+        return None
+    try:
+        page.shape_current = CurrentEntity(page, before, parameters=False)
+    except Exception as _fw_err:
+        _fw_log("currententity.py:attach_shape", _fw_err)
+        page.shape_current = None
+    return page.shape_current
+
+
+def shape_tick(page, types):
+    cur = getattr(page, "shape_current", None)
+    if cur is None:
+        return
+    try:
+        cur.follow(last_shape(page, types))
+    except Exception as _fw_err:
+        _fw_log("currententity.py:shape_tick", _fw_err)

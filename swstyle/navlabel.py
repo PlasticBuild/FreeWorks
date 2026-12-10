@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""look-audit freshdark-1121: stock FreeCAD's navigation indicator (status bar button and its menu) names the
+navigation style the add-on uses "SolidWorks" ("<b>SolidWorks</b> Navigation style" in its tooltip). No other
+company's name in the interface: the add-on's own wording for that style is "Default" (Welcome > Set Up > Mouse
+navigation), so the indicator's entry and tooltip say that too. Stock FreeCAD files are not touched; the labels are
+set on the live Qt objects after the window is up and again when the indicator's menu opens."""
 
 import FreeCAD as App
 

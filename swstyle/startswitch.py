@@ -291,6 +291,8 @@ def fill_part_window(*_args):
     """With the Start page picked, its sub-window is maximized so it fills the part window (no blur: Ati 20:44Z)."""
     if screen() != "start":
         return
+    if App.listDocuments():          # GitHub #15: a part is open: its window comes first, the Start page stays behind it
+        return
     for view in start_views():
         try:
             sub = view.parentWidget()

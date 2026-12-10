@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Silhouette edges can be picked while sketching, as in SolidWorks (engine-block gap 7a).
 
+A cylinder seen side on from the sketch has two outline lines that are no edge of the part (a
+sphere has its outline circle). SolidWorks lets them be picked in a sketch and calls them
+"Silhouette Edge<1>": Convert Entities, Add Relations (Collinear, Tangent) and Smart Dimension take
+them like any edge.
 
+Stock FreeCAD has no such element, so a pick makes one: a hidden FeaturePython (ShowInTree off,
+not shown) whose Shape is that outline, rebuilt from its source face whenever the part changes
+(Source, Face, Side, Direction: the sketch's normal when it was picked, so it never depends on the
+sketch and no cycle forms). Its Edge1 is then selected, so every tool that takes a part edge takes
+it. Outlines no sketch refers to are removed when the sketch edit ends (prune).
 
-
-
-
-
-
-
-
-
-
-
-
+modelpick.py asks nearest() on hover when nothing of the part is under the pointer.
+"""
 
 _FW_SEEN = set()
 
@@ -249,9 +249,9 @@ def _chains(rows, periodic):
 
 
 def sampled_outlines(face, normal):
-    ""
-
-
+    """The outline of any curved face seen along normal, sampled: where the face's normal turns
+    across the view (normal . n changes sign), found along one parameter and refined by
+    bisection, then joined along the other. Rough, as SolidWorks' silhouettes of free-form faces."""
     bb = face.BoundBox     # a freed shape's hashCode can come back for another one: its size too
     key = (face.hashCode() if hasattr(face, "hashCode") else id(face), round(face.Area, 9),
            tuple(round(x, 9) for x in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)),
@@ -475,7 +475,7 @@ class SilhouetteFeature:
         except Exception:
             edge = None
         if edge is None:
-
+            # keep the last outline so references stay put (SolidWorks: the relation goes dangling)
             if obj.Shape.isNull():
                 obj.Shape = Part.Shape()
             return
@@ -502,7 +502,7 @@ def is_silhouette(obj):
 
 
 def name_of(obj):
-    ""
+    """SolidWorks' name: Silhouette Edge<1>@Boss-Extrude1 (the source part's label)."""
     src = getattr(obj, "Source", None)
     return "%s<%d>@%s" % (LABEL, number_of(obj), src.Label if src is not None else obj.Label)
 

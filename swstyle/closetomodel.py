@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Close Sketch to Model (Tools > Sketch Tools): an open profile closed with the
+model's edges.
 
-
-
-
-
-
-
-
-
+The sketch lies on a flat face of the model (or on a plane through one) and its open profile
+ends on that face's edges. The page closes the profile along the face's edge loop between the
+two ends: the way round with less length first, the other way with Reverse direction of
+closure. The closing entities are converted model edges (SolidWorks' On Edge: they follow the
+model), with the edges cut where the profile ends trimmed to the ends, which stay on them. It
+shows at once; the check keeps it, one "Close Sketch to Model" Undo step.
+"""
 
 _FW_SEEN = set()
 

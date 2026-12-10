@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""Items of SolidWorks' drawing right-click menus that FreeCAD TechDraw has no command for (read 3):
+Change Layer, Lock Sheet Focus / Lock View Focus, Jump to Parent / Section / Detail View, Replace Model, Convert View
+to Sketch, Add View Label, Reset sketch visibility, component Show/Hide and Line Font, the dimension's Display Options
+(Center Dimension, Offset Text, Show Parentheses, Show as Inspection), Set Vertical, Align to edge, Hide Cutting Line,
+Title Block Fields, Automatic Border, Format Painter, sheet Copy / Delete, Display Grid, Edit Text."""
 
 _FW_SEEN = set()
 
@@ -233,10 +233,23 @@ def _select_only(o):
 SHEET_CLIP = []      # the sheet Copy kept, for Paste (FreeCAD's Std_Copy puts nothing on the clipboard for a page)
 
 
+def _paste_any():
+    """drawsheet.SHEET_PASTE_ANY: Ctrl+C / Ctrl+V on sheets use the sheet tabs' Copy and Paste (into any open
+    drawing, after the sheet in front, with its annotations)."""
+    try:
+        from . import drawsheet
+        return drawsheet if drawsheet.SHEET_PASTE_ANY else None
+    except Exception:
+        return None
+
+
 def copy_sheet(page):
     """Copy on a sheet: Paste then adds a copy of it (format and views) after the last sheet."""
     _select_only(page)
     SHEET_CLIP[:] = [(page.Document.Name, page.Name)]
+    sh = _paste_any()
+    if sh is not None:
+        sh.copy_sheet(page)          # the sheet tabs' Paste then has it too
     try:
         _mw().statusBar().showMessage("%s copied." % page.Label, 3000)
     except Exception as _fw_err:
@@ -245,6 +258,11 @@ def copy_sheet(page):
 
 def copied_sheet():
     if not SHEET_CLIP:
+        sh = _paste_any()           # on: a sheet copied on a sheet tab counts too
+        if sh is not None and sh.SHEET_CLIP.get("doc"):
+            d = App.listDocuments().get(sh.SHEET_CLIP["doc"])
+            o = d.getObject(sh.SHEET_CLIP.get("name", "")) if d is not None else None
+            return o if o is not None and o.isDerivedFrom("TechDraw::DrawPage") else None
         return None
     d = App.listDocuments().get(SHEET_CLIP[0][0])
     o = d.getObject(SHEET_CLIP[0][1]) if d is not None else None
@@ -261,7 +279,9 @@ class _PasteKey(QtCore.QObject):
             return False        # a stale PySide wrapper can arrive here
         try:
             t = event.type()
-            if t not in (QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride) or not SHEET_CLIP:
+            if t not in (QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride):
+                return False
+            if not SHEET_CLIP and _paste_any() is None:
                 return False
             if event.key() != QtCore.Qt.Key_V or event.modifiers() != QtCore.Qt.ControlModifier:
                 return False
@@ -271,7 +291,7 @@ class _PasteKey(QtCore.QObject):
                 return False
             doc = App.ActiveDocument
             src = copied_sheet()
-            if doc is None or src is None or src.Document.Name != doc.Name:
+            if doc is None or src is None or (src.Document.Name != doc.Name and _paste_any() is None):
                 return False
             w, ok = fw, False
             for _ in range(6):
@@ -336,6 +356,12 @@ def paste_sheet(doc=None):
     doc = doc or App.ActiveDocument
     if src is None or doc is None:
         return None
+    sh = _paste_any()
+    if sh is not None:
+        sh.SHEET_CLIP.clear()
+        sh.SHEET_CLIP.update(doc=src.Document.Name, name=src.Name)
+        front = sh.active_page()
+        return sh.paste_sheet(doc, after=front if front is not None and front.Document is doc else None)
     out = []
 
     def body():
@@ -381,7 +407,7 @@ def paste_sheet(doc=None):
 
 
 def delete_object(o, ask=True):
-    ""
+    """Delete (SolidWorks asks first for a sheet or a view)."""
     if ask:
         r = QtWidgets.QMessageBox.question(_mw(), "Confirm Delete", "Delete %s?" % o.Label,
                                            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
@@ -610,7 +636,7 @@ def toggle_cutting_line(section):
 
 
 def edit_object(o):
-    ""
+    """Edit Feature: a drawing view opens our Drawing View PM (as SolidWorks does); the rest edit."""
     try:
         from . import drawselect
         if drawselect.is_view(o) or getattr(o, "TypeId", "") == "TechDraw::DrawProjGroup":
@@ -623,6 +649,12 @@ def edit_object(o):
                 return True
     except Exception as error:
         App.Console.PrintLog("FreeCAD: edit view: %s\n" % error)
+    try:
+        from . import drawweldedit          # a weld symbol: its own Weld Symbol PM (off: TechDraw's editor)
+        if drawweldedit.edit_weld(o) is not None:
+            return True
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: edit weld symbol: %s\n" % error)
     try:
         Gui.ActiveDocument.setEdit(o.Name)
         return True
@@ -649,7 +681,7 @@ def model_candidates(doc):
 
 
 def _browse_model(v):
-    ""
+    """No other part is open: SolidWorks' Replace Model browses for one, so open a file and use its solid."""
     path, _ = QtWidgets.QFileDialog.getOpenFileName(_mw(), "Replace Model", "", "FreeCAD parts (*.FCStd)")
     if not path:
         return None
@@ -1044,8 +1076,8 @@ def picked_notes():
 
 
 def toggle_notes_upper_case(notes=None):
-    ""
-
+    """SolidWorks' Toggle Notes Upper Case (Shift+F3): the picked notes go all uppercase; again, and they
+    come back as they were typed."""
     notes = picked_notes() if notes is None else notes
     done = 0
     for n in notes:
@@ -1083,8 +1115,8 @@ def _safe(name):
 
 
 def make_block(a, name=None):
-    ""
-
+    """Make Block: the note (or any FreeWorks annotation) becomes a block, kept in the blocks folder so Insert Block
+    can put it on any drawing; the annotation is now that block's instance."""
     if name is None:
         name, ok = QtWidgets.QInputDialog.getText(_mw(), "Make Block", "Block name:", text=_safe(a.Label))
         if not ok or not name.strip():
@@ -1104,8 +1136,8 @@ def make_block(a, name=None):
 
 
 def add_to_library(a, name=None, folder="annotations"):
-    ""
-
+    """Add to Library: the annotation goes in the FreeWorks design library (annotations folder), to drop on any
+    drawing later."""
     if name is None:
         name, ok = QtWidgets.QInputDialog.getText(_mw(), "Add to Library", "File name (Design Library\\%s):" % folder,
                                                   text=_safe(a.Label))
@@ -1122,8 +1154,8 @@ def tangent_ends_hidden(v):
 
 
 def toggle_tangent_hide_ends(v):
-    ""
-
+    """Tangent Edge > Hide Ends: tangent edges are drawn short of the corners they meet (FreeWorks draws them thin,
+    the nearest TechDraw has)."""
     _prop(v, "FWTangentHideEnds", "App::PropertyBool", "Tangent Edge Hide Ends")
     on = not v.FWTangentHideEnds
 

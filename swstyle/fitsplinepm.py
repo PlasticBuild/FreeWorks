@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Fit Spline PropertyManager (tester SK7-01/02: a two-stage dialog without Closed
+spline, Constrained or a preview, and the fit did not follow its source).
 
-
-
-
-
-
-
+Entities to fit, then Parameters: Delete geometry, Closed spline, Constrained / Unconstrained /
+Fix, Tolerance; Preview Options: Preview, Curvature comb, Minimum radius. The fit previews live.
+Constrained links the spline to the kept (construction) entities: when they change the spline is
+fitted again. Fix holds it where it is. The check keeps it (one Undo), the cross takes it back.
+"""
 
 _FW_SEEN = set()
 
@@ -260,7 +260,7 @@ class FitSplinePage(sketchtoolpm.ToolPage):
         self.entities.append(item.geo)
         self.list.addItem(relationspm._entity_names(self.sketch.Geometry)[item.geo])
         if not self._tol_set:
-
+            # SolidWorks starts the tolerance from the size of the chain
             self._filling = True
             self.tol.setValue(round(0.05 * chain_length(self.sketch, self.entities), 2))
             self._filling = False

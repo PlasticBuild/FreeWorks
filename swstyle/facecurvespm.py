@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Face Curves PropertyManager (fix64), in place of the small number box.
 
-
-
-
-
-
-
-
+Tools > Sketch Tools > Face Curves: the Selections box takes the face (tool first, or picked
+before); Mesh lays Direction 1 and Direction 2 curves evenly across it, Position puts one curve of
+each direction through the point clicked on the face. A direction's box unticked leaves its curves
+out. Options: Constrain to model keeps the curves on the face when the model changes (off: plain
+3D sketches); Ignore holes runs the curves across holes. The curves show as they are set (a
+preview); OK makes each curve its own 3D sketch, as SolidWorks does, in one undo step; Cancel
+takes them away."""
 
 _FW_SEEN = set()
 
@@ -173,7 +173,7 @@ class FaceCurvesPanel:
         self._stop()
         self.made = []
         if self.obj is not None:
-
+            # SolidWorks: each curve its own 3D sketch, held on the face with Constrain to model
             from . import sketchextras
             self.made = sketchextras.face_curves_to_sketches(self.obj, self.constrain.isChecked())
             self.obj = None

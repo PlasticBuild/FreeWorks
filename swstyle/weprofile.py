@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks' own structural member bodies, so Weldments run on stock FreeCAD alone.
 
-
-
-
-
-
-
-
-
-
-
-
+- Profile: a standard section (profiledata's tables) or a custom profile face, stood square to a path
+  edge and run along it. The member is attached to the edge (NormalToEdge at the edge's end, its Z axis
+  back along the edge), so Pierce Point offsets and Profile Alignment (RotationAngle) move it as the
+  attachment offset. OffsetA lengthens it past the path's end, OffsetB past its start.
+- TrimmedProfile: a member body cut at an end. End Trim: Perfect fit (cut to the shape of the bodies
+  it meets) or Simple fit (cut flush with the picked flat faces); End Miter: cut on the plane that halves
+  the corner with the other member.
+The property names are the ones the FrameForge add-on uses, so the weldment code works on either. Our own
+tables: iso (EN sections), ansi inch, aluminium T-slot extrusions (20/30/40 series) and wood. When
+FrameForge is installed, any other table it has is offered as well; parts made with it keep using it.
+"""
 
 _FW_SEEN = set()
 
@@ -39,7 +39,7 @@ ANCHOR_Y = ("Bottom", "Center", "Top")
 TAPER = {"UPN": 8.0, "IPN": 14.0}           # inner flange slope, % (EN 10365)
 GROUP = "Profile"
 
-
+# FrameForge icon -> FreeWorks icon family
 _ICONS = {"profile.svg": "WE_STRUCTURAL_MEMBER", "custom_profile.svg": "WE_STRUCTURAL_MEMBER",
           "metalwb.svg": "WE_WELDMENT", "trim_extend.svg": "WE_TRIM_EXTEND", "bom.svg": "WE_WELDMENT_CUT_LIST",
           "box.svg": "WE_END_CAP", "corner.svg": "WE_GUSSET", "joincurve.svg": "WE_WELD_BEAD"}
@@ -68,7 +68,7 @@ def _size(p):
 
 
 def icon(name, key=None):
-    ""
+    """A tree or command icon file: FreeWorks' own, else FrameForge's, else ''."""
     # drawings-land273, sharp at 200 %: the icon pack's own at 32 px or more, else the drawn SVG of the command
     # (key, or the one for name), else the pack's small one, else FrameForge's
     small = ""

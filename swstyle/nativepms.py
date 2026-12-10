@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' PropertyManagers for Line, Trim Entities and Mirror Entities.
 
+SolidWorks opens a PropertyManager the moment Line or Trim starts; FreeCAD runs its own
+tool with nothing in the left pane. Here the page shows in the left pane while FreeCAD's
+tool runs, and goes when the tool ends (Esc, the check or the cross end both):
 
+- Insert Line: Orientation (As sketched, Horizontal, Vertical, Angle) and For construction.
+  Each line the tool makes gets the choice once it is placed.
+- Trim Entities: Power trim (drag across entities to trim each one; a click trims as well)
+  and Trim to closest (click only), and Ignore trimming of construction geometry.
 
+Mirror Entities is a page of its own (FreeCAD's Symmetry needs everything picked first):
+Entities to mirror, Copy (off: the originals go) and Mirror about, a line or centerline.
 
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD's tools are seen starting from their buttons, menus and keys (their QActions) and
+from Gui.runCommand, which the look's ribbon and the plane-first start use.
+"""
 
 _FW_SEEN = set()
 
@@ -34,7 +34,7 @@ import math
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
-from . import unitbox
+from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 from .widgets import alive
@@ -42,8 +42,8 @@ from .widgets import alive
 Qt = QtCore.Qt
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchTools"
 LINE_TOOLS = ("Sketcher_CreatePolyline", "Sketcher_CreateLine")
-MIDPOINT_LINE = "Sketcher_CreateMidpointLine"
-FW_LINE = "FreeWorks_Line"
+MIDPOINT_LINE = "Sketcher_CreateMidpointLine"     # FreeWorks' Sketcher patch 25
+FW_LINE = "FreeWorks_Line"                       # FreeWorks' own Line (fwsketch)
 FW_MIDPOINT_LINE = "FreeWorks_MidpointLine"
 NOT_YET = "Not in FreeCAD yet"
 NUMERIC = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"     # OnScreenNumericInput (patch 22)
@@ -89,7 +89,7 @@ def _end_tool():
     try:
         from .fwsketch import toolbase
         if toolbase.active() is not None:
-            return
+            return      # a FreeWorks tool took over (it ended the stock one first): Esc would end it
     except Exception as _fw_err:
         _fw_log("nativepms.py:93", _fw_err)
     shell = _shell()
@@ -217,7 +217,7 @@ class _ToolOptionsPage(sketchtoolpm.ToolPage):
         super().accept()
 
     def reject(self):
-
+        # SolidWorks' cross also just ends the tool; what was drawn stays (Undo takes it back)
         self.watch.stop()
         _end_tool()
         self.tick()
@@ -240,13 +240,13 @@ class _ToolOptionsPage(sketchtoolpm.ToolPage):
 
 # --------------------------------------------------------------------------- Insert Line
 ORIENTATIONS = ("As sketched", "Horizontal", "Vertical", "Angle")
-INSERT_LINE_MESSAGE = "Edit the settings of the next new line or sketch a new line."
+INSERT_LINE_MESSAGE = "Edit the settings of the next new line or sketch a new line."     # pkg434: SW 2024 Insert Line, word for word (solidworks-study shot 31)
 LINE_PROPERTIES_MESSAGE = ("Edit the settings of the current line, sketch a new line, or select OK to change "
                            "the settings for the next line.")
 
 
 class LinePage(_ToolOptionsPage):
-    OK_ONLY = False
+    OK_ONLY = False     # pkg434: SW 2024 Insert Line shows the green check AND the red X (solidworks-study shot 31)
     TITLE = "Insert Line"
     ICON = "SKETCH_LINE"
     PIXMAP = "Sketcher_CreateLine"
@@ -284,18 +284,18 @@ class LinePage(_ToolOptionsPage):
         _centerline_next = False
         self.construction.setChecked(self.centerline or p.GetBool("LineForConstruction", False))
         g.content.addWidget(self.construction)
-
+        # SolidWorks' other options: Infinite length (FreeCAD's sketch has no endless line yet),
         # Midpoint line (the line grows both ways from its first click) and Add dimensions (a
-
+        # length typed in the on-screen box stays as a dimension: FreeWorks always keeps it)
         self.infinite = QtWidgets.QCheckBox("Infinite length", g.body)
         self.infinite.setObjectName("SWLineInfiniteLength")
         fw_line = _fw_tool() is not None
         commands = Gui.listCommands()
-
+        # FreeCAD's own Line has no endless line: ticking it hands over to FreeWorks' Line,
         # which draws it (fix57: no greyed box)
         can_infinite = fw_line or FW_LINE in commands
         self.infinite.setEnabled(can_infinite)
-        line_params = _line_params()
+        line_params = _line_params()     # where FreeWorks' Line tool reads it
         self.infinite.setChecked(fw_line and line_params.GetBool("LineInfinite", False))
         self.infinite.setToolTip("Each line runs on past its two clicks (%d mm each way)" % 5000
                                  if can_infinite else NOT_YET)
@@ -317,11 +317,11 @@ class LinePage(_ToolOptionsPage):
             optional = "typed_dimension" in native.features()
         except Exception:
             optional = False
-        optional = optional or _fw_tool() is not None
+        optional = optional or _fw_tool() is not None    # FreeWorks' own Line tool keeps it or not
         keeps = App.ParamGet(NUMERIC).GetBool("NumericInputAddsDimension", True) if optional else True
         self.dimensions.setChecked(numeric and keeps)
-
-
+        # no dead box: SolidWorks greys it until on-screen numeric input is on; ticking it here
+        # turns that input on (FreeWorks' Line), so the length typed is kept as a dimension
         self.dimensions.setEnabled(optional)
         if not numeric and optional:
             self.dimensions.setToolTip("Turns on the on-screen numeric input (Options > Sketch): "
@@ -335,7 +335,7 @@ class LinePage(_ToolOptionsPage):
                                        "(this FreeCAD always keeps it)")
         self.dimensions.toggled.connect(self._dimensions_toggled)
         g.content.addWidget(self.dimensions)
-
+        # SolidWorks' Parameters: shown for Horizontal, Vertical and Angle: the Length (0: as
         # sketched) and, for Angle, the angle
         self.params_group = self.group("Parameters")
         form = QtWidgets.QFormLayout()
@@ -362,7 +362,7 @@ class LinePage(_ToolOptionsPage):
         self.construction.toggled.connect(self._construction_toggled)
         self.angle.valueChanged.connect(self._remember)
         self._remember()
-
+        # SolidWorks: once a line is placed the page is that line's Line Properties
         from . import currententity
         self.current = currententity.CurrentEntity(self, self.orient_group)
 
@@ -372,7 +372,7 @@ class LinePage(_ToolOptionsPage):
         return cur is not None and cur.active()
 
     def show_line(self, geo):
-        ""
+        """SolidWorks' Line Properties of the line just drawn (Ati's SW2026 recording 0:47)."""
         cur = getattr(self, "current", None)
         if cur is None or not cur.show_for(geo):
             return
@@ -424,7 +424,7 @@ class LinePage(_ToolOptionsPage):
         self._remember()
 
     def _infinite(self, on):
-        ""
+        """Infinite length: FreeWorks' Line reads it; FreeCAD's own Line hands over to it."""
         if self._properties_mode():
             self.current.set_infinite(on)
             return
@@ -460,7 +460,7 @@ class LinePage(_ToolOptionsPage):
         self.angle.setEnabled(self.chosen() == "Angle")
         dims = getattr(self, "dimensions", None)
         if dims is not None:
-
+            # SolidWorks lists Add dimensions only with on-screen numeric input on, or for
             # Horizontal, Vertical and Angle (triple clamp 5:08: As sketched, no numeric input)
             numeric = App.ParamGet(NUMERIC).GetBool("OnScreenNumericInput", False)
             dims.setVisible((numeric or fixed) and not self._properties_mode())
@@ -469,7 +469,7 @@ class LinePage(_ToolOptionsPage):
             group.setVisible(fixed and not self._properties_mode())
             self.angle.setVisible(self.chosen() == "Angle")
             self.angle_label.setVisible(self.chosen() == "Angle")
-
+            # SolidWorks: Add dimensions is there for Horizontal, Vertical and Angle
             if fixed and _fw_tool() is not None and not self.dimensions.isEnabled():
                 self.dimensions.setEnabled(True)
                 self.dimensions.blockSignals(True)
@@ -544,9 +544,9 @@ TRIM_MODES = ("Power trim", "Corner", "Trim away inside", "Trim away outside", "
 
 
 def _trim_mode_icon(index, widget):
-    ""
-
-
+    """trimicons-1121: SW shows each Trim option as a framed picture with its name beside it (Beginners 1
+    video). Our own drawings: the kept pieces in the ink colour, the trimmed-away piece dashed red,
+    bounding entities blue. Checked, the frame is pressed in the accent colour."""
     pal = widget.palette()
     ink = pal.color(QtGui.QPalette.WindowText)
     dark = pal.color(QtGui.QPalette.Window).lightness() < 128
@@ -673,7 +673,7 @@ class TrimPage(_ToolOptionsPage):
             b = QtWidgets.QRadioButton(name, g.body)
             b.setObjectName("SWTrim" + name.replace(" ", ""))
             b.setChecked(name == chosen)
-
+            # trimicons-1121: the framed picture stands for the round indicator (SW)
             off, on = _trim_mode_icon(i, g.body)
             b.setIcon(on if b.isChecked() else off)
             b.toggled.connect(lambda checked, b=b, off=off, on=on: b.setIcon(on if checked else off))
@@ -692,7 +692,7 @@ class TrimPage(_ToolOptionsPage):
         self.bounds.setToolTip("The two entities to trim inside or outside of")
         g.content.addWidget(self.bounds_label)
         g.content.addWidget(self.bounds)
-
+        # trimwrap-1121: the long option texts wrap in the pane as SW's do; the page was 11 px wider than the
         # pane and its fold arrows were cut off at the right
         self.keep = _wrap_check(g, "Keep trimmed entities as construction geometry", "SWTrimKeepConstruction")
         self.keep.setChecked(p.GetBool("TrimKeepConstruction", False))
@@ -1001,14 +1001,14 @@ class MirrorPage(sketchtoolpm.ToolPage):
         self.observer = sketchtoolpm.PickObserver(self)
         Gui.Selection.addObserver(self.observer)
         from . import convertentities as _CE
-        self.model_picker = _CE._Picker(self)
+        self.model_picker = _CE._Picker(self)       # SolidWorks: a linear model edge as Mirror about
         self.model_picker.install()
         # on the application, so it sees a press on the view before other application-level
         # filters of the sketch (those took the click on a model edge first)
         self._app_picker = _ViewOnly(self.model_picker, self._region_view)
         QtWidgets.QApplication.instance().installEventFilter(self._app_picker)
         picks = list(relationspm.picked_subs(self.sketch))
-
+        # fix276: entities and a centerline picked before the tool: SolidWorks takes the (last)
         # centerline as Mirror about and mirrors the rest at once (Beginners-1 follow-along V7)
         # fix290: only when exactly one centerline is among the picks; with more (Ctrl+A over an offset's
         # construction caps, Triple Clamp TC16) the line is not known, so Mirror about waits for a click
@@ -1030,7 +1030,7 @@ class MirrorPage(sketchtoolpm.ToolPage):
             self.target = "about"
             self.picked(line, clear=False)
         if self.entities and self.axis is None:
-
+            # SolidWorks: entities picked before the tool fill Entities to mirror, and Mirror about
             # is the active box, waiting for the line
             self.target = "about"
             self._show_target()
@@ -1061,8 +1061,8 @@ class MirrorPage(sketchtoolpm.ToolPage):
         return False
 
     def _region_click(self, event):
-        ""
-
+        """SolidWorks: with Entities to mirror active, a click inside a closed shape (on no entity)
+        picks the whole loop around it."""
         t = event.type()
         if t == QtCore.QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
             self._press_at = event.position()
@@ -1109,12 +1109,17 @@ class MirrorPage(sketchtoolpm.ToolPage):
                 Gui.Selection.clearSelection()
             except Exception as _fw_err:
                 _fw_log("nativepms.py:873", _fw_err)
-        if item is None or item.pos != relationspm.NONE:
+        if item is None:
             return
+        if item.pos != relationspm.NONE:
+            # mirrorown-050: a sketch point is an entity to mirror (SolidWorks), picked as its vertex
+            if not (mirror_own_kept() and self.target == "entities" and item.geo >= 0
+                    and dimtools._kind(self.sketch.Geometry[item.geo]) == "point"):
+                return          # from here on only item.geo is used
         names = relationspm._entity_names(self.sketch.Geometry)
         axis = item.geo in (dimtools.H_AXIS, dimtools.V_AXIS)
         line = axis or (item.geo >= 0 and dimtools._kind(self.sketch.Geometry[item.geo]) == "line")
-
+        # fix272: SolidWorks keeps Entities to mirror active: a centerline clicked there is mirrored
         # too (Triple Clamp video 2:01); the mirror line goes in once Mirror about is the active box
         if self.target == "about" or (axis and item.geo not in self.entities):
             if not line:
@@ -1142,6 +1147,16 @@ class MirrorPage(sketchtoolpm.ToolPage):
         self.begin()
         try:
             from . import dimcommands
+            own = on_mirror_line(self.sketch, geos, self.axis) if mirror_own_kept() else []
+            if own:
+                # SolidWorks: a point or line lying on the mirror line is its own mirror image; it is not
+                # doubled (nor removed with Copy cleared): it stays one, held on the line
+                geos = [g for g in geos if g not in own]
+                hold_on_line(self.sketch, own, self.axis)
+            if not geos:
+                sketchtoolpm._refresh(self.sketch)
+                self.show_note("")
+                return
             keep = [] if self.copy.isChecked() else _own_relations(self.sketch, geos, self.axis)
             copies = dimcommands.mirror_entities(self.sketch, geos, self.axis)
             if not self.copy.isChecked():
@@ -1204,9 +1219,35 @@ class MirrorPage(sketchtoolpm.ToolPage):
         self._region_view = None
 
 
+# mirrorown-050: sketch points can be mirrored, and points and lines ON the mirror line are not doubled
+# (Sketcher/General FwMirrorOnLineKept, off)
+def mirror_own_kept():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool("FwMirrorOnLineKept", False)
+    except Exception:
+        return False
+
+
+def on_mirror_line(sketch, geos, axis):
+    """The points and lines among geos that lie on the mirror line (each its own mirror image)."""
+    from . import dimcommands
+    a, b = dimcommands._axis_ends(sketch, axis)
+    return [g for g in geos if g >= 0 and dimcommands._on_axis(sketch, g, a, b)]
+
+
+def hold_on_line(sketch, geos, axis):
+    """SolidWorks' Symmetric of an entity with itself: its points stay on the mirror line (only where that
+    takes away freedom; a point already held there is left alone)."""
+    C = dimtools._constraint
+    for g in geos:
+        positions = (1,) if dimtools._kind(sketch.Geometry[g]) == "point" else (1, 2)
+        for pos in positions:
+            dimtools.attempt(sketch, C("PointOnObject", g, pos, axis))
+
+
 # fix261: Copy cleared moves the entities across (the originals go). FreeCAD's mirror copies only
 # the Coincident relations among them, so the moved lines lost their Horizontal, Vertical, Equal,
-
+# Parallel ... and their dimensions to each other (Video walk F15c). SolidWorks keeps them.
 _CARRY = ("Horizontal", "Vertical", "Parallel", "Perpendicular", "Equal", "Tangent", "Distance",
           "Radius", "Diameter")
 
@@ -1287,7 +1328,7 @@ class MirrorCommand:
 
 
 class CenterlineCommand:
-    ""
+    """SolidWorks' Centerline: the Line tool with For construction ticked on its page."""
 
     def GetResources(self):
         return {"Pixmap": "Sketcher_CreateLine", "MenuText": "Centerline",
@@ -1313,7 +1354,7 @@ class CenterlineCommand:
 
 
 # --------------------------------------------------------------------------- Circle, Arc, Rectangle
-
+# SolidWorks' type buttons at the top of each page: (name, FreeCAD command, FreeCAD construction
 # method in the tool's own list or None, icon family, FreeCAD pixmap)
 SHAPES = {
     "Circle": (("Circle", "Sketcher_CreateCircle", None, "SKETCH_CIRCLE", "Sketcher_CreateCircle"),
@@ -1367,9 +1408,9 @@ def _tool_method_box():
 
 
 class ShapePage(_ToolOptionsPage):
-    ""
-
-
+    """Circle, Arc, Rectangle and Slot: SolidWorks' type buttons, For construction, for rectangles
+    Add construction lines (From Corners or From Midpoints), for slots Add dimensions (Center to
+    Center or Overall Length) and the slot's construction centerline."""
 
     KIND = "Circle"
 
@@ -1380,7 +1421,7 @@ class ShapePage(_ToolOptionsPage):
         self.count = len(self.sketch.Geometry)
         self.kind_type = _shape_next or self._type_of_tool(p)
         _shape_next = None
-        pass
+        pass  # pkg434 Circle/Arc/Rectangle/Slot (native): SolidWorks 2024 opens this PM without a Message group (installed reads 11-24/11-25); the status bar guides
         g = self.group("%s Type" % self.KIND)
         try:
             from . import icons
@@ -1509,7 +1550,7 @@ class ShapePage(_ToolOptionsPage):
             p.SetString("SlotLength", self.length_kind.checkedButton().text())
 
     def _show_line_kinds(self, *args):
-        ""
+        """SolidWorks lists From Corners / From Midpoints only once Add construction lines is ticked."""
         if self.lines is not None:
             for b in self.line_kind.buttons():
                 b.setVisible(self.lines.isChecked())
@@ -1586,8 +1627,8 @@ class ShapePage(_ToolOptionsPage):
 
 
     def _slot(self, sketch, new):
-        ""
-
+        """SolidWorks' slot: a construction centerline on a straight slot, then with Add dimensions
+        the length (centre to centre, or overall along that line) and the width."""
         import Part
         C = dimtools._constraint
         geos = sketch.Geometry
@@ -1630,7 +1671,7 @@ class ShapePage(_ToolOptionsPage):
 
 
 class CirclePage(ShapePage):
-    OK_ONLY = True
+    OK_ONLY = True      # SolidWorks 2024: only the green check
     TITLE = "Circle"
     ICON = "SKETCH_CIRCLE"
     PIXMAP = "Sketcher_CreateCircle"
@@ -1638,7 +1679,7 @@ class CirclePage(ShapePage):
 
 
 class ArcPage(ShapePage):
-    OK_ONLY = True
+    OK_ONLY = True      # SolidWorks 2024: only the green check
     TITLE = "Arc"
     ICON = "SKETCH_CPRPT_ARC"
     PIXMAP = "Sketcher_CreateArc"
@@ -1646,7 +1687,7 @@ class ArcPage(ShapePage):
 
 
 class RectanglePage(ShapePage):
-    OK_ONLY = True
+    OK_ONLY = True      # SolidWorks 2024: only the green check
     TITLE = "Rectangle"
     ICON = "SKETCH_CORNER_RECT"
     PIXMAP = "Sketcher_CreateRectangle"
@@ -1654,7 +1695,7 @@ class RectanglePage(ShapePage):
 
 
 class SlotPage(ShapePage):
-    OK_ONLY = True
+    OK_ONLY = True      # SolidWorks 2024: only the green check
     TITLE = "Slot"
     ICON = "SKETCH_STRAIGHT_SLOT"
     PIXMAP = "Sketcher_CreateSlot"
@@ -1665,20 +1706,21 @@ POLYGON_TOOLS = ("Sketcher_CreateRegularPolygon", "Sketcher_CreateTriangle", "Sk
                  "Sketcher_CreatePentagon", "Sketcher_CreateHexagon", "Sketcher_CreateHeptagon",
                  "Sketcher_CreateOctagon")
 POLYGON_PARAM = "PolygonInscribedCircle"      # relations package 31; true = Inscribed circle
+POLYGON_EDIT_PLACED = "FwPolygonEditPlaced"   # Sketcher/General, off by default
 
 
 class PolygonPage(_ToolOptionsPage):
-    ""
-
-
-    OK_ONLY = True
+    """SolidWorks' Polygon PropertyManager while the tool runs: Inscribed circle (corners on the
+    construction circle) or Circumscribed circle (sides touch it). The polygon tool reads the
+    choice live; a Sketcher without package 31 always draws inscribed, so the choice is greyed."""
+    OK_ONLY = True      # SolidWorks 2024: only the green check
 
     TITLE = "Polygon"
     ICON = "SKETCH_POLYGON"
     PIXMAP = "Sketcher_CreateRegularPolygon"
 
     def build(self):
-        pass
+        pass  # pkg434 Polygon (native): SolidWorks 2024 opens this PM without a Message group (installed reads 11-24/11-25); the status bar guides
         g = self.group("Parameters")
         self.inscribed = QtWidgets.QRadioButton("Inscribed circle", g.body)
         self.inscribed.setObjectName("SWPolygonInscribed")
@@ -1701,7 +1743,7 @@ class PolygonPage(_ToolOptionsPage):
 
 
 def _fw_tool():
-    ""
+    """FreeWorks' own running sketch tool (fwsketch), else None."""
     try:
         from .fwsketch import toolbase
         return toolbase.active()
@@ -1711,9 +1753,9 @@ def _fw_tool():
 
 
 class _FwToolPage:
-    ""
-
-
+    """For a page of a FreeWorks tool: OK and the cross end only the tool the page came with.
+    Another tool started from the page (Arc Type) closes this page as its own opens, and Esc
+    sent then would end the new tool."""
 
     def _own_tool(self):
         if not hasattr(self, "_tool"):
@@ -1740,15 +1782,16 @@ class _FwToolPage:
 
 
 class FwPolygonPage(_FwToolPage, PolygonPage):
-    ""
-
-
+    """SolidWorks' Polygon PropertyManager for FreeWorks' own polygon tool (stock FreeCAD): the
+    number of sides, Inscribed or Circumscribed circle, For construction and New Polygon, all
+    read by the running tool at once (U and J change the sides as well)."""
 
     def build(self):
-        self._own_tool()
+        self._own_tool()  # pkg434 Polygon: SolidWorks 2024 opens this PM without a Message group (installed reads 11-24/11-25); the status bar guides
         g = self.group("Options")
         self.construction = QtWidgets.QCheckBox("For construction", g.body)
         self.construction.setObjectName("SWPolygonForConstruction")
+        self._options_group = g
         self.construction.setChecked(_params().GetBool("PolygonForConstruction", False))
         g.content.addWidget(self.construction)
         g = self.group("Parameters")
@@ -1770,7 +1813,7 @@ class FwPolygonPage(_FwToolPage, PolygonPage):
         (self.inscribed if on else self.circumscribed).setChecked(True)
         g.content.addWidget(self.inscribed)
         g.content.addWidget(self.circumscribed)
-
+        # SolidWorks' Parameters: centre X/Y, the circle's diameter and the angle, live while placing
         self.fields = {}
         for key, label in (("cx", "Center X"), ("cy", "Center Y"), ("diameter", "Diameter"), ("angle", "Angle")):
             row = QtWidgets.QHBoxLayout()
@@ -1790,6 +1833,11 @@ class FwPolygonPage(_FwToolPage, PolygonPage):
         self.sides.valueChanged.connect(self._to_tool)
         self.construction.toggled.connect(self._to_tool)
         self.new_polygon.clicked.connect(self._new)
+        self._closed_polygon = None      # FwPolygonEditPlaced: the placed polygon New Polygon let go of
+        self.sides.valueChanged.connect(self._edit_placed)
+        self.inscribed.toggled.connect(self._edit_placed)
+        from . import currententity     # ShapeRelations (off by default): the polygon just drawn
+        currententity.attach_shape(self, getattr(self, "_options_group", None))
         self._to_tool()
 
     def _remember(self, *args):
@@ -1809,6 +1857,9 @@ class FwPolygonPage(_FwToolPage, PolygonPage):
             _fw_log("nativepms.py:1482", _fw_err)
 
     def tick(self):
+        from . import currententity
+        if alive(self.sides):
+            currententity.shape_tick(self, ("LineSegment",))
         # U / J in the 3D view change the tool's sides: show them
         tool = _fw_tool()
         n = getattr(tool, "sides", None)
@@ -1823,7 +1874,7 @@ class FwPolygonPage(_FwToolPage, PolygonPage):
         if paramedit.editing(self.fields):
             return
         if centre is None:
-
+            # SolidWorks keeps the last polygon's values until the next is started
             placed = paramedit.placed_values(self, "polygon")
             for key, v in placed.items():
                 text = "%.2f°" % v if key == "angle" else "%.2f" % v
@@ -1844,11 +1895,67 @@ class FwPolygonPage(_FwToolPage, PolygonPage):
                 self.fields[key].setText(text)
 
     def _new(self):
-        ""
+        """SolidWorks' New Polygon: the next click starts another polygon (the one placed stays)."""
         tool = _fw_tool()
         if tool is not None and hasattr(tool, "reset"):
+            self._closed_polygon = self._placed_polygon(tool)
             tool.reset()
             self._to_tool()
+
+    def _placed_polygon(self, tool):
+        """(circle, sides, mode) of the tool's last placed polygon still in the sketch, else None."""
+        try:
+            from . import paramedit, polygonpm
+            sketch = tool.sketch
+            ids = paramedit.last_group(tool, sketch)
+            lines = [g for g in ids if type(sketch.Geometry[g]).__name__ == "LineSegment"]
+            found = polygonpm.find_polygon(sketch, lines[0]) if lines else None
+            if found is None or sorted(found[1]) != sorted(lines):
+                return None
+            return found
+        except Exception as _fw_err:
+            _fw_log("nativepms.py:polyplaced", _fw_err)
+            return None
+
+    def _edit_placed(self, *args):
+        """Option FwPolygonEditPlaced (off by default): as in SolidWorks, until New Polygon (or the
+        next polygon's first click) Sides and Inscribed/Circumscribed redraw the polygon just placed."""
+        if not App.ParamGet(NUMERIC).GetBool(POLYGON_EDIT_PLACED, False):
+            return
+        tool = _fw_tool()
+        if tool is None or not hasattr(tool, "sides") or getattr(tool, "centre", None) is not None:
+            return
+        found = self._placed_polygon(tool)
+        if found is None:
+            return
+        circle, sides, mode = found
+        closed = self._closed_polygon
+        if closed is not None and closed[0] == circle and sorted(closed[1]) == sorted(sides):
+            return
+        n = self.sides.value()
+        new_mode = "inscribed" if self.inscribed.isChecked() else "circumscribed"
+        if n == len(sides) and new_mode == mode:
+            return
+        from . import polygonpm
+        sketch = tool.sketch
+        doc = sketch.Document
+        doc.openTransaction("Edit polygon")
+        try:
+            angle = polygonpm.describe(sketch, circle, sides)["angle"]
+            construction = all(sketch.getConstruction(g) for g in sides)
+            circle, new = polygonpm.rebuild(sketch, circle, sides, n, new_mode, angle, construction)
+            doc.commitTransaction()
+        except Exception as error:
+            doc.abortTransaction()
+            App.Console.PrintWarning("FreeCAD: the polygon was not redrawn (%s)\n" % error)
+            return
+        doc.recompute()
+        try:
+            tool.placements[-1] = list(new) + [circle]
+            tool.snapper.sketch_changed()
+        except Exception as _fw_err:
+            _fw_log("nativepms.py:polyedit", _fw_err)
+        sketchtoolpm._refresh(sketch)
 
 
 FW_ARCS = (("Centerpoint Arc", "FreeWorks_CenterArc", "SKETCH_CPRPT_ARC", "Sketcher_CreateArc"),
@@ -1857,10 +1964,10 @@ FW_ARCS = (("Centerpoint Arc", "FreeWorks_CenterArc", "SKETCH_CPRPT_ARC", "Sketc
 
 
 class FwArcPage(_FwToolPage, _ToolOptionsPage):
-    ""
-
-
-    OK_ONLY = True
+    """SolidWorks' Arc PropertyManager for FreeWorks' own arc tools (stock FreeCAD): Arc Type
+    (switches the tool), For construction, and the Parameters of the arc being placed (centre,
+    radius, angle), filled in live as the pointer moves."""
+    OK_ONLY = True      # SolidWorks 2024: only the green check
 
     TITLE = "Arc"
     ICON = "SKETCH_CPRPT_ARC"
@@ -1869,7 +1976,7 @@ class FwArcPage(_FwToolPage, _ToolOptionsPage):
 
     def build(self):
         self._own_tool()
-        pass
+        pass  # pkg434 Arc: SolidWorks 2024 opens this PM without a Message group (installed reads 11-24/11-25); the status bar guides
         g = self.group("Arc Type")
         try:
             from . import icons
@@ -1894,7 +2001,7 @@ class FwArcPage(_FwToolPage, _ToolOptionsPage):
         g.content.addWidget(self.construction)
         g = self.group("Parameters")
         self.fields = {}
-
+        # SolidWorks' Arc Parameters: centre, start, end, radius and angle
         for key, label in (("cx", "Center X"), ("cy", "Center Y"), ("sx", "Start X"), ("sy", "Start Y"),
                            ("ex", "End X"), ("ey", "End Y"), ("radius", "Radius"), ("angle", "Angle")):
             row = QtWidgets.QHBoxLayout()
@@ -1907,7 +2014,7 @@ class FwArcPage(_FwToolPage, _ToolOptionsPage):
             self.fields[key] = f
         from . import paramedit      # fix57: typed values change the last arc placed
         paramedit.wire(self, self.fields, "arc")
-
+        # SolidWorks: the arc just placed shows its Existing Relations and Add Relations
         from . import currententity
         self.current = currententity.CurrentEntity(self, options, parameters=False)
         self.tick()
@@ -1952,7 +2059,7 @@ class FwArcPage(_FwToolPage, _ToolOptionsPage):
             from . import currententity
             cur.follow(currententity.last_placed(self, ("ArcOfCircle",)))
         if not centre:
-
+            # between arcs SolidWorks shows the last one placed
             values = paramedit.placed_values(self, "arc") or values
         if centre and radius and (start is not None or arc):
             a0 = start if start is not None else arc[0]
@@ -1962,7 +2069,7 @@ class FwArcPage(_FwToolPage, _ToolOptionsPage):
                 values.update(ex=centre[0] + radius * math.cos(a1), ey=centre[1] + radius * math.sin(a1))
         for key in self.fields:
             v = values.get(key)
-
+            # SolidWorks shows the boxes at zero until the arc is placed
             text = ("%.2f°" % math.degrees(v or 0.0)) if key == "angle" else "%.2f" % (v or 0.0)
             if self.fields[key].text() != text:
                 self.fields[key].setText(text)
@@ -1988,11 +2095,11 @@ _CENTERED = ("Center Rectangle", "3 Point Center Rectangle")
 
 
 class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
-    ""
-
-
-
-    OK_ONLY = True
+    """SolidWorks' Rectangle PropertyManager for FreeWorks' own rectangle tools (stock FreeCAD):
+    Rectangle Type (switches the tool), For construction, Add construction lines (From Corners
+    or From Midpoints), all read by the running tool at once, and the Parameters of the
+    rectangle being placed (its four corners, and the centre of a centre rectangle)."""
+    OK_ONLY = True      # SolidWorks 2024: only the green check
 
     TITLE = "Rectangle"
     ICON = "SKETCH_CORNER_RECT"
@@ -2013,7 +2120,7 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
         self._own_tool()
         self.kind = self._kind()
         p = _params()
-        pass
+        pass  # pkg434 Rectangle: SolidWorks 2024 opens this PM without a Message group (installed reads 11-24/11-25); the status bar guides
         g = self.group("Rectangle Type")
         try:
             from . import icons
@@ -2029,15 +2136,16 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
             i = family(entry[3])
             return i if not i.isNull() else Gui.getIcon(entry[4])
         self.type_buttons = self.toggles(g, [k for k, _c in FW_RECTANGLES], icon, lambda k: k == self.kind,
-                                         rows=(2, 3), big=True)
+                                         rows=(2, 3), big=True)     # SolidWorks: large buttons, 2 then 3
         for name, b in self.type_buttons.items():
             b.clicked.connect(lambda checked=False, n=name: self._switch(n))
             command = next(c for k, c in FW_RECTANGLES if k == name)
             if Gui.Command.get(command) is None:
                 b.setEnabled(False)
                 b.setToolTip("%s: %s" % (name, NOT_YET))
-        tg = g
+        tg = g                  # SolidWorks: Add construction lines sits under the type buttons
         g = self.group("Options")
+        self._options_group = g
         tool = _fw_tool()
         self.construction = QtWidgets.QCheckBox("For construction", g.body)
         self.construction.setObjectName("SWShapeForConstruction")
@@ -2085,11 +2193,13 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
         self.line_kind.buttonClicked.connect(self._lines_picked)
         self.lines.toggled.connect(self._show_line_kinds)
         self._show_line_kinds()
+        from . import currententity     # ShapeRelations (off by default): the rectangle just drawn
+        currententity.attach_shape(self, getattr(self, "_options_group", None))
         self._to_tool()
         self.tick()
 
     def _show_line_kinds(self, *args):
-        ""
+        """SolidWorks lists From Corners / From Midpoints only once Add construction lines is ticked."""
         for b in self.line_kind.buttons():
             b.setVisible(self.lines.isChecked())
 
@@ -2135,6 +2245,9 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
             _fw_log("nativepms.py:1785", _fw_err)
 
     def tick(self):
+        from . import currententity
+        if alive(self.construction):
+            currententity.shape_tick(self, ("LineSegment",))
         tool = _fw_tool()
         if tool is None or not alive(self.construction):
             return
@@ -2151,11 +2264,11 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
         if paramedit.editing(self.fields):
             return
         if not corners:
-
+            # between rectangles SolidWorks shows the last one placed
             values.update(paramedit.placed_values(self, "rect"))
         for key, v in values.items():
             f = self.fields[key][0]
-
+            # SolidWorks shows the boxes at zero until the point is placed (tester E12-01)
             text = "%.2f" % (0.0 if v is None else v)
             if f.text() != text:
                 f.setText(text)
@@ -2167,10 +2280,10 @@ class FwCenterRectanglePage(FwRectanglePage):
 
 
 class FwSplinePage(_FwToolPage, _ToolOptionsPage):
-    ""
-
-
-    OK_ONLY = True
+    """SolidWorks' Spline PropertyManager for FreeWorks' spline tool (stock FreeCAD): For
+    construction and the spline's Options and Parameters (splinepm.SplineFields). While points
+    are placed, Parameters follows the newest one; once a spline is made it edits that spline."""
+    OK_ONLY = True      # SolidWorks 2024: only the green check
 
     TITLE = "Spline"
     ICON = "SKETCH_SPLINE"
@@ -2238,9 +2351,9 @@ class FwSplinePage(_FwToolPage, _ToolOptionsPage):
 
 
 class FwStyleSplinePage(FwSplinePage):
-    ""
-
-
+    """SolidWorks' Style Spline PropertyManager (spline-land03's style spline tool): For
+    construction, Show Curvature, and the control vertices of the spline made, by number, X and
+    Y. A style spline has no spline points and no tangent handles, so those rows are not shown."""
 
     TITLE = "Style Spline"
     STYLE = True
@@ -2248,7 +2361,7 @@ class FwStyleSplinePage(FwSplinePage):
 
     def build(self):
         super().build()
-
+        # SolidWorks' Spline Type: Bezier (one span, 8 vertices at most) or a B-spline of
         # degree 3, 5 or 7 (any number of vertices); the next style spline is made so
         from .fwsketch import stylespline as SS
         g = self.group("Spline Type")
@@ -2268,10 +2381,10 @@ class FwStyleSplinePage(FwSplinePage):
 
 # --------------------------------------------------------------------------- Parabola
 class ParabolaPage(_ToolOptionsPage):
-    ""
-
-
-    OK_ONLY = True
+    """SolidWorks' Parabola PropertyManager over FreeCAD's parabola tool (focus, apex, then the
+    two ends, SolidWorks' order): Options > For construction (each new parabola gets it) and
+    Parameters: the start, end, focus and vertex of the parabola just made."""
+    OK_ONLY = True      # SolidWorks 2024: only the green check
 
     TITLE = "Parabola"
     ICON = "SKETCH_PARABOLA"
@@ -2299,7 +2412,7 @@ class ParabolaPage(_ToolOptionsPage):
                 form.addRow("%s %s:" % (label, axis), v)
         g.content.addLayout(form)
         self.params_group = g
-        g.setVisible(False)
+        g.setVisible(False)     # SolidWorks shows Parameters once there is a parabola to show
         self.last = None
 
     def tick(self):
@@ -2471,7 +2584,7 @@ class _Watcher(QtCore.QObject):
                 return
             running = _fw_tool()
             if isinstance(page, _FwToolPage) and running is not None and getattr(page, "_tool", running) is running:
-
+                # the same tool goes on (Centerline picked mid-chain keeps the Line chain, as SolidWorks):
                 # swapping its PM must not end it
                 page._tool = None
             sketchtoolpm.open_page(_page_for(name)(sketch, name))
@@ -2482,7 +2595,7 @@ class _Watcher(QtCore.QObject):
 # A part feature (Loft, Sweep, Pad...) started through Gui.runCommand passes here too. None of the
 # sketch-tool logic above applies to it, so it goes straight to FreeCAD's command, with the active
 # body set from the picks when there is none (FreeCAD asks or fails otherwise), and a line in
-
+# FreeWorks-commands.log before and after, written and flushed at once so the last line survives a
 # crash inside FreeCAD's command.
 FEATURE_COMMANDS = ("PartDesign_",)
 _LOG = [None]
@@ -2522,8 +2635,8 @@ def _state():
 
 
 def _active_body_from_picks():
-    ""
-
+    """No active body: the body of the first pick becomes it, as SolidWorks has no active-body
+    step. Only when the pick's body is in the active document."""
     try:
         gdoc = Gui.ActiveDocument
         if gdoc is None or App.ActiveDocument is None or gdoc.Document is not App.ActiveDocument:
@@ -2548,7 +2661,7 @@ def _active_body_from_picks():
 
 def _run_feature_command(original, name, args, kw):
     if _page_open_elsewhere():
-
+        # pkg108: SolidWorks greys the feature tools while a PropertyManager is open; FreeCAD
         # tried to open the second page over the first and hung on the PC (pmhd2: Loft over
         # the Hole page). The open page keeps the keyboard; the status bar says why.
         _breadcrumb("refused %s: a page is open %s" % (name, _state()))
@@ -2584,8 +2697,94 @@ def _page_open_elsewhere():
 _watcher = None
 
 
+class _PanelGoneGuard(QtCore.QObject):
+    """crash hunt 12-10: a command that closes the sketch's task panel while FreeCAD's own sketch tool is drawing
+    (seen: Delete Body / Delete-Keep Body run mid-rectangle, or the panel closed from code) deletes the tool's
+    widget, and the next pointer move or click in the view crashed FreeCAD (segfault in
+    SketcherToolDefaultWidget). Before such an event goes on, the running tool now ends the way Esc ends it (the
+    sketch stays open) and that one event is dropped. Engages only when no task panel is open, or when the tool
+    widget this tool had is gone."""
+
+    TYPES = (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease,
+             QtCore.QEvent.MouseButtonDblClick, QtCore.QEvent.Wheel)
+
+    def __init__(self):
+        super().__init__()
+        self.widget = None          # the running tool's widget, once seen
+        self.looked = None          # cursor key already searched without finding a widget
+        self.timer = QtCore.QTimer(self)
+        self.timer.setInterval(120)  # a tool's widget is noted soon after it starts, even with no pointer move
+        self.timer.timeout.connect(self._note)
+        self.timer.start()
+
+    def _note(self):
+        try:
+            if self.widget is not None or Gui.ActiveDocument is None or Gui.ActiveDocument.getInEdit() is None:
+                return
+            if _tool_running():
+                self._widget_gone()
+        except Exception as _fw_err:
+            _fw_log("nativepms.py: panel gone note", _fw_err)
+
+    def _widget_gone(self):
+        import shiboken6
+        w = self.widget
+        if w is not None and shiboken6.isValid(w):
+            return False
+        key = _cursor_key()
+        if w is None and key == self.looked:
+            return False
+        for c in Gui.getMainWindow().findChildren(QtWidgets.QWidget):
+            try:
+                if "SketcherToolDefaultWidget" in c.objectName():
+                    self.widget = c
+                    self.looked = None
+                    return False
+            except Exception:
+                pass
+        self.looked = key
+        gone = w is not None
+        self.widget = None
+        return gone
+
+    def eventFilter(self, obj, event):
+        try:
+            if event.type() not in self.TYPES:
+                return False
+            gdoc = Gui.ActiveDocument
+            vp = gdoc.getInEdit() if gdoc is not None else None
+            sk = getattr(vp, "Object", None)
+            if sk is None or not _tool_running() or not sk.isDerivedFrom("Sketcher::SketchObject"):
+                self.widget = None
+                self.looked = None
+                return False
+            if Gui.Control.activeDialog() and not self._widget_gone():
+                return False
+            self.widget = None
+            self.looked = None
+            _end_tool()
+            return True
+        except Exception as _fw_err:
+            _fw_log("nativepms.py: panel gone guard", _fw_err)
+            return False
+
+
+_panel_guard = [None]
+
+
+def _install_panel_guard():
+    if _panel_guard[0] is None:
+        try:
+            guard = _PanelGoneGuard()
+            QtWidgets.QApplication.instance().installEventFilter(guard)
+            _panel_guard[0] = guard
+        except Exception as _fw_err:
+            _fw_log("nativepms.py: panel gone guard install", _fw_err)
+
+
 def install():
     global _watcher
+    _install_panel_guard()
     try:
         for name, command in ((MIRROR, MirrorCommand), (CENTERLINE, CenterlineCommand)):
             if name not in Gui.listCommands():

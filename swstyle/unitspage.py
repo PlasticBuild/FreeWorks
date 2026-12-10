@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-""
+"""SolidWorks' Document Properties > Units page: the unit system (MKS, CGS, MMGS, IPS, Custom) and
+the units table (Basic Units, Mass/Section Properties, Motion Units).
 
-
-
-
-
-
-
-
-
+FreeCAD keeps the unit system per document (Document.UnitSystem, a unit schema), so each SolidWorks
+system is the schema that is it. Custom picks the length unit in the table, which picks the schema
+with that length unit; picking another length unit picks Custom, as SolidWorks does. The length decimals are
+FreeCAD's Decimals preference, applied at once (apply_decimals). The other rows show the units the system gives:
+FreeCAD has no separate setting for them. length_unit(doc) is the document's length unit for the look's own
+number texts (feature dimensions, Grid/Snap, drawings).
+"""
 
 _FW_SEEN = set()
 
@@ -32,7 +32,7 @@ from .sketchoptions import Setting
 
 UNITS = "User parameter:BaseApp/Preferences/Units"
 
-
+# SolidWorks' unit system -> FreeCAD schema index (chrome.schemas order: Internal, MKS, Imperial,
 # ImperialDecimal, Centimeter, ImperialBuilding, MmMin, ImperialCivil, FEM, MeterDecimal)
 SYSTEMS = [("MKS (meter, kilogram, second)", "MKS", 1),
            ("CGS (centimeter, gram, second)", "CGS", 4),
@@ -52,14 +52,14 @@ SYSTEM_ROWS = {"MKS": ("kilograms", "meters^3", "newton", "watt", "joule"),
 SCHEMA_UNIT = {0: ("mm", 1.0), 1: ("m", 1000.0), 2: ("in", 25.4), 3: ("in", 25.4), 4: ("cm", 10.0),
                5: ("in", 25.4), 6: ("mm", 1.0), 7: ("ft", 304.8), 8: ("mm", 1.0), 9: ("m", 1000.0)}
 DECIMALS = [".1", ".12", ".123", ".1234", ".12345", ".123456", ".1234567", ".12345678"]
-ANGLE_DECIMALS = ["None", ".1", ".12", ".123", ".1234", ".12345"]
-DUAL_DECIMALS = ["None"] + DECIMALS
-
+ANGLE_DECIMALS = ["None", ".1", ".12", ".123", ".1234", ".12345"]        # SolidWorks' Angle row: none to five
+DUAL_DECIMALS = ["None"] + DECIMALS     # SolidWorks' Dual Dimension Length: None shows fractions (Fractions column)
+# SolidWorks' Fractions column: the denominator (FreeCAD's feet & inches unit system takes 2 to 128)
 FRACTIONS = ["2", "4", "8", "16", "32", "64", "128"]
-
+# SolidWorks' More column (...): the length row's options, kept per document
 MORE_ROUND = "Round to nearest fraction"
 MORE_FEET = "Convert from 2\" to 1'-2\""
-
+# the rows SolidWorks keeps per document besides the unit system: kept in the part's file (Document Properties)
 PAGE = "Units"
 LENGTH_NAMES = ["millimeters", "centimeters", "meters", "inches", "feet"]
 LENGTH_SIZES = {"millimeters": ("mm", 1.0), "centimeters": ("cm", 10.0), "meters": ("m", 1000.0),
@@ -81,8 +81,8 @@ def doc_setting(doc, text, default):
 
 
 def set_doc_setting(doc, text, value):
-    ""
-
+    """Kept in the document's file (its Meta, as every Document Properties row). Not made the default for new parts:
+    a new part takes its system's own units (SolidWorks takes them from the part's template)."""
     try:
         from . import optionspages
         key = optionspages.DOC_META + optionspages._store_key(PAGE, text)
@@ -123,19 +123,19 @@ def fractions(doc=None, row="Length"):
 
 
 def more(doc=None, row="Length"):
-    ""
-
+    """The More box's two rows for a length row: (round to nearest fraction, convert inches to feet & inches);
+    both on until set, as in SolidWorks."""
     return (bool(doc_setting(doc, "%s %s" % (row, MORE_ROUND), True)),
             bool(doc_setting(doc, "%s %s" % (row, MORE_FEET), True)))
 
 
 def angle_decimals(doc=None):
-    ""
+    """The Angle row's decimals (.12 as SolidWorks' templates have it: 90.00°)."""
     return int(doc_setting(doc, "Angle decimals", 2))
 
 
 def length_decimals(doc=None):
-    ""
+    """The part's own length decimals (SolidWorks keeps them in each part); FreeCAD's while it has none."""
     doc = doc if doc is not None else App.ActiveDocument
     try:
         own = doc_setting(doc, "Length decimals", "") if doc is not None else ""
@@ -146,14 +146,14 @@ def length_decimals(doc=None):
     return decimals()
 
 
-NEW_PART_DECIMALS = 2
+NEW_PART_DECIMALS = 2       # SolidWorks' part templates: .12 (docdec-fix01)
 _follow = {"doc": None, "busy": False, "base": None}     # base: FreeCAD's own decimals, the user's (fix02)
 
 
 def follow(doc=None):
-    ""
-
-
+    """The active part's length decimals made FreeCAD's (they are one setting for all of FreeCAD): with
+    several parts open, each shows its own, as in SolidWorks. A new part takes the template's .12; a
+    file saved before it kept decimals keeps what is shown."""
     doc = doc if doc is not None else App.ActiveDocument
     if doc is None or _follow["busy"] or getattr(doc, "Restoring", False):
         return
@@ -362,7 +362,7 @@ class _PrefsDecimals(QtCore.QObject):
 
 
 def apply_decimals(n):
-    ""
+    """SolidWorks' Units page Decimals: the length decimals, applied now (not when FreeCAD starts again)."""
     n = max(0, int(n))
     doc = App.ActiveDocument
     if not _follow["busy"]:
@@ -429,7 +429,7 @@ def apply_fractions(den):
 
 
 class MoreBox(QtWidgets.QDialog):
-    ""
+    """SolidWorks' More (...) box of a length row: Round to nearest fraction, Convert from 2" to 1'-2"."""
 
     def __init__(self, row, values, parent=None):
         super().__init__(parent)
@@ -457,7 +457,7 @@ class MoreBox(QtWidgets.QDialog):
 
 
 def system_of(schema):
-    ""
+    """The SolidWorks system a schema is (Custom when it is none of the four)."""
     for _label, short, index in SYSTEMS:
         if index == schema:
             return short
@@ -492,7 +492,7 @@ class UnitsTable(Setting):
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
-
+        # SolidWorks 2024: Basic Units (Length, Dual Dimension Length, Angle), Mass/Section Properties (Length,
         # Mass, Per Unit Volume), Motion Units (Time, Force, Power, Energy)
         rows = [("Basic Units", None), ("Length", "length"), ("Dual Dimension Length", "dual"), ("Angle", "angle"),
                 ("Mass/Section Properties", None), ("Length", "mlength"), ("Mass", 0), ("Per Unit Volume", 1),
@@ -572,7 +572,7 @@ class UnitsTable(Setting):
         return page
 
     def _fraction_cells(self, r, row):
-        ""
+        """SolidWorks' Fractions (the denominator) and More (...) cells of a length row."""
         name = "SWUnitsDual" if row != "Length" else "SWUnitsLength"
         combo = QtWidgets.QComboBox()
         combo.setObjectName(name + "Fractions")
@@ -617,8 +617,8 @@ class UnitsTable(Setting):
         self._rows(short)
 
     def _fraction_shown(self, *_args):
-        ""
-
+        """SolidWorks leaves the Length row's Fractions cell empty unless the length shows fractions (feet & inches
+        here): an empty cell, never a box that changes nothing."""
         on = self.length.currentText() == "feet & inches"
         dual = self.dual_decimals.currentIndex() == 0 and self.dual_unit.currentText() in ("inches", "feet")
         for combo, shown in ((self.length_fractions, on), (self.dual_fractions, dual)):
@@ -626,7 +626,7 @@ class UnitsTable(Setting):
             combo.more_button.setVisible(shown)     # its two rows only change fractions
 
     def _length_picked(self, *_args):
-        ""
+        """SolidWorks: a length unit picked in the table makes the system Custom."""
         if getattr(self, "_setting", False):
             return
         if not self.radios["Custom"].isChecked():
@@ -634,7 +634,7 @@ class UnitsTable(Setting):
         self._rows("Custom")
 
     def _mass_picked(self, *_args):
-        ""
+        """SolidWorks: a Mass/Section Properties unit other than the system's makes the system Custom."""
         if getattr(self, "_setting", False):
             return
         short = next((s for s, r in self.radios.items() if r.isChecked()), "MMGS")
@@ -656,7 +656,7 @@ class UnitsTable(Setting):
         self.cells["angle"].setText("degrees")
         self.cells["time"].setText("second")
         if not getattr(self, "_loading", False) and not self.radios["Custom"].isChecked():
-
+            # a system picks its own Mass/Section Properties units and dual unit, as in SolidWorks
             self._setting = True
             try:
                 ml, mu = SYSTEM_MASS[short]
@@ -693,7 +693,7 @@ class UnitsTable(Setting):
         short = system_of(schema)
         doc = App.ActiveDocument
         if short != "Custom" and (doc_setting(doc, "Mass length", "") or doc_setting(doc, "Mass unit", "")):
-            short = "Custom"
+            short = "Custom"        # Mass/Section Properties set apart from the system: SolidWorks shows Custom
         self.radios[short].setChecked(True)
         if short == "Custom":
             names = [l for l, _s in LENGTHS]

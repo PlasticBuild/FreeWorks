@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Search Commands also finds what only the menu bar has.
 
-
-
-
-
-
-
-
+SolidWorks' Search Commands lists menu commands as well as toolbar ones. FreeWorks' index (shell.CommandSearch) is built from the
+CommandManager catalog and FreeCAD's registered commands, so a menu entry the assembly, motion, costing or SpeedPak modules add
+straight to the menu bar (Mirror Components, Exploded View, New Motion Study, Costing, Smart Fasteners, Dissolve Assembly...) was never
+found. This adds every leaf action of the menu bar that is not already in the index as "menu:<path>": found by its text, greyed when
+disabled, run on Enter by triggering its action, its place shown as "Insert > Mirror Components...". The index is built again
+when the menu bar changes (another document type, another menu set).
+"""
 
 _FW_SEEN = set()
 
@@ -35,7 +35,7 @@ def _text(action):
 
 
 def _fill_ours(menu):
-    ""
+    """The SolidWorks menus make their items as they open: made now so they can be searched."""
     if menu is not None and menu.objectName().startswith("SWMenu_"):
         try:
             menu.aboutToShow.emit()
@@ -132,7 +132,7 @@ def install():
         App.Console.PrintLog("FreeCAD: Search Commands also lists %d menu commands\n" % added)
 
     def _live(self, name):
-        ""
+        """The entry's menu item; found again when its menu made its items anew (a SolidWorks menu does as it opens)."""
         act = getattr(self, "_menu_actions", {}).get(name)
         try:
             if act is not None:

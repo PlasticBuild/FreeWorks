@@ -1,32 +1,34 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' FeatureManager tree layout over FreeCAD's tree.
 
+SolidWorks lists a part as:
 
+    Part1
+      History, Sensors, Annotations
+      Solid Bodies(1), Material <not specified>
+      Front Plane, Top Plane, Right Plane, Origin
+      Boss-Extrude1 (Sketch1 under it), Cut-Extrude1 ...
 
+FreeCAD puts a Body level between the part and its features and keeps the planes inside Origin
+(Ati 2026-10-27). FreeCAD's tree is left as it is and keeps doing all its work (selection, the
+shortcut menu, renaming, its looks and the sketch states other modules give its rows); a view
+with the SolidWorks layout is laid over it and shows its rows through a model that rearranges
+them:
 
+- the active document's row is the part; with one body, the body's rows sit right under it
+- History (the last features, newest first), Sensors and Annotations come first
+- the planes come out of Origin, in SolidWorks' order Front, Top, Right
+- with several bodies each body keeps its row (FreeCAD's bodies are separate parts)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The view hands everything to FreeCAD's tree: a pick selects the same rows there (FreeCAD turns
+that into the selection), FreeCAD's selection comes back the same way, the pointer over a row
+preselects its object as the tree does, a right-click opens FreeCAD's shortcut menu for
+that row, a double click opens the object as the tree does, and a rename is written to the row.
+FreeCAD's tree stays under the view, laid out, so its rows have their places for the menu.
+Mod/FreeWorks FeatureManagerLayout false shows FreeCAD's tree as it is.
+Mod/FreeWorks TreeHideRebuildHelpers (off by default) leaves out the helper objects of an opened
+SLDPRT's rebuilt feature tree (rebuild_helpers).
+"""
 
 _FW_SEEN = set()
 
@@ -56,7 +58,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import paths, sketchstatus, treefolders
+from . import icons, paths, sketchstatus, treefolders
 from .widgets import alive
 
 Qt = QtCore.Qt
@@ -65,7 +67,7 @@ PARAM = "FeatureManagerLayout"
 BODY = "PartDesign::Body"
 ORIGIN = "App::Origin"
 FOLDER_TYPE = "SWStyle::SolidBodies"
-
+# SolidWorks' order of the default planes, by FreeCAD's origin roles
 PLANES = ("XZ_Plane", "XY_Plane", "YZ_Plane")
 HISTORY_SIZE = 10
 SOON = 30            # ms from a change in FreeCAD's tree to the rows here
@@ -113,8 +115,8 @@ def _drawing_doc(doc):
 
 
 def _drawing_annotation(o):
-    ""
-
+    """A drawing's dimension, note, balloon, symbol or hatch: SolidWorks' drawing FeatureManager lists none of
+    them (sheets, sheet formats, views and tables only)."""
     if o is None:
         return False
     try:
@@ -215,7 +217,7 @@ def _empty_row(node):
 
 
 def _is_cut_list(obj):
-    ""
+    """A weldment's or a sheet metal part's Cut list folder: it sits where Solid Bodies is in SolidWorks."""
     return type(getattr(obj, "Proxy", None)).__name__ in ("CutListFolder", "SMCutListFolder")
 
 
@@ -223,8 +225,8 @@ _FOLDER_ICONS = {}
 
 
 def _folder_icon(obj):
-    ""
-
+    """Its own picture for the Cut list, Sheet-Metal and Flat-Pattern folders (SolidWorks gives each one;
+    FreeCAD's tree hands all three the plain folder), else None."""
     if obj is None:
         return None
     if _is_cut_list(obj):
@@ -256,8 +258,8 @@ def _is_com(obj):
 
 
 def _is_lead(obj):
-    ""
-
+    """The rows SolidWorks lists right after Origin, ahead of the features: the Center of Mass point
+    (just below Origin), the Sheet-Metal folder (and its Sheet-Metal1) and the Weldment feature."""
     if obj is None:
         return False
     if _is_com(obj):
@@ -347,7 +349,7 @@ def _is_sensor(obj):
 
 
 def _is_annotation_folder(obj):
-    ""
+    """mbd.py's Annotations group: its 3D annotations show under SolidWorks' Annotations folder."""
     try:
         return obj is not None and obj.TypeId == "App::DocumentObjectGroup" and obj.Label == "Annotations" \
             and not treefolders.is_folder(obj)
@@ -368,8 +370,8 @@ _marked = {}
 
 
 def _failed(obj):
-    ""
-
+    """The feature's last rebuild failed (SolidWorks puts a red X on its icon). The Equations folder
+    too, while an equation is broken (equations.errors, from eqerr-fix01; absent before it lands)."""
     try:
         if obj is not None and _is_equations(obj):
             from . import equations
@@ -383,8 +385,8 @@ def _failed(obj):
 
 
 def _redundant_only(obj):
-    ""
-
+    """A sketch whose only trouble is redundant relations: FreeCAD 1.1 calls it Invalid, SolidWorks warns
+    (yellow triangle), as What's Wrong's Warning row and the Stop and Repair question say (fh256)."""
     try:
         return obj.TypeId == "Sketcher::SketchObject" and bool(obj.RedundantConstraints) and \
             not obj.ConflictingConstraints and not obj.MalformedConstraints
@@ -393,8 +395,8 @@ def _redundant_only(obj):
 
 
 def _any_failed(doc):
-    ""
-
+    """Some feature of the part failed: SolidWorks marks the part's own row too (asked per row
+    while the tree paints: kept until the event loop runs)."""
     if doc is None:
         return False
     from . import tickcache
@@ -412,8 +414,8 @@ def _any_failed_now(doc):
 
 
 def _warned(obj):
-    ""
-
+    """A sketch that solves but has redundant relations, or a sensor that alerts: SolidWorks' yellow
+    warning triangle (on the Sensors folder too, while any sensor in it alerts; Refgeom evaluate pass 11-27)."""
     try:
         if obj is not None and _is_sensor(obj) and getattr(obj, "Alerting", False):
             return True
@@ -435,7 +437,7 @@ def _any_warned(doc):
 
 
 def _suppressed(obj):
-    ""
+    """A suppressed feature (SolidWorks: its row greyed, icon and text)."""
     try:
         return obj is not None and bool(getattr(obj, "Suppressed", False))
     except Exception:
@@ -457,7 +459,7 @@ def _greyed_icon(icon, size=16):
                 c = QtGui.QColor.fromRgba(im.pixel(x, y))
                 if c.alpha():
                     g = int(0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue())
-                    g = (g + 2 * 150) // 3
+                    g = (g + 2 * 150) // 3            # SolidWorks' suppressed icon: washed-out grey
                     im.setPixelColor(x, y, QtGui.QColor(g, g, g, c.alpha()))
         done = QtGui.QIcon(QtGui.QPixmap.fromImage(im))
         _greyed[key] = done
@@ -465,10 +467,10 @@ def _greyed_icon(icon, size=16):
 
 
 def _held_back(obj):
-    ""
-
-
-
+    """Not rebuilt because a feature it is built on failed: SolidWorks greys it. (FreeCAD skips
+    it and leaves its old state, so its state alone does not tell.) A feature that rebuilt past
+    the failed one (rebuildretry.carry_on, as SolidWorks goes on) is not touched any more and
+    is drawn as usual."""
     try:
         if obj is None or "Invalid" in obj.State or not _any_failed(obj.Document):
             return False
@@ -482,8 +484,8 @@ def _held_back(obj):
 
 
 def _mark(node, depth=0):
-    ""
-
+    """'error', 'warning' or None for a row: SolidWorks marks a feature and every row it sits
+    under (the feature a failed sketch belongs to, a folder, a body) with the worst mark below."""
     if node is None or depth > 12:
         return None
     if not node.link:
@@ -519,7 +521,7 @@ def _error_tip(node):
 
 
 def _with_error_mark(icon, size=16, warning=False):
-    ""
+    """The icon with SolidWorks' red error X (or yellow warning triangle) at its lower left."""
     key = (icon.cacheKey(), warning)
     if key not in _marked:
         from .whatswrong import error_icon, warning_icon
@@ -640,8 +642,8 @@ def _has_comment(obj):
 
 
 def comment_tip(obj):
-    ""
-
+    """tiptext-1127 (Menus): pointing at a commented item's row shows its comment, as in SolidWorks; a row of the
+    Comments folder shows the whole comment its name cuts short."""
     try:
         target = getattr(obj, "Target", None) if obj.Name.startswith("Comment") else None
         for o in (obj, target):
@@ -703,9 +705,9 @@ _lifted_icons = {}
 
 
 def _opaque(pixmap):
-    ""
-
-
+    """FreeCAD hands the tree the icons of hidden items (the default planes, a hidden sketch) at
+    about a third of their opacity: on a dark pane even lifted ink stays unreadable there. SolidWorks
+    draws those rows' icons like any other, so a faded icon gets its full opacity back."""
     image = pixmap.toImage().convertToFormat(QtGui.QImage.Format_ARGB32)
     top = 0
     for y in range(image.height()):
@@ -737,7 +739,7 @@ def _dark_icon(icon, size=16):
     vanished. Light: as it is."""
     try:
         from . import style
-        if not style.dark() or icon is None or icon.isNull():
+        if icons.native_style() or not style.dark() or icon is None or icon.isNull():
             return icon
         key = (icon.cacheKey(), size, style.current_theme())
         done = _lifted_icons.get(key)
@@ -789,7 +791,7 @@ _shared_icons = {}
 
 
 def _shared_sketch(obj):
-    ""
+    """A sketch more than one feature is made from (SolidWorks draws a hand under its icon)."""
     try:
         if obj is None or obj.TypeId != "Sketcher::SketchObject":
             return False
@@ -801,7 +803,7 @@ def _shared_sketch(obj):
 
 
 def _with_shared_mark(icon, size=16):
-    ""
+    """SolidWorks' shared sketch icon: a small open hand at the bottom left, holding the sketch."""
     key = icon.cacheKey()
     if key not in _shared_icons:
         pm = icon.pixmap(size, size)
@@ -850,8 +852,8 @@ _ROW = {}
 
 
 def _row_size(text):
-    ""
-
+    """SolidWorks' row pitch: the text or icon height plus the tree's Item spacing (Options; the
+    look sets 6, SolidWorks' 22 px rows at 9 pt), as FreeCAD's own tree does in its delegate."""
     key = "metrics"
     if key not in _ROW:
         try:
@@ -891,7 +893,7 @@ class Node:
         return tuple(reversed(parts))
 
 
-
+# Roles Qt asks of every row on each paint that no FreeWorks layer over Model.data handles (they handle
 # Display, Decoration, ToolTip and Foreground): a layer that starts handling one takes it out of here.
 _PLAIN_ROLES = frozenset(int(r) if not hasattr(r, "value") else r.value for r in (
     Qt.FontRole, Qt.TextAlignmentRole, Qt.BackgroundRole, Qt.CheckStateRole, Qt.SizeHintRole,
@@ -1058,7 +1060,7 @@ class _MemoObserver:
 
 # fh268 (PERF-1127): FreeCAD lets the event loop run while a document rebuilds or opens, so the FeatureManager tree
 # was painted again and again (every visible row, each time a feature finished) while the rows were still changing.
-
+# SolidWorks' tree stays as it is until the rebuild is done. The tree's viewport is held (Qt keeps showing what it
 # showed) from the start of a rebuild or open until no document is rebuilding or opening, then painted once.
 _TREES = []          # weak references to the FeatureTree widgets
 _HELD = []           # the viewports held now
@@ -1165,6 +1167,25 @@ def _memo_watch(model):
     return True
 
 
+HIDE_HELPERS = "TreeHideRebuildHelpers"
+
+
+def rebuild_helpers(doc):
+    """Names of the objects a SLDPRT feature-tree rebuild made only to build SolidWorks features
+    (mirror planes, pattern directions and axes, placement and profile sketches): the rebuild lists
+    them in the document's Meta "FwTreeHelpers" (rebuild_api.mark_tree_helpers). With
+    Mod/FreeWorks TreeHideRebuildHelpers on (off by default) the tree leaves them out, so an opened
+    part shows SolidWorks' rows only. Nothing is renamed: the native save writers find them by name."""
+    try:
+        if doc is None or not paths.params().GetBool(HIDE_HELPERS, False):
+            return frozenset()
+        text = (getattr(doc, "Meta", None) or {}).get("FwTreeHelpers", "")
+    except Exception as _fw_err:
+        _fw_log("fmtree.py:rebuild_helpers", _fw_err)
+        return frozenset()
+    return frozenset(n for n in text.split(",") if n)
+
+
 class Model(QtCore.QAbstractItemModel):
     rebuilt = QtCore.Signal()
 
@@ -1239,8 +1260,8 @@ class Model(QtCore.QAbstractItemModel):
         self.rebuilt.emit()
 
     def _fw_annotation_views(self, folder, index, doc):
-        ""
-
+        """SolidWorks' Annotations folder: each 3D annotation under its annotation view (Notes Area, *Front,
+        *Top, ...; Unassigned Items), the views in SolidWorks' order, an inserted view shown when empty too."""
         try:
             from . import treevirtual
             views = {name: [] for name in treevirtual.inserted_views(doc)}
@@ -1267,11 +1288,16 @@ class Model(QtCore.QAbstractItemModel):
         if deep and not link:
             for child in self._children(index):
                 self._mirror(node, child, doc)
-            try:
+            try:    # fwsketch hook (fix64): a sketch's blocks as rows under it, as SolidWorks
                 from . import sketchblocktree
                 sketchblocktree.add_rows(self, node, Node)
             except Exception as _fw_err:
                 _fw_log("fmtree.py:726", _fw_err)
+            try:    # a drawing view's model and its tree under the view row (drawviewtree, off by default)
+                from . import drawviewtree
+                drawviewtree.add_rows(self, node, Node)
+            except Exception as _fw_err:
+                _fw_log("fmtree.py:drawviewtree", _fw_err)
         return node
 
     def _bodies_to_items(self, cut_node, solid, doc):
@@ -1294,21 +1320,27 @@ class Model(QtCore.QAbstractItemModel):
                     self._mirror(item, child, doc)
 
     def _children(self, index):
-        ""
-
-
+        """FreeCAD's rows under index, without the ones it hides (ShowInTree off). A hidden Selected
+        Contours helper (contours.py) gives its rows instead: the feature shows its sketch, as in
+        SolidWorks."""
         out = []
         drawing = _drawing_doc(self.doc or App.ActiveDocument)
+        helpers = rebuild_helpers(self.doc or App.ActiveDocument)
         for row in range(self.src.rowCount(index)):
             child = self.src.index(row, 0, index)
+            if helpers and not self.tree.isRowHidden(row, index):
+                o = _object(self.doc or App.ActiveDocument, child.data(Qt.DisplayRole))
+                if o is not None and getattr(o, "Name", None) in helpers:
+                    out += self._children(child)    # a rebuild helper: SolidWorks has no such row
+                    continue
             if not self.tree.isRowHidden(row, index):
                 if drawing and _drawing_annotation(_object(self.doc or App.ActiveDocument,
                                                            child.data(Qt.DisplayRole))):
-                    continue
+                    continue        # SolidWorks' drawing tree lists no dimensions, notes or symbols
                 if "\u200b" in str(child.data(Qt.DisplayRole) or "") and getattr(_object(
                         self.doc or App.ActiveDocument, child.data(Qt.DisplayRole)), "TypeId", "") == \
                         "PartDesign::FeatureBase":
-                    continue
+                    continue        # a knitted solid's base row (surfacepms.solid_into_body): SolidWorks
                                     # lists only Surface-Knit1; FreeCAD's tree shows the row again on refill
                 out.append(child)
                 continue
@@ -1322,8 +1354,8 @@ class Model(QtCore.QAbstractItemModel):
         return out
 
     def _shared_sketches(self, top):
-        ""
-
+        """SolidWorks shows a shared sketch under every feature made from it (FreeCAD's tree only
+        under the first): the others get a row that stands for the same sketch."""
         try:
             from . import contours
         except Exception:
@@ -1401,7 +1433,7 @@ class Model(QtCore.QAbstractItemModel):
         bodies = [(i, o) for i, o in rows if o is not None and o.TypeId == BODY]
         flat = bodies[0] if len(bodies) == 1 else None
         self.flat = flat[1] if flat else None
-
+        # a drawing's tree is Draw1, Annotations, Sheet1 in SolidWorks: no History, Sensors or Material rows
         drawing = not bodies and any(o is not None and o.TypeId == "TechDraw::DrawPage" for _i, o in rows)
         history = Node(text="History", icon=self.icons["History"], tip=VIRTUAL[0][2])
         if not drawing:
@@ -1412,7 +1444,7 @@ class Model(QtCore.QAbstractItemModel):
             if not drawing:          # a drawing has its own Annotations row: no virtual folders
                 part.add(node)
             folders[name] = node
-
+        # SolidWorks' Sensors and Annotations folders hold the part's sensors and 3D annotations
         inside = set()
         for i, o in rows:
             if _is_sensor(o):
@@ -1429,13 +1461,13 @@ class Model(QtCore.QAbstractItemModel):
                 n = sum(len(c.children) if c.src is None else 1 for c in node.children)
             node.tip = ("%d %s" % (n, "sensor(s)" if name == "Sensors" else "annotation(s)")) if n else \
                 dict((v[0], v[2]) for v in VIRTUAL)[name]
-
+        # SolidWorks' order under Annotations: the body folders, Equations, then Material
         firsts = [(i, o) for i, o in rows if o is not None and (_is_folder(o) or _is_material(o) or _is_equations(o)
                                                                 or _is_top_folder(o) or _is_cut_list(o))]
         firsts.sort(key=lambda r: _top_order(r[1]) if _is_top_folder(r[1]) else
                     -0.75 if _is_surface_folder(r[1]) else -0.5 if _is_cut_list(r[1]) else
                     0 if _is_folder(r[1]) else 1 if _is_equations(r[1]) else 2)
-
+        # SolidWorks lists a weldment's or sheet metal part's bodies only under Cut list (each body inside its
         # item): the Solid Bodies folder row is left out and its body rows go under the items instead
         cut = [(i, o) for i, o in firsts if _is_cut_list(o)]
         solid = [(i, o) for i, o in firsts if _is_folder(o) and not _is_surface_folder(o)]
@@ -1465,7 +1497,7 @@ class Model(QtCore.QAbstractItemModel):
                 features += [c for c in node.children]
                 body_nodes.append(node)
         self._creation_order(part, doc)          # surfaceorder-1127
-
+        # SolidWorks' folders: their features under them (treefolders)
         placed = set()
         if folder_rows:
             def folder_node(folder):
@@ -1493,9 +1525,9 @@ class Model(QtCore.QAbstractItemModel):
         self._hole_rows(part)
 
     def _hole_rows(self, part):
-        ""
-
-
+        """SolidWorks shows a Hole Wizard hole as one feature: its Hole Options feature (near/far side
+        countersinks, holeoptions.py) gets no row of its own (a pick on it shows the hole's row), and the
+        Cosmetic Threads the wizard put on it sit under the hole, after its sketch (holespec.threads_of)."""
         try:
             from . import holeoptions
             kind = holeoptions.HOLE_OPTIONS.internal
@@ -1532,7 +1564,7 @@ class Model(QtCore.QAbstractItemModel):
                     if h is None:
                         keep.append(k)
                     elif k.link:
-                        self._forget(k)
+                        self._forget(k)         # History: the hole stands for them (SolidWorks)
                     elif h.Name not in holes:
                         keep.append(k)
                     elif options_hole(o) is not None:
@@ -1556,9 +1588,9 @@ class Model(QtCore.QAbstractItemModel):
 
     @staticmethod
     def _creation_order(part, doc):
-        ""
-
-
+        """surfaceorder-1127: SolidWorks lists every feature in creation order. The body's features come first and
+        the document-level ones (surface features) after them, so the rows after the Origin row are put in the
+        order the document made them; a row without an object (a plain row) stays after the one before it."""
         try:
             kids = part.children
             start = max((n for n, k in enumerate(kids) if k.obj is not None and k.obj.TypeId == ORIGIN), default=-1)
@@ -1583,7 +1615,7 @@ class Model(QtCore.QAbstractItemModel):
             _fw_log("fmtree.py:creation_order", _fw_err)
 
     def _flat_folder(self, part):
-        ""
+        """SolidWorks keeps a sheet metal part's Flat-Pattern1 inside a Flat-Pattern folder row."""
         try:
             from . import smflatten
             flats = [n for n in part.children if n.obj is not None and smflatten.is_flat_pattern(n.obj)]
@@ -1646,7 +1678,7 @@ class Model(QtCore.QAbstractItemModel):
                 for role in PLANES:
                     if role in planes:
                         self._mirror(part, planes[role], doc)
-
+                # SolidWorks' Origin row has no rows under it (look audit AC6): the planes are listed
                 # above, the origin point is the row itself, and the axes stay pickable in the view
                 self._mirror(part, index, doc, deep=False)
                 for i, _o in leads:
@@ -1715,8 +1747,8 @@ class Model(QtCore.QAbstractItemModel):
         return self.index_of(node.parent) if node is not None else QtCore.QModelIndex()
 
     def hasChildren(self, parent=QtCore.QModelIndex()):
-        ""
-
+        """A component lists its part's features in SolidWorks; FreeCAD fills a link's rows only
+        when its own row is opened, so the arrow shows before the rows exist (_fill_component)."""
         if parent.isValid() and parent.column() != 0:
             return False
         node = self.node(parent)
@@ -1760,7 +1792,7 @@ class Model(QtCore.QAbstractItemModel):
             src = QtCore.QModelIndex(node.src)
             value = src.data(role) if src.isValid() else None
             if node.obj is not None and getattr(node.obj, "SWAnnotationsFolder", False):
-
+                # a drawing's Annotations folder: the A glyph and plain text, as SolidWorks (not a hidden object)
                 if role == Qt.DecorationRole:
                     return self.icons["Annotations"]
                 if role == Qt.ForegroundRole:
@@ -1773,12 +1805,13 @@ class Model(QtCore.QAbstractItemModel):
                     return tip
             if role == Qt.DecorationRole and node.obj is not None and not node.link:
                 own = _folder_icon(node.obj)
-                if own is not None:
-                    value = own
+                chosen = own if own is not None else icons.object_icon(node.obj)
+                if chosen is not None:
+                    value = chosen
             if role == Qt.DecorationRole and isinstance(value, QtGui.QPixmap):
                 value = QtGui.QIcon(value)
             if role in (Qt.DecorationRole, Qt.ForegroundRole) and _folder_back(node.obj):
-
+                # a folder whose features are all rolled back: grey, as every row under the bar (SolidWorks)
                 if role == Qt.ForegroundRole:
                     return QtGui.QBrush(QtWidgets.QApplication.palette().color(QtGui.QPalette.Disabled,
                                                                              QtGui.QPalette.Text))
@@ -1797,6 +1830,12 @@ class Model(QtCore.QAbstractItemModel):
                     return _with_error_mark(value)
                 if mark == "warning":
                     return _with_error_mark(value, warning=True)
+                if part:
+                    try:
+                        from . import treerebuild   # treerebuild-050: the rebuild symbol on the part's row too
+                        value = treerebuild.with_part_mark(value, self.doc)
+                    except Exception as _fw_err:
+                        _fw_log("fmtree.py:treerebuild", _fw_err)
                 if not part and display()["comment"] and _has_comment(node.obj):
                     return _with_comment_mark(value, color=comment_color(node.obj))
                 if not part and node.obj is not None and node.obj.Name in getattr(self, "shared", ()):
@@ -1806,7 +1845,7 @@ class Model(QtCore.QAbstractItemModel):
                 return QtGui.QBrush(QtGui.QColor(DEPENDENT_GREY))
             if role == Qt.FontRole and isinstance(value, QtGui.QFont) and value.strikeOut() and _suppressed(node.obj):
                 value = QtGui.QFont(value)
-                value.setStrikeOut(False)
+                value.setStrikeOut(False)          # SolidWorks greys a suppressed feature; FreeCAD strikes it out
             return value
         if role == Qt.DisplayRole:
             return node.text
@@ -1835,7 +1874,7 @@ class Model(QtCore.QAbstractItemModel):
         if node.link:
             flags &= ~Qt.ItemIsEditable
         flags &= ~(Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled)
-
+        # SolidWorks' folders: a feature drags into a folder and out of it again (treefolders)
         if not node.link and node.obj is not None:
             if treefolders.is_folder(node.obj):
                 flags |= Qt.ItemIsDropEnabled
@@ -1843,6 +1882,13 @@ class Model(QtCore.QAbstractItemModel):
                 flags |= Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled
         elif node is self.part:
             flags |= Qt.ItemIsDropEnabled
+        if not node.link and node.obj is not None and self.doc is not None and \
+                getattr(node.obj, "TypeId", "").startswith("TechDraw::"):
+            try:    # a drawing view drags onto another sheet's row (drawviewdrag, off by default)
+                from . import drawviewdrag
+                flags = drawviewdrag.flags(node.obj, flags)
+            except Exception as _fw_err:
+                _fw_log("fmtree.py:drawviewdrag flags", _fw_err)
         return flags
 
     # ------------------------------------------------------------------ dragging into folders
@@ -1865,6 +1911,11 @@ class Model(QtCore.QAbstractItemModel):
                 names.append(node.obj.Name)
         data = QtCore.QMimeData()
         data.setData(self.MIME, QtCore.QByteArray("\n".join(names).encode()))
+        try:
+            from . import featurecopy   # featurecopy-050: Ctrl+drag onto the part copies the feature there
+            featurecopy.arm()
+        except Exception as _fw_err:
+            _fw_log("fmtree.py:featurecopy", _fw_err)
         return data
 
     def _dropped(self, data):
@@ -1883,7 +1934,7 @@ class Model(QtCore.QAbstractItemModel):
         return None
 
     def _reorder_target(self, row, parent):
-        ""
+        """SolidWorks' reorder: (feature dropped before or after, after) for a drop, else (None, False)."""
         node = self.node(parent) if parent.isValid() else self.root
         if node is None:
             return None, False
@@ -1905,8 +1956,8 @@ class Model(QtCore.QAbstractItemModel):
             _fw_log("fmtree.py:1191", _fw_err)
 
     def _tag(self, text):
-        ""
-
+        """SolidWorks' tag at the pointer while a feature is dragged in the tree: where it will land
+        (Engine Cover 2026: "Move below Mirror2"). Empty text takes it away."""
         try:
             if text:
                 QtWidgets.QToolTip.showText(QtGui.QCursor.pos() + QtCore.QPoint(16, 8), text)
@@ -1949,6 +2000,14 @@ class Model(QtCore.QAbstractItemModel):
         objs = self._dropped(data)
         if not objs:
             return False, ""
+        try:        # drawing views onto a sheet's row (drawviewdrag); None: not a view drop
+            from . import drawviewdrag
+            node = self.node(parent) if parent.isValid() else None
+            got = drawviewdrag.can_drop(objs, node.obj if node is not None and not node.link else None)
+            if got is not None:
+                return got
+        except Exception as _fw_err:
+            _fw_log("fmtree.py:drawviewdrag can drop", _fw_err)
         folder = self._drop_folder(parent)
         if folder is not None:
             return treefolders.can_move_into(folder, objs), "Move into " + self._label(folder)
@@ -1975,6 +2034,16 @@ class Model(QtCore.QAbstractItemModel):
         self._tag("")
         if not ok:
             return False
+        try:        # drawing views onto a sheet's row: moved to that sheet (drawviewdrag)
+            from . import drawviewdrag
+            node = self.node(parent) if parent.isValid() else None
+            page = drawviewdrag.target(objs, node.obj if node is not None and not node.link else None)
+            if page is not None:
+                if drawviewdrag.drop(objs, page):
+                    self.soon()
+                return False
+        except Exception as _fw_err:
+            _fw_log("fmtree.py:drawviewdrag drop", _fw_err)
         folder = self._drop_folder(parent)
         if folder is not None:
             done = treefolders.move_into(folder, objs)
@@ -1983,7 +2052,7 @@ class Model(QtCore.QAbstractItemModel):
             target, after = self._reorder_target(row, parent)
             far = target is not None and target not in objs and treefolders.folder_of(target) is not treefolders.folder_of(objs[0]) \
                 and reorder.can_move(objs, target, after)
-
+            # SolidWorks: dropped further away than the folder's end, the feature also moves there
             done = reorder.move(objs, target, after) if far else treefolders.move_out(objs)
         else:
             from . import reorder
@@ -2000,6 +2069,7 @@ class Model(QtCore.QAbstractItemModel):
             tok = tickcache.get(("fmtree memo token",), _memo_token)
         except Exception:
             tok = _memo_token()
+        tok = (tok, icons.generation())
         memo = self._fw_memo
         if tok != self._fw_memo_tok:
             memo.clear()
@@ -2068,8 +2138,8 @@ class Model(QtCore.QAbstractItemModel):
             _fw_log("fmtree.py:1318", _fw_err)
 
     def _mark_parents(self, node, ups):
-        ""
-
+        """The marks of the rows a row sits under follow it (SolidWorks marks the parents); each
+        parent once per repaint."""
         up = node.parent
         while up is not None and up is not self.root and id(up) not in ups:
             ups.add(id(up))
@@ -2115,12 +2185,12 @@ def _key(obj):
 
 
 def pick_owners():
-    ""
+    """{(document, name): [objects]} for the 3D picks whose row is not the picked object's own.
 
-
-
-
-
+    FreeCAD gives a face of a body to the body's Tip (the last feature, a Fillet say), so its tree lights
+    that row. SolidWorks lights the feature that made the face, edge or vertex (suppress.owner: the
+    earliest feature down the BaseFeature chain that has it). A sketch's own geometry is the sketch's,
+    and a whole-object pick (a tree row) stays as it is."""
     out = {}
     try:
         sels = Gui.Selection.getSelectionEx("", 1)
@@ -2178,8 +2248,8 @@ class _SelectionObserver:
 
 
 def part_suffix(doc):
-    ""
-
+    """What SolidWorks writes after a part's name on the tree's top row: " (Default) <<Default>_Display State 1>"
+    (the active configuration, then the display state), as Tree Display's names options say."""
     try:
         from . import asmui
         if asmui._assembly() is not None:
@@ -2195,7 +2265,7 @@ def part_suffix(doc):
             return ""           # a drawing's top row is its name only: no configuration, no display state
     except Exception as _fw_err:
         _fw_log("fmtree.py:suffix-drawing", _fw_err)
-    cfg = "Default"
+    cfg = doc.Meta.get("FreeWorksActiveConfiguration") or "Default"
     try:
         from . import configmanager
         t = configmanager.table(doc)
@@ -2218,7 +2288,7 @@ def part_suffix(doc):
 
 
 class FeatureTree(QtWidgets.QTreeView):
-    ""
+    """The SolidWorks-ordered view, laid over FreeCAD's tree in the same place."""
 
     def drawRow(self, painter, option, index):
         super().drawRow(painter, option, index)
@@ -2269,7 +2339,7 @@ class FeatureTree(QtWidgets.QTreeView):
         self.setEditTriggers(QtWidgets.QAbstractItemView.EditKeyPressed)
         self.setExpandsOnDoubleClick(False)
         self.setMouseTracking(True)
-
+        # features drag into and out of SolidWorks' folders (Model.dropMimeData); nothing else moves
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.setDropIndicatorShown(True)
@@ -2279,7 +2349,7 @@ class FeatureTree(QtWidgets.QTreeView):
         self.setAttribute(Qt.WA_Hover, True)
         self._copy_look()
         try:
-            from . import treerowlook
+            from . import treerowlook     # tree-1119: SolidWorks' picked row (fill under icon and name, no focus frame)
             self.setItemDelegate(treerowlook.RowDelegate(self))
         except Exception as _fw_err:
             _fw_log("fmtree.py:treerowlook", _fw_err)
@@ -2306,7 +2376,7 @@ class FeatureTree(QtWidgets.QTreeView):
         tree.installEventFilter(self)
         self._after_rebuild()
         try:
-            from . import displaypane
+            from . import displaypane      # SolidWorks' Display Pane beside the rows (>> at the top right)
             displaypane.attach(self)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: Display Pane: %s\n" % error)
@@ -2319,7 +2389,7 @@ class FeatureTree(QtWidgets.QTreeView):
         self.setFont(tree.font())
         self.setIconSize(tree.iconSize())
         self.setIndentation(tree.indentation())
-
+        # SolidWorks: the part's row has no expand arrow; its rows start in the first column
         self.setRootIsDecorated(False)
         self.setFrameShape(tree.frameShape())
         self.setVerticalScrollMode(tree.verticalScrollMode())
@@ -2416,8 +2486,8 @@ class FeatureTree(QtWidgets.QTreeView):
 
     # ------------------------------------------------------------------ the filter box (leftpane)
     def fm_filter(self, text):
-        ""
-
+        """SolidWorks' FeatureManager filter: only the rows whose name holds the text, with the rows
+        they sit under (opened to show them); the part row always stays. Empty text shows all."""
         self._filter_text = text = (text or "").strip()
         needle = text.lower()
 
@@ -2581,7 +2651,7 @@ class FeatureTree(QtWidgets.QTreeView):
             _tree_hover(None)
 
     def mousePressEvent(self, event):
-
+        # SolidWorks' slow double click: a second, slower click on the one selected row renames it
         index = self.indexAt(event.position().toPoint())
         self._slow = None
         if event.button() == Qt.LeftButton and index.isValid() and \
@@ -2640,7 +2710,7 @@ class FeatureTree(QtWidgets.QTreeView):
             if index.isValid():
                 self.setExpanded(index, not self.isExpanded(index))
             return
-        try:
+        try:    # SolidWorks: a double-click on a feature shows its dimensions (featuredimshow)
             from . import featuredimshow
             if not node.link and featuredimshow.tree_double_click(node.obj):
                 return
@@ -2648,12 +2718,12 @@ class FeatureTree(QtWidgets.QTreeView):
             _fw_log("fmtree.py:1730", _fw_err)
         from . import contextbar, freezebar
         if not freezebar.can_edit(node.obj):
-            return
+            return              # SolidWorks does not edit a frozen feature
         if not contextbar._open(node.obj):
             self.setExpanded(index, not self.isExpanded(index))
 
     def contextMenuEvent(self, event):
-        ""
+        """SolidWorks' shortcut menu for the row (fmmenu); with Shift held, FreeCAD's own from its tree."""
         index = self.indexAt(event.pos())
         node = self.fm.node(index) if index.isValid() else None
         target = None
@@ -2663,7 +2733,7 @@ class FeatureTree(QtWidgets.QTreeView):
         elif node is not None and node.obj is not None and _is_folder(node.obj):
             target = ("surfaces" if _is_surface_folder(node.obj) else "bodies", str(index.data(Qt.DisplayRole) or ""))
         elif node is not None and node.src is None and (node.text or "") in ("History", "Sensors", "Annotations"):
-            target = (node.text.lower(), node.text)
+            target = (node.text.lower(), node.text)     # SolidWorks' top folders (treevirtual)
         elif node is not None and node.src is None and node.text == "Flat-Pattern" and \
                 any(n.obj is not None for n in node.children):
             target = ("flatfolder", node.text)          # pkg257: the sheet metal Flat-Pattern folder row
@@ -2673,9 +2743,10 @@ class FeatureTree(QtWidgets.QTreeView):
             # it opens its Flat-Pattern1's menu (Flatten, Export to DXF / DWG, ...)
             target = next(c.obj for c in node.children if getattr(c, "obj", None) is not None)
         elif node is not None and node.src is None:
-            try:
-                from . import sketchblocktree
-                sketchblocktree.menu(node, event.globalPos(), self)
+            try:    # fwsketch hook: a sketch block row's own menu (Hide / Show, SolidWorks 2024)
+                from . import sketchblocktree, drawviewtree
+                if not sketchblocktree.menu(node, event.globalPos(), self):
+                    drawviewtree.menu(node, event.globalPos(), self)   # a drawing view's model row
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: block row menu: %s\n" % error)
             event.accept()
@@ -2685,7 +2756,7 @@ class FeatureTree(QtWidgets.QTreeView):
         elif node is not None and node is self.fm.part:
             target = self.fm.doc
         elif node is None and self.fm.doc is not None:
-            target = ("blank", "")
+            target = ("blank", "")      # under the rows: SolidWorks' short document menu
         if target is not None:
             try:
                 from . import fmmenu
@@ -2748,7 +2819,7 @@ class FeatureTree(QtWidgets.QTreeView):
         self.scrollTo(index)
 
     def fm_rename(self, obj):
-        ""
+        """Rename tree item: the row's name edited in place, as in SolidWorks."""
         node = self._node_of(obj)
         index = self.fm.index_of(node) if node is not None else QtCore.QModelIndex()
         if index.isValid():
@@ -2813,7 +2884,7 @@ def visible_row(label):
 
 
 class FeatureManager(QtCore.QObject):
-    ""
+    """Keeps the SolidWorks view over FreeCAD's tree while the look and the setting are on."""
 
     def __init__(self, shell):
         super().__init__(shell.window)
@@ -2866,3 +2937,10 @@ class FeatureManager(QtCore.QObject):
     def remove(self):
         self.timer.stop()
         self.drop()
+
+
+try:                                    # treerebuild-050: before FreeCAD draws its first rebuild mark
+    from . import treerebuild as _treerebuild
+    _treerebuild.install()
+except Exception as _fw_err:
+    _fw_log("fmtree.py:treerebuild-install", _fw_err)

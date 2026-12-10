@@ -1,8 +1,8 @@
-""
-
-
-
-
+"""SolidWorks' Thread Display on a Toolbox fastener (Configure Component and Smart Fasteners
+Properties): Simplified / Cosmetic / Schematic. Simplified shows the plain body; Cosmetic and
+Schematic add the thread's minor-diameter circles (dashed, on a companion "Thread" object under the
+assembly), Schematic with a circle at every pitch along the thread, as the drawing shows it.
+Added at runtime to toolbox's PMs through asmpm._track (toolbox.py is not changed)."""
 
 _FW_SEEN = set()
 

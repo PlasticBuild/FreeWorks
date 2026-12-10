@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sketch Fillet PropertyManager.
 
-
-
-
-
-
-
-
+Pick corners (or the two lines of a corner) and each gets a fillet of the
+Radius. As in SolidWorks the fillets share ONE radius dimension and the others
+get Equal relations, unless "Dimension each fillet" is ticked; "Keep
+constrained corners" (on by default) keeps a construction point where the
+sharp corner was, so dimensions and relations to it survive. The check makes
+the fillets (one Undo), the cross makes none.
+"""
 
 _FW_SEEN = set()
 
@@ -26,12 +26,50 @@ import math
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from . import unitbox
+from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchFillet"
+GENERAL = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"
 TOL = 1e-6
+
+
+def constrained_only():
+    """Sketcher/General FwFilletConstrainedCorners (off by default): Keep constrained corners keeps the corner
+    point only where the corner has dimensions or relations of its own, as in SolidWorks; with it cleared, a corner
+    with dimensions or relations asks before they are deleted."""
+    try:
+        return App.ParamGet(GENERAL).GetBool("FwFilletConstrainedCorners", False)
+    except Exception:
+        return False
+
+
+def _ends_at(sketch, point):
+    out = []
+    for g, geo in enumerate(sketch.Geometry):
+        if dimtools._kind(geo) not in ("line", "arc"):
+            continue
+        for pos in (1, 2):
+            if (sketch.getPoint(g, pos) - point).Length < TOL:
+                out.append((g, pos))
+    return out
+
+
+def corner_constraints(sketch, point):
+    """Indexes of the dimensions and relations on the corner at point: any that names an end meeting there,
+    except the Coincident that joins those ends to each other."""
+    ends = set(_ends_at(sketch, point))
+    out = []
+    for i, c in enumerate(sketch.Constraints):
+        names = {(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos)), (c.Third, int(c.ThirdPos))}
+        mine = names & ends
+        if not mine:
+            continue
+        if c.Type == "Coincident" and (c.First, int(c.FirstPos)) in ends and (c.Second, int(c.SecondPos)) in ends:
+            continue
+        out.append(i)
+    return out
 
 
 def _params():
@@ -68,9 +106,9 @@ TOO_LARGE = "The radius is too large: a line between the corners would have no l
 
 
 def too_large(sketch, corners, radius):
-    ""
-
-
+    """True when the fillets at corners would leave a line with no length (two R10 fillets on a
+    20 mm side). FreeCAD makes them anyway and the sketch no longer solves; SolidWorks keeps the
+    sketch as it was. Only corners where two lines meet are measured."""
     used = {}
     for point in corners:
         ends = []
@@ -100,6 +138,16 @@ def too_large(sketch, corners, radius):
     return False
 
 
+def equal_chain():
+    """SolidWorks ties each fillet of one Sketch Fillet Equal to the one before (sw-snap-02 t15: Equal
+    arc1-arc2, arc2-arc3). Off by default: every fillet Equal to the first. Mod/Sketcher/General
+    FwFilletEqualChain."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool("FwFilletEqualChain", False)
+    except Exception:
+        return False
+
+
 def make_fillets(sketch, corners, radius, keep_corners=True, each=False):
     """Fillets every corner (points in sketch coordinates); (arcs made, corners that failed)."""
     arcs, failed = [], 0
@@ -109,8 +157,11 @@ def make_fillets(sketch, corners, radius, keep_corners=True, each=False):
             failed += 1
             continue
         before = len(sketch.Geometry)
+        keep = bool(keep_corners)
+        if keep and constrained_only() and not corner_constraints(sketch, point):
+            keep = False            # nothing holds the corner: no point is left there (SolidWorks)
         try:
-            sketch.fillet(found[0], found[1], float(radius), True, bool(keep_corners))
+            sketch.fillet(found[0], found[1], float(radius), True, keep)
         except Exception:
             failed += 1
             continue
@@ -120,24 +171,27 @@ def make_fillets(sketch, corners, radius, keep_corners=True, each=False):
         else:
             failed += 1
     C = dimtools._constraint
+    chain = equal_chain()       # FwFilletEqualChain: Equal to the previous fillet, as SolidWorks
     for k, arc in enumerate(arcs):
         if k == 0 or each:
             sketch.addConstraint(C("Radius", arc, float(radius)))
         else:
-            sketch.addConstraint(C("Equal", arcs[0], arc))
+            sketch.addConstraint(C("Equal", arcs[k - 1] if chain else arcs[0], arc))
     sketch.solve()
     return arcs, failed
 
 
 LOSING = ("A segment being filleted has a midpoint or equal length or equiDistant relation. EquiDistant "
           "relation will be deleted and the geometry might move if the fillet is created. Do you want to continue?")
+CORNERS = ("A corner being filleted has dimensions or relations. They will be deleted if the fillet is created. "
+           "Do you want to continue?")
 ASK = []        # tests: a callable answering the question (True: Yes)
 
 
-def ask_losing():
+def ask_losing(text=LOSING):
     for hook in ASK:
-        return bool(hook(LOSING))
-    box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "FreeCAD", LOSING,
+        return bool(hook(text))
+    box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "FreeCAD", text,
                                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, Gui.getMainWindow())
     return box.exec() == QtWidgets.QMessageBox.Yes
 
@@ -233,8 +287,8 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
         self.show_note("")
 
     def _listed(self, point):
-        ""
-
+        """SolidWorks lists each corner as the fillet it will be (Fillet<1>, Fillet<2>...) and asks
+        for a look at them in the status bar."""
         item = QtWidgets.QListWidgetItem("Fillet<%d>" % (self.list.count() + 1))
         item.setToolTip("Corner at (%s, %s)" % (_num(point.x), _num(point.y)))
         self.list.addItem(item)
@@ -247,8 +301,8 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
         pass
 
     def _losing(self):
-        ""
-
+        """Relations SolidWorks warns about: a Midpoint on, or an Equal of, a line being filleted
+        (indexes)."""
         lines = set()
         for point in self.corners:
             for g, geo in enumerate(self.sketch.Geometry):
@@ -279,6 +333,9 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
             return
         losing = self._losing()
         if losing and not ask_losing():
+            return
+        if constrained_only() and not self.keep.isChecked() and \
+                any(corner_constraints(self.sketch, c) for c in self.corners) and not ask_losing(CORNERS):
             return
         if losing:
             self.begin()

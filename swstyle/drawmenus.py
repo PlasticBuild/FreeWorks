@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' menus while a drawing is in front (File, Edit, View, Tools; Insert is the features thread's), one for one with
+SolidWorks 2024's drawing menu (the menu resource dump, rcmenus/swmenus/menus-sldresu.txt MENU 33), and the
+drawing commands those menus need that the other drawing modules do not have.
 
-
-
-
-
-
-
-
+DRAWING_MENUS is the menu layout: (label, entries) per top menu; an entry is (label, command name),
+(label, [entries]) for a submenu, or None for a separator. Command names are FreeCAD commands; the menu
+builder (interface swmenus) shows the drawing menus from it while a drawing is in front. Entries SolidWorks
+has that FreeWorks cannot do at all (other products: eDrawings, 3DEXPERIENCE, PDM, Costing, video) are left
+out rather than shown dead."""
 
 _FW_SEEN = set()
 
@@ -22,14 +22,13 @@ def _fw_log(site, err):
         return
 
 import os
-import shutil
 
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import drawings as D
-from .drawtdtools import MENU as TD_MENU
+from .drawtdtools import MENU as TD_MENU     # the FreeCAD drawing tools SolidWorks has no button for
 
 PARAM = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings"
 
@@ -72,9 +71,62 @@ DISPLAY = {"FreeWorks_DrawDisplayWireframe": "Wireframe", "FreeWorks_DrawDisplay
            "FreeWorks_DrawDisplayShadedEdges": "Shaded With Edges", "FreeWorks_DrawDisplayShaded": "Shaded"}
 
 
+# View > Display on a drawing, as SOLIDWORKS: views whose Display Style says Use parent style follow their parent's new
+# style (and their own children that do too), and a picked child given a style of its own stops using its parent's.
+# Off: only the views picked (else all the sheet's) change; children keep the style they had.
+DISPLAY_FOLLOWS_PARENT = False
+
+
+def style_targets(views, picked, parent_of, children_of, uses_parent):
+    """(views to restyle, views that stop using their parent's style). views: the ones View > Display acts on;
+    picked: True when they were picked (not the whole sheet)."""
+    out, seen = [], set()
+
+    def add(v):
+        if id(v) in seen:
+            return
+        seen.add(id(v))
+        out.append(v)
+        for c in children_of(v):
+            if uses_parent(c):
+                add(c)
+    for v in views:
+        add(v)
+    ids = {id(v) for v in views}
+    own = [v for v in views if picked and parent_of(v) is not None and id(parent_of(v)) not in ids
+           and uses_parent(v)]                    # a parent picked with it: same style, the link stays
+    return out, own
+
+
 def set_style(style):
     from . import drawselect
-    return drawselect.display_style(style)
+    if not DISPLAY_FOLLOWS_PARENT:
+        return drawselect.display_style(style)
+    page = D.active_page()
+    if page is None:
+        return []
+    picked = drawselect.picked_views()
+    views = picked or list(D.views_of(page))
+    if not views:
+        return []
+    uses = lambda v: getattr(v, "SWStyleFromParent", "1") == "1"
+    targets, own = style_targets(views, bool(picked), drawselect.parent_of, drawselect.children_of, uses)
+    doc = page.Document
+    doc.openTransaction("Display Style")
+    try:
+        for v in own:
+            drawselect._set(v, "SWStyleFromParent", "0")
+        for v in targets:
+            D.set_display_style(v, style)
+    except BaseException:
+        try:
+            doc.abortTransaction()
+        except Exception:
+            pass
+        raise
+    doc.commitTransaction()
+    doc.recompute()
+    return targets
 
 
 def draft_quality(page, on=None):
@@ -210,9 +262,16 @@ ANNOTATION_TYPES = ("TechDraw::DrawViewDimension", "TechDraw::DrawViewBalloon", 
                     "TechDraw::DrawTileWeld")
 
 
+# The sheet's own annotations only (View > Hide/Show > Annotations and the Hide/Show Annotations click mode); off:
+# every annotation of the drawing, whatever sheet it is on.
+ANNOTATIONS_PER_SHEET = False
+
+
 def annotations_of(page):
     out = []
     for o in page.Document.Objects:
+        if ANNOTATIONS_PER_SHEET and not any(p is page for p in getattr(o, "InList", [])):
+            continue
         if o.TypeId in ANNOTATION_TYPES:
             out.append(o)
         elif o.TypeId == "TechDraw::DrawViewSymbol" and getattr(o, "SWAnnotation", "") not in (
@@ -231,11 +290,66 @@ def _set_flag(page, name, on):
     setattr(page, name, bool(on))
 
 
+# View > Hide/Show > Annotations as SOLIDWORKS' display filter: it acts on this sheet only, and turning it back on
+# shows only what it hid; annotations hidden one by one (Hide, Hide/Show Annotations, Hide dangling) stay hidden.
+# Off: every annotation of the drawing (all sheets) is shown or hidden.
+ANNOTATION_FILTER_KEEPS_HIDDEN = False
+FILTER_MARK = "SWHiddenByFilter"
+
+
+def filter_plan(items, on):
+    """[(object, visible now, hidden by the filter)] -> (to hide, to show) for View > Hide/Show > Annotations."""
+    if on:
+        return [], [o for o, vis, by in items if by and not vis]
+    return [o for o, vis, _by in items if vis], []
+
+
+def _on_page(o, page):
+    return any(p is page for p in getattr(o, "InList", []))
+
+
+def _show_annotations_filtered(page, on):
+    items = []
+    for o in annotations_of(page):
+        if not _on_page(o, page):
+            continue
+        try:
+            items.append((o, bool(o.ViewObject.Visibility), bool(getattr(o, FILTER_MARK, False))))
+        except Exception as _fw_err:
+            _fw_log("drawmenus.py:annotation filter", _fw_err)
+    hide, show = filter_plan(items, on)
+    for o in hide:
+        try:
+            if FILTER_MARK not in o.PropertiesList:
+                o.addProperty("App::PropertyBool", FILTER_MARK, "FreeCAD", "hidden by View > Hide/Show > Annotations")
+                o.setPropertyStatus(FILTER_MARK, ["Hidden"])
+            setattr(o, FILTER_MARK, True)
+            o.ViewObject.Visibility = False
+        except Exception as _fw_err:
+            _fw_log("drawmenus.py:annotation filter hide", _fw_err)
+    for o in show:
+        try:
+            setattr(o, FILTER_MARK, False)
+            o.ViewObject.Visibility = True
+        except Exception as _fw_err:
+            _fw_log("drawmenus.py:annotation filter show", _fw_err)
+    if on:
+        for o, _vis, by in items:
+            if by and o not in show:
+                try:
+                    setattr(o, FILTER_MARK, False)    # hidden again some other way meanwhile: that hide stays
+                except Exception as _fw_err:
+                    _fw_log("drawmenus.py:annotation filter mark", _fw_err)
+    return on
+
+
 def show_annotations(page, on=None):
     """View > Hide/Show > Annotations: every annotation on the sheet shown or hidden."""
     if on is None:
         on = not _flag(page, "SWShowAnnotations")
     _set_flag(page, "SWShowAnnotations", on)
+    if ANNOTATION_FILTER_KEEPS_HIDDEN:
+        return _show_annotations_filtered(page, on)
     for o in annotations_of(page):
         try:
             o.ViewObject.Visibility = on
@@ -258,8 +372,8 @@ def show_markups(page, on=None):
 
 
 def show_link_variables(page, on=None):
-    ""
-
+    """View > Hide/Show > Annotation Link Variables (SolidWorks 2026: the text expressions of annotation links):
+    notes linked to properties show their links ($PRP:"Description") instead of the values, until turned off."""
     from . import drawannot as DA
     if on is None:
         on = not bool(getattr(page, "SWShowLinkVariables", False))
@@ -317,8 +431,8 @@ def zone_lines_svg(page):
 
 
 def zone_lines(page, on=None):
-    ""
-
+    """View > User Interface > Zone Lines: the sheet's zones drawn across it (not printed in SolidWorks; here
+    a symbol the user can hide again)."""
     doc = page.Document
     have = [o for o in page.Views if getattr(o, "SWAnnotation", "") == "ZoneLines"]
     if on is None:
@@ -347,235 +461,6 @@ def zone_lines(page, on=None):
 
 
 # =========================================================================== File
-def references(doc):
-    """[(label, path)] of the files the drawing's views show."""
-    out = []
-    seen = {doc.Name}
-    todo = []
-    for o in doc.Objects:
-        try:
-            xs = _fw_xs(o)
-        except Exception:
-            xs = []
-        for s in xs:
-            d = s.Document
-            if d.Name not in seen:
-                seen.add(d.Name)
-                out.append((d.Label, d.FileName))
-                todo.append(d)
-    todo.append(doc)
-
-    while todo:
-        d = todo.pop()
-        try:
-            deps = d.getDependentDocuments(False)
-        except Exception:
-            deps = []
-        for x in deps:
-            if x.Name not in seen and getattr(x, "FileName", ""):
-                seen.add(x.Name)
-                out.append((x.Label, x.FileName))
-                todo.append(x)
-    return out
-
-
-class FindReferencesDialog(QtWidgets.QDialog):
-    def __init__(self, doc, parent=None):
-        super().__init__(parent or Gui.getMainWindow())
-        self.setObjectName("SWFindReferences")
-        self.setWindowTitle("Find References")
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.addWidget(QtWidgets.QLabel("Files referenced by %s:" % doc.Label, self))
-        self.table = QtWidgets.QTableWidget(self)
-        self.table.setObjectName("SWFindReferencesTable")
-        refs = [(doc.Label, doc.FileName)] + references(doc)
-        self.table.setColumnCount(2)
-        self.table.setHorizontalHeaderLabels(["Name", "In Folder"])
-        self.table.setRowCount(len(refs))
-        for r, (name, path) in enumerate(refs):
-            self.table.setItem(r, 0, QtWidgets.QTableWidgetItem(os.path.basename(path) or name))
-            self.table.setItem(r, 1, QtWidgets.QTableWidgetItem(os.path.dirname(path)))
-        self.table.horizontalHeader().setStretchLastSection(True)
-        lay.addWidget(self.table)
-        row = QtWidgets.QHBoxLayout()
-        copy = QtWidgets.QPushButton("Copy List", self)
-        copy.setObjectName("SWFindReferencesCopy")
-        copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText("\n".join(p for _n, p in refs)))
-        close = QtWidgets.QPushButton("Close", self)
-        close.clicked.connect(self.accept)
-        row.addStretch(1)
-        row.addWidget(copy)
-        row.addWidget(close)
-        lay.addLayout(row)
-        self.refs = refs
-        self.resize(560, 260)
-
-
-def pack_name(path, prefix="", suffix=""):
-    stem, ext = os.path.splitext(os.path.basename(path))
-    return prefix + stem + suffix + ext
-
-
-def _relink(path, renames):
-    ""
-
-    import re
-    import zipfile
-    tmp = path + ".tmp"
-    changed = False
-    with zipfile.ZipFile(path) as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
-        for item in zin.infolist():
-            data = zin.read(item.filename)
-            if item.filename == "Document.xml":
-                text = data.decode("utf-8")
-                for old, new in renames.items():
-                    pat = r'(file|path)="([^"]*[\\/])?%s"' % re.escape(old)
-                    text, n = re.subn(pat, lambda m: '%s="%s"' % (m.group(1), new), text)
-                    changed = changed or n > 0
-                data = text.encode("utf-8")
-            zout.writestr(item, data)
-    if changed:
-        os.replace(tmp, path)
-    else:
-        os.remove(tmp)
-    return changed
-
-
-def pack_and_go(doc, folder, prefix="", suffix="", zip_path=None):
-    """Pack and Go: the drawing and the files it references copied into folder (one folder, names with the
-    prefix and suffix), each copy's references pointed at the other copies; with zip_path the copies go into
-    that Zip file instead. Returns the paths written (the Zip file's members with zip_path)."""
-    import tempfile
-    import zipfile
-    work = tempfile.mkdtemp(prefix="packandgo") if zip_path else folder
-    os.makedirs(work, exist_ok=True)
-    out = []
-    renames = {}
-    refs = references(doc)
-    for _label, path in refs:
-        if path and os.path.isfile(path):
-            new = pack_name(path, prefix, suffix)
-            shutil.copy2(path, os.path.join(work, new))
-            out.append(os.path.join(work, new))
-            renames[os.path.basename(path)] = new
-    target = os.path.join(work, pack_name(doc.FileName or (doc.Label + ".FCStd"), prefix, suffix))
-    doc.saveCopy(target)
-    out.insert(0, target)
-    for p in out:
-        try:
-            _relink(p, renames)
-        except Exception as error:
-            App.Console.PrintWarning("FreeCAD: Pack and Go references of %s: %s\n" % (os.path.basename(p), error))
-    if zip_path:
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-            for p in out:
-                z.write(p, os.path.basename(p))
-        names = [os.path.basename(p) for p in out]
-        shutil.rmtree(work, ignore_errors=True)
-        return names
-    return out
-
-
-class PackAndGoDialog(QtWidgets.QDialog):
-    def __init__(self, doc, parent=None):
-        super().__init__(parent or Gui.getMainWindow())
-        self.doc = doc
-        self.setObjectName("SWPackAndGo")
-        self.setWindowTitle("Pack and Go")
-        lay = QtWidgets.QVBoxLayout(self)
-        self.table = QtWidgets.QTableWidget(self)
-        self.table.setObjectName("SWPackAndGoFiles")
-        refs = [(doc.Label, doc.FileName or (doc.Label + ".FCStd"))] + references(doc)
-        self.refs = refs
-        self.table.setColumnCount(6)
-        self.table.setHorizontalHeaderLabels(["Name", "In Folder", "Save to Name", "Save to Folder", "Size",
-                                              "Type"])
-        self.table.setRowCount(len(refs))
-        for r, (name, path) in enumerate(refs):
-            self.table.setItem(r, 0, QtWidgets.QTableWidgetItem(os.path.basename(path) or name))
-            self.table.setItem(r, 1, QtWidgets.QTableWidgetItem(os.path.dirname(path)))
-            size = os.path.getsize(path) if path and os.path.isfile(path) else 0
-            self.table.setItem(r, 4, QtWidgets.QTableWidgetItem("%d KB" % max(1, round(size / 1024.0))))
-            self.table.setItem(r, 5, QtWidgets.QTableWidgetItem("Drawing" if r == 0 else "Part / Assembly"))
-        self.table.horizontalHeader().setStretchLastSection(True)
-        lay.addWidget(self.table)
-        f = QtWidgets.QGridLayout()
-        self.to_folder = QtWidgets.QRadioButton("Save to folder:", self)
-        self.to_folder.setObjectName("SWPackAndGoToFolder")
-        self.to_folder.setChecked(True)
-        self.folder = QtWidgets.QLineEdit(os.path.join(os.path.dirname(doc.FileName or os.path.expanduser("~")),
-                                                       doc.Label + " Pack and Go"), self)
-        self.folder.setObjectName("SWPackAndGoFolder")
-        browse = QtWidgets.QPushButton("Browse...", self)
-        browse.clicked.connect(self.browse)
-        f.addWidget(self.to_folder, 0, 0)
-        f.addWidget(self.folder, 0, 1)
-        f.addWidget(browse, 0, 2)
-        self.to_zip = QtWidgets.QRadioButton("Save to Zip file:", self)
-        self.to_zip.setObjectName("SWPackAndGoToZip")
-        self.zip = QtWidgets.QLineEdit(os.path.join(os.path.dirname(doc.FileName or os.path.expanduser("~")),
-                                                    doc.Label + ".zip"), self)
-        self.zip.setObjectName("SWPackAndGoZip")
-        zbrowse = QtWidgets.QPushButton("Browse...", self)
-        zbrowse.clicked.connect(self.browse_zip)
-        f.addWidget(self.to_zip, 1, 0)
-        f.addWidget(self.zip, 1, 1)
-        f.addWidget(zbrowse, 1, 2)
-        self.prefix = QtWidgets.QLineEdit(self)
-        self.prefix.setObjectName("SWPackAndGoPrefix")
-        self.suffix = QtWidgets.QLineEdit(self)
-        self.suffix.setObjectName("SWPackAndGoSuffix")
-        f.addWidget(QtWidgets.QLabel("Add prefix:", self), 2, 0)
-        f.addWidget(self.prefix, 2, 1)
-        f.addWidget(QtWidgets.QLabel("Add suffix:", self), 3, 0)
-        f.addWidget(self.suffix, 3, 1)
-        lay.addLayout(f)
-        for w in (self.folder, self.zip):
-            w.textChanged.connect(self.names)
-        for w in (self.prefix, self.suffix):
-            w.textChanged.connect(self.names)
-        for b in (self.to_folder, self.to_zip):
-            b.toggled.connect(self.names)
-        self.names()
-        bb = QtWidgets.QDialogButtonBox(self)
-        save = bb.addButton("Save", QtWidgets.QDialogButtonBox.AcceptRole)
-        save.setObjectName("SWPackAndGoSave")
-        bb.addButton(QtWidgets.QDialogButtonBox.Cancel)
-        bb.accepted.connect(self.save)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
-        self.done_paths = []
-        self.resize(620, 360)
-
-    def names(self, *_):
-        """Save to Name / Save to Folder follow the prefix, suffix and where the copies go."""
-        zip_on = self.to_zip.isChecked()
-        self.folder.setEnabled(not zip_on)
-        self.zip.setEnabled(zip_on)
-        where = os.path.basename(self.zip.text()) if zip_on else self.folder.text()
-        for r, (name, path) in enumerate(self.refs):
-            self.table.setItem(r, 2, QtWidgets.QTableWidgetItem(pack_name(path or name, self.prefix.text(),
-                                                                          self.suffix.text())))
-            self.table.setItem(r, 3, QtWidgets.QTableWidgetItem(where))
-
-    def browse(self):
-        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Pack and Go", self.folder.text())
-        if d:
-            self.folder.setText(d)
-
-    def browse_zip(self):
-        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Pack and Go", self.zip.text(), "Zip file (*.zip)")
-        if p:
-            self.zip.setText(p)
-
-    def save(self):
-        if self.to_zip.isChecked():
-            self.done_paths = pack_and_go(self.doc, "", self.prefix.text(), self.suffix.text(), self.zip.text())
-        else:
-            self.done_paths = pack_and_go(self.doc, self.folder.text(), self.prefix.text(), self.suffix.text())
-        self.accept()
-
-
 _PRINTER = []
 
 
@@ -673,7 +558,7 @@ def cut_list_rows(part):
         rows.append([str(n), str(count), d, length])
     sheets = _sheet_items(part) if len(rows) == 1 else []
     if sheets:
-
+        # a sheet metal part's cut list: SolidWorks' sheet metal properties
         rows = [["ITEM NO.", "QTY.", "DESCRIPTION", "BOUNDING BOX LENGTH", "BOUNDING BOX WIDTH",
                  "SHEET METAL THICKNESS", "MATERIAL"]]
         for n, it in enumerate(sheets, 1):
@@ -900,7 +785,7 @@ DRAWING_MENUS = (
     ("&View", (
         ("Redraw", "SWStyle_Redraw|TechDraw_RedrawPage"),
         ("Screen Capture", (("Image Capture", "Std_ViewScreenShot"),
-
+                            # mbar-1126: SW MENU 33 has the video pair too; only the one that applies shows
                             ("Record Video...", "SWStyle_RecordVideo"),
                             ("Stop Video Record", "SWStyle_StopVideoRecord"))), S,
         ("Display", (
@@ -936,9 +821,9 @@ DRAWING_MENUS = (
         ("Full Screen", "Std_MainFullscreen"),
     )),
     # Insert: the features thread's drawing Insert menu (features/45, MENU 33 order); its drawing-only entries
-
-
-
+    # from here: Annotations > Block... FreeWorks_DrawInsertBlock, Tables > Weldment Cut List
+    # FreeWorks_DrawWeldmentCutList, Weld / Bend / Punch Table, Make Section Line, Hyperlink... on a drawing
+    # FreeWorks_DrawHyperlink.
     ("&Tools", (
         ("FreeCAD Applications", (("FreeCAD Task Scheduler...", "SWStyle_TaskScheduler"),)),
         ("Lifecycle and Collaboration", (("Lock", "SWStyle_MakeReadOnly"), ("Unlock", "SWStyle_GetWriteAccess"),
@@ -946,7 +831,7 @@ DRAWING_MENUS = (
         ("Xpress Products", (("Design Automation...", "SWStyle_DriveWorksXpress"),)), S,
         ("Selection", (("Select", "FreeWorks_DrawSelectTool"), ("Magnified Selection", "SWStyle_MagnifiedSelection"),
                        ("Box Selection", "SWStyle_BoxSelection"), ("Lasso Selection", "SWStyle_LassoSelection"),
-                       ("Select over Geometry", "FreeWorks_DrawSelectOverGeometry|SWStyle_BoxSelection|Std_BoxSelection"),
+                       ("Select over Geometry", "FreeWorks_DrawSelectOverGeometry|SWStyle_BoxSelection|Std_BoxSelection"),     # SW 2024: after Lasso; drawrows-1126: land353 T
                        ("Select All", "FreeWorks_DrawSelectAll|Std_SelectAll"),
                        ("Invert Selection", "SWStyle_InvertSelection"))), S,
         ("Compare", (
@@ -978,7 +863,7 @@ DRAWING_MENUS = (
         ("Align", (
             ("Align Left", "FreeWorks_DrawAlignLeft"), ("Align Right", "FreeWorks_DrawAlignRight"),
             ("Align Top", "FreeWorks_DrawAlignTop"), ("Align Bottom", "FreeWorks_DrawAlignBottom"),
-
+            # menubar-1121: in SolidWorks' order (sldresu MENU 33): Align Between Lines before the first line, Space
             # Evenly and Align Collinear by those names, the DimText rows in the same group; Align Parallel/Concentric
             # is under Tools > Dimensions there. Break Alignment (FreeCAD's own) stays, after Stagger.
             ("Align Horizontal", "FreeWorks_DrawAlignHorizontal"), ("Align Vertical", "FreeWorks_DrawAlignVertical"),
@@ -999,7 +884,7 @@ DRAWING_MENUS = (
                        ("Remove From Group", "FreeWorks_DrawDimBreakAlignment"),
                        ("Ungroup", "FreeWorks_DrawDimBreakAlignment"))),
         )), S,
-        ("Sketch Entities", (
+        ("Sketch Entities", (      # SolidWorks' drawing Tools > Sketch Entities, in its order (land88)
             ("Line", "FreeWorks_DrawSketchLine"), ("Corner Rectangle", "FreeWorks_DrawSketchRectangle"),
             ("Center Rectangle", "FreeWorks_DrawSketchCenterRectangle"),
             ("3 Point Corner Rectangle", "FreeWorks_DrawSketch3PointCornerRect"),
@@ -1068,7 +953,7 @@ DRAWING_MENUS = (
             ("Path Length", "TechDraw_ExtensionArcLengthAnnotation"),
             ("Chamfer", "FreeWorks_DrawChamferDimension"), S,
             ("Attach Dimensions", "TechDraw_DimensionRepair"),
-            ("Align Collinear/Radial", "FreeWorks_DrawDimAlignCollinear"),
+            ("Align Collinear/Radial", "FreeWorks_DrawDimAlignCollinear"),       # menubar-1121: as SolidWorks
             ("Align Parallel/Concentric", "FreeWorks_DrawDimAlignParallel"),
             ("Dangling Annotations...", "FreeWorks_DrawDanglingAnnotations"), S,
             ("Autodimension...", "FreeWorks_DrawAutodimension"),
@@ -1076,7 +961,7 @@ DRAWING_MENUS = (
         ("Relations", (
             ("Add...", "FreeWorks_DrawAddRelation"), ("Display/Delete...", "FreeWorks_DrawDisplayDeleteRelations"),
             ("Scan Equal...", "FreeWorks_DrawScanEqual"), ("Constrain All", "FreeWorks_DrawConstrainAll"),
-            ("Quick Snaps", "fn:draw_quick_snaps"),
+            ("Quick Snaps", "fn:draw_quick_snaps"),     # toolsins-1126: a submenu, as SolidWorks (MENU 33)
         )),
         ("Block", (
             ("Make", "FreeWorks_DrawMakeBlock"), ("Edit", "FreeWorks_DrawEditBlock"),
@@ -1192,7 +1077,7 @@ TOGGLES = {"FreeWorks_DrawShowAnnotations": "SWShowAnnotations", "FreeWorks_Draw
 
 
 def save_first(doc, what):
-    ""
+    """SolidWorks keeps Pack and Go / Find References live on a new drawing and asks to save it first."""
     r = QtWidgets.QMessageBox.question(Gui.getMainWindow(), what,
                                        "%s needs the drawing saved. Save it now?" % what,
                                        QtWidgets.QMessageBox.Save | QtWidgets.QMessageBox.Cancel,
@@ -1203,7 +1088,7 @@ def save_first(doc, what):
         Gui.setActiveDocument(doc.Name)
         if D.temp_path(doc):
             return bool(D.save_as_first(doc)) and not D.temp_path(doc)   # a new drawing: its first Save
-        return D.save_model(doc)
+        return D.save_model(doc)                 # the FreeWorks Save As box, not Std_SaveAs's native one
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: %s: %s\n" % (what, error))
     return bool(doc.FileName)
@@ -1311,7 +1196,7 @@ class _Command:
         elif n == "FreeWorks_DrawZoneLines":
             zone_lines(page)
         elif n in ("FreeWorks_DrawFindReferences", "FreeWorks_DrawPackAndGo"):
-
+            # fh198: the one Find References / Pack and Go of the File menu, as SolidWorks has one for
             # parts, assemblies and drawings (this drawing-only box had no Include, Flatten or Help)
             from . import filecmds
             App.setActiveDocument(doc.Name)
@@ -1335,7 +1220,7 @@ class _Command:
                     raise
                 doc.commitTransaction()
         elif n == "FreeWorks_DrawWeldmentCutList":
-            from . import drawtables
+            from . import drawtables       # SolidWorks' Weldment Cut List PM, then click to place
             D._show(drawtables.WeldmentCutListPanel(page))
         elif n in ALIGN:
             doc.openTransaction(COMMANDS[n][0])
@@ -1417,7 +1302,7 @@ _FILTER = []
 def register():
     try:
         from . import drawprint
-        drawprint.register()
+        drawprint.register()            # SolidWorks' Page Setup, Print Preview and Print for a drawing
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: drawing print: %s\n" % error)
     for name in COMMANDS:

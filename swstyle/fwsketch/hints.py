@@ -67,15 +67,15 @@ HINTS = {
 }
 
 
-
-
-
+# SolidWorks' prompt on the left of the status bar while a sketch tool runs (the beginner
+# propeller video, SW 2020: "Click first, second and then third corner to complete."); the
+# others in FreeWorks' own words. Shown alongside the input hints, written only over an empty
 # status bar or one of its own prompts, so it never covers another message.
 PROMPTS = {
     "3 Point Corner Rectangle": "Click first, second and then third corner to complete.",
     "Parallelogram": "Click first, second and then third corner to complete.",
     "3 Point Center Rectangle": "Click the center, the middle of a side and then a corner to complete.",
-
+    # a tuple: one prompt per tool state (None: no prompt in that state). SW 2017 car surface
     # video: once the spline has its first point
     "Spline": (None, "Double click to end the spline at the cursor or escape to end it at the last point"),
 }

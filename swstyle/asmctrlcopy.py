@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' copy by dragging, in an assembly.
 
-
-
-
-
-
-
+- Ctrl+drag a component in the graphics area: a new instance of it comes off the original and
+  follows the pointer (in the screen's plane); the release leaves it there, with no mates, as one
+  undo step ("Copy Component"). A Ctrl+click without a drag still picks as before.
+- Drag a component from the FeatureManager tree into the graphics area: a new instance is
+  placed where it is dropped (its centre under the pointer).
+"""
 
 _FW_SEEN = set()
 
@@ -258,7 +258,7 @@ def _accept_drops():
 
 
 def _app_filter(name, types, flt, on=True):
-    ""
+    """FreeWorks' one application event filter (events.py) when it is there, else Qt's own."""
     try:
         from . import events
         if on:

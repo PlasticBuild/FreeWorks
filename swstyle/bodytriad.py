@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
-
+"""SolidWorks' triad in Move/Copy Body: while the PropertyManager is open, a triad sits at the
+picked bodies' centre. Drag an arm (X red, Y green, Z blue) to move the bodies along that axis, or
+drag a ring to turn them about that axis; the PropertyManager's Delta X/Y/Z or X/Y/Z angle follows,
+so the page keeps the preview, OK/Cancel and the Undo step. Escape during a drag puts the value back.
+A ring drag turns about the triad's centre (its Rotation Origin is set there when nothing is turned
+yet). The move is rounded to STEP mm and the turn to STEP_DEG degrees.
+"""
 
 _FW_SEEN = set()
 

@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Explode Line Sketch and Smart Explode Lines.
 
+Explode Line Sketch makes 3DExplode1 and opens Route Line: pick two items on exploded components
+(a round face or edge: its axis; a flat face: its centre and normal; a vertex) and a line joins
+them, along the first item's axis and then across (or Along XYZ: along X, Y and Z in turn), drawn
+dash-dot as SolidWorks' explode lines. More picks make more lines; Undo Last Line takes one back.
+The lines hang on the components: they follow them when the steps change, and show only while
+the assembly is exploded (Explode / Collapse shows and hides them).
 
+Smart Explode Lines (the exploded view's right-click, and the Explode Line Sketch PM's button):
+a line from each moved component back to where it was collapsed.
 
-
-
-
-
-
-
-
-
-
-
-
-
+Jog Line (the Explode Line Sketch PM's button, as SolidWorks' Explode Sketch toolbar): with it on,
+click a segment of a line: a jog goes in there, a step sideways out of the segment and back, in
+the view's plane; Jog distance sets how far it steps out, Flip Jog the side. Undo Last Jog takes
+the last one out."""
 
 _FW_SEEN = set()
 
@@ -99,10 +99,10 @@ def at(doc, end):
 
 
 def path(a, da, b, along_xyz=False, db=None, alternate=False, reverse=False):
-    ""
-
-
-
+    """The line's points from a to b: straight when b is on a's axis; else along a's axis to b's
+    level, then across; Along XYZ: X, then Y, then Z. Alternate Path: the other way round (across
+    first, then along b's axis; Along XYZ: Z, Y, X). Reverse: out the other side of a's item,
+    past b and back (SolidWorks' Reverse flips the route's direction)."""
     if along_xyz:
         if alternate:
             pts = [a, V(a.x, a.y, b.z), V(a.x, b.y, b.z), b]
@@ -437,11 +437,16 @@ def install():
     ax.explode, ax.collapse = explode, collapse
     ax._fw_lines = True
     _patch_view_menu()
+    try:
+        from . import asmsmartlines         # Smart Explode Lines PM and feature (off by default)
+        asmsmartlines.install()
+    except Exception as _fw_err:
+        _fw_log("asmexplines:smartpm", _fw_err)
 
 
 def _patch_view_menu():
-    ""
-
+    """Smart Explode Lines on the exploded view's right-click (FreeCAD's Assembly module may load
+    after FreeWorks: tried again at each explode)."""
     ax = _ax()
     try:
         cls = ax._cv().ViewProviderExplodedView

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks' own pages for Mirror, Linear Pattern and Circular Pattern also when FreeCAD's
+commands start (a menu, the context toolbar, Gui.runCommand) and when an existing feature is
+edited (Edit Feature, a double-click in the tree).
 
-
-
-
-
-
-
-
-
+FreeCAD's panels open with "Add feature" / "Remove feature" switched off and an empty list, so
+clicks did nothing; SolidWorks opens the PropertyManager with its first box taking picks. New
+features go to the pages in mirrorpm.py / patternpm.py; an edit opens the same page filled from
+the feature (its references, spacing, instances, features or bodies) and changes that feature in
+one Undo step. Clearing every pick while editing keeps the feature as it was until OK.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -115,6 +115,10 @@ def _load_mirror(panel, f):
     panel.whole = getattr(f, "TransformMode", "Features") == "Whole shape"
     panel.features = [] if panel.whole else list(f.Originals)
     panel.plane = _ref(f.MirrorPlane)
+    if "GeometryPattern" in f.PropertiesList:
+        previous = panel.geometry.blockSignals(True)
+        panel.geometry.setChecked(bool(f.GeometryPattern))
+        panel.geometry.blockSignals(previous)
     panel.active = "features"
 
 
@@ -139,8 +143,8 @@ def _first(value):
 
 
 def _load_own_pattern(panel, f):
-    ""
-
+    """FreeWorks' own pattern feature (made for Instances to Skip, Pattern seed only...) back
+    onto the page it was made from."""
     from . import patterns
     panel.whole = False
     panel.features = [o for o, _ in _links(getattr(f, "Features", []))]
@@ -157,12 +161,12 @@ def _load_own_pattern(panel, f):
         d2["value"] = float(f.Spacing2)
         d2["count"] = int(f.Count2)
         d2["seed"] = bool(f.SeedOnly)
-
+        # Symmetric (SolidWorks 2022+) is saved as Direction 1 the other way, seed only
         d2["symmetric"] = bool(f.UseDirection2 and f.SeedOnly and d2["ref"] is not None and d2["ref"] == d1["ref"]
                                and d2["reverse"] != d1["reverse"] and d2["count"] == d1["count"]
                                and abs(d2["value"] - d1["value"]) < 1e-9)
         if d2["symmetric"]:
-
+            # the page shows Direction 2 as SolidWorks does under Symmetric: nothing of its own
             d2.update(ref=None, reverse=False, seed=False, count=1)
         for k, d in ((1, d1), (2, d2)):
             # Up to reference (features/103): files made before it lack the fields
@@ -190,7 +194,7 @@ def _load_own_pattern(panel, f):
     panel.geometry = bool(f.GeometryPattern)
     panel.propagate = bool(f.Propagate)
     if hasattr(panel, "load_vary") and "VaryInstances" in f.PropertiesList:
-        panel.load_vary(f)
+        panel.load_vary(f)          # Instances to Vary (Linear, and Circular since SolidWorks 2022)
 
 
 def _load_own_mirror(panel, f):
@@ -207,9 +211,13 @@ def _load_own_mirror(panel, f):
 
 
 def kind_of(feature):
-    ""
+    """"mirror", "linear" or "circular" for FreeCAD's feature or FreeWorks' own, else None."""
     from . import patterns
     type_id = feature.TypeId
+    if type_id == "PartDesign::FeaturePython":
+        from swfiles.native_pattern_mirror import is_pattern_mirror
+        if is_pattern_mirror(feature):
+            return "mirror"
     if type_id == MIRROR:
         return "mirror"
     if type_id == LINEAR:
@@ -227,8 +235,8 @@ def kind_of(feature):
 
 
 def edit_panel(feature):
-    ""
-
+    """The FreeWorks page for an existing mirror or pattern (FreeCAD's or FreeWorks' own), filled
+    from it: the same page Create opened. Shown by open_edit, or by the feature's own setEdit."""
     body = feature.getParentGeoFeatureGroup()
     kind = kind_of(feature)
     if body is None or kind is None:
@@ -238,7 +246,8 @@ def edit_panel(feature):
     if kind == "mirror":
         from . import mirrorpm
         panel = mirrorpm.MirrorPanel(doc, body, [])
-        (_load_own_mirror if own else _load_mirror)(panel, feature)
+        from swfiles.native_pattern_mirror import is_pattern_mirror
+        (_load_own_mirror if own and not is_pattern_mirror(feature) else _load_mirror)(panel, feature)
         panel.mirror = feature
     else:
         from . import patternpm
@@ -280,7 +289,7 @@ def edit_panel(feature):
 
 
 def open_edit(feature):
-    ""
+    """Edit an existing mirror or pattern on its FreeWorks page."""
     panel = edit_panel(feature)
     if panel is None:
         return False
@@ -447,7 +456,7 @@ class _GuiObserver:
 
 
 def _has_body():
-    ""
+    """The FreeWorks pages need an active body (their commands fall back to FreeCAD's without)."""
     try:
         from . import refplane
         return App.ActiveDocument is not None and refplane.body_of(App.ActiveDocument) is not None
@@ -499,7 +508,7 @@ def _hook_commands():
 
 
 def _patch_pages():
-    ""
+    """Esc on the FreeWorks Mirror / Pattern pages (see hook_escape)."""
     try:
         from . import mirrorpm, patternpm
     except Exception:
@@ -517,7 +526,7 @@ def _patch_pages():
 
 
 def _own_pages():
-    ""
+    """Edit Feature on FreeWorks' own mirror / pattern features opens the Create page, filled."""
     try:
         from . import patterns
         for spec in (patterns.LINEAR, patterns.CIRCULAR, patterns.MIRROR):

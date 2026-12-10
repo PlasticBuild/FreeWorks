@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Evaluate tools built on Part shapes: Section Properties, Interference Detection,
+Draft Analysis, Geometry Analysis, Performance Evaluation, Symmetry Check and Check.
 
-
-
-
-
-
-
+Each tool is a FreeCAD command (SWStyle_<Name>) with a small report window in the layout of
+the SolidWorks dialog or PropertyManager named in its docstring (SolidWorks 2024 help, see
+reverse-engineering/03-buttons/BUTTONS.md). Face colours a tool shows are put back when its
+window closes; nothing is added to the document.
+"""
 
 _FW_SEEN = set()
 
@@ -104,7 +104,7 @@ def _f(v, n=2):
 
 
 # ------------------------------------------------------------------ the document's units
-
+# SolidWorks shows the Evaluate tools' lengths, areas and volumes in the document's units (Document
 # Properties > Units); the computing stays in mm. unitspage.length_unit gives the unit.
 POWER_MARK = {1: "", 2: "\u00b2", 3: "\u00b3"}
 
@@ -438,7 +438,7 @@ def section_report(faces, frame=None, frame_label=None, sketch=None):
     if d is None:
         return "Select planar faces or a sketch with closed contours, then press Recalculate."
     faces, area, c, m, n0 = d["faces"], d["area"], d["center"], d["m"], d["normal"]
-
+    # the report's units: the document's, or Options... > Use custom settings (inches in IPS, as SolidWorks)
     try:
         from . import massprops
         _sym, k, unit = massprops.SYSTEMS[massprops.report_system()][:3]
@@ -502,10 +502,10 @@ def _polar(m, n):
 
 
 class SectionPropertiesWindow(ReportWindow):
-    ""
-
-
-
+    """SolidWorks: Tools > Evaluate > Section Properties: Options..., Recalculate, the Selected
+    items box (follows the picks), Report coordinate values relative to, the report, Show output
+    coordinate system in corner of window, Print..., Copy to Clipboard, Close. The principal axes
+    are drawn at the centroid as SolidWorks does."""
 
     def __init__(self):
         super().__init__("Section Properties")
@@ -677,8 +677,8 @@ def interferences(objs, tol=1e-6):
 
 
 class InterferenceWindow(ReportWindow):
-    ""
-
+    """SolidWorks: Tools > Evaluate > Interference Detection (HIDD_DVE_INTERFERENCE.htm),
+    multibody part version: Calculate, results with volumes, red highlight."""
 
     def __init__(self):
         super().__init__("Interference Detection", ["Interference", "Volume (%s)" % unit_name(3)])
@@ -706,6 +706,13 @@ class InterferenceWindow(ReportWindow):
 @command("SWStyle_InterferenceDetection", "Interference Detection",
          "Finds overlapping volumes between the bodies of the part.")
 def interference_detection():
+    try:                    # interferencepm-050: SolidWorks' PropertyManager in an assembly (switch on)
+        from . import interferencepm
+        panel = interferencepm.open_pm()
+        if panel is not None:
+            return panel
+    except Exception as _fw_err:
+        _fw_log("evaluate.py:interferencepm", _fw_err)
     return _show(InterferenceWindow)
 
 
@@ -771,8 +778,8 @@ def _pull_from_selection():
 
 
 class DraftAnalysisWindow(ReportWindow):
-    ""
-
+    """SolidWorks: View > Display > Draft Analysis (HIDD_DVE_DRAFT_ANALYSIS_features.htm):
+    Direction of Pull, Draft Angle, face classification colours with counts."""
 
     def __init__(self):
         super().__init__("Draft Analysis", ["Face classification", "Faces"])
@@ -826,7 +833,7 @@ def draft_analysis():
 
 # ------------------------------------------------------------------ Geometry Analysis
 def geometry_problems(objs, edge_len=0.1, face_angle=10.0):
-    ""
+    """Short edges, small faces, sliver faces, knife edges (SolidWorks' Geometry Analysis options)."""
     found = []
     for obj in objs:
         shape = obj.Shape
@@ -860,7 +867,7 @@ def geometry_problems(objs, edge_len=0.1, face_angle=10.0):
 
 
 class GeometryAnalysisWindow(ReportWindow):
-    ""
+    """SolidWorks: Tools > Geometry Analysis (t_running_geometry_analysis.htm)."""
 
     def __init__(self):
         super().__init__("Geometry Analysis", ["Problem", "Body", "Entity", "Value"])
@@ -896,8 +903,8 @@ def geometry_analysis():
 
 # ------------------------------------------------------------------ Performance Evaluation
 def is_feature(obj):
-    ""
-
+    """A row of SolidWorks' feature list: a body's features and sketches, or a loose solid or
+    surface feature; not the tree's folders, bodies, notes, markups or comments."""
     if obj.isDerivedFrom("App::DocumentObjectGroup") or obj.TypeId in ("PartDesign::Body", "App::Annotation",
                                                                         "Spreadsheet::Sheet", "App::Part"):
         return False
@@ -1003,8 +1010,8 @@ def _key(face):
 
 
 def feature_graphics(obj, deviation=None):
-    ""
-
+    """(faces, graphics triangles) a feature adds to the part (SolidWorks 2025's Performance Evaluation
+    columns): the faces of its result that its base did not have, tessellated at the part's quality."""
     try:
         shape = obj.Shape
         if shape.isNull() or not shape.Faces:
@@ -1034,7 +1041,7 @@ def feature_graphics(obj, deviation=None):
 
 
 def performance_sections(doc, times):
-    ""
+    """SolidWorks' Performance Evaluation sections: [(section, [(row, value)])]."""
     total = sum(t for _, t in times)
     bodies = visible_bodies(doc)
     solids = sum(len(b.Shape.Solids) for b in bodies)
@@ -1092,14 +1099,14 @@ def performance_sections(doc, times):
 
 
 class PerformanceWindow(ReportWindow):
-    ""
-
-
-
+    """SolidWorks: Tools > Evaluate > Performance Evaluation (the older Feature Statistics): Open,
+    Rebuild, Graphics and Settings Performance and the part's statistics, then every feature's
+    rebuild time, slowest first or in feature order (click the column titles), Refresh, Print...,
+    Copy to Clipboard."""
 
     def __init__(self):
         super().__init__("Performance Evaluation", ["Feature", "Time %", "Time (s)", "Faces", "Graphics Triangles"])
-        self.graphics = {}
+        self.graphics = {}          # feature name -> (faces, triangles), SolidWorks 2025's columns
         self.recalc.setText("Refresh")
         self.sections = QtWidgets.QTreeWidget()
         self.sections.setObjectName("SWPerformanceSections")
@@ -1118,7 +1125,7 @@ class PerformanceWindow(ReportWindow):
             lambda col: self.order.setCurrentIndex(1 if col == 0 else 2 if col in (3, 4) else 0))
         self.table.setObjectName("SWPerformanceFeatures")
         self.times = []
-
+        # SolidWorks' Feature Statistics / Performance Evaluation: Print as well as Copy
         self.print_button = QtWidgets.QPushButton("Print...")
         self.print_button.setObjectName("SWPerformancePrint")
         self.print_button.clicked.connect(self.print_report)
@@ -1251,7 +1258,7 @@ def symmetric_faces(shape, base, normal, tol=1e-3):
 
 
 class SymmetryWindow(ReportWindow):
-    ""
+    """SolidWorks: Tools > Symmetry Check (HIDD_SYMCHECK_MAINPAGE.htm), manual face check."""
 
     def __init__(self):
         super().__init__("Symmetry Check", ["Faces", "Count"])
@@ -1299,7 +1306,7 @@ def symmetry_check():
 @command("SWStyle_Check", "Check",
          "Checks the selected bodies, or every visible body, for invalid geometry.")
 def check():
-    ""
+    """SolidWorks: Tools > Evaluate > Check (HIDD_CHECK_ENTITY.htm), scope All by default."""
     if not Gui.Selection.getSelection():
         doc = App.ActiveDocument
         for obj in visible_bodies():
@@ -1336,7 +1343,7 @@ def install():
             Gui.addCommand(name, _Cmd(name))
     _installed = True
     try:
-        from . import evalpm
+        from . import evalpm        # the tools' full SolidWorks boxes and PropertyManagers
         evalpm.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Evaluate boxes: %s\n" % error)

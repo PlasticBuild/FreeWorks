@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks CommandManager layout mapped onto real FreeCAD commands.
 
-
-
-
-
-
+Every button names the FreeCAD commands it runs (first one that exists wins)
+and the SolidWorks icon family it shows. Buttons with no FreeCAD backend stay
+visible but disabled, the same way SolidWorks greys out tools that do not
+apply, and say so in their tooltip.
+"""
 
 
 class Cmd:
@@ -72,7 +72,7 @@ c("Export", "Export", ("Std_Export",), "STANDARD_SAVEAS")
 c("Import", "Import", ("Std_Import",), "STANDARD_OPEN")
 c("Print", "Print", ("SWStyle_Print", "Std_Print"), "STANDARD_PRINT")
 c("PrintPreview", "Print Preview", ("SWStyle_PrintPreview", "Std_PrintPreview"), "STANDARD_PRINT_PREVIEW")
-
+# qatflyout-1119: SolidWorks' Print flyout also has Page Setup and Print3D (drawn icons, nothing copied)
 c("PageSetup", "Page Setup", ("SWStyle_PageSetup",), "STANDARD_PAGE_SETUP",
   "Sets the paper, orientation, scale and margins for printing.")
 c("Print3D", "Print3D", ("SWStyle_Print3D",), "STANDARD_PRINT3D", "Sends the part to a 3D printer through the slicer.")
@@ -95,7 +95,7 @@ c("Options", "Options", ("SWStyle_Options", "Std_DlgPreferences"), "STANDARD_OPT
 c("Customize", "Customize", ("SWStyle_Customize", "Std_DlgCustomize"), "STANDARD_OPTIONS",
   "Customizes toolbars, shortcut bars, commands, menus, keyboard shortcuts and mouse gestures.")
 c("Macros", "Macros", ("Std_DlgMacroExecute",), "TOOLS_EQNS")
-
+# SolidWorks' Macro toolbar (macrobuttons.py): Run, Record, Stop, New, Edit; New Macro Button is a Customize command
 c("MacroRun", "Run Macro", ("SWStyle_MacroRun",), "TOOLS_EQNS", "Runs a macro file.")     # extapps91
 c("MacroRecord", "Record Macro", ("Std_DlgMacroRecord",), "TOOLS_EQNS", "Starts recording what you do into a macro file.")
 c("MacroStop", "Stop Macro Recording", ("SWStyle_MacroStop",), "TOOLS_EQNS", "Stops recording the macro and saves it.")
@@ -118,6 +118,8 @@ c("BossSweep", "Swept Boss/Base", ("PartDesign_AdditivePipe",), "FEATURES_SWEPT_
   "Sweeps a closed profile along an open or closed path to create a solid feature.")
 c("BossLoft", "Lofted Boss/Base", ("PartDesign_AdditiveLoft",), "FEATURES_LOFTED_BOSS",
   "Adds material between two or more profiles to create a solid feature.")
+c("ThreeSectionLoft", "Compatible Loft", ("FreeWorks_ThreeSectionLoft",), "FEATURES_LOFTED_BOSS",
+  "Lofts through three origin-centered circles with interpolation that can be saved to a SOLIDWORKS Part file.")
 c("BossBoundary", "Boundary Boss/Base", ("SWStyle_BoundaryBoss", "PartDesign_AdditiveLoft"), "FEATURES_BOUNDARY_BOSS",
   "Adds material through closed profiles in one direction, steered by guide curves in the other.")
 c("BossHelix", "Helix Boss", ("PartDesign_AdditiveHelix",), "FEATURES_SWEPT_BOSS",
@@ -195,7 +197,7 @@ c("LiveSection", "Live Section Plane", ("SWStyle_LiveSectionPlane", "SWStyle_Sec
 c("ConvertToMesh", "Convert to Mesh Body", ("SWStyle_ConvertToMesh", "Mesh_FromPartShape", "MeshPart_Mesher"), None,
   "Makes a mesh body from a solid.")
 c("SegmentMesh", "Segment Mesh", ("SWStyle_SegmentMesh", "Mesh_Segmentation"), "FEATURES_SEGMENT_MESH", "Splits a mesh into regions.")
-
+# cmfly-1126: SolidWorks 2024 says Project Curve (read 17); Insert > Curve keeps its "Projected..."
 c("ProjectedCurve", "Project Curve", ("SWStyle_ProjectedCurve", "Part_ProjectionOnSurface"), None,
   "Projects a sketch onto faces, or two sketches into one 3D curve.")
 c("HelixSpiral", "Helix and Spiral", ("SWStyle_HelixSpiral", "PartDesign_AdditiveHelix"), None,
@@ -398,7 +400,7 @@ c("DrawSketchThreePointArc", "3 Point Arc", ("FreeWorks_DrawSketchThreePointArc"
 c("DrawSketchPolygon", "Polygon", ("FreeWorks_DrawSketchPolygon",), "SKETCH_POLYGON", "Sketches a polygon on the drawing sheet.")
 c("DrawSketchEllipse", "Ellipse", ("FreeWorks_DrawSketchEllipse",), "SKETCH_ELLIPSE", "Sketches an ellipse on the drawing sheet.")
 c("DrawSketchText", "Text", ("FreeWorks_DrawSketchText",), "SKETCH_TEXT", "Sketches text on the drawing sheet.")
-
+# drawings-land44 (drawsketchedit.py): the rest of SolidWorks' drawing Sketch tab (read sw-read-2 A1)
 c("DrawSketchMidpointLine", "Midpoint Line", ("FreeWorks_DrawSketchMidpointLine",), "SKETCH_LINE", "Sketches a line from its midpoint on the drawing sheet.")
 c("DrawSketchFillet", "Sketch Fillet", ("FreeWorks_DrawSketchFillet",), "SKETCH_FILLET", "Rounds the corner between two sketch entities on the sheet.")
 c("DrawSketchChamfer", "Sketch Chamfer", ("FreeWorks_DrawSketchChamfer",), "SKETCH_CHAMFER", "Bevels the corner between two sketch entities on the sheet.")
@@ -453,9 +455,9 @@ c("SketchPicture", "Sketch Picture", ("SWStyle_SketchPicture", "Std_ViewLoadImag
 c("AlignSketch", "Align Sketch", ("Sketcher_ReorientSketch",), None, "Turns the sketch's axes to line up with an edge or the grid.")
 c("AlignGridOrigin", "Align Grid/Origin", ("SWStyle_AlignGridOrigin",), "SKETCH_ALIGN_GRID",
   "Moves the sketch's origin to a point and turns its grid along a line; the sketch stays where it is.")
-c("AddTangencyControl", "Add Tangency Control", ("FreeWorks_Sketch3DAddTangencyControl", "Sketcher_BSplineInsertKnot"), None,
+c("AddTangencyControl", "Add Tangency Control", ("FreeWorks_Sketch3DAddTangencyControl", "FreeWorks_AddTangencyControl", "Sketcher_BSplineInsertKnot"), None,
   "Adds a tangent handle where you click on the spline.")
-c("AddCurvatureControl", "Add Curvature Control", ("FreeWorks_Sketch3DAddCurvatureControl", "Sketcher_BSplineInsertKnot"), None,
+c("AddCurvatureControl", "Add Curvature Control", ("FreeWorks_Sketch3DAddCurvatureControl", "FreeWorks_AddCurvatureControl", "Sketcher_BSplineInsertKnot"), None,
   "Adds a curvature handle where you click on the spline.")
 c("ConvertToStyleSpline", "Convert to Style Spline", ("FreeWorks_Sketch3DConvertStyleSpline", "Sketcher_BSplineConvertToNURBS"), None,
   "Changes the picked spline into a Style Spline (its control vertices).")
@@ -486,7 +488,7 @@ c("PenRuler", "Ruler", ("FreeWorks_PenRuler",), "PEN_RULER", "Lays a ruler: ink 
 c("PenProtractor", "Protractor", ("FreeWorks_PenProtractor",), "PEN_PROTRACTOR", "Lays a protractor: ink drawn along its rim comes out round.")
 c("PenConvertToShape", "Convert to Shape", ("FreeWorks_PenConvertToShape",), "PEN_CONVERT_TO_SHAPE", "Turns the ink into lines, arcs and circles.")
 c("PenConvertToEntities", "Convert to Entities", ("FreeWorks_PenConvertToEntities",), "PEN_CONVERT_TO_ENTITIES", "Turns the ink into splines.")
-
+# ---- the Sketch Ink tab (fwsketch-fix47): SolidWorks 2024's groups, cm-options.txt Tab3
 c("PenPowerModify", "Power Modify", ("FreeWorks_PenPowerModify",), "PEN_POWER_MODIFY",
   "Scratch back and forth over sketch entities or ink to delete them.")
 c("PenTouch", "Ink with Touch", ("FreeWorks_PenTouch",), "PEN_TOUCH", "Draws ink with a finger on a touch screen too.")
@@ -668,7 +670,7 @@ c("DerivedSketch", "Derived Sketch", ("SWStyle_DerivedSketch",), None,
   "Pick a sketch and a plane or face: a copy goes on the plane and follows the original's dimensions.")
 c("SketchDimensionDriven", "Sketch Dimension Driven", ("Sketcher_ToggleDrivingConstraint",), None,
   "Switches a picked dimension between driving and driven.")
-
+# FreeCAD's polyline, patched (relations thread, patch 05) to draw like the SolidWorks Line
 # tool: segments chain, back over the end point and away gives a tangent or normal arc,
 # A switches line/arc, one Esc ends the tool.
 c("Line", "Line", ("FreeWorks_Line", "Sketcher_CreatePolyline",), "SKETCH_LINE",
@@ -790,7 +792,7 @@ c("MalformedRelations", "Select Malformed Relations", ("Sketcher_SelectMalformed
   "Selects the relations that point at missing geometry (FreeCAD).")
 c("PartiallyRedundantRelations", "Select Partially Redundant Relations", ("Sketcher_SelectPartiallyRedundantConstraints",),
   "OVERLAY_FMTREE_WARNING", "Selects the relations that are partly said by others (FreeCAD).")
-
+# FreeCAD's sketch display helpers, kept reachable (FC-to-SW map item 3; no SolidWorks counterpart)
 c("SplineShowDegree", "Show Degree", ("Sketcher_BSplineDegree",), None, "Shows or hides the degree of every spline (FreeCAD).")
 c("SplineShowKnotMultiplicity", "Show Knot Multiplicity", ("Sketcher_BSplineKnotMultiplicity",), None,
   "Shows or hides the knot multiplicity of every spline (FreeCAD).")
@@ -842,7 +844,7 @@ c("QuickSnaps", "Quick Snaps", ("Sketcher_Snap", "Sketcher_Grid"), "FLYOUT_QUICK
 c("SketchGrid", "Grid", ("Sketcher_Grid",), "SKETCH_GRID_SNAP")
 c("ViewSketch", "Normal To Sketch", ("Sketcher_ViewSketch",), "VIEWORIENT_NORMAL_TO")
 c("SectionSketch", "Section View", ("Sketcher_ViewSection",), "I3DVIEW_SECT_VIEW")
-
+# FreeCAD Sketcher commands with no SolidWorks counterpart, kept reachable (reach-1113)
 c("MergeSketches", "Merge Sketches", ("Sketcher_MergeSketches",), None,
   "Makes one new sketch from the sketches picked in the tree (FreeCAD).")
 c("MirrorSketch", "Mirror Sketch", ("Sketcher_MirrorSketch",), None,
@@ -985,7 +987,7 @@ c("SM_InsertBends", "Insert Bends", ("SWStyle_SMInsertBends", "SheetMetal_AddBen
   "Turns a shelled part into sheet metal by adding bends at its sharp edges.")
 c("SM_Rip", "Rip", ("SWStyle_SMRip", "SheetMetal_AddJunction"), "SM_RIP", "Cuts a gap along an edge so the part can unfold.")
 c("SM_Gusset", "Sheet Metal Gusset", ("SWStyle_SMGusset",), "SM_GUSSET", "Presses a stiffening rib across a bend.")
-
+# SheetMetal add-on tools with no SolidWorks button: kept on the tab's end so none is lost (rcmenus pkg128)
 c("SM_BaseShape", "Base Shape", ("SheetMetal_BaseShape",), None,
   "Makes a ready sheet metal shape (box, channel, angle, hat) from a few sizes.", caption="Base\nShape")
 c("SM_NewSketch", "Sheet Metal Sketch", ("PartDesign_NewSketch", "Sketcher_NewSketch", "SheetMetal_NewSketch"), None,
@@ -1037,7 +1039,7 @@ c("ViewBottom", "Bottom", ("SWStyle_StandardBottom", "Std_ViewBottom"), "VIEWORI
 c("ViewIsometric", "Isometric", ("SWStyle_StandardIsometric", "Std_ViewIsometric"), "VIEWORIENT_ISOMETRIC", call="push_view")
 c("ViewTrimetric", "Trimetric", ("SWStyle_StandardTrimetric", "Std_ViewTrimetric"), "VIEWORIENT_TRIMETRIC", call="push_view")
 c("ViewDimetric", "Dimetric", ("SWStyle_StandardDimetric", "Std_ViewDimetric"), "VIEWORIENT_DIAMETRIC", call="push_view")
-
+# SWStyle_NormalTo (keys.py) first: SolidWorks' second press flips, two faces set the up direction
 c("NormalTo", "Normal To", ("SWStyle_NormalTo", "Std_AlignToSelection", "Sketcher_ViewSketch"), "VIEWORIENT_NORMAL_TO", call="push_view")
 c("YUpViewOrientation", "Y-Up", ("SWStyle_YUpViewOrientation",), None,
   "Standard views with the Y axis up.")
@@ -1060,7 +1062,7 @@ c("ViewSelector", "View Selector", (), "VIEW_SELECTOR",
   "A box around the model in the 3D view: click a face, edge or corner to look from there (Space).",
   call="view_selector")
 # FreeCAD 1.1 has one Std_DrawStyle command with a list of styles (0 As is, 1 Points, 2 Wireframe,
-
+# 3 Hidden line, 4 No shading, 5 Shaded, 6 Flat lines): the buttons run it by index. SolidWorks'
 # Hidden Lines Visible (hidden edges dashed) has no FreeCAD style: hlv.py draws it over Hidden line.
 c("ShadedEdges", "Shaded With Edges", (), "I3DVIEW_SHADED_EDGES",
   "Shaded faces with their edges drawn (FreeCAD's Flat lines).", call="draw_style:6")
@@ -1088,7 +1090,7 @@ c("DrawDisplayHiddenVisible", "Hidden Lines Visible", ("FreeWorks_DrawDisplayHid
 c("DrawDisplayWireframe", "Wireframe", ("FreeWorks_DrawDisplayWireframe",), "I3DVIEW_WIREFRAME", "Every edge, the hidden ones too.")
 c("DisplayStyle", "Display Style", (), "I3DVIEW_DISPLAY_STYLE",
   "How the model is drawn: shaded with edges, shaded, hidden lines removed or visible, or wireframe.", call="draw_style:6")
-
+# SolidWorks' heads-up Hide/Show Items is a flyout button, live with nothing picked: a click opens its
 # list. FreeCAD's Toggle Visibility (greyed without a pick) is the list's first entry.
 c("HideShowItems", "Hide/Show Items", (), "I3DVIEW_HIDE_SHOW_ITEMS",
   "Changes the visibility of items in the graphics area.", call="menu")
@@ -1158,7 +1160,7 @@ c("AmbientOcclusion", "Ambient Occlusion", ("SWStyle_AmbientOcclusion",), "I3DVI
   "Darkens the corners and hollows of the model.")
 c("ShadowsInShadedMode", "Shadows In Shaded Mode", ("SWStyle_ShadowsInShadedMode",), "I3DVIEW_SHADOWS_IN_SHADED",
   "Drops a shadow of the model on the floor while it is shaded.")
-c("Perspective", "Perspective", ("SWStyle_PerspectiveToggle", "Std_PerspectiveCamera"), "I3DVIEW_PERSPECTIVE")
+c("Perspective", "Perspective", ("SWStyle_PerspectiveToggle", "Std_PerspectiveCamera"), "I3DVIEW_PERSPECTIVE")   # a toggle, as in SolidWorks
 c("AddCamera", "Add Camera", ("SWStyle_AddCamera",), "VIEW_CAMERAS",
   "Adds a camera standing where the view's eye is, looking where it looks.")
 c("CameraView", "Camera View", ("SWStyle_CameraView",), "I3DVIEW_CAMERA_VIEW",
@@ -1181,19 +1183,20 @@ c("Orthographic", "Orthographic", ("Std_OrthographicCamera",), "VIEWORIENT_FRONT
 # Edit Feature and its Edit Sketch act on the feature that made the picked face or edge.
 c("EditFeature", "Edit Feature", (), None,
   "Edits the feature that made the selected face, edge or vertex.", call="edit_feature")
-c("EditFeatureSketch", "Edit Sketch", (), "SKETCH_MODIFY",
+c("EditFeatureSketch", "Edit Sketch", (), "FW_EditFeatureSketch",
   "Edits the sketch of the selected feature.", call="edit_feature_sketch")
 # Rollback puts the rollback bar just above the picked feature (rollbackbar.py). FreeCAD's Set Tip
 # gives the icon only: it would put the bar under the feature.
-c("Rollback", "Rollback", ("PartDesign_MoveTip",), "STANDARD_UNDO",
+# MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
+c("Rollback", "Rollback", ("PartDesign_MoveTip",), "FW_FeatureRollback",
   "Rolls the part back to just before the selected feature; with nothing selected, one feature back.", call="rollback")
-
+# Mouse-gesture and shortcut-bar rows (SolidWorks 2024 2/3/12-gesture defaults)
 c("PM_OK", "OK", (), "CHECK_MARK", "Accepts the open PropertyManager (its green check).", call="pm_ok")
 c("PM_Cancel", "Cancel", (), "STANDARD_CANCEL", "Closes the open PropertyManager without applying it.", call="pm_cancel")
 c("ShortcutBar", "Shortcut Bar", ("SWStyle_ShortcutBar",), None, "The shortcut bar at the pointer (the S key).")
 c("Pan", "Pan", ("SWStyle_ViewPan",), "I3DVIEW_PAN", "Drag to move the view.")
 
-
+# Sketch relations offered for the picked sketch geometry. No SolidWorks family: FreeCAD's
 # own constraint icons show the relation itself.
 c("RelHorizontal", "Make Horizontal", ("Sketcher_ConstrainHorizontal",), tip="Adds a horizontal relation to the selection(s).")
 c("RelVertical", "Make Vertical", ("Sketcher_ConstrainVertical",), tip="Adds a vertical relation to the selection(s).")
@@ -1233,10 +1236,10 @@ ALL = tuple(_ALL)
 FEATURES = (
     ("large", "BossExtrude", None),
     ("large", "BossRevolve", None),
-    ("stack", (("BossSweep", None), ("BossLoft", None), ("BossBoundary", None))),
+    ("stack", (("BossSweep", None), ("BossLoft", None), ("ThreeSectionLoft", None), ("BossBoundary", None))),
     ("sep",),
     ("large", "CutExtrude", None),
-
+    # cmflyout-1120: SolidWorks 2024's flyouts, read 11-20 (swreads-1119/flyouts-1120.md); the FreeCAD extras that
     # left them live in the Insert menu (swmenus) or in their PropertyManager, nothing lost
     ("large", "Hole", ("Hole", "AdvancedHole", "Thread", "StudWizard")),
     ("large", "CutRevolve", None),
@@ -1250,14 +1253,14 @@ FEATURES = (
     ("sep",),
     ("large", "ReferenceGeometry", ("Plane", "Axis", "CoordinateSystem", "Point", "CenterOfMass", "BoundingBox",
                                     "MateReference")),
-
+    # SolidWorks' Curves flyout order
     ("large", "Curves", ("SplitLine", "ProjectedCurve", "CompositeCurve", "CurveThroughXYZPoints",
                          "CurveThroughReferencePoints", "HelixSpiral")),
     ("sep",),
-    ("large", "Instant3D", None),
+    ("large", "Instant3D", None),      # last on SolidWorks' Features tab, a toggle
 )
 
-SKETCH = (
+SKETCH = (                  # cmflyout-1120: flyouts as SolidWorks 2024's (swreads-1119/flyouts-1120.md)
     ("large", "Sketch", ("Sketch", "Sketch3D", "Sketch3DOnPlane")),
     ("large", "SmartDimension", ("SmartDimension", "HorizontalDimension", "VerticalDimension",
                                  "BaselineDimension", "ChainDimension", "SymmetricLinearDiameterDimension",
@@ -1286,7 +1289,7 @@ SKETCH = (
     ("large", "Relations", ("Relations", "AddRelation")),
     ("large", "RepairSketch", None),
     ("sep",),
-
+    # SolidWorks' list with the Line tool on (the rest are in Tools > Relations/Quick Snaps and the Quick Snaps toolbar)
     ("large", "QuickSnaps", ("QuickSnaps", "QSPoint", "QSCenterPoint", "QSMidpoint", "QSQuadrant",
                              "QSIntersection", "QSNearest", "QSTangent", "QSHVPoint", "QSGrid")),
     ("sep",),
@@ -1295,7 +1298,7 @@ SKETCH = (
     ("large", "ShadedSketchContours", None),
 )
 
-SURFACES = (
+SURFACES = (                # SolidWorks 2024's Surfaces tab (commands/swreg/cm-options.txt Tab4); FreeCAD extras stay in
                             # flyouts: Mid-Surface under Offset, Radiate under Ruled, Blend Curve under Curves
     ("large", "ExtrudedSurface", None),
     ("large", "RevolvedSurface", None),
@@ -1307,7 +1310,7 @@ SURFACES = (
     ("sep",),
     ("stack", (("PlanarSurface", None), ("OffsetSurface", None), ("RuledSurface", None))),    # cmflyout-1120
     ("large", "SurfaceFlatten", None),
-    ("large", "SurfaceFillet", ("SurfaceFillet", "Chamfer")),
+    ("large", "SurfaceFillet", ("SurfaceFillet", "Chamfer")),     # sffly-1121: SW read 17, Surfaces > Fillet: Fillet, Chamfer
     ("sep",),
     ("stack", (("DeleteFace", None), ("ReplaceFace", None), ("DeleteHole", None))),
     ("sep",),
@@ -1322,7 +1325,7 @@ SURFACES = (
                          "CurveThroughReferencePoints", "HelixSpiral")),
 )
 
-EVALUATE = (
+EVALUATE = (                # SolidWorks 2024's part Evaluate tab, left to right, as Ati's CommandManager stores it
                             # (commands/swreg/cm-options.txt Tab13, shots/18b): the Xpress wizards follow (cmtabs)
     ("large", "DesignStudy", ("DesignStudy", "DesignStudyParameters")),   # dsparams-1121: Design Study flyout: Design Study, Parameters
     ("sep",),
@@ -1358,7 +1361,7 @@ ADDINS = (
 )
 
 SHEET_METAL = (
-
+    # SolidWorks 2024's Sheet Metal tab, group by group as stored in Ati's CommandManager (swreg cm-options.txt)
     ("large", "SM_BaseFlange", None),
     ("large", "SM_Convert", None),
     ("large", "SM_LoftedBend", None),
@@ -1385,7 +1388,7 @@ SHEET_METAL = (
 )
 
 STRUCTURE_SYSTEM = (
-
+    # SolidWorks 2024's Structure System tab
     ("large", "WE_StructureSystem", None),
     ("large", "WE_PrimaryMember", None),
     ("large", "WE_SecondaryMember", None),
@@ -1398,7 +1401,7 @@ STRUCTURE_SYSTEM = (
 )
 
 WELDMENTS = (
-
+    # SolidWorks 2024's Weldments tab: 3D Sketch, Weldment, ...
     ("large", "Sketch3D", None),
     ("large", "WE_Weldment", None),
     ("sep",),
@@ -1414,7 +1417,7 @@ WELDMENTS = (
                                     "ShapeBinder")),
 )
 
-SKETCH_INK = (
+SKETCH_INK = (                      # its own tab in SolidWorks, after Sketch (cm-options.txt Tab3, 5 groups)
     ("large", "Sketch", ("Sketch", "Sketch3D", "EditSketch")),
     ("sep",),
     ("large", "InkColor", ("InkColor", "InkColorBlack", "InkColorBlue", "InkColorRed", "InkColorGreen",
@@ -1436,7 +1439,7 @@ SKETCH_INK = (
     ("large", "NormalTo", None),
 )
 
-DRAWING = (
+DRAWING = (                         # SolidWorks 2024's Drawing tab (drawings/sw-read-1.md)
     ("large", "DrawModelView", None),
     ("sep",),
     ("large", "DrawProjectedView", None),
@@ -1461,7 +1464,7 @@ DRAWING = (
 VIEW_LAYOUT = DRAWING               # the tab's name up to land218; older checks read this
 
 
-ANNOTATION = (
+ANNOTATION = (                      # SolidWorks 2024's Annotation tab (drawings/sw-read-1.md line 64)
     ("large", "SmartDimension", ("SmartDimension", "DrawHorizontalDimension", "DrawVerticalDimension",
                                  "DrawAngularDimension", "DrawRadiusDimension", "DrawBaselineDimension", "DrawChainDimension",
                                  "DrawOrdinateDimension", "DrawHorizontalOrdinate", "DrawVerticalOrdinate",
@@ -1486,18 +1489,18 @@ ANNOTATION = (
     ("stack", (("DrawCenterMark", None), ("DrawCenterline", None), ("DrawAreaHatch", None))),
     ("stack", (("DrawRevisionSymbol", None), ("DrawRevisionCloud", None))),
     ("sep",),
-    ("large", "DrawGeneralTable", ("DrawGeneralTable", "DrawHoleTable", "DrawBOM", "DrawRevisionTable", "DrawWeldTable", "DrawBendTable", "DrawPunchTable", "DrawTitleBlockTable")),
+    ("large", "DrawGeneralTable", ("DrawGeneralTable", "DrawHoleTable", "DrawBOM", "DrawRevisionTable", "DrawWeldTable", "DrawBendTable", "DrawPunchTable", "DrawTitleBlockTable")),   # Tables flyout, SW 2024 order (cmtabs-1120)
 )
 
 
-SHEET_FORMAT = (
+SHEET_FORMAT = (                    # SolidWorks 2024's Sheet Format tab
     ("large", "DrawEditSheetFormat", ("DrawEditSheetFormat", "DrawEditSheet")),
     ("large", "DrawTitleBlockFields", None),
     ("large", "DrawAutomaticBorder", None),
 )
 
 
-DRAW_MARKUP = (
+DRAW_MARKUP = (                     # SW 2024 drawing Markup tab: Markup | Color | Draw, Erase, Select | Touch, Note (sw-read-2 redo A2; drawings-land63)
     ("large", "DrawMarkupToggle", None),
     ("large", "DrawMarkupColor", None),
     ("sep",),
@@ -1513,7 +1516,7 @@ DRAW_MARKUP = (
 )
 
 
-DRAW_SKETCH = (
+DRAW_SKETCH = (                     # SolidWorks 2024's drawing Sketch tab, as read (drawings sw-read-2 A1; drawings-land44)
     ("large", "SmartDimension", None),
     ("sep",),
     ("grid", (
@@ -1542,9 +1545,9 @@ DRAW_SKETCH = (
 
 
 def drawing_tabs(part_tabs):
-    ""
-
-
+    """SolidWorks 2024's drawing CommandManager: Drawing, Annotation, Sketch, Markup, Evaluate,
+    Add-Ins, Sheet Format (drawings/sw-read-1.md). Sketch and Markup are the drawing's own
+    (drawings-land16, land25); Evaluate and Add-Ins come from the part tabs."""
     by_title = dict(part_tabs)
     tabs = [("Drawing", DRAWING), ("Annotation", ANNOTATION), ("Sketch", DRAW_SKETCH), ("Markup", DRAW_MARKUP)]
     for title in ("Evaluate", "Add-Ins"):
@@ -1577,13 +1580,13 @@ HEADS_UP = (
     ("ZoomArea", None),
     ("PreviousView", None),
     ("SectionView", None),
-    ("DynamicAnnotationViews", None),
+    ("DynamicAnnotationViews", None),      # SolidWorks 2024's 5th: with 3D annotations (MBD tab) it has work to do
     ("ViewOrientation", ("ViewSelector", "ViewFront", "ViewBack", "ViewLeft", "ViewRight", "ViewTop", "ViewBottom",
                          "ViewIsometric", "ViewTrimetric", "ViewDimetric", "NormalTo", "YUpViewOrientation",
                          "ZUpViewOrientation", "SingleView", "TwoViewHorizontal", "TwoViewVertical", "FourView",
                          "LinkViews", "NewView", "UpdateStandardViews", "ResetStandardViews")),
     ("DisplayStyle", ("ShadedEdges", "Shaded", "HiddenLinesRemoved", "HiddenLinesVisible", "Wireframe")),
-
+    # SolidWorks 2024's View > Hide/Show order
     ("HideShowItems", ("ToggleVisibility", "ShowSelection", "HideSelection", "ShowAll", "HideAllTypes",
                        "ViewAllAnnotations", "ToggleAxisCross", "ViewTemporaryAxes", "ViewCameras", "ViewCenterOfMass",
                        "ViewBoundingBox", "ViewCoordinateSystems", "ViewCurves", "ViewDimensionNames", "ViewLights",
@@ -1592,12 +1595,12 @@ HEADS_UP = (
                        "ViewSketchPlanes", "ViewWeldBead", "ViewMarkups",
                        "ViewDecals", "ViewGrid", "ViewSketchRelations", "ViewLiveSectionPlanes",
                        "ViewBodies", "ViewPrimaryPlanes")),
-    ("EditAppearance", None),
+    ("EditAppearance", None),             # SolidWorks 2024: a plain button, no drop-down (shots/01, ctxbars-1119)
     ("ApplyScene", None),
     ("ViewSettings", ("RealViewGraphics", "ShadowsInShadedMode", "AmbientOcclusion", "Perspective", "Cartoon")),
 )
 
-
+# The heads-up bar on a drawing sheet (SolidWorks shows it there too): Zoom to Fit, Zoom to Area,
 # Previous View, 3D Drawing View, Display Style, Hide/Show Items (rows next to DisplayStyle above).
 HEADS_UP_SHEET = (
     ("DrawZoomFit", None),
@@ -1610,13 +1613,13 @@ HEADS_UP_SHEET = (
 )
 
 # Context toolbar for each kind of pick outside a sketch (contextbar.py). A command that
-
+# does not fit the pick is left out, the way SolidWorks shows only what applies.
 CONTEXT = {
     "face": ("EditFeature", "EditFeatureSketch", "HideSelection", "EditAppearance", "CopyAppearance", "Sketch", "NormalTo",
              "ZoomSelection"),
     "edge": ("EditFeature", "EditFeatureSketch", "HideSelection", "Fillet", "Chamfer", "ZoomSelection"),
     "vertex": ("EditFeature", "EditFeatureSketch", "HideSelection", "ZoomSelection"),
-    "plane": ("EditFeature", "Sketch", "HideSelection", "ZoomSelection", "NormalTo"),
+    "plane": ("EditFeature", "Sketch", "HideSelection", "ZoomSelection", "NormalTo"),   # SW 2026: Sketch, Show/Hide, Zoom, Normal To
     "datum": ("EditFeature", "HideSelection"),
     "sketch": ("EditFeatureSketch", "HideSelection", "NormalTo", "ZoomSelection"),
     "feature": ("EditFeature", "EditFeatureSketch", "Rollback", "HideSelection", "EditAppearance", "ZoomSelection"),
@@ -1656,7 +1659,7 @@ UI_FAMILIES = (
     "I3DVIEW_ZOOM_IN_OUT", "VIEWORIENT_VIEW_SELECTOR", "VIEWORIENT_SINGLE_VIEW",
 )
 
-
+# FreeCAD icon names (BitmapFactory pixmap names) drawn with a SolidWorks family.
 # Tree icons for PartDesign features use the ".svg" spelling; commands use the
 # bare name. The copier writes both spellings.
 FREECAD_ICON_NAMES = {
@@ -1726,7 +1729,7 @@ FREECAD_ICON_NAMES = {
 
 
 # ---- Sketch tab tools live with no sketch open (fwsketch-fix42) --------------------------------
-
+# SolidWorks keeps the sketch entity tools, Text, Convert and Offset live outside a sketch: run,
 # they ask for a plane, open a sketch on it and start. swstyle.sketchfirstlive registers a
 # SWStyle_SF_<native> wrapper for each native below; the wrapper goes first on these buttons
 # (where it is missing, the buttons fall back to the native as before).
@@ -1754,13 +1757,16 @@ SOLID_FIRST_KEYS = ("CutBoundary", "Fillet", "Chamfer", "Draft", "Shell", "Wrap"
                     "SplitBody", "Dome", "Thread", "Scale", "Freeform", "Deform", "Flex", "Indent",
                     "AdvancedHole", "StudWizard",
                     # Surfaces tab cuts in a surfaces-only part (look audit AJ3)
-                    "ThickenedCut", "CutWithSurface")
+                    "ThickenedCut", "CutWithSurface",
+                    # Features tab, grey in an empty part (sketch thread dead-control sweep 12-09)
+                    "CurveDrivenPattern", "SketchDrivenPattern", "TableDrivenPattern", "FillPattern",
+                    "VariablePattern", "Rib", "MateReference", "SplitLine")
 for _c in _ALL:
     if _c.key in SOLID_FIRST_KEYS and _c.natives and not _c.natives[0].startswith("SWStyle_EP_"):
         _c.natives = ("SWStyle_EP_" + _c.natives[0],) + _c.natives
 
 # One-line tips (our own words) for the buttons that had none, so every CommandManager button
-
+# shows a SolidWorks-style title and a description (rcmenus pkg60).
 _TIPS = {
     "Open": "Opens an existing document.",
     "RecentFiles": "Lists the documents you worked on lately.",

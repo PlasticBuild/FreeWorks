@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""SolidWorks' status bar says the part is rebuilding, and (2026) that Esc interrupts it
+(1000-hour recordings, batch 4; Engine Cover 2026). FreeCAD rebuilds without a word; here the message shows as a
+recompute starts and goes when it ends. The status bar is painted straight away, because no events
+run during a recompute. Off with RebuildStatus.
+"""
 
 _FW_SEEN = set()
 
@@ -31,9 +31,9 @@ from . import paths
 
 PARAM = "RebuildStatus"
 TEXT = "Rebuilding, Please wait ..."
-PREVIEW_TEXT = "Press <ESC> to cancel Preview"
+PREVIEW_TEXT = "Press <ESC> to cancel Preview"     # SolidWorks, while a PropertyManager preview builds
 PREVIEW = [False]                                   # set by the page whose preview is building (filletpm)
-ESC_TEXT = "Rebuilding, press Esc to stop it ..."
+ESC_TEXT = "Rebuilding, press Esc to stop it ..."   # SolidWorks 2026 names the key that interrupts
                         # the rebuild (Engine Cover 2026); FreeCAD's own "Allow aborting
                         # recomputation" option makes Esc ask "Abort the operation?" and stops it
 

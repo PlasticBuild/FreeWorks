@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Gusset (Weldments tab): a plate in the corner between two members.
 
+Pick two planar supporting faces that meet at an angle (members' faces, or any planar faces). The
+gusset lies across the line where their planes meet: Triangular profile (legs d1, d2) or Polygonal
+profile (legs d1, d2 and ends d3, or the profile angle a1: the slanted edge at a1 to the d1 leg, from the
+d3 end of the d2 leg), Reverse swaps d1 and d2, Chamfer cuts the inside corner (d5, d6)
+to clear a weld. Thickness Inner side, Both sides or Outer side; Location Start, Mid point or End
+of the faces' common length, with an optional offset.
 
-
-
-
-
-
-
-
-
-
+Gusset1 in the tree is its own solid. It follows the members when they change: a member face is
+kept as the member body and the face's direction, so a rebuilt member gives the same face back.
+"""
 
 _FW_SEEN = set()
 
@@ -239,7 +239,7 @@ class Gusset:
             obj.setEditorMode(name, 2)
         obj.Faces = "[]"
         obj.Outputs = "{}"
-        obj.Profile = "Triangular"
+        obj.Profile = "Triangular"          # SolidWorks 2024 starts a gusset as Triangular
         obj.D1 = obj.D2 = 50.0
         obj.D3 = 15.0
         obj.D5 = obj.D6 = 5.0
@@ -390,7 +390,7 @@ def _buttons(parent, layout, prefix, texts, current):
         b.setAutoRaise(True)
         b.setChecked(text == current)
         from . import pmpics
-        pmpics.picture(b, "gusset", text)
+        pmpics.picture(b, "gusset", text)          # SolidWorks shows these choices as pictures (T5)
         group.addButton(b, i)
         row.addWidget(b)
     row.addStretch(1)

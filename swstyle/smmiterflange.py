@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Miter Flange (Sheet Metal tab).
 
+Pick a linear edge of the sheet: a sketch opens on a plane normal to the edge at its nearer end.
+Sketch the flange profile (open lines starting at the edge) and close the sketch: the Miter Flange
+PropertyManager opens, as in SolidWorks:
+- Miter Parameters: Along Edges (the sketch's edge first; pick more, the flange runs round them
+  with mitred corners), Use default radius / Bend radius, Flange position (Material Inside,
+  Material Outside, Bend Outside), Trim side bends, Gap distance at the mitres.
+- Start/End Offset: the flange starts and ends this far in from the ends of the edge chain.
+- Custom Bend Allowance and Custom Relief Type.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+The profile is one face of the flange: its outside at the first bend for Material Inside, its inside
+for Material Outside and Bend Outside. Each line is that face's length between virtual sharps, so a
+line 20 mm up from the edge makes a flange 20 mm high. The walls and mitres are built by the
+SheetMetal add-on's wall (smBend with auto-mitre), one wall per profile line.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -46,7 +46,7 @@ COMMAND = "SWStyle_SMMiterFlange"
 TITLE = "Miter Flange"
 LABEL = "Miter Flange"
 GROUP = "Miter Flange"
-
+# SolidWorks flange position -> the SheetMetal wall's BendType
 POSITIONS = (("Material Inside", "Material Inside"), ("Material Outside", "Thickness Outside"),
              ("Bend Outside", "Material Outside"))
 PICK_MESSAGE = "Select a linear edge of the sheet. A sketch opens on a plane normal to the edge, at its nearer end."
@@ -108,7 +108,7 @@ def walls(shape, edge, sketch, radius, thk, outer_first):
         lines.append((d.Length, V(d).normalize()))
     if lines[0][1].dot(n) ** 2 < 1e-12:
         # along the sheet face either way (outward or back over the sheet): no bend to make, and the
-
+        # outer-sharp start below divided by zero (bug hunt); SolidWorks refuses it with a message
         raise ValueError("The first profile line must leave the face of the sheet")
     a0 = math.degrees(math.atan2(lines[0][1].dot(n), lines[0][1].dot(o)))
     turns = [math.degrees(math.atan2(p[1].cross(q[1]).dot(k), p[1].dot(q[1]))) for p, q in zip(lines, lines[1:])]
@@ -451,7 +451,7 @@ class Panel(EdgePicks):
         return make(base, subs, self.sketch)
 
     def propagate_edges(self):
-        ""
+        """SolidWorks' Propagate: the straight edges reached from the listed ones through tangent edges."""
         if self.base is None:
             return
         subs = [self.edges.item(i).text() for i in range(self.edges.count())]

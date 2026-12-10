@@ -1,22 +1,22 @@
-""
+"""Print3D: SolidWorks' Print3D PropertyManager (File > Print3D) for FreeCAD. It gets the part ready for a 3D printer
+before it goes to a slicer:
 
+- Two tabs, as SolidWorks: Settings and Preview.
+- Printer: the bed of a slicer's printer (Orca Slicer, Bambu Studio, PrusaSlicer, the one each slicer has picked), a
+  printer profile of Tools > Options > Export > Print3D Printers, or a size typed in; whether the part fits. The
+  printer's build plate shows under the part in the graphics area, the way the part will stand on it.
+- Scale: Scale to fit the bed, or a scale typed in.
+- Orientation: a flat face picked as the bottom (it lies on the bed), or one of the suggested orientations (the least
+  area needing support, then the lowest, as the slicers' auto orient).
+- Split to fit: a part larger than the bed is cut into pieces that fit (the cut planes show in the graphics area).
+- Analysis (SolidWorks' Print3D preview): faces that need support (overhang under the threshold angle) and faces
+  thinner than the minimum wall thickness are coloured on the model.
+- Export Options: the resolution of the triangles (Coarse, Fine, Custom deviation and angle), shared with Save As STL.
+- Save to File (3MF or STL) and Send to the 3D Slicer tab of a slicer. A multi-body part and an assembly go as one
+  object per body / component, each with its FreeCAD colour (3MF colours; the slicer's filament slots on Send).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Nothing in the document is changed: the orientation, scale and pieces are for printing only, and the colours of the
+analysis go back when the PropertyManager closes."""
 import math
 import os
 
@@ -565,7 +565,7 @@ class Overlay:
         try:
             view = Gui.ActiveDocument.ActiveView if Gui.ActiveDocument else None
             if view is not None:
-                view.getSceneGraph().removeChild(self.node)
+                from . import scenedetach; scenedetach.detach_later(view.getSceneGraph(), self.node)   # issue #17: not mid-traversal
         except Exception as error:
             _fw_log("overlay hide", error)
         self.node = None
@@ -590,7 +590,7 @@ def _spin(lo, hi, value, suffix, decimals=1, step=1.0):
 
 
 class Print3DPanel:
-    ""
+    """File > Print3D: the PropertyManager (propertymanager.py gives it the SolidWorks look)."""
 
     current = None
 
@@ -616,7 +616,7 @@ class Print3DPanel:
         self.colours = {}                   # object name -> its ShapeAppearance before the analysis
         self.suggestions = []
         self._busy = False
-
+        # SolidWorks' Print3D: a Settings tab and a Preview tab
         w = QtWidgets.QWidget()
         w.setObjectName("SWStyle_Print3D")
         w.setWindowTitle("Print3D")
@@ -767,7 +767,7 @@ class Print3DPanel:
         self.update(keep_counts=True)
 
     def _tab_changed(self, i):
-
+        # SolidWorks' Preview tab: the build plate and the highlights show straight away
         if i == 1 and not (self.show_support.isChecked() or self.show_thin.isChecked()):
             self.show_support.setChecked(True)
             self.show_thin.setChecked(True)

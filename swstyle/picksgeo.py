@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Picked edges and faces by their geometry, to pick them again after the tree changed.
 
-
-
-
-
-
+SolidWorks keeps a fillet's or chamfer's edges when a feature is reordered, suppressed and brought
+back. FreeCAD names them (Edge4) and its naming can lose or swap them when the base under the
+feature changes. signature() records where a pick is (a point in its middle, its direction or
+normal, its size); match() finds the edge or face of the new base that holds that point and runs
+the same way, the closest in size first."""
 
 _FW_SEEN = set()
 
@@ -151,7 +151,7 @@ def repick(saved):
 
 
 # ---- any feature's picked faces and edges (Wrap, Split Line, Variable Fillet, ...) ---------------
-
+# SolidWorks keeps a feature's picks through a modest size change of an earlier feature (an extrude
 # 10% deeper): the face that moved is still the face picked. FreeCAD loses its name ("?Face32").
 # The picks of every feature's face/edge links are remembered by geometry when the feature builds,
 # and found again on the new shape: where the point still lies on a face, as match(); else the

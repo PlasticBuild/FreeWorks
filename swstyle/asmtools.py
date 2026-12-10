@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The rest of SolidWorks' Assembly tab: Edit Component, Linear Component Pattern, Smart
+Fasteners and Show Hidden Components.
 
-
-
-
-
-
-
-
-
+Edit Component edits the picked part in place: its body becomes FreeCAD's active body inside the
+assembly (the part's features land in the part file), the other components fade, and the same
+button (or the confirmation corner) goes back to the assembly. Linear Component Pattern copies
+components along an assembly axis. Show Hidden Components shows every hidden component. Smart
+Fasteners needs a fastener library: it starts the Fasteners add-on when it is there and says how
+to get it when it is not.
+"""
 
 _FW_SEEN = set()
 
@@ -29,6 +29,7 @@ from PySide import QtCore, QtGui, QtWidgets
 Qt = QtCore.Qt
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 FADE = 0.75
 _editing = None     # (assembly, component, {component: (override, material)}) while Edit Component runs
@@ -62,19 +63,19 @@ def _tell(title, text):
 
 def _fade(comp, level=FADE):
     vobj = comp.ViewObject
-    old = (vobj.OverrideMaterial, vobj.ShapeMaterial)
+    old = (vobj.OverrideMaterial, linkmat.get(vobj))
     source = getattr(getattr(comp, "LinkedObject", None), "ViewObject", None)
     material = App.Material()
     material.DiffuseColor = tuple((getattr(source, "ShapeColor", None) or (0.8, 0.8, 0.8))[:3])
     material.Transparency = level
-    vobj.ShapeMaterial = material
+    linkmat.put(vobj, material)
     vobj.OverrideMaterial = True
     return old
 
 
 def _restore(comp, old):
     try:
-        comp.ViewObject.ShapeMaterial = old[1]
+        linkmat.put(comp.ViewObject, old[1])
         comp.ViewObject.OverrideMaterial = old[0]
     except Exception as _fw_err:
         _fw_log("asmtools.py:79", _fw_err)
@@ -86,8 +87,8 @@ def editing():
 
 
 def _status_editing_part():
-    ""
-
+    """SolidWorks' status bar says "Editing Part" while a part is edited in the assembly, and
+    "Editing Assembly" again after Exit (the status bar asks chrome.editing_what)."""
     try:
         from . import chrome
     except Exception:
@@ -106,7 +107,7 @@ def _status_editing_part():
 
 
 def edit_component(asm, comp):
-    ""
+    """Edit the component's part in the context of the assembly (SolidWorks' Edit Component)."""
     global _editing
     _status_editing_part()
     if comp.TypeId == "App::Link":
@@ -127,25 +128,7 @@ def edit_component(asm, comp):
         return False
     view = Gui.ActiveDocument.ActiveView
     view.setActiveObject("pdbody", asm, comp.Name + ".")    # the body, reached through the component
-    faded = {}
-    from . import asmoptions
-    mode = asmoptions.in_context()
-    for other in ac.components(asm):
-        if other is comp:
-            continue
-        try:
-            if mode == "Force assembly transparency":
-                faded[other] = _fade(other, asmoptions.in_context_level() / 100.0)
-            elif mode == "Opaque assembly":         # see-through components show solid while editing
-                vo = other.ViewObject
-                faded[other] = (vo.OverrideMaterial, vo.ShapeMaterial)
-                if vo.OverrideMaterial and vo.ShapeMaterial.Transparency > 0:
-                    m = vo.ShapeMaterial
-                    m.Transparency = 0.0
-                    vo.ShapeMaterial = m
-            # Maintain assembly transparency: the components keep their look
-        except Exception as _fw_err:
-            _fw_log("asmtools.py:123", _fw_err)
+    faded = _in_context_look(asm, comp)
     try:
         from . import asmrefopts
         asmrefopts.edit_colours(asm, comp)      # Colors: Use specified colors when editing parts in assemblies
@@ -161,11 +144,83 @@ def edit_component(asm, comp):
     return True
 
 
+def _in_context_look(asm, comp, mode=None):
+    """The other components' look while comp is edited: Tools > Options > Display's Assembly
+    transparency for in context edit (Opaque / Maintain / Force). Returns what to restore."""
+    from . import asmoptions
+    mode = mode or asmoptions.in_context()
+    faded = {}
+    for other in ac.components(asm):
+        if other is comp:
+            continue
+        try:
+            if mode == "Force assembly transparency":
+                faded[other] = _fade(other, asmoptions.in_context_level() / 100.0)
+            elif mode == "Opaque assembly":         # see-through components show solid while editing
+                vo = other.ViewObject
+                faded[other] = (vo.OverrideMaterial, linkmat.get(vo))
+                if vo.OverrideMaterial and linkmat.get(vo).Transparency > 0:
+                    m = linkmat.get(vo)
+                    m.Transparency = 0.0
+                    linkmat.put(vo, m)
+            # Maintain assembly transparency: the components keep their look
+        except Exception as _fw_err:
+            _fw_log("asmtools.py:123", _fw_err)
+    return faded
+
+
+# ============================================================================= Assembly Transparency
+# SolidWorks' Assembly toolbar: the Assembly Transparency flyout (Opaque Assembly, Maintain
+# Assembly Transparency, Force Assembly Transparency) sets the same system option as Tools >
+# Options > Display and changes the look of the part being edited at once. Off by default.
+FLYOUT_PARAM = "AssemblyTransparencyFlyout"
+TRANSPARENCY_MODES = (("Opaque", "Opaque Assembly", "Opaque assembly"),
+                      ("Maintain", "Maintain Assembly Transparency", "Maintain assembly transparency"),
+                      ("Force", "Force Assembly Transparency", "Force assembly transparency"))
+
+
+def transparency_flyout_on():
+    from . import asmoptions
+    return asmoptions._p().GetBool(FLYOUT_PARAM, False)
+
+
+def set_in_context_transparency(mode):
+    """Sets the in-context option and, while a part is edited, shows the other components that way now."""
+    global _editing
+    from . import asmoptions
+    if mode not in asmoptions.IN_CONTEXT_CHOICES:
+        return False
+    asmoptions._p().SetString(asmoptions.IN_CONTEXT, mode)
+    if _editing is not None:
+        asm, comp, faded = _editing
+        for other, old in faded.items():
+            _restore(other, old)
+        _editing = (asm, comp, _in_context_look(asm, comp, mode))
+    _refresh()
+    return True
+
+
+class _TransparencyCommand:
+    def __init__(self, label, mode):
+        self.label, self.mode = label, mode
+
+    def GetResources(self):
+        return {"MenuText": self.label, "Pixmap": "Std_ToggleTransparency",
+                "ToolTip": "%s: how the other components show while a part is edited in the assembly."
+                           % self.label}
+
+    def Activated(self):
+        set_in_context_transparency(self.mode)
+
+    def IsActive(self):
+        return _assembly() is not None or _editing is not None
+
+
 class _ModelPicks(QtCore.QObject):
-    ""
-
-
-
+    """SolidWorks: while a part's sketch is open in the assembly, a click on another component's
+    face, edge or vertex picks it (then Convert Entities, Offset Entities... take it). FreeCAD
+    preselects nothing outside the edited object then, so the click is read here: the element
+    under the pointer goes into the selection after the sketch has had the click."""
 
     def __init__(self):
         super().__init__()
@@ -271,8 +326,8 @@ _UNCUT = []         # components an assembly cut went through, shown as their pa
 
 
 def _uncut(comp):
-    ""
-
+    """An assembly cut through the component links a cut copy of its part: the component links its
+    own part while it is edited (SolidWorks edits the part, the assembly's cut comes back after)."""
     try:
         from . import asmfeature
         if asmfeature.is_body(getattr(comp, "LinkedObject", None)):
@@ -373,7 +428,7 @@ class ShowHiddenComponentsCommand:
                 "ToolTip": "Shows the hidden components of the assembly."}
 
     def Activated(self):
-        from . import asmshowhidden
+        from . import asmshowhidden             # SolidWorks' show-hidden mode, Exit Show-Hidden to leave
         asmshowhidden.show_hidden(_assembly())
 
     def IsActive(self):
@@ -389,7 +444,7 @@ class SmartFastenersCommand:
                 "ToolTip": "Adds fasteners (screws, bolts, nuts, washers) to the assembly."}
 
     def Activated(self):
-        from . import toolbox
+        from . import toolbox      # SolidWorks' Smart Fasteners PM, on FreeWorks' own Toolbox
         toolbox.open_smart_fasteners(_assembly())
 
     def IsActive(self):
@@ -577,11 +632,11 @@ def units(asm, comps=None, subassemblies=True, hidden=False):
         envelope = lambda c: False
     for c in list(comps or ac.components(asm)):
         if _suppressed(c):
-            continue
+            continue        # never checked, hidden ones included or not (SolidWorks)
         if not hidden and not _shown(c):
             continue
         if comps is None and envelope(c):
-            continue
+            continue        # SolidWorks leaves envelopes out of Interference Detection
         if ac.is_subassembly(c) and not subassemblies:
             out += [m for m in ac.sub_components(c) if not _suppressed(m) and (hidden or _shown(m))]
         else:
@@ -599,7 +654,7 @@ FASTENER_WORDS = ("screw", "bolt", "nut", "washer", "rivet", "fastener", "stud",
 
 
 def is_fastener(unit):
-    ""
+    """A fastener (SolidWorks' Toolbox parts): named as one."""
     import re
     names = [getattr(unit, "Label", "")]
     try:
@@ -642,8 +697,8 @@ def loose_faces(shape):
 
 
 def _surface_hit(a, a_faces, b, b_faces, tol):
-    ""
-
+    """SolidWorks 2025's surface interferences: a surface body inside a solid (the part of the
+    surface within it) or two surfaces crossing (their intersection curves). (common, size) or None."""
     import Part
     pieces = []
     try:
@@ -677,9 +732,9 @@ CANCELLED = [False]     # the last Calculate was stopped before it went through 
 
 def interferences(asm, comps=None, coincidence=False, subassemblies=True, multibody=False, hidden=False, tol=1e-6,
                   surfaces=False, cancel=None):
-    ""
-
-
+    """[{a, b, labels, common, volume, fastener, key}] as SolidWorks' Calculate finds them.
+    surfaces: Include surface bodies (SolidWorks 2025). cancel: called between pairs; True stops
+    the run (SolidWorks 2026's cancelable Interference Detection) with what was found so far."""
     us = units(asm, comps, subassemblies, hidden)
     shapes = [_global_shape(u) for u in us]
     boxes = [None if s.isNull() else s.BoundBox for s in shapes]     # once each (300 parts: 45,000 pairs)
@@ -721,8 +776,8 @@ def interferences(asm, comps=None, coincidence=False, subassemblies=True, multib
 
 
 def component_interferences(asm, comps=None, coincidence=False, tol=1e-6):
-    ""
-
+    """[(component a, component b, common shape, volume)] between the assembly's components.
+    With coincidence, touching components count too (volume 0), as SolidWorks' option does."""
     return [(f["a"], f["b"], f["common"], f["volume"]) for f in interferences(asm, comps, coincidence, tol=tol)]
 
 
@@ -734,7 +789,7 @@ def ignored(asm):
 
 
 def set_ignored(asm, key, on=True):
-    ""
+    """Results > Ignore: kept with the assembly, as SolidWorks keeps ignored interferences."""
     if not hasattr(asm, IGNORED_PROP):
         asm.addProperty("App::PropertyStringList", IGNORED_PROP, "FreeCAD", "Ignored interferences")
         asm.setEditorMode(IGNORED_PROP, 2)
@@ -768,10 +823,10 @@ class _EscFilter(QtCore.QObject):
 
 
 class InterferencePanel:
-    ""
-
-
-
+    """SolidWorks' assembly Interference Detection PropertyManager: Selected Components and
+    Calculate, Results (Interference1 - 12.57mm^3, the two components under it), Options, and
+    Non-interfering Components. The interference volumes show red; the parts involved go
+    see-through ("Make interfering parts transparent")."""
 
     def __init__(self, asm):
         from . import asmpm
@@ -883,7 +938,7 @@ class InterferencePanel:
         self.surfaces.setToolTip("Also find surface bodies that cross a solid or another surface")
         lay.addWidget(self.surfaces)
         for box in (self.subassemblies, self.multibody, self.skip_hidden, self.coincidence, self.surfaces):
-            box.toggled.connect(lambda *_: self.compute())
+            box.toggled.connect(lambda *_: self.compute())       # SolidWorks calculates again
         non, lay = asmpm._box("Non-interfering Components")
         self.non = []
         group = QtWidgets.QButtonGroup(non)
@@ -989,7 +1044,7 @@ class InterferencePanel:
     # ------------------------------------------------------------ results
     def compute(self):
         if getattr(self, "_running", False):
-            self._stop = True
+            self._stop = True           # Calculate pressed again while it runs: SolidWorks 2026's Cancel
             return
         self._clear()
         import time
@@ -1133,7 +1188,7 @@ class InterferencePanel:
         n = len(units(self.asm, subassemblies=self.subassemblies.isChecked(), hidden=not self.skip_hidden.isChecked()))
         self.summary.setText("No Interferences" if not live else
                              "%d interference%s among %d components." % (len(live), "" if len(live) == 1 else "s", n))
-        self.ignore.setVisible(bool(self.shown_found()))
+        self.ignore.setVisible(bool(self.shown_found()))     # asmpkg373: SW shows Ignore beside Save Results
         self.ignore.setText("Ignore")
         self._show()
 
@@ -1232,7 +1287,7 @@ class InterferencePanel:
         try:
             root = Gui.ActiveDocument.ActiveView.getSceneGraph()
             for node in self.nodes:
-                root.removeChild(node)
+                from . import scenedetach; scenedetach.detach_later(root, node)
         except Exception as _fw_err:
             _fw_log("asmtools.py:1048", _fw_err)
         self.nodes = []
@@ -1266,7 +1321,7 @@ class InterferencePanel:
 
 
 class _BoxFocus(QtCore.QObject):
-    ""
+    """A click in a pick box makes it the one the next picks go to (SolidWorks' pink box)."""
 
     def __init__(self, panel):
         super().__init__()
@@ -1286,8 +1341,8 @@ EXCLUDED_PROP = "FwInterferenceExcluded"
 
 
 def matching_thread(common, a, b):
-    ""
-
+    """A fastener's thread in a hole of the same size (SolidWorks' matching cosmetic threads): the
+    overlap is a ring round one axis, a threaded shank in its tapped hole."""
     try:
         if common is None or common.isNull() or not (is_fastener(a) or is_fastener(b)):
             return False
@@ -1322,7 +1377,7 @@ class AssemblyInterferenceCommand:
         panel = InterferencePanel(asm)
         asmpm._track(panel)
         Gui.Control.showDialog(panel)
-        QtCore.QTimer.singleShot(0, panel.compute)
+        QtCore.QTimer.singleShot(0, panel.compute)    # SolidWorks calculates on open
 
     def IsActive(self):
         asm = _assembly()
@@ -1343,7 +1398,7 @@ COMMANDS = COMMANDS + (("SWStyle_AssemblyInterference", AssemblyInterferenceComm
 
 # ============================================================================= No External References
 def external_refs_off():
-    ""
+    """SolidWorks' No External References: on, editing in context makes no external references."""
     from . import asmrefopts
     return not asmrefopts.on(asmrefopts.ALLOW_EXTERNAL)
 
@@ -1374,13 +1429,22 @@ class NoExternalReferencesCommand:
 
 
 COMMANDS = COMMANDS + (("SWStyle_NoExternalReferences", NoExternalReferencesCommand),)
+COMMANDS = COMMANDS + tuple(("SWStyle_AsmTransparency" + key,
+                             (lambda label=label, mode=mode: _TransparencyCommand(label, mode)))
+                            for key, label, mode in TRANSPARENCY_MODES)
 try:
     from . import checkstate as _checkstate
     _checkstate.register("SWStyle_NoExternalReferences", external_refs_off)
 except Exception as _fw_err:
     _fw_log("asmtools.py:nxr-check", _fw_err)
 try:
-
+    # SolidWorks keeps Edit Component pressed while a part is edited in the assembly
     _checkstate.register("SWStyle_EditComponent", lambda: _editing is not None)
 except Exception as _fw_err:
     _fw_log("asmtools.py:editcomp-check", _fw_err)
+try:
+    from . import asmoptions as _ao
+    for _key, _label, _mode in TRANSPARENCY_MODES:      # the flyout shows the option in use pressed
+        _checkstate.register("SWStyle_AsmTransparency" + _key, lambda m=_mode: _ao.in_context() == m)
+except Exception as _fw_err:
+    _fw_log("asmtools.py:transp-check", _fw_err)

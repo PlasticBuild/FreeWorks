@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' per-spline displays: Show Curvature Combs, Show Inflection Points, Show Minimum
+Radius (right-click a spline, or Tools > Spline Tools).
 
-
-
-
-
-
-
-
-
-
+Each is switched for the picked splines (all splines of the sketch when none is picked) and
+drawn while the sketch is edited, following the spline as it changes:
+- the curvature comb: a line along the normal at each sample, as long as the curvature (scaled
+  so the longest is a fifth of the spline's size), and the comb's outline;
+- inflection points: where the spline turns from bending one way to the other;
+- minimum radius: where it bends tightest, with that radius ("R 12.34").
+The choice is kept with the sketch (hidden string list FreeWorksSplineShow), keyed by the
+spline's Tag, so it survives the spline being reshaped. FreeCAD's own comb (Sketcher_BSplineComb) is a sketch-wide switch."""
 
 _FW_SEEN = set()
 
@@ -76,7 +76,7 @@ def comb(curve, samples=SAMPLES, scale=None, factor=1.0):
         box = curve.toShape().BoundBox
         size = max(box.DiagonalLength, 1e-6)
         scale = factor * 0.2 * size / biggest if biggest > 1e-12 else 0.0     # combs-1127: factor = Curvature Scale page's Scale
-
+    # SolidWorks draws the teeth on the outside of the bend
     teeth = [(p, (p[0] - n[0] * k * scale, p[1] - n[1] * k * scale)) for p, n, k in rows]
     return teeth, scale
 
@@ -199,8 +199,8 @@ def drawn_geos(sketch):
 
 
 def toggle(sketch, kind, geos=None):
-    ""
-
+    """SolidWorks' menu entry: switch kind for geos (the picked splines; all when None). When any
+    of them shows it, it goes off for all of them, else on. Returns the new state."""
     geos = list(geos) if geos else splines(sketch)
     if not geos:
         return False
@@ -208,7 +208,7 @@ def toggle(sketch, kind, geos=None):
     for g in geos:
         set_shown(sketch, g, kind, on)
     if kind == COMB:
-        try:
+        try:        # combs-1127: the Curvature Scale page opens with the comb, as SolidWorks
             from .. import combpm
             combpm.toggled(sketch, geos, on)
         except Exception as _fw_err:

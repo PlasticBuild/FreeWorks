@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""SolidWorks sketch tools FreeCAD's Sketcher has no button for: Segment, Equation Driven Curve,
+Fit Spline, Modify Sketch, Shaded Sketch Contours, Silhouette Entities, Check Sketch for Feature
+(Tools > Sketch Tools / Sketch Entities) and Face Curves (Tools > Sketch Tools > Face Curves, made
+here as a 3D curve feature because FreeCAD has no 3D sketch).
+"""
 
 _FW_SEEN = set()
 
@@ -22,7 +22,7 @@ import math
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from . import unitbox
+from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from .widgets import alive, ui_font
 from . import geomkeep
@@ -80,8 +80,8 @@ class _Form(QtWidgets.QDialog):
 
 # ------------------------------------------------------------------ Segment
 def segment(sketch, geo_id, count, mode="points"):
-    ""
-
+    """SolidWorks Segment: 'points' adds count-1 sketch points spread evenly on the entity (each
+    kept on it with a Point On Object relation); 'segments' cuts it into count equal pieces."""
     import Part
     import Sketcher
     geo = sketch.Geometry[geo_id]
@@ -188,7 +188,7 @@ def add_equation_curve(sketch, kind, exprs, start, end):
     curve = Part.BSplineCurve()
     curve.interpolate(pts, PeriodicFlag=closed)
     g = sketch.addGeometry(curve, False)
-
+    # SolidWorks: the equation fixes the curve's shape and place, so it shows fully defined
     try:
         import Sketcher
         sketch.addConstraint(Sketcher.Constraint("Block", g))
@@ -198,7 +198,7 @@ def add_equation_curve(sketch, kind, exprs, start, end):
 
 
 def equation_curve_command():
-    ""
+    """SolidWorks' Equation Driven Curve PropertyManager (equationpm)."""
     sketch = sketch_in_edit()
     if sketch is None:
         _tell("Equation Driven Curve", "Open a sketch first, then click Equation Driven Curve.")
@@ -209,8 +209,8 @@ def equation_curve_command():
 
 # ------------------------------------------------------------------ Fit Spline
 def fit_spline(sketch, geo_ids, delete=False, tolerance=0.0):
-    ""
-
+    """One spline through the picked chain of sketch entities. The originals become construction
+    geometry (SolidWorks' default keeps them, constrained) or are deleted."""
     import Part
     edges = [sketch.Geometry[i].toShape() for i in geo_ids]
     groups = Part.sortEdges(edges)
@@ -236,8 +236,8 @@ def fit_spline(sketch, geo_ids, delete=False, tolerance=0.0):
 
 
 def fit_spline_command():
-    ""
-
+    """SolidWorks' Fit Spline PropertyManager (fitsplinepm): entities, Closed, Constrained, Tolerance,
+    live preview."""
     from . import fitsplinepm
     if sketch_in_edit() is None:
         _tell("Fit Spline", "Open a sketch, select the entities to fit, then click Fit Spline.")
@@ -261,7 +261,7 @@ class FaceCurves:
 
     @staticmethod
     def more(obj):
-        ""
+        """fix64: SolidWorks' Mesh / Position and Ignore holes (added to older Face Curves too)."""
         have = obj.PropertiesList
         if "Mode" not in have:
             obj.addProperty("App::PropertyEnumeration", "Mode", "Face Curves", "Mesh: evenly across; Position: through a point")
@@ -333,7 +333,7 @@ def face_curves(face, n1, n2, mode="Mesh", point=None, ignore_holes=False):
 def face_curves_command():
     picks = [(s.Object, s.SubElementNames[0]) for s in Gui.Selection.getSelectionEx()
              if s.SubElementNames and s.SubElementNames[0].startswith("Face")]
-    from . import facecurvespm
+    from . import facecurvespm          # SolidWorks' Face Curves PM (fix64): tool first or picked first
     return facecurvespm.open_panel(picks[:1])
 
 
@@ -356,9 +356,9 @@ def make_face_curves(obj, face_name, n1=5, n2=5, transaction=True):
 
 
 def face_curves_to_sketches(fc, constrain=True, samples=9):
-    ""
-
-
+    """SolidWorks' Face Curves OK: each curve becomes its own 3D sketch (a spline through points on
+    the face). Constrain to model: the points are On Surface and an open curve is a Spline on Surface,
+    so the sketches follow the face; off, plain 3D sketches. The preview object goes. Returns them."""
     from . import sketch3d as K
     from . import sketch3dsolve as S3
     doc = fc.Document
@@ -412,9 +412,9 @@ def turn_sketch(sketch, angle, about=(0.0, 0.0)):
 
 
 class _ModifyDrag(QtCore.QObject):
-    ""
-
-
+    """SolidWorks' Modify Sketch in the view: while the box is open, a left-drag moves the whole sketch
+    and a right-drag turns it about its origin (or the moveable origin); the drop is one undo step and
+    the box's Translate and Rotate values follow."""
 
     TYPES = (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonRelease,
              QtCore.QEvent.ContextMenu)
@@ -524,8 +524,8 @@ class _ModifyDrag(QtCore.QObject):
 
 
 def scale_sketch(sketch, factor, about=(0.0, 0.0)):
-    ""
-
+    """SolidWorks' Modify Sketch Scale: every entity scaled about the point (the sketch origin, or
+    where the moveable origin was put), and the dimensions with it so the sketch keeps its shape."""
     if factor <= 0.0 or abs(factor - 1.0) < 1e-12:
         return
     centre = App.Vector(about[0], about[1], 0)
@@ -552,10 +552,10 @@ FLIP_KINDS = ("LineSegment", "Circle", "ArcOfCircle", "Point")
 
 
 def flip_sketch(sketch, axis):
-    ""
-
-
-
+    """SolidWorks' Modify Sketch Flip X / Flip Y (the moveable origin's right-click): the sketch
+    mirrored in its plane about its X axis (axis "X": y goes to -y) or Y axis ("Y": x to -x). The
+    relations stay with their entities; an arc's ends trade places, so its relations follow them,
+    and horizontal or vertical distances change sign."""
     import Part
     bad = [g for g in sketch.Geometry if type(g).__name__ not in FLIP_KINDS]
     if bad:
@@ -632,9 +632,9 @@ def _picked_point(sketch):
 
 
 class ModifySketchDialog(QtWidgets.QDialog):
-    ""
-
-
+    """SolidWorks' Modify Sketch box: Scale About (Sketch origin / Moveable origin) with Factor,
+    Translate X and Y value with Position selected point, Rotate, then Restore and Close. Each value
+    takes effect on Enter, as SolidWorks; Restore takes the sketch back to where the box found it."""
 
     def __init__(self, sketch):
         super().__init__(Gui.getMainWindow())
@@ -879,7 +879,7 @@ def contour_faces(sketch):
         if w.isClosed():
             w.Placement = sketch.getGlobalPlacement()
             wires.append(w)
-
+    # SolidWorks shades every closed area the entities bound, also where they cross (two
     # overlapping circles: three areas; lines that run past each other: the area they enclose)
     # Nested loops keep the hole open (Bullseye) as before; only crossing or open entities need
     # the split.
@@ -1000,8 +1000,8 @@ SHADED = _ShadedContours()
 
 
 def shading_on():
-    ""
-
+    """# look-audit skflow-1120: the button switches relationspm's sketch shading (Mod/FreeWorks ShadeSketchContours, on by
+    default as in SolidWorks 2024), not a second fill of its own."""
     from . import paths, relationspm
     return paths.params().GetBool(relationspm.SHADING_PARAM, True)
 
@@ -1014,7 +1014,7 @@ def shading_toggle():
 
 
 # ------------------------------------------------------------------ Check Sketch for Feature
-
+# SolidWorks' Feature usage list: (closed contours required, open contours allowed, several
 # contours allowed, the "Required contour type" text)
 _DISJOINT = "Disjoint closed contours or nested closed contours"
 _ONE_OPEN = "Single open contour"
@@ -1058,7 +1058,7 @@ def _wires(sketch):
 
 
 def found_contours(sketch):
-    ""
+    """SolidWorks' "Found contour type" for the sketch."""
     _edges, wires = _wires(sketch)
     if not wires:
         return "None"
@@ -1137,7 +1137,7 @@ def check_sketch(sketch, kind):
         problems.append(("Open contours are not allowed.", []))
     if not many_ok and len(wires) > 1:
         problems.append(("The sketch has %d contours; %s takes one contour." % (len(wires), kind), []))
-
+    # a contour that crosses itself (a bow tie): SolidWorks' "self-intersecting contour"
     for n, w in enumerate(wires):
         pts = _self_crossings(w)
         if pts:
@@ -1167,9 +1167,9 @@ def check_sketch(sketch, kind):
 
 
 class CheckSketchDialog(QtWidgets.QDialog):
-    ""
-
-
+    """SolidWorks' Check Sketch for Feature Usage box: Feature usage, the Required and Found
+    contour types, Check (each problem told and its points marked in the sketch), Reset and
+    Close. It stays open while the sketch is edited, so a gap can be fixed and checked again."""
 
     def __init__(self, sketch):
         super().__init__(Gui.getMainWindow())
@@ -1220,8 +1220,8 @@ class CheckSketchDialog(QtWidgets.QDialog):
         App.ParamGet(_CHECK_PARAMS).SetString("FeatureUsage", kind)
 
     def check(self, quiet=False):
-        ""
-
+        """Fills Found, marks the problem points; tells the first problem (or that there is
+        none) as SolidWorks does. Returns the problems."""
         self.reset()
         try:
             self.found.setText(found_contours(self.sketch))
@@ -1416,8 +1416,8 @@ def _picked_bodies(sketch):
 
 
 def silhouette_command():
-    ""
-
+    """SolidWorks' Silhouette Entities PM: Entities to Convert (bodies, picked before or in the PM)
+    and External silhouette (on: the outer outline only; off: the visible inner edges too)."""
     sketch = sketch_in_edit()
     if sketch is None:
         _tell("Silhouette Entities", "Open a sketch, select a body in the graphics area, then click Silhouette Entities.")
@@ -1507,7 +1507,7 @@ def install():
     from . import checkstate
     checkstate.register("SWStyle_ShadedSketchContours", shading_on)
     try:
-        from . import sketchcenterlines
+        from . import sketchcenterlines     # closed sketches draw and pick their centerlines (as SW)
         sketchcenterlines.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: sketch centerlines not added: %s\n" % error)

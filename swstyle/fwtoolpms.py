@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' PropertyManagers for the rest of FreeWorks' own sketch tools (fwsketch, stock
+FreeCAD): Insert Line (Line, Centerline, Midpoint Line), Circle (Circle, Perimeter Circle),
+Slot (the four slots), Point, Ellipse (Ellipse, Partial Ellipse), Trim Entities and Extend
+Entities. The Beginners 1 follow-along (bc01) found Line and Trim opening with nothing in the
+left pane: the fwsketch tools had no page while FreeCAD's own tools had one.
 
-
-
-
-
-
-
-
-
+Each page rides along with the running tool (nativepms._ToolOptionsPage) and writes its
+settings straight to it (tool.construction and the tools' own parameters): the tools add their
+relations and dimensions themselves, so the pages never post-process the geometry. The
+Parameters groups show the entity being placed, read from the tool as the pointer moves."""
 
 _FW_SEEN = set()
 
@@ -67,7 +67,7 @@ def _icon_for(entries):
 
 
 def _mm(v):
-    return "%.2f" % (0.0 if v is None else v)
+    return "%.2f" % (0.0 if v is None else v)      # SolidWorks 2025: zero until placed, a bare number (look audit: Polygon PM "29.51228486", "59.70166976°")
 
 
 def _deg(v):
@@ -75,23 +75,23 @@ def _deg(v):
 
 
 class _TypedPage(N._FwToolPage, N._ToolOptionsPage):
-    ""
-
+    """A page with SolidWorks' row of type buttons (each starts another FreeWorks tool), For
+    construction wired to the tool, and read-only Parameters filled in as the pointer moves."""
 
     ENTRIES = ()
     KIND = ""
     MESSAGE = ""
     PARAMS = ()         # (key, label, "mm" | "deg")
-    TYPE_OPTIONS = False
+    TYPE_OPTIONS = False    # SolidWorks keeps the type's own options under the type buttons
     EDIT_KIND = ""          # paramedit kind: the boxes edit the last entity placed
     CURRENT = ()            # geometry types whose last placed entity gets Existing/Add Relations
-    BIG_TYPES = False
-    TYPE_GROUP = ""
+    BIG_TYPES = False       # SolidWorks' large type buttons (Circle Type)
+    TYPE_GROUP = ""         # the type group's title when SolidWorks names it otherwise ("Slot Types")
     TYPE_ROWS = None        # buttons on each row of the type grid (Slot Types: 2 then 2)
 
     def build(self):
         self._own_tool()
-        if self.MESSAGE:
+        if self.MESSAGE:        # pkg434: tools SW opens without a Message group leave MESSAGE empty
             self.message(self.MESSAGE)
         type_group = None
         if self.ENTRIES:
@@ -104,6 +104,7 @@ class _TypedPage(N._FwToolPage, N._ToolOptionsPage):
             type_group = g
         g = self.group("Options")
         options = g
+        self._options_group = g
         self.construction = QtWidgets.QCheckBox("For construction", g.body)
         self.construction.setObjectName("SW%sForConstruction" % self.TITLE.replace(" ", ""))
         tool = _tool()
@@ -127,7 +128,7 @@ class _TypedPage(N._FwToolPage, N._ToolOptionsPage):
                 from . import paramedit
                 paramedit.wire(self, self.fields, self.EDIT_KIND)
         if self.CURRENT:
-
+            # SolidWorks: the entity just placed shows its Existing Relations and Add Relations
             from . import currententity
             self.current = currententity.CurrentEntity(self, options, parameters=False)
         self.tick()
@@ -174,7 +175,7 @@ class _TypedPage(N._FwToolPage, N._ToolOptionsPage):
         except Exception:
             return
         if self.EDIT_KIND and not any(v is not None for v in values.values()):
-
+            # between placements SolidWorks shows the last entity placed
             values = paramedit.placed_values(self, self.EDIT_KIND) or values
         for key, _label, unit in self.PARAMS:
             v = values.get(key)
@@ -185,10 +186,10 @@ class _TypedPage(N._FwToolPage, N._ToolOptionsPage):
 
 # --------------------------------------------------------------------------- Insert Line
 class FwLinePage(N._FwToolPage, N.LinePage):
-    ""
-
-
-
+    """SolidWorks' Insert Line for FreeWorks' own Line, Centerline and Midpoint Line. The
+    Orientation (As sketched, Horizontal, Vertical, Angle) goes to Mod/FreeWorks/SketchTools
+    where the tool reads it live (fix19 holds the line to it while it is drawn and adds the
+    relation itself), For construction goes to the tool, Midpoint line switches the tool."""
 
     def build(self):
         self._own_tool()
@@ -213,7 +214,7 @@ class FwLinePage(N._FwToolPage, N.LinePage):
             tool.construction = self.construction.isChecked()
 
     def accept(self):
-
+        # SolidWorks: OK in Line Properties goes back to the settings of the next line
         if self._properties_mode() and _tool() is not None and _tool() is self._own_tool():
             self.show_next()
             return
@@ -239,7 +240,7 @@ class FwLinePage(N._FwToolPage, N.LinePage):
     def tick(self):
         # the tool applies Orientation and For construction itself: nothing to post-process
         # (apply_line_options here would double the relations). A new line makes the page that
-
+        # line's Line Properties, as SolidWorks does.
         try:
             geos = self.sketch.Geometry
         except Exception:
@@ -263,22 +264,22 @@ class FwLinePage(N._FwToolPage, N.LinePage):
 
 # --------------------------------------------------------------------------- Circle
 class FwCirclePage(_TypedPage):
-    OK_ONLY = True
+    OK_ONLY = True      # SolidWorks 2024: only the green check
     TITLE = "Circle"
     ICON = "SKETCH_CIRCLE"
     PIXMAP = "Sketcher_CreateCircle"
     ENTRIES = FW_CIRCLES
     KIND = "Circle"
-    MESSAGE = ""
+    MESSAGE = ""  # pkg434 Circle: SolidWorks 2024 opens this PM without a Message group (installed reads 11-24/11-25); the status bar guides
     EDIT_KIND = "circle"
     CURRENT = ("Circle",)
     PARAMS = (("cx", "Center X", "mm"), ("cy", "Center Y", "mm"), ("radius", "Radius", "mm"))
     BIG_TYPES = True
 
     def more_options(self, group):
-        ""
-
-
+        """SolidWorks' Add dimensions and Diameter dimensions (Options), listed while on-screen
+        numeric input is on (as the Insert Line page's Add dimensions): a radius typed in the
+        on-screen box is kept as a dimension, a diameter one when Diameter dimensions is ticked."""
         general = App.ParamGet(N.NUMERIC)
         self.dims = QtWidgets.QCheckBox("Add dimensions", group.body)
         self.dims.setObjectName("SWCircleAddDimensions")
@@ -346,12 +347,12 @@ def _slot_length_icon(kind, widget):
 
 
 class FwSlotPage(_TypedPage):
-    ""
-
-
+    """SolidWorks' Slot: the four slot types, For construction, Add dimensions with Center to
+    Center or Overall Length (the tool reads them from Mod/Sketcher/General and draws its own
+    centerline and dimensions), and the slot being placed."""
 
     TYPE_OPTIONS = True
-    OK_ONLY = True
+    OK_ONLY = True          # SolidWorks 2024: only the green check
     TYPE_GROUP = "Slot Types"
     TYPE_ROWS = (2, 2)
     BIG_TYPES = True
@@ -361,7 +362,7 @@ class FwSlotPage(_TypedPage):
     PIXMAP = "Sketcher_CreateSlot"
     ENTRIES = FW_SLOTS
     KIND = "Straight Slot"
-    MESSAGE = ""
+    MESSAGE = ""  # pkg434 Slot: SolidWorks 2024 opens this PM without a Message group (installed reads 11-24/11-25); the status bar guides
     EDIT_KIND = "slot"
     PARAMS = (("sx", "Start X", "mm"), ("sy", "Start Y", "mm"), ("ex", "End X", "mm"), ("ey", "End Y", "mm"),
               ("length", "Length", "mm"), ("width", "Width", "mm"))
@@ -374,7 +375,7 @@ class FwSlotPage(_TypedPage):
         g.content.addWidget(self.dims)
         self.length_kind = QtWidgets.QButtonGroup(g.body)
         chosen = general.GetString("SlotLength", N.SLOT_LENGTHS[0])
-
+        # SolidWorks: two picture buttons under Add dimensions, Center to Center and Overall Length
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(6)
         for i, name in enumerate(N.SLOT_LENGTHS):
@@ -428,10 +429,32 @@ class FwSlotPage(_TypedPage):
         r = getattr(tool, "r", None)
         if r is None:
             r = getattr(tool, "radius", 0.0) or 0.0
-        return {"sx": s[0] if s else None, "sy": s[1] if s else None,
-                "ex": e[0] if e else None, "ey": e[1] if e else None,
-                "length": length if s and e and length > 1e-9 else None,
-                "width": 2 * r if s and e and r > 1e-9 else None}
+        out = {"sx": s[0] if s else None, "sy": s[1] if s else None,
+               "ex": e[0] if e else None, "ey": e[1] if e else None,
+               "length": length if s and e and length > 1e-9 else None,
+               "width": 2 * r if s and e and r > 1e-9 else None}
+        out["cx"] = 0.5 * (s[0] + e[0]) if s and e else None
+        out["cy"] = 0.5 * (s[1] + e[1]) if s and e else None
+        out["clength"] = out["length"]
+        return out
+
+    # ShapeRelations (Mod/FreeWorks/SketchTools, off by default): Existing / Add Relations for the slot
+    # just drawn, and a straight slot's Parameters as centre, length and width
+    CENTRE_PARAMS = (("cx", "Center X", "mm"), ("cy", "Center Y", "mm"), ("clength", "Length", "mm"),
+                     ("width", "Width", "mm"))
+
+    def build(self):
+        from . import currententity
+        if currententity.shape_relations_on() and "Straight" in self.KIND:
+            self.PARAMS = self.CENTRE_PARAMS
+        _TypedPage.build(self)
+        currententity.attach_shape(self, getattr(self, "_options_group", None))
+
+    def tick(self):
+        from . import currententity
+        if alive(self.construction):
+            currententity.shape_tick(self, ("ArcOfCircle", "LineSegment"))
+        _TypedPage.tick(self)
 
 
 class FwCenterpointSlotPage(FwSlotPage):
@@ -453,8 +476,8 @@ class FwCenterpointArcSlotPage(FwSlotPage):
 
 # --------------------------------------------------------------------------- Point
 class FwPointPage(_TypedPage):
-    ""
-    OK_ONLY = True
+    """SolidWorks' Point: the coordinates of the point last placed (the tool stays for the next)."""
+    OK_ONLY = True      # SolidWorks 2024: only the green check
 
     TITLE = "Point"
     ICON = "SKETCH_POINT"
@@ -476,7 +499,7 @@ class FwPointPage(_TypedPage):
 
 # --------------------------------------------------------------------------- Ellipse
 class FwEllipsePage(_TypedPage):
-    OK_ONLY = True
+    OK_ONLY = True      # SolidWorks 2024: only the green check
     TITLE = "Ellipse"
     ICON = "SKETCH_ELLIPSE"
     PIXMAP = "Sketcher_CreateEllipseByCenter"
@@ -512,9 +535,9 @@ class FwPartialEllipsePage(FwEllipsePage):
 
 # --------------------------------------------------------------------------- Trim / Extend
 class FwTrimPage(N._FwToolPage, N.TrimPage):
-    ""
-
-
+    """SolidWorks' Trim for FreeWorks' own Trim: Power trim (drag across entities, built into the
+    tool) and Trim to closest (click), with the Corner and inside/outside modes handled by the
+    page as for FreeCAD's Trim; both check boxes go to Mod/Sketcher/General, which the tool reads."""
 
     def build(self):
         super().build()
@@ -541,7 +564,7 @@ class FwTrimPage(N._FwToolPage, N.TrimPage):
             return False
 
     def _fw_filter382(self, obj, event):
-        return False
+        return False                # the FreeWorks tool takes the clicks and hands them on (own_pick)
 
     def closing(self):
         from .fwsketch import trim as T
@@ -558,8 +581,8 @@ class FwTrimPage(N._FwToolPage, N.TrimPage):
 
 
 class FwExtendPage(N._FwToolPage, N._ToolOptionsPage):
-    ""
-
+    """SolidWorks' Extend Entities page has only its message: hover an entity to see the
+    extension, click once to make it."""
 
     TITLE = "Extend Entities"
     ICON = "SKETCH_EXTEND_ENTITIES"

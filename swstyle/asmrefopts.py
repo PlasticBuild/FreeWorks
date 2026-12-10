@@ -1,39 +1,39 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' assembly rows of System Options, made to act (they were kept settings only).
 
+External References page:
+- Open referenced documents with read-only access: the parts an assembly loads open read-only
+  (FreeWorks' close prompt marks them so, and FreeWorks will not save them over).
+- Don't prompt to save read-only referenced documents (discard changes): the close prompt leaves
+  them out.
+- Allow multiple contexts for parts when editing in assembly: off, a part with references in one
+  assembly gets none in another (asmextref asks).
+- Load referenced documents (Prompt / All / None / Changed): a part opened alone with in-context
+  references: the assembly they point at is kept open (All), closed again (None), asked (Prompt),
+  or kept only when its file is newer than the part's (Changed).
+- Load documents in memory only: off, each referenced document gets its own window.
+- Search external references in: Reference Documents (File Locations) [Include sub-folders];
+  [Exclude active folders and recent save locations]: a component whose part file moved is found
+  again by its file name, and relinked.
+- Update out-of-date linked design tables to (Prompt / Model / Excel file): which wins when the
+  linked file changed.
+- Automatically generate names for referenced geometry: mates name the faces they use
+  ("Face<1>@Plate-1") on the mate (ReferenceNames).
+- Update component names when documents are replaced: Replace Components renames the instances
+  after the new file (off: the old names stay).
+- Allow creation of references external to the model: off, an in-context sketch copies the face
+  (no reference).
+- Show "x" in feature tree for broken external references (asmextref.marks).
+- Force referenced document to save to current major version: saving an assembly saves its parts
+  written by an older FreeCAD.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Colors: Use specified colors when editing parts in assemblies: the edited part takes the
+"Assembly, Edit Part" colour and the others "Assembly, Non-Edit Parts".
+Messages: Treat missing mate references as errors: a mate whose face is gone shows red (error)
+instead of yellow (warning).
+Hole Wizard/Toolbox: Lock rotation of new concentric mates to Toolbox components; Make this folder
+the default search location for Toolbox components (the search above looks there first).
+"""
 
 _FW_SEEN = set()
 
@@ -56,6 +56,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 XR = "External References"
 RO_OPEN = (XR, "Open referenced documents with read-only access", False)
@@ -72,13 +73,13 @@ REPLACE_NAMES = (XR, "Update component names when documents are replaced", True)
 ALLOW_EXTERNAL = (XR, "Allow creation of references external to the model", True)
 SHOW_X = (XR, 'Show "x" in feature tree for broken external references', True)
 FORCE_VERSION = (XR, "Force referenced document to save to current major version", True)
-EDIT_COLORS = ("Colors", "Use specified colors when editing parts in assemblies", True)
+EDIT_COLORS = ("Colors", "Use specified colors when editing parts in assemblies", True)    # SolidWorks: on (the edited part blue)
 MISSING_ERRORS = ("Messages/Errors/Warnings", "Treat missing mate references as errors", False)
 AUTO_DISMISS = ("Messages/Errors/Warnings", "Automatically dismiss reference and update messages after 10 seconds", True)
 TB_LOCK = ("Hole Wizard/Toolbox", "Lock rotation of new concentric mates to Toolbox components", False)
 TB_SEARCH = ("Hole Wizard/Toolbox", "Make this folder the default search location for Toolbox components", True)
 
-EDIT_PART_COLOR = (0.0, 0.32, 0.86)
+EDIT_PART_COLOR = (0.0, 0.32, 0.86)        # SolidWorks' Assembly, Edit Part blue
 NON_EDIT_COLOR = (0.62, 0.62, 0.62)        # Assembly, Non-Edit Parts grey
 
 READ_ONLY = set()       # names of documents opened read-only as references
@@ -218,7 +219,7 @@ def _load_contexts(part_doc):
         try:
             if other is not part_doc and ac.assembly_of(other) is not None and part_doc in other.getDependentDocuments():
                 BEFORE.pop(part_doc.Name, None)
-                return
+                return      # loaded as a component of an open assembly: SolidWorks asks only
         except Exception:   # when the part itself is opened
             pass
     opened_before = set(BEFORE.pop(part_doc.Name, ()) or ())
@@ -425,7 +426,7 @@ def _save_quiet(d):
 
 # ----------------------------------------------------------------------------- mates
 def ref_name(asm, ref):
-    ""
+    """Face<1>@Plate-1: SolidWorks' generated name for a mate's face."""
     try:
         obj, subs = ref[0], ref[1]
         sub = subs[0] if subs else ""
@@ -533,11 +534,11 @@ def edit_colours(asm, comp, start=True):
             vo = getattr(c, "ViewObject", None)
             if vo is None or not hasattr(vo, "OverrideMaterial"):
                 continue
-            _EDIT[c.Name] = (c, vo.OverrideMaterial, vo.ShapeMaterial if hasattr(vo, "ShapeMaterial") else None)
-            m = vo.ShapeMaterial if vo.OverrideMaterial else App.Material()
+            _EDIT[c.Name] = (c, vo.OverrideMaterial, linkmat.get(vo) if linkmat.has(vo) else None)
+            m = linkmat.get(vo) if vo.OverrideMaterial else App.Material()
             m.DiffuseColor = EDIT_PART_COLOR if c is comp else NON_EDIT_COLOR      # see-through stays
             try:
-                vo.ShapeMaterial = m
+                linkmat.put(vo, m)
                 vo.OverrideMaterial = True
             except Exception as _fw_err:
                 _fw_log("asmrefopts.py:530", _fw_err)
@@ -545,7 +546,7 @@ def edit_colours(asm, comp, start=True):
     for name, (c, override, mat) in list(_EDIT.items()):
         try:
             if mat is not None:
-                c.ViewObject.ShapeMaterial = mat
+                linkmat.put(c.ViewObject, mat)
             c.ViewObject.OverrideMaterial = override
         except Exception as _fw_err:
             _fw_log("asmrefopts.py:538", _fw_err)
@@ -605,7 +606,7 @@ def _patch_close_prompt():
             for d in [d for d in out if is_read_only(d)]:
                 out.remove(d)
                 try:
-                    Gui.getDocument(d.Name).Modified = False
+                    Gui.getDocument(d.Name).Modified = False     # changes discarded, as SolidWorks
                 except Exception as _fw_err:
                     _fw_log("asmrefopts.py:597", _fw_err)
         return out

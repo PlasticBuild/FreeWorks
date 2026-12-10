@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menus in an assembly.
 
+A component row (or a pick on a component in the graphics area) gets the context toolbar Edit Part,
+Hide/Show Components, Change Transparency, Isolate, Open Part, Fix/Float, View Mates and Component
+Properties, and the "Component (Pin<1>)" menu with the same commands and Delete. A mate row gets
+Edit Feature, Suppress/Unsuppress, Flip Mate Alignment and Delete under "Mate (Coincident1)". The
+Mates folder gets the folder menu (no Delete of the folder), the top row the "Assembly (name)"
+menu. The rest of each menu (Comment, Go To, Rename, Hide/Show Tree Items, Collapse Items...) is
+fmmenu's, as for a part.
 
-
-
-
-
-
-
-
-
-
-
+Hooks fmmenu (tree menus), fmtree._object (a mate row shows "Concentric1 (Plate<1>,Pin<1>)" but
+is labelled Concentric1) and contextbar.entries_for_selection (the graphics area).
+"""
 
 _FW_SEEN = set()
 
@@ -30,9 +30,10 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 TRANSPARENT_PROP = "FwTransparent"
-TRANSPARENCY = 0.75
+TRANSPARENCY = 0.75      # SolidWorks' Change Transparency
 SUPPRESS_PROP = "FwUserSuppressed"   # a mate suppressed from its menu (FreeCAD's Suppressed also marks errors)
 
 
@@ -48,8 +49,8 @@ def is_component(obj):
 
 
 def is_mate(obj):
-    ""
-
+    """A mate row: FreeCAD's joints and FreeWorks' own range and slot mates (not their hidden
+    joints)."""
     if getattr(obj, ac.PART_OF_PROP, ""):
         return False
     return (hasattr(obj, "JointType") and hasattr(obj, "Reference1")) or getattr(obj, ac.MATE_PROP, "") in ac.VIRTUAL
@@ -76,9 +77,9 @@ def kind(target):
     if asmexplode.view_of_step(target) is not None:
         return "explodestep"
     if target.TypeId == "Assembly::ViewGroup":
-        return "viewgroup"
+        return "viewgroup"          # FreeCAD's Exploded_Views folder: SW keeps views in the ConfigurationManager
     if getattr(target, "ObjectToGround", None) is not None:
-        return "fixedrow"
+        return "fixedrow"           # FreeCAD's grounded joint: in SW, Fix is a component state, not a row
     return None
 
 
@@ -136,8 +137,8 @@ def transparent(comp):
 
 
 def change_transparency(comp):
-    ""
-
+    """SolidWorks' Change Transparency: the component turns see-through, or solid again. The
+    component's material is overridden (never the link's own Transparency)."""
     vobj = comp.ViewObject
     if TRANSPARENT_PROP not in comp.PropertiesList:
         comp.addProperty("App::PropertyBool", TRANSPARENT_PROP, "FreeCAD", "Change Transparency")
@@ -150,7 +151,7 @@ def change_transparency(comp):
         material = App.Material()
         material.DiffuseColor = colour
         material.Transparency = TRANSPARENCY
-        vobj.ShapeMaterial = material
+        linkmat.put(vobj, material)
         vobj.OverrideMaterial = True
     else:
         vobj.OverrideMaterial = False
@@ -163,8 +164,8 @@ def change_transparency(comp):
 
 
 def isolate(comp):
-    ""
-
+    """Only the picked components show until Exit Isolate: SolidWorks' Isolate toolbar with
+    Visibility of Removed Components and Save as Display State."""
     from . import asmisolate
     return asmisolate.isolate(_picked_or(comp))
 
@@ -211,7 +212,7 @@ def part_document(comp):
 
 
 def open_part(comp):
-    ""
+    """The component's part in its own window, as SolidWorks' Open Part."""
     from . import asmcomp
     if asmcomp.is_virtual_sub(comp):
         # a virtual subassembly lives in this assembly's file: a window that mirrors it, its
@@ -223,7 +224,7 @@ def open_part(comp):
         return False
     if getattr(doc, "Partial", False):
         # an assembly opened again loads its parts only in part (FreeCAD's partial loading of linked
-
+        # files): Rebuild does nothing there and edits are not saved. SolidWorks' Open Part gives the
         # whole part: load it fully
         try:
             doc = Gui.reload(doc.Name) or App.getDocument(doc.Name)
@@ -243,9 +244,9 @@ def open_part(comp):
 
 
 def inner_source(comp):
-    ""
-
-
+    """A part inside a subassembly, picked from the top assembly (the subassembly's copy of its
+    component): (the subassembly's own assembly, its component), else None. SolidWorks' Fix / Float
+    and Delete on it change the subassembly."""
     try:
         if getattr(comp, "TypeId", "") != "App::Link":
             return None
@@ -300,8 +301,8 @@ def _confirm_class():
     from . import confirmdelete as cd
 
     class ComponentConfirmDelete(cd.ConfirmDelete):
-        ""
-
+        """SolidWorks' Confirm Delete for an assembly: "Delete the following item?" the component
+        (or mate), "And all dependent items:" its mates, which go with it."""
 
         def __init__(self, item, many, parent=None):
             self.mates = mates_of(item) if is_component(item) else []
@@ -331,9 +332,9 @@ def _confirm_class():
 
 
 def confirm_delete(items):
-    ""
-
-
+    """Delete (the key, Edit > Delete, the right-click Delete) on components and mates: SolidWorks'
+    Confirm Delete for each (Yes, Yes to All, No, Cancel), unless Don't show again was ticked.
+    Returns the names of the items deleted."""
     from . import confirmdelete as cd
     dialog_class = _confirm_class()
     ask = cd.params().GetBool("FeatureAsk", True)
@@ -355,7 +356,7 @@ def confirm_delete(items):
     asm = assembly_of(picked[0])
     names = [(item.Name, is_component(item)) for item in picked]
     done = []
-    doc.openTransaction("Delete")
+    doc.openTransaction("Delete")        # one Undo for all of them, as SolidWorks
     try:
         for name, comp in names:
             item = doc.getObject(name)
@@ -396,8 +397,8 @@ def assembly_picks():
 
 
 def install_delete():
-    ""
-
+    """Std_Delete on components and mates asks as SolidWorks does (confirmdelete's own Delete
+    handles part features and sketch entities)."""
     from . import confirmdelete as cd
     if getattr(cd, "_fw_asm_delete", False):
         return
@@ -423,10 +424,10 @@ def install_delete():
 
 
 def delete(comp, ask=True):
-    ""
+    """Deletes the component with its mates (SolidWorks deletes a component's mates with it)."""
     inner = inner_source(comp)
     if inner is not None:
-
+        # a part inside a subassembly: it goes from the subassembly, as SolidWorks
         top = comp.Document
         src = inner[1]
         done = confirm_delete([src]) if ask else delete(src, ask=False)
@@ -469,7 +470,7 @@ def _remove_component(asm, comp):
 
 
 class ViewMatesDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' View Mates: the component's mates; double-click one to edit it."""
 
     def __init__(self, comp, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -557,11 +558,11 @@ def set_suppression_state(comp, state, scope="this"):
 
 
 class ComponentPropertiesDialog(QtWidgets.QDialog):
-    ""
-
-
-
-
+    """SolidWorks' Component Properties: General properties (Component Name, Instance Id, Full
+    Name, Component Reference, Component Description, Model document path), Display State specific
+    properties (Hide component, Referenced display state), and Configuration specific properties
+    (Referenced configuration, Suppression state, Solve as, Exclude from bill of materials,
+    Envelope), with Change properties in This configuration / All configurations."""
 
     def __init__(self, comp, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -593,7 +594,7 @@ class ComponentPropertiesDialog(QtWidgets.QDialog):
         self.hide_box = QtWidgets.QCheckBox("Hide component")
         self.hide_box.setObjectName("FW_ComponentHide")
         # a suppressed component is out of the view because it is suppressed, not hidden: Set to
-
+        # Resolved here brings it back shown, as SolidWorks does
         self.hide_box.setChecked(not shown(comp) and suppression_state(comp) != "Suppressed")
         dl.addWidget(self.hide_box)
         dl.addWidget(QtWidgets.QLabel("Referenced display state:"))
@@ -727,7 +728,7 @@ class ComponentPropertiesDialog(QtWidgets.QDialog):
             if item.text() != asmcfginst.configuration(comp) or scope != "this":
                 _text_prop(comp, REFCONFIG_PROP, "Referenced configuration")
                 setattr(comp, REFCONFIG_PROP, item.text())
-
+                # this instance only, in the configurations Change properties in names (SolidWorks)
                 asmconfigure.set_specific(comp, "config", item.text(), scope)
         state = next(n for n, b in self.states.items() if b.isChecked())
         set_suppression_state(comp, state, scope)
@@ -820,7 +821,7 @@ def delete_mate(joint):
 
 # ----------------------------------------------------------------------------- the entries
 def component_items(comp):
-    ""
+    """[(key, label, run, enabled)] in SolidWorks' order (the menu and the toolbar row)."""
     asm = assembly_of(comp)
     inner = inner_source(comp)
     fixed = inner[1] in ac.grounded(inner[0]) if inner is not None else comp in ac.grounded(asm)
@@ -836,12 +837,12 @@ def component_items(comp):
         ("ComponentProperties", "Component Properties...", lambda: component_properties(comp), True),
     ] + _subassembly_items(comp) + _speedpak_items(comp) + _toolbox_items(comp) + _envelope_items(comp)
     # no greyed entries: Open Part on a virtual part (it has no file) and View Mates on a
-
+    # component without mates are left out, as the entries SolidWorks lists only when they apply
     return [i for i in items if i[3] or i[0] not in ("OpenPart", "ViewMates")]
 
 
 def _subassembly_items(comp):
-    ""
+    """A subassembly: Make Subassembly Flexible / Make Subassembly Rigid (SolidWorks' context toolbar)."""
     if not ac.is_subassembly(comp):
         return []
     asm = assembly_of(comp)
@@ -854,7 +855,7 @@ def _subassembly_items(comp):
              lambda: _in_transaction(comp.Document, "Dissolve Subassembly", lambda: asmmenubar.dissolve(asm, comp)), True)]
 
 
-
+# ----------------------------------------------------------------------------- SolidWorks' A1 / A2 menus
 def _picked_or(comp):
     """The components picked with comp (comp first)."""
     out = [comp]
@@ -879,8 +880,8 @@ def _picked_or(comp):
 
 
 def sw_component_rows(comp):
-    ""
-
+    """SolidWorks' component context toolbar (screen read 2, A1/A2): row 1 (10) and row 2 (3), as
+    [(key, label, run, enabled)]."""
     from . import asmcomp
     asm = assembly_of(comp)
     sub = ac.is_subassembly(comp)
@@ -901,21 +902,21 @@ def sw_component_rows(comp):
     row2 = [("ZoomSelection", "Zoom to Selection", lambda: _zoom_to(comp), not sup),
             ("ComponentPreview", "Component Preview Window", lambda: _run(comp, "SWStyle_ComponentPreview"), not sup),
             ("Appearances", "Appearances", lambda: _appearance(comp), not sup)]
-    if sub:
+    if sub:     # SolidWorks 2024 live read (11-19): the flexible / rigid switch ends row 2 of a subassembly (pkg211)
         row2 += [i for i in _subassembly_items(comp) if i[0] == "FlexibleRigid"]
     return row1, row2
 
 
 def _appearance(comp):
-    ""
+    """The component row's Appearances: SolidWorks' drop-down (Part / Component levels)."""
     from . import asmappearance
     asm = ac.assembly_of(comp.Document)
     return asmappearance.edit_appearance(asm, comp) if asm is not None else None
 
 
 def _suppress_picked(comp, on):
-    ""
-
+    """Suppress / Set to Resolved on the right-clicked component and the others picked with it
+    (SolidWorks applies it to the whole selection), with one solve at the end."""
     from . import asmcomp
     comps = [c for c in _picked_or(comp) if asmcomp.is_suppressed(c) != on]
     if comp not in comps and asmcomp.is_suppressed(comp) != on:
@@ -932,8 +933,8 @@ def _suppress_picked(comp, on):
 
 
 def _suppress(comp, on):
-    ""
-
+    """Suppress / Set to Resolved: in the active configuration when the assembly has a
+    configuration table (SolidWorks suppresses in This Configuration)."""
     from . import asmcomp, configmanager
     if configmanager.table(comp.Document) is not None:
         from . import configs
@@ -979,9 +980,9 @@ TRIAD = {}
 
 
 def move_with_triad(comp):
-    ""
-
-
+    """SolidWorks' Move with Triad: arrows move the component along X/Y/Z, rings turn it about
+    them (FreeCAD's transform dragger on the component). On leaving it the mates solve again;
+    a move the mates do not allow goes back, as SolidWorks springs it back."""
     asm = assembly_of(comp)
     gdoc = Gui.getDocument(comp.Document.Name)
     if asm is None or gdoc is None:
@@ -1143,8 +1144,8 @@ def _triad_dragger(gdoc):
 
 
 def _triad_sw_look(gdoc):
-    ""
-
+    """SolidWorks' Move with Triad shows the triad alone: no PropertyManager (the FeatureManager
+    tree stays up) and no U/V/W labels on the arrows (red X, green Y, blue Z only)."""
     drag = _triad_dragger(gdoc)
     TRIAD["dragger"] = drag         # read by checks only, never while it drags
     if drag is not None:
@@ -1169,8 +1170,8 @@ def _triad_sw_look(gdoc):
 
 
 def _triad_click_ends(event):
-    ""
-
+    """A click in empty space (a click, not a drag, on no component) ends Move with Triad, as SolidWorks.
+    (The dragger is not asked whether it was hit: reading it from Python while it drags crashes.)"""
     t = event.type()
     if t == QtCore.QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
         TRIAD["press"] = event.pos()
@@ -1233,7 +1234,7 @@ def end_triad():
     doc = comp.Document
     doc.commitTransaction()
     doc.recompute()
-    try:
+    try:                    # back in the assembly, as SolidWorks
         from . import asmui
         gdoc = Gui.getDocument(doc.Name)
         if gdoc is not None and gdoc.getInEdit() is None:
@@ -1244,9 +1245,9 @@ def end_triad():
 
 
 def sw_component_items(comp, long_form=False):
-    ""
-
-
+    """The "Component (name)" section of SolidWorks' A1 / A2 menus: [(key, label, run, enabled,
+    short)], short False for the long-form-only entries (Add to Library, Set to Lightweight,
+    Add/Edit Mates, Reload, Replace Components, Add Configuration...)."""
     from . import asmcomp, asminsert
     asm = assembly_of(comp)
     doc = comp.Document
@@ -1282,12 +1283,13 @@ def sw_component_items(comp, long_form=False):
         ("SaveAssemblyExternal", "Save Assembly (in External File)",
          lambda: _in_transaction(doc, "Save Assembly (in External File)", lambda: asmcomp.save_sub_external(asm, comp)),
          asmcomp.is_virtual_sub(comp), True),
-        ("MakeIndependent", "Make Independent",
-         (lambda: _in_transaction(doc, "Make Independent", lambda: asmcomp.make_nested_independent(comp))) if inner is not None
-         else (lambda: _in_transaction(doc, "Make Independent", lambda: asmcomp.make_independent(asm, comp))),
+        ("MakeIndependent", "Make Independent",       # asmpkg378: SolidWorks asks first (SW read 1127b)
+         (lambda: confirm_new_name(lambda: _in_transaction(doc, "Make Independent", lambda: asmcomp.make_nested_independent(comp))))
+         if inner is not None
+         else (lambda: confirm_new_name(lambda: _in_transaction(doc, "Make Independent", lambda: asmcomp.make_independent(asm, comp)))),
          inner is not None or len(asmcomp.instances(asm, comp)) > 1, True),     # inner: the subassembly too (asmpkg357)
         ("CopyWithMates", "Copy with Mates", lambda: _run(comp, "SWStyle_CopyWithMates"), True, True),
-
+        # SolidWorks lists it in the short menu of a part that has in-context references
         ("ExternalRefs", "External References...", lambda: _external_refs(comp), _has_refs(comp), True),
         ("AddConfiguration", "Add Configuration...", lambda: add_configuration(comp),
          part_document(comp) is not None, False),
@@ -1296,7 +1298,7 @@ def sw_component_items(comp, long_form=False):
         ("CreateNewFolder", "Create New Folder", lambda: _new_folder(asm), True, True),
     ] + [(k, l, r, e, True) for k, l, r, e in _subassembly_items(comp)]
     out = _in_context_items(comp) + out
-
+    # entries SolidWorks lists only when they apply (not greyed): Save Part on a virtual
     # component, External References... on a part that has some
     out = [i for i in out if not (i[0] in ("SavePartExternal", "SaveAssemblyExternal", "ExternalRefs", "MakeVirtual",
                                            "Reload", "MakeIndependent", "AddConfiguration", "FormNewSubassembly")
@@ -1319,30 +1321,196 @@ def _picked_inner():
     return out
 
 
-def form_new_subassembly(comp, asm, picked):
-    ""
+ORIGIN_CHOICES = (
+    ("parent", "Reuse the parent assembly origin", "The origin of the subassembly is the same as the origin of the parent assembly."),
+    ("first", "Use the origin of the first selected component",
+     "The origin of the subassembly is the same as the origin of the first selected component: %s"),
+    ("manual", "Manually select the subassembly origin", "Choose a point or vertex in the model to use as the origin for the subassembly."))
+_PARAM = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Assembly"
 
+
+def _dont_ask(key):
+    try:
+        return App.ParamGet(_PARAM).GetString(key, "")
+    except Exception:
+        return ""
+
+
+def _remember(key, value):
+    try:
+        App.ParamGet(_PARAM).SetString(key, value)
+    except Exception as _fw_err:
+        _fw_log("asmmenu.py:remember", _fw_err)
+
+
+def ask_origin(first_label, done):
+    """SolidWorks' Form New Subassembly question (SW read 1127b): "Specify the origin for the subassembly:"
+    with its three choices, Don't show again and Cancel. done(choice) runs on a choice ("parent", "first",
+    "manual"); Cancel runs nothing. With Don't show again the choice is kept and the question not asked."""
+    kept = _dont_ask("FormSubassemblyOrigin")
+    if kept in [c[0] for c in ORIGIN_CHOICES] or not App.GuiUp:
+        return done(kept or "parent")
+    dlg = QtWidgets.QDialog(Gui.getMainWindow())
+    dlg.setObjectName("FW_SubassemblyOriginDialog")
+    dlg.setWindowTitle("FreeCAD")
+    dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+    dlg.setMinimumWidth(540)
+    lay = QtWidgets.QVBoxLayout(dlg)
+    head = QtWidgets.QLabel("Specify the origin for the subassembly:")
+    f = head.font(); f.setPointSizeF(f.pointSizeF() * 1.3); head.setFont(f)
+    lay.addWidget(head)
+    dont = QtWidgets.QCheckBox("Don't show again")
+    dont.setObjectName("FW_SubassemblyOriginDontShow")
+    for key, text, tip in ORIGIN_CHOICES:
+        b = QtWidgets.QCommandLinkButton(text, tip % first_label if "%s" in tip else tip)
+        b.setObjectName("FW_SubassemblyOrigin_" + key)
+
+        def go(*_a, key=key):
+            if dont.isChecked():
+                _remember("FormSubassemblyOrigin", key)
+            dlg.accept()
+            from . import safe_later as _sl
+            _sl.later(0, lambda: done(key), dlg, "objectName")
+        b.clicked.connect(go)
+        lay.addWidget(b)
+    row = QtWidgets.QHBoxLayout()
+    row.addWidget(dont)
+    row.addStretch(1)
+    cancel = QtWidgets.QPushButton("Cancel")
+    cancel.setObjectName("FW_SubassemblyOriginCancel")
+    cancel.clicked.connect(dlg.reject)
+    row.addWidget(cancel)
+    lay.addLayout(row)
+    dlg.open()
+    return dlg
+
+
+def confirm_new_name(done):
+    """SolidWorks' Make Independent question (SW read 1127b): "Save components with new name?" /
+    "Do you want to save and replace the selected components with a new component name?", Don't show
+    again, OK / Cancel. done() runs on OK."""
+    if _dont_ask("MakeIndependentAsk") == "no" or not App.GuiUp:
+        return done()
+    box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "FreeCAD", "Save components with new name?",
+                                QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel, Gui.getMainWindow())
+    box.setObjectName("FW_MakeIndependentConfirm")
+    box.setInformativeText("Do you want to save and replace the selected components with a new component name?")
+    dont = QtWidgets.QCheckBox("Don't show again")
+    dont.setObjectName("FW_MakeIndependentDontShow")
+    box.setCheckBox(dont)
+    box.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+
+    def finished(result):
+        if box.clickedButton() is box.button(QtWidgets.QMessageBox.Ok):
+            if dont.isChecked():
+                _remember("MakeIndependentAsk", "no")
+            from . import safe_later as _sl
+            _sl.later(0, done, Gui.getMainWindow(), "objectName")
+    box.finished.connect(finished)
+    box.open()
+    return box
+
+
+class _OriginPick(object):
+    """Manually select the subassembly origin: the next point or vertex picked is the origin."""
+
+    def __init__(self, frame, done):
+        self.frame, self.done = frame, done
+        Gui.Selection.clearSelection()
+        Gui.Selection.addObserver(self, 0)
+        Gui.getMainWindow().statusBar().showMessage("Choose a point or vertex in the model to use as the origin for the subassembly.")
+        global ORIGIN_PICK
+        ORIGIN_PICK = self
+
+    def addSelection(self, doc, obj, sub, pnt):
+        from . import safe_later as _sl
+        _sl.later(0, self._take, Gui.getMainWindow(), "objectName")
+
+    def removeSelection(self, *a):
+        pass
+
+    def clearSelection(self, *a):
+        pass
+
+    def _take(self):
+        point = None
+        for sel in Gui.Selection.getSelectionEx("", 0):
+            for so in sel.SubObjects:
+                if getattr(so, "ShapeType", "") == "Vertex":
+                    point = App.Vector(so.Point)
+        if point is None:
+            return
+        self.stop()
+        local = self.frame.inverse().multVec(point)
+        Gui.Selection.clearSelection()
+        self.done(App.Placement(local, App.Rotation()))
+
+    def stop(self):
+        global ORIGIN_PICK
+        try:
+            Gui.Selection.removeObserver(self)
+        except Exception:
+            pass
+        if ORIGIN_PICK is self:
+            ORIGIN_PICK = None
+        Gui.getMainWindow().statusBar().clearMessage()
+
+
+ORIGIN_PICK = None
+
+
+def _frame_of(asm, holder=None):
+    """The assembly's frame in the model (a subassembly: through its component in the top assembly)."""
+    try:
+        pl = asm.getGlobalPlacement() if holder is None else holder.getGlobalPlacement().multiply(asm.Placement)
+        return App.Placement(pl)
+    except Exception:
+        return App.Placement(asm.Placement)
+
+
+def form_new_subassembly(comp, asm, picked):
+    """Form New Subassembly. On a part inside a subassembly (picked from the top assembly), as SolidWorks the new
+    subassembly is made at that part's level: inside the subassembly, from its own components (rcmenus Q69).
+    asmpkg378 (SW read 1127b): it first asks where the subassembly's origin goes."""
     from . import asmcomp
     inner = inner_source(comp)
     if inner is None:
-        return _in_transaction(comp.Document, "Form New Subassembly", lambda: asmcomp.form_new_subassembly(asm, picked))
-    sub_asm, src = inner
-    comps = [src]
-    for p in list(picked) + _picked_inner():
-        other = inner_source(p) if p is not comp else None
-        if other is not None and other[0] is sub_asm and other[1] not in comps:
-            comps.append(other[1])
-    sub_doc = src.Document
-    sub_doc.openTransaction("Form New Subassembly")
-    try:
-        made = asmcomp.form_new_subassembly(sub_asm, comps)
-        # the top assembly's copies follow inside the same step: rebuilt after it, their changes made a
+        comps = [c for c in picked if c is not None and not ac.is_subassembly(c)] or [comp]
+        frame = _frame_of(asm)
 
-        _after_inner(sub_doc, comp.Document)
-    finally:
-        sub_doc.commitTransaction()
-    _refresh()
-    return made
+        def make(origin):
+            return _in_transaction(comp.Document, "Form New Subassembly",
+                                   lambda: asmcomp.form_new_subassembly(asm, picked, origin=origin))
+    else:
+        sub_asm, src = inner
+        comps = [src]
+        for p in list(picked) + _picked_inner():
+            other = inner_source(p) if p is not comp else None
+            if other is not None and other[0] is sub_asm and other[1] not in comps:
+                comps.append(other[1])
+        holder = next((o for o in comp.InList if ac.is_subassembly(o)), None)
+        frame = _frame_of(sub_asm, holder)
+
+        def make(origin):
+            sub_doc = src.Document
+            sub_doc.openTransaction("Form New Subassembly")
+            try:
+                made = asmcomp.form_new_subassembly(sub_asm, comps, origin=origin)
+                # the top assembly's copies follow inside the same step: rebuilt after it, their changes made a
+                # "Delete" step of their own (SolidWorks: one Undo step)
+                _after_inner(sub_doc, comp.Document)
+            finally:
+                sub_doc.commitTransaction()
+            _refresh()
+            return made
+
+    def chosen(key):
+        if key == "first":
+            return make(App.Placement(comps[0].Placement))
+        if key == "manual":
+            return _OriginPick(frame, make)
+        return make(None)
+    return ask_origin(comps[0].Label, chosen)
 
 
 def _has_refs(comp):
@@ -1372,8 +1540,8 @@ def picked_face_of(comp):
 
 
 def _in_context_items(comp):
-    ""
-
+    """While a part is edited in context: Sketch on a face of another component makes the sketch
+    through an external reference (SolidWorks' in-context sketch)."""
     from . import asmtools
     ed = asmtools.editing()
     if not ed or ed[1] is comp:
@@ -1431,7 +1599,7 @@ def _speedpak_items(comp):
     doc = comp.Document
     if sp.is_speedpak(getattr(comp, "LinkedObject", None)):
         return [("SpeedPak", "Remove SpeedPak", lambda: _in_transaction(doc, "Remove SpeedPak", lambda: sp.remove(comp)), True)]
-    return [("SpeedPak", "Add SpeedPak", lambda: sp.open_panel(comp), sp.can_add(comp))]
+    return [("SpeedPak", "Add SpeedPak", lambda: sp.open_panel(comp), sp.can_add(comp))]     # its PM, as SolidWorks
 
 
 def _in_transaction(doc, name, run):
@@ -1485,8 +1653,8 @@ def add_to_new_folder(joint):
 
 
 def folder_items(folder):
-    ""
-
+    """A folder's menu. SolidWorks acts on everything in it: a components folder hides, shows,
+    suppresses or resolves its components; a mates folder suppresses or unsuppresses its mates."""
     from . import asmfolder
     own = []
     if asmfolder.is_component_folder(folder):
@@ -1589,7 +1757,7 @@ def _icon(shell, key):
     return icon
 
 
-MENU_ONLY = ("ReplaceMate", "AddToNewFolder", "ConfigureFeature", "ConfigureDimension", "SpeedPak", "EditToolbox", "SelectUsingEnvelope", "ShowHideUsingEnvelope")
+MENU_ONLY = ("ReplaceMate", "AddToNewFolder", "ConfigureFeature", "ConfigureDimension", "SpeedPak", "EditToolbox", "SelectUsingEnvelope", "ShowHideUsingEnvelope")     # in the menu, not on the context toolbar (as SolidWorks)
 MENU_ONLY = MENU_ONLY + ("EditSmartFastener",)
 
 
@@ -1601,7 +1769,7 @@ def row_entries(shell, target):
     out = []
     for key, label, run, enabled in items:
         if k == "mate" and key in ("FlipMate", "ReplaceMate"):
-
+            # rmbparity-1127: SolidWorks' mate icon row is Edit Feature, Suppress, Replace Mate Entities, Zoom to
             # Selection (read 11-19); Flip Mate Alignment is in the menu only
             if key == "FlipMate":
                 continue
@@ -1613,7 +1781,7 @@ def row_entries(shell, target):
         if entry is not None:
             out.append(entry)
     if k == "mate":
-        try:
+        try:        # SolidWorks' mate row ends with Zoom to Selection (holds read, Concentric1)
             zoom = contextbar._command_entry(shell, "ZoomSelection")
             if zoom is not None and all(e.key != "ZoomSelection" for e in out):
                 out.append(zoom)
@@ -1632,7 +1800,7 @@ def config_names(comp):
 
 
 def _instance_config(comp, name):
-    ""
+    """A configuration for this instance only (SolidWorks' referenced configuration)."""
     from . import asmcfginst
     _text_prop(comp, REFCONFIG_PROP, "Referenced configuration")
     setattr(comp, REFCONFIG_PROP, name)
@@ -1693,8 +1861,8 @@ def _config_entry_class():
 
 
 def _config_button_class():
-    ""
-
+    """The context toolbar's Quick Configurations: a drop-down showing the instance's configuration
+    name (as SolidWorks' list), not an icon alone; a click opens the list under it."""
     if "button" not in _CONFIG_CLASSES:
         from . import contextbar, style
 
@@ -1747,7 +1915,7 @@ def menu_entries(original, shell, target, view):
     k = kind(target)
     if k == "assembly":
         items = original(shell, target.Document, view)
-
+        # rmbtop-1127: SolidWorks' top assembly row has Top Level Transparency and Purge Unused Features (read 11-19);
         # its Appearances is on the icon row
         drop = ("Material", "Appearance")
         out = []
@@ -1805,7 +1973,7 @@ def menu_entries(original, shell, target, view):
         key = item[0]
         if key in ("Delete", "Suppress") or (key == "Properties" and k == "component"):
             continue        # theirs, for a feature; the component's and mate's own are above
-
+                            # (a mate keeps the feature's Properties...: SolidWorks lists it, holds read)
         if key is None:
             out.append((None, ("Component (%s)" if k == "component" else "Mate (%s)")
                         % target.Label.split(" (")[0], None, False))
@@ -1823,7 +1991,7 @@ MATE_ORDER = ("LockRotation", "Flip Mate Alignment", "Parent/Child...", "Delete"
 
 
 def toggle_lock(joint):
-    ""
+    """Concentric's Lock Rotation from the mate's right-click (SolidWorks 2024 read 11-07)."""
     asm = assembly_of(joint)
     on = not bool(getattr(joint, ac.LOCK_PROP, False))
     asm.Document.openTransaction("Lock Rotation")
@@ -1835,8 +2003,8 @@ def toggle_lock(joint):
 
 
 def sw_mate_row(joint, items):
-    ""
-
+    """SolidWorks' mate row menu: "Feature (Concentric1)", the full form in its order (Edit Feature and
+    Suppress live on the icon row)."""
     by = {}
     for it in items:
         if it[0] in (None, "-") or not it[1]:
@@ -1847,12 +2015,12 @@ def sw_mate_row(joint, items):
         if label.startswith("Comment"):
             label = "Comment"
         if label == "Properties...":
-            it = (it[0], label) + tuple(it[2:])
+            it = (it[0], label) + tuple(it[2:])        # SolidWorks words it Properties... on a mate
         by.setdefault(label, it)
     out = [(None, "Feature (%s)" % joint.Label.split(" (")[0], None, False)]
     for name in MATE_ORDER:
         if name == "Isolate":
-
+            # SolidWorks' mate row Isolate (holds read): the two components the mate holds
             comps = mate_components(joint)
             if comps:
                 out.append(("IsolateMate", "Isolate", lambda: _isolate_comps(comps), True))
@@ -1941,7 +2109,7 @@ def _isolate_all(asm):
 
 
 def mates_folder_items(shell, target, view):
-    ""
+    """SolidWorks 2024's Mates folder menu (no icon rows)."""
     from . import fmmenu, asmfolder
     doc = target.Document
     asm = assembly_of(target) or ac.assembly_of(doc)
@@ -1977,9 +2145,9 @@ def mates_folder_items(shell, target, view):
 
 # ----------------------------------------------------------------------------- top assembly row (rmbtop-1127)
 def top_items(asm):
-    ""
-
-
+    """SolidWorks 2024's top assembly row (read 11-19), the rows FreeWorks can act on: Isolate, Show with
+    Dependents, Component Display >, Reference Geometry Display >, Insert New Subassembly. Each is left out when
+    there is nothing for it to do (no dead rows)."""
     from . import fmmenu, asmcomp
     comps = list(ac.components(asm)) if asm is not None else []
     hidden = [c for c in comps if c.ViewObject is not None and not shown(c)]

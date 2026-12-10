@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Copy with Mates (Insert Components flyout).
 
-
-
-
-
-
-
-
-
+Step 1: Select Component: one or more components (a piston with its rod and pin). Next.
+Step 2: Mates: the mates from those components to the rest of the assembly (mates among them
+are copied as they are). For each mate: pick the new entity the copy mates to ("New Entity To
+Mate To"; a Width mate takes two faces), or tick Repeat to use the same reference, or turn the
+mate off (its icon button) so the copy goes without it. Concentric rows have Lock Rotation,
+Distance and Angle rows their value. Once every mate has its entity the copy is placed, the
+message turns green ("Component has been placed. Press OK to place another component."), and
+OK starts the next copy; OK with nothing picked, or Cancel, closes the PropertyManager."""
 
 _FW_SEEN = set()
 
@@ -30,7 +30,7 @@ from . import asmcore as ac
 from . import selguard
 
 KINDS = ("Coincident", "Parallel", "Perpendicular", "Tangent", "Concentric", "Lock", "Distance", "Angle", "Width",
-
+         # SolidWorks 2025: advanced and mechanical mates are copied too
          "Slot", "Distance Range", "Angle Range", "Profile Center", "Gear", "Rack Pinion", "Screw",
          "Universal Joint", "Path Mate", "Linear/Linear Coupler", "Cam", "Hinge", "Symmetric")
 LATER = ("Distance Range", "Angle Range")     # limits go on a mate that lets the two move: made last
@@ -110,7 +110,7 @@ def copy_mates(asm, comps):
 def value_of(joint):
     kind = ac.mate_type(joint)
     if kind == "Distance":
-        return ac.distance_value(joint)
+        return ac.distance_value(joint)     # as SolidWorks shows it: negative with Flip dimension
     if kind == "Angle":
         return float(getattr(joint.Angle, "Value", joint.Angle))
     return None
@@ -293,8 +293,8 @@ class CopyPanel:
 
     # ---------------------------------------------------------------- right mouse button
     def _install_rmb(self):
-        ""
-
+        """SolidWorks 2025: in Step 2 the right mouse button picks the entity under the pointer
+        into the active field and goes on to the next field (a click; a drag still turns the view)."""
         panel = self
 
         class F(QtCore.QObject):
@@ -572,7 +572,7 @@ class CopyPanel:
             self.go_next()
             return False
         if self.placed is not None:
-            self._reset()
+            self._reset()           # SolidWorks: OK places it, the PM stays for another copy
             return False
         plan, missing = self.plan()
         if self._picked_any() or (missing and not self.count):

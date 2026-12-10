@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Direction 1 / Direction 2 rows on FreeCAD's Extrude and Cut panels, and the
+drag arrows on the preview.
 
+- Draft: SolidWorks has a Draft On/Off button beside the angle (greyed until it is on) and a
+  "Draft outward" box under it; a draft goes inward unless Draft outward is on. FreeCAD's
+  "Taper angle" is always live and a positive angle goes outward, so typing 5 deg drafted the
+  wrong way. Here FreeCAD's field is hidden and driven: off = 0, on = -angle (inward) or
+  +angle (outward).
+- Reverse Direction is SolidWorks' button left of the End Condition list (FreeCAD: a check box
+  further down).
+- FreeCAD's "Recompute on change" (always on in SolidWorks) and its Preview box ("Show final
+  result", "Show preview overlay"; SolidWorks always previews) are hidden.
+- Drag arrows: a grey arrow at the end of each direction of the preview (Direction 2 too); drag it
+  and the depth follows the pointer, with SolidWorks' ruler beside it (on the ruler the depth snaps
+  to its marks) and the Depth field updating as it goes. FreeCAD's own drag handles (1.1
+  "gizmos") do not take the pointer under FreeWorks and are switched off while the panel is open.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+install(view) is idempotent; pmfields.install calls it on every refresh of the panel.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -43,7 +43,7 @@ Qt = QtCore.Qt
 
 DONE = "freeworks_extrudepm"
 GIZMOS = "User parameter:BaseApp/Preferences/Gui/Gizmos"
-ARROW_GREY = (0.45, 0.45, 0.45)
+ARROW_GREY = (0.45, 0.45, 0.45)     # SolidWorks' extrude handle
 TYPES = ("PartDesign::Pad", "PartDesign::Pocket")
 
 
@@ -97,11 +97,11 @@ def _place_after(widget, new, own_row=True):
         lay.addWidget(new)
 
 
-
+# --------------------------------------------------------------------------- SolidWorks' boxes
 SECTION = "swstyle_section"
 
 
-FOLDS = {}
+FOLDS = {}      # (page title, section title) -> folded?  SolidWorks keeps the fold per PropertyManager
 
 
 def _page_title(widget):
@@ -128,8 +128,8 @@ def _widgets_in(lay):
 
 
 class _Fold(QtCore.QObject):
-    ""
-
+    """The chevron at the right of a section title (SolidWorks' group box fold): it hides the
+    rows below the title up to the next section, and the page remembers it."""
 
     def __init__(self, title, lay, row):
         self.button = QtWidgets.QToolButton(title.parentWidget())
@@ -217,9 +217,9 @@ def fold_of(button):
 
 
 def section_header(widget, line_above=True):
-    ""
-
-
+    """Make a check box or label read as a SolidWorks box title (Direction 2, Thin Feature,
+    From): bold, with the box's rule above it. The check box still switches the box on.
+    A plain title (Direction 1) gets SolidWorks' fold chevron, remembered per page."""
     if widget is None or not _alive(widget) or widget.property(SECTION):
         return
     widget.setProperty(SECTION, True)
@@ -279,8 +279,8 @@ def _move_after(anchor, widget):
 
 
 def _split_from(view, length):
-    ""
-
+    """SolidWorks has From as a box of its own above Direction 1: the panel's box is titled
+    From, and a Direction 1 title follows the From fields."""
     start = view.findChild(QtWidgets.QWidget, "SWStyle_From")
     if start is None or start.property("swstyle_split") or start.parentWidget() is not length.parentWidget():
         return
@@ -315,9 +315,9 @@ _picks = []
 
 
 class DirectionPick(QtCore.QObject):
-    ""
-
-
+    """SolidWorks' Direction of Extrusion: a pick box under End Condition, empty for the sketch's
+    normal; a click makes it light blue (the active box) and the next edge, axis or face pick is the direction. Drives
+    FreeCAD's own Direction/edge list (Sketch normal / Select reference...), which does the work."""
 
     ACTIVE = "QLineEdit { background: #cce4f7; color: #000000; border: 1px solid #7eb4ea; }"
 
@@ -360,7 +360,7 @@ class DirectionPick(QtCore.QObject):
         if not (_alive(self.combo) and _alive(self.box)):
             return
         # FreeCAD shows its X/Y/Z direction and "Length along sketch normal" while it waits for
-
+        # the pick (PC check 11-01): SolidWorks has neither, so they stay hidden
         from . import safe_later as _sl; _sl.later(0, self._hide_extras, self, "box")
         QtCore.QTimer.singleShot(0, self._repair)
         text = self.combo.currentText()
@@ -425,9 +425,9 @@ class DirectionPick(QtCore.QObject):
 
 
 def arrange(view):
-    ""
-
-
+    """SolidWorks' order in Boss-Extrude and Cut-Extrude (idempotent):
+    Direction 1 = End Condition, Direction of Extrusion, Depth, Merge result, Draft; then the
+    Direction 2 box, the Thin Feature box and Selected Contours, each under its own title."""
     try:
         if not _alive(view):
             return
@@ -465,9 +465,9 @@ def _editing_type():
 
 
 def _flip_side(view, length):
-    ""
-
-
+    """Cut-Extrude's Flip side to cut, under the depth (SolidWorks): the cut takes the material
+    outside the sketch (flipside.py makes the Pocket's profile the outside of the sketch).
+    Cut-Revolve has it too (SolidWorks 2024), under the angle."""
     if _editing_type() not in ("PartDesign::Pocket", "PartDesign::Groove") or \
             view.findChild(QtWidgets.QCheckBox, "SWStyle_FlipSideToCut"):
         return
@@ -554,7 +554,7 @@ class DraftRow(QtCore.QObject):
         lay.addWidget(self.outward, 1, 1)
         value = self._native()
         self.on.setChecked(abs(value) > 1e-9)
-        self.angle.setValue(abs(value) if abs(value) > 1e-9 else 1.0)
+        self.angle.setValue(abs(value) if abs(value) > 1e-9 else 1.0)    # SolidWorks offers 1 deg
         self.outward.setChecked(value > 1e-9)
         self._enable()
         self.on.toggled.connect(self._changed)
@@ -599,7 +599,7 @@ class DraftRow(QtCore.QObject):
 
 
 class ReverseButton(QtCore.QObject):
-    ""
+    """SolidWorks' Reverse Direction button left of the End Condition list."""
 
     def __init__(self, view, reversed_box, end):
         super().__init__(reversed_box)
@@ -641,10 +641,10 @@ def _hide_native_extras(view):
             w.hide()
     overlay = view.findChild(QtWidgets.QCheckBox, "showTransparentPreviewCheckBox")
     if overlay is not None and overlay.isVisible():
-        overlay.hide()
+        overlay.hide()      # FreeCAD 1.1 Revolve's own "Show preview overlay": SolidWorks has none (revolvepm drives it)
     final = view.findChild(QtWidgets.QCheckBox, "showFinalCheckBox")
     if final is not None:
-
+        # the whole Preview box: SolidWorks previews all the time
         box = final
         while box is not None and not box.inherits("QSint::ActionGroup"):
             box = box.parentWidget()
@@ -827,6 +827,11 @@ class Arrows(QtCore.QObject):
             self.gizmos.SetBool("EnableGizmos", False)
         for a in self.arrows:
             a.start()
+        try:
+            from . import extrudecallouts      # extrudecallouts-050: Depth callouts at the arrows (switch)
+            extrudecallouts.install(self)
+        except Exception as _fw_err:
+            _fw_log("extrudepm.py:callouts", _fw_err)
         owner.destroyed.connect(self.stop)
 
     def tidy(self):
@@ -849,6 +854,11 @@ class Arrows(QtCore.QObject):
                 a.stop()
             except Exception as _fw_err:
                 _fw_log("extrudepm.py:846", _fw_err)
+        try:
+            from . import extrudecallouts
+            extrudecallouts.remove(self)
+        except Exception as _fw_err:
+            _fw_log("extrudepm.py:callouts-stop", _fw_err)
         if self.had:
             self.gizmos.SetBool("EnableGizmos", True)
 
@@ -857,8 +867,8 @@ _arrows = []
 
 
 def startup():
-    ""
-
+    """FreeCAD 1.1's own drag handles (gizmos) are replaced by the SolidWorks arrows: off while
+    FreeWorks runs (read when a panel opens, so set at start-up); restore() puts them back."""
     try:
         from . import flipside
         flipside.install()      # flipped cuts follow their sketches in parts opened later
@@ -917,8 +927,8 @@ def _profile_in_view(feat):
 
 
 def frame_profile(feat):
-    ""
-
+    """The sketch went off-screen (the tester's rectangle at 11:09 needed Fit All): SolidWorks'
+    PropertyManager opens with the sketch in sight, so the view fits when it is not."""
     def go():
         if _edited() is feat and not _profile_in_view(feat):
             Gui.SendMsgToActiveView("ViewFit")
@@ -926,8 +936,8 @@ def frame_profile(feat):
 
 
 def turn_trimetric(feat):
-    ""
-
+    """SolidWorks turns the view to Trimetric when an Extrude or Cut opens on a sketch seen flat on
+    (Exit Sketch from Top straight into Extrude), so the preview and its arrow can be seen."""
     def go():
         if _edited() is feat and _looks_flat(feat):
             from . import newdoc
@@ -957,7 +967,7 @@ def install(view):
         return
     try:
         from . import featuremenu
-        featuremenu.install()
+        featuremenu.install()       # SolidWorks' right-click menu while the panel is open
     except Exception as _fw_err:
         _fw_log("extrudepm.py:951", _fw_err)
     end = view.findChild(QtWidgets.QComboBox, "SWStyle_EndCondition")
@@ -984,6 +994,11 @@ def install(view):
         ReverseButton(view, rev, end)
     _hide_native_extras(view)
     _arrows.append(Arrows(view, length, rows))
+    try:
+        from . import linkthick         # sheet metal: Link to thickness (Mod/FreeWorks PMLinkThickness)
+        linkthick.install(view, feat)
+    except Exception as _fw_err:
+        _fw_log("extrudepm.py:linkthick", _fw_err)
     # Merge result and Thin Feature come from other modules on the same refresh: after them
     QtCore.QTimer.singleShot(0, lambda: arrange(view))
     QtCore.QTimer.singleShot(400, lambda: arrange(view))

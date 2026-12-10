@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: the Heads-up View toolbar's sheet commands, as in SolidWorks.
 
-
-
-
-
-
-
-
+- Zoom to Area: drag a box on the sheet; the sheet zooms to it (Esc or a right-click cancels).
+- Previous View: back to the sheet's zoom and position before the last change (zooms with the wheel, Zoom to
+  Area, Zoom to Fit), step by step. The command and its steps are drawkeys' (one history for every route).
+- 3D Drawing View: the view's model opened in a 3D window, turned to the view's direction, with a small
+  PropertyManager: turn the model with the mouse, then OK to keep the new orientation on the view (SolidWorks'
+  Save view orientation) or Cancel to leave the view as it was.
+"""
 
 _FW_SEEN = set()
 

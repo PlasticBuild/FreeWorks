@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""Sketch blocks in the FeatureManager tree, as SolidWorks shows them (fix64): each block of a
+sketch is a row under the sketch ("Block1-1"). Blocks are records on the sketch (blocks.py), not
+document objects, so the rows are virtual: the feature tree (fmtree.py, a two-line hook) asks
+children() for a sketch's rows, and hands a click on one to picked(), which selects the block's
+entities as a click on the block in the graphics area would. blocks.py calls changed() when the
+records change, so the rows follow at once."""
 
 _FW_SEEN = set()
 
@@ -46,7 +46,7 @@ def children(sketch, parent=None):
 
 
 def _text(sketch, rec):
-    ""
+    """SolidWorks 2024: a block row shows its status as a sketch row does, "(-)" while under defined."""
     from . import blocks
     try:
         loose = blocks.under_defined(sketch, rec)
@@ -56,8 +56,8 @@ def _text(sketch, rec):
 
 
 def menu(node, pos, parent=None):
-    ""
-
+    """The block row's shortcut menu (SolidWorks: Hide / Show, and the block commands while the
+    sketch is edited). True when node is a block row."""
     entry = _rows.get(node)
     if entry is None:
         return False

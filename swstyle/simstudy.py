@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Simulation studies the SolidWorks way, on FreeCAD FEM (CalculiX): the Study Advisor and Study Properties.
 
-
-
-
-
-
-
-
-
-
-
-
-
+- Study Advisor (Simulation tab > New Study flyout): "What do you want to find out?" Static (will it break or bend),
+  Frequency (how it vibrates), Buckling (will a slender part buckle), Thermal (how heat flows), Check (is the setup
+  complete). It starts a study of that type and keeps a small Study Advisor window open beside the model with the
+  steps for that type: Material, Fixtures, Loads (or Thermal Loads), Connections (static), Mesh, Run, Results. Each
+  step has a button that opens FreeCAD's own page for it, and a tick that follows what the study holds, so the
+  window always says what is done and what comes next.
+- Study Properties (the same flyout): the options of the active study's type, as SolidWorks' study Properties box has
+  them: Static (Solver, Large displacement), Frequency (Number of frequencies, Lower and Upper limit), Buckling (Number of
+  buckling modes), Thermal (Steady state, Total time, Time increment). They are the CalculiX solver's own properties:
+  a property this FreeCAD does not have is left out of the page.
+- Each study type starts with SolidWorks' defaults (Frequency 5 modes, Buckling 1 mode, Thermal steady state).
+"""
 import FreeCAD as App
 
 try:
@@ -60,7 +60,7 @@ INIT = ("Initial Temperature", "FEM_ConstraintInitialTemperature", "The temperat
         ("InitialTemperature",), False)
 CONNECT = ("Connections", "SWStyle_SimContact", "Contact or bonding between faces", ("Contact", "Tie"), True)
 MESH = ("Mesh", "SWStyle_SimMesh", "Divides the part into elements", ("MESH",), False)
-
+# the SolidWorks PMs, with FreeCAD's own command when one is missing
 NATIVE = {"SWStyle_SimFixed": "FEM_ConstraintFixed", "SWStyle_SimForce": "FEM_ConstraintForce",
           "SWStyle_SimContact": "FEM_ConstraintContact", "SWStyle_SimMesh": "FEM_MeshGmshFromShape"}
 
@@ -78,7 +78,7 @@ STEPS = {
 
 
 def apply_defaults(solver, kind):
-    ""
+    """The type's SolidWorks defaults on a new study's solver; a property this FreeCAD lacks is skipped."""
     for name, value in DEFAULTS.get(kind, {}).items():
         if name in solver.PropertiesList:
             try:
@@ -88,8 +88,8 @@ def apply_defaults(solver, kind):
 
 
 def after_new(doc, analysis, kind):
-    ""
-
+    """What a new study of this type needs besides solver, material and mesh: a thermal study gets its initial
+    temperature (CalculiX will not run a thermal study without one), 300 K as in SolidWorks' default."""
     if kind != "thermomech":
         return
     if any("InitialTemperature" in _kinds(o) for o in analysis.Group):
@@ -433,7 +433,7 @@ class PropsPanel:
         return True
 
 
-
+# --------------------------------------------------------------- a static study's Properties (SolidWorks' dialog)
 SOLVER_NAMES = {"spooles": "Direct sparse (SPOOLES)", "iterativescaling": "Iterative (scaling)",
                 "iterativecholesky": "Iterative (Cholesky)"}
 REMARK, REMARK_REPORT = "FwRemark", "FwRemarkInReport"
@@ -455,9 +455,9 @@ def set_remark(a, text, in_report):
 
 if Gui is not None:
     class StaticProperties(QtWidgets.QDialog):
-        ""
-
-
+        """SolidWorks' study Properties of a static study: a dialog titled with the study type, tabs Options and Remark
+        (OK, Cancel, Apply). Only what CalculiX does is offered: the solver (Automatic, or Manual and its choice) and
+        Large displacement; Remark is a note kept on the study, put in the report when ticked."""
 
         def __init__(self, a, parent=None):
             super().__init__(parent or Gui.getMainWindow())
@@ -506,9 +506,10 @@ if Gui is not None:
             self.large.setObjectName("SWSimPropLarge")
             self.large.setVisible(self.solver is not None and "GeometricalNonlinearity" in self.solver.PropertiesList)
             if self.large.isVisible() or self.solver is not None:
-                self.large.setChecked(str(getattr(self.solver, "GeometricalNonlinearity", "linear")) == "nonlinear")
+                from . import simtypes as _stl
+                self.large.setChecked(_stl.is_nonlinear(self.solver))
             ol.addWidget(self.large)
-
+            # SolidWorks' Use soft spring to stabilize the model: weak springs to ground at every node, so a part the
             # fixtures leave free (loads in balance) still solves
             from . import simtypes as _st
             self.soft = QtWidgets.QCheckBox("Use soft spring to stabilize the model")
@@ -517,7 +518,7 @@ if Gui is not None:
                                  "by its fixtures still solves. Use it when the loads are in balance.")
             self.soft.setChecked(bool(getattr(a, _st.SOFT, False)))
             ol.addWidget(self.soft)
-
+            # SolidWorks' Use inertial relief: a part with no fixtures whose loads are not in balance is held by its
             # own inertia (the loads' resultant taken by an even acceleration of the whole part)
             self.inertial = QtWidgets.QCheckBox("Use inertial relief")
             self.inertial.setObjectName("SWSimPropInertial")
@@ -549,7 +550,7 @@ if Gui is not None:
             bb.rejected.connect(self.reject)
             self.apply_btn = bb.button(QtWidgets.QDialogButtonBox.Apply)
             self.apply_btn.clicked.connect(self.apply)
-            self.apply_btn.setEnabled(False)
+            self.apply_btn.setEnabled(False)                  # SW: Apply lights up once something changed
             for sig in (self.auto.toggled, self.manual.toggled, self.choice.currentIndexChanged, self.large.toggled,
                         self.soft.toggled, self.inertial.toggled, self.in_report.toggled, self.comment.textChanged):
                 sig.connect(lambda *_x: self.apply_btn.setEnabled(True))
@@ -574,7 +575,8 @@ if Gui is not None:
                 if s is not None and "MatrixSolverType" in s.PropertiesList:
                     s.MatrixSolverType = v["solver"]
                 if s is not None and "GeometricalNonlinearity" in s.PropertiesList:
-                    s.GeometricalNonlinearity = "nonlinear" if v["large"] else "linear"
+                    from . import simtypes as _stl
+                    _stl.set_nonlinear(s, v["large"])
                 from . import simtypes
                 if s is not None:
                     simtypes.set_properties(self.a, soft=v["soft"], inertial=v["inertial"])
@@ -596,9 +598,9 @@ if Gui is not None:
             super().accept()
 
     class ModalProperties(StaticProperties):
-        ""
-
-
+        """SolidWorks' Properties of a Frequency or a Buckling study: the same dialog as Static's, titled "Frequency" or
+        "Buckling". Options: Number of frequencies (5) with Upper bound frequency, or Number of buckling modes (1), then
+        the solver; Remark. Large displacement is a static option, so it is not offered."""
 
         def __init__(self, a, parent=None):
             super().__init__(a, parent)
@@ -634,7 +636,7 @@ if Gui is not None:
                 self.upper_on.toggled.connect(self.upper.setVisible)
                 gl.addWidget(self.upper_on, 1, 0)
                 gl.addWidget(self.upper, 1, 1)
-
+                # SolidWorks' Use inplane effect: the External Loads stiffen (tension) or soften (compression) the
                 # part, solved as a static step then the frequencies about it
                 self.inplane = QtWidgets.QCheckBox("Use inplane effect")
                 self.inplane.setObjectName("SWSimPropInplane")
@@ -642,7 +644,7 @@ if Gui is not None:
                                         "lowers them. Without it the loads are not used.")
                 self.inplane.setChecked(bool(v.get("inplane")))
                 gl.addWidget(self.inplane, 2, 0, 1, 2)
-                gl.addWidget(self.soft, 3, 0, 1, 2)
+                gl.addWidget(self.soft, 3, 0, 1, 2)          # SolidWorks lists it under Use inplane effect
             else:
                 gl.addWidget(self.soft, 1, 0, 1, 2)          # Buckling: under Number of buckling modes
             ol.insertWidget(0, box)

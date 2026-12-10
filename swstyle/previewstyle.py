@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks look for the preview of a sketch feature being made or edited.
 
+SolidWorks draws the new material as a see-through pale yellow body with thin yellow edges, keeps
+the sketch drawn in blue on top of it, and offers a grey drag arrow for the depth. FreeCAD 1.1
+draws a green body with thick edges, hides the sketch, and shows red drag handles.
 
-
-
-
-
-
-
-
-
+- Colours, see-through amount and edge width are FreeCAD 1.1 style parameters; they are given
+  SolidWorks values in Themes/UserParameters, unless the person set a value of their own there.
+- While an Extrude, Cut, Revolve or Groove is in edit, the sketch's lines and end points are drawn
+  in SolidWorks' sketch blue over the preview (an overlay; the sketch itself is not changed).
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -49,7 +49,7 @@ SKETCH_FEATURES = {"PartDesign::Pad", "PartDesign::Pocket", "PartDesign::Revolut
 
 
 def style_parameters():
-    ""
+    """Write SolidWorks values for every style parameter the person has not set themselves."""
     user = App.ParamGet(USER_PARAMETERS)
     ours = App.ParamGet(OURS)
     for name, value in STYLE.items():

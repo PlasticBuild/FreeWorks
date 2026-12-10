@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The rendering half of the Render Tools tab, as SolidWorks' PhotoView 360 tab has it (rough match, own wording,
+on FreeCAD's own 3D view): Integrated Preview, Preview Window, Final Render, Options, Schedule Render, Recall Last Render.
 
+FreeCAD has no ray tracer here, so a render is the 3D view saved at a larger size and shrunk back (oversampling gives
+smooth edges): Options picks the size (same as the view, 640x480 ... 4K or your own), the quality (Preview, Good, Best =
+1, 2 or 3 times oversampling), the format (PNG, JPEG, BMP, TIFF) and the background (as shown, transparent, white,
+black). Everything the view shows is in the picture: appearances, decals, the scene, lights and display style.
 
+- Integrated Preview: the picture laid over the 3D view; a click or Esc goes back to the model.
+- Preview Window: the picture in a window of its own, with Render again and Save Image.
+- Final Render: renders at the Options size and asks where to save it; it then shows in the Preview Window.
+- Schedule Render: at a time you set (FreeCAD has to stay open) the view as it is now is rendered and saved.
+- Recall Last Render: shows the last picture again.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+With FreeCAD's third-party Render workbench installed and a renderer set up in its preferences (Cycles, POV-Ray, LuxCore,
+Appleseed), Final Render, the previews and Schedule Render are ray-traced through it (renderwb.py): Options then has a
+Renderer choice, and quality means samples per pixel. Without it nothing of that shows, and the 3D view render above is
+used; it is also the fallback when a ray-traced render cannot start or fails.
+"""
 import os
 import tempfile
 import time
@@ -157,6 +157,11 @@ def grab(w, h, kind, done, camera=None, tick=None, factor=2, background="Current
     shrunk back. If the ray tracer cannot start or fails, the 3D view is used and the note says why."""
     o = options()
     name = _engine(o, kind)
+    try:
+        from . import camdof        # camdof-050: through a camera with Depth of Field, blurred by distance
+        done = camdof.wrap(done, w, h, lambda fn: _with_camera(camera, fn), _view())
+    except Exception as _fw_err:
+        App.Console.PrintLog("FreeCAD: depth of field left out (%s)\n" % _fw_err)
 
     def view_render(why=""):
         img = _with_camera(camera, lambda: render_image(w, h, factor, background))

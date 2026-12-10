@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A file that is opened and not edited closes without "Save changes?".
 
-
-
-
-
-
-
-
-
+Parts of the style bring an opened file up to date as it opens: SolidWorks' default names
+(naming), the Solid Bodies folder (multibody). Those writes mark the document modified, so
+closing a file nobody touched asked to save it (2026-10-27, the reference plate on every start).
+For a moment after a file opens, a document that was clean when it opened and has no new undo
+step since is marked clean again. Anything the user does makes an undo step, so a real edit
+keeps its "Save changes?".
+Mod/FreeWorks KeepOpenedFilesClean false turns this off.
+"""
 
 _FW_SEEN = set()
 
@@ -196,8 +196,8 @@ def _in_front(gui):
 
 
 def fit_if_off_screen(gui):
-    ""
-
+    """SolidWorks shows the whole model when a file opens; a FreeCAD file saved without its camera
+    (no GuiDocument) opens looking at nothing (E15-01), so that one gets Zoom to Fit."""
     global _fitting
     if _fitting or _recomputing():
         return None             # inside another fit or a rebuild: tried again later (settle)

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""FreeWorks drawings: keeping a drawing up to date as SolidWorks does.
+- Dangling dimensions: a dimension whose model edge or point is gone (or is no longer a circle for a diameter)
+  is drawn in the dangling colour (olive) until it is attached again (Attach Dimensions, or the model coming
+  back); checked from the sheet's 1 s tick.
+- Detached drawing (Save As > Detached Drawing): a copy that opens without its models. Each view keeps a copy of
+  its model's shape in the drawing file; Replace Model links a view to a model file again."""
 
 _FW_SEEN = set()
 
@@ -23,7 +23,7 @@ import os
 import FreeCAD as App
 import FreeCADGui as Gui
 
-DANGLING = (0.5, 0.5, 0.0)
+DANGLING = (0.5, 0.5, 0.0)          # SolidWorks' dangling dimension colour (olive)
 DETACHED_META = "FreeWorksDetached"
 
 
@@ -64,7 +64,7 @@ def is_dangling(dim):
 
 # --------------------------------------------------------------------------- keeping dimensions on their geometry
 # TechDraw names a view's edges and points by index, and the indices move when the model changes (a component
-
+# suppressed, a feature added, hidden lines turned on): a dimension would then measure some other edge. SolidWorks
 # keeps it on its own edge, or shows it dangling. Each reference keeps a print of its geometry; when the geometry
 # at the index is no longer it, the same geometry is looked for elsewhere in the view and the dimension moved there.
 def _print(view, sub):
@@ -133,9 +133,9 @@ def _sources(names):
 
 
 def shape_swapped(view):
-    ""
-
-
+    """view is about to draw another shape (a broken-out section on, or off again): its dimensions must not take
+    whatever edge now has their index as an edit of their own (a 120 edge became a 15.25 piece); they find their
+    geometry again, else show dangling, as SolidWorks does."""
     for dim in view.Document.Objects:
         if dim.TypeId != "TechDraw::DrawViewDimension" or "SWRefSource" not in dim.PropertiesList:
             continue
@@ -232,7 +232,7 @@ OVERRIDDEN = (0.0, 0.5, 0.5)        # dimensions whose value is overridden (Opti
 
 
 def overridden_color():
-    ""
+    """Options > Colors > Dimensions, Overridden (Mod/FreeWorks OverriddenColor when set), else teal."""
     try:
         from . import paths
         u = paths.params().GetUnsigned("OverriddenColor", 0)
@@ -244,9 +244,9 @@ def overridden_color():
 
 
 def paint_overridden(dim):
-    ""
-
-
+    """SolidWorks 2024: a dimension whose value is overridden (Primary Value > Override value) is drawn in its own
+    colour while Document Properties > Dimensions "Highlight overridden dimensions in a different color" is on.
+    The colour before is kept (SWOverColor) and put back when the override goes or the option is off."""
     vo = getattr(dim, "ViewObject", None)
     if vo is None or "Color" not in vo.PropertiesList:
         return
@@ -327,9 +327,9 @@ def _paint(dim, on):
 
 
 def _keep_value(dim, bad):
-    ""
-
-
+    """SolidWorks: a dangling dimension keeps showing its last value (TechDraw would show 0 for an edge that is
+    gone). The value is kept while the dimension is good; when it dangles the text is frozen at that value, and
+    it comes back live once the dimension is on geometry again."""
     try:
         frozen = getattr(dim, "SWFrozenSpec", None)
         if not bad:
@@ -413,8 +413,8 @@ def dangling(doc):
 
 
 def component_annotations(doc):
-    ""
-
+    """SolidWorks hides the balloons of a suppressed component (they come back with it), and shows a balloon
+    whose component was deleted dangling. Returns the balloons hidden."""
     hidden = []
     colour = dangling_color()
     for b in doc.Objects:
@@ -632,7 +632,7 @@ class _Observer:
             if obj.isDerivedFrom("TechDraw::DrawViewPart"):
                 page = _page_of(obj)
                 if page is not None and getattr(page, "KeepUpdated", True):
-                    _store(obj)
+                    _store(obj)         # (an excluded view recomputes only when Update View touches it)
                 name = obj.Document.Name
                 from PySide import QtCore
                 if name not in _CHAMFERS_PENDING:       # one pass for all the views of this recompute
@@ -667,11 +667,26 @@ class _Observer:
 
 
 
-
+# Out-of-date views: SolidWorks crosshatches a view whose model changed while its sheet is not updated
 # (Automatically update views off, or held on open) until the view is updated. A view keeps what it was
 # projected from (SWModelSig: bounding box, faces and vertices of its sources); a sheet with Update View off shows
 # a light hatch over each view whose models no longer match, drawn from the sheet's 1 s tick.
 OUT_OF_DATE = {}        # (doc name, view name) -> (xmin, ymin, xmax, ymax) on the sheet
+
+
+# SolidWorks' Drawing View PM > Automatic View Update > Exclude from automatic update: that view keeps its lines when
+# its model changes, shows crosshatched as out of date, and Update View brings it up to date. On: so here, on sheets
+# that update automatically (a sheet with Update View off already holds every view). Off (as shipped): the box is
+# stored but the view updates with its sheet, as before.
+EXCLUDE_UPDATE = False
+
+
+def held(page, v):
+    """True when view v on page does not follow its model by itself: its sheet does not update automatically, or
+    (EXCLUDE_UPDATE) the view is excluded from automatic update."""
+    if not getattr(page, "KeepUpdated", True):
+        return True
+    return bool(EXCLUDE_UPDATE and getattr(v, "SWExcludeUpdate", False))
 
 
 def _page_of(v):
@@ -808,19 +823,19 @@ def _again(name, names):
 
 
 def check_models(model_doc=None):
-    ""
-
-
+    """Sheets updated automatically: the views whose model changed are made again (SolidWorks' drawing follows
+    its model). Sheets with Update View off: marks those views out of date (crosshatched); clears the ones that
+    match."""
     from . import drawviews as DV
     for doc in App.listDocuments().values():
         stale = []
         for page in [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]:
-            held = not getattr(page, "KeepUpdated", True)
+            sheet_held = not getattr(page, "KeepUpdated", True)
             for v in page.Views:
                 if not v.isDerivedFrom("TechDraw::DrawViewPart"):
                     continue
                 key = (doc.Name, v.Name)
-                if not held:
+                if not (sheet_held or held(page, v)):
                     OUT_OF_DATE.pop(key, None)
                     # TechDraw re-projects a view only when it is touched itself, not when its model in another
                     # document is rebuilt (bench 11-13: a part edit left the view's old lines, re-centred)
@@ -865,11 +880,12 @@ def paint_out_of_date(page):
     mine = _HATCH.setdefault(id(scene), {})
     doc = page.Document
     want = {}
-    if not getattr(page, "KeepUpdated", True):
-        for v in page.Views:
-            box = OUT_OF_DATE.get((doc.Name, v.Name))
-            if box is not None:
-                want[v.Name] = box
+    for v in page.Views:
+        if not held(page, v):
+            continue
+        box = OUT_OF_DATE.get((doc.Name, v.Name))
+        if box is not None:
+            want[v.Name] = box
     for name in list(mine):
         it = mine[name]
         alive = shiboken is None or shiboken.isValid(it)
@@ -955,7 +971,7 @@ def detailing_notice(page, stale=None):
 # FreeCAD 1.1 does not keep a cosmetic edge's tag in the file: every cosmetic line and circle comes back from an
 # opened file with a new tag, so what the add-on keeps by tag (center marks, their anchors, centerlines, sketch
 # entities on drawings...) no longer finds its edges. The tags in order are kept at save (SWEdgeTags) and every
-
+# FreeWorks text naming an old tag is given the new one as the file opens.
 _UUID = None
 
 
@@ -977,7 +993,7 @@ def keep_edge_tags(doc):
 
 
 def restore_edge_tags(doc):
-    ""
+    """Gives every FreeWorks text property naming a cosmetic edge's tag as saved the tag it has now."""
     import re
     global _UUID
     _UUID = _UUID or re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")

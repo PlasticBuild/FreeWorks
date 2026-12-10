@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sheet Metal Stamp (Insert > Sheet Metal > Stamp, SolidWorks 2024).
 
-
-
-
-
-
-
-
-
-
-
+A closed sketch on a face of the sheet is pressed into the sheet to a depth, as SolidWorks does it:
+- Without a sketch the command asks, as SolidWorks: "Select: 1) a plane, a planar face or an edge on which to
+  sketch the feature cross-section or 2) an existing sketch to use for the feature." Picking a face opens a
+  sketch there; closing the sketch opens the Sheet Metal Stamp PropertyManager.
+- Stamp Parameters: depth (10 mm) with Reverse Direction; draft angle (greyed until its draft button is on).
+- Fillet: Die Radius (R1), Punch Radius (R2), and Punch Side Corner Radius (greyed until ticked).
+The sketch's outline is the stamp's mouth on the sketched face; the sheet is pushed through to the other side
+(Reverse Direction: from the other side, so it stands up on the sketched side), keeping its thickness.
+Punch Radius rounds the stamp's floor, Punch Side Corner Radius its side corners, Die Radius its rim.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -294,7 +294,7 @@ class Panel:
         f.addRow(self.error)
         self.reverse = QtWidgets.QPushButton("Reverse Direction")
         from . import pmvalues
-        self.reverse.setIcon(pmvalues.reverse_icon())
+        self.reverse.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.reverse.setObjectName("SWSMStampReverse")
         self.reverse.setCheckable(True)
         self.reverse.setChecked(bool(obj.Reverse))
@@ -414,7 +414,7 @@ def _sheet_body(doc=None):
     if doc is None:
         return None
     try:
-        body = smflatten._body()
+        body = smflatten._body()  # no active body: the part's sheet metal body, as the other sheet metal tools (SolidWorks has one part)
     except Exception:
         body = None
     if body is None or smflatten.root(body) is None:

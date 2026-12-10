@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Up To Body end condition on Extruded Boss/Base and Extruded Cut.
 
+SolidWorks extrudes up to the body that is picked, also when the part has several bodies. FreeCAD's
+"Up to shape" stops at the faces it is given, and a whole closed body (or a face of it plus "Select
+all faces") makes it fail ("Unable to reach the selected shape"), since the body's side and far
+faces lie along the way. Here, whenever an extrude's Up To Body pick changes, the faces it keeps
+become the faces of the picked bodies that look back at the profile; the extrude then stops where
+it meets that body, as in SolidWorks. A pick of one face of a body stands for the whole body.
 
-
-
-
-
-
-
-
-
+An App document observer (no Gui slots); the rewrite runs after the change, outside the recompute.
+"""
 import FreeCAD as App
 
 try:
@@ -93,7 +93,7 @@ def _body_of(obj):
 
 
 def _current(obj, feature):
-    ""
+    """SolidWorks' Up To Body is the body as it is now: a feature of another body stands for that body's tip."""
     b = _body_of(obj)
     if b is None or b is _body_of(feature) or b.Tip is None or b.Tip is obj or not b.Tip.Shape.Solids:
         return obj
@@ -101,7 +101,7 @@ def _current(obj, feature):
 
 
 def normalised(feature):
-    ""
+    """The UpToShape value SolidWorks' Up To Body means, or None when it is right already."""
     if feature.TypeId not in TYPES or getattr(feature, "Type", "") != "UpToShape":
         return None
     d = direction(feature)

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Our own words for CommandManager tooltips and status-bar hints that read like SolidWorks' help text (release rule: no SW help text).
 
-
-
-
+Text only: key (the catalog key) -> new tip. apply() sets catalog.BY_KEY[key].tip before the CommandManager is built; a key that is
+not in the catalog is skipped, and nothing else about a command changes. tests/tipdump_check.FCMacro lists every tip as it stands.
+"""
 REWORDS = {
     "Home": "Opens the Welcome page: new and recent files, learning, alerts.",
     "New": "Starts a new part, assembly or drawing.",
@@ -183,7 +183,7 @@ REWORDS = {
     "TangentEdgesPhantom": "Draws the model's tangent edges as phantom lines.",
     "TDX_HChamfer": "Adds a chamfer dimension measured from a horizontal edge: its size and angle.",
     "TDX_VChamfer": "Adds a chamfer dimension measured from a vertical edge: its size and angle.",
-
+    # verb-first for the 100-command sample (SolidWorks' tips start with what the command does)
     "Intersect": "Intersects or combines solids to add bodies or remove material.",
     "Instant3D": "Changes a feature's depth on screen: drag the arrow on its end face.",
     "TangentArc": "Sketches an arc tangent to the end of a line or arc (M switches the arc mode).",

@@ -1,22 +1,22 @@
-""
+"""Automatic references to the part, kept the SolidWorks way on stock FreeCAD.
 
+SolidWorks keeps no copy of a part edge or corner a sketch relation points at; FreeWorks' C++
+had a hidden AutomaticReference flag on such external geometry (SketchObject.addAutomaticReference).
+Stock FreeCAD has no such flag and always draws external geometry, so FreeWorks records which
+references it made on its own, per sketch, in a hidden string-list property (saved with the file):
+"Box.Edge2", "Sketch001.Edge1", ... The relations panel and the tools ask this module whether a
+reference is automatic (to name it Edge<2>@Box, to drop it with its last relation) instead of the
+flag. The C++ methods are used when present (the patched build), so both builds read the same.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+API (geo = the sketch geoId of the external geometry, -3 for the first one):
+    add(sketch, obj, element)        geo of a reference to element of obj, made automatic when new
+    find(sketch, obj, element)       geo of an existing reference, or None
+    ref_of(sketch, geo)              (object name, element) behind geo, or (None, None)
+    is_automatic(sketch, geo)        True for a reference FreeWorks made on its own
+    automatic(sketch)                the automatic references' geos
+    mark(sketch, name, element, on)  records (or forgets) a reference as automatic
+    prune(sketch)                    deletes automatic references no relation uses any more
+"""
 
 _FW_SEEN = set()
 
@@ -228,8 +228,8 @@ def _used(sketch):
 
 
 def prune(sketch):
-    ""
-
+    """Deletes the automatic references no relation uses (SolidWorks keeps no copy of the edge);
+    returns how many. Run it inside the caller's undo step, after a relation is deleted."""
     used = _used(sketch)
     links = _links(sketch)
     gone = {links[-g - 3] for g in automatic(sketch) if g not in used}

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2021+ outlines the active document window when several windows are shown side by side
+(Window > Tile Horizontally / Vertically, Cascade, New Window), so it is clear which one the keys and
+commands act on. FreeCAD draws every sub-window alike.
 
-
-
-
-
+The active sub-window of the main window's MDI area gets a thin outline in the theme's highlight colour
+while two or more sub-windows are open and not maximized; the others get none."""
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
@@ -103,6 +103,16 @@ def refresh(*_args):
             continue
         w.setProperty(PROP, on)
         w.setStyleSheet("QMdiSubWindow { border: 2px solid %s; }" % _colour() if on else "")
+    try:
+        from . import winpanes          # sidebyside-050: a manager pane in each tiled window (off by default)
+        winpanes.sync()
+    except Exception as _fw_err:
+        __import__("FreeCAD").Console.PrintLog("FreeCAD activewin.py:winpanes: %s\n" % _fw_err)
+    try:
+        from . import swtitles          # sidebyside-050 r3: SolidWorks window titles (off by default)
+        swtitles.tick()
+    except Exception as _fw_err:
+        __import__("FreeCAD").Console.PrintLog("FreeCAD activewin.py:swtitles: %s\n" % _fw_err)
 
 
 def install():

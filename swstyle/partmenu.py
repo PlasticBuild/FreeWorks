@@ -1,30 +1,30 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menus in the graphics area of a part, with no sketch and no
+PropertyManager open (FreeCAD shows its own view menu there).
 
+SolidWorks 2024 (live study on Ati's PC, solidworks-study/FINDINGS.md "Right-click a face in the
+view" and "Right-click empty space"; video study for the edge):
 
+- on a face (picked by the right-click, as SolidWorks does): the context toolbar of the face in two
+  lines (Edit Feature, Edit Sketch, Open Drawing, Suppress, Rollback, Appearances, Copy Appearance /
+  Select Other, Sketch, Hide, Zoom to Selection, Normal To, Fillet, Chamfer), then Selection Tools
+  >, Zoom/Pan/Rotate >, Recent Commands >, "Face": Change Transparency, Create Plane Parallel to
+  Screen; "Feature (Boss-Extrude1)": Comment >, Parent/Child..., Delete..., Add to Favorites, Save
+  Selection >; "Body": Isolate, Export to DXF / DWG; then the chevron.
+- on an edge: the same with "Edge": Select Midpoint, Select Loop, Select Tangency, Create Plane
+  Parallel to Screen.
+- on a vertex: "Vertex": Create Plane Parallel to Screen.
+- empty space: one line of selection tools (Box Selection, Lasso Selection, Select, Magnified
+  Selection) over Zoom to Fit, Zoom to Area, Zoom In/Out, Rotate View, Pan, Roll View, Rotate About
+  Scene Floor, View Orientation..., Recent Commands >, then the chevron.
+Behind the chevron: Customize Menu (as in every SolidWorks chevron menu).
 
+Zoom In/Out, Rotate View, Pan and Roll View are SolidWorks' view modes: a left drag zooms, turns,
+pans or rolls the view until Esc, a right-click or another command.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Mod/FreeWorks PartMenu false gives FreeCAD's menu back. In an assembly asmviewmenu's menus show
+(SolidWorks screen read 2, part A).
+"""
 
 _FW_SEEN = set()
 
@@ -58,7 +58,7 @@ T_ISOLATE = "Isolate"
 T_EXPORT_DXF = "Export to DXF / DWG"
 FEATURE_KEYS = ("Comment", "ParentChild", "Delete", "Favorites", "SaveSelection")
 ROW_TOP = ("EditFeature", "EditFeatureSketch", "OpenDrawing", "Suppress", "Rollback", "EditAppearance",
-           "CopyAppearance", "PasteAppearance")
+           "CopyAppearance", "PasteAppearance")    # SW 2026 face bar ends with Paste Appearance
 ROW_SECOND = ("SelectOther", "Sketch", "HideSelection", "ZoomSelection", "NormalTo", "Fillet", "Chamfer")
 ROW_TOP_SHEET_METAL = ("EditFeature", "OpenDrawing", "Suppress", "EditAppearance", "CopyAppearance", "PasteAppearance")
 ROW_EDGE = ("SelectOther", "HideSelection", "ZoomSelection", "NormalTo", "Fillet", "Chamfer")
@@ -85,7 +85,7 @@ def _here():
         if Gui.ActiveDocument is None:
             return False
         edit = Gui.ActiveDocument.getInEdit()
-
+        # an assembly is "in edit" in FreeCAD while it is the active assembly: that is SolidWorks'
         # plain assembly window, not an edit, so our menu shows (a task dialog still stops it below)
         if edit is not None and type(edit).__name__ != "ViewProviderAssembly":
             return False
@@ -140,8 +140,8 @@ def _leaf(sub):
 
 
 def _vertex_first(view, where, info):
-    ""
-
+    """SolidWorks picks a vertex before the edge or face it ends: a right-click on a corner, within the pick
+    radius, is on the vertex (FreeCAD's pick there often returns the edge or the face). Changes info in place."""
     try:
         comp = info.get("Component", "") or ""
         if not comp.startswith(("Edge", "Face")):
@@ -210,14 +210,14 @@ def body_of(obj):
 
 
 def pick(item):
-    ""
+    """SolidWorks picks what is right-clicked (a pick already in the selection stays)."""
     doc, name, sub, xyz = item
     for s in Gui.Selection.getSelectionEx("", 0):
         if s.DocumentName != doc or s.ObjectName != name:
             continue
         subs = list(s.SubElementNames) or [""]
         # the same element, or a whole object/component that holds it (a picked component, then a
-
+        # right-click on one of its faces): SolidWorks keeps the whole selection then
         if any(p == sub or (p.endswith(".") and sub.startswith(p)) for p in subs):
             return
     try:
@@ -270,7 +270,7 @@ def export_dxf(item):
         shape = None
     if shape is None or shape.isNull():
         return None
-
+    # rtdxf100: SolidWorks starts the file name from the part's, in the part's folder
     folder = os.path.dirname(d.FileName) if d.FileName else os.path.expanduser("~")
     stem = os.path.splitext(os.path.basename(d.FileName))[0] if d.FileName else d.Label
     path, _f = QtWidgets.QFileDialog.getSaveFileName(Gui.getMainWindow(), T_EXPORT_DXF,
@@ -281,7 +281,7 @@ def export_dxf(item):
         path += ".dxf"
     planar = item[2].startswith("Face") and shape.ShapeType == "Face" and shape.Surface.__class__.__name__ == "Plane"
     if planar:
-
+        # rtdxf100: SolidWorks' DXF / DWG Output PropertyManager with the face under Faces/loops/edges
         try:
             from . import smdxf
             Gui.Selection.clearSelection()
@@ -376,7 +376,7 @@ def _change_transparency(feature):
 
 
 def _command(name, key, text):
-    ""
+    """A FreeWorks command by its FreeCAD name, when it is registered."""
     try:
         if name not in Gui.listCommands():
             return None
@@ -409,12 +409,12 @@ def selection_filter():
     return False
 
 
-T_FIND_SIMILAR = "Find Similar in Design Library"
+T_FIND_SIMILAR = "Find Similar in Design Library"      # pkg258: no other company's product name (SolidWorks: PartSupply)
 
 
 def _find_similar():
-    ""
-
+    """SolidWorks looks for supplier parts like this one online; FreeWorks opens the Design Library pane, as
+    Insert from Design Library does."""
     from . import taskpane
     taskpane.open_tab(1)
 
@@ -460,11 +460,11 @@ def is_curve(feature):
 
 
 def dimxpert_items(obj):
-    ""
-
-
-
-
+    """A DimXpert / MBD dimension in the graphics area (SolidWorks 2024 read R9 item 50a): Select Other,
+    Selection Tools >, Zoom/Pan/Rotate >, [Set Current View As... >], Recent Commands > /
+    "Dimension (name(value))": Mark For Drawing, Display Options >, Smart Dimension, Annotations > /
+    "Selected Entities": Hide, Select Annotation View. No Link Values, Configure Dimension,
+    Reverse Direction or Driven; None when obj is not one."""
     try:
         from . import mbd
         if obj is None or not mbd.is_pmi(obj):
@@ -541,14 +541,14 @@ def items(item):
         edge = item[:3]
         out += [rcmenus.action("SelectMidpoint", rcmenus.T_SELECT_MIDPOINT, lambda: rcmenus.select_edge_midpoint(edge)),
                 rcmenus.action("SelectLoop", rcmenus.T_SELECT_LOOP, lambda: rcmenus.select_loop(edge))]
-        if px.edge_has_tangent(item):
+        if px.edge_has_tangent(item):        # Ati's SolidWorks 2026 recording: Select Tangency on an edge
             out.append(rcmenus.action("SelectTangency", rcmenus.T_SELECT_TANGENCY, lambda: px.select_edge_tangency(item)))
         if rcmenus.can_select_partial_loop():
-
+            # two edges of one loop picked: the edges between them (SolidWorks' Select Partial Loop)
             out.append(rcmenus.action("SelectPartialLoop", rcmenus.T_SELECT_PARTIAL_LOOP, rcmenus.select_partial_loop))
         out += [rcmenus.action("ContourSelect", rcmenus.T_CONTOUR_SELECT, lambda: px.contour_select_tool(item), more=True)]
     elif leaf.startswith("Vertex"):
-
+        # SolidWorks 2024 read R9 item 51: Select Other, [Contour Select Tool], ..., [Set Current View As...]
         out += [rcmenus.action("SelectOther", rcmenus.T_SELECT_OTHER, rcmenus.select_other),
                 rcmenus.action("ContourSelect", rcmenus.T_CONTOUR_SELECT, lambda: px.contour_select_tool(item), more=True)]
     out += [rcmenus.selection_tools_menu(), rcmenus.zoom_menu(), rcextras.set_view_menu(True)]
@@ -575,7 +575,7 @@ def items(item):
     if feature is None:
         return [i for i in out if i is not None]
     if is_curve(feature):
-
+        # a curve (Helix/Spiral, Composite, Projected, Split Line...): its Feature section, no Body (SW: a
         # curve is not a body)
         out += _feature_items(feature)
         return [i for i in out if i is not None]
@@ -735,9 +735,9 @@ def row(item):
     return (line(top), line(ROW_SECOND), set())
 
 
-
+# Left-click context toolbars of the other picks (SolidWorks 2024 as remembered; reconcile with R7-chrome B4-B8)
 BAR_PLANE = ("EditFeature", "Sketch", "Suppress", "HideSelection", "ZoomSelection", "NormalTo")
-
+# SolidWorks 2024 tree reads (R8 40a/40f, 04:10Z leftovers): feature [Edit Feature, Edit Sketch, Rollback,
 # Suppress] / [Hide, Zoom to Selection, Normal To, Appearance]; sketch [Edit Sketch, Rollback, Suppress] /
 # [Hide, Zoom to Selection, Normal To]; plane [Sketch, Hide, Zoom to Selection, Normal To]
 # (pkg246: the later tree read 11-19 and shots/15 show Suppress BEFORE Rollback, as the face bar ROW_TOP)
@@ -748,8 +748,8 @@ BAR_BODY = ("HideSelection", "EditAppearance", "CopyAppearance", "Isolate", "Zoo
 
 
 def _adoptable_solid(obj, sub):
-    ""
-
+    """A plain solid that stands alone in the document (an imported body, a Part primitive): not a FreeWorks
+    Python feature (weldment members...), not inside a Part, a group or an assembly, and nothing built on it."""
     try:
         if obj is None or not sub or "." in sub or not obj.isDerivedFrom("Part::Feature"):
             return False
@@ -764,8 +764,8 @@ def _adoptable_solid(obj, sub):
 
 
 def _adopt_solid(obj, sub):
-    ""
-
+    """The solid becomes the first feature of a new Body (SolidWorks' "Imported1"), so that the feature that
+    follows is a real one with SolidWorks' PropertyManager. Returns (body, base feature) or None. One Undo step."""
     doc = obj.Document
     doc.openTransaction("Convert to Body")
     try:
@@ -792,11 +792,11 @@ def _adopt_solid(obj, sub):
 
 
 def _run_outside_body(native, obj=None, sub="", inside=None):
-    ""
-
-
-
-
+    """Fillet / Chamfer on a pick outside a Body. A structural member's edge keeps the weldment Chamfer
+    (wechamfer, which featureflow also asks first); a surface body gets the SolidWorks-style Surface
+    Fillet / Chamfer PropertyManager; a solid that stands alone (an imported one, a Part primitive) becomes
+    the base feature of a new Body and gets SolidWorks' Fillet / Chamfer PropertyManager; anything else
+    (a solid other objects use) gets FreeCAD's Part command."""
     if native == "Part_Chamfer":
         try:
             from . import wechamfer
@@ -818,9 +818,9 @@ def _run_outside_body(native, obj=None, sub="", inside=None):
 
 
 def _bar_keys(obj, sub):
-    ""
-
-
+    """The left-click context toolbar's keys: on a face or an edge SolidWorks shows the same icon set as
+    over the shortcut menu (screen read 2 D1/D2), without Select Other (that lists what is under the
+    pointer, which is on the bar by then); planes, sketches, features and bodies their own sets."""
     from . import contextbar
     kind = contextbar.kind_of(obj, sub)
     if kind == "edge":
@@ -852,8 +852,8 @@ def _bar_keys(obj, sub):
 
 
 def _python_editable(obj):
-    ""
-
+    """A FreeWorks Python feature with its own PropertyManager (Structural Member, Trim/Extend, End Cap,
+    Gusset, Weld Bead...): SolidWorks' Edit Feature opens it."""
     vp = getattr(getattr(obj, "ViewObject", None), "Proxy", None)
     return vp is not None and hasattr(vp, "setEdit") and not getattr(obj, "TypeId", "").startswith("PartDesign::")
 
@@ -866,7 +866,7 @@ def _edit_python(obj):
 
 
 def bar_entries(shell, obj, sub, given):
-    ""
+    """given (the interface's part_entries for the pick) reordered and completed to SolidWorks' set."""
     keys = _bar_keys(obj, sub or "")
     if keys is None:
         return given
@@ -882,7 +882,7 @@ def bar_entries(shell, obj, sub, given):
             continue
         e = have.get(key)
         if key == "HideSelection" and e is None:
-
+            # a hidden item offers Show, as SolidWorks does (the interface keys it ShowSelection then)
             e = have.get("ShowSelection")
             if e is None and not sub and not contextbar._visible(obj):
                 e = contextbar._command_entry(shell, "ShowSelection")
@@ -1042,8 +1042,8 @@ def _wants(item):
 
 # --------------------------------------------------------------------------- view modes
 class ViewMode(QtCore.QObject):
-    ""
-
+    """SolidWorks' Zoom In/Out, Rotate View, Pan and Roll View: a left drag in the view does it,
+    until Esc, a right-click or another command."""
 
     def __init__(self, widget, kind):
         super().__init__(widget)

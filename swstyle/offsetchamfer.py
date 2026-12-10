@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Offset Face and Face Face chamfers.
 
+- Offset Face: picked edges (or faces: their edges). The chamfer's two lines are where the two
+  faces at each edge, moved inward by D1 and D2 (Symmetric: D for both), meet, brought back
+  onto the faces at right angles. On faces at 90 degrees that is the Distance Distance chamfer;
+  on other angles the distances along the faces follow from the offsets, edge by edge.
+- Face Face: two faces (Face Set 1 and Face Set 2, picked in that order). The chamfer goes on the
+  edges the two faces share, D1 from the first face and D2 from the second (Symmetric: D).
 
-
-
-
-
-
-
-
-
-
-
+FreeCAD's Chamfer has one pair of distances along the faces for all edges, so this is a
+PartDesign::FeaturePython of its own (Chamfer1 in the tree, same page): every edge gets its own
+pair of distances, made in one chamfer by FreeCAD's Part Chamfer (multiradius.per_edge).
+"""
 
 _FW_SEEN = set()
 
@@ -110,7 +110,7 @@ def chamfer(solid, mode, edges, faces_set, d1, d2):
         return multiradius.per_edge(solid, "Chamfer", rows)
     except RuntimeError:
         # OpenCascade's chamfer leaves a bad solid where the edge runs into another chamfer (a
-
+        # Vertex chamfer at its corner): SolidWorks makes it, so cut the chamfer's prism instead
         out = _prism_chamfer(solid, rows)
         if out is None:
             raise

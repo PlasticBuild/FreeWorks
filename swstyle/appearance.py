@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' appearances: a colour on a face, a feature, a body or the part.
 
+SolidWorks keeps an appearance on what it was given: a face keeps its colour
+when later features are added, a feature colours every face it makes, and a
+face beats a feature, which beats the body, which beats the part. FreeCAD
+keeps one colour list on the feature at the tip of the body, and a new
+feature starts grey again.
 
+Here each body keeps SolidWorks' appearances in a hidden map
+(SWAppearance: "part", "body", "feature:Name", "face:Name:FaceN" -> "r,g,b,t"),
+and the tip's colour list is painted from it after every change. Faces are
+kept on the feature that made them, so a coloured face keeps its colour when
+the body grows.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Appearances (the command) offers Face / Feature / Body / Part for the pick,
+as SolidWorks' Appearances drop-down does (with its Remove Appearance flyout for the levels that
+carry one of their own), then opens the Appearance
+PropertyManager: the Selected Geometry, the Color and the Transparency.
+Copy Appearance and Paste Appearance carry a colour from one pick to others.
+"""
 
 _FW_SEEN = set()
 
@@ -35,19 +35,20 @@ def _fw_log(site, err):
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 TITLE = "Appearance"
 PROP = "SWAppearance"
 LEVELS = ("part", "body", "feature", "face")
 LABELS = {"part": "Part", "body": "Body", "feature": "Feature", "face": "Face", "surface": "Surface"}
-
+# the Selected Geometry filter buttons, in SolidWorks' order (2024 read: part, face, feature, body, and a fifth:
 # Select Surfaces, which takes surface bodies the way Select Bodies takes solid ones; stored as body level)
 BUTTON_ORDER = ("part", "face", "feature", "body", "surface")
 
 
 def level_icon(level, size=20):
-    ""
-
+    """Our own drawn filter pictures (no SolidWorks art): a part (a block), a face (one shaded face of
+    a block), a feature (a boss on a plate), a body (a solid block)."""
     from PySide import QtGui as G
     pm = G.QPixmap(size, size)
     pm.fill(QtCore.Qt.transparent)
@@ -105,8 +106,8 @@ def bodies(doc):
 
 
 def is_component(obj):
-    ""
-
+    """An assembly component (an App::Link to a part): coloured as one piece, as SolidWorks'
+    component-level appearance does."""
     try:
         return obj is not None and obj.isDerivedFrom("App::Link") and obj.ViewObject is not None
     except Exception as _fw_err:
@@ -127,9 +128,9 @@ def _loose(obj):
 
 
 def own_body(obj):
-    ""
-
-
+    """A surface body (or another solid outside any Body) that keeps its own appearances: its faces,
+    the feature and the body are itself (SolidWorks colours a surface body's faces, feature and body
+    like a solid's; car-surface video 8:24). Components are coloured as a whole."""
     return body_of(obj) is None and _loose(obj) and not is_component(obj)
 
 
@@ -184,7 +185,7 @@ def decode(text, full=False):
         return None
 
 
-
+# SolidWorks' Advanced > Illumination: (name, label, default)
 ILLUMINATION = [
     ("diffuse", "Diffuse amount", 0.8),
     ("specular", "Specular amount", 0.3),
@@ -194,7 +195,7 @@ ILLUMINATION = [
     ("luminous", "Luminous intensity", 0.0),
 ]
 DEFAULT_LIGHT = tuple(d for _n, _l, d in ILLUMINATION)
-
+# Appearance types, as SolidWorks' appearance library folders: illumination values for each
 PRESETS = [
     ("Plastic - high gloss", (0.8, 0.8, 0.1, 0.15, 0.0, 0.0)),
     ("Plastic - medium gloss", (0.8, 0.45, 0.3, 0.05, 0.1, 0.0)),
@@ -209,8 +210,8 @@ PRESETS = [
 
 
 def appearance_name(target):
-    ""
-
+    """SolidWorks titles the PropertyManager with the appearance's name: "color" for a plain colour,
+    else the kind of surface its illumination matches."""
     try:
         look = current_look(target)
         light = tuple(round(x, 2) for x in look[4:4 + len(ILLUMINATION)])
@@ -387,9 +388,9 @@ def tip_faces(body, key):
 
 
 def _see_through(body):
-    ""
-
-
+    """The body's Change Transparency (its own Transparency, 0..1): the painted faces keep it, as in
+    SolidWorks. Without it a recompute or a new appearance after Change Transparency drew the body
+    solid again while it still counted as see-through (the next click turned it 'off')."""
     try:
         return max(0.0, min(1.0, int(body.ViewObject.Transparency) / 100.0))
     except Exception:
@@ -530,8 +531,8 @@ class Target:
 
 
 def target_for(level, obj, sub):
-    ""
-
+    """The target at this level for a pick (a face, a feature, a body). Surface: the picked surface body,
+    at body level (a solid gives none, as SolidWorks' Select Surfaces filter)."""
     if level == "surface":
         if body_of(obj) is not None or not own_body(obj) or not _surface(obj):
             return None
@@ -643,7 +644,7 @@ def paint_loose(obj):
             vo = obj.ViewObject
             vo.OverrideMaterial = "part" in values
             if "part" in values:
-                vo.ShapeMaterial = _material(template, base)
+                linkmat.put(vo, _material(template, base))
             return
         obj.ViewObject.ShapeAppearance = [_material(template, base)]
     except Exception as error:
@@ -663,13 +664,24 @@ def apply(targets, rgbt):
             values = stored(b)
             values[t.key()] = encode(rgbt)
             store(b, values)
+            _stamp(b, t.key())
             _paint(b)
         if t.whole_part():
             for obj in loose_features(t.body.Document):
                 values = stored(obj)
                 values["part"] = encode(rgbt)
                 store(obj, values)
+                _stamp(obj, "part")
                 paint_loose(obj)
+
+
+def _stamp(holder, key):
+    """dmsort-050: when the appearance was added (the DisplayManager's History order)."""
+    try:
+        from . import dmsort
+        dmsort.stamp(holder, key)
+    except Exception as _fw_err:
+        _fw_log("appearance.py:stamp", _fw_err)
 
 
 def remove(targets):
@@ -724,11 +736,11 @@ class _Escape(QtCore.QObject):
 
 
 class _ColourPicker(QtWidgets.QWidget):
-    ""
-
-
-
-
+    """SolidWorks' Color box in the Appearances PropertyManager: the colour (a click on it opens the
+    full colour chooser), Pick a Color (the eyedropper: a click anywhere on screen takes the colour
+    under the pointer), RGB / HSV and three sliders, each with its number box (SolidWorks' help:
+    "Red Component of Color" and so on). The swatches (appearextras.SwatchBox) go below it.
+    Same calls as QColorDialog had here: currentColor(), setCurrentColor(), currentColorChanged."""
 
     currentColorChanged = QtCore.Signal(QtGui.QColor)
     RGB = (("R", "Red Component of Color", 255), ("G", "Green Component of Color", 255),
@@ -743,7 +755,7 @@ class _ColourPicker(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
-
+        # SolidWorks' order (2024 read): Pick a Color and the colour, the palette and its swatches, the
         # spectrum, the three sliders, then RGB / HSV
         top = QtWidgets.QHBoxLayout()
         self.dropper = QtWidgets.QToolButton(self)
@@ -805,7 +817,7 @@ class _ColourPicker(QtWidgets.QWidget):
             self.sliders.append(slider)
             self.spins.append(spin)
         lay.addLayout(grid)
-        lay.addLayout(modes)
+        lay.addLayout(modes)            # RGB / HSV under the sliders, as SolidWorks
         self._filter = None
         self.set_mode("RGB")
 
@@ -843,7 +855,7 @@ class _ColourPicker(QtWidgets.QWidget):
         self._tint()
 
     def _tint(self):
-        ""
+        """Each slider's groove shows the colours it runs through (SolidWorks' coloured sliders)."""
         c = self._colour
         for i, slider in enumerate(self.sliders):
             if self._hsv:
@@ -939,8 +951,8 @@ class _ColourPicker(QtWidgets.QWidget):
 
 
 class _Spectrum(QtWidgets.QWidget):
-    ""
-
+    """SolidWorks' colour spectrum under the swatches: every hue across, white at the top through the
+    full colour to black at the bottom; a click (or a drag) takes the colour under the pointer."""
 
     picked = QtCore.Signal(QtGui.QColor)
 
@@ -1060,7 +1072,7 @@ class MapHandle:
         self.root = coin.SoSeparator()
         self.root.setName(self.NAME)
         depth = coin.SoDepthBuffer()
-        depth.test = False
+        depth.test = False              # always in sight, as SolidWorks draws it over the part
         self.root.addChild(depth)
         self.xf = coin.SoTransform()
         self.root.addChild(self.xf)
@@ -1145,9 +1157,9 @@ class MapHandle:
 
 
 class AppearancePanel:
-    ""
-
-
+    """SolidWorks' Appearances PropertyManager. Basic: Selected Geometry, Color. Advanced: the
+    Color/Image, Mapping, Illumination and Surface Finish tabs (SolidWorks 2024); the image, the
+    mapping and the finish are drawn by appeartex.py."""
 
     TABS = ("Color/Image", "Mapping", "Illumination", "Surface Finish")
 
@@ -1167,13 +1179,13 @@ class AppearancePanel:
         self.mode.addTab("Basic")
         self.mode.addTab("Advanced")
         lay.addWidget(self.mode)
-
+        # Advanced: SolidWorks' four tabs under Basic/Advanced
         self.tabs = QtWidgets.QTabBar(geometry)
         self.tabs.setObjectName("SWAppearanceTabs")
         for name in self.TABS:
             self.tabs.addTab(name)
             self.tabs.setTabToolTip(self.tabs.count() - 1, name)
-
+        # all four always in sight, as in SolidWorks (scroll arrows hid Surface Finish in a narrow pane)
         self.tabs.setUsesScrollButtons(False)
         self.tabs.setExpanding(True)
         self.tabs.setElideMode(QtCore.Qt.ElideRight)
@@ -1195,7 +1207,7 @@ class AppearancePanel:
             b.setText(LABELS[lv])
             b.setIcon(level_icon(lv))
             b.setIconSize(QtCore.QSize(20, 20))
-            b.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
+            b.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)      # SolidWorks: picture buttons, the name in the tip
             b.setCheckable(True)
             b.setAutoRaise(True)
             b.setToolTip("Select " + {"part": "part", "body": "bodies"}.get(lv, LABELS[lv].lower() + "s"))
@@ -1248,7 +1260,7 @@ class AppearancePanel:
             form.addRow(label + ":", spin)
             self.light[name] = spin
             if name == "blurry":
-
+                # SolidWorks' Illumination: Transparent amount comes after Blurry reflection
                 self.transparency.setParent(light)
                 form.addRow("Transparent amount:", self.transparency)
         # Color/Image: the image
@@ -1282,7 +1294,7 @@ class AppearancePanel:
         self.direction.setObjectName("SWAppearanceMappingDirection")
         self.direction.addItems(list(appeartex.DIRECTIONS))
         form.addRow("Projection direction:", self.direction)
-
+        # SolidWorks' Horizontal / Vertical location: where the image sits; the handle on the faces drags them
         self.hloc = QtWidgets.QDoubleSpinBox(mapping)
         self.hloc.setObjectName("SWAppearanceHorizontalLocation")
         self.vloc = QtWidgets.QDoubleSpinBox(mapping)
@@ -1433,7 +1445,7 @@ class AppearancePanel:
         Color/Image, Mapping, Illumination or Surface Finish."""
         advanced = self.mode.currentIndex() == 1
         self._place_swatches()
-
+        # SolidWorks: Basic shows the Color/Image tab only, Advanced its four tabs
         self.tabs.setVisible(True)
         for i in range(1, self.tabs.count()):
             self.tabs.setTabVisible(i, advanced)
@@ -1454,7 +1466,7 @@ class AppearancePanel:
         self._sync_handle()
 
     def _sync_handle(self):
-        ""
+        """SolidWorks' mapping handle: on the faces while the Mapping tab shows a plane-mapped image."""
         try:
             want = (self.mode.currentIndex() == 1 and self.tabs.currentIndex() == 1 and bool(self.image_path.text().strip())
                     and self.mapping.currentText() not in ("Spherical", "Cylindrical") and bool(self.targets))
@@ -1470,8 +1482,8 @@ class AppearancePanel:
             _fw_log("appearance.py:handle", _fw_err)
 
     def _place_swatches(self):
-        ""
-
+        """The swatches (appearextras) go inside the Color box, under the colour and Pick a Color, as
+        SolidWorks orders it: colour, palette and swatches, spectrum, sliders, RGB / HSV."""
         box = getattr(self, "swatches", None)
         slot = getattr(self.picker, "swatch_slot", None)
         if box is None or slot is None or slot.indexOf(box) >= 0:
@@ -1559,7 +1571,7 @@ class AppearancePanel:
         done = []
         for t in self.targets:
             if t.level in ("face", "feature"):
-
+                # SolidWorks puts the image on just the face or feature it is given
                 appeartex.store_for(t.body, t.key(), values)
                 if t.body not in done:
                     done.append(t.body)
@@ -1728,7 +1740,7 @@ class AppearancePanel:
             _fw_log("appearance.py:1010", _fw_err)
         Gui.Control.closeDialog()
 
-
+    # --- Display States (SolidWorks: This display state, All display states, Specify display states)
     def _states_box(self):
         box = QtWidgets.QWidget()
         box.setWindowTitle("Display States")
@@ -1868,8 +1880,8 @@ def open_page(doc, level, picks):
 
 
 def _show_page(doc, level, targets):
-    ""
-
+    """The Appearance PropertyManager and, beside it, the Task Pane on Appearances, Scenes, and Decals:
+    SolidWorks 2024 opens both on Edit Appearance (live read 11-20, heads-up item 7)."""
     Gui.Control.showDialog(AppearancePanel(doc, level, targets))
     try:
         from . import taskpane
@@ -1882,7 +1894,7 @@ _menu = None
 
 
 def menu_for(doc, picks):
-    ""
+    """SolidWorks' Appearances drop-down: one row per level the pick has, with its colour."""
     global _menu
     obj, sub = picks[0]
     levels = ["face", "feature", "body", "part"] if sub.startswith("Face") else \
@@ -1893,7 +1905,7 @@ def menu_for(doc, picks):
         t = target_for(level, obj, sub)
         if t is None:
             continue
-
+        # SolidWorks: a staircase of what was picked, each row named as the tree names it
         # (Face<1>@Chamfer1, Chamfer1, the body, Part2); a row with an appearance of its own shows it
         label = menu_label(t)
         if is_component(t.body):
@@ -1903,7 +1915,7 @@ def menu_for(doc, picks):
         action.setObjectName("SWAppearance_" + level)
         action.setToolTip("Edit the appearance of %s" % label)
         action.triggered.connect(lambda _c=False, lv=level: open_page(doc, lv, picks))
-
+    # SolidWorks' Remove Appearance flyout: the levels that carry an appearance of their own
     removable = [(level, t) for level, t in ((lv, target_for(lv, obj, sub)) for lv in levels)
                  if t is not None and has_own(t)]
     menu.addSeparator()
@@ -1922,7 +1934,7 @@ def menu_for(doc, picks):
         act = flyout.addAction("All")
         act.setObjectName("SWAppearanceRemove_all")
         act.triggered.connect(lambda _c=False, tt=[t for _l, t in removable]: remove_with_undo(doc, tt))
-
+    # SolidWorks: Remove All Part Appearances, the last row
     act_all = menu.addAction("Remove All Part Appearances")
     act_all.setObjectName("SWAppearanceRemoveAllPart")
     act_all.setEnabled(any(stored(b) for b in bodies(doc)) or any("part" in stored(o) for o in loose_features(doc)))
@@ -1932,7 +1944,7 @@ def menu_for(doc, picks):
 
 
 def menu_label(t):
-    ""
+    """The row's name in the Appearances drop-down, as SolidWorks writes it."""
     if t.level == "face":
         return "Face<1>@%s" % t.obj.Label
     if t.level == "feature":
@@ -2003,7 +2015,7 @@ class AppearanceCommand:
                 if body_of(obj) is not None or (not bodies(doc) and _loose(entry.Object)):
                     picks.append((obj if body_of(obj) is not None else entry.Object, s))
         if not bodies(doc):
-            if picks:
+            if picks:   # an assembly: the picked components, SolidWorks' component-level appearance
                 menu_for(doc, picks).popup(QtGui.QCursor.pos())
             else:
                 Gui.runCommand("Std_SetAppearance", 0)
@@ -2098,7 +2110,7 @@ class CopyAppearanceCommand:
         obj, sub = _picks(App.ActiveDocument)[0]
         t = target_for(natural(obj, sub), obj, sub)
         if t is not None:
-
+            # SolidWorks copies the whole appearance: colour, illumination, and the image with its mapping
             # and finish (only the colour was kept)
             _clipboard = Clip(current_colour(t, True), _texture_of(t))
 

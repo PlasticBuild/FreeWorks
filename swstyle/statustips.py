@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' status-bar hint: pointing at a CommandManager button, a menu entry or a right-click entry
+writes the command's description at the bottom left of the window, as its tooltip gives it.
 
-
-
-
-
-
-
-
-
+FreeWorks' own buttons and menu entries carry a tooltip ("<b>Title</b><br>description") but no status tip,
+so the status bar stayed empty (FreeCAD's own commands have status tips and keep them). One application
+event filter fills it in: a button the pointer enters, the menu entry under the pointer (Qt sends an
+empty status tip for it). A right-click entry with no tooltip of its own takes its catalog command's
+tip (menu entries are named SWToolMenu_<catalog key>). The text is the tooltip's description in our
+own words; SolidWorks' help texts are not copied.
+"""
 
 _FW_SEEN = set()
 
@@ -147,9 +147,9 @@ _NUM_UNIT = re.compile(r"(-?[0-9][0-9.,eE+-]*)\s+([^\s,;()]+)")
 
 
 def readout_text(text):
-    ""
-
-
+    """SolidWorks shows only the pointer's coordinates there ("19.97mm -8.00mm 0mm") and never names the
+    item under it: FreeCAD's "Preselected: Doc.Object.Edge1 (19.97 mm, -8.00 mm, 0.00 mm)" keeps the
+    coordinates only (its document and object names are not the tree's labels). Other text is kept."""
     m = _PRESEL.match(text or "")
     if m is None:
         return text
@@ -172,10 +172,10 @@ def _fix_readout(label):
 
 
 def _tidy_bar(label):
-    ""
-
-
-
+    """sbgaps-1127 (Ati: "the buttons down there seem very spread apart"): FreeCAD's readout kept 120 px when it
+    had nothing to show, and FreeCAD 1.1's empty input-hint label 20 px more, so a wide blank sat between the tag
+    button and Donate | Feedback. Both take no room while empty; the readout stays just left of "Editing ..."
+    (where SolidWorks writes its coordinates and the sketch state)."""
     bar = label.parentWidget()
     if bar is None:
         return
@@ -231,11 +231,11 @@ class _Readout(QtCore.QObject):
 
 
 def _move_readout(bar):
-    ""
-
-
-
-
+    """One message per place, as SolidWorks: FreeCAD 1.1 writes its own line (Preselected: ... and its
+    coordinates) in a permanent label stretched over the bottom left, so a showMessage() text (the
+    PropertyManager prompts, the Selection Filter...) was drawn over it, both unreadable. The label
+    moves to the right-hand group, before Editing Part, where SolidWorks shows its coordinates; the
+    left keeps the prompts. Nothing of FreeCAD's is lost."""
     labels = [w for w in bar.findChildren(QtWidgets.QLabel, "", QtCore.Qt.FindDirectChildrenOnly)
               if not w.objectName()]      # FreeCAD's own line is the one label it leaves unnamed
     for label in labels[:1]:

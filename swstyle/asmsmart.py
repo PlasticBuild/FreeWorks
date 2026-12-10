@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Smart Components (Tools > Make Smart Component..., Insert > Smart Features...).
 
+Make Smart Component: pick the component that becomes smart, the components that go with it
+(a washer and a nut with a bolt) and the assembly features it needs in the parts it is used on
+(the hole for the bolt). OK keeps them in the smart component's part, relative to it, and saves
+the part; the component shows as smart.
 
+Insert > Smart Features: pick a smart component placed in another assembly. The Smart
+Features PropertyManager lists its components and features, all checked; OK inserts the
+checked components where they were relative to it and adds the checked features as assembly
+cuts through the components they reach (Feature Scope: Auto-select). The cuts follow the smart
+component when it moves.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Auto size (configurations picked by size, as SolidWorks): Make Smart Component's Auto size, with
+Configure Component... (each configuration's Min and Max diameter), keeps the sizes with the smart
+component. In Insert > Smart Features, Auto size and a Reference (a cylindrical face or circular
+edge where it goes) show the configuration whose range holds the reference's diameter.
+"""
 
 _FW_SEEN = set()
 

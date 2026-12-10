@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""kbmap-1127 (Menus): FreeCAD's spreadsheet keeps its own keys.
 
+SolidWorks has no spreadsheet, so in FreeCAD's spreadsheet a key that one of the sheet's own commands
+holds is the sheet's. Ctrl+B there is Bold, as in stock FreeCAD; everywhere else it stays SolidWorks'
+Rebuild. Before this, both held Ctrl+B, Qt found the key ambiguous, and neither ran.
 
-
-
-
-
-
-
+It works for any key a Spreadsheet command holds (also after Customize > Keyboard moves one) and only
+while the key goes to a spreadsheet view, never over a text box inside it (a cell being edited keeps
+its keys)."""
 
 _FW_SEEN = set()
 

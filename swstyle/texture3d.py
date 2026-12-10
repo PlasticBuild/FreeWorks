@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' 3D Texture (Insert > Features > 3D Texture): a texture picture turned into real
+relief on the faces, as a graphics (mesh) body.
 
-
-
-
-
-
-
-
-
+Pick the faces to texture and a picture. The body is meshed into small triangles (Element size);
+on the picked faces every point is pushed out along the face's normal by the picture's
+brightness there, white by the full Offset and black not at all (Invert swaps them). The picture
+is stretched over each face's own (u, v) directions and repeated Repeat times each way. Points on
+a face's edges stay put, so the textured mesh stays closed. The result is a "3D Texture" mesh
+body; the body it came from is hidden and stays as it was. Changing a value remakes it.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets

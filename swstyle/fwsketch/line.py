@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The FreeWorks Line tool on stock FreeCAD: FreeCAD's polyline as SolidWorks draws lines
+(DrawSketchHandlerLineSet.h with patches 02, 05, 08, 18).
 
-
-
-
-
-
-
-
-
-
-
-
+- Click, click, click chains segments; each gets its automatic relations (relations.py).
+- Back over the last end point and away again: the next segment becomes an arc, tangent when
+  leaving along the last segment, at 90 degrees when leaving sideways; back and away once more
+  gives a line again. A while placing a segment switches line/arc; M cycles FreeCAD's modes.
+- A second click on the same point ends the chain. A segment that comes back to the chain's first
+  point, or to a point joined to it through the sketch, closes a profile and ends the tool.
+- Press, drag, release draws one line and the chain ends there.
+- Shift snaps a free line's length and an arc's angle to 45 degree steps.
+- An automatic relation the solver would reject is left out with a note (relations.note_skipped).
+"""
 
 _FW_SEEN = set()
 
@@ -45,8 +45,8 @@ TOOL_PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchTools"   #
 
 
 def orientation():
-    ""
-
+    """The Insert Line page's Orientation for new lines: None (As sketched), else (name, unit direction,
+    angle in radians). SolidWorks holds the line being drawn to it, not only the line made."""
     try:
         p = App.ParamGet(TOOL_PARAMS)
         name = p.GetString("LineOrientation", "As sketched")
@@ -64,8 +64,8 @@ def orientation():
 
 
 def fixed_length():
-    ""
-
+    """The Insert Line page's Parameters > Length (SolidWorks: with Horizontal, Vertical or Angle,
+    a length set there makes every line that long); 0 when none is set."""
     try:
         return max(0.0, App.ParamGet(TOOL_PARAMS).GetFloat("LineLength", 0.0))
     except Exception:
@@ -73,8 +73,8 @@ def fixed_length():
 
 
 def infinite():
-    ""
-
+    """The Insert Line page's Infinite length (SolidWorks): each line runs on far past its two clicks
+    and the tool starts a new line, not a chain."""
     try:
         return App.ParamGet(TOOL_PARAMS).GetBool("LineInfinite", False)
     except Exception:
@@ -91,9 +91,9 @@ HOTSPOT_PIXELS, LEAVE_PIXELS = 6.0, 14.0
 
 
 def _level_too(sk, geo, degrees=1.0):
-    ""
-
-
+    """SolidWorks: a line leaving an arc's end along its tangent that is also level or plumb (the
+    yellow inference shows both) gets Horizontal or Vertical as well as Tangent; left out when the
+    sketch already makes it so (redundant) or it would clash."""
     seg = sk.Geometry[geo]
     d = seg.EndPoint - seg.StartPoint
     if d.Length < 1e-9:
@@ -178,12 +178,12 @@ class LineTool(SketchTool):
             self._auto_transition(pos, px)
         if self.segment == LINE and getattr(self, "free_after_arc", False) and self.transition in (FREE, TANGENT):
             # the tangent inference off the arc just drawn: near its tangent the line runs along it
-
+            # and gets Tangent (SolidWorks' glyph); elsewhere it is free
             self.transition = TANGENT if self._near_arc_tangent(p, px) else FREE
         point_on_tangent = False
         if self.segment == LINE and getattr(self, "free_after_arc", False) and self.transition == TANGENT \
                 and getattr(d, "winner", None) in _POINT_WINNERS:
-
+            # SolidWorks: a point under the pointer wins over the tangent inference off the arc. On
             # the tangent the line ends on it with both glyphs (Tangent and Coincident: a profile
             # closes); off it the line goes to the point, free
             try:
@@ -199,7 +199,7 @@ class LineTool(SketchTool):
         on_curve = False
         if self.segment == LINE:
             if self.transition in (TANGENT, PERP_L, PERP_R) and self.previous_curve != -1:
-
+                # leaving an arc along its tangent (or square to it): SolidWorks shows that glyph
                 from .cursor import TANGENT as _T, PERPENDICULAR as _P
                 self.preview_glyphs = [_T if self.transition == TANGENT else _P]
             if self.transition == TANGENT:
@@ -225,7 +225,7 @@ class LineTool(SketchTool):
             seg = sub(self.end_point, self.start)
             n = length(seg)
             if n > 0.0 and min(abs(seg[0]), abs(seg[1])) <= 1e-9 * n:
-
+                # level or plumb: SolidWorks adds the direction ("23.14, 90°"); a free line shows the length only
                 self.readout(self.end_point, "%s, %s" % (fmt_length(n),
                                                    fmt_angle(round(math.degrees(math.atan2(seg[1], seg[0]))) % 360.0)))
             else:
@@ -253,7 +253,7 @@ class LineTool(SketchTool):
             self.readout(pos, "")
         else:
             center, radius, a0, a1, arc_angle = self.arc
-
+            # SolidWorks: the radius to both ends shown while the arc is placed, and the arc's own
             # relation to the segment it leaves (Tangent, or Perpendicular sideways) beside the pointer
             pts = geom.arc_points(center, radius, a0, arc_angle)
             self.preview([pts], construction=[[center, pts[0]], [center, pts[-1]]])
@@ -326,7 +326,7 @@ class LineTool(SketchTool):
     def _switch_to_line(self):
         g = self.snapper.geometry(self.previous_curve)
         self.segment = LINE
-
+        # SolidWorks: after the transition arc the line tool draws free lines again (FreeCAD's polyline
         # held the next line to the arc's tangent, so a level line after an arc came out slanted and
         # Tangent); leaving along the tangent still gets Tangent from the inference (fix160)
         self.transition = FREE
@@ -335,8 +335,8 @@ class LineTool(SketchTool):
 
     # --- keys ----------------------------------------------------------------------------------
     def numeric_input_wanted(self):
-        ""
-
+        """SolidWorks' "Enable on-screen numeric input on entity creation" (package 22): off in
+        stock FreeCAD, FreeWorks turns it on."""
         return self.state == self.SECOND and self.segment == LINE and self.numeric is None \
             and param_bool(GENERAL_GROUP, "OnScreenNumericInput", False)
 
@@ -408,13 +408,13 @@ class LineTool(SketchTool):
         return self.state == self.FIRST
 
     def after_click_drag(self):
-
+        # SolidWorks draws one line per press, drag and release: the chain ends there
         if self.state != self.SECOND or self.sketch.GeometryCount - 1 < self.first_curve:
             return
         self._end_chain()
 
     def on_double_click(self):
-
+        # SolidWorks: a double-click ends the chain at the point just placed; the tool stays
         if self.state == self.SECOND and not self.first_segment:
             self._end_chain()
             return True
@@ -466,13 +466,15 @@ class LineTool(SketchTool):
                 self.previous_curve, self.previous_pos = s.geo, s.pos
                 self._update_transition_data()
                 if isinstance(g, Part.ArcOfCircle):
-
+                    # SolidWorks: a line from an arc's end is free, Tangent by the inference (fix160)
                     self.transition, self.snap45, self.free_after_arc = FREE, False, True
                 self.sug1.remove(s)
                 break
-        if self.previous_curve == -1:
+        from .snap import all_suppressed
+        # Ctrl (option): no join to an end point found by position; a Tangent Arc still needs its start end
+        if self.previous_curve == -1 and not (all_suppressed() and not getattr(self, "STARTS_ON_END", False)):
             # the click took another point where a line or arc also ends (the origin wins the tie):
-
+            # the new segment leaves that curve, as SolidWorks does (snap review 11-19, bench T8)
             hit = self._curve_end_at(self.start)
             if hit is not None:
                 self.previous_curve, self.previous_pos = hit
@@ -521,7 +523,7 @@ class LineTool(SketchTool):
             if topology.points_coincident(self.sketch, target[0], target[1], self.first_curve, self.first_pos):
                 close = True
             elif self.segment == LINE:
-
+                # SolidWorks: a segment ending on a point joined to the chain's first point
                 # through other sketch entities closes a profile too, and the tool ends
                 self.ends_chain = topology.closes_profile(self.sketch, self.first_curve, self.first_pos,
                                                           target[0], target[1])
@@ -533,7 +535,7 @@ class LineTool(SketchTool):
                 and orientation() is not None and fixed_length() > 0:
             typed_length = fixed_length()          # the page's Length: kept as a dimension too
         adds_dimension = param_bool(GENERAL_GROUP, "NumericInputAddsDimension", True)
-
+        # SolidWorks' Options > Sketch "Create dimension only when value is entered" off: with
         # on-screen numeric input on, every line drawn gets its dimension, typed or clicked
         dimension_clicked = (segment == LINE and adds_dimension and typed_length <= 0
                              and param_bool(GENERAL_GROUP, "OnScreenNumericInput", False)
@@ -557,7 +559,7 @@ class LineTool(SketchTool):
                     # the Horizontal / Vertical the pointer showed, as for a line with ends
                     self.add_relations([s for s in sug1 + sug2 if s.type in ("Horizontal", "Vertical")][:1],
                                        geo, I.END)
-
+                # the clicked points lie on it (SolidWorks' infinite line has no end points)
                 from .toolbase import automatic_relations
                 for sug in ((sug1 if sug1 else virtual_sug1) + sug2 if automatic_relations() else ()):
                     if sug.type == "Coincident" and sug.geo is not None and sug.pos in (I.START, I.END, I.MID):
@@ -576,10 +578,10 @@ class LineTool(SketchTool):
             start_pos = I.END if reversed_arc else I.START
             end_pos = I.START if reversed_arc else I.END
             if segment == LINE and typed_length > 0 and adds_dimension:
-
+                # the typed length stays as the segment's dimension (SolidWorks; package 27 option)
                 sk.addConstraint([Sketcher.Constraint("Distance", geo, typed_length)])
             # Automatic Relations off: no join to an entity that was there before the chain (the
-
+            # chain's own segments still join, as in SolidWorks)
             from .toolbase import automatic_relations
             outside = 0 <= self.previous_curve < self.first_curve
             if self.previous_pos != I.NONE and not (outside and not automatic_relations()):
@@ -587,6 +589,10 @@ class LineTool(SketchTool):
                 if not self.suppress_transition and self.previous_curve != -1:
                     if transition == TANGENT:
                         kind = "Tangent"
+                        if getattr(self, "STARTS_ON_END", False) and _tangent_arc_free():
+                            # SW GUI read G10b: Ctrl at the Tangent Arc's end click leaves out its
+                            # Tangent (an automatic relation in SolidWorks); the arc still starts there
+                            kind = "Coincident"
                     elif transition in (PERP_L, PERP_R):
                         kind = "Perpendicular"
                 # added as lists: a single add solves and redraws the whole sketch by itself; the
@@ -594,6 +600,8 @@ class LineTool(SketchTool):
                 sk.addConstraint([Sketcher.Constraint(kind, self.previous_curve, self.previous_pos, geo, start_pos)])
                 if kind == "Tangent" and segment == LINE and automatic_relations():
                     _level_too(sk, geo)
+                if kind == "Coincident" and segment == LINE and automatic_relations():
+                    _through_center(sk, self.snapper.geometry(self.previous_curve), self.previous_curve, geo)
                 if segment == ARC and self.snap45 and not close:
                     degrees = abs(round(arc[4] / (math.pi / 4)) * 45)
                     sk.addConstraint([Sketcher.Constraint("Angle", geo, math.radians(degrees))])
@@ -641,7 +649,10 @@ class LineTool(SketchTool):
             self.first_segment = True
             self.preview([])
             self.readout(None, "")
-            self.end()
+            if close_keeps_tool():
+                self.reset()  # option: the chain ends, the Line tool stays for the next profile
+            else:
+                self.end()  # SolidWorks: a closed profile ends the Line tool
             return
         self.sug1 = []
         self.virtual_sug1 = list(sug2)
@@ -649,7 +660,7 @@ class LineTool(SketchTool):
         self.previous_curve, self.previous_pos = geo, end_pos
         self._update_transition_data()
         self.transition_away = self.transition_armed = False
-
+        # SolidWorks: the line after a transition arc is free; Tangent comes from the inference
         # when it leaves along the arc's tangent (fix160)
         self.transition = FREE
         self.free_after_arc = segment == ARC
@@ -661,7 +672,10 @@ class LineTool(SketchTool):
             self.ends_chain = False
             self.preview([])
             self.readout(None, "")
-            self.end()
+            if close_keeps_tool():
+                self.reset()
+            else:
+                self.end()
 
     def _update_transition_data(self):
         """dir_vec and start from the end (previous_pos) of previous_curve, after the solver."""
@@ -691,7 +705,7 @@ class LineTool(SketchTool):
         self.dir_vec = (d[0] / n, d[1] / n) if n > 0 else (1.0, 0.0)
 
 
-
+    # --- SolidWorks' right-click menu in the Line tool (package 23) -------------------------
     def _right_click(self):
         if not param_bool(GENERAL_GROUP, "LineContextMenu", False):
             super()._right_click()  # ends the chain, or the tool
@@ -820,9 +834,9 @@ class _LengthBox(QtCore.QObject):
 
 
 class MidpointLineTool(SketchTool):
-    ""
-
-
+    """SolidWorks' Midpoint Line (package 25): the first click is the middle, the second one
+    end; the other end mirrors it. A first click on a point gives a Symmetric (Midpoint) about
+    it; on a curve or in free space the middle stays free."""
 
     def __init__(self, gdoc, sketch, construction=False):
         super().__init__(gdoc, sketch, construction)
@@ -882,7 +896,7 @@ class MidpointLineTool(SketchTool):
                     held = True
                     break
             if not held and mids:
-
+                # the middle on a curve, a line's midpoint or a quadrant: SolidWorks relates the
                 # line's midpoint there; FreeCAD has no such point, so a hidden helper point holds it
                 from . import helpers
                 helpers.lock_line_middle(sk, geo, self.mid, mids, lambda sugs, h: self.add_relations(sugs, h, I.MID))
@@ -892,6 +906,32 @@ class MidpointLineTool(SketchTool):
 
         self.transaction("Add sketch midpoint line", body)
         self.finish_or_continue()
+
+
+CLOSE_KEEPS_OPTION = "FwLineCloseKeepsTool"
+
+
+def close_keeps_tool():
+    """Option (off by default): closing a profile ends only the chain; the Line tool stays active
+    for the next profile, as in SolidWorks. Off: a closed profile ends the Line tool (as before)."""
+    return param_bool(GENERAL_GROUP, CLOSE_KEEPS_OPTION, False)
+
+
+def _through_center(sk, prev, prev_geo, geo):
+    """SolidWorks (sw-snap-01 s05, option FwNormalLineThroughCenter, off by default): a line that
+    leaves an arc's end along the arc's radius gets the arc's centre On the line."""
+    from .snap import normal_line_through_center, all_suppressed
+    if not isinstance(prev, Part.ArcOfCircle) or not normal_line_through_center() or all_suppressed():
+        return
+    seg = sk.Geometry[geo]
+    d = seg.EndPoint - seg.StartPoint
+    radial = seg.StartPoint - prev.Center
+    if d.Length < 1e-9 or radial.Length < 1e-9:
+        return
+    sin_off = abs(d.x * radial.y - d.y * radial.x) / (d.Length * radial.Length)
+    if sin_off > math.sin(math.radians(1.0)):
+        return
+    sk.addConstraint([Sketcher.Constraint("PointOnObject", prev_geo, I.MID, geo)])
 
 
 _POINT_WINNERS = ("SketchPoint", "Midpoint", "Quadrant", "Intersection")   # snap.SKETCH_POINT ... (a point under the pointer)
@@ -907,7 +947,7 @@ def start_line(construction=False):
     from .toolbase import active
     t = active()
     if type(t) is LineTool and t.state == t.SECOND and t.sketch is sketch:
-
+        # SolidWorks: Line or Centerline picked (right-click or toolbar) in the middle of a chain keeps
         # the chain going from its last point; only For construction changes (sketch RMB hand check 11-12)
         t.construction = construction
         _tick_construction_box(construction)
@@ -932,7 +972,7 @@ def _tick_construction_box(on):
 
 
 def start_centerline():
-    ""
+    """SolidWorks' Centerline: the Line tool with For construction on."""
     return start_line(construction=True)
 
 
@@ -941,3 +981,13 @@ def start_midpoint_line():
     tool = MidpointLineTool(gdoc, sketch)
     tool.begin()
     return tool
+
+
+def _tangent_arc_free():
+    """Snap/FwTangentArcAutomatic (on by default, Options > Relations/Snaps) and Ctrl held (with
+    "Ctrl leaves out relations in every tool"): the Tangent Arc adds no Tangent at its start."""
+    try:
+        from .snap import all_suppressed, _snap_option
+        return _snap_option("FwTangentArcAutomatic") and all_suppressed()
+    except Exception:
+        return False

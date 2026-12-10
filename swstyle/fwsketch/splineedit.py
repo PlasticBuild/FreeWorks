@@ -1,36 +1,36 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks splines in a sketch on stock FreeCAD: what the Spline tool writes and what its
+PropertyManager and tangent handles change afterwards (SolidWorks' Spline PM: spline points,
+X/Y, tangent radial direction and weighting, Relax Spline).
 
+A FreeWorks spline is a cubic B-spline through its spline points (chord-length knots, one knot
+per point). Each spline point is a sketch Point held on its knot by FreeCAD's InternalAlignment
+(BSplineKnotPoint), so relations and dimensions to a spline point work as on any point, and the
+solver keeps the curve through the points. FreeCAD's control-point circles stay (the solver
+needs them: they hold the poles' weights, without them the weights drift to zero), but they go
+on the Sketcher's hidden visual layer, as SolidWorks shows no control polygon. An open spline's ends are also the curve's own vertices
+(geo, 1) and (geo, 2), which lines, arcs and relations attach to.
 
+Tangent handles: a driven tangent at a point is written into the curve itself and held. The spline is
+rebuilt as a C1 cubic Hermite spline (interior knots of multiplicity 2) through the same points
+and knots, with the current tangents everywhere and the new one at that point; the knot indexes
+stay, so the spline points' InternalAlignments stay valid. With multiplicity 2 the tangent at a
+point is the direction to its neighbouring control circle, so a hidden DistanceX/DistanceY pair
+from the spline point to that circle holds the driven tangent (direction and weight) while other
+points are dragged; Relax drops the holds with the old circles. Weight 1.0 = SolidWorks' 100 %
+(chord-length parameter: the natural spline moves about one unit per unit of parameter).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    info(sketch, geo)                     -> {"closed", "points", "knot_points", "tangents", "driven", ...}
+    set_point(sketch, geo, index, x, y)   moves a spline point (the solver reshapes the curve)
+    set_tangent(sketch, geo, index, angle=None, weight=None, weight1=None, weight2=None, continuity=None)
+                                          drives a tangent (held from then on); uneven weights allowed
+    sides(curve)                          [(angle, weight 1, weight 2)] per spline point
+    maintains_continuity / set_continuity Maintain Internal Continuity, per spline
+    undrive(sketch, geo, index)           frees a driven tangent again
+    relax(sketch, geo)                    SolidWorks' Relax Spline: back to the natural spline
+    spline_of(sketch, geo)                the spline a picked spline point belongs to, or geo
+    is_spline(sketch, geo)
+None of these open a transaction; callers wrap them (the PM and the handles do)."""
 
 _FW_SEEN = set()
 
@@ -65,8 +65,8 @@ def chord_knots(points):
 
 
 def natural(points, closed=False):
-    ""
-
+    """The spline SolidWorks draws through points: OCC's C2 interpolation, chord-length knots.
+    Returns a Part.BSplineCurve, or None when the points cannot make one."""
     pts = _dedupe(points)
     if len(pts) < 2:
         return None
@@ -83,9 +83,9 @@ def natural(points, closed=False):
 
 
 def through_three(pts, knots=None):
-    ""
-
-
+    """The natural cubic spline through three points, with a knot at the middle one. OCC's own
+    interpolation makes a single quadratic span from three points, so the middle spline point
+    had no knot: no spline point to snap to, dimension or drag, as SolidWorks has."""
     try:
         (x0, y0), (x1, y1), (x2, y2) = [(p[0], p[1]) for p in pts]
         u = list(knots) if knots else chord_knots(pts)
@@ -110,14 +110,14 @@ def _uneven(t_in, t_out):
 
 
 def hermite(points, knots, tangents, closed=False, tangents_in=None):
-    ""
-
-
-
-
-
-
-
+    """A cubic B-spline through points at knots with the given derivatives (dx, dy) there.
+    Open: interior knots of multiplicity 2, the ends 4 (clamped); poles P0, then each span's two
+    inner Bezier poles, then the last point (2n poles; an interior point lies between its two).
+    Closed: knots has the closing knot too (n + 1 values), every knot multiplicity 2, 2n poles
+    starting with the one before point 0.
+    tangents_in: the derivatives arriving at each point when they differ from those leaving it
+    (SolidWorks' Tangent Weighting 1 and 2): such a point gets multiplicity 3 and is a pole itself
+    (the spline stays tangent there, G1). pole_layout() tells where each point's poles are."""
     n = len(points)
     t_out = list(tangents)
     t_in = list(tangents_in) if tangents_in is not None else t_out
@@ -193,8 +193,8 @@ def pole_layout(curve):
 
 
 def sides(curve):
-    ""
-
+    """[(angle in degrees, weight in, weight out)] per spline point: SolidWorks' Tangent Radial
+    Direction, Tangent Weighting 1 (arriving) and 2 (leaving). Equal weights on a smooth spline."""
     knots = _knot_values(curve)
     n = len(knots)
     out = []
@@ -490,8 +490,8 @@ def _circle_of_pole(sketch, geo, pole):
 
 
 def holds(sketch, geo):
-    ""
-
+    """{spline point index: [constraint ids]} of the driven tangents: hidden DistanceX/DistanceY
+    pairs from a spline point to its holding control circle (SolidWorks' driven handle)."""
     data_kp = info_points(sketch, geo)
     poles = set(pole_circles(sketch, geo))
     out = {}
@@ -542,7 +542,7 @@ def _add_hold(sketch, geo, index):
 
 
 def undrive(sketch, geo, index):
-    ""
+    """SolidWorks' Reset This Handle without moving the curve: the tangent is free again."""
     ids = holds(sketch, geo).get(index, [])
     for ci in sorted(ids, reverse=True):
         sketch.delConstraint(ci)
@@ -554,13 +554,13 @@ def _vec(angle, weight):
 
 
 def set_tangent(sketch, geo, index, angle=None, weight=None, weight1=None, weight2=None, continuity=None):
-    ""
-
-
-
-
-
-
+    """Drive the tangent at spline point index: angle in degrees (the tangent radial direction),
+    weight as a ratio (1.0 = 100 %) on both sides, or weight1 (arriving) / weight2 (leaving) on one
+    side (SolidWorks' Tangent Weighting 1 and 2, Alt-drag of a handle). None keeps a value. The
+    tangent then stays as set when other points are dragged (SolidWorks' driven handle).
+    continuity: SolidWorks' Maintain Internal Continuity; on (the spline's own setting when None),
+    the handles nobody set follow so the spline stays smooth in curvature where it can (C2 at
+    every point whose tangent is free); off, they stay as they were."""
     data = info(sketch, geo)
     sd = [list(x) for x in data["sides"]]
     a0, w10, w20 = sd[index]
@@ -588,6 +588,55 @@ def set_tangent(sketch, geo, index, angle=None, weight=None, weight1=None, weigh
     for i in sorted(driven):
         _add_hold(sketch, geo, i)
     sketch.solve()
+
+
+def side_curvatures(sketch, geo, index):
+    """(curvature arriving, curvature leaving) at spline point index, signed (left turn positive);
+    None for the side an open spline's end does not have."""
+    curve = sketch.Geometry[geo]
+    knots = _knot_values(curve)
+    all_knots = list(curve.getKnots())
+    k = knots[index]
+    span = max(1e-12, (all_knots[-1] - all_knots[0]) / max(1, len(all_knots) - 1))
+    step = 1e-9 * span
+    closed = bool(curve.isPeriodic())
+
+    def at(t):
+        d1, d2 = curve.getDN(t, 1), curve.getDN(t, 2)
+        n = math.hypot(d1.x, d1.y)
+        return (d1.x * d2.y - d1.y * d2.x) / (n ** 3) if n > 1e-12 else 0.0
+    first, last = index == 0 and not closed, index == len(knots) - 1 and not closed
+    k_in = None if first else at(k - step)
+    k_out = None if last else at(k + step)
+    return k_in, k_out
+
+
+def set_curvature(sketch, geo, index, radius, tolerance=1e-7):
+    """SOLIDWORKS spline Radius of curvature at a spline point: both sides of point index get that
+    radius (G2 there), the point, its tangent direction and the other points staying; the point's
+    handle becomes driving. Only the handle's two lengths change (curvature goes as 1/length^2)."""
+    radius = float(radius)
+    if radius <= 0:
+        raise ValueError("The radius of curvature must be more than zero")
+    want = 1.0 / radius
+    for _ in range(40):
+        k_in, k_out = side_curvatures(sketch, geo, index)
+        sides_now = [x for x in (k_in, k_out) if x is not None]
+        if all(abs(abs(x) - want) <= tolerance * want for x in sides_now):
+            return
+        pts = info(sketch, geo)["points"]
+        near = [math.hypot(pts[j][0] - pts[index][0], pts[j][1] - pts[index][1])
+                for j in (index - 1, index + 1) if 0 <= j < len(pts) and j != index]
+        scale = max([1e-9] + near)
+        if any(abs(x) * scale < 1e-6 for x in sides_now):
+            raise ValueError("The spline is straight on one side of that point: set a tangent first")
+        a, w1, w2 = info(sketch, geo)["sides"][index]
+        n1 = w1 * math.sqrt(abs(k_in) / want) if k_in is not None else None
+        n2 = w2 * math.sqrt(abs(k_out) / want) if k_out is not None else None
+        n1 = n2 if n1 is None else n1
+        n2 = n1 if n2 is None else n2
+        set_tangent(sketch, geo, index, a, weight1=n1, weight2=n2)
+    raise ValueError("The spline can't reach that radius of curvature at this point")
 
 
 def c2_tangents(points, knots, t_in, t_out, free, closed=False):
@@ -714,7 +763,7 @@ def set_flag(sketch, geo, flag, on):
 
 
 def maintains_continuity(sketch, geo):
-    ""
+    """SolidWorks' Maintain Internal Continuity (on unless switched off for this spline)."""
     return NO_CONTINUITY not in flags(sketch, geo)
 
 
@@ -723,8 +772,8 @@ def set_continuity(sketch, geo, on):
 
 
 def relax(sketch, geo):
-    ""
-
+    """SolidWorks' Relax Spline: the natural spline through the same points (handles undriven:
+    the holds go with the old control circles)."""
     data = info(sketch, geo)
     pts = data["points"]
     c = Part.BSplineCurve()
@@ -738,7 +787,7 @@ def relax(sketch, geo):
 
 
 def add(sketch, points, closed=False, construction=False):
-    ""
+    """Write a FreeWorks spline through points: (spline geo, [knot point geo per point])."""
     curve = natural(points, closed)
     if curve is None:
         raise ValueError("a spline needs two different points")
@@ -831,8 +880,8 @@ def nearest_param(sketch, geo, point):
 
 
 def insert_point(sketch, geo, point):
-    ""
-
+    """SolidWorks' Insert Spline Point: a new spline point on the curve where point (x, y) is
+    nearest; the shape stays (a knot is inserted). Returns the new point's index."""
     curve = sketch.Geometry[geo].copy()
     u = nearest_param(sketch, geo, point)
     knots = _knot_values(curve)
@@ -888,9 +937,9 @@ def simplify_choice(points, reference, closed, tolerance=None, count=None):
 
 
 def simplify(sketch, geo, tolerance=None, count=None):
-    ""
-
-
+    """SolidWorks' Simplify Spline: fewer spline points, the curve within tolerance of the
+    original (or down to count points: the dialog's Smooth halves them). The kept points keep
+    their relations; tangents are freed. Returns (points left, deviation)."""
     data = info(sketch, geo)
     reference = sketch.Geometry[geo].copy()
     keep, dev = simplify_choice(data["points"], reference, data["closed"], tolerance, count)
@@ -901,7 +950,7 @@ def simplify(sketch, geo, tolerance=None, count=None):
     return len(keep), dev
 
 
-
+# --- Proportional (SolidWorks: dragging an end scales and turns the whole spline) -----------------
 PROPORTIONAL_LAYER = HIDDEN_LAYER
 
 
@@ -1015,7 +1064,7 @@ def set_proportional(sketch, geo, on=True):
 
 # --- style splines (single-span Bezier, shaped by the control polygon) ---------------------------
 def is_style(sketch, geo):
-    ""
+    """A FreeWorks style spline: a spline with control circles and no spline points."""
     return is_spline(sketch, geo) and not _aligned_points(sketch, geo) and bool(pole_circles(sketch, geo))
 
 

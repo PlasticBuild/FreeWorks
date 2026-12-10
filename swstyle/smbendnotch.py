@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2025's Bend Notch (Sheet Metal tab): small notches cut into the edge of the flat pattern where each
+bend line meets it, so the press brake operator can line the bends up.
 
-
-
-
-
-
-
+PropertyManager: Bends (pick bend lines, or Collect All Bends), Notch shape Triangular / Circular / Rectangular,
+Width and Depth (Circular: the width is the diameter). Bend-Notch1 sits under Flat-Pattern1 like Corner-Trim1 and
+shapes the flat pattern only: the drawing's flat pattern view and the DXF show the notches, the folded part does
+not change. With the part folded the command flattens it first, as the notches are cut in the flat.
+"""
 
 _FW_SEEN = set()
 
@@ -344,7 +344,7 @@ class Panel:
         doc = self.obj.Document
         doc.abortTransaction()
         if getattr(self, "flattened_here", False):
-
+            # SolidWorks leaves nothing to undo after Cancel: the page flattened the folded part on
             # open as its own "Flatten" step; that step is taken back (the part folds again)
             try:
                 if doc.UndoNames and doc.UndoNames[0] == "Flatten":

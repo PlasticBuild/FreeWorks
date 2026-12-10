@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: SolidWorks' title block hotspot and fill-in.
 
+Title Block Fields (while the sheet format is edited) sets the fields' order (the Tab order of the fill-in) and the
+hotspot: the area of the title block (by default the box round its fields). On the sheet, the pointer over the
+hotspot draws a box round it; a click there zooms to the title block and opens the fill-in: one box per field, in
+order, Tab to the next, OK writes them (a field linked to a property keeps its link) and zooms back. A new drawing
+from a sheet format with fields gets the same.
 
-
-
-
-
-
-
+Kept on the sheet: SWTitleFieldOrder (field names), SWTitleHotspot (x0, y0, x1, y1 sheet mm)."""
 
 _FW_SEEN = set()
 
@@ -31,6 +31,14 @@ from . import drawings as D
 
 PAD = 3.0
 ASK = {}            # tests: "texts": {field: text} answered by the fill-in at once
+
+# SolidWorks: typing in a title block field that is linked to a custom property changes that property (the
+# drawing's for $PRP, the model's for $PRPSHEET), and the field stays linked, so every sheet and note that shows
+# the property follows. Off: typing over a linked field replaces the link with the typed text.
+FILL_IN_WRITES_PROPERTY = False
+_LINK = re.compile(r'^\s*\$(PRP|PRPSHEET):"([^"]+)"\s*$')
+_READ_ONLY = ("Label", "CreatedBy", "Company", "Comment", "LastModifiedBy", "CreationDate", "LastModifiedDate",
+              "License", "Id", "Material")
 
 
 # --------------------------------------------------------------------------- fields and hotspot
@@ -104,7 +112,7 @@ def in_hotspot(page, p):
 
 
 # --------------------------------------------------------------------------- the fill-in
-
+# the fields under the captions the title block shows them with (SolidWorks' format: DRAWN, CHECKED, ENG APPR. ...)
 CAPTIONS = {"TolLinear": "Linear tolerance", "TolAngular": "Angular tolerance", "DrawnBy": "Drawn by",
             "Date": "Drawn date", "CheckedBy": "Checked by", "CheckedDate": "Checked date",
             "EngApproval": "Eng. approval", "EngApprovalDate": "Eng. approval date", "MfgApproval": "Mfg. approval",
@@ -135,9 +143,13 @@ class FillInDialog(QtWidgets.QDialog):
         lay = QtWidgets.QFormLayout(self)
         self.boxes = {}
         for k in fields(page):
-            w = QtWidgets.QLineEdit(links.get(k, texts.get(k, "")), self)
+            to = property_target(page, links[k]) if FILL_IN_WRITES_PROPERTY and k in links else None
+            w = QtWidgets.QLineEdit(texts.get(k, "") if to else links.get(k, texts.get(k, "")), self)
             w.setObjectName("SWTitleField_" + re.sub(r"\W", "_", k))
-            if k in links:
+            if to:
+                w.setToolTip("Linked to a property: %s. Typing here changes the property; the field stays "
+                             "linked" % links[k])
+            elif k in links:
                 w.setToolTip("Linked to a property: %s" % links[k])
             lay.addRow(caption(k) + ":", w)
             self.boxes[k] = w
@@ -161,26 +173,95 @@ class FillInDialog(QtWidgets.QDialog):
         self.accept()
 
 
+def property_target(page, link):
+    """(document, property name) a linked field's typing goes to: a custom property of the drawing ($PRP) or of the
+    model in the sheet's views ($PRPSHEET), new or plain text. None for anything else: a link with more around it,
+    a system or document property, a property whose value itself reads another (SW-Mass@...), no model."""
+    m = _LINK.match(str(link or ""))
+    if not m:
+        return None
+    kind, name = m.groups()
+    if name in _READ_ONLY or name.startswith(("SW-", "FW-")):
+        return None
+    if kind == "PRP":
+        doc = page.Document
+    else:
+        try:
+            from . import drawannot as DA
+            doc = DA.model_document(page)
+        except Exception as _fw_err:
+            _fw_log("drawtitleblock.py:model", _fw_err)
+            doc = None
+    if doc is None:
+        return None
+    from . import customprops as CP
+    for n, _kind, v in CP.read(doc):
+        if n == name and CP.is_link(v):
+            return None
+    return doc, name
+
+
+def set_property(doc, name, value):
+    """The custom property name of doc set to value (added as Text when it is new). True when it changed."""
+    from . import customprops as CP
+    rows = CP.read(doc)
+    for i, (n, kind, v) in enumerate(rows):
+        if n == name:
+            if v == value:
+                return False
+            rows[i] = (n, kind, value)
+            break
+    else:
+        rows.append((name, "Text", value))
+    CP.write(doc, rows)
+    return True
+
+
+def _refresh_all(docs):
+    """Every sheet that may show the changed properties reads its linked fields again."""
+    from . import drawlayout
+    for d in list(App.listDocuments().values()):
+        for p in d.Objects:
+            if getattr(p, "TypeId", "") == "TechDraw::DrawPage" and getattr(p, "Template", None) is not None:
+                try:
+                    if drawlayout.refresh_fields(p) and d not in docs:
+                        docs.append(d)
+                except Exception as _fw_err:
+                    _fw_log("drawtitleblock.py:refresh", _fw_err)
+    return docs
+
+
 def write(page, values):
-    """The fields take values; a "$PRP..." value links the field to that property (as Title Block Fields)."""
+    """The fields take values; a "$PRP..." value links the field to that property (as Title Block Fields).
+    FILL_IN_WRITES_PROPERTY: plain text typed in a field linked to a custom property goes to that property."""
     from . import drawlayout
     texts = dict(getattr(page.Template, "EditableTexts", {}) or {})
     links = drawlayout.field_links(page)
+    props = []
     for k, t in values.items():
         if k not in texts:
             continue
         if "$PRP" in t:
             links[k] = t
+        elif FILL_IN_WRITES_PROPERTY and k in links and property_target(page, links[k]) is not None:
+            if t != texts[k]:                          # a box left as it was writes nothing
+                props.append((property_target(page, links[k]), t))
+            continue                                   # the field keeps its link and shows the property
         else:
             links.pop(k, None)
         texts[k] = t
     doc = page.Document
     doc.openTransaction("Title Block")
     try:
+        changed = [d for (d, name), t in props if set_property(d, name, t)]
         drawlayout.set_field_links(page, links)
         page.Template.EditableTexts = drawlayout.resolve_fields(page, texts)
     finally:
         doc.commitTransaction()
+    if changed:
+        for d in _refresh_all([doc]):
+            if d is not doc:
+                d.recompute()
     doc.recompute()
     return page.Template.EditableTexts
 

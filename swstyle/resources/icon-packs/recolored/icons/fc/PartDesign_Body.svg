@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:ns1="http://www.inkscape.org/namespaces/inkscape" xmlns:ns2="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:ns3="http://www.w3.org/1999/xlink" xmlns:ns5="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" width="64" height="64" id="svg3559" version="1.1" ns1:version="0.91+devel+osxmenu r12922" ns2:docname="PartDesign_Body.svg" viewBox="0 0 64 64">
+  <defs id="defs3561">
+    <linearGradient ns1:collect="always" id="linearGradient4393">
+      <stop style="stop-color:#347aae;stop-opacity:1" offset="0" id="stop4395" />
+      <stop style="stop-color:#4588b9;stop-opacity:1" offset="1" id="stop4397" />
+    </linearGradient>
+    <linearGradient ns1:collect="always" id="linearGradient4383">
+      <stop style="stop-color:#4588b9;stop-opacity:1" offset="0" id="stop4385" />
+      <stop style="stop-color:#71a5c7;stop-opacity:1" offset="1" id="stop4387" />
+    </linearGradient>
+    <linearGradient ns1:collect="always" ns3:href="#linearGradient4383" id="linearGradient4389" x1="20.243532" y1="37.588112" x2="17.243532" y2="27.588112" gradientUnits="userSpaceOnUse" gradientTransform="translate(-1.243533,-2.588112)" />
+    <linearGradient ns1:collect="always" ns3:href="#linearGradient4393" id="linearGradient4399" x1="48.714352" y1="45.585785" x2="44.714352" y2="34.585785" gradientUnits="userSpaceOnUse" gradientTransform="translate(1.2856487,1.4142136)" />
+    <linearGradient ns1:collect="always" ns3:href="#linearGradient4383-3" id="linearGradient4389-0" x1="27.243532" y1="54.588112" x2="21.243532" y2="30.588112" gradientUnits="userSpaceOnUse" gradientTransform="translate(-1.243533,-2.588112)" />
+    <linearGradient ns1:collect="always" id="linearGradient4383-3">
+      <stop style="stop-color:#4588b9;stop-opacity:1" offset="0" id="stop4385-1" />
+      <stop style="stop-color:#71a5c7;stop-opacity:1" offset="1" id="stop4387-2" />
+    </linearGradient>
+    <linearGradient ns1:collect="always" ns3:href="#linearGradient4393-9" id="linearGradient4399-7" x1="48.714352" y1="45.585785" x2="40.714352" y2="24.585787" gradientUnits="userSpaceOnUse" gradientTransform="translate(1.2856487,1.4142136)" />
+    <linearGradient ns1:collect="always" id="linearGradient4393-9">
+      <stop style="stop-color:#347aae;stop-opacity:1" offset="0" id="stop4395-8" />
+      <stop style="stop-color:#4588b9;stop-opacity:1" offset="1" id="stop4397-1" />
+    </linearGradient>
+    <linearGradient ns1:collect="always" ns3:href="#linearGradient4393" id="linearGradient69042" gradientUnits="userSpaceOnUse" gradientTransform="translate(-12.714351,-17.585786)" x1="48.714352" y1="45.585785" x2="44.714352" y2="34.585785" />
+    <linearGradient ns1:collect="always" ns3:href="#linearGradient4383" id="linearGradient69056" gradientUnits="userSpaceOnUse" gradientTransform="translate(-1.243533,-2.588112)" x1="27.243532" y1="54.588112" x2="17.243532" y2="27.588112" />
+  </defs>
+  <ns2:namedview id="base" pagecolor="#ffffff" bordercolor="#666666" borderopacity="1.0" ns1:pageopacity="0.0" ns1:pageshadow="2" ns1:zoom="10.941048" ns1:cx="31.005637" ns1:cy="29.259294" ns1:current-layer="layer1" showgrid="true" ns1:document-units="px" ns1:grid-bbox="true" ns1:window-width="1680" ns1:window-height="939" ns1:window-x="0" ns1:window-y="23" ns1:window-maximized="0" ns1:snap-global="true">
+    <ns1:grid type="xygrid" id="grid3007" empspacing="2" visible="true" enabled="true" snapvisiblegridlinesonly="true" />
+  </ns2:namedview>
+  <metadata id="metadata3564">
+    <rdf:RDF>
+      <ns5:Work rdf:about="">
+        <dc:format>image/svg+xml</dc:format>
+        <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage" />
+        <dc:title />
+        <dc:title>Path-Stock</dc:title>
+        <dc:date>2015-07-04</dc:date>
+        <dc:relation>https://www.freecad.org/wiki/index.php?title=Artwork</dc:relation>
+        <dc:publisher>
+          <ns5:Agent>
+            <dc:title>FreeCAD</dc:title>
+          </ns5:Agent>
+        </dc:publisher>
+        <dc:identifier>FreeCAD/src/Mod/Path/Gui/Resources/icons/Path-Stock.svg</dc:identifier>
+        <dc:rights>
+          <ns5:Agent>
+            <dc:title>FreeCAD LGPL2+</dc:title>
+          </ns5:Agent>
+        </dc:rights>
+        <ns5:license>https://www.gnu.org/copyleft/lesser.html</ns5:license>
+        <dc:contributor>
+          <ns5:Agent>
+            <dc:title>[agryson] Alexander Gryson</dc:title>
+          </ns5:Agent>
+        </dc:contributor>
+      </ns5:Work>
+    </rdf:RDF>
+  </metadata>
+  <g id="layer1" ns1:label="Layer 1" ns1:groupmode="layer">
+    <path style="fill:url(#linearGradient69056);fill-opacity:1;fill-rule:nonzero;stroke:#2c5571;stroke-width:2;stroke-linejoin:round;stroke-miterlimit:4;stroke-dasharray:none" d="m 9,49 0,-28 14,5 0,14 14,5 0,14 z" id="path4381" ns1:connector-curvature="0" ns2:nodetypes="ccccccc" />
+    <path style="fill:url(#linearGradient4399);fill-opacity:1;fill-rule:nonzero;stroke:#2c5571;stroke-width:2;stroke-linejoin:round;stroke-miterlimit:4;stroke-dasharray:none" d="M 37,59 37,45 55,28 55,41 Z" id="path4391" ns1:connector-curvature="0" ns2:nodetypes="ccccc" />
+    <path style="fill:#71a5c7;fill-opacity:1;fill-rule:nonzero;stroke:#2c5571;stroke-width:2;stroke-linejoin:round;stroke-miterlimit:4;stroke-dasharray:none" d="M 9,21 29,5 42,10 23,26 Z" id="path4403" ns1:connector-curvature="0" ns2:nodetypes="ccccc" />
+    <path style="fill:none;stroke:#71a5c7;stroke-width:2;stroke-linejoin:miter;stroke-miterlimit:4;stroke-dasharray:none" d="M 11.008035,47.60627 11,24 l 10,4 0,13 14,5 0.0081,10.184812 z" id="path4381-7" ns1:connector-curvature="0" ns2:nodetypes="ccccccc" />
+    <path style="fill:none;stroke:#4588b9;stroke-width:2;stroke-linejoin:miter;stroke-miterlimit:4;stroke-dasharray:none" d="M 39.005041,54.16825 39,46 53,33 l 0.0021,7.176847 z" id="path4391-0" ns1:connector-curvature="0" ns2:nodetypes="ccccc" />
+    <path ns2:nodetypes="ccccc" ns1:connector-curvature="0" id="path69038" d="M 23,40 42,23 55,28 37,45 Z" style="fill:#71a5c7;fill-opacity:1;fill-rule:nonzero;stroke:#2c5571;stroke-width:2;stroke-linejoin:round;stroke-miterlimit:4;stroke-dasharray:none" />
+    <path ns2:nodetypes="ccccc" ns1:connector-curvature="0" id="path69040" d="M 23,40 23,26 42,10 42,23 Z" style="fill:url(#linearGradient69042);fill-opacity:1;fill-rule:nonzero;stroke:#2c5571;stroke-width:2;stroke-linejoin:round;stroke-miterlimit:4;stroke-dasharray:none" />
+    <path ns2:nodetypes="ccccc" ns1:connector-curvature="0" id="path69044" d="m 25,36 0,-9 15,-13 0,8 z" style="fill:none;stroke:#4588b9;stroke-width:2;stroke-linejoin:miter;stroke-miterlimit:4;stroke-dasharray:none" />
+  </g>
+  <g ns1:groupmode="layer" id="layer2" ns1:label="temporal" style="display:none;opacity:0.58800001" ns2:insensitive="true">
+    <path ns1:connector-curvature="0" id="path68967" d="M 9,35 9,49" style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" ns2:nodetypes="cc" />
+    <path ns1:connector-curvature="0" id="path68971" d="M 9,35 37,45" style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" />
+    <path ns2:nodetypes="cc" style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" d="m 55,28 0,13" id="path68973" ns1:connector-curvature="0" />
+    <path style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" d="M 37,45 55,28" id="path68977" ns1:connector-curvature="0" ns2:nodetypes="cc" />
+    <path ns2:nodetypes="cc" ns1:connector-curvature="0" id="path68983" d="M 23,40 23,26" style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" />
+    <path ns2:nodetypes="cc" ns1:connector-curvature="0" id="path68985" d="m 29,5 13,5" style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" />
+    <path style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" d="M 23,26 42,10" id="path68989" ns1:connector-curvature="0" ns2:nodetypes="cc" />
+    <path style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" d="M 19,13 29,5" id="path68993" ns1:connector-curvature="0" ns2:nodetypes="cc" />
+    <path style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" d="m 55,15 -9,8" id="path68997" ns1:connector-curvature="0" ns2:nodetypes="cc" />
+    <path ns2:nodetypes="cc" ns1:connector-curvature="0" id="path69030" d="M 42,23 42,10" style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" />
+    <path style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" d="m 42,23 14,5" id="path69034" ns1:connector-curvature="0" ns2:nodetypes="cc" />
+    <path ns2:nodetypes="cc" ns1:connector-curvature="0" id="path69036" d="M 23,40 42,23" style="fill:#3a8dc9;fill-rule:evenodd;stroke:#3a8dc9;stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" />
+  </g>
+</svg>

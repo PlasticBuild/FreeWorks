@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""asmtop-1127 (Menus): Unload Hidden Components, on the top assembly row (SolidWorks 2024, read 11-19).
 
+The hidden components' part (or subassembly) documents are closed, so they leave memory, as SolidWorks
+unloads hidden components. The component keeps its place, its link to the file and its mates:
+- its mates are suppressed while it is unloaded, so a solve never meets a component with no shape;
+- the tree shows it faded with the tip "Unloaded" (asmlight.marks_of);
+- showing it again by any route (Show, Show with Dependents, Hide/Show Components ...) loads its file
+  again, puts its mates back and solves.
+A document stays open when something else still needs it: a shown instance of the same part, another
+open document that uses it, its own open window, or unsaved changes in it.
 
-
-
-
-
-
-
-
-
-
-
-
+Kept on the component (hidden properties): FwUnloaded, FwUnloadedFile (the file it loads again) and
+FwUnloadedMates (the mates suppressed with it). Unloading is a memory step, as in SolidWorks: it is not
+an undo step."""
 
 _FW_SEEN = set()
 
@@ -54,7 +54,7 @@ def is_unloaded(comp):
         return False
     if on and _part_doc(comp) is not None:
         # loaded after all (an assembly saved with it unloaded and opened again: FreeCAD loads every file
-
+        # it links, as SolidWorks loads hidden components on open): its mates come back a moment later
         key = (comp.Document.Name, comp.Name)
         if key not in _pending:
             _pending.add(key)
@@ -329,7 +329,7 @@ _ICONS = {}
 
 
 def unloaded_icon(base):
-    ""
+    """The component icon faded, as SolidWorks draws an unloaded component."""
     from PySide import QtCore, QtGui
     if not isinstance(base, QtGui.QIcon) or base.isNull():
         return base

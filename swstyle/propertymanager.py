@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks PropertyManager look for FreeCAD's task panel.
 
+The left pane shows FreeCAD's "Tasks" dock while a command runs. style(dock)
+dresses it like the SolidWorks PropertyManager:
 
+- a title row with the feature icon and the SolidWorks name (Fillet,
+  Boss-Extrude, Shell...) and the help button on the right,
+- the green check and red cross under the title, in place of FreeCAD's
+  OK/Cancel row (the native buttons stay alive, only hidden, and do the work),
+- flat group boxes with a thin frame, a plain title and the fold arrow,
+- white list boxes; the one taking picks turns light blue, as in SolidWorks.
 
-
-
-
-
-
-
-
-
-
-
-
+style() is idempotent; call it whenever the page is shown. unstyle() puts
+everything back.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -75,7 +75,7 @@ def _token(name):
 Qt = QtCore.Qt
 HEADER = "SWStyle_PMHeader"
 
-
+# Feature in edit -> (SolidWorks PropertyManager title, icon family)
 TITLES = {
     "PartDesign::Pad": ("Boss-Extrude", "FEATURES_EXTRUDE_BOSS"),
     "PartDesign::Pocket": ("Cut-Extrude", "FEATURES_EXTRUDE_CUT"),
@@ -105,7 +105,7 @@ TITLES = {
     "Sketcher::SketchObject": ("Sketch", "SKETCH_SKETCH"),
 }
 
-
+# Colours measured on SolidWorks 2024 PropertyManagers (reference/ in features/02):
 # panel #f7f7f7, group separators #d5d5d5, fields white with a #a9a9a9 frame,
 # bold group titles with the fold arrow on the right, no frames around groups.
 _RULES = """
@@ -286,7 +286,7 @@ def _images():
         "CHECK": (13, 13, "#ffffff", [(3, 6.5), (5.5, 9), (10, 3.5)], False),
         "UP": (7, 4, _token("field_text"), [(0, 4), (3.5, 0), (7, 4)], True),
         "DOWN": (7, 4, _token("field_text"), [(0, 0), (3.5, 4), (7, 0)], True),
-
+        # combo boxes: SolidWorks 2026 draws a thin chevron, not a solid triangle (look audit F2)
         # drawn on the field's own colour: Dark keeps white fields, where the theme's light arrow vanished
         "CHEVRON": (8, 5, _field_arrow(), [(0.8, 0.9), (4, 4.1), (7.2, 0.9)], False),
     }
@@ -346,7 +346,7 @@ def _strip_colours(text):
 
 
 def error_css():
-    ""
+    """Style sheet for a page's own error line: SolidWorks' red, lifted on the dark look (pkg98)."""
     try:
         if theme is not None and theme.dark():
             return "color: #ff8a8a;"
@@ -389,14 +389,14 @@ def _light_palette(base):
     pal.setColor(QtGui.QPalette.Disabled, QtGui.QPalette.Base, QtGui.QColor("#f0f0f0"))
     return pal
 
-OK_GREEN = "#74a257"
+OK_GREEN = "#74a257"   # the SolidWorks PropertyManager check mark
 
 _saved = {}   # id(view) -> (stylesheet, palette) before style()
 _header_icons = {}  # id(label) -> (label, icon) hidden from group titles
 
 
 def _drawn(family):
-    ""
+    """Header icons drawn here for when the SolidWorks icon copy is missing."""
     from . import hidpi as _hidpi   # hidpi-1119: drawn at the screen's scale
     pixmap = _hidpi.canvas(32, 32)
     pixmap.fill(Qt.transparent)
@@ -417,7 +417,7 @@ def _drawn(family):
         painter.drawLine(QtCore.QPointF(4, 4), QtCore.QPointF(12, 12))
         painter.drawLine(QtCore.QPointF(12, 4), QtCore.QPointF(4, 12))
     elif family == "PM_HELP":
-
+        # SolidWorks 2026: a grey outline circle with a grey "?" (look audit F1)
         pen(_token("arrow"), 1.2)
         painter.drawEllipse(QtCore.QRectF(1.5, 1.5, 13, 13))
         font = painter.font()
@@ -482,8 +482,84 @@ def _forget(wrapper):
         _fw_log("propertymanager.py:424", _fw_err)
 
 
+# --- FreeCAD 26.3: the task pane is a stack of pages, one per document --------------------------------
+# In 26.3 Gui::TaskView::TaskView is a QStackedWidget (1.1.4: a plain QWidget). Each document has its own
+# page (TaskPanel) with its own OK/Cancel, and the page of the active document is shown. A search of the
+# whole TaskView can find another document's hidden panel, and view.layout() is a QStackedLayout, so
+# inserting the header there made it a page of its own that is never shown. With the switch on, the
+# header goes at the top of the page on show (and follows when the page changes), and every search of
+# the task pane looks only in that page. Off by default until the 26.3 PC check passes.
+PAGE_SCOPE = "TaskViewPageScope"
+
+
+def page_scope_on():
+    """User parameter:BaseApp/Preferences/Mod/FreeWorks TaskViewPageScope (default on: it only acts on 26.3's
+    stacked task pane, where the old way hides the feature's own page; PC 12-05 A_26_3_switch_off)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PAGE_SCOPE, True)
+    except Exception:
+        return False
+
+
+def _stacked_view(widget):
+    """True for FreeCAD 26.3's task pane (a stack of per-document pages)."""
+    try:
+        return isinstance(widget, QtWidgets.QStackedWidget) and _class(widget) == "Gui::TaskView::TaskView"
+    except RuntimeError:
+        return False
+
+
+def _scope(widget):
+    """The widget to search for the task pane's content: the page on show on 26.3 (switch on), else widget."""
+    if widget is not None and _stacked_view(widget) and page_scope_on():
+        try:
+            page = widget.currentWidget()
+        except RuntimeError:
+            page = None
+        if page is not None:
+            return page
+    return widget
+
+
+def _place_header(view, header):
+    """26.3 (switch on): the header at the top of the page on show. False where this does not apply."""
+    if not (_stacked_view(view) and page_scope_on()):
+        return False
+    try:
+        if view.indexOf(header) >= 0:
+            # the old insert (view.layout() is the stack's own layout) made the header a page of the stack:
+            # take it out again, so FreeCAD's page numbers match its documents again (PC 12-05: Pad page hidden)
+            view.removeWidget(header)
+        page = view.currentWidget()
+        if page is None or isinstance(page, Header):
+            return True
+        lay = page.layout()
+        if lay is None:
+            return True
+        if header.parentWidget() is not page or lay.indexOf(header) < 0:
+            lay.insertWidget(0, header)
+            header.show()
+        if not view.property("swHeaderFollowsPage"):
+            view.setProperty("swHeaderFollowsPage", True)
+            view.currentChanged.connect(lambda _index, v=view: _follow_page(v))
+    except RuntimeError as _fw_err:
+        _fw_log("propertymanager.py:place header", _fw_err)
+    return True
+
+
+def _follow_page(view):
+    """The shown page changed (another document's window came to the front): the header moves with it."""
+    try:
+        header = _header(view)
+        if header is not None and _place_header(view, header):
+            header.sync()
+    except Exception as _fw_err:
+        _fw_log("propertymanager.py:follow page", _fw_err)
+
+
 def _children(parent, kind=QtWidgets.QWidget):
     """parent.findChildren(kind) with every stale wrapper dropped and looked up again."""
+    parent = _scope(parent)
     found = []
     for _attempt in range(2):
         try:
@@ -543,11 +619,11 @@ def _boxes(view):
 
 
 def _tab_order(view):
-    ""
-
+    """Tab walks the page top to bottom, left to right (SolidWorks): the header's buttons stay out
+    of the chain, fields and lists are in it in the order they are seen."""
     chain = []
     home = view.window()
-    for w in view.findChildren(QtWidgets.QWidget):
+    for w in _scope(view).findChildren(QtWidgets.QWidget):
         if not w.isVisible() or not (w.focusPolicy() & QtCore.Qt.TabFocus):
             continue
         if w.window() is not home:
@@ -576,9 +652,9 @@ def _tab_order(view):
 
 
 class _TabCycle(QtCore.QObject):
-    ""
-
-
+    """Tab from the page's last control goes back to its first (and Shift+Tab from the first to
+    the last): SolidWorks' PropertyManager is its own tab cycle, the keyboard never leaves it for
+    the FeatureManager, the ribbon or the status bar (pkg106 real-use pass)."""
 
     def __init__(self, view):
         super().__init__(view)
@@ -586,7 +662,7 @@ class _TabCycle(QtCore.QObject):
 
     @classmethod
     def on(cls, view, widgets):
-        cycle = view.findChild(cls)
+        cycle = _scope(view).findChild(cls)
         if cycle is None:
             cycle = cls(view)
         for w in cycle.widgets:
@@ -611,7 +687,7 @@ class _TabCycle(QtCore.QObject):
         # pkg454: a click on the page's empty part gives the focus to its scroll area, not the view: Tab
         # from there went past the page too (to the status bar's buttons)
         cycle.areas = []
-        for area in view.findChildren(QtWidgets.QAbstractScrollArea):
+        for area in _scope(view).findChildren(QtWidgets.QAbstractScrollArea):
             if isinstance(area, (QtWidgets.QAbstractItemView, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)):
                 continue
             area.installEventFilter(cycle)      # installing again moves it first, no second copy
@@ -675,10 +751,10 @@ OPEN_FOCUS = "swOpenFocus"
 
 
 def _open_focus(view, control, title):
-    ""
-
-
-
+    """A page that opens puts the keyboard in its first value field with the text selected, so
+    a typed number replaces it (SolidWorks: Boss-Extrude D1, Fillet radius, Plane offset), unless
+    the page waits for a pick (a needed, empty selection box: the keyboard stays with the 3D
+    view) or the page has put the focus somewhere itself (pkg106 real-use pass)."""
     if control is None:
         view.setProperty(OPEN_FOCUS, None)
         return
@@ -688,7 +764,7 @@ def _open_focus(view, control, title):
     view.setProperty(OPEN_FOCUS, key)
     if _keeps_keys(view):
         return                              # a picked drawing item's page: the keyboard stays on the sheet
-    for box in view.findChildren(QtWidgets.QListWidget):
+    for box in _scope(view).findChildren(QtWidgets.QListWidget):
         try:
             # a43: an empty pink box (Edge Flange's edges, Hem, End Cap, Gusset with nothing picked first) also
             # waits for a pick, so the view keeps the keys (a typed "f" was going into Edge Flange's Angle field)
@@ -710,7 +786,7 @@ def _open_focus(view, control, title):
                     and not isinstance(focus, QtWidgets.QAbstractScrollArea) and focus.focusPolicy() & QtCore.Qt.TabFocus:
                 return                      # the page chose its own focus (FreeCAD's Pad: D1)
             fields = []
-            for w in view.findChildren(QtWidgets.QWidget):
+            for w in _scope(view).findChildren(QtWidgets.QWidget):
                 if not isinstance(w, (QtWidgets.QAbstractSpinBox, QtWidgets.QLineEdit)):
                     continue
                 if isinstance(w, QtWidgets.QLineEdit) and isinstance(w.parentWidget(), QtWidgets.QAbstractSpinBox):
@@ -734,18 +810,18 @@ def _open_focus(view, control, title):
 
 
 def _keeps_keys(view):
-    ""
-
+    """True when the page, or a widget on it, has swKeepKeys set: its open leaves the focus where it is (as
+    SolidWorks, a picked drawing view's or dimension's page keeps the arrows, Delete and undo on the sheet)."""
     try:
-        return any(bool(w.property("swKeepKeys")) for w in [view] + view.findChildren(QtWidgets.QWidget))
+        return any(bool(w.property("swKeepKeys")) for w in [view] + _scope(view).findChildren(QtWidgets.QWidget))
     except RuntimeError:
         return False
 
 
 def _focus_view():
-    ""
-
-
+    """A page with nothing to type in leaves the keyboard with the 3D view, as in SolidWorks, so
+    Enter is OK and Esc is Cancel (pkg110: Surface-Knit opened while the Start page's scroll
+    area held the keyboard, and Enter did nothing). Focus already on the page is kept."""
     try:
         from .pmtakeover import view_widget
         viewport = view_widget()
@@ -786,7 +862,7 @@ def _editing_existing(obj):
 
 
 def _title(view):
-    ""
+    """(title, icon) for what the panel is editing, SolidWorks names first."""
     obj = None
     try:
         gdoc = Gui.ActiveDocument
@@ -802,7 +878,9 @@ def _title(view):
             title = box_title.replace(" parameters", "").replace(" Parameters", "")
         elif obj.TypeId != "Sketcher::SketchObject" and _editing_existing(obj):
             title = obj.Label        # pkg444: Edit Feature titles the page "Boss-Extrude1", a new one "Boss-Extrude"
-        icon = icons.family(family)
+        icon = icons.object_icon(obj) if icons.native_style() else None
+        if icon is None:
+            icon = icons.family(family)
         return title, icon if not icon.isNull() else _command_icon(title)
     # Addon panels name themselves (sketchstart's "Edit Sketch", the Rib).
     for widget in _children(view):
@@ -881,8 +959,8 @@ _CMD_ALIAS = {"Hole Specification": "PartDesign_Hole", "Pattern": "PartDesign_Mu
 
 
 def _command_icon(title):
-    ""
-
+    """SolidWorks shows the feature's icon left of the page title: the icon of the command whose
+    menu text is the title (pkg124 look pass)."""
     if _CMD_ICONS and title and title not in _CMD_NAMES and title not in _CMD_MISSED:
         # commands registered after the first page (Silhouette Entities, Mirror Entities...): look again once
         _CMD_MISSED.add(title)
@@ -926,7 +1004,7 @@ def _command_icon(title):
     return icon
 
 
-
+# SolidWorks wording for FreeCAD's panels: TypeId -> {FreeCAD text: SolidWorks
 # text}. Labels, check boxes, group titles and list entries are renamed; the
 # lists keep their order, so FreeCAD (which reads the position) is unaffected.
 _EXTRUDE = {
@@ -1015,7 +1093,8 @@ _VARIANTS = {}
 
 def native_variants(text):
     """{text} plus its translations under FreeCAD's PartDesign contexts (cached)."""
-    got = _VARIANTS.get(text)
+    key = (Gui.getLocale(), text)
+    got = _VARIANTS.get(key)
     if got is None:
         got = {text}
         try:
@@ -1026,7 +1105,7 @@ def native_variants(text):
                     got.add(shown)
         except Exception as _fw_err:
             _fw_log("propertymanager.py:native_variants", _fw_err)
-        _VARIANTS[text] = got
+        _VARIANTS[key] = got
     return got
 
 
@@ -1034,24 +1113,31 @@ _LOCALIZED = {}
 
 
 def localized(words):
+    # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
     ""
-    got = _LOCALIZED.get(id(words))
+    from .i18n import language, tr
+    locale = language()
+    key = (Gui.getLocale(), id(words))
+    got = _LOCALIZED.get(key)
     if got is None:
-        got = dict(words)
+        got = {}
         for english, sw in words.items():
+            translated = tr(sw)
+            if locale not in ("en", "C") and translated == sw:
+                continue  # Keep FreeCAD's translated native field if our replacement is English.
             for shown in native_variants(english):
-                got.setdefault(shown, sw)
-        _LOCALIZED[id(words)] = got
+                got.setdefault(shown, translated)
+        _LOCALIZED[key] = got
     return got
 
 
-
+# SolidWorks shows the Keep Visible pushpin only on pages that are used again and again
 # (reference geometry, mates, dimensions, measure); a feature page has none (2024 shots:
 # Boss-Extrude, Cut-Extrude, Fillet, Shell, Hole Wizard, Rectangle).
 KEEP_VISIBLE = {"Plane", "Axis", "Point", "Coordinate System", "Mate", "Smart Dimension",
                 "Measure", "Note", "Balloon", "Appearances", "Appearance", "Section View",
-                "Structural Member"}
-
+                "Structural Member"}      # SW 2024 read part 8: Structural Member has OK / Cancel / pushpin
+# The command the pin starts again after OK, for FreeWorks' own pages (a FreeCAD feature page
 # restarts its PartDesign command, see _editing_command). Mate has its own pushpin (asmpm) and
 # Smart Dimension stays on by itself.
 KEEP_VISIBLE_COMMANDS = {"Plane": "SWStyle_RefPlane", "Axis": "SWStyle_RefAxis", "Point": "SWStyle_RefPoint",
@@ -1060,13 +1146,13 @@ KEEP_VISIBLE_COMMANDS = {"Plane": "SWStyle_RefPlane", "Axis": "SWStyle_RefAxis",
                          "Measure": "SWStyle_Measure", "Note": "FreeWorks_DrawNote", "Balloon": "FreeWorks_DrawBalloon",
                          "Structural Member": "SWStyle_WEStructuralMember"}
 
-
+# SolidWorks' selection box colours (Options > Colors, Selected Item 1-6): the strip at the
 # left of each box, in the order the boxes come on the page.
-
+# pkg437: installed SW 2024 measured (SOLIDWORKS read: full round face set colours): #53A9FF, #8000FF, #FF80C0
 STRIPS = ("#53a9ff", "#ff80c0", "#8000ff", "#5fbf5f", "#3fbfbf", "#e04fd0")
 STRIP = "swstrip"
 
-
+# Group boxes fold as the user left them, per page (SolidWorks keeps the fold per PropertyManager,
 # also between sessions: pkg101 keeps it in the user parameters).
 FOLDS = {}
 _FOLD_SEEN = {}
@@ -1078,7 +1164,7 @@ def _fold_key_name(key):
 
 
 def _load_folds():
-    ""
+    """The folds the user left in earlier sessions (before pmlayout seeds SolidWorks' defaults)."""
     try:
         grp = App.ParamGet(FOLD_PARAMS)
         for name in grp.GetBools():
@@ -1118,10 +1204,10 @@ FOLD_SETTLE_S = 5.0     # longest a code fold may take to finish (slow PC, page 
 
 
 def settle_fold(group):
-    ""
-
-
-
+    """A fold made by code (SolidWorks' default, the page memory) animates for a moment: QSint keeps the
+    content showing until the fold ends, and a sync in that moment read it as the user opening the group,
+    so the open state was remembered and saved for every later session (features-464; the first Linear
+    Pattern of a session opened with Bodies / Instances to Skip / Instances to Vary unfolded, 3 runs in 4)."""
     try:
         import time
         group.setProperty("swfold_settle", time.time() + FOLD_SETTLE_S)
@@ -1176,7 +1262,7 @@ class _FoldWatch(QtCore.QObject):
 def _fold_memory(view, page):
     """Each sync: a group folded or opened by the user is remembered for the page; a page that
     opens gets its groups folded as they were left."""
-    for group in view.findChildren(QtWidgets.QWidget):
+    for group in _scope(view).findChildren(QtWidgets.QWidget):
         if not group.inherits("QSint::ActionGroup") or group.isHidden():
             continue
         title = _group_title(group)
@@ -1214,13 +1300,13 @@ TIGHT = "swTight"
 
 
 def _tight_groups(view):
-    ""
-
-
-
-    for panel in view.findChildren(QtWidgets.QWidget):
-
-
+    """SolidWorks' group boxes are compact: about 6 px from the header to the first row and from the
+    last row to the next header (2024 shots of Mirror, Linear Pattern, Plane). Qt's own layout margins
+    (9-11 px) on the group's frame and on the page inside it doubled that; they are trimmed once per
+    layout, sides kept."""
+    for panel in _scope(view).findChildren(QtWidgets.QWidget):
+        # read 16 (1440x900): SolidWorks' groups sit header under header; FreeCAD's 8 px between the
+        # task boxes made Fillet and Circular Pattern scroll where SolidWorks fits
         if panel.inherits("QSint::ActionPanel") and panel.layout() is not None and panel.layout().spacing() > 2:
             panel.layout().setSpacing(2)
             m = panel.layout().contentsMargins()
@@ -1228,12 +1314,12 @@ def _tight_groups(view):
         if panel.inherits("QSint::ActionPanel") and isinstance(panel.layout(), QtWidgets.QBoxLayout):
             # look audit 1920x1080: on a tall pane Qt shared the spare height between the groups
             # (Shell's Parameters 329 px for 205, Mirror Face/Plane 148 around one box), as every item
-
+            # had stretch 0; SolidWorks packs the groups at the top: only the closing spacer stretches
             lay = panel.layout()
             last = lay.count() - 1
             if last >= 0 and lay.itemAt(last).spacerItem() is not None and lay.stretch(last) == 0:
                 lay.setStretch(last, 1)
-    for group in view.findChildren(QtWidgets.QWidget):
+    for group in _scope(view).findChildren(QtWidgets.QWidget):
         if not group.inherits("QSint::ActionGroup"):
             continue
         frames = [c for c in group.children() if isinstance(c, QtWidgets.QFrame) and not c.inherits("QSint::TaskHeader")]
@@ -1257,26 +1343,26 @@ NARROW = "swNarrow"
 
 
 def _narrow_rows(view):
-    ""
-
-
-
+    """SolidWorks keeps one pane width and puts a field under its caption; long captions wrap. Pages with a
+    form of "long caption | field" rows or a long one-line note asked for a wider pane (look audit AO2: 3D
+    Texture 371 px, FloXpress 371, Advanced Hole 354, Tooling Split 328, Flex 320, Freeform 320). A form
+    lays a long row out as caption over field, and a note longer than the pane wraps. Once per widget."""
     try:
         limit = 250
-        for form in view.findChildren(QtWidgets.QFormLayout):
+        for form in _scope(view).findChildren(QtWidgets.QFormLayout):
             # every sync: a page may fill its form after the first one
             if form.rowWrapPolicy() == QtWidgets.QFormLayout.DontWrapRows:
                 form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
             if form.rowWrapPolicy() != QtWidgets.QFormLayout.WrapAllRows and form.minimumSize().width() > limit:
-                form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapAllRows)
-        for label in view.findChildren(QtWidgets.QLabel):
+                form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapAllRows)         # caption over field, as SolidWorks
+        for label in _scope(view).findChildren(QtWidgets.QLabel):
             if label.property(NARROW) or label.wordWrap():          # a page of a stack counts while hidden
                 continue
             text = label.text() or ""
             if " " in text.strip() and label.sizeHint().width() > limit and not _inside_header(label):
                 label.setProperty(NARROW, True)
                 label.setWordWrap(True)
-        for button in view.findChildren(QtWidgets.QAbstractButton):
+        for button in _scope(view).findChildren(QtWidgets.QAbstractButton):
             # look audit 1920x1080: the stock Hole page cut "Include in depth" to "Include in de..." (a check
             # box in a 106 px column, 112 needed); a check box or option a few pixels short gets its width
             if not isinstance(button, (QtWidgets.QCheckBox, QtWidgets.QRadioButton)) or not button.isVisible():
@@ -1292,10 +1378,10 @@ NO_BOX_HEADER = "swstyle_no_box_header"
 
 
 def _no_box_header(view):
-    ""
-
-
-    for group in view.findChildren(QtWidgets.QWidget):
+    """A page built as one form of its own group boxes (drawings._Panel: Message, Reference Configuration,
+    Orientation...) sets NO_BOX_HEADER on that form: FreeCAD's task box around it loses its header row,
+    so the page's first own group (Message) is the PropertyManager's first box, as in SolidWorks."""
+    for group in _scope(view).findChildren(QtWidgets.QWidget):
         if not group.inherits("QSint::ActionGroup"):
             continue
         flagged = any(w.property(NO_BOX_HEADER) for w in group.findChildren(QtWidgets.QWidget))
@@ -1355,8 +1441,8 @@ def _selection_box(b):
 
 
 class BoxGrip(QtWidgets.QWidget):
-    ""
-
+    """The small dot under a selection list (SolidWorks 2024: Fillet's Items To Fillet, Shell's faces, study shots/47b
+    and 52): drag it down or up to make the box taller or shorter; a double-click puts the box back."""
 
     SIZE = (14, 7)
 
@@ -1430,12 +1516,12 @@ class BoxGrip(QtWidgets.QWidget):
 
 
 def _strips(view, title=None):
-    ""
-
-
-    boxes = [b for b in view.findChildren(QtWidgets.QWidget) if b.isVisible() and _selection_box(b)]
+    """A colour strip at the left of every selection box, first box blue, second pink, third violet (SolidWorks'
+    Selected Item colours). SolidWorks 2024 on Ati's PC draws it on every page: Boss-Extrude's direction box
+    (study shots/10), Shell's two face boxes blue then pink (shots/52), Fillet (shots/47b)."""
+    boxes = [b for b in _scope(view).findChildren(QtWidgets.QWidget) if b.isVisible() and _selection_box(b)]
     keep = set(id(b) for b in boxes)
-    for box in [b for b in view.findChildren(QtWidgets.QWidget) if b.property(STRIP) and id(b) not in keep]:
+    for box in [b for b in _scope(view).findChildren(QtWidgets.QWidget) if b.property(STRIP) and id(b) not in keep]:
         box.setProperty(STRIP, "")
         if box.property(_OWN_SHEET) is not None:
             _own_strip(box, "")
@@ -1483,12 +1569,12 @@ def _editing_type():
 
 
 def _reword(view):
-    ""
+    """Put SolidWorks words on the panel of the feature being edited."""
     words = WORDS.get(_editing_type())
     if not words:
         return
     words = localized(words)
-    header = view.findChild(QtWidgets.QWidget, HEADER)
+    header = _scope(view).findChild(QtWidgets.QWidget, HEADER)
     inside = set(id(w) for w in _children(header)) if header is not None else set()     # pkg97: one walk, not a parent walk per widget
     for widget in _children(view):
         if widget.objectName() == HEADER or id(widget) in inside:
@@ -1553,7 +1639,7 @@ def _unword(view):
 
 
 def _strip_group_icons(view):
-    ""
+    """SolidWorks group titles are text only."""
     for box in _boxes(view):
         for label in _children(box, QtWidgets.QToolButton):
             if label.property("class") != "header" or label.icon().isNull():
@@ -1596,7 +1682,7 @@ class Header(QtWidgets.QWidget):
         self.help = self._tool("PM_HELP", "Help")
         self.help_native = None
         self.help.clicked.connect(self.show_help)
-
+        # SolidWorks Keep Visible: after OK the same feature starts again.
         self.pin = self._tool("PIN_NORMAL", "Keep Visible")
         self.pin.setCheckable(True)
         self.pin.toggled.connect(self._pin_icon)
@@ -1619,19 +1705,19 @@ class Header(QtWidgets.QWidget):
                                    " padding: 3px; }")
         self.comment.hide()
         outer.addWidget(self.comment)
-
+        # SolidWorks' Detailed Preview: the eye after the check and cross
         from . import detailedpreview
         self.eye, self.detail = detailedpreview.make_button(self)
         self.eye.hide()
         self.row.insertWidget(0, self.eye)
-
+        # SolidWorks' Undo / Redo on the FilletXpert and DraftXpert pages (pmundo, pkg96)
         self.undo = self._tool("STANDARD_UNDO", "Undo")
         self.redo = self._tool("STANDARD_REDO", "Redo")
         self.undo.hide()
         self.redo.hide()
         self.row.insertWidget(1, self.undo)
         self.row.insertWidget(2, self.redo)
-
+        # SolidWorks puts the Keep Visible pushpin after the check and cross (2024 Plane shot)
         self.row.insertWidget(3, self.pin)
         from . import pmundo
         pmundo.register_buttons(self.undo, self.redo)
@@ -1653,6 +1739,14 @@ class Header(QtWidgets.QWidget):
             if _class(panel) == "Gui::TaskView::TaskPanel":
                 panel.installEventFilter(self)
                 self._watched.append(panel)
+        if _stacked_view(view) and page_scope_on():
+            # 26.3: the pages are the TaskPanels (the search above sees inside the page on show only);
+            # a page made later (another document) is a child added to the view, seen by the filter below
+            for i in range(view.count()):
+                page = view.widget(i)
+                if page is not None and page not in self._watched:
+                    page.installEventFilter(self)
+                    self._watched.append(page)
         view.installEventFilter(self)
 
     def eventFilter(self, obj, event):
@@ -1681,47 +1775,45 @@ class Header(QtWidgets.QWidget):
     def _tool(self, family, tip, tint=None):
         button = QtWidgets.QToolButton(self)
         button.setAutoRaise(True)
-        button.setIconSize(QtCore.QSize(20, 20))
+        button.setIconSize(QtCore.QSize(20, 20))      # SolidWorks' OK / Cancel / ? are about twice the text height (pkg127)
         button.setToolTip(tip)
+        button.setProperty("fw_icon_family", family)
+        button.setProperty("fw_icon_tint", tint)
+        self._set_tool_icon(button, family, tint)
+        return button
+
+    def _set_tool_icon(self, button, family, tint):
         icon = icons.family(family)
         if tint and not icon.isNull():
             icon = _tinted(icon, tint)
         if icon.isNull():
             icon = _drawn(family)
-            button.setProperty("fw_drawn", family)      # drawn in the theme's colours: redrawn on a theme change
         if icon.isNull():
-            button.setText(tip)
+            button.setText(button.toolTip())
         else:
             button.setIcon(icon)
-        return button
+            button.setText("")
 
     def _retheme(self):
-        """The header's drawn pictures (the "?" and the eye) follow a theme switch: drawn once in Light, the grey
-        "?" stayed nearly invisible on Dark."""
-        try:
-            now = theme.current_theme() if theme is not None else None
-        except Exception:
-            now = None
-        if now == getattr(self, "_drawn_theme", now):
-            self._drawn_theme = now
+        """Refresh the header's pictures when the style or icon pack changes."""
+        now = icons.generation()
+        if now == getattr(self, "_icon_generation", -1):
             return
-        self._drawn_theme = now
+        self._icon_generation = now
         for b in self.findChildren(QtWidgets.QToolButton):
-            family = b.property("fw_drawn")
+            family = b.property("fw_icon_family")
             if family:
-                icon = _drawn(family)
-                if not icon.isNull():
-                    b.setIcon(icon)
+                self._set_tool_icon(b, family, b.property("fw_icon_tint"))
 
     ERROR_CSS = ("color: #c00000;", "color: #ff8a8a;")
 
     def _error_lines(self):
-        ""
-
-
+        """Every page's red error line in the colour of the look: many pages set SolidWorks' dark red (#c00000)
+        themselves, which reads as nearly black on Dark (Sketched Bend, Jog, Edge Flange, Rib...). A line keeps
+        its warning mark for the message box code."""
         try:
             want = error_css()
-            for label in self.view.findChildren(QtWidgets.QLabel):
+            for label in _scope(self.view).findChildren(QtWidgets.QLabel):
                 css = label.styleSheet().strip()
                 if css in self.ERROR_CSS and css != want:
                     label.setProperty("swstyle_warning", True)
@@ -1799,11 +1891,14 @@ class Header(QtWidgets.QWidget):
         # each dressing in its own try: one failure (a stale wrapper, a panel we do not know)
         # must not leave the rest of the panel native
         def _boxes(view):
-
+            # pkg80: SW colour strips on selection boxes and the group fold memory (feature PMs only)
             if control is not None:
                 _strips(view, title)
                 _tight_groups(view)
                 _fold_memory(view, title)
+        # deadfix050f: drop dead layout-item wrappers once before dressing; the page's new widgets may sit
+        # at their addresses, and layout()/buttons()/itemAt() would hand the dead wrapper back
+        pmfields.purge_layout_items()
         for name, dress in (("group icons", _strip_group_icons), ("wording", _reword),
                             ("boxes", _boxes),
                             ("selection boxes", selectionbox.install), ("fields", pmfields.install),
@@ -1819,9 +1914,9 @@ class Header(QtWidgets.QWidget):
                 try:
                     dress(self.view)
                 except (AttributeError, TypeError) as stale:
-                    if "LayoutItem" not in str(stale) and "WidgetItem" not in str(stale):
+                    if not any(w in str(stale) for w in ("LayoutItem", "WidgetItem", "SpacerItem")):
                         raise
-                    pmfields.purge_stale(self.view)     # a stale wrapper came up mid-way: once more (each is idempotent)
+                    pmfields.purge_stale(self.view, deep=True)     # a stale wrapper came up mid-way: once more (each is idempotent)
                     dress(self.view)
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: PropertyManager %s not dressed: %r\n" % (name, error))
@@ -1849,9 +1944,15 @@ class Header(QtWidgets.QWidget):
             _fw_log("propertymanager.py:1342", _fw_err)
         self.update()
 
+    def refresh_icons(self):
+        self._retheme()
+        if self.isVisible():
+            _, icon = _title(self.view)
+            self.icon.setPixmap(icon.pixmap(20, 20) if icon is not None else QtGui.QPixmap())
+
     def show_help(self):
         """The feature's help: its entry in the User Guide (FreeCAD's own Help button opened the online wiki)."""
-
+        # FreeWorks' own help page for the open PropertyManager (pkg93), as SolidWorks' "?"
         kind = _editing_type()
         native = "Sketcher_Workbench" if kind == "Sketcher::SketchObject" else _feature_command(kind)
         try:
@@ -1892,8 +1993,8 @@ class Header(QtWidgets.QWidget):
         page, self.page = self.page, None
         ok_seen, self.ok_seen = self.ok_seen, False
         if feature is None:
-
-
+            # one of FreeWorks' own pages: after OK with the pin in, the same page again;
+            # Cancel or Escape lets the pin out, as SolidWorks
             if page is not None and ok_seen and self.pin.isChecked():
                 QtCore.QTimer.singleShot(200, lambda: _restart(KEEP_VISIBLE_COMMANDS[page]))
             elif not ok_seen:
@@ -2031,6 +2132,13 @@ def _header(view):
     for child in view.children():
         if isinstance(child, Header):
             return child
+    if _stacked_view(view):
+        # 26.3: the header sits in one of the pages (the one that was on show when it was placed)
+        for i in range(view.count()):
+            page = view.widget(i)
+            for child in (page.children() if page is not None else ()):
+                if isinstance(child, Header):
+                    return child
     return None
 
 
@@ -2046,7 +2154,10 @@ def style(dock):
     header = _header(view)
     if header is None:
         header = Header(view)
-        view.layout().insertWidget(0, header)
+        if not _place_header(view, header):
+            view.layout().insertWidget(0, header)
+    else:
+        _place_header(view, header)
     header.sync()
     return True
 

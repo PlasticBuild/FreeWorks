@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Model edges keep their weight on high-DPI screens, as high-DPI Windows apps draw them.
 
-
-
-
-
-
-
-
+FreeCAD draws a shape's edges LineWidth DEVICE pixels wide: 2 px at 100 % scaling, but also 2 px at 150 % and
+200 %, where they look a third or half as thick (rendering pass vd197, 11-27). Here each shape's edge style node
+(the SoDrawStyle its LineWidth feeds) is drawn at LineWidth x the screen's scale factor: 3 px at 150 %, 4 px at
+200 %. Only the scene node changes: the LineWidth property, the file and the document's modified state stay as
+they are (a file saved on a 4K screen opens with the same widths on a 100 % screen). SW read RQ-4K can tune the
+factor later. Mod/<look> ScaleEdgeWidth false turns it off.
+"""
 
 _FW_SEEN = set()
 
@@ -29,6 +29,9 @@ from PySide import QtCore, QtWidgets
 SETTING = "ScaleEdgeWidth"
 _observer = None
 _gui_observer = None
+_generation = 0
+_restore_callback = None
+_screen_connection = None
 
 
 def enabled():
@@ -52,63 +55,62 @@ def factor():
         return 1.0
 
 
-def _styles(vo):
-    """The SoDrawStyle nodes of vo's own scene that draw its edges (lineWidth fed by LineWidth)."""
-    try:
-        from pivy import coin
-        root = vo.RootNode
-    except Exception:
-        return []
-    want = float(vo.LineWidth)
+def _styles(root, want):
+    """Acquire the visible provider's edge style nodes while the search owns its paths."""
+    from pivy import coin
+
     sa = coin.SoSearchAction()
     sa.setType(coin.SoDrawStyle.getClassTypeId())
     sa.setInterest(coin.SoSearchAction.ALL)
     sa.setSearchingAll(True)
     sa.apply(root)
-    out = []
-    for i in range(sa.getPaths().getLength()):
-        node = sa.getPaths().get(i).getTail()
+    paths = sa.getPaths()
+    out, seen = [], set()
+    for i in range(paths.getLength()):
         try:
+            node = paths.get(i).getTail()
+            identity = int(node.this)  # several paths can wrap one Coin node
+            if identity in seen:
+                continue
             width = float(node.lineWidth.getValue())
-        except Exception:
+            if want <= 0 or not any(abs(width - want * f) < 1e-6
+                                    for f in (1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0)):
+                continue
+            node.ref()
+        except Exception as error:
+            _fw_log("edgescale.py:style-reference", error)
             continue
-        # FreeCAD's own value, or one this module already scaled (any factor)
-        if want > 0 and (abs(width - want) < 1e-6 or
-                         any(abs(width - want * f) < 1e-6 for f in (1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0))):
-            out.append(node)
+        seen.add(identity)
+        out.append(node)
     return out
 
 
-_found = {}         # (document, object) -> (scene root, its edge style nodes): searched once, not on every sweep
+_found = {}         # (document, object) -> (provider owner, scene pointer, owned style references)
+_dirty = set()      # shape or display-mode change under an existing scene root
 
 
 def _styles_kept(vo, obj):
-    """_styles(vo), searched once per object and scene root (a search walks the object's whole scene: on a big
-    file each sweep searched every object again, 1.25 s on file open). A node kept here is FreeCAD's own edge
-    style, which FreeCAD keeps for the object's life and writes LineWidth into again."""
+    """Reuse owned references until a provider, scene root or relevant property changes."""
     try:
         root = vo.RootNode
+        identity = int(root.this)
         key = (obj.Document.Name, obj.Name)
     except Exception:
-        return _styles(vo)
+        return ()
     got = _found.get(key)
-    if got is not None and got[0] == root and got[1]:
-        return got[1]
-    nodes = _styles(vo)
-    _drop(key)
-    for node in nodes:
-        try:
-            node.ref()          # 0.4.1 (GitHub #6): held while kept, so a node FreeCAD frees cannot be read after
-        except Exception as _fw_err:
-            _fw_log("edgescale.py:ref", _fw_err)
-    _found[key] = (root, nodes)
+    if got is not None and got[0] is obj and got[1] == identity and got[2] and key not in _dirty:
+        return got[2]
+    nodes = _styles(root, float(vo.LineWidth))
+    _drop(key)  # acquire first: old and new paths can name the same Coin node
+    _found[key] = (obj, identity, nodes)
     return nodes
 
 
 def _drop(key):
     """Forgets one kept entry and lets go of its nodes."""
     got = _found.pop(key, None)
-    for node in (got[1] if got else ()):
+    _dirty.discard(key)
+    for node in (got[2] if got else ()):
         try:
             node.unref()
         except Exception as _fw_err:
@@ -162,22 +164,39 @@ def scale_all(f=None):
     return sum(scale_document(d, f) for d in App.listDocuments().values())
 
 
+def _defer(delay, callback, *args):
+    generation = _generation
+
+    def run():
+        if _observer is not None and generation == _generation:
+            callback(*args)
+
+    QtCore.QTimer.singleShot(delay, run)
+
+
 class _AppObserver:
     def slotFinishRestoreDocument(self, doc):
-        QtCore.QTimer.singleShot(200, lambda n=doc.Name: _later_doc(n))
+        if self is _observer:
+            _defer(200, _later_doc, doc.Name, doc)
 
     def slotActivateDocument(self, doc):
         # once per document and scale factor (a sweep walks every object's scene: switching windows stays quick)
-        if (doc.Name, factor()) not in _swept:
-            QtCore.QTimer.singleShot(0, lambda n=doc.Name: _later_doc(n))
+        if self is _observer and (doc.Name, factor()) not in _swept:
+            _defer(0, _later_doc, doc.Name, doc)
 
     def slotDeletedDocument(self, doc):
-        for key in [k for k in _swept if k[0] == doc.Name]:
-            _swept.discard(key)
-        for key in [k for k in _found if k[0] == doc.Name]:
-            _drop(key)
+        if self is _observer:
+            name = doc.Name
+            _swept.difference_update(key for key in tuple(_swept) if key[0] == name)
+            for key in [key for key in _found if key[0] == name]:
+                _drop(key)
+            _dirty.difference_update(key for key in tuple(_dirty) if key[0] == name)
+            if _pending.get(name) is doc:
+                _pending.pop(name)
 
     def slotDeletedObject(self, obj):
+        if self is not _observer:
+            return
         try:
             _drop((obj.Document.Name, obj.Name))
         except Exception as _fw_err:
@@ -185,10 +204,21 @@ class _AppObserver:
 
     def slotCreatedObject(self, obj):
         # the view object is made after this signal: right after
-        QtCore.QTimer.singleShot(0, lambda d=obj.Document.Name, o=obj.Name: _later_obj(d, o))
+        if self is _observer:
+            document = obj.Document
+            _defer(0, _later_obj, document.Name, document, obj.Name, obj)
+
+    def slotChangedObject(self, obj, prop):
+        if self is not _observer or prop != "Shape":
+            return
+        document = obj.Document
+        key = (document.Name, obj.Name)
+        if key in _found and key not in _dirty:
+            _dirty.add(key)
+            _defer(0, _later_obj, key[0], document, key[1], obj)
 
 
-_pending = []
+_pending = {}  # document name -> expected document for a queued GUI sweep
 _swept = set()
 
 
@@ -197,30 +227,37 @@ class _GuiObserver:
     (its Object not set yet; reading it there crashed FreeCAD 1.1.4), so the active document is swept a moment later."""
 
     def slotChangedObject(self, vp, prop):
-        # FreeCAD puts LineWidth back into the node when it changes (and on a display mode switch)
-        if prop in ("LineWidth", "DisplayMode") and not _pending:
-            _pending.append(True)
-            QtCore.QTimer.singleShot(0, _sweep_active)
+        if self is not _gui_observer or prop not in ("LineWidth", "DisplayMode"):
+            return
+        doc = App.ActiveDocument
+        if doc is None:
+            return
+        name = doc.Name
+        if prop == "DisplayMode":
+            _dirty.update(key for key in _found if key[0] == name)
+        if _pending.get(name) is not doc:
+            _pending[name] = doc
+            _defer(0, _sweep_document, name, doc)
 
 
-def _sweep_active():
-    del _pending[:]
-    doc = App.ActiveDocument
-    if doc is not None and factor() != 1.0:      # at 100 % FreeCAD's own write is already the width wanted
-        scale_document(doc)
+def _sweep_document(name, doc):
+    if _pending.get(name) is doc:
+        _pending.pop(name)
+        if App.listDocuments().get(name) is doc:
+            f = factor()
+            if f != 1.0 or any(key[0] == name for key in _dirty):
+                scale_document(doc, f)
 
 
-def _later_doc(name):
-    doc = App.listDocuments().get(name)
-    if doc is not None:
-        scale_document(doc)
-        _swept.add((name, factor()))
+def _later_doc(name, doc):
+    if App.listDocuments().get(name) is doc:
+        f = factor()
+        scale_document(doc, f)
+        _swept.add((name, f))
 
 
-def _later_obj(doc_name, obj_name):
-    doc = App.listDocuments().get(doc_name)
-    obj = doc.getObject(obj_name) if doc is not None else None
-    if obj is None:
+def _later_obj(doc_name, doc, obj_name, obj):
+    if App.listDocuments().get(doc_name) is not doc or doc.getObject(obj_name) is not obj:
         return
     try:
         scale(Gui.getDocument(doc_name).getObject(obj_name))
@@ -228,29 +265,41 @@ def _later_obj(doc_name, obj_name):
         _fw_log("edgescale.py:obj", _fw_err)
 
 
-def _screen_changed(*_args):
+def _screen_changed(generation):
+    if _observer is None or generation != _generation:
+        return
     _swept.clear()
-    QtCore.QTimer.singleShot(0, scale_all)
+    _defer(0, scale_all)
 
 
 def install():
-    global _observer, _gui_observer
+    global _observer, _gui_observer, _generation, _restore_callback, _screen_connection
     if _observer is not None:
         return
+    _generation += 1
     _observer, _gui_observer = _AppObserver(), _GuiObserver()
-    App.addDocumentObserver(_observer)
+    try:
+        App.addDocumentObserver(_observer)
+    except Exception:
+        _observer = _gui_observer = None
+        raise
     try:
         Gui.addDocumentObserver(_gui_observer)
     except Exception as _fw_err:
         _fw_log("edgescale.py:gui-observer", _fw_err)
     try:
         from . import restorehook
-        restorehook.on_restored(_observer.slotFinishRestoreDocument)
+        _restore_callback = _observer.slotFinishRestoreDocument
+        restorehook.on_restored(_restore_callback)
     except Exception as _fw_err:
         _fw_log("edgescale.py:restorehook", _fw_err)
     try:
         # the window dragged to a screen with another scale factor
-        Gui.getMainWindow().windowHandle().screenChanged.connect(_screen_changed)
+        signal = Gui.getMainWindow().windowHandle().screenChanged
+        generation = _generation
+        callback = lambda *_: _screen_changed(generation)
+        signal.connect(callback)
+        _screen_connection = (signal, callback)
     except Exception as _fw_err:
         _fw_log("edgescale.py:screen", _fw_err)
     scale_all()
@@ -258,20 +307,39 @@ def install():
 
 def remove():
     """Style off: FreeCAD's own widths back."""
-    global _observer, _gui_observer
-    if _observer is not None:
+    global _observer, _gui_observer, _generation, _restore_callback, _screen_connection
+    observer, gui_observer = _observer, _gui_observer
+    restore_callback, connection = _restore_callback, _screen_connection
+    _observer = _gui_observer = _restore_callback = _screen_connection = None
+    _generation += 1
+    if observer is not None:
         try:
-            App.removeDocumentObserver(_observer)
+            App.removeDocumentObserver(observer)
         except Exception as _fw_err:
             _fw_log("edgescale.py:remove", _fw_err)
-    if _gui_observer is not None:
+    if gui_observer is not None:
         try:
-            Gui.removeDocumentObserver(_gui_observer)
+            Gui.removeDocumentObserver(gui_observer)
         except Exception as _fw_err:
             _fw_log("edgescale.py:remove-gui", _fw_err)
+    if restore_callback is not None:
+        try:
+            from . import restorehook
+
+            restorehook.remove(restore_callback)
+        except Exception as error:
+            _fw_log("edgescale.py:remove-restorehook", error)
+    if connection is not None:
+        signal, callback = connection
+        try:
+            signal.disconnect(callback)
+        except Exception as error:
+            _fw_log("edgescale.py:remove-screen", error)
     try:
-        Gui.getMainWindow().windowHandle().screenChanged.disconnect(_screen_changed)
-    except Exception:
-        pass
-    _observer = _gui_observer = None
-    scale_all(1.0)
+        scale_all(1.0)
+    finally:
+        for key in tuple(_found):
+            _drop(key)
+        _dirty.clear()
+        _swept.clear()
+        _pending.clear()

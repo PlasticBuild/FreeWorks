@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' two Delete confirmations.
 
+Sketcher Confirm Delete: in a sketch, deleting an entity that has dimensions on it or that
+something outside the sketch uses (another sketch's converted entity, a feature's picked edge)
+asks first: Yes, Yes to All (several such entities picked), No (keep this one), Cancel (delete
+nothing) or Replace Entity (keep it and start Replace Entity on it); Do not ask again stops the
+question. Entities without either go without a question, as in SolidWorks.
 
+Confirm Delete: deleting a feature, sketch or plane of a part names it ("Delete the following
+item?") and lists what depends on it ("And all dependent items:"): the sketches and features
+built on its faces or edges, the features that use it, and theirs in turn. Delete absorbed
+features also deletes the sketch a feature was made from (it is shown again otherwise, as
+FreeCAD does); Delete child features deletes the dependent items too (off, they stay and show
+their errors). Yes, Yes to All, No, Cancel, Help, Advanced (the dependent items as a tree, each
+under what it uses); Don't show again deletes from then on with the boxes as they were.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD's Delete (Std_Delete: the Delete key, the menus, the right-click menus) comes here
+first; what is not a part's feature or a sketch entity goes on to FreeCAD's own Delete.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -137,8 +137,8 @@ def shared(sketch, feature):
 
 
 def absorbed(feature, shared_too=False):
-    ""
-
+    """The sketches a feature was made from (its profile, sweep path and sections). A sketch another
+    feature also uses (a shared sketch) is not absorbed: it stays for that feature, as in SolidWorks."""
     out = []
     for prop in ("Profile", "Spine", "Sections", "AuxiliarySpine"):
         try:
@@ -165,9 +165,9 @@ def _mentions(expr, obj):
 
 
 def dangling_equations(gone):
-    ""
-
-
+    """[(object, path, expression)] of the part's equations that use an item being deleted: SolidWorks'
+    Delete Equations takes them away with it (else they stay and show an error). The equations on the
+    deleted items themselves go with them."""
     if not gone:
         return []
     doc = gone[0].Document
@@ -247,7 +247,7 @@ class ConfirmDelete(QtWidgets.QDialog):
         self.child_box.setChecked(p.GetBool("DeleteChildren", True))
         self.child_box.setVisible(bool(self.children))
         self.child_box.setToolTip("Also deletes the sketches and features built on it")
-
+        # SolidWorks 2026: equations that would be left dangling go too
         self.equations = dangling_equations([item] + [o for o, _u in self.children])
         self.equation_box = QtWidgets.QCheckBox("Delete equations")
         self.equation_box.setObjectName("SWConfirmDeleteEquations")
@@ -433,7 +433,7 @@ def delete_features(objects):
         if p.GetBool("DeleteEquations", False):
             for o, path, _expr in dangling_equations(gone):
                 try:
-                    o.setExpression(path, None)
+                    o.setExpression(path, None)      # the value it had stays, as SolidWorks
                 except Exception as error:
                     App.Console.PrintLog("FreeCAD: delete equation %s%s: %s\n" % (o.Name, path, error))
         remove(gone)
@@ -610,6 +610,12 @@ def handle():
         return False
     sketch = _editing_sketch()
     if sketch is not None:
+        try:        # a split point picked alone: the two entities become one again (FwSplitPointDeleteJoins)
+            from .fwsketch import split as _split
+            if _split.delete_split_point(sketch):
+                return True
+        except Exception as _fw_err:
+            _fw_log("confirmdelete.py: split point", _fw_err)
         return delete_in_sketch(sketch)
     if Gui.ActiveDocument.getInEdit() is not None or Gui.Control.activeDialog():
         return False

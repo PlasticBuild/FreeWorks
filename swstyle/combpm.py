@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""combs-1127 (Menus): the Curvature Scale PropertyManager of a curvature comb, and the comb's settings.
 
+Show Curvature on a spline, an arc or a circle draws its curvature comb (fwsketch/splineshow.py) and
+opens this page in the left pane, as SolidWorks does: a Scale slider (how long the teeth are) and a
+Density slider (how many teeth there are). The comb follows the sliders as they move. The check keeps
+the values, the cross puts back the values the comb had when the page opened; the comb stays shown
+either way (it goes off with Show Curvature again).
 
-
-
-
-
-
-
-
-
+The values are kept per entity with the sketch, in the hidden string list FreeWorksCombScale
+("key:scale,density", key as splineshow's record), so they survive save and reopen.
+Nothing in the sketch's geometry changes: the page records no history step."""
 
 _FW_SEEN = set()
 

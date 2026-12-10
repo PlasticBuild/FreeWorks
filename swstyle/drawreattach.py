@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: dangling dimensions repaired the SolidWorks way.
 
-
-
-
-
-
+- Drag a dangling (olive) dimension onto a model edge of a view and let go: it attaches there, and its text goes
+  back to where it was (SolidWorks: drag the dangling end onto the new entity).
+- Tools > Dimensions > Dangling Annotations...: the drawing's dangling dimensions, with Select, Reattach (picks it
+  and says to drag it onto its edge) and Delete.
+Both use reattach_to, which puts the dimension's lost reference on the new edge."""
 
 _FW_SEEN = set()
 

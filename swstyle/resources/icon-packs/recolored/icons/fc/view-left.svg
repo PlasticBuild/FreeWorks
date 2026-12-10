@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:ns1="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:ns2="http://www.inkscape.org/namespaces/inkscape" xmlns:ns3="http://www.w3.org/1999/xlink" xmlns:ns5="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" width="64px" height="64px" id="svg6248" ns1:version="0.32" ns2:version="0.48.5 r10040" ns1:docname="view-left.svg" ns2:output_extension="org.inkscape.output.svg.inkscape" version="1.1">
+  <defs id="defs6250">
+    <linearGradient ns2:collect="always" id="linearGradient3775">
+      <stop style="stop-color:#1a9cc5;stop-opacity:1" offset="0" id="stop3777" />
+      <stop style="stop-color:#2bb2db;stop-opacity:1" offset="1" id="stop3779" />
+    </linearGradient>
+    <linearGradient id="linearGradient3253">
+      <stop style="stop-color:#70c3ec;stop-opacity:1;" offset="0" id="stop3255" />
+      <stop style="stop-color:#1995c4;stop-opacity:1;" offset="1" id="stop3257" />
+    </linearGradient>
+    <linearGradient ns2:collect="always" id="linearGradient6816">
+      <stop style="stop-color:#1c2b36;stop-opacity:1;" offset="0" id="stop6818" />
+      <stop style="stop-color:#1c2b36;stop-opacity:0;" offset="1" id="stop6820" />
+    </linearGradient>
+    <linearGradient id="linearGradient6781">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop6783" />
+      <stop style="stop-color:#4589b9;stop-opacity:0;" offset="1" id="stop6785" />
+    </linearGradient>
+    <ns2:perspective ns1:type="inkscape:persp3d" ns2:vp_x="-81.834999 : 121.93486 : 1" ns2:vp_y="0 : 1000 : 0" ns2:vp_z="158.69906 : 94.577031 : 1" ns2:persp3d-origin="32 : 21.333333 : 1" id="perspective6256" />
+    <radialGradient ns2:collect="always" ns3:href="#linearGradient6816" id="radialGradient6822" cx="33.369828" cy="51.929391" fx="33.369828" fy="51.929391" r="25.198714" gradientTransform="matrix(1.1581633,0,0,0.6558985,-7.29237,16.126077)" gradientUnits="userSpaceOnUse" />
+    <radialGradient ns2:collect="always" ns3:href="#linearGradient3253" id="radialGradient3259" cx="18.417862" cy="17.013988" fx="18.417862" fy="17.013988" r="27.986705" gradientTransform="matrix(0.9724373,-0.105657,5.0523169e-2,0.4650009,-0.3519546,9.5854384)" gradientUnits="userSpaceOnUse" />
+    <radialGradient ns2:collect="always" ns3:href="#linearGradient3253" id="radialGradient3270" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.9724373,-0.105657,0.05052317,0.4650009,-0.3519546,9.5854384)" cx="18.417862" cy="17.013988" fx="18.417862" fy="17.013988" r="27.986705" />
+    <linearGradient ns2:collect="always" ns3:href="#linearGradient3775" id="linearGradient3781" x1="20" y1="42" x2="14" y2="12" gradientUnits="userSpaceOnUse" />
+  </defs>
+  <ns1:namedview id="base" pagecolor="#ffffff" bordercolor="#666666" borderopacity="1.0" ns2:pageopacity="0.0" ns2:pageshadow="2" ns2:zoom="5.5" ns2:cx="23.509119" ns2:cy="43.387776" ns2:current-layer="layer1" showgrid="true" ns2:document-units="px" ns2:grid-bbox="true" ns2:window-width="1600" ns2:window-height="837" ns2:window-x="0" ns2:window-y="27" ns2:snap-bbox="true" ns2:snap-nodes="true" ns2:window-maximized="1">
+    <ns2:grid type="xygrid" id="grid3001" empspacing="2" visible="true" enabled="true" snapvisiblegridlinesonly="true" />
+  </ns1:namedview>
+  <metadata id="metadata6253">
+    <rdf:RDF>
+      <ns5:Work rdf:about="">
+        <dc:format>image/svg+xml</dc:format>
+        <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage" />
+        <dc:title />
+      </ns5:Work>
+    </rdf:RDF>
+  </metadata>
+  <g id="layer1" ns2:label="Layer 1" ns2:groupmode="layer">
+    <path style="fill:none;stroke:#166e89;stroke-width:6;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:6,12;stroke-dashoffset:13.2" d="M 25,5 25,39 5,53 5,17 z" id="path2995-1" ns2:connector-curvature="0" ns1:nodetypes="ccccc" />
+    <path style="fill:none;stroke:#47b7d9;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:6, 12;stroke-dashoffset:13.19999999999999929" d="M 25,5 25,39 5,53 5,17 z" id="path2995-1-0" ns2:connector-curvature="0" ns1:nodetypes="ccccc" />
+    <path ns2:connector-curvature="0" ns1:nodetypes="ccccc" id="path3825-7" d="M 25,5 59,9 59,43 25,39 z" style="fill:none;stroke:#166e89;stroke-width:6;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:6, 12;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" />
+    <path ns2:connector-curvature="0" ns1:nodetypes="ccccc" id="path3825-7-7" d="M 25,5 59,9 59,43 25,39 z" style="fill:none;stroke:#47b7d9;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:6, 12;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" />
+    <path style="fill:url(#linearGradient3781);stroke:#166e89;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1" d="M 27,4 27,41 6,54 4,16 z" id="path4139" ns2:connector-curvature="0" ns1:nodetypes="ccccc" />
+    <path style="fill:none;stroke:#166e89;stroke-width:6;stroke-linecap:butt;stroke-linejoin:round;stroke-opacity:1" d="M 5,17 41,23 59,9 25,5 z" id="path3961" ns2:connector-curvature="0" ns1:nodetypes="ccccc" />
+    <path style="fill:none;stroke:#166e89;stroke-width:6;stroke-linecap:butt;stroke-linejoin:round;stroke-opacity:1" d="M 59,9 59,43 41,59 41,23 z" id="path2995" ns2:connector-curvature="0" ns1:nodetypes="ccccc" />
+    <path ns2:connector-curvature="0" ns1:nodetypes="ccccc" id="path3825" d="M 5,17 41,23 41,59 5,53 z" style="fill:none;stroke:#166e89;stroke-width:6;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" />
+    <path style="fill:none;stroke:#47b7d9;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round;stroke-opacity:1;fill-opacity:1" d="M 59,9 59,43 41,59 41,23 z" id="path2995-7" ns2:connector-curvature="0" ns1:nodetypes="ccccc" />
+    <path ns2:connector-curvature="0" ns1:nodetypes="ccccc" id="path3825-9" d="M 5,17 41,23 41,59 5,53 z" style="fill:none;stroke:#47b7d9;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate;fill-opacity:1" />
+    <path style="fill:none;stroke:#47b7d9;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none" d="M 5,17 25,5 59,9 41,23 z" id="path3970" ns2:connector-curvature="0" ns1:nodetypes="ccccc" />
+  </g>
+</svg>

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""No "geometries not part of the active body" question.
 
-
-
-
-
-
-
+SolidWorks lets a feature use any curve or sketch of the part, a Helix/Spiral or a 3D curve
+included, without asking. FreeCAD's Part Design asks (DlgReference) whenever a pick lies
+outside the active body: a sweep along a FreeWorks Helix/Spiral stopped on that box. FreeWorks
+answers it the SolidWorks way: a dependent copy (a binder in the body that follows the
+original), so the feature updates when the curve changes.
+Mod/FreeWorks/AskOutsideBody true brings FreeCAD's question back."""
 
 _FW_SEEN = set()
 

@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: annotations attached to a view or to the sheet, and Hide/Show Annotations.
 
+Attach (SolidWorks): a note, GTol, datum, surface finish, weld symbol, revision cloud, block... made in a view (the
+view with focus: Lock View Focus, else the view under it; none with Lock Sheet Focus) is attached to that view and
+moves with it; one made on empty sheet is attached to the sheet. Shift+drag an annotation into another view attaches
+it there; Shift+drag onto empty sheet attaches it to the sheet. Dimensions and balloons are TechDraw's own (they
+always belong to their view).
+The annotation keeps SWAttachedTo (the view's Name, '' = sheet) and SWAttachAt (where the view was), and the sheet
+tick moves it by as much as the view moved.
 
-
-
-
-
-
-
-
-
-
+Hide/Show Annotations (View > Hide / Show): the hidden annotations come back drawn faint; a click on an annotation
+hides (faint) or shows it; Esc or the command again ends the mode and the faint ones go hidden."""
 
 _FW_SEEN = set()
 
@@ -82,7 +82,7 @@ def attach_new(o):
     view = DV.focus_view(page, (float(o.X), float(o.Y)), margin=0.0)
     tip = getattr(o, "SWTip", None)
     if view is None and tip is not None and tip.z >= 0 and not getattr(page, "FWLockSheetFocus", False):
-
+        # SolidWorks: a note (datum, GTol...) placed on the sheet with its leader on a view's edge belongs to
         # that view and moves with it
         view = DV.view_at(page, (float(tip.x), float(tip.y)), 3.0)     # an edge on the view's outline counts
     attach(o, view)
@@ -118,9 +118,9 @@ def follow(doc):
 
 
 def follow_scale(doc):
-    ""
-
-
+    """Area Hatch/Fill follows its view's scale, as SolidWorks: when the view's scale changes, the hatch is
+    scaled by as much and put back over its area (its centre in view geometry, SWHatchCentre). The scale it was
+    last fitted to is kept in SWHatchK. Returns the hatches changed."""
     changed = []
     try:
         from . import drawviews as DV
@@ -169,8 +169,8 @@ def _page(o):
 
 
 def _same_sheet(o, v):
-    ""
-
+    """SolidWorks: a view dragged onto another sheet (the tree) takes its annotations along; TechDraw moves its
+    dimensions and balloons itself, the FreeWorks annotations attached to it follow here."""
     pv, po = _page(v), _page(o)
     if pv is None or po is None or pv is po:
         return False

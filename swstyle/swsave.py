@@ -1,7 +1,7 @@
-""
-
-
-
+"""SolidWorks' Save (Ctrl+S): a new drawing still in its holding file goes straight to Save As
+(drawings.save_as_first), a document without a file goes to FreeWorks' Save As box, and a saved
+document is saved in place. FreeCAD's Std_Save first saved the holding file and asked about
+"external dependencies", which SolidWorks never shows (drawings thread, 2026-11-04 18:31Z)."""
 
 _FW_SEEN = set()
 
@@ -81,9 +81,9 @@ def modified_dependents(doc):
 
 
 def _save_dependents(doc):
-    ""
-
-
+    """SolidWorks' Save Modified Documents box when the referenced documents changed too: Save All /
+    Save Selected saves the ticked ones, Don't Save leaves them, Cancel stops the save. FreeCAD's
+    Std_Save asked "save the dependent files, too?" in a Yes/No box instead. True to go on."""
     deps = modified_dependents(doc)
     if not deps:
         return True
@@ -114,7 +114,7 @@ def save(doc=None, ask_dependents=True):
         holding = None
     if holding:
         # a new drawing or assembly still in its holding file: Save As first (drawings / assemblies
-
+        # pkg125 relink), then the changed references, as SolidWorks orders it
         if not drawings.save_as_first(doc):
             return False
         if ask_dependents:
@@ -125,7 +125,7 @@ def save(doc=None, ask_dependents=True):
     try:
         from . import filecmds
         if doc.FileName and filecmds.is_read_only(doc):
-
+            # open110: SolidWorks does not save over a document opened read-only: Save As saves it under a new name
             from PySide import QtWidgets
             QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save", filecmds.read_only_message(doc))
             return False
@@ -133,7 +133,7 @@ def save(doc=None, ask_dependents=True):
         _fw_log("swsave.py:read-only", _fw_err)
     if doc.FileName:
         try:
-            from . import rebuildsave
+            from . import rebuildsave       # SolidWorks: rebuild before saving? (rcmenus pkg57)
             if not rebuildsave.ask(doc):
                 return False
             if not rebuildsave.ask_errors(doc):     # msgbox-1119: rebuild errors left: save anyway?
@@ -183,7 +183,7 @@ class SaveCommand:
 
 
 class SaveAllCommand:
-    ""
+    """extapps78: File > Save All, on while a sketch is open as in SolidWorks (FreeCAD's Std_SaveAll is not)."""
 
     def GetResources(self):
         return {"MenuText": "Save All", "ToolTip": "Saves every open document that has changes.",
@@ -197,8 +197,8 @@ class SaveAllCommand:
 
 
 def save_order(docs):
-    ""
-
+    """filehandling88: the documents with the ones they reference first (parts before the assemblies that use
+    them), as SolidWorks' Save All writes them, so an assembly is saved with its parts already on disk."""
     docs = list(docs)
     names = {d.Name for d in docs}
     out, done = [], set()
@@ -229,8 +229,8 @@ def _read_only(doc):
 
 
 def save_all():
-    ""
-
+    """SolidWorks' Save All: every changed document (and every one never saved), parts first, without the Save
+    Modified Documents box (they are all saved anyway). A cancelled Save As stops it. Returns the saved names."""
     saved = []
     for doc in save_order(App.listDocuments().values()):
         try:
@@ -244,7 +244,7 @@ def save_all():
                 App.Console.PrintMessage("FreeCAD: Save All: %s was opened read-only and was not saved.\n" % doc.Label)
                 continue
             if not save(doc, ask_dependents=False):
-                break
+                break           # Save As cancelled: stop, as SolidWorks does
             saved.append(doc.Name)
         except Exception as error:
             App.Console.PrintError("FreeCAD: Save All: %s: %s\n" % (doc.Label, error))
@@ -252,8 +252,8 @@ def save_all():
 
 
 def saved_by():
-    ""
-
+    """Who saves: FreeCAD's author name (Preferences > General > Document), else the computer's sign-in name, as
+    SolidWorks' Last Saved By."""
     try:
         name = App.ParamGet("User parameter:BaseApp/Preferences/Document").GetString("prefAuthor", "")
         if name:

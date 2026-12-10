@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' box and lasso selection in the 3D view of a part.
 
+In SolidWorks a left-drag that starts on empty space draws a box. Dragged to the right it is blue
+with a solid outline and picks what lies wholly inside it; dragged to the left it is green and
+dashed and picks whatever it touches. Tools > Lasso Selection (or Selection Tools on the right-click
+menu) turns the drag into a free loop: drawn clockwise it picks what is wholly inside, drawn
+anticlockwise what it touches. In a part the box picks edges; with the Selection Filter on it
+picks the kinds the filter lets through (vertices, edges, faces, bodies). Shift adds to what is
+picked, Ctrl turns each item in the box on or off, and without a key the box replaces the pick.
 
+Hidden edges follow System Options > Selection: picked in Wireframe and Hidden Lines Visible,
+not in Hidden Lines Removed and the shaded styles (SolidWorks' defaults).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD's SolidWorks navigation style does nothing on a left-drag outside a sketch, so the drag
+is free. A press on empty space is held back until the pointer moves; a click without a drag goes
+to FreeCAD as before (it clears the selection). Sketches keep FreeCAD's own box, which already
+works the SolidWorks way, and FreeCAD's Box Selection command (Shift+B) keeps its own box.
+"""
 
 _FW_SEEN = set()
 
@@ -43,7 +43,7 @@ Qt = QtCore.Qt
 
 VIEW = "User parameter:BaseApp/Preferences/View"
 NAVIGATION = "Gui::SolidWorksNavigationStyle"
-BULK = "BulkSelection"
+BULK = "BulkSelection"                       # "Box" (SolidWorks' default) or "Lasso"
 HIDDEN_WIREFRAME = "SelectHiddenEdgesWireframe"  # Allow selection in wireframe and HLV modes
 HIDDEN_SHADED = "SelectHiddenEdgesShaded"        # Allow selection in HLR and shaded modes
 START = 4                                    # pixels the pointer moves before a box starts
@@ -54,6 +54,28 @@ SKIP = ("Part::Part2DObject", "PartDesign::Plane", "PartDesign::Line", "PartDesi
 WIREFRAME, HIDDEN_LINE = 2, 3                # Std_DrawStyle actions
 NATIVE = ("Std_BoxSelection", "Std_BoxElementSelection")
 IDLE, PRESSED, DRAGGING = range(3)
+HELD = 3                                     # a press on the model passed on to FreeCAD; its moves are held back
+GEO_GUARD = "BoxSelectGeometryGuard"         # Mod/FreeWorks: on FreeCAD 26.3+ only our box acts on a drag
+FW = "User parameter:BaseApp/Preferences/Mod/FreeWorks"
+
+
+def native_box_drag():
+    """FreeCAD 26.3's SolidWorks navigation starts its own box when a left drag passes a few pixels,
+    also when the press was on the model. 1.1.4 has no such box."""
+    try:
+        v = App.Version()
+        return (int(v[0]), int(v[1])) >= (26, 3)
+    except Exception:
+        return False
+
+
+def geo_guard_on():
+    try:
+        if not App.ParamGet(FW).GetBool(GEO_GUARD, True):
+            return False
+    except Exception:
+        return False
+    return native_box_drag()
 
 
 def bulk():
@@ -447,6 +469,7 @@ class BoxSelect(QtCore.QObject):
         self._watched = []
         # for checks
         self.drags = 0
+        self.held_moves = 0          # moves held back from a drag that started on the model (26.3)
         self.last_items = []
         self.last_window = None
         self.last_lasso = None
@@ -500,7 +523,7 @@ class BoxSelect(QtCore.QObject):
         try:
             from . import contextbar
             if contextbar.sketch_in_edit() is not None:
-
+                # FreeCAD's sketch box already works the SolidWorks way; the lasso is ours
                 return bulk() == "Lasso" and Gui.ActiveDocument is not None
         except Exception as _fw_err:
             _fw_log("boxselect.py:490", _fw_err)
@@ -540,6 +563,9 @@ class BoxSelect(QtCore.QObject):
         t = event.type()
         if t == QtCore.QEvent.MouseButtonPress:
             if event.button() != Qt.LeftButton:
+                if self.state == HELD:
+                    self._end()
+                    return False
                 if self.state != IDLE:
                     self._end()
                     return True
@@ -554,14 +580,23 @@ class BoxSelect(QtCore.QObject):
             if mods == Qt.ShiftModifier and self._shift_pick(obj, event):
                 return True
             over = self.over_geometry
-            if not self.usable(obj) or _on_handle(event) or _on_dragger(obj, event) or _on_flex_plane(obj, event) \
-                    or (not over and not self._empty(obj, event.position())):
+            if not self.usable(obj) or _on_handle(event) or _on_dragger(obj, event) or _on_flex_plane(obj, event):
+                return False
+            if not over and not self._empty(obj, event.position()):
+                if self._hold_moves(obj):
+                    self.state = HELD           # FreeCAD gets the press (a click still picks); no native box
                 return False
             self.over_geometry = False          # Select over Geometry (T) is for the one drag
             self._press = (obj, QtCore.QPointF(event.position()), QtCore.QPointF(event.globalPosition()), mods)
             self.state = PRESSED
             return True
         if t == QtCore.QEvent.MouseMove:
+            if self.state == HELD:
+                if event.buttons() & Qt.LeftButton:
+                    self.held_moves += 1
+                    return True
+                self.state = IDLE
+                return False
             if self.state == IDLE:
                 if event.buttons() == Qt.NoButton:
                     self._filtered_hover(obj, event)
@@ -587,6 +622,10 @@ class BoxSelect(QtCore.QObject):
                 return True
             if event.button() == Qt.LeftButton:
                 self._native = False         # FreeCAD's own box ends with this release
+            if self.state == HELD:
+                if event.button() == Qt.LeftButton:
+                    self.state = IDLE
+                return False                 # FreeCAD gets its release: press + release = a click
             if self.state == IDLE:
                 return False
             if event.button() != Qt.LeftButton:
@@ -604,10 +643,23 @@ class BoxSelect(QtCore.QObject):
             return self.state == DRAGGING
         return False
 
+    def _hold_moves(self, widget):
+        """26.3: a plain press on the model in SolidWorks navigation. SolidWorks does not start a box
+        from the model, but 26.3's navigation would once the pointer moves; hold those moves back.
+        Not while something is in edit (a sketch, the assembly): there the drag moves geometry."""
+        if not geo_guard_on():
+            return False
+        try:
+            if Gui.ActiveDocument is None or Gui.ActiveDocument.getInEdit() is not None:
+                return False
+        except Exception:
+            return False
+        return True
+
     def _shift_pick(self, widget, event):
-        ""
-
-
+        """SolidWorks: Shift+click on the model adds to the pick, as Ctrl does, but never takes an
+        item off (FreeCAD replaces the pick on a Shift+click). Sent on to FreeCAD as a Ctrl+click
+        when the item is not picked yet, so the Selection Filter and the highlight work as usual."""
         if not self.usable(widget):
             return False
         try:
@@ -673,9 +725,9 @@ class BoxSelect(QtCore.QObject):
         return None
 
     def _filtered_hover(self, widget, event):
-        ""
-
-
+        """SolidWorks: with a Selection Filter on, the pointer over an edge highlights the face
+        (the nearest item the filter lets through); FreeCAD's own hover stops at the refused edge.
+        Set after FreeCAD has handled the move, so its clearing does not undo it."""
         found = self._nearest_allowed(widget, event.position())
         if found is None or found[0] == 0:
             return
@@ -687,7 +739,7 @@ class BoxSelect(QtCore.QObject):
                 hover = getattr(self.shell, "face_hover", None)
                 if hover is not None and hover.on():
                     if hover.key != key:
-                        hover.preselected(*key)
+                        hover.preselected(*key)     # SolidWorks' outline (facehover.py)
                     else:
                         hover.seen = True
                     return
@@ -698,9 +750,9 @@ class BoxSelect(QtCore.QObject):
         QtCore.QTimer.singleShot(0, show)
 
     def _filtered_pick(self, widget, event, mods):
-        ""
-
-
+        """SolidWorks: with a Selection Filter on, a click picks the nearest item of a kind the
+        filter lets through, so a click on a face's edge with Faces on picks the face (FreeCAD
+        offers only the nearest item, the edge, and the filter refuses it: nothing was picked)."""
         found = self._nearest_allowed(widget, event.position())
         if found is None or found[0] == 0:
             return False                 # nothing better behind, or the nearest is fine: FreeCAD picks
@@ -826,8 +878,8 @@ T_CROSSING = "Picking what lies inside the box or crosses it."
 
 
 def _status(text):
-    ""
-
+    """What the drag picks, on the status bar while it is drawn (SolidWorks names the window and the
+    crossing box there); cleared when the drag ends."""
     try:
         bar = Gui.getMainWindow().statusBar()
         if text:
@@ -840,10 +892,10 @@ def _status(text):
 
 
 def select_sketch_region(view, sketch, region, mode="replace"):
-    ""
-
-
-
+    """The lasso in a sketch being edited, as FreeCAD's own sketch box (and SolidWorks) picks: the
+    entities wholly inside a clockwise loop, or inside or touched by an anticlockwise one, as the
+    sketch's EdgeN, and every end, centre and sketch point inside the loop as VertexN (the origin
+    as RootPoint); returns the names."""
     pl = sketch.getGlobalPlacement()
 
     def screen(p):
@@ -979,7 +1031,7 @@ class _Command:
                 "CmdType": "ForEdit"}
 
     def IsActive(self):
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None      # greyed with no document, as SolidWorks' Select flyout
 
     def Activated(self, checked=True):
         # a checkable command also runs when _sync_commands unticks it: only a tick picks the mode
@@ -1007,7 +1059,7 @@ def _sync_commands():
 
 
 class _OverGeometry:
-    ""
+    """SolidWorks' Select over Geometry (T): the next box or lasso may start on the model."""
 
     def GetResources(self):
         return {"MenuText": "Select over Geometry",
@@ -1040,7 +1092,7 @@ def register():
 
 
 def menu(parent=None):
-    ""
+    """SolidWorks' Selection Tools submenu (right-click on empty space): Box and Lasso Selection."""
     sub = QtWidgets.QMenu("Selection Tools", parent)
     group = QtGui.QActionGroup(sub)
     for kind in ("Box", "Lasso"):

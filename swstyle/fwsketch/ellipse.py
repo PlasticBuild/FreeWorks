@@ -1,24 +1,91 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Ellipse and Partial Ellipse on stock FreeCAD (DrawSketchHandlerEllipse.h, ArcOfEllipse.h), as
+SolidWorks sketches them:
 
-
-
-
-
-
-
+Ellipse: the centre, a point setting the first axis (its length and angle), then a point setting
+the second axis. Partial Ellipse: the centre, the first axis, a point setting the second axis and
+the start of the arc, then the end of the arc (counter-clockwise from the start, the way the pointer
+went). SolidWorks shows no axis lines: the axes are not exposed as construction lines. The centre
+gets its automatic relations (Coincident to an origin or point picked)."""
 
 import math
 
 import FreeCAD as App
 import Part
+import Sketcher
 
 from .vec import sub, length
 from . import inference as I
 from . import relations as R
-from .toolbase import SketchTool, fmt_length, edited_sketch, toward
+from .toolbase import SketchTool, fmt_length, edited_sketch, toward, automatic_relations
 
 FULL, PARTIAL = "full", "partial"
+SNAP = "User parameter:BaseApp/Preferences/Mod/Sketcher/Snap"
+# what a partial ellipse's start and end take from the point they are clicked on (as an arc's ends do)
+END_TYPES = ("Coincident", "PointOnObject", "Symmetric", "MidpointOf")
+
+
+def ends_join():
+    """Snap/FwPartialEllipseEnds (off by default): the start and end of a partial ellipse join what they are
+    clicked on, as in SolidWorks: Coincident on a point, On a line or curve, Midpoint on a line's middle."""
+    try:
+        return App.ParamGet(SNAP).GetBool("FwPartialEllipseEnds", False)
+    except Exception:
+        return False
+
+
+GENERAL_GROUP = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"
+
+
+def axis_end_coincident():
+    """SolidWorks: an axis click on an existing point makes that point Coincident with the axis' end
+    point (sw-snap-02 t09: the major end on a line end lists Coincident Pt-Pt; the end stays at the
+    axis end). Off by default: the point goes On the curve and may slide along it.
+    Mod/Sketcher/General FwEllipseAxisEndCoincident."""
+    try:
+        return App.ParamGet(GENERAL_GROUP).GetBool("FwEllipseAxisEndCoincident", False)
+    except Exception:
+        return False
+
+
+def lock_axis_end(sketch, geo, point):
+    """Hold existing point (geo, pos) at the end of ellipse geo's axis it sits on: a hidden helper
+    line aligned to that axis (FreeCAD's internal major / minor diameter line) with an end
+    Coincident to the point, listed as one Coincident row. Returns the helper id, or None when the
+    point is not at an axis end or the sketch would be over-defined (left as it was)."""
+    from . import helpers as H
+    C = Sketcher.Constraint
+    e = sketch.Geometry[geo]
+    p = sketch.getPoint(*point)
+    tol = 1e-6 * (1.0 + e.MajorRadius + e.Center.Length)
+    full = e.Ellipse if isinstance(e, Part.ArcOfEllipse) else e     # the axes are the full ellipse's
+    ends = []
+    for role, u in (("EllipseMajorDiameter", 0.0), ("EllipseMinorDiameter", math.pi / 2)):
+        a, b = full.value(u), full.value(u + math.pi)
+        for k, q in ((I.START, a), (I.END, b)):
+            ends.append(((q - p).Length, role, a, b, k))
+    dist, role, a, b, end = min(ends, key=lambda t: t[0])
+    if dist > tol:
+        return None
+    n0 = len(sketch.Constraints)
+    h = H.add_helper(sketch, Part.LineSegment(a, b), "ellaxis", 2)
+    sketch.addConstraint([C("InternalAlignment:" + role, h, geo), C("Coincident", h, end, point[0], point[1])])
+    if not H._clean(sketch):
+        sketch.delGeometry(h)       # its relations go with it
+        sketch.solve()
+        return None
+    names = {c.Name for c in sketch.Constraints}
+    prefix = H.MIDLINE_GROUPS[0]    # one Coincident row (the helper itself is not named)
+    k = 0
+    while any(nm.startswith("%s%d_" % (prefix, k)) for nm in names):
+        k += 1
+    for j, i in enumerate(range(n0, len(sketch.Constraints))):
+        try:
+            sketch.renameConstraint(i, "%s%d_%d" % (prefix, k, j))
+        except Exception:
+            pass
+    H._hide_relations(sketch, range(n0, len(sketch.Constraints)))
+    return h
 
 
 def ellipse_points(c, a, b, phi, u0=0.0, u1=2 * math.pi, n=64):
@@ -40,7 +107,7 @@ def param_of(c, phi, a, b, p):
 
 
 def minor_of(c, phi, p):
-    ""
+    """The second half axis for a pointer p: its distance from the first axis' line (SolidWorks)."""
     dx, dy = p[0] - c[0], p[1] - c[1]
     return abs(-dx * math.sin(phi) + dy * math.cos(phi))
 
@@ -66,6 +133,7 @@ class EllipseTool(SketchTool):
         self.u1 = None
         self.sweep = 0.0
         self.sug = [[], [], [], []]
+        self.ends = [[], []]       # FwPartialEllipseEnds: the start's and the end's suggestions as points
 
     def on_move(self, p, px):
         if self.state == self.FIRST:
@@ -98,6 +166,9 @@ class EllipseTool(SketchTool):
                 self.preview([ellipse_points(c, self.a, self.b, self.phi)], points=[c])
             self.readout(pos, "R = %s  r = %s" % (fmt_length(self.a), fmt_length(self.b)))
             self.sug[2] = self.seek(pos, (0.0, 0.0), R.CURVE)
+            if self.method == PARTIAL:
+                self.ends[0] = self._end_suggestions(pos)
+                return self.ends[0] or self.sug[2]
             return self.sug[2]
         # partial: the end of the arc, the sweep follows the pointer the way it went round
         u = param_of(c, self.phi, self.a, self.b, pos)
@@ -109,7 +180,13 @@ class EllipseTool(SketchTool):
         self.preview([ellipse_points(c, self.a, self.b, self.phi, lo, hi)], points=[c])
         self.readout(pos, "%.1f°" % abs(math.degrees(self.sweep)))
         self.sug[3] = self.seek(pos, (0.0, 0.0), R.CURVE)
-        return self.sug[3]
+        self.ends[1] = self._end_suggestions(pos)
+        return self.ends[1] or self.sug[3]
+
+    def _end_suggestions(self, pos):
+        if not ends_join():
+            return []
+        return [s for s in self.seek(pos, (0.0, 0.0), R.VERTEX) if s.type in END_TYPES]
 
     # --- on-screen numeric input (fix65): the two half axes -----------------------------------
     def numeric_spec(self):
@@ -146,6 +223,7 @@ class EllipseTool(SketchTool):
     def _write(self):
         c, a, b, phi = self.center, self.a, self.b, self.phi
         sugs = [list(s) for s in self.sug]
+        ends = [list(e) for e in self.ends] if ends_join() else None
         method = self.method
         if b > a:
             # FreeCAD wants the major axis first: swap the axes, turn by 90 degrees
@@ -165,18 +243,29 @@ class EllipseTool(SketchTool):
             e = Part.Ellipse(major, minor, center)
             geo = self.add_geometry(Part.ArcOfEllipse(e, lo, hi) if method == PARTIAL else e)
             self.add_relations(sugs[0], geo, I.MID)
-
+            # an axis or arc click on an existing point: the point lies on the new curve (SW Coincident)
             def on_point(k):
                 return [s for s in sugs[k] if s.type in ("Coincident", "PointOnObject") and s.pos != I.NONE]
             ons = [R.Suggestion("PointOnObject", s.geo, s.pos) for k in (1, 2) for s in on_point(k)]
+            axis_ends = []
+            if axis_end_coincident() and on_point(1):
+                # the first axis' click on a point: Coincident with the axis end (FwEllipseAxisEndCoincident)
+                axis_ends, ons = ons[:len(on_point(1))], ons[len(on_point(1)):]
             if method == PARTIAL:
-                start = ons[len(on_point(1)):]
+                start = ons[len(on_point(1)) - len(axis_ends):]
                 ons = ons[:len(ons) - len(start)]
-                if start:
-                    self.add_relations([R.Suggestion("Coincident", s.geo, s.pos) for s in start], geo,
-                                       I.START if self.sweep >= 0 else I.END)
+                first, last = (I.START, I.END) if self.sweep >= 0 else (I.END, I.START)
+                if ends is not None:
+                    # the start and the end join what they were clicked on: a point, a line, a line's middle
+                    self.add_relations(ends[0], geo, first)
+                    self.add_relations(ends[1], geo, last)
+                elif start:
+                    self.add_relations([R.Suggestion("Coincident", s.geo, s.pos) for s in start], geo, first)
             if ons:
                 self.add_relations(ons, geo, I.NONE)
+            for s in (axis_ends if automatic_relations() else []):
+                if lock_axis_end(self.sketch, geo, (s.geo, s.pos)) is None:
+                    self.add_relations([s], geo, I.NONE)     # not at an axis end: On the curve
             self.sketch.solve()
             return geo
 

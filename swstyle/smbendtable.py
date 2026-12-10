@@ -1,33 +1,33 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' bend tables (Insert > Sheet Metal > Bend Table > From File... / New...) and the bend
+allowance types of the sheet metal part (K-Factor, Bend Table, Bend Allowance, Bend Deduction).
 
+New... opens SolidWorks' "Bend table" dialog: Units, Type (Bend Allowance, Bend Deduction, K-Factor) and
+File name with Browse.... OK writes a starter table to that file and adds it to the part as a Bend Table
+feature holding a spreadsheet (SolidWorks embeds an Excel sheet; here it is a FreeCAD spreadsheet, opened by
+double-clicking). From File... reads a table saved as .csv or .xlsx.
 
+Table layout, one block per thickness (the layout of SolidWorks' sample tables):
+    Bend table
+    Type:       K-Factor
+    Units:      Millimeters
+    Thickness:  2
+    Radius      15  30  ...  180     <- bend angles, degrees
+    1           v   v   ...  v       <- one row per inside radius
+Values between radii and angles are interpolated; the thickness must be in the table, as in SolidWorks.
 
+Bend Calculation tables give the bend allowance by equations, one per range of bend angles:
+    Bend table
+    Type:       Bend Calculation
+    Units:      Millimeters
+    Angle from  Angle to  Equation
+    0           90        (0.017453 * R + 0.0078 * T) * A
+with T the thickness, R the inside radius (both in the table's units) and A the bend angle in degrees;
+the equations may use + - * / ** ( ), pi, sin, cos, tan, sqrt and radians.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The flat pattern unfolds with one K-Factor: Bend Allowance, Bend Deduction, Bend Table and Bend Calculation
+values are turned into the K-Factor they give at the part's bend angle (its most common one).
+"""
 
 _FW_SEEN = set()
 
@@ -60,7 +60,7 @@ TYPES = ("Bend Allowance", "Bend Deduction", "K-Factor")
 CALCULATION = "Bend Calculation"
 SAMPLE_CALC = "Bend Calculation Sample.csv"
 UNITS = (("Millimeters", 1.0), ("Centimeters", 10.0), ("Meters", 1000.0), ("Inches", 25.4), ("Feet", 304.8))
-DEFAULT_UNITS = "Inches"
+DEFAULT_UNITS = "Inches"        # as SolidWorks' dialog
 FOLDER = "Sheetmetal Bend Tables"
 GROUP = "Bend Table"
 ANGLES = tuple(range(15, 181, 15))
@@ -74,8 +74,8 @@ def scale(units):
 
 # ================================================================ bend math
 def ossb(angle, radius, thickness):
-    ""
-
+    """Outside setback: from the bend's tangent lines to the virtual sharp (up to 90 degrees), or to the
+    outside faces' tangent (90 to 180 degrees), as SolidWorks measures bend deduction."""
     a = math.radians(angle)
     if angle <= 90.0 + 1e-9:
         return (radius + thickness) * math.tan(a / 2)
@@ -556,7 +556,7 @@ def sample_calculation_path():
 
 # ================================================================ dialog and commands
 class NewDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' "Bend table" dialog of Bend Table > New...."""
 
     def __init__(self, doc):
         super().__init__(Gui.getMainWindow())
@@ -593,7 +593,7 @@ class NewDialog(QtWidgets.QDialog):
                                              | QtWidgets.QDialogButtonBox.Help)
         buttons.setCenterButtons(True)
         from PySide import QtGui
-        for b in buttons.buttons():
+        for b in buttons.buttons():         # SolidWorks' buttons carry no icons
             b.setIcon(QtGui.QIcon())
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -669,7 +669,7 @@ class FileCommand:
             QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Bend Table", str(e))
 
 
-
+# ---- Edit > Bend Table > Edit Table, Edit Table in New Window, Delete (SolidWorks; greyed without a table)
 EDIT_COMMAND, WINDOW_COMMAND, DELETE_COMMAND = "SWStyle_BendTableEdit", "SWStyle_BendTableEditWindow", "SWStyle_BendTableDelete"
 
 

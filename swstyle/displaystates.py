@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' display states (ConfigurationManager > Display States, and Change Display States):
+named looks of the part, each with every item's hide/show, display mode, appearance and
+transparency, switched between as a whole.
 
+A part always has one display state, as in SolidWorks: until one is added, the look as it is counts
+as <Default>_Display State 1 (it is listed, and written to the file only once there is a second one). Add
+Display State keeps the look as it is now under a new name (<Default>_Display State 2, 3...; in an assembly Display State-1, -2...) and
+makes it the active one. The last display state can't be deleted. While a state is active,
+changes to the look belong to it: switching to another state keeps them in the one left, then
+puts the other's look back. The Display States window lists them: Activate (or a double-click),
+Add, Rename and Delete. The states are kept in the part file. They change the look only, never
+the part, and are not Undo steps, as in SolidWorks.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The ConfigurationManager lists them in its lower pane, Display States (linked), as SolidWorks does:
+a double-click activates one; the right-click gives Add Display State, Rename, Delete and
+Properties. Properties opens the Display State Properties panel: the name and Link Display States
+to configurations. Linked (SolidWorks' default), each configuration lists display states of its
+own, and showing a configuration (asmdisplay) brings back the one last used with it. Unlinked,
+every state is listed in every configuration.
+"""
 
 _FW_SEEN = set()
 
@@ -40,6 +40,11 @@ from PySide import QtCore, QtWidgets
 
 TITLE = "Display States"
 KEY = "SWDisplayStates"
+# dscfgscope-050: Display State Properties > Configurations (This configuration / All configurations / Specify
+# configurations): with the display states linked, a display state can be listed in more configurations than
+# the one it was made in. Off by default: Preferences parameter "DisplayStateConfigScope" (FreeWorks params).
+SCOPE_PARAM = "DisplayStateConfigScope"
+SCOPES = ("This configuration", "All configurations", "Specify configurations")
 STEM = "Display State "
 
 
@@ -100,7 +105,7 @@ def capture(doc):
         except Exception as _fw_err:
             _fw_log("displaystates.py:77", _fw_err)
         if hasattr(vo, "Transparency"):
-
+            # SolidWorks' display states keep transparency too (Change Transparency, the Display Pane)
             try:
                 item["t"] = int(vo.Transparency)
             except Exception as _fw_err:
@@ -174,11 +179,11 @@ def _is_assembly(doc):
 
 
 def default_name(doc, n=1, config=None):
-    ""
-
-
-
-
+    """SolidWorks' own name for a display state. A part's: "<Default>_Display State 1" (the
+    configuration it belongs to in angle brackets, then the number), as the tree's top row shows it:
+    "Part1 (Default) <<Default>_Display State 1>" (shot 01). An assembly's stay "Display State-1"
+    (the tree's top row: "Assem1 (Default) <Display State-1>", asmui.top_text). Files kept with older
+    names keep them."""
     if _is_assembly(doc):
         return "Display State-%d" % n
     return "<%s>_%s%d" % (config or _config(doc), STEM, n)
@@ -213,8 +218,8 @@ def add(doc, name=None):
 
 
 def ensure_default(doc):
-    ""
-
+    """SolidWorks' part always has a display state: with none kept yet, the look now becomes
+    <Default>_Display State 1 (active). Returns its name, or None when there were states already."""
     if names(doc):
         return None
     return add(doc)
@@ -246,6 +251,8 @@ def rename(doc, old, new):
         data["active"] = new
     if old in data.get("cfg", {}):
         data["cfg"][new] = data["cfg"].pop(old)
+    if old in data.get("scope", {}):
+        data["scope"][new] = data["scope"].pop(old)
     _save(doc, data)
     try:
         from . import asmdisplay
@@ -257,7 +264,7 @@ def rename(doc, old, new):
 
 
 def delete(doc, name):
-    ""
+    """Deletes a state; the active one can't go while others are there, as in SolidWorks."""
     data = _data(doc)
     if name in data.get("order", []) and len(data["order"]) == 1:
         raise ValueError("The last display state can't be deleted")
@@ -268,6 +275,7 @@ def delete(doc, name):
     data["states"].pop(name, None)
     data["order"] = [n for n in data["order"] if n != name]
     data.get("cfg", {}).pop(name, None)
+    data.get("scope", {}).pop(name, None)
     if data.get("active") == name:
         data["active"] = None
     _save(doc, data)
@@ -284,8 +292,8 @@ def _save_per(doc, per):
 
 
 def config_renamed(doc, old, new):
-    ""
-
+    """A configuration renamed: its display states stay its own, and the ones named after it the SolidWorks
+    way (<Long>_Display State 1) take the new name (<Tall>_Display State 1)."""
     data, per = _data(doc), _per_config(doc)
     states = data.get("states", {})
     mine = [n for n in data.get("order", []) if state_config(doc, n, data, per) == old]
@@ -298,9 +306,15 @@ def config_renamed(doc, old, new):
             nn = "<%s>_" % new + n[len(stem):]
             if nn not in states:
                 renamed[n] = nn
+    for s in data.get("scope", {}).values():
+        if old in (s.get("cfgs") or []):
+            s["cfgs"] = [new if c == old else c for c in s["cfgs"]]
+            mine = mine or [None]               # saved below
     for n, nn in renamed.items():
         states[nn] = states.pop(n)
         cfg[nn] = cfg.pop(n)
+        if nn not in data.get("scope", {}) and n in data.get("scope", {}):
+            data["scope"][nn] = data["scope"].pop(n)
         data["order"] = [nn if x == n else x for x in data["order"]]
         if data.get("active") == n:
             data["active"] = nn
@@ -320,13 +334,27 @@ def config_deleted(doc, name):
     data, per = _data(doc), _per_config(doc)
     if linked(doc) and data.get("order"):
         mine = [n for n in data["order"] if state_config(doc, n, data, per) == name and n != data.get("active")]
+        if scope_on():
+            # a state the other configurations still list stays (All, or Specify with another one ticked)
+            keep = []
+            for n in mine:
+                mode, cfgs = scope(doc, n, data)
+                if mode == "all" or (mode == "spec" and [c for c in cfgs if c != name]):
+                    keep.append(n)
+            mine = [n for n in mine if n not in keep]
+        for s in data.get("scope", {}).values():
+            if name in (s.get("cfgs") or []):
+                s["cfgs"] = [c for c in s["cfgs"] if c != name]
+                data["_dirty"] = 1
         if len(mine) >= len(data["order"]):
             mine = mine[1:]
         for n in mine:
             data["states"].pop(n, None)
             data.get("cfg", {}).pop(n, None)
         data["order"] = [n for n in data["order"] if n not in mine]
-        if mine:
+        for n in mine:
+            data.get("scope", {}).pop(n, None)
+        if mine or data.pop("_dirty", None):
             _save(doc, data)
     if name in per:
         per.pop(name)
@@ -334,8 +362,8 @@ def config_deleted(doc, name):
 
 
 def linked(doc):
-    ""
-
+    """Link Display States to configurations: on unless turned off, as SolidWorks starts (kept by
+    asmdisplay, which switches the states when a configuration is shown)."""
     try:
         from . import asmdisplay
         return asmdisplay.linked(doc)
@@ -357,8 +385,8 @@ def _per_config(doc):
 
 
 def _remember(doc, cfg, name):
-    ""
-
+    """Linked: the configuration comes back to this state when it is shown again (SolidWorks keeps
+    the last display state used in each configuration)."""
     if not linked(doc):
         return
     try:
@@ -383,6 +411,57 @@ def state_config(doc, name, data=None, per=None):
     return cfg
 
 
+def scope_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(SCOPE_PARAM, False)
+    except Exception:
+        return False
+
+
+def scope(doc, name, data=None):
+    """(mode, configurations) of a display state: mode "this" (its own configuration), "all" or "spec"."""
+    data = data if data is not None else _data(doc)
+    s = data.get("scope", {}).get(name) or {}
+    mode = s.get("mode") if s.get("mode") in ("this", "all", "spec") else "this"
+    return mode, list(s.get("cfgs") or [])
+
+
+def set_scope(doc, name, mode, cfgs=()):
+    data = _data(doc)
+    sc = data.setdefault("scope", {})
+    cfgs = [c for c in cfgs if c]
+    if mode == "spec" and not cfgs:
+        mode = "this"
+    if mode == "this":
+        sc.pop(name, None)
+    else:
+        sc[name] = {"mode": mode, "cfgs": cfgs if mode == "spec" else []}
+    _save(doc, data)
+
+
+def in_config(doc, name, cfg, data=None, per=None):
+    """Whether a display state is listed in configuration cfg (with the display states linked)."""
+    data = data if data is not None else _data(doc)
+    if scope_on():
+        mode, cfgs = scope(doc, name, data)
+        if mode == "all":
+            return True
+        if mode == "spec":
+            return cfg in cfgs
+    return state_config(doc, name, data, per) in (None, cfg)
+
+
+def config_names(doc):
+    try:
+        from . import configmanager
+        t = configmanager.table(doc)
+        if t is not None:
+            return list(t.names())
+    except Exception as _fw_err:
+        _fw_log("displaystates.py:cfgnames", _fw_err)
+    return [_config(doc)]
+
+
 def listed(doc):
     """The display states the ConfigurationManager lists now: the active configuration's when
     linked, all of them when not."""
@@ -391,11 +470,11 @@ def listed(doc):
     if not linked(doc):
         return order
     cfg, per = _config(doc), _per_config(doc)
-    return [n for n in order if state_config(doc, n, data, per) in (None, cfg)]
+    return [n for n in order if in_config(doc, n, cfg, data, per)]
 
 
 class PropertiesPanel:
-    ""
+    """SolidWorks' Display State Properties: the name, and Link Display States to configurations."""
 
     def __init__(self, doc, name):
         self.doc, self.name = doc, name
@@ -414,11 +493,54 @@ class PropertiesPanel:
         self.link.setObjectName("SWDisplayStatePropLink")
         self.link.setChecked(linked(doc))
         inner.addWidget(self.link)
+        self.scope_box = None
+        if scope_on():
+            self._scope_ui(inner)
         self.note = QtWidgets.QLabel("")
         self.note.setWordWrap(True)
         inner.addWidget(self.note)
         lay.addWidget(box)
         lay.addStretch(1)
+
+    def _scope_ui(self, inner):
+        """Configurations: This configuration / All configurations / Specify configurations (with the list),
+        shown while Link Display States to configurations is ticked."""
+        self.scope_box = QtWidgets.QGroupBox("Configurations")
+        self.scope_box.setObjectName("SWDisplayStatePropScope")
+        v = QtWidgets.QVBoxLayout(self.scope_box)
+        mode, cfgs = scope(self.doc, self.name)
+        own = state_config(self.doc, self.name) or _config(self.doc)
+        self.scope_radios = {}
+        for key, text in zip(("this", "all", "spec"), SCOPES):
+            r = QtWidgets.QRadioButton(text)
+            r.setObjectName("SWDisplayStatePropScope_" + key)
+            r.setChecked(key == mode)
+            r.toggled.connect(lambda *_: self._scope_shown())
+            v.addWidget(r)
+            self.scope_radios[key] = r
+        self.scope_list = QtWidgets.QListWidget()
+        self.scope_list.setObjectName("SWDisplayStatePropScopeList")
+        for c in config_names(self.doc):
+            it = QtWidgets.QListWidgetItem(c)
+            it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
+            it.setCheckState(QtCore.Qt.Checked if (c in cfgs or (mode != "spec" and c == own)) else QtCore.Qt.Unchecked)
+            self.scope_list.addItem(it)
+        v.addWidget(self.scope_list)
+        inner.addWidget(self.scope_box)
+        self.link.toggled.connect(lambda *_: self._scope_shown())
+        self._scope_shown()
+
+    def _scope_shown(self):
+        if self.scope_box is None:
+            return
+        self.scope_box.setVisible(self.link.isChecked())
+        self.scope_list.setVisible(self.scope_radios["spec"].isChecked())
+
+    def scope_value(self):
+        mode = next(k for k, r in self.scope_radios.items() if r.isChecked())
+        cfgs = [self.scope_list.item(i).text() for i in range(self.scope_list.count())
+                if self.scope_list.item(i).checkState() == QtCore.Qt.Checked]
+        return mode, cfgs
 
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel    # sketchfirst-1126
@@ -431,6 +553,9 @@ class PropertiesPanel:
                 rename(self.doc, self.name, new)
             if self.link.isChecked() != linked(self.doc):
                 set_linked(self.doc, self.link.isChecked())
+            if self.scope_box is not None and self.link.isChecked():
+                mode, cfgs = self.scope_value()
+                set_scope(self.doc, new or self.name, mode, cfgs)
         except Exception as error:
             self.note.setText(str(error))
             return False
@@ -499,7 +624,7 @@ class ConfigPane(QtWidgets.QWidget):
         lay.addWidget(self.title)
         self.list = QtWidgets.QListWidget(self)
         self.list.setObjectName("SWConfigDisplayStateList")
-        self.list.setEditTriggers(QtWidgets.QAbstractItemView.EditKeyPressed)
+        self.list.setEditTriggers(QtWidgets.QAbstractItemView.EditKeyPressed)     # F2 renames, as SolidWorks
         self.list.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._menu_at)
         self.list.itemDoubleClicked.connect(lambda item: self.activate(item))
@@ -670,7 +795,7 @@ class DisplayStatesWindow(QtWidgets.QDialog):
             item.setData(QtCore.Qt.UserRole, n)
             self.list.addItem(item)
         if not names(doc):
-
+            # nothing kept yet: the look as it is counts as the first display state, as SolidWorks' default one
             item = QtWidgets.QListWidgetItem(default_name(doc) + "  (active)")
             font = QtGui.QFont(item.font())
             font.setBold(True)
@@ -861,6 +986,11 @@ _META_UNDO = []
 
 
 def register():
+    try:
+        from . import dispstyle          # dispstyle-050: the Display Style kept in the file and in each display state
+        dispstyle.install()
+    except Exception as _fw_err:
+        _fw_log("displaystates.py:dispstyle", _fw_err)
     if not _META_UNDO:
         _META_UNDO.append(_MetaUndo())
         App.addDocumentObserver(_META_UNDO[0])

@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Welded Corner (Sheet Metal tab > Corners).
 
+Pick a face of a closed corner's gap: the gap is filled with weld, as in SolidWorks:
+- Corner to Weld: a side face of the corner's gap.
+- Stopping Point (optional): a vertex, edge or face where the weld stops; the weld runs from the
+  stopping point's plane to the end of the corner you picked.
+- Add fillet, with its radius: a fillet weld in the corner's inside edge along the weld.
+- Add texture: the weld is drawn with a weld bead texture over the part's colour.
+- Add weld symbol: a weld symbol on a leader from the weld (Weld Symbol... sets it, as in Weld Bead;
+  by default a square groove weld, or a fillet weld of the fillet radius).
 
-
-
-
-
-
-
-
-
-
-
+As in SolidWorks the weld is not in the flat pattern: Flatten takes the weld out before unfolding.
+"""
 
 _FW_SEEN = set()
 

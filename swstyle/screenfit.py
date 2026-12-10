@@ -79,10 +79,10 @@ def _home_window(w):
 
 
 def home(w):
-    ""
-
-
-
+    """fh262: the first time a dialog shows, it opens on the screen of the window it belongs to (SolidWorks and
+    Windows put a dialog over its program's window). One made with no parent was placed by the system and could
+    open on another monitor (Mass Properties at 1130,2340 on the PC, below the screen FreeCAD was on). A dialog
+    the user moved is left where it is when it shows again. True when it was moved."""
     if w.property("fw_screenfit_homed"):
         return False
     w.setProperty("fw_screenfit_homed", True)

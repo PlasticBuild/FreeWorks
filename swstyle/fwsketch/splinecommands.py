@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' spline tools on stock FreeCAD, for the splines the FreeWorks tools make:
 
+    FreeWorks_InsertSplinePoint   click on a spline: a new spline point there, the shape stays
+    FreeWorks_SimplifySpline      the Simplify Spline box: fewer points within a tolerance
+    FreeWorks_RelaxSpline         the natural spline through the same points (handles let go)
+    FreeWorks_SplineProportional  dragging an end scales and turns the whole spline (a switch)
+    FreeWorks_ShowCurvatureCombs, FreeWorks_ShowInflectionPoints, FreeWorks_ShowMinimumRadius
+                                  per-spline displays (splineshow.py)
 
-
-
-
-
-
-
-
-
-
-
+Pick first or tool first, as SolidWorks: with a spline (or one of its points) picked each acts on
+it at once; with none it waits for a click on a spline ("Pick a spline"), Esc or a right click
+lets it go. Insert Spline Point stays for more points until Esc. When a FreeWorks spline is
+right-clicked, FreeCAD's shortcut menu gets the same entries at its end (menu_spy)."""
 
 _FW_SEEN = set()
 
@@ -29,7 +29,7 @@ def _fw_log(site, err):
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from .. import unitbox
+from .. import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import splineedit as E
 from . import splineshow
@@ -133,6 +133,59 @@ def insert(gdoc, sketch, geo, point):
     return at
 
 
+ADD_CONTROLS = "FwSplineAddControls"
+
+
+def add_controls_on():
+    """2D Add Tangency Control / Add Curvature Control (SolidWorks): a spline point with a driving
+    handle where you click, the shape kept. Off by default (the buttons run Insert Spline Point as
+    before): User parameter .../Sketcher/General, FwSplineAddControls."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(ADD_CONTROLS, False)
+    except Exception:
+        return False
+
+
+def _point_at(sketch, geo, point):
+    """Insert a spline point at point, or take the spline point already there; its index."""
+    at = E.insert_point(sketch, geo, point)
+    if at is not None:
+        return at
+    u = E.nearest_param(sketch, geo, point)
+    knots = E._knot_values(sketch.Geometry[geo])
+    return min(range(len(knots)), key=lambda i: abs(knots[i] - u))
+
+
+def add_control(sketch, geo, point, curvature=False):
+    """SolidWorks Add Tangency (Curvature) Control on a 2D spline: a spline point at point (or the one
+    there) whose tangent handle becomes driving with the spline's own direction and weights there,
+    so the shape stays. Curvature: both sides also get the same radius of curvature (G2), where the
+    spline bends there. Returns the spline point index."""
+    at = _point_at(sketch, geo, point)
+    angle, w1, w2 = E.info(sketch, geo)["sides"][at]
+    E.set_tangent(sketch, geo, at, angle, weight1=w1, weight2=w2, continuity=False)
+    if curvature and hasattr(E, "set_curvature") and hasattr(E, "side_curvatures"):
+        k = [abs(x) for x in E.side_curvatures(sketch, geo, at) if x is not None]
+        if k and min(k) > 1e-9:
+            try:
+                E.set_curvature(sketch, geo, at, 2.0 / (k[0] + k[-1]))
+            except ValueError as err:
+                _fw_log("fwsketch/splinecommands.py:add_control", err)
+    return at
+
+
+def control(curvature):
+    title = "Add curvature control" if curvature else "Add tangency control"
+
+    def act(gdoc, sketch, geo, point):
+        if not through_point(sketch, geo):
+            return None
+        at = _transaction(sketch, title, lambda: add_control(sketch, geo, point, curvature))
+        _redraw(gdoc, sketch, geo)
+        return at
+    return act
+
+
 def show(kind):
     def act(gdoc, sketch, geo):
         on = splineshow.toggle(sketch, kind, [geo])
@@ -157,8 +210,8 @@ def simplify_box():
 
 
 class SimplifyBox(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Simplify Spline: the point counts, Tolerance, Previous, Smooth, OK, Cancel. The
+    sketch shows each step at once (inside one undo step, "Simplify spline"); Cancel takes it back."""
 
     def __init__(self, gdoc, sketch, geo):
         global _box
@@ -205,7 +258,7 @@ class SimplifyBox(QtWidgets.QDialog):
         self.cancel_button.clicked.connect(lambda: self._safe(self.cancel))
         self.rejected.connect(lambda: self._safe(self._close, False))     # Esc or the window's X
         self.tolerance.blockSignals(True)
-        self.tolerance.setValue(round(self.size * 0.01, 3))
+        self.tolerance.setValue(round(self.size * 0.01, 3))   # SolidWorks opens with a first step done
         self.tolerance.blockSignals(False)
         self.tolerance.valueChanged.connect(lambda v: self._safe(self._tolerance_changed, v))
         self.begun = False
@@ -403,7 +456,17 @@ COMMANDS = {
                                        "it bends", "Sketcher_BSplineComb", show(splineshow.INFLECTION), "show"),
     "FreeWorks_ShowMinimumRadius": ("Show Minimum Radius", "Shows where the picked spline bends tightest, and that "
                                     "radius", "Sketcher_BSplineComb", show(splineshow.MINRADIUS), "show"),
+    "FreeWorks_AddTangencyControl": ("Add Tangency Control", "Adds a spline point with a tangent handle where you "
+                                     "click on a spline; the shape stays. Esc ends.", "Sketcher_BSplineInsertKnot",
+                                     control(False), "point"),
+    "FreeWorks_AddCurvatureControl": ("Add Curvature Control", "Adds a spline point with a curvature handle where "
+                                      "you click on a spline; the shape stays. Esc ends.",
+                                      "Sketcher_BSplineInsertKnot", control(True), "point"),
 }
+# with Options > Sketch "Add tangency and curvature controls on 2D splines" off, these two run FreeCAD's
+# Insert Knot as before (the catalog's fallback), so the buttons do what they did
+CONTROLS = ("FreeWorks_AddTangencyControl", "FreeWorks_AddCurvatureControl")
+FALLBACK = "Sketcher_BSplineInsertKnot"
 STYLE_TOO = ("show",)
 
 
@@ -467,6 +530,11 @@ class _Command:
         return {"Pixmap": self.icon, "MenuText": self.text, "ToolTip": self.tip, "CmdType": "ForEdit NoTransaction"}
 
     def IsActive(self):
+        if self.name in CONTROLS and not add_controls_on():
+            try:
+                return bool(Gui.Command.get(FALLBACK).isActive())
+            except Exception:
+                return False
         gdoc, sketch = _edited()
         if sketch is None:
             return False
@@ -475,10 +543,13 @@ class _Command:
                    for g in range(sketch.GeometryCount))
 
     def Activated(self):
+        if self.name in CONTROLS and not add_controls_on():
+            Gui.runCommand(FALLBACK)
+            return
         _safe_run(self.name)
 
 
-
+# --- right-click on a spline: SolidWorks' spline entries in FreeCAD's shortcut menu ------------------
 MENU_ORDER = ("FreeWorks_InsertSplinePoint", "FreeWorks_SimplifySpline", "FreeWorks_RelaxSpline",
               "FreeWorks_SplineProportional", "FreeWorks_ShowCurvatureCombs", "FreeWorks_ShowInflectionPoints",
               "FreeWorks_ShowMinimumRadius")

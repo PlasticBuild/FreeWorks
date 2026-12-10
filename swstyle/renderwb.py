@@ -202,9 +202,9 @@ def _is_metal(obj):
 
 
 def material_card(src):
-    ""
-
-
+    """FreeWorks appearance -> a Render material card (dict) for what a view of src shows, or None when any of it is
+    transparent (the Render workbench then makes diffuse, glass and mixed materials from colour and transparency by
+    itself). The card keeps the object's own colours, face by face ("Object")."""
     shins, metal, seen = [], True, False
     for leaf in _leaves(src):
         apps = _appearances(leaf)

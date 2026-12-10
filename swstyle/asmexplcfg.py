@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Exploded views in the ConfigurationManager, as SolidWorks lists them.
 
+Each configuration row of an assembly has its exploded views under it (ExplView1), each view its
+Explode Steps and its explode line sketches (3DExplode1). Double-click an exploded view: Explode or
+Collapse (the view's configuration is shown first). Right-click a view: Explode/Collapse, Animate
+explode/collapse, Edit Feature, Smart Explode Lines, Delete; a step: Edit Step, Delete Step; an
+explode line sketch: Edit Sketch, Delete.
 
-
-
-
-
-
-
-
+A view keeps the configuration that was active when it was made (FwConfiguration); a view without
+one belongs to the configuration shown now."""
 
 _FW_SEEN = set()
 
@@ -62,7 +62,7 @@ def views_by_config(doc):
 
 
 def _show_config(view):
-    ""
+    """Show the view's configuration first (SolidWorks explodes only in the configuration shown)."""
     name = config_of(view)
     if name == active_config(view.Document):
         return True
@@ -120,8 +120,8 @@ def delete_view(view):
 
 
 def _remove_views(doc, asm, views):
-    ""
-
+    """Delete Configuration takes the configuration's exploded views with it, as SolidWorks does:
+    each view with its steps and explode line sketches, in one undo step."""
     from . import asmexplode as ax, asmexplines as el
     doc.openTransaction("Delete Configuration")
     try:
@@ -196,7 +196,7 @@ def _rows(page, item, name, doc):
             si.setData(0, cm.ROLE, ("explstep", v.Name, st.Name))
             si.setIcon(0, _icon("ASSEMBLIES_EXPLODED_VIEW"))
             vi.addChild(si)
-
+            # SolidWorks lists the components each step moves under it
             for comp in (ax.step_components(asm, st) if asm is not None else []):
                 ci = QtWidgets.QTreeWidgetItem([ax.display_name(comp)])
                 ci.setData(0, cm.ROLE, ("explcomp", v.Name, st.Name, comp.Name))
@@ -279,7 +279,7 @@ def install():
         except Exception as error:
             App.Console.PrintLog("FreeCAD: exploded view menu: %s\n" % error)
         out = list(entries0(self, item))
-
+        # SolidWorks: right-click a configuration > New Exploded View
         if d[0] in ("config", "default"):
             doc = App.ActiveDocument
             asm = ac.assembly_of(doc) if doc is not None else None

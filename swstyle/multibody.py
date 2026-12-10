@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks multibody parts on a FreeCAD PartDesign Body.
 
+SolidWorks keeps every separate piece of a part as its own solid body, lists them in a
+"Solid Bodies(N)" folder of the FeatureManager tree, and has features that work on whole
+bodies. FreeCAD 1.1 can hold several solids in one Body (Body.AllowCompound, on for new
+parts), so the SolidWorks behaviour is built on that one Body:
 
+- Solid Bodies(N) folder in the tree, one row per solid, named after the last feature that
+  made or changed it (Boss-Extrude1, Fillet2, Boss-Extrude3[1]...). The eye hides a body,
+  right-click > Appearance colours it, Delete inserts a Body-Delete/Keep feature.
+- Merge result check box on Extrude and Revolve (and the other boss features): off keeps the
+  new solid separate even where it touches the others.
+- Body-Delete/Keep, Body-Move/Copy, Combine (Add / Subtract / Common) and Mirror of bodies,
+  as features in the Body's history with their own PropertyManager.
+- A Body made in an older file (AllowCompound off) is switched on as soon as a feature would
+  leave several pieces, instead of FreeCAD's "Result has multiple solids" error.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Bodies are found again after a rebuild by their place (centre of mass) and size, the way
+SolidWorks keeps a body picked when the feature before it changes a little.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -55,7 +55,7 @@ ROW_TYPE = "SWStyle::SolidBody"
 NOMERGE_TYPE = "SWStyle::NoMerge"
 OP_TYPES = ("SWStyle::DeleteKeep", "SWStyle::MoveCopy", "SWStyle::Combine", "SWStyle::MirrorBody")
 MERGE_BOX = "SWStyle_MergeResult"
-
+# Boss features that SolidWorks gives a Merge result box.
 BOSS_TYPES = {
     "PartDesign::Pad", "PartDesign::Revolution", "PartDesign::AdditiveLoft",
     "PartDesign::AdditivePipe", "PartDesign::AdditiveHelix",
@@ -63,7 +63,7 @@ BOSS_TYPES = {
     "PartDesign::AdditiveBox", "PartDesign::AdditiveCylinder", "PartDesign::AdditiveSphere", "PartDesign::AdditiveCone",
     "PartDesign::AdditiveEllipsoid", "PartDesign::AdditiveTorus", "PartDesign::AdditivePrism", "PartDesign::AdditiveWedge",
 }
-PICKED = (0.0, 2 / 3, 1.0)
+PICKED = (0.0, 2 / 3, 1.0)   # SolidWorks' picked blue #00aaff
 
 
 # ---- solids of a Body -----------------------------------------------------------------
@@ -109,7 +109,7 @@ def _listed_feature(body):
     solid) the last feature before it that has one."""
     tip = _shown_feature(body)
     if tip is not None:
-
+        # a feature that failed has no solid: SolidWorks keeps listing the body as the features
         # before it left it (Solid Bodies(1) stays), so the last one with a solid stands in
         feature, steps = tip, 0
         while feature is not None and steps < 500 and _failed_or_empty(feature):
@@ -148,8 +148,8 @@ def _same_print(a, b, tol=1e-6):
 
 
 def _source_label(feature):
-    ""
-
+    """The label the SolidWorks tree shows for what made this shape (a no-merge helper
+    stands for its Extrude)."""
     proxy = getattr(feature, "Proxy", None)
     if getattr(proxy, "Type", None) == NOMERGE_TYPE and getattr(feature, "Source", None) is not None:
         return feature.Source.Label
@@ -172,8 +172,8 @@ def _chain(body):
 
 
 def solids(body):
-    ""
-
+    """[(name, solid)] of the Body as shown, named the SolidWorks way: after the last feature
+    that made or changed the body, with [1], [2]... when one feature left several."""
     tip = _listed_feature(body)
     if tip is None:
         return []
@@ -502,13 +502,19 @@ CUT_TYPES = {
     "PartDesign::SubtractivePrism", "PartDesign::SubtractiveWedge",
 }
 _clash_cache = {}
-
+# FreeWorks' own Python features that take Merge result / Feature Scope this way (boundaryboss.py)
 PY_BOSS_KINDS = ("BoundaryBoss",)
 PY_CUT_KINDS = ("BoundaryCut",)
 
 
 def is_cut(obj):
-    return obj.TypeId in CUT_TYPES or getattr(obj, "SWStyleKind", "") in PY_CUT_KINDS
+    if obj.TypeId in CUT_TYPES or getattr(obj, "SWStyleKind", "") in PY_CUT_KINDS:
+        return True
+    try:
+        from . import surfacescope      # surfacescope-050: Cut With Surface and Thickened Cut (switch on)
+        return surfacescope.is_scoped_cut(obj)
+    except ImportError:
+        return False
 
 
 def _scoped_copies(helper, source, before):
@@ -548,8 +554,8 @@ def is_boss(obj):
 
 
 def _interfering(pieces):
-    ""
-
+    """True when two of the solids overlap. FreeCAD's own features then fuse them together
+    (OpenCASCADE takes a compound argument as one), which SolidWorks never does."""
     try:
         key = tuple(p.hashCode() for p in pieces)
     except Exception:
@@ -605,12 +611,12 @@ def _placed_tool(source):
 
 
 class NoMerge:
-    ""
+    """Hidden step after a boss or cut in a multibody part.
 
-
-
-
-
+    Merge off (boss features): the shape before the boss plus the boss's own solid, side by side.
+    Merge on: the SolidWorks result when the bodies before overlap each other (FreeCAD would fuse
+    them all): a boss merges with the bodies it touches only, a cut cuts each body on its own.
+    With one body, or bodies apart, FreeCAD's own result is kept as it is."""
     Type = NOMERGE_TYPE
 
     def __init__(self, obj, source):
@@ -880,8 +886,8 @@ def _add_helper(feature, body, merge):
 
 
 def scope(doc):
-    ""
-
+    """Gives each boss or cut that follows overlapping bodies its hidden step, so it changes only
+    the bodies SolidWorks would. Returns True when it added one."""
     added = False
     for body in bodies(doc):
         if not getattr(body, "AllowCompound", False):
@@ -937,7 +943,7 @@ class MergeBox(QtCore.QObject):
         self.box.setToolTip("Off: the new feature stays a separate solid body (Solid Bodies folder).")
         self.box.setChecked(merged(feature))
         base = getattr(feature, "BaseFeature", None)
-
+        # the first feature has nothing to merge with: SolidWorks shows no Merge result there (never greyed)
         self.box.setVisible(base is not None)
         self.box.toggled.connect(self.toggled)
 
@@ -957,9 +963,9 @@ SCOPE_BOX = "SWStyle_FeatureScope"
 
 
 class ScopeBox(QtCore.QObject):
-    ""
-
-
+    """SolidWorks' Feature Scope box on a cut or a boss in a multibody part: All bodies / Selected
+    bodies, Auto-select, and the bodies the feature changes (ticked in the list or clicked in the
+    view). A boss merges with the bodies picked only; the others stay separate bodies."""
 
     def __init__(self, owner, feature):
         super().__init__(owner)
@@ -1050,13 +1056,13 @@ def install_pm(view):
     if not cut and feature.TypeId not in BOSS_TYPES:
         return
     if cut and (view.findChild(QtWidgets.QGroupBox, SCOPE_BOX) is not None or len(_base_solids(feature)) < 2):
-        return
+        return      # Feature Scope shows in multibody parts only, as in SolidWorks
     if not cut and view.findChild(QtWidgets.QCheckBox, MERGE_BOX) is not None:
         if view.findChild(QtWidgets.QGroupBox, SCOPE_BOX) is None and len(_base_solids(feature)) > 1:
             _add_scope(view, feature)       # the boss's Feature Scope (multibody parts), features/164
         return
     if not cut and not _base_solids(feature):
-        return
+        return      # SolidWorks shows Merge result only once there is a body to merge with
     boxes = [w for w in view.findChildren(QtWidgets.QWidget) if w.inherits("QSint::ActionGroup")]
     target = None
     for group in boxes:
@@ -1583,7 +1589,7 @@ class SolidBodyRowView:
         return True
 
     def onDelete(self, vobj, subelements):
-
+        # SolidWorks: deleting a body inserts a Body-Delete/Keep feature.
         obj = vobj.Object
         QtCore.QTimer.singleShot(0, lambda: start_op("DeleteKeep", obj.Document, [obj]))
         return False
@@ -1674,9 +1680,9 @@ def _row_solid(row_obj):
 
 
 def insert_rows_into_new_part(rows):
-    ""
-
-
+    """SolidWorks' Insert into New Part: each picked body becomes a new part of its own (its
+    first feature, Stock-<body>, holds the body and stays linked to it: a change here shows there
+    on its next rebuild, until Break link)."""
     from . import createassembly
     made = []
     for row in rows:
@@ -1722,9 +1728,9 @@ _ISO_BARS = {}          # doc name -> the Isolate bar shown for its isolated bod
 
 
 def _isolate_bar(doc):
-    ""
-
-
+    """SolidWorks' Isolate pop-up over the view while bodies are isolated (as for components and for
+    Bodies, asmisolate / displayextras): Save as Display State and Exit Isolate (usage run vd191: the
+    Solid Bodies rows' Isolate had no way out but the right-click)."""
     _drop_isolate_bar(doc)
     try:
         mw = Gui.getMainWindow()
@@ -1808,7 +1814,7 @@ def _rows_of(doc):
 
 
 def save_bodies_page(doc, rows=()):
-    ""
+    """SolidWorks' Save Bodies: the bodies, a file name each, and Create Assembly as a choice."""
     from . import createassembly
     if Gui.Control.activeDialog():
         return None
@@ -1819,8 +1825,8 @@ def save_bodies_page(doc, rows=()):
 
 
 def ensure_folder(doc):
-    ""
-
+    """For a new part (newdoc): makes the folder before the Material row and the Body, so it sits
+    above them in the tree like SolidWorks' Solid Bodies folder. Hidden until there is a body."""
     box = folder(doc)
     if box is None:
         box = _make_folder(doc)
@@ -1863,8 +1869,8 @@ def is_helper(obj):
 
 
 def _set_label(obj, text):
-    ""
-
+    """FreeCAD keeps labels unique, but SolidWorks names a body like its feature (Combine1 the
+    feature, Combine1 the body): the row's label gets invisible zero-width spaces when needed."""
     if obj.Label.replace(_GAP, "") == text and obj.Label.startswith(text):
         return
     taken = {o.Label for o in obj.Document.Objects if o != obj}
@@ -1956,7 +1962,7 @@ def sync(doc):
         box.Count = count
     _set_label(box, "Solid Bodies(%d)" % count)
     if App.GuiUp and box.ViewObject is not None and box.ViewObject.ShowInTree != bool(count):
-        box.ViewObject.ShowInTree = bool(count)
+        box.ViewObject.ShowInTree = bool(count)   # SolidWorks shows the folder once there is a body
     # The folder and rows only hold settings: they never need a rebuild.
     for obj in [box] + rows(doc):
         try:
@@ -2025,7 +2031,7 @@ def later(doc):
             _fw_log("multibody.py:1696", _fw_err)
             return
         try:
-            from . import cleanfiles
+            from . import cleanfiles      # a file saved clean gets its FreeWorks classes back first
             cleanfiles.restore(d)
         except Exception as _fw_err:
             _fw_log("multibody.py:1681", _fw_err)
@@ -2129,7 +2135,7 @@ class MoveCopy(_BodyOp):
             obj.addProperty("App::PropertyVector", "RotateCenter", "Rotate", "Rotation origin")
         if "RotateAngles" not in props:
             obj.addProperty("App::PropertyVector", "RotateAngles", "Rotate", "Angles about X, Y, Z in degrees")
-
+        # SolidWorks' Translate and Rotate references, and the Constraints (mates) mode
         for name, kind, group, tip in (
                 ("TranslateMode", "App::PropertyEnumeration", "Translate", "Delta XYZ, along a picked edge, or from one vertex to another"),
                 ("TranslateDir", "App::PropertyVector", "Translate", "The picked edge's direction"),
@@ -2199,8 +2205,8 @@ class MoveCopy(_BodyOp):
 
 
 def euler_rotation(angles):
-    ""
-
+    """SolidWorks' Euler's angular rotation: yaw about the model's up axis (Y), then pitch about
+    the turned X axis, then roll about the twice-turned Z axis (intrinsic Y-X'-Z'')."""
     yaw, pitch, roll = angles.x, angles.y, angles.z
     return App.Rotation(App.Vector(0, 1, 0), yaw).multiply(
         App.Rotation(App.Vector(1, 0, 0), pitch)).multiply(App.Rotation(App.Vector(0, 0, 1), roll))
@@ -2639,7 +2645,7 @@ def _box_visible(w, on):
 
 
 class BodyOpPanel:
-    ""
+    """SolidWorks-style PropertyManager for the body features."""
 
     def __init__(self, obj, new):
         ACTIVE_PANEL[:] = [self]
@@ -2669,7 +2675,7 @@ class BodyOpPanel:
             layout.addWidget(self.keep)
             layout.addWidget(self._title("Bodies to Delete/Keep"))
         elif self.kind == "SWStyle::MoveCopy":
-
+            # SolidWorks: Bodies to Move/Copy, Translate and Rotate are three groups of their own (the
             # task panel's boxes, titled by each form); the first box's title names the bodies list
             self.form.setWindowTitle("Bodies to Move/Copy")
         elif self.kind == "SWStyle::Combine":
@@ -2705,15 +2711,15 @@ class BodyOpPanel:
         self.list.setMinimumHeight(70)
         self.list.setMaximumHeight(90)   # pkg447: a selection box, not the rest of the page (190 px before); the dot drags it taller
         self.list.installEventFilter(_Focus(self, "Bodies", self.list))
-        from . import pmboxes
+        from . import pmboxes           # SolidWorks' menu: Clear Selections and Delete (grey off an item)
         pmboxes.bind(self.list, _weak(self._remove_body), _weak(self._clear_bodies))
         if self.kind in ("SWStyle::DeleteKeep", "SWStyle::MoveCopy"):
-
+            # an empty bodies box: OK keeps the page and says what it needs (pmkeys.empty_box), as SolidWorks
             self.list.setProperty("swNeed", True)
             self.list.setToolTip("Bodies to delete or keep" if self.kind == "SWStyle::DeleteKeep" else "Bodies to move or copy")
         layout.addWidget(self.list)
         if self.kind == "SWStyle::DeleteKeep":
-
+            # SolidWorks 2026: the small bodies picked by size (Tools > Selection > Select Bodies by Size)
             self.by_size = QtWidgets.QPushButton("Select Bodies by Size...")
             self.by_size.setObjectName("SWStyle_BodiesBySize")
             self.by_size.setToolTip("Picks the bodies no bigger than a percent of the part")
@@ -2721,13 +2727,13 @@ class BodyOpPanel:
             layout.addWidget(self.by_size)
         self._preview_node = None
         if self.kind == "SWStyle::Combine":
-
+            # SolidWorks' Combine PM: Show Preview draws the combined body (cyan) over the part
             self.preview_button = QtWidgets.QPushButton("Show Preview")
             self.preview_button.setObjectName("SWStyle_CombinePreview")
             self.preview_button.setToolTip("Shows the combined body")
             self.preview_button.clicked.connect(self._show_preview)
             layout.addWidget(self.preview_button)
-
+            # SolidWorks 2024: the bodies can be made see-through while the Combine PM is open, to
             # pick bodies inside or behind others; they are opaque again when it closes
             self.see_through = QtWidgets.QCheckBox("Body transparency")
             self.see_through.setObjectName("SWStyle_CombineTransparency")
@@ -2741,7 +2747,7 @@ class BodyOpPanel:
             self.copies = QtWidgets.QSpinBox()
             self.copies.setRange(1, 1000)
             self.copies.setObjectName("SWStyle_Copies")
-            self.copies.setToolTip("Number of Copies")
+            self.copies.setToolTip("Number of Copies")      # SolidWorks: the box beside Copy
             self.copies.setValue(obj.Copies)
             self.copies.setEnabled(obj.Copy)
             self.copy.toggled.connect(self._set_copy)
@@ -2816,11 +2822,11 @@ class BodyOpPanel:
             self.mode_button = QtWidgets.QPushButton()
             self.mode_button.setObjectName("SWStyle_MoveCopyMode")
             self.mode_button.clicked.connect(self._toggle_mode)
-
+            # SolidWorks' Constraints / Translate/Rotate button sits at the foot of the PM: under the
             # Rotate group, or under the mates in Constraints mode (_show_mode moves it)
             self._mate_value_shown()
             self._show_mode()
-
+            # SolidWorks' triad at the bodies: drag an arm to move, a ring to turn
             from . import bodytriad
             self.triad = bodytriad.show(self)
         if self.kind == "SWStyle::MirrorBody":
@@ -2912,9 +2918,9 @@ class BodyOpPanel:
         self._gate_ok()
 
     def _nothing_picked(self):
-        ""
-
-
+        """Delete/Keep and Move/Copy with no body picked: SolidWorks keeps the page open and asks for
+        the bodies (an Enter or a direct OK made a feature that did nothing, with an undo step of its
+        own). Same words and place as the page's check (pmkeys.empty_box, the list's swNeed)."""
         why = {"SWStyle::DeleteKeep": "Select the bodies to delete or keep first.",
                "SWStyle::MoveCopy": "Select the bodies to move or copy first."}.get(self.kind)
         obj = self.obj() if why else None
@@ -2929,8 +2935,8 @@ class BodyOpPanel:
         return True
 
     def _ready(self):
-        ""
-
+        """Combine needs its bodies before OK (SolidWorks greys OK): Add/Common two or more,
+        Subtract a main body and one to take away."""
         if self.kind != "SWStyle::Combine":
             return True
         obj = self.obj()
@@ -2999,7 +3005,7 @@ class BodyOpPanel:
         got, self._preview_node = getattr(self, "_preview_node", None), None
         if got is not None:
             try:
-                got[0].removeChild(got[1])
+                from . import scenedetach; scenedetach.detach_later(got[0], got[1])   # issue #17: not mid-traversal
             except Exception as _fw_err:
                 _fw_log("multibody.py:2581", _fw_err)
 
@@ -3199,7 +3205,7 @@ class BodyOpPanel:
         if home.indexOf(self.mode_button) < 0:
             home.addWidget(self.mode_button)
         self.mode_button.show()
-
+        # SolidWorks' button at the foot of the PM switches between the two
         self.mode_button.setText("Translate/Rotate" if on else "Constraints")
         self.mate_list.clear()
         for line in self.obj().Mates:
@@ -3293,7 +3299,7 @@ class BodyOpPanel:
         if self.kind == "SWStyle::DeleteKeep" and not list(getattr(obj, "Bodies", None) or []):
             from . import surfdelkeep
             if picked in surfdelkeep.surface_bodies(self.doc):
-
+                # SolidWorks lists surface bodies in the same box: a surface body picked first in a part
                 # that also has a solid body goes to the surface Delete/Keep Body (Body-Delete/Keep<n>)
                 self.reject()
                 Gui.Selection.clearSelection()
@@ -3432,7 +3438,7 @@ class BodyOpPanel:
 
 
 class _Focus(QtCore.QObject):
-    ""
+    """Clicking a pick box makes the next pick in the view go to it (SolidWorks' pink box)."""
 
     def __init__(self, panel, target, widget):
         super().__init__(widget)
@@ -3493,8 +3499,8 @@ _compound_fixing = set()
 
 
 def _check_compound(obj):
-    ""
-
+    """FreeCAD's "Result has multiple solids" on a Body from an older file: SolidWorks just makes
+    two bodies, so the Body is allowed several solids and rebuilt."""
     try:
         if obj.isValid() or not _solid_feature(obj):
             return
@@ -3545,7 +3551,7 @@ def _drop_orphans(doc_name, gone):
 
 
 class _SelectionWatch:
-    ""
+    """A row picked in the folder shows its body in SolidWorks' picked blue."""
 
     def _changed(self, doc_name):
         now = set()
@@ -3636,7 +3642,7 @@ class _OpCommand:
     def IsActive(self):
         doc = App.ActiveDocument
         if doc is not None and self.kind == "DeleteKeep" and not bodies(doc):
-            from . import surfdelkeep
+            from . import surfdelkeep            # a part of surface bodies only (SolidWorks lists those too)
             return surfdelkeep.applies(doc)
         return doc is not None      # bodyfirst-1126: no Body in the part opens a page that says what to do (no grey button)
 
@@ -3675,7 +3681,7 @@ def install():
         # FreeCAD 1.1 sends no restore signals to Python: restorehook reports opened files instead
         from . import restorehook
         restorehook.on_restored(_observer.slotFinishRestoreDocument)
-        from . import cleanfiles
+        from . import cleanfiles          # saved files open clean without FreeWorks
         cleanfiles.install()
     if App.GuiUp:
         for name, (kind, text, tip, icon) in COMMANDS.items():

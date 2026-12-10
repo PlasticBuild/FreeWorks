@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' envelope tools, beyond making a component an envelope (asminsert):
 
-
-
-
-
-
-
-
-
+- An envelope's right-click: Select Using Envelope... (the components inside, crossing or outside
+  it are selected) and Show/Hide Using Envelope... (for components inside, crossing and outside:
+  leave its show/hide state as it is, show it, or hide it).
+- Advanced Component Selection: the "Envelope Select" property with the conditions
+  is inside / is crossing / is outside, its value the envelope's name (empty: any envelope).
+- Bills of materials in drawings leave the envelope components out (and the ones set to Exclude
+  from bill of materials), as the assembly's own BOM does; mass properties already leave them out.
+"""
 
 _FW_SEEN = set()
 

@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""What SolidWorks does not let you edit: a frozen feature and a rolled-back one.
 
+In SolidWorks a feature above the Freeze bar is frozen: Edit Feature and Edit Sketch are not
+offered and a double-click does nothing. A feature under the rollback bar is not part of the
+model: it cannot be edited until the part is rolled forward past it. FreeCAD opens either one
+for editing (a double-click in the tree, Edit, or a script). So when an edit starts on one, it
+is closed again at once, and the status bar says why.
 
-
-
-
-
-
-
-
-
-
+rolled_back(obj): a solid feature from the first one after the body's Tip on (the rows the
+rollback bar greys). Sketches and planes stay editable: Stop and Repair rolls back to the
+features built on a sketch with an error, and that sketch is then the one to repair.
+"""
 
 _FW_SEEN = set()
 

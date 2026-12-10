@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""SolidWorks' Edit menu names what Undo and Redo will do: "Undo Boss-Extrude1" rather than just
+"Undo" (1000-hour recording study, interface notes). Here the Edit menu's Undo and Redo take the
+name of the step at the top of FreeCAD's undo and redo lists each time the menu opens, and fall
+back to plain "Undo" / "Redo" when there is nothing to undo or redo. Off with UndoWording.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
@@ -23,8 +23,8 @@ def enabled():
     return paths.params().GetBool(PARAM, True)
 
 
-
-
+# FreeCAD's own step names for the drawing tools FreeWorks shows under its own names (Drawing Tools tab): the
+# undo lists say what the button said, as SolidWorks names a step after its command
 NAMES = {
     "Create ActiveView": "Active 3D View",
     "Create BIM view": "BIM View",
@@ -34,7 +34,7 @@ NAMES = {
 
 
 # features-479: FreeCAD's own feature steps say "Make Pad", "Edit Pocket", "Make AdditivePipe": the undo lists and
-
+# Edit > Undo say the SolidWorks feature instead ("Undo Boss-Extrude", "Edit Cut-Extrude"), as FreeWorks' own pages
 # name their steps after their title
 FEATURE_WORDS = {
     "Pad": "Boss-Extrude", "Pocket": "Cut-Extrude", "Revolution": "Revolve", "Groove": "Cut-Revolve",
@@ -58,7 +58,7 @@ def _feature_words(text):
     return None
 
 
-
+# features-480: SolidWorks names the step that made a body's first solid "Base Extrude" (SW read FE-1, 11-27:
 # Edit > "Undo Base Extrude" after the first Boss-Extrude1)
 BASE_WORDS = {"Pad": "Base Extrude"}
 
@@ -146,10 +146,10 @@ def _in_edit():
 
 
 def settle(doc):
-    ""
-
-
-
+    """After Undo or Redo SolidWorks shows the model rebuilt as it was before that step. FreeCAD puts the
+    values back but leaves the features marked as needing a rebuild (an Undo of an edit that failed to
+    rebuild kept the error flag and What's Wrong on a model that is fine again): rebuild them then.
+    Not while a sketch or a PropertyManager is open, where the step belongs to that edit."""
     try:
         if doc is None or _in_edit() or not enabled():
             return False

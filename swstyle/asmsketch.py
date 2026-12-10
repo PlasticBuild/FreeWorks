@@ -1,8 +1,8 @@
-""
-
-
-
-
+"""SolidWorks' Sketch command in an assembly: the sketch belongs to the assembly (a layout sketch,
+SolidWorks' 32:00 step in the four-cylinder video), on the plane or flat face picked first, or on the
+plane picked next (the three planes show while it waits, as SolidWorks shows them). Without this the
+command went to Part Design, which asked for an active body or made one inside the assembly.
+Installed at runtime around sketchstart.run (no edit to sketchstart.py)."""
 
 _FW_SEEN = set()
 
@@ -106,7 +106,7 @@ def _planes(asm):
 
 
 class _Pick:
-    ""
+    """Waits for a plane or flat face; the planes show meanwhile (SolidWorks' Sketch, nothing picked)."""
 
     def __init__(self, asm):
         self.asm = asm

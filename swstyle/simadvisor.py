@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The Simulation Advisor, as SolidWorks has it: a Task Pane page that walks through a study.
 
+Its pages follow the active study's type:
 
+- Static, Nonlinear, Buckling, Frequency and Check: Study Advisor, Fixtures Advisor, External Loads Advisor,
+  Connections Advisor, Mesh and Run, Results Advisor;
+- Thermal: Thermal Loads in place of Fixtures and External Loads;
+- Drop Test: Drop Test Setup (the drop and the result options) in place of Fixtures and External Loads;
+- Fatigue: Loading Events (the events and the fatigue data) and no Fixtures, loads, connections or mesh.
 
+Each page lists what the study already holds for its step (a double-click edits it) and the tools for the step.
+A tool the study type cannot use is not listed (simfit decides, as for the Simulation tab). A tick beside each page
+follows the study, so the Advisor always says what is done and what comes next. With no study, the Study Advisor
+asks what you want to find out and starts that type of study.
 
-
-
-
-
-
-
-
-
-
-
-
-
+Simulation tab: New Study > Study Advisor opens it. The Fixtures Advisor, External Loads Advisor, Connections Advisor and
+Results Advisor buttons (SolidWorks' names for them) open their page; their flyouts keep the tools, after the Advisor."""
 
 _FW_SEEN = set()
 
@@ -41,13 +41,13 @@ except ImportError:  # pragma: no cover
 TITLE = "Simulation Advisor"
 INDEX = 90                     # its Task Pane page (no tab of its own on the rail)
 
-
+# the Study page's question, as SolidWorks asks it (interface read READ-LIST-1119, Simulation Advisor) -> study type
 CONCERNS = (("I am concerned about excessive deformation or stresses.", "static"),
             ("I am concerned about the effect of load/unload cycles.", "fatigue"),
             ("I am concerned about sudden collapse under compression.", "buckling"),
             ("I am concerned about excessive shaking.", "frequency"),
             ("I am concerned about temperatures.", "thermomech"))
-
+# SolidWorks' five steps; each Advisor page sits under one of them
 STEPS = ("Study", "Bodies and Material", "Interactions", "Mesh and Run", "Results")
 STEP_OF = {"study": 0, "material": 1, "run": 3, "results": 4}
 SKIP_WELCOME = "SimAdvisorSkipWelcome"
@@ -115,7 +115,7 @@ for _k in ("static", "frequency", "buckling", "nonlinear", "lineardynamic", "che
     ORDER.setdefault(_k, ORDER["static"])
     OPTIONAL.add((_k, "connections"))
 # the Advisor entries on the Simulation tab: key -> (label, page)
-
+# (the big Simulation tab buttons, as SolidWorks names them: interface read swreads/tabs-1106.md; their pictures stay
 # those of the flyout's first tool)
 ENTRIES = (("SIM_StudyAdvisor", "Simulation Advisor", "study", "SIM_Advisor", None),
            ("SIM_FixAdvisor", "Fixtures Advisor", "fixtures", "SIM_Fixed", "Fixtures\nAdvisor"),
@@ -345,7 +345,7 @@ if Gui is not None:
     _ARROW = []
 
     def _arrow():
-        ""
+        """SolidWorks' green arrow in front of each Advisor link (drawn here)."""
         if not _ARROW:
             from PySide import QtGui
             pm = QtGui.QPixmap(12, 12)
@@ -371,7 +371,7 @@ if Gui is not None:
         except Exception as _fw_err:
             _fw_log("simadvisor.py:skip", _fw_err)
 
-
+    # the Study step with no study yet: SolidWorks' welcome, its question, then the study it will make (own words)
     INTRO = {
         "welcome": ("Welcome to the Simulation Advisor",
                     "The Simulation Advisor helps you pick the study for your question, then walks you through its "
@@ -400,7 +400,7 @@ if Gui is not None:
             self.intro = "concern" if _skip_welcome() else "welcome"
             self.make = "static"
             lay = QtWidgets.QVBoxLayout(self)
-
+            # SolidWorks' step box: 1 Study ... 5 Results, the current step bold, a tick once done
             self.stepbox = QtWidgets.QFrame(self)
             self.stepbox.setObjectName("SWSimulationAdvisorSteps")
             self.stepbox.setFrameShape(QtWidgets.QFrame.StyledPanel)
@@ -737,7 +737,7 @@ class _Cmd:
         return App.ActiveDocument is not None
 
     def Activated(self):
-        if self.page == "results":
+        if self.page == "results":                 # SolidWorks: with no results it says so and leaves the page as it is
             a = study()
             if a is not None and not done(a, "run")[0]:
                 QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Results Advisor",

@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Equal Curvature: a spline meets an arc, a line or another spline at a shared end with
+the same tangent and the same curvature there (G2). FreeCAD has no such relation, so it is built from
+the spline's end poles and hidden construction helpers (fwsketch/helpers.py), all held by ordinary
+FreeCAD relations that the solver keeps exact while anything is dragged or dimensioned.
 
+At a clamped end of a B-spline of degree n with end poles P0, P1, P2, end knot spans k1 and k2
+(distances of the first and second interior knots from the end) and weights w0, w1, w2, the
+curvature is  1/R = h / (c * |a|^2)  with  a = P1 - P0,  h = the distance of P2 from the tangent
+line P0P1 (on the side the curve bends to) and  c = n/(n-1) * k2/k1 * w1^2/(w0*w2).
 
+Equal curvature with a circle of radius R centred on O (O on the normal at P0, the side P2 is on):
+  - the right angle at P1 between P1->O and P1->Y, with Y on the line O-P0 past P0, gives
+    |P0Y| = |a|^2 / R  (altitude of the right triangle O P1 Y);
+  - X2, the foot of P2 on that line, is at |P0X2| = h; E on the tangent line with the line X2->E at
+    the fixed angle atan(1/sqrt(c)) to the normal and the right angle at E between X2->E and E->Y
+    gives |P0Y| = h / c.
+Both together: |a|^2 / R = h / c, the curvatures are equal. A line has no curvature: P2 sits on the
+tangent line. Two splines share one hidden centre O, on the normal of the first, each held as above.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The shared end's Tangent (FreeCAD's endpoint tangency, the spline named first: stock's solver refuses
+it the other way round) and every helper relation are named FWEqCurv_<k>_<j>, so the relations lists
+show one Equal Curvature row and Delete takes the whole relation; the helpers then go with it.
+"""
 
 _FW_SEEN = set()
 
@@ -116,8 +116,8 @@ def _has(sketch, a, b):
 
 
 def offer(sketch, a, b):
-    ""
-
+    """True when SolidWorks offers Equal Curvature for edges a and b: a spline and an arc, a line or
+    another spline that meet at their ends, and not already related so."""
     try:
         ka, kb = _kind(sketch, a), _kind(sketch, b)
         if a == b or None in (ka, kb) or "spline" not in (ka, kb):
@@ -273,9 +273,9 @@ def own_tangents(sketch, indices):
 
 
 def joints(sketch, indices):
-    ""
-
-
+    """Of the constraint indices about to be deleted: the Coincidents that keep the joints of the
+    Equal Curvatures whose Tangent they made (it replaced the joint's Coincident): the ends stay
+    together, as in SolidWorks, where only the curvature goes."""
     out = []
     for i in indices:
         try:

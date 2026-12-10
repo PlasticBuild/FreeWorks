@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""The value boxes of a dimension on stock FreeCAD: SolidWorks' Modify box (packages 12 and 15c,
+EditDatumDialog.cpp) and the "Make Dimension Driven?" question (package 12b, Utils.cpp
+askDrivenState). The Modify box edits the dimension inside the transaction that is open when it
+runs: the check (Enter) commits it, the cross (Esc) aborts it; rebuild puts the value into the
+sketch with the box still open; reverse negates a horizontal or vertical dimension; the thumbwheel
+steps the value (Alt a tenth, Ctrl ten steps); Units shows the value in another unit."""
 
 _FW_SEEN = set()
 
@@ -57,7 +57,7 @@ MARK_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
             'stroke="#2b5fb4" stroke-width="1.2" stroke-linecap="round"/></svg>')
 FUNCTIONS = ("sin", "cos", "tan", "sec", "cosec", "cotan", "arcsin", "arccos", "atn", "arcsec", "arccosec",
              "arccotan", "abs", "exp", "log", "sqr", "int", "sgn", "pi")
-
+# SolidWorks' function names that FreeCAD's expressions spell otherwise
 FREECAD_FUNCTIONS = {"atn": "atan", "arcsin": "asin", "arccos": "acos", "sqr": "sqrt", "int": "trunc",
                      "sgn": "sgn", "log": "log"}
 
@@ -66,9 +66,32 @@ FLAT = 1e-7             # rv30: a line shorter or a radius smaller than this (mm
 FLAT_ERROR = "the value leaves a line with no length or a circle with no radius"
 
 
-def freecad_expression(doc, text, target=None):
-    ""
+def set_datum(sketch, index, quantity):
+    """A new value for dimension index. With Mod/FreeWorks NativeSketchDimHold on (swfiles.sw_dim_hold, off by
+    default), the end SOLIDWORKS keeps stays put and the other end moves (featcap-08/09); otherwise, or without
+    that module, FreeCAD's plain setDatum (its solver spreads the change over both ends)."""
+    try:
+        native = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("NativeSketchDimHold", False)
+    except Exception:
+        native = False
+    if not native:
+        # holdstill050: Sketcher/General FwSolveMoveLeast (off by default) holds the start and the line's direction
+        # (featcapr5 107). NativeSketchDimHold, when on, wins: it was there first.
+        from . import holdstill
+        if holdstill.enabled():
+            holdstill.set_datum(sketch, index, quantity)
+            return
+    try:
+        from swfiles import sw_dim_hold
+    except ImportError:
+        sketch.setDatum(index, quantity)
+        return
+    sw_dim_hold.set_datum(sketch, index, quantity)
 
+
+def freecad_expression(doc, text, target=None):
+    """A typed equation (SolidWorks' form: "Width" * 2, sqr(...)) as a FreeCAD expression; target, (sketch, path),
+    is the dimension it goes on (its numbers are in the part's unit)."""
     out = text.strip().lstrip("=")
     try:
         from .. import equations
@@ -99,7 +122,7 @@ MARK_PROP = "FWDimensionMarks"
 
 
 def marked(sketch, index):
-    ""
+    """Mark dimension to be imported into a drawing: on unless taken off (SolidWorks' default)."""
     name = sketch.Constraints[index].Name or ""
     off = (getattr(sketch, MARK_PROP, "") or "").split("\n")
     return not name or name not in off
@@ -142,7 +165,7 @@ def _configs():
 
 
 def unique_dimension_name(sketch):
-    ""
+    """SolidWorks' D1, D2, ... for a dimension with no name."""
     used = {c.Name for c in sketch.Constraints if c.Name}
     n = 1
     while "D%d" % n in used:
@@ -152,6 +175,11 @@ def unique_dimension_name(sketch):
 # tests replace these with answers of their own
 ASK_DRIVEN = []       # callables() -> DRIVEN | DRIVING | CANCEL | None (None = show the box)
 BOX_HOOKS = []        # callables(box) called when a Modify box opens, before exec
+_running_box = None
+
+
+def editor_open():
+    return _running_box is not None
 
 
 def svg_icon(svg, size=16):
@@ -207,8 +235,8 @@ def dimension_zone(text=""):
 
 
 def clear_of_dimension(w, text=""):
-    ""
-
+    """SolidWorks 2026: the Modify box goes where it does not cover the dimension being edited:
+    under it, or over it when there is no room under it, kept inside the main window."""
     try:
         frame = Gui.getMainWindow().geometry()
         zone = dimension_zone(text)
@@ -297,7 +325,7 @@ def settle_over_defining(sketch, index):
 
 # --- the Modify box (12, 15c) -----------------------------------------------------------------------
 class Thumbwheel(QtWidgets.QWidget):
-    ""
+    """SolidWorks' thumbwheel under the value: drag or turn the mouse wheel and the value steps."""
 
     def __init__(self, parent, step, done):
         super().__init__(parent)
@@ -367,9 +395,9 @@ _NUMBER_TAIL = re.compile(r"(-?\d+(?:[.,]\d*)?)\s*([A-Za-z]*)$")
 
 
 class UnitSuggest(QtCore.QObject):
-    ""
-
-
+    """SolidWorks 2026 numeric input: while a number is typed, a short list under the box offers
+    it in each unit (25 mm, 25 cm, 25 in...). Typing goes on in the box; Down/Up pick a row and
+    Enter or Tab puts that unit in; Enter with no row picked commits the value as typed."""
 
     def __init__(self, edit, angle):
         super().__init__(edit)
@@ -438,17 +466,28 @@ class UnitSuggest(QtCore.QObject):
             picked = self.list.currentRow() >= 0
             self.list.hide()
             # a row arrowed into: Esc only closes the list; none: Esc goes on to the box, which
-
+            # closes and drops the typed value in one press (SolidWorks)
             return picked
         if k in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
             self.list.hide()
         return False
 
 
+def _starts(shown, key):
+    """The "=" list's filter: the typed word starts the row (its quotes aside; modifyeq-050: or the $ of $PRP)."""
+    try:
+        from .. import modifyeq
+        if modifyeq.enabled():
+            return modifyeq.matches(shown, key)
+    except Exception as _fw_err:
+        _fw_log("fwsketch/modifybox.py:modifyeq-filter", _fw_err)
+    return shown.lstrip('"').lower().startswith(key)
+
+
 class EquationList(QtCore.QObject):
-    ""
-
-
+    """SolidWorks: "=" typed in the Modify box drops down a list under the value with the part's
+    Global Variables and the functions. Typing goes on in the box and narrows the list to the word
+    being typed; Down/Up pick a row, Enter or a click puts it in, Esc closes the list only."""
 
     def __init__(self, box):
         super().__init__(box)
@@ -485,6 +524,11 @@ class EquationList(QtCore.QObject):
             out += [('"%s"' % n, '"%s"' % n) for n in names]
         out.append(("Functions", None))
         out += [(f, f if f == "pi" else f + "()") for f in FUNCTIONS]
+        try:        # modifyeq-050: Dimensions, File Properties and Measure... (switch, off by default)
+            from .. import modifyeq
+            out = modifyeq.rows(self.box, out)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/modifybox.py:modifyeq-rows", _fw_err)
         return out
 
     def typed(self, text):
@@ -500,7 +544,7 @@ class EquationList(QtCore.QObject):
             if insert is None:
                 head = shown
                 continue
-            if key and not shown.lstrip('"').lower().startswith(key):
+            if key and not _starts(shown, key):
                 continue
             if head is not None:
                 h = QtWidgets.QListWidgetItem(head)
@@ -530,6 +574,15 @@ class EquationList(QtCore.QObject):
         at, word = self._word()
         text = self.edit.text()
         pos = self.edit.cursorPosition()
+        try:        # modifyeq-050: Measure... is worked out now; a typed $ goes with $PRP
+            from .. import modifyeq
+            if modifyeq.enabled():
+                placed = modifyeq.place(self.box, text, at, insert)
+                if placed is None:
+                    return
+                at, insert = placed
+        except Exception as _fw_err:
+            _fw_log("fwsketch/modifybox.py:modifyeq-pick", _fw_err)
         self.edit.setText(text[:at] + insert + text[pos:])
         self.edit.setCursorPosition(at + (insert.index("(") + 1 if insert.endswith("()") else len(insert)))
         self.edit.setFocus()
@@ -609,7 +662,7 @@ class ModifyBox(QtWidgets.QDialog):
         self.rebuild_button = self.button(REBUILD_SVG, "Rebuild the sketch with the current value", self.rebuild)
         for b in (self.check, self.cross, self.rebuild_button):
             row.addWidget(b)
-
+        # SolidWorks' Mark dimension to be imported into a drawing: on for a new dimension
         self.mark_button = self.button(MARK_SVG, "Mark dimension to be imported into a drawing", self.toggle_mark)
         self.mark_button.setObjectName("SketcherModifyMark")
         self.mark_button.setCheckable(True)
@@ -621,7 +674,7 @@ class ModifyBox(QtWidgets.QDialog):
         if self.constraint.Type in ("DistanceX", "DistanceY"):
             self.reverse_button = self.button(REVERSE_SVG, "Reverse the sense of the dimension", self.reverse)
             row.addWidget(self.reverse_button)
-
+        # SolidWorks' configurations button: only in a part with more than one configuration
         self.config_scope = None
         self.config_button = None
         cfg = _configs()
@@ -649,7 +702,7 @@ class ModifyBox(QtWidgets.QDialog):
             row.addWidget(b)
         row.addStretch(1)
         layout.addLayout(row)
-
+        # SolidWorks shows the full name, D2@Sketch1, also for a dimension not named yet (fix233, look audit U5)
         self.name = QtWidgets.QLineEdit(self._name_text(self.constraint.Name), self)
         self.name.setPlaceholderText("Name")
         self.name.setToolTip(kind_of(self.constraint))
@@ -659,7 +712,7 @@ class ModifyBox(QtWidgets.QDialog):
         self.value.setToolTip("%s (Enter a value or start with = to create an equation)" % kind_of(self.constraint))
         self.unit_suggest = UnitSuggest(self.line_edit(), self.angle)
         self.equation_list = EquationList(self)
-
+        # SolidWorks: a dimension an equation drives opens with its equation (="Width" * 2); one on
         # a linked value opens with its value, and a new value changes every dimension on it
         self.expr_path, self.expr0 = self._expression_now()
         self.link_name = None
@@ -681,7 +734,7 @@ class ModifyBox(QtWidgets.QDialog):
         vrow = QtWidgets.QHBoxLayout()
         vrow.setSpacing(1)
         vrow.addWidget(self.value, 1)
-
+        # SolidWorks' arrow at the value: Global Variables, Functions, Link Value
         self.value_menu_button = QtWidgets.QToolButton(self)
         self.value_menu_button.setObjectName("SketcherModifyValueMenu")
         self.value_menu_button.setText("\u25be")
@@ -711,14 +764,14 @@ class ModifyBox(QtWidgets.QDialog):
             menu.addAction(label, lambda u=unit, f=factor: self.show_in_unit(u, f))
         units.clicked.connect(lambda: menu.popup(units.mapToGlobal(QtCore.QPoint(units.width(), 0))))
         self.units = units
-
+        # SolidWorks' Modify box has no Units row (fix233, look audit U5): the units are under the
         # value's arrow (and a unit can be typed with the value)
         units.hide()
         self.setMinimumWidth(170)
         self.adjustSize()
         edit = self.line_edit()
         # the value as shown (to the display precision): kept as it is, not rounded to it, when
-
+        # the box is closed untouched (SolidWorks: Enter on a 36.06 shown keeps 36.0555...)
         self._shown_text = edit.text().strip() if edit is not None else None
         self.initial = self.current_value()
 
@@ -783,7 +836,7 @@ class ModifyBox(QtWidgets.QDialog):
         if self.angle:
             value = math.degrees(value)
         else:
-
+            # SolidWorks: a dimension to a circle's far edge (Arc Condition Max) shows and takes that
             # value; the sketch keeps the near-edge distance
             self.extra = 0.0
             try:
@@ -817,10 +870,10 @@ class ModifyBox(QtWidgets.QDialog):
         return self.value.findChild(QtWidgets.QLineEdit) or self.value.lineEdit()
 
     def typed_value(self):
-        ""
-
-
-
+        """The number typed in the box, in degrees for an angle, else in millimetres; None for an
+        equation or text that is no quantity. The spin box takes typed text only when it loses
+        the focus, and the check mark takes no focus: a value typed and then the check mark
+        clicked (SolidWorks' way) would otherwise be lost (relations stock-08, real-click run)."""
         edit = self.line_edit()
         text = edit.text().strip() if edit is not None else ""
         if not text or text.startswith("=") or self._as_opened(text):
@@ -828,7 +881,7 @@ class ModifyBox(QtWidgets.QDialog):
         try:
             q = App.Units.Quantity(text)
             if q.Unit == App.Units.Unit():
-
+                # a bare number is in the unit the box shows (SolidWorks: 3 in an IPS part is 3 in)
                 return float(q.Value) * (1.0 if self.angle else self.length_factor())
             return float(q.getValueAs("deg" if self.angle else "mm"))
         except Exception as _fw_err:
@@ -901,7 +954,7 @@ class ModifyBox(QtWidgets.QDialog):
                 self.current_value() - extra, "deg" if self.angle else "mm"))
             return
         if self.expr0 and not getattr(self, "_expr_cleared", False):
-
+            # a new value or a new equation replaces the one there (SolidWorks)
             self.sketch.setExpression(self.expr_path, None)
             self._expr_cleared = True
         if expr:
@@ -911,7 +964,7 @@ class ModifyBox(QtWidgets.QDialog):
                 fc = "(%s) - %.12g mm" % (fc, extra)
             from .. import equations
             try:
-
+                # SolidWorks refuses an equation it cannot solve (an unknown name, a circular reference)
                 equations.accept_expression(self.sketch.Document, self.sketch, path, fc,
                                             self.constraint.Name or "the dimension")
             except ValueError:
@@ -920,17 +973,17 @@ class ModifyBox(QtWidgets.QDialog):
                     self._expr_cleared = False
                 raise
         elif abs(extra) > 1e-12:
-            self.sketch.setDatum(self.index, App.Units.Quantity("%.12g mm" % (self.current_value() - extra)))
+            set_datum(self.sketch, self.index, App.Units.Quantity("%.12g mm" % (self.current_value() - extra)))
         else:
             if first and self.scale_first and not self.angle:
                 from . import firstdim
                 self.scaled_by = firstdim.on_first_dimension(self.sketch, self.index, self.current_value())
-            self.sketch.setDatum(self.index, App.Units.Quantity(self.quantity_text()))
+            set_datum(self.sketch, self.index, App.Units.Quantity(self.quantity_text()))
 
     # --- the buttons ----------------------------------------------------------------------------
     def _no_flat_geometry(self, before):
-        ""
-
+        """rv30: a value that leaves a line with no length or a circle with no radius (a 0 height on a
+        rectangle) is refused, as SolidWorks refuses it ("would result in invalid geometry")."""
         from . import invalid
         if invalid.degenerate(self.sketch, FLAT) - before:
             raise ValueError(FLAT_ERROR)
@@ -957,8 +1010,8 @@ class ModifyBox(QtWidgets.QDialog):
         self.select_number()
 
     def value_failed(self, error):
-        ""
-
+        """SolidWorks (package 37): a value the solver cannot reach gets its own box and the old
+        value comes back; other errors go to the status bar."""
         from . import invalid
         if invalid.value_error(error) or FLAT_ERROR in str(error):
             invalid.value_box(self)   # FreeCAD's setDatum (or rv30's check) has put the old value back
@@ -988,6 +1041,11 @@ class ModifyBox(QtWidgets.QDialog):
         self._submenus.append(fn)
         for f in FUNCTIONS:
             fn.addAction(f, lambda t=f: self.insert_text(t if t == "pi" else t + "("))
+        try:        # modifyeq-050: Dimensions, File Properties, Measure... (switch, off by default)
+            from .. import modifyeq
+            modifyeq.add_menus(self, m)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/modifybox.py:modifyeq-menu", _fw_err)
         m.addAction("Link Value...", self.link_value)
         um = QtWidgets.QMenu("Units", m)
         m.addMenu(um)
@@ -1002,8 +1060,8 @@ class ModifyBox(QtWidgets.QDialog):
         self._menu.popup(b.mapToGlobal(QtCore.QPoint(0, b.height())))
 
     def insert_text(self, text):
-        ""
-
+        """Puts text into the value as an equation (SolidWorks: picking a variable or a function
+        starts one with =)."""
         edit = self.line_edit()
         if edit is None:
             return
@@ -1034,8 +1092,8 @@ class ModifyBox(QtWidgets.QDialog):
         return name
 
     def link_value(self, name=None):
-        ""
-
+        """SolidWorks' Link Value: this dimension and others under one name keep one value; the
+        first one to take the name holds it, the others follow it."""
         try:
             from .. import equations
         except Exception:
@@ -1080,7 +1138,7 @@ class ModifyBox(QtWidgets.QDialog):
         except Exception:
             rcextras, flags = None, None
         if master is None:
-            self.sketch.setDatum(self.index, App.Units.Quantity(self.quantity_text()))
+            set_datum(self.sketch, self.index, App.Units.Quantity(self.quantity_text()))
             sk.renameConstraint(self.index, safe)
             if rcextras is not None:
                 rcextras._set_flags(sk, rcextras.DISPLAY_PROP, flags + ["%s:LinkMaster" % safe])
@@ -1163,8 +1221,8 @@ class ModifyBox(QtWidgets.QDialog):
         return text
 
     def _full_value_text(self):
-        ""
-
+        """SolidWorks' Modify box shows the value as it is (64.9106mm), at least to the document's
+        decimals, not rounded to them (fix233, look audit U5)."""
         try:
             edit = self.line_edit()
             v = getattr(self, "_exact", None)
@@ -1194,12 +1252,12 @@ class ModifyBox(QtWidgets.QDialog):
     def accept(self):
         from . import invalid
         if invalid.bad_name(self._typed_name()):
-
+            # SolidWorks (package 38): the name is refused and the box stays open
             invalid.name_box(self)
             self.name.setFocus()
             self.name.selectAll()
             return
-        try:
+        try:   # nothing changed: write nothing, so no undo step and Redo stays (SolidWorks)
             if self.own_transaction and self._untouched(self._typed_name() or (self.constraint.Name or "")):
                 self._drop_own_step()
                 self.success = True
@@ -1270,8 +1328,25 @@ class ModifyBox(QtWidgets.QDialog):
 
     def run(self):
         """Show the box beside the pointer and wait; True when the value was kept."""
+        global _running_box
+        if editor_open():
+            raise RuntimeError("A sketch dimension is already being modified")
+        _running_box = self
+        try:
+            return self._run_dialog()
+        finally:
+            _running_box = None
+            self.deleteLater()
+
+    def _run_dialog(self):
+        try:        # modifyeq-050: what is picked now, for Measure... (the box blocks the graphics area)
+            from .. import modifyeq
+            modifyeq.snapshot(self)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/modifybox.py:modifyeq-snapshot", _fw_err)
         for hook in BOX_HOOKS:
             hook(self)
+        self.setWindowModality(QtCore.Qt.ApplicationModal)
         self.show()
         self._equation_back()
         try:
@@ -1289,11 +1364,13 @@ class ModifyBox(QtWidgets.QDialog):
         opened = self.line_edit().text() if self.line_edit() is not None else None
 
         def again():
+            if not self.isVisible():
+                return
             self._equation_back()
             edit = self.line_edit()
-            if edit is not None and self.isVisible() and edit.text() == opened and not edit.hasSelectedText():
+            if edit is not None and edit.text() == opened and not edit.hasSelectedText():
                 self.select_number()
         for ms in (0, 80, 250):
-            QtCore.QTimer.singleShot(ms, again)
+            QtCore.QTimer.singleShot(ms, self, again)
         self.exec()
         return self.success

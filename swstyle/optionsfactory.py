@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""System Options a fresh FreeCAD with FreeWorks starts with, for Options > Reset... (Reset All / Reset This Page).
 
-
-
-
-
+The rows over read()/write() functions (FreeCAD's own parameters, FreeWorks' kept values) record no default of
+their own, so Reset left them as the user had set them: 114 of 298 changed system options stayed changed after
+Reset All (fh252). SolidWorks puts every system option back. Values as a fresh profile shows them; the colour
+theme is left out (a restyle, not an option SolidWorks resets)."""
 
 FACTORY = {
     'FwLDRWhenOver': ('checknumber', (False, 5000)),
@@ -38,6 +38,7 @@ FACTORY = {
     'DxfVersion': ('combo', '2000-2002'),
     'DxfViewsAsBlocks': ('bool', False),
     'EnglishMenus': ('bool', False),
+    'Language': ('combo', ''),
     'ExportOutputCS': ('combo', '-- default --'),
     'FreezeBar': ('bool', False),
     'FwLargeHideRefs': ('bool', True),
@@ -121,4 +122,18 @@ FACTORY = {
     'VRMLUnit': ('combo', 'Millimeters'),
     'ViewTransition': ('slider', 3),
     'ZoomFitStandardViews': ('bool', True),
+    # resetrows050: check boxes over read()/write() added after fh252 (General feature switches, Display >
+    # Document windows); Reset All left them as the user had set them
+    'SheetMetalEnabled': ('bool', True),
+    'ComReferencePoint': ('bool', False),
+    'FwPatternModifyInstance': ('bool', False),
+    'FwLoftConnectorChains': ('bool', False),
+    'FwLoftGuideTangency': ('bool', False),
+    'FwProjectedCurveDirection': ('bool', False),
+    'FwIntersectionCurve3D': ('bool', False),
+    'StartScreenSwitch': ('bool', True),
+    'FeedbackButton': ('bool', True),
+    'PerWindowManagerPane': ('bool', False),
+    'SWWindowTitles': ('bool', False),
+    'SWInWindowViewports': ('bool', False),
 }

@@ -1,18 +1,18 @@
-""
+"""The real Orca Slicer, Bambu Studio (or any slicer added by dropping its installer) inside a FreeWorks tab.
 
+The program runs as it always does, in its own process and with its own settings, presets, login and
+printers; its window is taken into FreeWorks as a child of a tab in the document area, so every tool the
+slicer has is there and an update of the slicer is an update of the real program. FreeWorks adds the
+frame (the tab, the status line, Send Part) and hands parts over as files.
 
+The window is found by the process that was started (Windows: the visible top-level window of its
+process id; X11, used by the bench: the window with that _NET_WM_PID) and given to Qt as a foreign window
+(QWindow.fromWinId in a window container), which makes it a child of the tab and keeps it as big as the
+tab. Closing the tab asks the slicer to close politely: it may ask about unsaved changes first, and is
+never killed.
 
-
-
-
-
-
-
-
-
-
-
-
+A second start of Orca Slicer or Bambu Studio with a file hands the file to the copy that is open
+(their single-instance check); that is how Send Part works."""
 
 _FW_SEEN = set()
 

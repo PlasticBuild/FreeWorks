@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Tab and Slot (Sheet Metal tab).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Adds tabs along an edge of one part and cuts matching slots in the face of the part it sits on, so
+the two parts locate each other for welding, as in SolidWorks:
+- Selection: groups (Group1, New Group, Link Groups Together), and for the group the tab edge, its start
+  and end reference points, the slot face and the tab face (filled in by itself on sheet metal).
+- Offset: start and end offsets from the reference points.
+- Spacing: Equal Spacing (a number of tabs) or Spacing Length, Center align (SolidWorks 2025: the tabs at
+  Spacing Length are centred on the edge, else they start at the start point) and Instances to Skip.
+- Tabs: length, thickness, height (Up To Surface, Blind or Offset From Surface) and edges type (sharp,
+  fillet or chamfer).
+- Slot: No Through Cut, Normal Cut, length and width offsets (Equal offset) and corner type (sharp,
+  fillet, chamfer or circular).
+- Propagate Slots (SolidWorks 2024): copies of the tab part (links to its body, as Copy with Mates,
+  mirror or pattern copies make) get their slots cut in the slot part too.
+FreeCAD keeps each part in its own body, so the tabs are a feature of the tab part and the slots a
+feature of the slot part ("Tab and Slot1" and "Tab and Slot1-Slots"), both edited from one PropertyManager.
+"""
 
 _FW_SEEN = set()
 
@@ -50,7 +50,7 @@ HEIGHTS = ["Up To Surface", "Blind", "Offset From Surface"]
 EDGES = ["Sharp", "Fillet", "Chamfer"]
 CORNERS = ["Sharp", "Fillet", "Chamfer", "Circular"]
 
-
+# one group's settings, SolidWorks' defaults (5 mm tabs, 0.1 mm slot clearance)
 DEFAULTS = {
     "UseOffset": False, "StartOffset": 0.0, "EndOffset": 0.0,
     "EqualSpacing": True, "Count": 5, "Spacing": 20.0, "CenterAlign": False,
@@ -651,9 +651,9 @@ class Panel:
         from . import pmpics
         for key, name, colour, tip in self.LISTS:
             w = _list(name, colour, tip)
-            w.setStyleSheet("")
+            w.setStyleSheet("")             # SolidWorks: plain white boxes, the one taking picks light blue
             self.lists[key] = w
-            icon = QtWidgets.QLabel()
+            icon = QtWidgets.QLabel()       # each box led by its picture, as in SolidWorks (look audit T7)
             icon.setObjectName(name + "Icon")
             icon.setPixmap(pmpics.pixmap("pick", key, 20))
             icon.setToolTip(tip)
@@ -769,7 +769,7 @@ class Panel:
         self.link.toggled.connect(self._link)
         self.new_group.clicked.connect(self._new_group)
         from . import pmboxes
-        pmboxes.bind(self.group_list, remove=self._drop_group)
+        pmboxes.bind(self.group_list, remove=self._drop_group)     # Delete takes a group out (SolidWorks)
         self.group_list.currentRowChanged.connect(self._group_picked)
         self.link.setChecked(self.linked)
         self.busy = False
@@ -880,7 +880,7 @@ class Panel:
         self._sync()
 
     def _drop_group(self, row):
-        ""
+        """Delete on a group: it goes (one group always stays, as in SolidWorks)."""
         if len(self.groups) < 2 or not 0 <= row < len(self.groups):
             return
         del self.groups[row]

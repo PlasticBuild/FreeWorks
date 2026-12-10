@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' weldment Cut list: the part's bodies grouped into cut list items.
 
+A weldment part gets a "Cut list(N)" folder near the top of the tree. Identical bodies share a
+cut list item, "Cut-List-Item1(2)": members of the same profile, length and end angles; end caps
+and gussets of the same size. Each item carries SolidWorks' cut list properties: QUANTITY,
+DESCRIPTION, LENGTH, ANGLE1, ANGLE2, MATERIAL. The list is updated after every weldment change,
+as SolidWorks' "Update Automatically" does.
 
-
-
-
-
-
-
-
-
+Weldment Cut List on the Weldments tab, a double-click on the folder or its shortcut menu opens
+Cut List Properties: the Cut List Summary table, Update, and Export to a CSV file.
+"""
 
 _FW_SEEN = set()
 
@@ -42,11 +42,11 @@ ITEM = "Cut-List-Item"
 GROUP = "Cut List"
 COLUMNS = ("Cut List Item", "QUANTITY", "DESCRIPTION", "LENGTH", "ANGLE1", "ANGLE2", "MATERIAL", "MASS",
            "TOTAL LENGTH")
-
+# Properties Summary: an item's properties, as SolidWorks lists them
 ITEM_PROPS = (("MATERIAL", "Material"), ("QUANTITY", "Quantity"), ("DESCRIPTION", "Description"),
               ("LENGTH", "Length"), ("ANGLE1", "Angle1"), ("ANGLE2", "Angle2"), ("MASS", "Mass"),
               ("TOTAL LENGTH", "TotalLength"))
-DENSITY = 1e-6
+DENSITY = 1e-6          # kg/mm^3 (1000 kg/m^3), SolidWorks' mass with no material
 
 
 def _weicon(name):
@@ -59,7 +59,7 @@ PROFILE_ALIASES = {"Steel": "Plain Carbon Steel"}
 
 
 def _density_named(name):
-    ""
+    """kg/mm^3 of the cut list's MATERIAL by name (FreeWorks' known materials, then FreeCAD's library)."""
     if not name or name.lower() in ("default", "material <not specified>"):
         return None
     try:
@@ -151,10 +151,36 @@ def member_data(body):
     description = ("%s %s" % (kind, size)).strip().upper()
     from . import wemember
     material = wemember.material_of(sm, base)
-
+    # SolidWorks groups identical bodies only: a hole or chamfer on one member gives it its own item
     key = ("member", kind, size, round(length, 2), tuple(sorted(angles)), _fingerprint(shape))
-    return key, {"Description": description, "Length": round(length, 2), "Angle1": angles[0],
-                 "Angle2": angles[1], "Material": material}
+    props = {"Description": description, "Length": round(length, 2), "Angle1": angles[0],
+             "Angle2": angles[1], "Material": material}
+    more = _cutlistmore()
+    if more is not None:            # cutlistprops-050: ANGLE DIRECTION and ANGLE ROTATION
+        props.update(more.member_extras(shape, u))
+        key = key + more.member_key(props)
+    return key, props
+
+
+def _cutlistmore():
+    """cutlistprops-050 (off by default): the module while it is on, else None."""
+    try:
+        from . import cutlistmore
+        return cutlistmore if cutlistmore.enabled() else None
+    except ImportError:
+        return None
+
+
+def _item_props():
+    """ITEM_PROPS with cutlistmore's (ANGLE DIRECTION, ANGLE ROTATION) while it is on."""
+    more = _cutlistmore()
+    return dict(ITEM_PROPS + tuple(more.member_props() if more is not None else ()))
+
+
+def _linked():
+    """LINKED with cutlistmore's names while it is on."""
+    more = _cutlistmore()
+    return LINKED + tuple(n for n, _k in (more.member_names() if more is not None else ()))
 
 
 def _material(sm, body):
@@ -196,7 +222,7 @@ def entries(doc):
                 _fw_log("wecutlist.py:187", _fw_err)
                 continue
             out.append((key, props, tip))
-
+    # SolidWorks 2025: mirrored and patterned structure members are members of the cut list too
     for o in doc.Objects:
         src = getattr(o, "WeldMirrorSource", None) or getattr(o, "WeldPatternSource", None)
         if src is None or o.Shape.isNull():
@@ -317,7 +343,7 @@ class _FolderView:
         return True
 
     def onDelete(self, vobj, subelements):
-        return False
+        return False            # SolidWorks keeps the cut list of a weldment
 
     def dumps(self):
         return None
@@ -339,8 +365,8 @@ class ViewProviderCutListFolder(_FolderView):
 
 
 def _tree_bodies(item):
-    ""
-
+    """The item's bodies for the tree. An End Cap or Gusset is its own body: SolidWorks keeps its feature
+    row in the FeatureManager, so it is not pulled under the cut list (the item still counts it)."""
     from . import weendcap, wegusset
     return [b for b in item.Bodies if not (weendcap.is_end_cap(b) or wegusset.is_gusset(b))]
 
@@ -403,6 +429,9 @@ def update(doc, force=False):
         item.Angle1 = props["Angle1"]
         item.Angle2 = props["Angle2"]
         item.Material = props["Material"]
+        more = _cutlistmore()
+        if more is not None:
+            more.set_member_item(item, props)
         _more(item)
         _apply_overrides(item)              # a Description typed in Cut List Properties
         item.Mass = round(mass_of(objs[0], item.Material), 4) if objs else 0.0
@@ -422,7 +451,7 @@ def summary(doc):
     rows = []
     for item in (box.Items if box is not None else []):
         if getattr(item, "Excluded", False):
-            continue
+            continue            # SolidWorks leaves excluded items out of the cut list table
         rows.append((item.Label.split("(")[0], item.Quantity, item.Description,
                      "%g" % item.Length if item.Length else "", "%g" % item.Angle1 if item.Length else "",
                      "%g" % item.Angle2 if item.Length else "", item.Material,
@@ -456,15 +485,16 @@ def _store(box):
 
 
 def item_properties(item):
-    ""
-
-
+    """[(name, type, value / text expression)] of a cut list item: the linked ones SolidWorks fills in
+    (DESCRIPTION, LENGTH, ...) and the item's own, kept with the item's grouping key so they stay with
+    it when the cut list updates."""
     box = folder(item.Document)
     own = _store(box).get(item.Key, []) if box is not None else []
     own_names = {r[0].upper() for r in own}
     part = os.path.basename(item.Document.FileName or item.Document.Label)
-    linked = [(n, "Number" if n not in ("DESCRIPTION", "MATERIAL") else "Text",
-               '"%s@@@%s@%s"' % (n, item.Label.split("(")[0], part)) for n in LINKED if n not in own_names]
+    text = {"DESCRIPTION", "MATERIAL", "ANGLE DIRECTION"}
+    linked = [(n, "Number" if n not in text else "Text",
+               '"%s@@@%s@%s"' % (n, item.Label.split("(")[0], part)) for n in _linked() if n not in own_names]
     return linked + [tuple(r) for r in own]
 
 
@@ -474,7 +504,7 @@ def _value_of(item, name, depth):
     for n, kind, v in item_properties(item):
         if n.upper() == name and depth < 8:
             return evaluated(item, v, kind, depth + 1)
-    prop = dict(ITEM_PROPS).get(name)
+    prop = _item_props().get(name)
     v = getattr(item, prop, "") if prop else ""
     return "%g" % v if isinstance(v, float) else str(v)
 
@@ -505,9 +535,9 @@ def _calc(node):
 
 
 def equation(item, text, depth=0):
-    ""
-
-
+    """SolidWorks' equations in cut list properties: "LENGTH" * 2 + 10, a "NAME@@@item@part" link or
+    another property in double quotes, numbers, + - * / ^ and sin/cos/tan (degrees), sqr, abs, int, round,
+    min, max, pi. The value, or None when it isn't a sum."""
     body = text.strip()
     if body.startswith("="):
         body = body[1:]
@@ -537,7 +567,7 @@ def evaluated(item, expression, kind=None, depth=0):
     bare = text.strip('"')
     if "@@@" in bare:
         name = bare.split("@@@")[0].upper()
-        prop = dict(ITEM_PROPS).get(name)
+        prop = _item_props().get(name)
         v = getattr(item, prop, "") if prop else ""
         return "%g" % v if isinstance(v, float) else str(v)
     return bare
@@ -550,7 +580,7 @@ def set_item_properties(item, rows):
     box = folder(item.Document)
     data = _store(box)
     own = [[str(n), t if t in TYPES else "Text", str(v)] for n, t, v in rows
-           if n and not (n.upper() in LINKED and "@@@" in str(v))]
+           if n and not (n.upper() in _linked() and "@@@" in str(v))]
     if own:
         data[item.Key] = own
     else:
@@ -571,15 +601,15 @@ ASK_OVERWRITE = []
 
 
 class PropertiesDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Cut-List Properties: Cut List Summary (an item's properties, editable), Properties
+    Summary (one property across the items, its values editable item by item) and Cut List Table."""
 
     def __init__(self, doc, parent=None):
         super().__init__(parent or Gui.getMainWindow())
         self.doc = doc
         self._filling = False
         self.setObjectName("SWWECutListDialog")
-        self.setWindowTitle("Cut-List Properties")
+        self.setWindowTitle("Cut-List Properties")       # look-audit smwe-1120: SolidWorks' title
         self.resize(820, 420)
         lay = QtWidgets.QVBoxLayout(self)
         self.tabs = tabs = QtWidgets.QTabWidget()
@@ -603,7 +633,7 @@ class PropertiesDialog(QtWidgets.QDialog):
         pl.addWidget(self.props, 1)
         self.item_list.currentRowChanged.connect(self._fill_props)
         self.props.itemChanged.connect(self._edited)
-
+        # SolidWorks 2025: right-click a property > Copy to All Cut List Items
         self.props.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.props.customContextMenuRequested.connect(self._props_menu)
         # Properties Summary: a property's value in every item
@@ -920,7 +950,7 @@ def register():
         Gui.addCommand(COMMAND, Command())
 
 
-
+# ------------------------------------------------------------------ right-click items (SolidWorks cut list menu)
 def _ensure_box(box):
     if not hasattr(box, "CollapseItems"):
         box.addProperty("App::PropertyBool", "CollapseItems", GROUP, "Show the bodies directly under the cut list")
@@ -964,7 +994,7 @@ sorting_hook = None     # checks: callable(box) -> (collect, sort by) or None in
 
 
 def show_sorting(box):
-    ""
+    """SolidWorks' Cut List Sorting Options (right-click the Cut list folder)."""
     _ensure_box(box)
     if sorting_hook is not None:
         got = sorting_hook(box)
@@ -1084,7 +1114,7 @@ def _selected_items(obj):
 
 
 def context_menu(obj, menu):
-    ""
+    """Adds the SolidWorks cut list right-click items for the folder or one item."""
     box = folder(obj.Document)
     if box is None:
         return

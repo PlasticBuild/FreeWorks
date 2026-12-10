@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Simulation's Mesh Control PM and Mesh Quality Plot on FreeCAD FEM (Gmsh).
 
-
-
-
-
-
-
-
-
-
-
+- Mesh Control (right-click Mesh > Apply Mesh Control): faces, edges or vertices of the study's part, Mesh Density
+  slider (Coarse ... Fine) with Reset, Element size and Ratio. The element size holds on the picked entities and grows
+  by Ratio from layer to layer until it meets the global size: a FEM MeshRegion (its element size) plus a Gmsh
+  Distance / Threshold field written into the .geo, so Ratio really sets how fast the mesh coarsens away.
+- Mesh Quality Plot (right-click Mesh > Create Mesh Quality Plot): Aspect Ratio (longest edge over shortest
+  altitude, 1 for a perfect tetrahedron) or Jacobian (ratio of the largest to the smallest Jacobian determinant of a
+  curved (high quality) element at the Mesh PM's Jacobian points; a value of 0 or less is a distorted element).
+  Coloured per element over the mesh's outer faces with the SolidWorks colour bar and title block of the result plots.
+- summary(m): the Mesh Details numbers (maximum aspect ratio, % below 3, % above 10, distorted elements).
+"""
 
 _FW_SEEN = set()
 
@@ -44,7 +44,13 @@ PERFECT = math.sqrt(1.5)             # longest edge / shortest altitude of a reg
 
 # --------------------------------------------------------------------------- mesh controls
 def controls(m):
-    return [r for r in (getattr(m, "MeshRegionList", None) or []) if CONTROL in r.PropertiesList]
+    return [r for r in (getattr(m, _region_list(m), None) or []) if CONTROL in r.PropertiesList]
+
+
+def _region_list(m):
+    """The mesh's list of refinements: FreeCAD 26.3 MeshRefinementList (regions and boundary layers together),
+    FreeCAD 1.1 MeshRegionList."""
+    return "MeshRefinementList" if "MeshRefinementList" in (getattr(m, "PropertiesList", None) or ()) else "MeshRegionList"
 
 
 def values_of(r):
@@ -82,8 +88,9 @@ def add_mesh_control(a, refs, size, ratio=1.5, unit="mm", density=5, edit=None):
         r.Label = simpms._label(a, "Control")
         r.addProperty("App::PropertyString", CONTROL, "FreeCAD", "The Mesh Control PM's values")
         r.setPropertyStatus(CONTROL, "Hidden")
-        if r not in (m.MeshRegionList or []):
-            m.MeshRegionList = list(m.MeshRegionList or []) + [r]
+        lst = _region_list(m)
+        if r not in (getattr(m, lst) or []):
+            setattr(m, lst, list(getattr(m, lst) or []) + [r])
     r.CharacteristicLength = "%r mm" % (float(size) * k)
     r.References = refs
     setattr(r, CONTROL, json.dumps({"size": float(size), "ratio": ratio, "unit": unit, "density": int(density)},
@@ -439,7 +446,7 @@ if Gui is not None:
         fs.coordIndex.setValues(0, len(flat), flat)
         for n in (mat, bind, coords, fs):
             root.addChild(n)
-        edges = coin.SoSeparator()
+        edges = coin.SoSeparator()                         # the element edges, as SolidWorks draws the mesh
         style = coin.SoDrawStyle()
         style.style = coin.SoDrawStyle.LINES
         style.lineWidth = 1

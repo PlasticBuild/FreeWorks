@@ -1,28 +1,28 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""System Options rows that act through other parts of FreeCAD (extapps86, SolidWorks 2024's pages).
 
+Display:
+- Optimize for thin parts (under Edge display in shaded with edges mode: HLR): the faces of shaded
+  parts are pushed back less behind their edges, so the far side's edges of a thin plate stop
+  showing through its near face (polygon offset 0.2 instead of FreeCAD's 1).
+- Display scrollbars in graphics view for drawings: a drawing sheet's window shows scroll bars
+  (off: none, the sheet still pans with the middle button).
+- Display SpeedPak graphics circle: the slider's Off stop draws no circle.
 
+Performance > Mates: Magnetic mate proximity (Less .. More): how near two connection points must
+come before Magnetic Mates snaps them (More is the distance it always had).
 
+External References > Assemblies:
+- Reference component type: Only envelope component: a part edited in context can only take
+  references from envelope components.
+- In the context of: Same subassembly: only from components of its own subassembly.
 
+File Locations: the folder kinds the add-on reads (Document Templates add tabs to New's Advanced
+box; Sheet Formats is TechDraw's template folder; Design Library is the library's root; Material
+Databases is FreeCAD's custom material folder; Bend Tables and Decals are where those are kept).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FeatureManager > Hide/show tree items: Excel Design Table (the part's design table row).
+"""
 
 _FW_SEEN = set()
 

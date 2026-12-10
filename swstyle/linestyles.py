@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' sketch line styles drawn on stock FreeCAD.
 
+Line Format > Line Style puts each picked entity on a visual layer of its sketch (the entity's
+GeometryLayerId, kept in the file): 0 Solid, 1 Dashed, 11 Phantom, 12 Chain, 13 Center, 14 Stitch,
+15 Thin/Thick Chain. FreeCAD 1.1 keeps the layer but draws every layer solid, so this module draws
+the styled entities itself with Coin line patterns:
 
+- outside sketch edit: the sketch's own edges are made see-through and copies of all of them are
+  drawn, the styled ones with their pattern, in the sketch's colour and width;
+- in sketch edit: the same on FreeCAD's edit curves (CurvesLineSet0/1/2), per vertex, so the copy
+  also takes the pre-selection and selection colours.
 
-
-
-
-
-
-
-
-
-
-
-
-
+The entities stay pickable (FreeCAD's own lines are still there, only see-through). FreeCAD's Coin
+nodes are looked up again on each tick (the edit graph is rebuilt often); only this module's own
+overlay nodes are kept.
+"""
 
 _FW_SEEN = set()
 
@@ -34,7 +34,7 @@ import Part
 from PySide import QtCore
 
 SKETCH = "Sketcher::SketchObject"
-
+# layer id -> SolidWorks style
 STYLE_OF_LAYER = {1: "Dashed", 11: "Phantom", 12: "Chain", 13: "Center", 14: "Stitch", 15: "Thin/Thick Chain"}
 LAYER_OF_STYLE = dict((v, k) for k, v in STYLE_OF_LAYER.items())
 LAYER_OF_STYLE["Solid"] = 0

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""One Hole Wizard feature for holes on several faces, as SolidWorks makes it.
 
-
-
-
-
-
-
-
+SolidWorks: Hole Wizard > Positions > 3D Sketch, click points on the top face and a side face:
+one feature, "M8 Tapped Hole1", holds every hole. FreeCAD's Hole drills from one sketch plane, so
+FreeWorks makes a Hole per face (holespec.make_on_points) and puts them under one Hole Wizard
+feature here: the tree shows that one feature with the holes inside it, it is the body's Tip,
+Suppress / Unsuppress, Delete and Edit Feature act on every hole in it, and the Type tab's
+choices are kept the same on all of them.
+"""
 
 _FW_SEEN = set()
 
@@ -53,7 +53,7 @@ class HoleGroup:
                         hole.Suppressed = obj.Suppressed
                 except Exception as _fw_err:
                     _fw_log("holegroup.py:54", _fw_err)
-
+            # the cosmetic threads and options on the holes go with them (SolidWorks: children of the hole)
             for m in getattr(obj, "Members", []) or []:
                 try:
                     if m.isDerivedFrom("PartDesign::Feature") and "Suppressed" in m.PropertiesList \
@@ -122,7 +122,7 @@ class HoleGroupView:
         return False
 
     def onDelete(self, vobj, subelements):
-        ""
+        """SolidWorks deletes the whole Hole Wizard feature: every hole in it goes too."""
         try:
             remove(vobj.Object)
         except Exception as error:
@@ -247,9 +247,9 @@ def remove(group):
 
 
 class _SuppressWatch:
-    ""
-
-
+    """A Hole Wizard hole suppressed (or unsuppressed) takes its Cosmetic Threads and Hole Options
+    with it, as SolidWorks does with a hole's children: left on, a thread lost its edge and the part
+    kept the hole's old shape."""
 
     def slotChangedObject(self, obj, prop):
         if prop != "Suppressed":

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Component > New Part, in the assembly.
 
+No dialog, as SolidWorks: a new virtual part [Part1^Assem1] goes in the tree, and the pointer asks
+for a plane or flat face. The part's Front Plane (its XY) is put on the pick, with an InPlace mate
+holding it to the component picked, and the part opens for editing with a sketch on that plane.
+Esc leaves the new part fixed at the assembly origin, editing it.
 
-
-
-
-
-
-
+InPlace is a row of its own (FreeCAD has no such joint): after each solve the new part is put
+back where the mate keeps it against the component picked."""
 
 _FW_SEEN = set()
 
@@ -209,7 +209,7 @@ def finish(asm, body, link, frame, comp=None, element=""):
             App.Console.PrintLog("FreeCAD: New Part edit: %s\n" % error)
         try:
             # In context, through the component: the other parts stay drawn and pickable, and the
-
+            # sketch sits where the new part is placed (SW edits the part inside the assembly).
             try:
                 Gui.getDocument(asm.Document.Name).setEdit(asm, 0, "%s.%s." % (link.Name, sk.Name))
             except Exception:
@@ -220,7 +220,7 @@ def finish(asm, body, link, frame, comp=None, element=""):
 
 
 def _app_filter(name, types, flt, on=True):
-    ""
+    """FreeWorks' one application event filter (events.py) when it is there, else Qt's own."""
     try:
         from . import events
         if on:
@@ -237,8 +237,8 @@ def _app_filter(name, types, flt, on=True):
 # ---------------------------------------------------------------- the pick
 if Gui is not None:
     class _Pick(QtCore.QObject):
-        ""
-
+        """Waits for a plane or flat face (SolidWorks' pointer: select plane or face for the new
+        part); Esc: fixed at the origin."""
 
         def __init__(self, asm, body, link):
             super().__init__()
@@ -251,7 +251,7 @@ if Gui is not None:
                                         QtCore.QEvent.MouseButtonRelease), self)
             self.prompt = "Select a plane or face for the new part, or click in empty space to place it at the assembly origin."
             self._say(self.prompt)
-            self.timer = QtCore.QTimer(self)
+            self.timer = QtCore.QTimer(self)      # the prompt stays while it waits, as SolidWorks' pointer
             self.timer.timeout.connect(self._keep_prompt)
             self.timer.start(250)
 
@@ -299,7 +299,7 @@ if Gui is not None:
                 if ev.type() == QtCore.QEvent.MouseButtonPress:
                     self.press = at
                 elif self.press is not None and (at - self.press).manhattanLength() <= 4 and not self._over_something():
-
+                    # SolidWorks: a click in empty space puts the new part at the assembly origin, fixed
                     QtCore.QTimer.singleShot(150, lambda: self.done or self._end(App.Placement(), None, ""))
                 if ev.type() == QtCore.QEvent.MouseButtonRelease:
                     self.press = None
@@ -374,7 +374,7 @@ def new_part(asm):
     if STATE["pick"] is not None:
         STATE["pick"].stop()
     doc = asm.Document
-    doc.openTransaction("New Part")
+    doc.openTransaction("New Part")         # one Undo step takes the new part out again (SolidWorks)
     try:
         body, link = make_part(asm)
         body = external(asm, body, link)

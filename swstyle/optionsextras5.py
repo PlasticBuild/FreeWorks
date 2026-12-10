@@ -137,7 +137,7 @@ def _clear_overlay():
     _state["overlay"] = None
     if got is not None:
         try:
-            got[0].removeChild(got[1])
+            from . import scenedetach; scenedetach.detach_later(got[0], got[1])   # issue #17: not mid-traversal
         except Exception as _fw_err:
             _fw_log("optionsextras5.py:141", _fw_err)
 
@@ -295,10 +295,10 @@ def circular_objects(doc):
 
 
 def _circular(doc):
-    ""
-
-
-
+    """Features whose equations refer to a feature that comes later in the tree. FreeCAD refuses a
+    true loop, so these are SolidWorks' potential circular references: the order of rebuild and
+    the order of the equations disagree. Asked for every tree row on every paint, so it is kept
+    until the document changes (asmgen's count, the objects, the equations)."""
     objs = doc.Objects
     with_expr = []
     for i, o in enumerate(objs):
@@ -422,8 +422,8 @@ def remap_import(old_obj, new_shape):
 
 
 def _wrap_reimport():
-    ""
-
+    """Import over a document that already holds a part from the same file: with B-Rep mapping on
+    the new shape goes into the old object (the features keep their base), as SolidWorks maps it."""
     import importlib
     try:
         mod = importlib.import_module("ImportGui")
@@ -489,7 +489,7 @@ def fading():
 
 
 def fade(objs, hide, ms, done=None):
-    ""
+    """Hides (or shows) components with a fade over ms, as SolidWorks' transitions; 0 = at once."""
     settle()
     objs = [o for o in objs if getattr(o, "ViewObject", None) is not None]
     if ms <= 0 or not objs:

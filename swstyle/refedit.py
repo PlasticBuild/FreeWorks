@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Edit Feature on reference geometry, as in SolidWorks: a plane, axis, coordinate system or point opens its own
+PropertyManager again (Plane, Axis, Coordinate System, Point) with its references in the boxes, and a plane with
+its constraints and values. The check puts the new references on the same feature (its name, its place in the
+tree and what is built on it stay), in one Undo step; the cross leaves it as it was.
 
-
-
-
-
-
-
-
+FreeCAD opened its own attachment dialog instead. That dialog cannot show a reference to an element of the body
+(how these datums are attached), and its OK replaced the reference: the axis, coordinate system or point then
+failed ("Null shape"), even with nothing changed.
+"""
 
 _FW_SEEN = set()
 

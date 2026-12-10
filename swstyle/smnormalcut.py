@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Normal Cut (Sheet Metal tab).
 
-
-
-
-
-
-
-
-
-
-
-
+Makes the walls of a cut square to the sheet, so the part unfolds and is cut as a laser would, as in
+SolidWorks:
+- Selections: Groups (one per cut, "Group1, <3>") and New Group.
+- Faces For Normal Cut: the cut's faces; with Auto Propagation one pick collects the whole cut.
+- Cut Direction: a face or a straight edge the cut follows (empty: square to the sheet); Optimize
+  Geometry merges the faces the new cut leaves.
+- Normal Cut Parameters: Extent (what is cut on either side of the sheet goes through) or Offset plane
+  (the cut's outline where it crosses a plane, by default the sheet's side, at an offset into the sheet),
+  Show Preview Graphics.
+FreeWorks makes normal cuts on the flat walls of the sheet.
+"""
 
 _FW_SEEN = set()
 
@@ -335,7 +335,7 @@ def owner(obj):
 
 
 def hide_row(obj):
-    ""
+    """SolidWorks shows only the Extruded Cut: the Normal Cut doing its Normal cut option has no row."""
     try:
         shown = owner(obj) is None
         if obj.ViewObject is not None and obj.ViewObject.ShowInTree != shown:
@@ -573,7 +573,7 @@ class Panel:
             self._apply()
 
     def _drop_group(self, g):
-        ""
+        """Delete on a group: its faces and the group go (one group always stays, as in SolidWorks)."""
         groups = self._groups()
         count = max(1, int(self.obj.GroupCount))
         keep = [k for k, x in enumerate(groups) if x != g]

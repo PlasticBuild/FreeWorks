@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Magnified Selection: the magnifying glass (G).
 
+A round glass opens at the pointer and shows the model under it enlarged, without changing the
+view. Inside the glass the pointer points at the enlarged picture: a click picks what lies under
+it there, judged at the glass's scale, so one of two edges less than a pixel apart can be picked;
+Ctrl+click adds to the pick. Near the rim the pointer pulls the glass along. The mouse wheel
+changes how much it enlarges. G again, or Esc, puts the glass away.
 
-
-
-
-
-
-
-
-
-
-
+When the glass moves it shows the view's own pixels, enlarged; when the pointer rests it shows a
+sharp picture, drawn by FreeCAD at the glass's scale, with what the pointer would pick
+highlighted. In a sketch the glass enlarges and a click goes to the sketch at the pointer, as
+without the glass.
+"""
 
 _FW_SEEN = set()
 
@@ -275,8 +275,8 @@ class Magnifier(QtCore.QObject):
         return True
 
     def _esc_first(self):
-        ""
-
+        """Esc puts the glass away first (SolidWorks), ahead of the view's own Esc: with something picked, that
+        cleared the picks and ate the key, so the glass stayed open (vd210, 11-27)."""
         try:
             from . import events
             events.register("magnify-esc", (QtCore.QEvent.ShortcutOverride, QtCore.QEvent.KeyPress), self._esc)

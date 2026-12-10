@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The parts' display meshes kept next to FreeWorks' settings, for Large Design Review.
 
+SolidWorks opens an assembly in Large Design Review from the display data every saved part file
+carries. A FreeCAD part file keeps only its exact shapes, and FreeWorks adds the mesh to the file
+only with Document Properties > Image Quality > Save tessellation with part document (off by
+default). Without it, Large Design Review had nothing to show and opened the whole assembly the
+slow way, loading every part file.
 
-
-
-
-
-
-
-
-
-
+So when an assembly is saved, the mesh of each part it uses that has none in its file is written
+here (in FreeCAD's cache folder, not into the part file), with the part file's time and size: a
+part file changed since (saved anywhere) no longer matches, and its mesh is written again at the
+next save of an assembly that uses it, or of the part itself."""
 import hashlib
 import json
 import os

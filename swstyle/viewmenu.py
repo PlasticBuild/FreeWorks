@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The View menu in SolidWorks' shape: a short list of submenus (Display, Modify, Hide / Show,
+Toolbars, User Interface) and Full Screen, instead of FreeCAD's 46 rows.
 
-
-
-
-
-
-
+FreeCAD builds the menu again on every workbench change, so the menu is sorted each time it opens
+(and once when it is first seen, so the keys of the entries are there before it is opened). The
+entries themselves are FreeCAD's own actions, only moved into the submenus: their keys, ticks and
+greying stay FreeCAD's. An entry this file does not know (a workbench's own) stays at the top level.
+Off switch: Mod/<look> ViewMenuGrouped false."""
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
@@ -16,7 +16,7 @@ PARAM = "ViewMenuGrouped"
 SORTED = "swViewMenuSorted"
 TICK = 1000
 
-
+# (submenu title, commands by name, FreeCAD submenus by title), in SolidWorks' order
 GROUPS = (
     ("Display",
      ("Std_OrthographicCamera", "Std_PerspectiveCamera", "SWStyle_SectionView", "Std_ToggleClipPlane",
@@ -66,8 +66,8 @@ def view_menu():
 
 
 def _ours(menu):
-    ""
-
+    """The SolidWorks submenus of this View menu (FreeCAD makes a new View menu on every
+    workbench change, and these go with the old one)."""
     subs = {}
     for sub in menu.findChildren(QtWidgets.QMenu):
         if sub.parent() is menu and sub.objectName().startswith("SWViewMenu_"):
@@ -98,7 +98,7 @@ def _group_of(action):
 
 
 def sort(menu=None):
-    ""
+    """Moves the View menu's entries into the SolidWorks submenus. Safe to repeat."""
     menu = menu or view_menu()
     store = paths.params()
     if menu is None or not store.GetBool(PARAM, True) or not store.GetBool("Enabled", True):

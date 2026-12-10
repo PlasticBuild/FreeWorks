@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks names in the feature tree.
 
+SolidWorks names a new feature after its kind and a running number per part:
+Sketch1, Boss-Extrude1, Cut-Extrude2, Fillet1... and the default planes are
+Front Plane, Top Plane and Right Plane. FreeCAD names them Pad, Pocket001,
+XY-plane. Only the Label (what the tree shows) changes; the internal Name, and
+everything that refers to the feature by it, stays FreeCAD's.
 
-
-
-
-
-
-
-
-
-
-
+A new feature is named as it is made. A file being opened keeps every name a
+person gave; only labels FreeCAD gave by default (Pad, Pocket001, XY-plane...)
+become SolidWorks names, numbered in tree order, so older parts read the same.
+A paste or an undo keeps the names it carries.
+"""
 
 _FW_SEEN = set()
 
@@ -35,7 +35,7 @@ try:
 except ImportError:    # FreeCAD without its interface
     Gui = QtCore = None
 
-
+# FreeCAD type -> SolidWorks feature name (numbered per document).
 FEATURE_NAMES = {
     "Sketcher::SketchObject": "Sketch",
     "PartDesign::Pad": "Boss-Extrude",
@@ -70,8 +70,8 @@ FEATURE_NAMES = {
     "Part::LocalCoordinateSystem": "Coordinate System",
 }
 
-
-
+# Origin role -> SolidWorks default plane. FreeCAD's Z points up, so its XY
+# plane is the one SolidWorks calls Top.
 PLANE_NAMES = {
     "XY_Plane": "Top Plane",
     "XZ_Plane": "Front Plane",
@@ -118,7 +118,22 @@ def _default_label(obj):
         role = getattr(obj, "Role", "")
         return obj.Label in (role, role.replace("_Plane", "-plane"))
     base = re.sub(r"\d+$", "", obj.Name)
-    return re.fullmatch(r"%s\d*" % re.escape(base), obj.Label) is not None
+    # An FCStd author can choose an internal name and leave it as the visible
+    # label. Retain that name when the presentation refreshes after opening.
+    # Restrict automatic naming to the feature class's ordinary creation names.
+    creation_type = obj.TypeId.split("::")[-1]
+    if base not in (creation_type, _CREATION_ALIASES.get(obj.TypeId)):
+        return False
+    return obj.Label in (base, obj.Name)
+
+
+_CREATION_ALIASES = {
+    "Sketcher::SketchObject": "Sketch",
+    "PartDesign::Plane": "DatumPlane",
+    "PartDesign::Line": "DatumLine",
+    "PartDesign::Point": "DatumPoint",
+    "PartDesign::CoordinateSystem": "Local_CS",
+}
 
 
 def _numbered(label, prefix):
@@ -138,10 +153,11 @@ def _tree_order(doc):
 
 
 def rename_defaults(doc):
-    ""
-
+    """Give default-named features of an opened file their SolidWorks names. Names a person
+    typed stay. The file is not marked changed when it was clean."""
     if _observer is None or _restoring(doc):
         return
+    preserve_native = bool(doc.Meta.get("FreeWorksSourceKind"))
     renames = []
     for obj in _tree_order(doc):
         if obj.TypeId == "App::Plane":
@@ -151,7 +167,7 @@ def rename_defaults(doc):
             continue
         name = FEATURE_NAMES.get(obj.TypeId)
 
-        if name is not None and not _numbered(obj.Label, name) and _default_label(obj):
+        if not preserve_native and name is not None and not _numbered(obj.Label, name) and _default_label(obj):
             renames.append((obj, name))
     pending = {obj.Name for obj, _ in renames}
     used = {}
@@ -197,16 +213,16 @@ class _Observer:
         doc = obj.Document
         # A fresh object carries its Name as Label; anything else came from a
         # file, a paste or an undo and keeps what it has.
-        if _restoring(doc) or obj.Label != obj.Name:
+        if _restoring(doc) or obj.Label != obj.Name or not _default_label(obj):
             return
         self._set(obj, next_label(doc, prefix))
 
     def slotActivateDocument(self, doc):
         # FreeCAD 1.1 tells Python observers nothing when a file finishes opening; an opened
         # file becomes the active one. Wait for its view providers so its clean state is kept.
-        name = doc.Name
-        if QtCore is None:
+        if not App.GuiUp or QtCore is None:
             return
+        name = doc.Name
         QtCore.QTimer.singleShot(0, lambda: _later(name))
 
     def slotChangedObject(self, obj, prop):
@@ -241,9 +257,9 @@ _RAW = ("out of range", "has no attribute", "NoneType", "is not iterable", "not 
 
 
 def status_text(obj, what="This feature"):
-    ""
-
-
+    """A feature's error as a Property Manager message. The sheet metal engine's own sentences pass through;
+    a raw Python error (\"list index out of range\", \"'NoneType' object has no attribute ...\") or an empty
+    one becomes the refusal SolidWorks gives: the pick cannot take the feature."""
     text = (obj.getStatusString() or "").strip()
     if not text or text.lower() == "error" or any(w in text for w in _RAW):
         return "%s cannot be made on the selected edge or face. Select a different one." % what

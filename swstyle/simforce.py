@@ -1,13 +1,13 @@
-""
+"""List Result Force, as SolidWorks Simulation: the Result Force PM.
 
+Options: Reaction force or Free body force. Pick faces (on the model, in the tree, or on the shown plot); Update
+lists, for every face, the sum of the force on it in X, Y, Z and its resultant, and the Component table the
+Selection against the Entire Model (every fixture's faces). Units: SI (N), English (IPS) (lbf), Metric (G) (kgf).
 
-
-
-
-
-
-
-
+The force is the traction sigma . n of the study's nodal stresses integrated over the face's outer mesh triangles
+(the stress interpolated linearly over each triangle): the force the rest of the world puts on the part there. On
+a fixture's faces that is the reaction; on any other face the free body force through it.
+"""
 
 import math
 
@@ -167,7 +167,7 @@ def table(forces, subs, option="Reaction force"):
 # =========================================================================== the PM
 if Gui is not None:
     class ResultForcePM:
-        ""
+        """SolidWorks' Result Force PM."""
 
         def __init__(self, a):
             self.a = a

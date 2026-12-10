@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""SolidWorks' Break-Corner/Corner-Trim (Sheet Metal > Corners): chamfers or rounds the corners of
+the sheet. Pick corner edges (the short edges through the thickness) or flange faces; a face
+stands for every corner edge at its corners. Break type Chamfer or Fillet with its distance or
+radius. It is a PartDesign Chamfer or Fillet named Break-Corner1, Break-Corner2...
+"""
 
 _FW_SEEN = set()
 
@@ -317,7 +317,7 @@ class Command:
 
     def Activated(self):
         from . import smflatten
-        if smflatten.is_flat():
+        if smflatten.is_flat():         # one button in SolidWorks: Corner-Trim while the part is flat
             Gui.runCommand("SWStyle_SMCornerTrim", 0)
             return
         start()

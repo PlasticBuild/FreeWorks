@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2026 Select Bodies by Size, for a multibody part (Tools > Selection).
 
-
-
-
-
-
-
-
-
-
+A percent of the part's size: every body whose size is no more than that share is picked, in
+the Solid Bodies folder, ready for Delete/Keep Body, Hide or anything else that takes bodies.
+- size = the diagonal of the body's bounding box against the diagonal of the whole part's box
+  (the same measure as the assembly's Select by Size);
+- Dynamic selection: the pick follows the slider; off, the bodies are picked on OK;
+- Select Parent Feature: the feature that made each picked body is picked with it;
+- Cancel puts back what was picked before;
+- with Delete/Keep Body (or another body feature) open, the bodies go into its Bodies box.
+"""
 
 _FW_SEEN = set()
 

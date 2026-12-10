@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""More SolidWorks Evaluate tools: Curvature and Zebra Stripes (View > Display), Deviation Analysis, Body Compare
+(Evaluate > Compare > Body Compare) and Sensor (Sensors folder in the tree).
 
-
-
-
+Uses the shared pieces of evaluate.py (report window, overlays, visible bodies).
+"""
 
 _FW_SEEN = set()
 
@@ -37,13 +37,20 @@ def command(name, menu, tip, checkable=False):
 
 
 # ------------------------------------------------------------------ Curvature
-
+# SolidWorks colours curvature from black (flat) through blue, green and yellow to red (tight).
 _STOPS = [(0.0, (0.0, 0.0, 0.0)), (0.25, (0.0, 0.0, 1.0)), (0.5, (0.0, 0.85, 0.0)),
           (0.75, (1.0, 1.0, 0.0)), (1.0, (1.0, 0.0, 0.0))]
 K_FLAT, K_TIGHT = 1e-3, 1.0     # 1/mm: radius 1000 mm and more is black, 1 mm and less red
 
 
 def curvature_colour(k):
+    try:
+        from . import curvscale         # curvscale-050: the document's Curvature Scale (Model Display)
+        got = curvscale.colour(k)
+        if got is not None:
+            return got
+    except Exception as _fw_err:
+        _fw_log("evaluate2.py:curvscale", _fw_err)
     k = abs(k)
     if k <= K_FLAT:
         return _STOPS[0][1]
@@ -129,8 +136,8 @@ def _curvature_mesh(shape, deflection):
 
 
 def assembly_shapes(doc=None):
-    ""
-
+    """The shown components of an assembly, placed where the assembly puts them (SolidWorks'
+    Curvature colours the faces of every component)."""
     doc = doc or App.ActiveDocument
     try:
         from . import asmcore
@@ -154,8 +161,8 @@ def assembly_shapes(doc=None):
 
 
 def visible_surfaces(doc=None):
-    ""
-
+    """Shown surface bodies (faces, no solid) outside any Body: SolidWorks' Curvature colours them too
+    (the car-surface and Nissan 370Z videos check their surfaces with it)."""
     doc = doc or App.ActiveDocument
     out = []
     if doc is None:
@@ -239,7 +246,7 @@ class _Curvature:
     def hide(self):
         for view, sep in self.nodes:
             try:
-                view.getSceneGraph().removeChild(sep)
+                from . import scenedetach; scenedetach.detach_later(view.getSceneGraph(), sep)
             except Exception as _fw_err:
                 _fw_log("evaluate2.py:197", _fw_err)
         self.nodes = []
@@ -259,7 +266,7 @@ def readout_text(k):
 
 
 def _hover(view, info):
-    ""
+    """Pointer over a face: its curvature and radius in the status bar, like SolidWorks' readout."""
     try:
         hit = view.getObjectInfo(info["Position"])
         if not hit or not hit.get("Component", "").startswith("Face"):
@@ -283,7 +290,7 @@ class _Redraw:
             CURVATURE.show()
         elif doc == App.ActiveDocument and \
                 str(_performance("Curvature generation", "Only on demand")).startswith("Always"):
-
+            # SolidWorks' Curvature generation Always: worked out for every shaded model after a
             # rebuild, so turning Curvature on shows at once
             QtCore.QTimer.singleShot(200, _warm)
 
@@ -327,9 +334,9 @@ def _vertex_normals(face, pts):
 
 
 class _Zebra:
-    ""
-
-
+    """View > Display > Zebra Stripes: black and white stripes reflected in the faces, so a
+    break in a stripe shows a break in smoothness between faces. A GLSL shader with exact face
+    normals; the stripes move as the view turns, like SolidWorks'."""
 
     def __init__(self):
         self.on = False
@@ -345,7 +352,7 @@ void main() {
     gl_Position = ftransform();
 }
 """
-
+    # SolidWorks shows straight, nearly parallel stripes on a flat face. With a ray straight from an
     # orthographic camera, every point of a plane reflects the same way, so flat faces came out plain
     # black or white. The ray now comes from a virtual eye in front of the model (its middle, plus
     # ZEBRA_EYE model sizes toward the viewer, in eye space, so it turns with the view), and the stripe
@@ -377,9 +384,9 @@ void main() {
 """
 
     def _shader(self):
-        ""
-
-
+        """Per-pixel stripes from the reflected view ray: a flat face shows straight stripes,
+        a curved face bands that follow its curvature, and a kink in smoothness a kink in the
+        bands (SolidWorks' zebra)."""
         from pivy import coin
         prog = coin.SoShaderProgram()
         vs = coin.SoVertexShader()
@@ -466,7 +473,7 @@ void main() {
     def hide(self):
         for view, sep in self.nodes:
             try:
-                view.getSceneGraph().removeChild(sep)
+                from . import scenedetach; scenedetach.detach_later(view.getSceneGraph(), sep)
             except Exception as _fw_err:
                 _fw_log("evaluate2.py:383", _fw_err)
         self.nodes = []
@@ -535,8 +542,8 @@ def all_bodies():
 
 
 class BodyCompareWindow(ReportWindow):
-    ""
-
+    """SolidWorks Body Compare: Reference and Comparison bodies, then the volume differences in
+    colour (blue = only in the reference, red = only in the comparison) and a results list."""
 
     def __init__(self):
         super().__init__("Body Compare", ["Result", "Value"])
@@ -617,8 +624,8 @@ def edge_deviation(shape, edge, samples=10):
 
 
 class DeviationWindow(ReportWindow):
-    ""
-
+    """SolidWorks Deviation Analysis: the angle between the faces along the picked edges, with
+    the maximum, minimum and average for each edge."""
 
     def __init__(self):
         super().__init__("Deviation Analysis", ["Edge", "Maximum", "Minimum", "Average"])
@@ -686,8 +693,8 @@ def sensor_value(kind, bodies, density=7.85e-6):
 
 
 class Sensor:
-    ""
-
+    """SolidWorks Sensor: watches a mass property after every rebuild and alerts when it leaves
+    its limits (its row gets the warning triangle and the report view a message)."""
 
     def __init__(self, obj):
         obj.Proxy = self
@@ -708,7 +715,7 @@ class Sensor:
         from . import sensorpm
         v = sensorpm.value(obj)
         if v is None:
-
+            # Simulation with no study, Costing with no cost: SolidWorks' alert, not a stale number
             obj.Value = 0.0
             obj.Alerting = True
             base = _sensor_label(obj)
@@ -744,10 +751,10 @@ class Sensor:
 
 
 def _sensor_label(obj):
-    ""
-
-
-
+    """The sensor's name. SolidWorks marks an alerting sensor's icon (and the Sensors folder) with its
+    warning triangle and leaves the name as it is (sensmark-fix01: the alert put a mark in the name, which
+    stayed in the file, in the undo list and in what an equation or a note read). A name an older file
+    saved with that mark gets it taken off."""
     base = obj.Label
     while base.startswith("\u26a0"):
         base = base[1:].lstrip()
@@ -757,7 +764,7 @@ def _sensor_label(obj):
 
 
 class ViewProviderSensor:
-    ""
+    """A sensor's row: the sensor icon, with SolidWorks' yellow warning triangle while it alerts."""
 
     def __init__(self, vobj):
         self.Object = vobj.Object
@@ -767,7 +774,7 @@ class ViewProviderSensor:
         self.Object = vobj.Object
         try:
             # an empty display mode: FreeCAD's tree greys the icon of a row it can't show, and a sensor
-
+            # has nothing to draw; SolidWorks' sensor icons are in colour
             from pivy import coin
             vobj.addDisplayMode(coin.SoSeparator(), "Default")
         except Exception as _fw_err:
@@ -900,7 +907,7 @@ def measured_value(obj):
 
 
 def make_measure_sensor(refs, name, units, arc_mode, operator="Is greater than", limit1=0.0, limit2=0.0):
-    ""
+    """SolidWorks' Measure > Create Sensor: a Measurement sensor on refs [(object, sub)]."""
     doc = App.ActiveDocument
     doc.openTransaction("Sensor")
     try:
@@ -971,7 +978,7 @@ class _SensorDialog(QtWidgets.QDialog):
 
 @command("SWStyle_Sensor", "Sensor", "Watches a mass property and alerts when it goes out of its limits.")
 def sensor():
-    ""
+    """SolidWorks' Sensor PropertyManager (sensorpm.py)."""
     from . import sensorpm
     return sensorpm.open_page(App.ActiveDocument)
 
@@ -1005,6 +1012,11 @@ def install():
     if not getattr(_REDRAW, "added", False):
         App.addDocumentObserver(_REDRAW)      # Curvature generation Always works without Curvature on
         _REDRAW.added = True
+    try:
+        from . import curvscale
+        curvscale.install()              # curvscale-050: Model Display's Curvature... button
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: curvature scale: %s\n" % error)
     try:
         from . import sensorpm
         sensorpm.watch()                 # sensors are checked after every rebuild

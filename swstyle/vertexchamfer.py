@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Vertex chamfer: a corner cut off by a flat face through three points, one on
+each edge meeting at the picked vertex, at Distance 1, 2 and 3 from it (Equal distance: all
+the same).
 
-
-
-
-
-
-
-
+FreeCAD's Chamfer works on edges only, so this is a PartDesign::FeaturePython of its own (same
+tree place, icon and page as Chamfer1): for every picked vertex, the tetrahedron between the
+vertex and its three points is cut away. A vertex where other than three edges meet is
+refused with a message.
+"""
 
 _FW_SEEN = set()
 

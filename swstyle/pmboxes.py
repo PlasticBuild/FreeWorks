@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' selection box behaviours, shared by every PropertyManager.
 
+- The active box, the one the next pick goes into, is pink (mark(list, active)); a box that still
+  needs a pick before the page can go on is marked the same with need=True.
+- Delete removes the highlighted item; the right-click menu has Delete and Clear Selections. Pages
+  bind their own lists with bind(list, remove=f(row), clear=f()); FreeCAD's own boxes (a Remove
+  action in their menu) get Delete and Clear Selections through that action (selectionbox).
+- Pages advance to the next box themselves when a box takes one pick (Mirror, the patterns).
 
-
-
-
-
-
-
-
-
+install(view) is idempotent; propertymanager runs it on every refresh of the panel.
+"""
 
 _FW_SEEN = set()
 
@@ -124,8 +124,8 @@ _in_menu = [False]
 
 
 def _menu_delete(box, row):
-    ""
-
+    """The boxes the right-click thread's menu serves (Revolve axis, Draft neutral plane, Mirror,
+    patterns, Loft, Sweep): the Delete key does what its menu's Delete does, as in SolidWorks."""
     if _in_menu[0]:
         return False
     try:
@@ -158,7 +158,7 @@ def clear_all(box):
 def menu(box, pos):
     m = QtWidgets.QMenu(box)
     item = box.itemAt(pos)
-    clear = m.addAction("Clear Selections")
+    clear = m.addAction("Clear Selections")      # SolidWorks' order (fallback when rcmenus is away)
     clear.setEnabled(box.count() > 0)
     delete = m.addAction("Delete")
     delete.setEnabled(item is not None)
@@ -183,7 +183,7 @@ class _Filter(QtCore.QObject):
         kind = event.type()
         if kind == QtCore.QEvent.ShortcutOverride and event.key() in (Qt.Key_Delete, Qt.Key_Backspace) \
                 and not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier)):
-
+            # SolidWorks: Delete in a PropertyManager box takes the item out of the box. FreeCAD's
             # Std_Delete (Del) must not get it: it deleted the model feature the face belonged to.
             event.accept()
             return True
@@ -252,8 +252,8 @@ def _sketch_of(owner, doc):
 
 
 def sketch_entity(sketch, edge):
-    ""
-
+    """pick-451: SolidWorks' name of a sketch's Edge<edge> (FreeCAD's shape edge, from 1): Line1, Arc2,
+    Spline1, as the sketch's own entities count (relationspm); None when it can't be told."""
     try:
         from . import relationspm
         geos = sketch.Geometry
@@ -297,8 +297,8 @@ def _in_assembly(doc):
 
 
 def _keeps_owner(owner, doc):
-    ""
-
+    """SolidWorks names the owner only for a component of an assembly (Face<1>@Plate-1) and for a sketch
+    (Edge<1>@Sketch2); a face of the part's own bodies and features is just Face<1>."""
     if not owner:
         return False
     if _in_assembly(doc):
@@ -310,9 +310,9 @@ def _keeps_owner(owner, doc):
 
 
 def sw_names(texts, doc=None):
-    ""
-
-
+    """SolidWorks' names for a pick box's elements, numbered per kind in pick order: ["Edge31", "Edge7",
+    "Boss-Extrude2.Face2"] -> ["Edge<1>", "Edge<2>", "Face<1>"]; in an assembly the component stays,
+    Face<1>@Plate-1. Any other text (Sketch1, Line1@Sketch2, Plane1, a body) stays as it is."""
     if doc is None:
         try:
             doc = __import__("FreeCAD").ActiveDocument
@@ -337,13 +337,13 @@ def sw_names(texts, doc=None):
 
 
 def sw_name(text, doc=None):
-    ""
+    """The one-element box's name: "Face6@Boss-Extrude1" -> "Face<1>" (SolidWorks)."""
     return sw_names([text], doc)[0]
 
 
 class _Names(QtWidgets.QStyledItemDelegate):
-    ""
-
+    """Draws a pick box's "Edge31" as SolidWorks' "Edge<1>" (look audit T7). Only the drawing changes: the
+    item's text, which the page reads back, stays the document's name."""
 
     def paint(self, painter, option, index):
         model = index.model()
@@ -378,8 +378,8 @@ def _name_box(box):
 
 
 def install(view):
-    ""
-
+    """Every list of the page: Delete and the right-click menu (where the page has none of its own); picked
+    edges, faces and vertices drawn with SolidWorks' names."""
     for box in view.findChildren(QtWidgets.QListWidget):
         try:
             _name_box(box)

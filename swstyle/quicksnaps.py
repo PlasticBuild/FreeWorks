@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Quick Snaps (Sketch tab > Quick Snaps flyout): a one-shot filter that leaves only
+one kind of snap on for the next sketch entity, then puts every snap back as it was.
 
-
-
-
-
+FreeCAD 1.1 keeps its snaps as Bool switches in Mod/Sketcher/Snap. Each Quick Snap has its own
+switch, as SolidWorks' Options > Relations/Snaps (fwsketch-fix51): only that one stays on.
+"""
 
 _FW_SEEN = set()
 
@@ -132,7 +132,7 @@ def _refresh_tool():
 
 
 def _tool_running():
-    ""
+    """A FreeWorks sketch tool is running."""
     try:
         from .fwsketch import tool
         if tool.active() is not None:

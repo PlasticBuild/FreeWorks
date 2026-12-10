@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Stretch Entities PropertyManager.
 
-
-
-
-
-
-
-
+Pick the sketch entities and points to stretch, usually with a box. Entities picked whole move;
+an entity with only some of its points picked stretches: those points move and the others stay
+where they are. Relations are kept. Dimensions that the stretch changes take their new values,
+as in SolidWorks. Parameters: From/To (pick a base point, then the point to send it to) or X/Y
+(the distances), and Repeat stretches the same distance again. The check keeps it, one Undo;
+the cross takes it back.
+"""
 
 _FW_SEEN = set()
 
@@ -61,7 +61,7 @@ def moving_points(sketch, entities, points):
 
 
 def _with_coincident(sketch, moving):
-    ""
+    """The moving points and every point coincident with one: the same point to SolidWorks."""
     pairs = [((c.First, c.FirstPos), (c.Second, c.SecondPos)) for c in sketch.Constraints
              if c.Type == "Coincident"]
     out = set(moving)
@@ -76,10 +76,10 @@ def _with_coincident(sketch, moving):
 
 
 def _hold_the_rest(sketch, moving):
-    ""
-
-
-
+    """SolidWorks' Stretch leaves what was not picked where it is: every other point is held by a
+    temporary horizontal and vertical distance from the origin while the picked ones move (a hold
+    the sketch's own relations already give, or that they forbid, is dropped). Returns the
+    temporary constraints' indices, last first."""
     import Sketcher
     held = []
     for g, geo in enumerate(sketch.Geometry):
@@ -185,7 +185,7 @@ class StretchPage(sketchmove.MovePage):
         self.points_picked = []          # (geo, pos)
         self.base_active = False
         super().build()
-        self.keep.hide()
+        self.keep.hide()                 # SolidWorks' Stretch always keeps the relations
         self.list.itemPressed.connect(lambda *a: self._activate(False))
         body = self.from_to.parentWidget()
         self.base_box = QtWidgets.QPushButton("Base point", body)

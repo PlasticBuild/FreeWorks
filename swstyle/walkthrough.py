@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' walk-throughs (DisplayManager > Walk-through > Add Walk-through): walk the camera
+through the model as a person would, record the walk, and play it back.
 
-
-
-
-
-
-
-
-
+Add Walk-through opens the Walk-through page and turns the view to perspective. The arrow keys
+(or W A S D, or the page's buttons) walk: up and down go forward and back along the floor, left
+and right turn; Page Up and Page Down look up and down. Record keeps every step; Play plays the
+recorded walk. The check keeps it as a Walk-through object (Walk-through1, ...), one
+"Add Walk-through" Undo step; the cross throws it away and puts the view back. Play Walk-through
+(with a walk-through picked, or the only one) plays it again.
+"""
 
 _FW_SEEN = set()
 

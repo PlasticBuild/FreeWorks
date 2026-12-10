@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Weldment and Structural Member (Weldments tab), on the FrameForge add-on.
 
+Structural Member: pick a profile (Standard, Type, Size) and sketch segments; each segment gets a
+member. Segments are in groups; a group's connected segments get the corner treatment (End Miter,
+End Butt1, End Butt2). Per group: Mirror profile (horizontal or vertical axis), Rotation angle and
+Locate Profile (where the path pierces the profile). The feature is Structural Member1 in the
+tree; its members are FrameForge profiles (trimmed with FrameForge's trimmed profiles at the
+corners), named Structural Member1[1], [2]... as SolidWorks names the bodies.
 
+The first Structural Member adds the Weldment feature, as SolidWorks does; Weldment on the tab
+adds it on its own.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Profiles come from FrameForge's tables: the "iso" standard groups its EN sections under
+SolidWorks' type names (angle iron, c channel, pipe, rectangular tube, sb beam, s section, square
+tube, and the bars); aluminium extrusion and wood are FrameForge's other tables. Your own profiles come
+from the Weldment Profiles folder, as in SolidWorks: Standard and Type are its folders, each Size a part
+whose sketch is the profile. The path runs through the sketch's origin, or through the point Pierce Point
+predefined for the pierce point picked (else that spot of the profile's box).
+"""
 
 _FW_SEEN = set()
 
@@ -62,9 +62,9 @@ def _protrude(group):
     butting member (on, the default); off, it stops at the end of its path segment."""
     return bool(group.get("protrude", True))
 NOT_YET = "Not available: FrameForge has no equivalent yet"
-MESSAGE = "Select a profile type and size for the Structural Member."
+MESSAGE = "Select a profile type and size for the Structural Member."        # SolidWorks 2024's words
 MESSAGE_PATH = "Select sketch segments for defining path. You can rotate the profile by a specified angle."
-
+# SolidWorks' iso types -> FrameForge metal families
 ISO_TYPES = (("angle iron", ("Equal Leg Angles", "Unequal Leg Angles")),
              ("c channel", ("UPN", "UPE")),
              ("pipe", ("Pipe",)),
@@ -75,7 +75,7 @@ ISO_TYPES = (("angle iron", ("Equal Leg Angles", "Unequal Leg Angles")),
              ("flat bar", ("Flat Sections",)),
              ("square bar", ("Square",)),
              ("round bar", ("Round Bar",)))
-DEFAULT = ("ansi inch", "square tube", "2 x 2 x 0.25")
+DEFAULT = ("ansi inch", "square tube", "2 x 2 x 0.25")        # extapps117: the Structural Member PM opens on these in SolidWorks 2024
 GROUP = "Structural Member"
 TOL = 1e-6
 # FrameForge's table materials as FreeCAD library materials (Transfer material from profile)
@@ -134,7 +134,7 @@ FAVORITES = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Weldments"
 
 
 def favorites():
-    ""
+    """The profile favorites: [(standard, type, size)], as SolidWorks' Favorites in the Profile box."""
     try:
         return [tuple(x) for x in json.loads(App.ParamGet(FAVORITES).GetString("ProfileFavorites", "[]"))]
     except Exception:
@@ -230,7 +230,7 @@ def catalog():
 
 
 def _spaced(label):
-    ""
+    """SolidWorks' size text: numbers separated by " x " (20 x 20 x 3), as the stock library lists them."""
     import re
     return re.sub(r"(?<=[\d.])\s*x\s*(?=[\d.])", " x ", label)
 
@@ -243,7 +243,7 @@ def _plain(label):
 
 
 def _iso_label(fam, key, dims):
-    ""
+    """The size text of an iso row: tubes W x H x T and pipes OD x wall as SolidWorks lists them, the rest spaced."""
     try:
         if fam == "Square Hollow":
             return "%g x %g x %g" % (dims["Width"], dims["Height"], dims["Thickness"])
@@ -256,7 +256,7 @@ def _iso_label(fam, key, dims):
 
 
 def _ansi_label(kind, key):
-    ""
+    """ansi inch sizes as SolidWorks lists them: c channel and s section by depth x weight (3 x 5), pipes 1.0 sch 40."""
     import re
     if kind in ("c channel", "s section"):
         return re.sub(r"^[A-Za-z]+(?=\d)", "", key)
@@ -269,8 +269,8 @@ def _ansi_label(kind, key):
 
 
 def _frameforge_catalog():
-    ""
-
+    """The standard profiles: FreeWorks' own tables (profiledata), plus FrameForge's extra tables when it
+    is installed (FreeWorks does not need it)."""
     if _tables:
         return _tables
     from . import weprofile
@@ -295,7 +295,7 @@ def _frameforge_catalog():
             fam.lower(): [(_ansi_label(fam.lower(), size) if std == "ansi inch" else size, material.capitalize(), fam, size)
                           for size in spec["sizes"]]
             for fam, spec in families.items()
-            if not (std == "ansi inch" and fam.lower() == "sb beam")}
+            if not (std == "ansi inch" and fam.lower() == "sb beam")}      # extapps117: SolidWorks' ansi inch has no sb beam
         if std == "ansi inch" and "sb beam" in {f.lower() for f in families}:
             fam = next(f for f in families if f.lower() == "sb beam")      # not listed, but a member made with one still builds
             _legacy[(std, "sb beam")] = [(size, material.capitalize(), fam, size) for size in families[fam]["sizes"]]
@@ -404,9 +404,9 @@ def corners(segments, tol=1e-6):
 
 
 def _outer_face(shape, point, outward):
-    ""
-
-
+    """The planar face of shape across outward, farthest along it from point. At a corner that is not
+    square (SolidWorks butts members at any angle) no face is exactly across: the side faces that
+    face that way (normal within 60 degrees of it) count, the most square first."""
     best, best_d = None, None
     for strict in (True, False):
         for i, f in enumerate(shape.Faces, 1):
@@ -429,9 +429,9 @@ _GLOBAL = {"App::PropertyLink": "App::PropertyLinkGlobal", "App::PropertyLinkSub
 
 
 def globalize_links(obj):
-    ""
-
-
+    """A member outside the part's Body links the path sketch inside it: FreeCAD warns "Link(s) to
+    object(s) go out of the allowed scope" for each. SolidWorks has no such scope, so the member's own
+    (added) link properties become global ones, with their values."""
     for prop in list(obj.PropertiesList):
         try:
             kind = obj.getTypeIdOfProperty(prop)
@@ -699,8 +699,8 @@ def _ensure(obj):
 
 
 def material_of(sm, base):
-    ""
-
+    """The member's material: the profile's (as FreeCAD's library names it) with Transfer material from
+    profile on, else none, as SolidWorks' cut list shows it."""
     if sm is not None and not getattr(sm, "TransferMaterial", True):
         return NO_MATERIAL
     raw = str(getattr(base, "Material", "") or "")
@@ -874,6 +874,29 @@ def _transfer(sm, body):
         _fw_log("wemember.py:703", _fw_err)
 
 
+def _trimmers(obj, built, gi, point, reach):
+    """The groups a member of group gi ending at point is trimmed on: the earlier groups (SolidWorks' default
+    trim order); wetrimorder-050 (switch): the corner's Trim order."""
+    try:
+        from . import wetrimorder
+        if wetrimorder.enabled():
+            return wetrimorder.trimmers(obj, built, gi, point, reach, _ends)
+    except Exception as _fw_err:
+        _fw_log("wemember.py:trimorder", _fw_err)
+    return built[:gi]
+
+
+def _corner_mitre(obj, built, gi, point, reach):
+    """wetrimorder-050 (switch): the member of another group with the same trim order that ends at point too."""
+    try:
+        from . import wetrimorder
+        if wetrimorder.enabled():
+            return wetrimorder.mitre_with(obj, built, gi, point, reach, _ends)
+    except Exception as _fw_err:
+        _fw_log("wemember.py:trimorder-mitre", _fw_err)
+    return None
+
+
 def _rebuild_members(obj):
     """Recreates one Structural Member's members: profiles on every segment, then the corner trims."""
     if type(obj.Proxy).__name__ in ("PrimaryMember", "SecondaryMember"):
@@ -989,7 +1012,7 @@ def _rebuild_members(obj):
             group = dict(group, _arc_pairs=arc_pairs)
         built.append((group, segments, profiles, tip, miters))
     # members of a later group that end on (or in) a member of an earlier group stop at its face, less the
-
+    # group's Gap with other groups, as SolidWorks trims between groups
     reach = _size_of(row) / 2
     for gi, (group, segments, profiles, tip, _m) in enumerate(built):
         gap_out = float(group.get("gap_out", 0.0) or 0.0)
@@ -999,7 +1022,13 @@ def _rebuild_members(obj):
             ends = _ends(s, e)
             for end in (0, 1):
                 hit = None
-                for _g, other_segments, other_profiles, _t, _mm in built[:gi]:
+                mate = _corner_mitre(obj, built, gi, ends[end], reach)
+                if mate is not None:        # wetrimorder-050: same trim order, both end here: mitred together
+                    doc.recompute([tip[k], mate])
+                    t = _trim(doc, tip[k], [(mate, ["Edge1"])], "End Miter")
+                    tip[k] = t
+                    members.append(t)       # then trimmed on the lower trim orders, as any other end
+                for _g, other_segments, other_profiles, _t, _mm in _trimmers(obj, built, gi, ends[end], reach):
                     for n, (os_, oe) in enumerate(other_segments):
                         a0, a1 = _ends(os_, oe)
                         if Part.LineSegment(a0, a1).toShape().distToShape(Part.Vertex(ends[end]))[0] <= reach:
@@ -1069,7 +1098,7 @@ def groups(obj):
 
 # ---------------------------------------------------------------- features
 class Weldment:
-    ""
+    """SolidWorks' Weldment feature: marks the part as a weldment."""
 
     def __init__(self, obj):
         obj.addProperty("App::PropertyBool", "SWWeldment", "Weldment", "This part is a weldment").SWWeldment = True
@@ -1086,7 +1115,7 @@ class Weldment:
 
 
 def _empty_mode(vobj):
-    ""
+    """An empty display mode: the feature counts as shown, so the tree writes it black (SolidWorks)."""
     from pivy import coin
     vobj.addDisplayMode(coin.SoGroup(), "Default")
 
@@ -1189,7 +1218,7 @@ class ViewProviderStructuralMember:
     def claimChildren(self):
         if not hasattr(self, "Object"):     # asked before attach() on a reopened file (pkg123)
             return []
-        from . import wecutlist
+        from . import wecutlist          # the bodies sit in the Cut list, as in SolidWorks
         return [] if wecutlist.folder(self.Object.Document) is not None else self.tips()
 
     def onChanged(self, vobj, prop):
@@ -1369,7 +1398,7 @@ class Panel:
         self.new_group = QtWidgets.QPushButton("New Group")
         self.new_group.setObjectName("SWWENewGroup")
         f.addRow(self.new_group)
-
+        # SolidWorks' group types: a Planar group's segments lie in one plane and meet at corners; a Parallel
         # group's segments are parallel to each other and get no corner treatment
         self.kinds = QtWidgets.QButtonGroup(groups_box)
         row = QtWidgets.QHBoxLayout()
@@ -1396,7 +1425,7 @@ class Panel:
         self.segments.installEventFilter(self._delete_filter())
         self.segments.installEventFilter(self._focus_filter("segments"))
         f.addRow(self.segments)
-
+        # SolidWorks 2024 order: Apply corner treatment and its three buttons, then Merge miter trimmed bodies
         self.corner_on = QtWidgets.QCheckBox("Apply corner treatment")
         self.corner_on.setObjectName("SWWECornerOn")
         f.addRow(self.corner_on)
@@ -1409,12 +1438,12 @@ class Panel:
             b.setCheckable(True)
             b.setAutoRaise(True)
             from . import pmpics
-            pmpics.picture(b, "corner", text)
+            pmpics.picture(b, "corner", text)      # SolidWorks shows the three corner treatments as pictures (O5)
             self.corners.addButton(b, i)
             row.addWidget(b)
         row.addStretch(1)
         f.addRow(row)
-
+        # SolidWorks: how a butting member's end is cut (Simple cut or Coped cut), then the gaps, then Allow
         # protrusion
         self.cuts = QtWidgets.QButtonGroup(settings)
         self.cut_row = QtWidgets.QWidget()
@@ -1516,12 +1545,17 @@ class Panel:
         self._show_groups()
         self._show_group()
         self.set_active("segments")
+        try:        # wetrimorder-050: the corner nodes (switch, off by default)
+            from . import wetrimorder
+            wetrimorder.attach(self)
+        except Exception as _fw_err:
+            _fw_log("wemember.py:trimorder-attach", _fw_err)
 
         self.standard.currentIndexChanged.connect(self._standard_changed)
         self.kind.currentIndexChanged.connect(self._type_changed)
         self.size.currentIndexChanged.connect(self._changed)
         self.new_group.clicked.connect(self._add_group)
-        pmboxes.bind(self.group_list, remove=self._drop_group)
+        pmboxes.bind(self.group_list, remove=self._drop_group)     # Delete takes a group out (SolidWorks)
         self.group_list.currentRowChanged.connect(self._group_picked)
         self.corner_on.toggled.connect(self._settings_changed)
         self.kinds.buttonClicked.connect(self._kind_changed)
@@ -1580,7 +1614,7 @@ class Panel:
         return f
 
     def set_active(self, which):
-        ""
+        """The box picks go to (pink-blue as SolidWorks shows the active box)."""
         self.active = which
         for name, w in (("segments", self.segments), ("align", self.align)):
             pmboxes.mark(w, name == which)
@@ -1619,7 +1653,7 @@ class Panel:
         for s, e in g["segments"]:
             sk = self.obj.Document.getObject(s)
             self.segments.addItem("%s@%s" % (e.replace("Edge", "Line"), sk.Label if sk else s))
-
+        # SolidWorks: Settings shows once the group has a path segment, and the message turns to the path
         has_path = any(gr["segments"] for gr in self.groups)
         self.hint.setText(MESSAGE_PATH if has_path else MESSAGE)
         _box_visible(self.settings_box, has_path)
@@ -1693,7 +1727,7 @@ class Panel:
         self._show_group()
 
     def _drop_group(self, row):
-        ""
+        """Delete on a group: it and its members go (one group always stays, as in SolidWorks)."""
         if len(self.groups) < 2 or not 0 <= row < len(self.groups):
             return
         del self.groups[row]
@@ -1726,7 +1760,7 @@ class Panel:
             if any(d.cross(dirs[0]).Length > 1e-6 for d in dirs[1:]):
                 return "The segments of a parallel group must be parallel to each other."
             return ""
-
+        # a contiguous chain may turn out of its plane (a 3D sketch frame): SolidWorks takes it as one
         # group, and the corner treatment works at each corner on the two members that meet there
         return ""
 
@@ -1775,11 +1809,16 @@ class Panel:
         except Exception as error:
             self.error.setText(str(error))
             self.error.show()
+        try:        # wetrimorder-050: the corner nodes follow the groups
+            from . import wetrimorder
+            wetrimorder.refresh(self)
+        except Exception as _fw_err:
+            _fw_log("wemember.py:trimorder-refresh", _fw_err)
 
     # ---------------------------------------------------------------- selection
     def addSelection(self, doc, name, sub, point):
         if self.locate.isChecked() and point is not None:
-
+            # pkg461: Locate Profile (SolidWorks): click the point of the profile the path should run through
             p = App.Vector(*point)
             QtCore.QTimer.singleShot(0, lambda: self._picked_locate(doc, name, sub, p))
             return
@@ -1789,8 +1828,8 @@ class Panel:
             QtCore.QTimer.singleShot(0, lambda: self._picked(doc, name, sub))
 
     def _picked_locate(self, doc_name, name, sub, point):
-        ""
-
+        """Locate Profile: the profile spot nearest the click (its corners, edge middles or centre) becomes the
+        pierce point, and Locate Profile lets go, as SolidWorks after the point is clicked."""
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -1902,6 +1941,12 @@ class Panel:
             self._changed()
 
     def _picked(self, doc_name, name, sub):
+        try:        # wetrimorder-050: a click on a corner node is not a pick of a path segment
+            from . import wetrimorder
+            if wetrimorder.swallow(self):
+                return
+        except Exception as _fw_err:
+            _fw_log("wemember.py:trimorder-swallow", _fw_err)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -1930,6 +1975,11 @@ class Panel:
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
 
     def _close(self):
+        try:        # wetrimorder-050: the corner nodes go with the PropertyManager
+            from . import wetrimorder
+            wetrimorder.detach(self)
+        except Exception as _fw_err:
+            _fw_log("wemember.py:trimorder-detach", _fw_err)
         try:
             Gui.Selection.removeObserver(self)
         except Exception as _fw_err:
@@ -1950,7 +2000,7 @@ class Panel:
         p.SetString("Standard", self.standard.currentText())
         p.SetString("Type", self.kind.currentText())
         p.SetString("Size", self.size.currentText())
-
+        # SolidWorks leaves the path sketch shown: its other segments are still to be picked for the next member
         self.obj.Document.commitTransaction()
         self._close()
         return True
@@ -1964,8 +2014,8 @@ class Panel:
 
 
 def is_path_sketch(obj):
-    ""
-
+    """A sketch a member's path can come from: a 2D sketch, or a FreeWorks 3D Sketch (whose Shape is its lines,
+    arcs and splines as plain edges), as SolidWorks takes 2D and 3D sketch segments."""
     return obj is not None and (obj.TypeId == "Sketcher::SketchObject"
                                 or getattr(getattr(obj, "Proxy", None), "Type", None) == "FreeWorksSketch3D")
 
@@ -1989,7 +2039,7 @@ def start():
 
 
 def _engine_ready():
-    ""
+    """Weldments need nothing beyond stock FreeCAD (FreeWorks' own members: weprofile)."""
     return True
 
 

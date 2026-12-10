@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' FilletXpert tab of the Fillet PropertyManager (constant size fillets only).
 
-
-
-
-
-
-
-
-
-
-
-
-
+- Add: Items To Fillet and Radius, then Apply: the fillet is made at once and the page stays
+  open for the next set (each Apply is its own fillet feature and Undo step).
+- Change: pick faces of fillets already in the part (Fillets to change), type a radius and
+  Resize, or Remove them. FreeCAD's fillet is one feature for all its edges, so Resize and
+  Remove act on the whole fillet feature the picked face belongs to. Existing fillets lists the
+  part's fillet sizes (Sort by size), as SolidWorks does.
+- Corner: pick a face of a fillet at a corner where its fillets meet (Corner Faces), Show
+  Alternatives lists the other shapes that corner can take (one of its edges filleted before
+  the others, or run round: setbackfillet.py), and the one chosen is applied; Copy Targets and
+  Copy to put the same choice on other corners. A FreeCAD fillet becomes FreeWorks' own fillet
+  feature (same name, icon and page) the first time a corner is changed.
+"""
 
 _FW_SEEN = set()
 
@@ -49,7 +49,7 @@ def boxes(panel):
     add = filletpm._box("Items To Fillet")
     panel.xpert_list = filletpm._ItemsList(panel, "SWFilletXpertItems")
     add.layout().addWidget(panel.xpert_list)
-
+    # SolidWorks' Add tab (Ati's shot filletxpert.jpg): Show selection toolbar under the box, and
     # Full / Partial / No preview in Options; each the Manual tab's own setting, kept in step
     manual_bar = getattr(panel, "toolbar_box", None)
     if manual_bar is not None:
@@ -71,7 +71,7 @@ def boxes(panel):
     apply.setObjectName("SWFilletXpertApply")
     apply.clicked.connect(lambda: apply_add(panel))
     add.layout().addWidget(apply)
-
+    # SolidWorks' Add tab has its own Options: Select through faces and Tangent propagation, the
     # same settings as the Manual tab's (each pair kept in step)
     add_options = filletpm._box("Options")
     for name, text, manual in (("SWFilletXpertThrough", "Select through faces", getattr(panel, "through", None)),
@@ -283,7 +283,7 @@ def picked(panel, obj, sub):
             owner = contextbar.owner_feature(obj, sub)
         except Exception:
             owner = None
-        if _is_fillet(owner):
+        if _is_fillet(owner):            # FreeCAD's fillet or FreeWorks' own (after a Corner change)
             feature = owner
     if feature is not None:
         if feature in panel.changing:
@@ -310,8 +310,8 @@ def _fill_change(panel):
 
 
 def fill_existing(panel):
-    ""
-
+    """SolidWorks' Existing Fillets: one row per fillet size; clicking a size puts every fillet of
+    that size in Fillets to change (Sort by size: smallest first, else in the order of the tree)."""
     fillets = [f for f in filletpm._features(panel.body) if _is_fillet(f) and f is not panel.feature]
     sizes = []
     for f in fillets:
@@ -666,7 +666,7 @@ def copy_to(panel):
 
 
 def _to_own(f):
-    ""
+    """f as FreeWorks' own fillet feature (setbackfillet), in its place, same label."""
     from . import setbackfillet
     if setbackfillet.is_setback_fillet(f):
         return f
@@ -698,8 +698,8 @@ def _to_own(f):
 
 
 def _apply_corners(panel, jobs, text):
-    ""
-
+    """jobs: [(feature Name, vertex name, key)]; a FreeCAD fillet becomes FreeWorks' own
+    feature first (renamed: the lists follow it)."""
     from . import setbackfillet
     renamed = {}
 

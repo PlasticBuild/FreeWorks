@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Options > Display > FreeWorks: the theme and the small switches of the look.
 
-
-
-
-
-
-
-
-
+SolidWorks keeps its colours under Tools > Options > System Options > Colors, with Background:
+Light / Medium Light / Medium / Dark for the interface. Here Background is Light (SolidWorks'
+light interface, as sampled on Ati's PC), Dark (dark grey panes, as SolidWorks' Dark) or AMOLED
+(pure black panes, for OLED screens). Changing it switches the panes, the 3D view's background,
+the sketch colours and FreeCAD's own panels at once (style.set_theme). The viewport scene can be
+picked apart from the theme, as SolidWorks' Apply Scene. Also here: Show errors every rebuild
+(What's Wrong) and the View Selector that Space opens with the Orientation box.
+"""
 import FreeCADGui as Gui
 from PySide import QtWidgets
 
@@ -31,8 +31,8 @@ def _live_shell():
 
 
 class LookPage:
-    ""
-
+    """SolidWorks' Colors page, the parts the look has. Only a value changed on the page is
+    written; a theme change goes through style.set_theme so the window follows at once."""
 
     def __init__(self):
         from . import viewselector, whatswrong
@@ -123,8 +123,8 @@ class LookPage:
 
 
 def register():
-    ""
-
+    """Adds the FreeWorks page to Options (FreeCAD's Display group). Call once while FreeCAD
+    starts."""
     global _registered
     Gui.addPreferencePage(LookPage, "Display")
     _registered = True

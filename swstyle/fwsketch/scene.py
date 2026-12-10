@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The tools' own drawing in the 3D view: preview, inference lines, snap markers, readout text.
 
-
-
-
+Coin nodes in an SoAnnotation (drawn over the sketch, never picked), in the sketch's own
+coordinates through the edit transform. Colours and line patterns follow the FreeWorks C++
+(EditModeCoinManagerParameters) and the Sketcher view parameters when set."""
 
 _FW_SEEN = set()
 
@@ -21,21 +21,21 @@ def _fw_log(site, err):
 import FreeCAD as App
 
 VIEW_GROUP = "User parameter:BaseApp/Preferences/View"   # FreeCAD keeps the Sketcher colours here, the add-on writes ours here too
-
+# Defaults as the FreeWorks C++: faint candidate lines, the relation in use, snap-only lines.
 DEFAULT_COLORS = {"SnapGuideCandidateColor": (0.90, 0.93, 0.63), "SnapGuideRelationColor": (0.41, 0.37, 0.89),
                   "SnapGuideSnapColor": (0.41, 0.37, 0.89), "CursorTextColor": (0.0, 0.0, 1.0),
                   "PreselectColor": (1.0, 0.55, 0.0), "CreateLineColor": (1.0, 1.0, 1.0),
                   "ConstructionColor": (0.0, 0.0, 0.86),
-
+                  # SolidWorks' inference dot on the point the pointer snaps to: orange, not the yellow
                   # preselection (tester, Beginners 1 on the dark background)
                   "SnapPointColor": (1.0, 0.55, 0.0)}
-
+# SolidWorks 2024 on Ati's PC (solidworks-study shots 34-35) and the 2026 recording: the candidates
 # dotted, the relation in use a SOLID blue line, an alignment that only places the point dotted blue.
 CANDIDATE_PATTERN, LOCKED_PATTERN, SNAP_PATTERN = 0x9249, 0xFFFF, 0xAAAA
-
+# the small yellow diamonds SolidWorks puts on the quadrants of a woken circle or arc
 QUADRANT_COLOR = (1.0, 0.92, 0.16)
 CONSTRUCTION_PATTERN = 0xFFCC  # dash-dot, as the look sets for construction lines
-
+# SolidWorks' "Item Conflicts" yellow and "Item is Unsolvable" red (packages 26 and 34)
 CONFLICT_COLOR = (0xD6 / 255.0, 0xE4 / 255.0, 0x0C / 255.0)
 
 
@@ -51,12 +51,12 @@ def _packed(name, default):
 
 
 def conflict_color():
-    ""
+    """View/OverDefinedColor, the colour the look's settings page sets; SolidWorks' yellow."""
     return _packed("OverDefinedColor", CONFLICT_COLOR)
 
 
 def unsolvable_color():
-    ""
+    """View/UnsolvableColor; SolidWorks' red."""
     return _packed("UnsolvableColor", UNSOLVABLE_COLOR)
 
 
@@ -68,13 +68,27 @@ def ghost_color():
         packed = 0x9E9E9EFF
     return ((packed >> 24) & 0xFF) / 255.0, ((packed >> 16) & 0xFF) / 255.0, ((packed >> 8) & 0xFF) / 255.0
 UNSOLVABLE_COLOR = (0xEB / 255.0, 0.0, 0x08 / 255.0)
-
+# SolidWorks' "Dangling" brown: geometry whose relation or dimension lost the model edge it was to
 DANGLING_COLOR = (0x9C / 255.0, 0x5A / 255.0, 0x1E / 255.0)
 
 
 def dangling_color():
-    ""
+    """View/DanglingColor; SolidWorks' brown."""
     return _packed("DanglingColor", DANGLING_COLOR)
+
+
+# SolidWorks 2024 colours read from Ati's 12-04 screenshot (light background): the relation in use
+# dotted slate grey, the line being drawn sketch blue (option Snap/FwInferenceLinesSW2024)
+SW2024_COLORS = {"SnapGuideRelationColor": (0x7C / 255.0, 0x7E / 255.0, 0x8D / 255.0),
+                 "CreateLineColor": (0x65 / 255.0, 0x6A / 255.0, 0xAF / 255.0)}
+
+
+def _sw2024():
+    try:
+        from .snap import sw2024_inference_lines
+        return sw2024_inference_lines()
+    except Exception:
+        return False
 
 
 def color(name):
@@ -85,12 +99,14 @@ def color(name):
         packed = 0
     if packed:
         return ((packed >> 24) & 0xFF) / 255.0, ((packed >> 16) & 0xFF) / 255.0, ((packed >> 8) & 0xFF) / 255.0
+    if name in SW2024_COLORS and _sw2024():
+        return SW2024_COLORS[name]
     return DEFAULT_COLORS[name]
 
 
 def _marker(kind, size, ratio=1.0):
-    ""
-
+    """Coin marker index of a dot size logical pixels across: bigger on a 150 % or 200 % screen, as
+    the inference lines and SolidWorks' dots are (Coin draws markers in device pixels)."""
     from pivy import coin
     fixed = getattr(coin.SoMarkerSet, "%s_%d_%d" % (kind, size, size))
     try:
@@ -137,10 +153,11 @@ class Scene:
         self.root.addChild(pick)
         self.root.addChild(light)
         self.sets = {}
+        sw = _sw2024()
         for name, pattern, col, width in (
-                ("candidates", CANDIDATE_PATTERN, color("SnapGuideCandidateColor"), 1),
-                ("relations", LOCKED_PATTERN, color("SnapGuideRelationColor"), 1),
-
+                ("candidates", LOCKED_PATTERN if sw else CANDIDATE_PATTERN, color("SnapGuideCandidateColor"), 1),
+                ("relations", CANDIDATE_PATTERN if sw else LOCKED_PATTERN, color("SnapGuideRelationColor"), 1),
+                # alignments, extensions, angle steps (they only place the point): SolidWorks draws
                 # them dotted in the same blue as the relation in use, from the point to the
                 # pointer (shot 34: the origin's plumb line with the white glyph)
                 ("snaps", SNAP_PATTERN, color("SnapGuideSnapColor"), 1),
@@ -193,7 +210,7 @@ class Scene:
         c.rgb = color("CursorTextColor")
         self.text_tr = coin.SoTranslation()
         # the application's font at its own size (Coin's default is a small bitmap font that reads as
-
+        # faint grey on a 200 % screen); SolidWorks' readout is the UI font
         font = coin.SoFont()
         font.name, font.size = readout_font(ratio)
         self.text = coin.SoText2()

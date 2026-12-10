@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""extapps/65: the add-on's modules from one packed file (a release-time step), for a faster cold start.
 
+Starting FreeCAD the first time after a pause, Windows reads each of the add-on's ~570 modules from disk (their .py and
+.pyc, with the virus scanner looking at every file it opens): the PC took 27 s to ready that way against 6.6 s warm.
+tools/pack_bundle.py (run when a release is built, with FreeCAD's own Python) writes swstyle/modules.fwbundle: every
+module's compiled code and its source, in one file. When that file is there, this finder serves the package's modules
+from it (one file opened, read through a memory map) instead of opening two files per module.
 
+Nothing else changes: each module's __file__ is still its .py path in the add-on folder (so resources, icons and sheet
+formats are found as before), tracebacks name the same files and lines, and inspect.getsource still works (the source is
+in the bundle too).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+It steps aside on its own:
+  - no modules.fwbundle (a development setup, or BundleOff): Python imports the folder as always;
+  - the bundle was made by another Python version: not used;
+  - a module whose .py on disk is not the one that was packed (its size or time changed: someone edited it): that
+    module comes from the folder, as always; the others still come from the bundle. (A bundle packed with --size-only,
+    for a release that is installed by a git clone, which gives every file a new time, compares sizes only.)
+Switches: Preferences/Mod/FreeWorks BundleOff = True, or the environment variable FREEWORKS_NO_BUNDLE=1 (read at start)."""
 import importlib.machinery
 import importlib.util
 import marshal
