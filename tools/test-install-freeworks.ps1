@@ -58,6 +58,12 @@ try {
     $out = Run-Installer @{ Target = $dry; DryRun = $true }
     Check (($out -match [regex]::Escape((Join-Path $dry 'FreeWorks'))) -and -not (Test-Path $dry)) '-Target wins over FREEWORKS_DIR; dry run writes nothing'
 
+    # 5b. Script saved next to the unzipped FreeWorks folder (separate download) finds it.
+    $side = Join-Path $scratch 'unzipped/install-freeworks.ps1'
+    Copy-Item -LiteralPath $installerPath -Destination $side
+    $out = & $side -NoFreeCADQuery -Target (Join-Path $scratch 'side/Mod') *>&1 | Out-String
+    Check (Test-Path (Join-Path $scratch 'side/Mod/FreeWorks/InitGui.py')) 'script next to the FreeWorks folder installs it'
+
     # 6. Windows: a target on a drive letter that does not exist fails with a clear message and creates nothing.
     if ($IsWindows -or $env:OS -eq 'Windows_NT') {
         $used = Get-PSDrive -PSProvider FileSystem | ForEach-Object Name

@@ -25,6 +25,9 @@
 .PARAMETER FreeCADCmd
     Full path of FreeCADCmd.exe, if the script cannot find it by itself.
 
+.PARAMETER Source
+    The unzipped FreeWorks folder. Default: the folder this script is in, or a FreeWorks folder next to it.
+
 .PARAMETER NoFreeCADQuery
     Do not run FreeCADCmd to ask for the user folder; use %APPDATA% only.
 
@@ -35,6 +38,7 @@
 param(
     [string]$Target,
     [string]$FreeCADCmd,
+    [string]$Source,
     [switch]$NoFreeCADQuery,
     [switch]$DryRun
 )
@@ -110,9 +114,11 @@ function Get-DefaultUserDir {
 }
 
 # --- source -------------------------------------------------------------------------------------------------------
-$Source = $PSScriptRoot
+if ($Source) { $Source = Resolve-FullPath $Source }
+elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'InitGui.py')) { $Source = $PSScriptRoot }
+else { $Source = Join-Path $PSScriptRoot 'FreeWorks' }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'InitGui.py'))) {
-    throw "Run this script from inside the unzipped FreeWorks folder (InitGui.py was not found next to it: $Source)."
+    throw "Put this script inside the unzipped FreeWorks folder, or next to it, or pass -Source <folder> (InitGui.py was not found in $Source)."
 }
 
 # --- target -------------------------------------------------------------------------------------------------------
