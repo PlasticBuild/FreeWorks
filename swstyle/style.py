@@ -435,6 +435,8 @@ def _pack_cache(path, value=None):
             rows = tuple(tuple(r) for r in data["rows"])
             _PACKS_READ[path] = (stamp, rows)
             return rows
+    except FileNotFoundError:       # not cached yet (a first start)
+        pass
     except Exception as _fw_err:
         _fw_log("style.py:405", _fw_err)
     return None

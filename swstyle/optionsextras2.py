@@ -689,6 +689,11 @@ def _created(pid=None):
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.restype = wintypes.HANDLE
         k32.GetCurrentProcess.restype = wintypes.HANDLE
+        # the current-process handle is -1, which comes back as a large unsigned int: without argtypes
+        # ctypes cannot pass it on ("int too long to convert")
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
         own = pid is None
         handle = k32.GetCurrentProcess() if own else k32.OpenProcess(0x1000, False, int(pid))
         if not handle:

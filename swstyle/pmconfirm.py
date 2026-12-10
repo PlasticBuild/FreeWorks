@@ -376,17 +376,13 @@ def _uia_show(obj, event):
 
 def _uia_arm(why):
     """Accessibility off now, then the 5 ms re-apply for _UIA_FAST seconds (then 100 ms while a panel is open).
-    pkg435: a log line on each arming, once per second at most; the first one also goes to the Report view."""
+    pkg435: a log line on each arming, once per second at most (Log level: not in the Report view by default)."""
     import time
     now = time.monotonic()
     if now - _uia.get("logged", -10.0) >= 1.0:
         try:
             text = "FreeCAD: accessibility guard armed (%s)\n" % why
-            if not _uia.get("said"):
-                _uia["said"] = True
-                App.Console.PrintMessage(text)
-            else:
-                App.Console.PrintLog(text)
+            App.Console.PrintLog(text)
         except Exception as _fw_err:
             _fw_log("pmconfirm.py:uia-log", _fw_err)
         _uia["logged"] = now
