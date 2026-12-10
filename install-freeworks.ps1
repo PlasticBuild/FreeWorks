@@ -50,6 +50,8 @@ function Write-Step([string]$Text) { Write-Host "FreeWorks setup: $Text" }
 
 function Resolve-FullPath([string]$Path) {
     $expanded = [Environment]::ExpandEnvironmentVariables($Path.Trim().Trim('"'))
+    # "F:" alone means "the current folder on F:" to Windows; a person typing it means the drive itself.
+    if ($expanded -match '^[A-Za-z]:$') { $expanded += [System.IO.Path]::DirectorySeparatorChar }
     # GetFullPath does not care whether the drive exists, so a missing drive reaches the clear message below.
     if (-not [System.IO.Path]::IsPathRooted($expanded)) { $expanded = Join-Path (Get-Location).ProviderPath $expanded }
     return [System.IO.Path]::GetFullPath($expanded)
@@ -121,8 +123,9 @@ function Get-DefaultUserDir {
     elseif ($env:XDG_DATA_HOME) { $base = Join-Path $env:XDG_DATA_HOME 'FreeCAD' }
     else { $base = Join-Path (Join-Path (Join-Path $HOME '.local') 'share') 'FreeCAD' }
     if (Test-Path -LiteralPath $base) {
+        # Only a folder of FreeCAD 26.3 or newer: never the folder of an older FreeCAD (v1-1 and so on).
         $newest = Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match '^v\d+-\d+$' } |
+            Where-Object { $_.Name -match '^v\d+-\d+$' -and (Get-VersionKey $_.Name) -ge $MinFreeCAD } |
             Sort-Object -Descending -Property @{ Expression = { Get-VersionKey $_.Name } } |
             Select-Object -First 1
         if ($newest) { return $newest.FullName }
@@ -222,16 +225,40 @@ if ($backup) {
     Move-Item -LiteralPath $Dest -Destination $backup
 }
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-$items = @(Get-ChildItem -LiteralPath $Source -Force | Where-Object { $_.Name -ne '.git' })
-Write-Step "copying $($items.Count) items into $Dest (about 65,000 files; this can take a few minutes)..."
-$n = 0
-foreach ($item in $items) {
-    $n++
-    Write-Progress -Activity 'Installing FreeWorks' -Status $item.Name -PercentComplete ([int](100 * $n / $items.Count))
-    if ($item.PSIsContainer) { Write-Step "  copying $($item.Name)\ ($n of $($items.Count))" }
-    Copy-Item -LiteralPath $item.FullName -Destination $Dest -Recurse -Force
+$total = 0
+foreach ($f in [System.IO.Directory]::EnumerateFiles($Source, '*', [System.IO.SearchOption]::AllDirectories)) { $total++ }
+Write-Step "copying $total files into $Dest (this can take a few minutes)..."
+$robocopy = $null
+if ($env:OS -eq 'Windows_NT') { $robocopy = Get-Command 'robocopy.exe' -ErrorAction SilentlyContinue }
+if ($robocopy) {
+    # Robocopy copies with several threads (much faster for ~65,000 small files); progress = files counted in the target.
+    $argLine = '"{0}" "{1}" /E /XD .git /MT:16 /R:1 /W:1 /NFL /NDL /NJH /NJS /NP' -f $Source.TrimEnd('\'), $Dest
+    $proc = Start-Process -FilePath $robocopy.Source -ArgumentList $argLine -NoNewWindow -PassThru
+    $last = -1
+    while (-not $proc.WaitForExit(3000)) {
+        $done = 0
+        foreach ($f in [System.IO.Directory]::EnumerateFiles($Dest, '*', [System.IO.SearchOption]::AllDirectories)) { $done++ }
+        if ($done -ne $last) {
+            $pct = [int][Math]::Min(100, 100 * $done / [Math]::Max(1, $total))
+            Write-Progress -Activity 'Installing FreeWorks' -Status "$done of $total files" -PercentComplete $pct
+            Write-Step "  $done of $total files ($pct%)"
+            $last = $done
+        }
+    }
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ge 8) { throw "Copying failed (robocopy exit code $($proc.ExitCode)). The previous install, if any, is in $backup." }
+} else {
+    $n = 0
+    foreach ($item in @(Get-ChildItem -LiteralPath $Source -Force | Where-Object { $_.Name -ne '.git' })) {
+        Copy-Item -LiteralPath $item.FullName -Destination $Dest -Recurse -Force
+        $n++
+        Write-Progress -Activity 'Installing FreeWorks' -Status $item.Name -PercentComplete ([int](100 * $n / [Math]::Max(1, $total)))
+    }
 }
 Write-Progress -Activity 'Installing FreeWorks' -Completed
+$copied = 0
+foreach ($f in [System.IO.Directory]::EnumerateFiles($Dest, '*', [System.IO.SearchOption]::AllDirectories)) { $copied++ }
+if ($copied -lt $total) { throw "Only $copied of $total files were copied into $Dest. The previous install, if any, is in $backup." }
 
 if (-not (Test-Path -LiteralPath ([System.IO.Path]::Combine($Dest, 'InitGui.py')))) {
     throw "Copy finished but $Dest\InitGui.py is missing. Please report this."

@@ -36,6 +36,13 @@ try {
     Check (Test-Path (Join-Path $def 'swstyle/x.py')) 'subfolders copied'
     Check (-not (Test-Path (Join-Path $env:APPDATA 'FreeCAD/v1-1/Mod/FreeWorks'))) 'older v1-1 left alone'
 
+    # 1b. Only an older FreeCAD folder (v1-1) under %APPDATA%: never chosen; v26-3 is used instead.
+    $env:APPDATA = Join-Path $scratch 'appdata-old'
+    New-Item -ItemType Directory -Force -Path (Join-Path $env:APPDATA 'FreeCAD/v1-1/Mod') | Out-Null
+    $out = Run-Installer @{ DryRun = $true }
+    Check (($out -match 'v26-3') -and ($out -notmatch 'v1-1')) 'an older FreeCAD folder (v1-1) is never the default target'
+    $env:APPDATA = Join-Path $scratch 'appdata'
+
     # 2. Run again: old install moved to FreeWorks-backups outside Mod, Mod holds one FreeWorks only.
     Run-Installer | Out-Null
     $mod = Join-Path $env:APPDATA 'FreeCAD/v26-3/Mod'
@@ -80,6 +87,9 @@ try {
         $env:FREEWORKS_DIR = $sysRoot
         $out = Run-Installer @{ DryRun = $true }
         Check ($out -match [regex]::Escape("target  ${sysRoot}FreeWorks ")) "drive root $sysRoot gives ${sysRoot}FreeWorks"
+        $env:FREEWORKS_DIR = $sysRoot.TrimEnd('\')
+        $out = Run-Installer @{ DryRun = $true }
+        Check ($out -match [regex]::Escape("target  ${sysRoot}FreeWorks ")) "bare drive $($sysRoot.TrimEnd('\')) gives ${sysRoot}FreeWorks"
 
         # 6c. FreeCAD query: a FreeCAD older than 26.3 is not used; 26.3 is.
         $env:FREEWORKS_DIR = $null
