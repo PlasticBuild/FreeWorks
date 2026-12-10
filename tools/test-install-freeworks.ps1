@@ -15,6 +15,8 @@ New-Item -ItemType Directory -Force -Path (Join-Path $src 'swstyle') | Out-Null
 Copy-Item -LiteralPath $installerPath -Destination $src
 Set-Content -LiteralPath (Join-Path $src 'InitGui.py') -Value '# stub'
 Set-Content -LiteralPath (Join-Path $src 'swstyle/x.py') -Value '# stub'
+New-Item -ItemType Directory -Force -Path (Join-Path $src '.git') | Out-Null
+Set-Content -LiteralPath (Join-Path $src '.git/HEAD') -Value 'ref: refs/heads/main'  # like a git clone: never copied
 $installer = Join-Path $src 'install-freeworks.ps1'
 
 $savedAppData = $env:APPDATA; $savedDir = $env:FREEWORKS_DIR
@@ -34,6 +36,7 @@ try {
     $def = Join-Path $env:APPDATA 'FreeCAD/v26-3/Mod/FreeWorks'
     Check (Test-Path (Join-Path $def 'InitGui.py')) 'default target = newest FreeCAD user folder Mod (v26-3)'
     Check (Test-Path (Join-Path $def 'swstyle/x.py')) 'subfolders copied'
+    Check (-not (Test-Path (Join-Path $def '.git'))) '.git folder of a clone is left out (and not counted as missing)'
     Check (-not (Test-Path (Join-Path $env:APPDATA 'FreeCAD/v1-1/Mod/FreeWorks'))) 'older v1-1 left alone'
 
     # 1b. Only an older FreeCAD folder (v1-1) under %APPDATA%: never chosen; v26-3 is used instead.
