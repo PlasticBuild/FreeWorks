@@ -129,8 +129,8 @@ class Pill(QtWidgets.QFrame):
         m.deleteLater()
 
     def place(self):
-        ""
-
+        """pillbar-1127: on the status bar, just left of the "?" (SolidWorks keeps the ? at the far right).
+        Items the bar gets later (units, tags, the drawing's own) go left of the pill, not between it and the ?."""
         sb = _bar()
         if sb is None:
             return

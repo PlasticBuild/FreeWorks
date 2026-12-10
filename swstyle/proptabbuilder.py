@@ -1,29 +1,29 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Property Tab Builder: design the Task Pane's Custom Properties tab.
 
+The builder is one window in three parts, as SolidWorks':
 
+- left, the controls: Group Box, Textbox, List, Number, Checkbox, Radio Buttons, Date;
+- middle, the tab being built: the tab's message, the configuration selector, then the group boxes
+  with their controls, in order (Move Up / Move Down, Delete; a control is added to the picked group);
+- right, the picked item's attributes: Caption, Custom Property Name, Type, Value (the default), the
+  items of a list or of the radio buttons, the range of a number, Read only, Required, and
+  Configuration specific (the value goes to the picked configuration's properties, not the custom ones).
 
+The template is saved per document type (Part, Assembly, Drawing) as SolidWorks does
+(*.prtprp, *.asmprp, *.drwprp), in the Property Tab templates folder (Mod/FreeWorks/PropertyTabBuilder
+Folder; the user's FreeWorks/PropertyTabs by default). The Task Pane's Custom Properties tab
+(customprops.PropertyTab) is drawn from the template of the open document's type; with no template it
+keeps its plain list of the Edit List names.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+A template is JSON:
+{"version": 1, "kind": "Part", "message": "...", "configs": true,
+ "groups": [{"caption": "...", "expanded": true,
+             "controls": [{"type": "text|list|number|checkbox|radio|date", "caption": "...",
+                           "property": "...", "kind": "Text|Date|Number|Yes or no", "default": "",
+                           "items": [...], "min": 0, "max": 1000, "step": 1, "decimals": 2,
+                           "readonly": false, "required": false, "config": false}]}]}
+"""
 
 _FW_SEEN = set()
 
@@ -240,7 +240,7 @@ def render_into(tab):
                 continue
             have = (per_cfg if c.get("config") else custom).get(name)
             value = have[1] if have else str(c.get("default", ""))
-            if customprops.is_link(value):
+            if customprops.is_link(value):      # fh211: SolidWorks' quoted links ("SW-Mass@Part1") too, evaluated
                 kind = have[0] if have else "Text"
                 w = QtWidgets.QLineEdit(customprops.evaluate(doc, kind, value, config if c.get("config") else None))
                 w.setReadOnly(True)

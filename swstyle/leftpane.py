@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks left pane: grip row, manager tabs, filter row, then the page.
 
+The pages are FreeCAD's own dock windows (Model tree, Tasks, Selection view,
+Report view, Python console) and its property editor, plus the DisplayManager and
+ConfigurationManager pages (displaymanager.py, configmanager.py), moved into this pane
+while the style is on and handed back to the main window when it is off.
+FreeCAD keeps finding them by name, so task dialogs, the report view's
+"show on error" and the View > Panels menu keep working.
 
-
-
-
-
-
-
-
-
-
-
+Header geometry in device pixels at 200 % (70 logical px): grip row 34 px
+between #c5c5c5 lines, tab row 42 px between #838383 lines with 59 px tabs,
+filter box 48 px inside a #c5c5c5 frame.
+"""
 
 _FW_SEEN = set()
 
@@ -41,7 +41,7 @@ BLANK_TITLE = "SWBlankTitle"
 # (icon family, tooltip, page id)
 TABS = (
     ("PART_TAB", "FeatureManager Design Tree", "Model"),
-    ("CMD_PROPERTIES", "PropertyManager", "Tasks"),
+    ("CMD_PROPERTIES", "PropertyManager", "Tasks"),     # fmhead-1127: the name alone, as SolidWorks' tab tip
     ("CONFIGURATION_TAB", "ConfigurationManager", "ConfigurationManager"),
     ("FLYOUT_DIMXPERT", "DimXpertManager", "DimXpertManager"),
     ("DISPLAY_MANAGER_TAB", "DisplayManager", "DisplayManager"),
@@ -49,15 +49,15 @@ TABS = (
     ("STANDARD_PROPERTIES", "Messages (FreeCAD report view)", "Report view"),
     ("CONFIG_HIDE_SHOW_CUSTOM_PROPS", "Properties of the selected item (FreeCAD property editor)", "PropertyView"),
 )
-
+# pages of FreeWorks' own: page id -> (module, class)
 OWN_PAGES = {"DisplayManager": ("displaymanager", "Page"), "ConfigurationManager": ("configmanager", "Page"),
              "DimXpertManager": ("dimxpertpane", "Page")}
 
 
-
+# SolidWorks' drawing has only FeatureManager and PropertyManager; the FreeCAD panes stay behind the arrow
 DRAWING_SKIP = ("ConfigurationManager", "DimXpertManager", "DisplayManager")
 
-
+# SolidWorks 2026: right-click a Manager Pane tab > Customize hides the tabs not used. FeatureManager and
 # PropertyManager always stay.
 HIDDEN_KEY = "HiddenManagerTabs"
 KEEP = ("Model", "Tasks")
@@ -122,7 +122,7 @@ def dev(v, dpr):
 
 
 def _blank_title(dock):
-    ""
+    """A zero-height title bar: SolidWorks panes have no title row."""
     blank = QtWidgets.QWidget(dock)
     blank.setObjectName(BLANK_TITLE)
     blank.setFixedHeight(0)
@@ -134,27 +134,27 @@ PANE_WIDTH = 300    # logical px: FreeCAD's Pad/Pocket/Fillet panels fit without
 
 class PaneHeader(QtWidgets.QWidget):
     tab_clicked = QtCore.Signal(int)
-
+    # the grip row is SolidWorks' split bar: drag it down to split the pane, double-click it to unsplit
     grip_pressed = QtCore.Signal(int)          # global y
     grip_dragged = QtCore.Signal(int)          # global y
     grip_released = QtCore.Signal(int)         # global y
     grip_double_clicked = QtCore.Signal()
 
-
+    # Ati's SolidWorks 2026 at 100 % (1920x1152): tabs 40 px apart and 25 px tall (22..47 under the pane top),
     # the grip row 2..17, the filter row (FeatureManager only) 47..72
     TAB_W = 39.5
     TAB_TOP = 22.0
     TAB_H = 25.0
     FULL_H = 72
-    SHORT_H = 50
-    SHOWN = 5
+    SHORT_H = 50          # PropertyManager and the other managers: no filter row in SolidWorks
+    SHOWN = 5             # tabs in the row: SolidWorks 2026's 4 managers and "..."
     MAIN = 4              # FeatureManager, PropertyManager, ConfigurationManager, DimXpertManager; the rest
-
+                          # (DisplayManager and FreeCAD's panes) are in the "..." tab's menu, as in SolidWorks 2026
     LEFT = 2.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.k = ui_scale()
+        self.k = ui_scale()    # the sizes here are SolidWorks pixels, self.k pixels each
         self.setFixedHeight(scaled(self.FULL_H, self.k))
         self.setMouseTracking(True)
         self.current = 0
@@ -271,7 +271,7 @@ class PaneHeader(QtWidgets.QWidget):
         self.update()
 
     def customize_menu(self):
-        ""
+        """Right-click on the tabs: Customize (SolidWorks 2026)."""
         menu = QtWidgets.QMenu(self)
         menu.setObjectName("SWManagerTabsMenu")
         act = menu.addAction("Customize...")
@@ -332,7 +332,7 @@ class PaneHeader(QtWidgets.QWidget):
         return super().event(e)
 
     def filter_shown(self):
-        ""
+        """SolidWorks shows the filter row under the FeatureManager tab only."""
         if not (0 <= self.current < len(TABS) and TABS[self.current][2] == "Model"):
             return False
         try:        # Options > FeatureManager > Enable FeatureManager tree filter (Features thread, pkg273)
@@ -359,7 +359,7 @@ class PaneHeader(QtWidgets.QWidget):
         p = QtGui.QPainter(self)
         dpr = self.devicePixelRatioF()
         W = dev(self.width(), dpr)
-        sw = dpr * self.k
+        sw = dpr * self.k          # device pixels per SolidWorks pixel
         p.save()
         p.scale(1.0 / dpr, 1.0 / dpr)
         p.fillRect(0, 0, W, dev(self.FULL_H, sw), T.pane)
@@ -370,7 +370,7 @@ class PaneHeader(QtWidgets.QWidget):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         p.setPen(QtGui.QPen(T.grip_line, 1))
         p.setBrush(T.grip_fill)
-        p.drawEllipse(QtCore.QPointF(cx, cy), 3.5 * self.k, 3.5 * self.k)
+        p.drawEllipse(QtCore.QPointF(cx, cy), 3.5 * self.k, 3.5 * self.k)     # Ati's SW 2026: a 7 px dot
         p.setRenderHint(QtGui.QPainter.Antialiasing, False)
         top = dev(self.TAB_TOP, sw)                              # tab top line row
         bottom = dev(self.TAB_TOP + self.TAB_H, sw)              # tab bottom line row
@@ -417,7 +417,7 @@ class PaneHeader(QtWidgets.QWidget):
             else:
                 tab_glyph(p, TABS[i][2], rect, k)       # fmhead-1127: no icon pack, never a blank tab
             p.restore()
-        if more is not None:
+        if more is not None:                                     # "...": three dots, as SolidWorks 2026
             p.setRenderHint(QtGui.QPainter.Antialiasing, True)
             p.setPen(Qt.NoPen)
             p.setBrush(T.text)
@@ -555,11 +555,11 @@ class PageStack(QtWidgets.QStackedWidget):
         return self._hint(False)
 
 
-WIDTH_KEY = "ManagerPaneWidth"
+WIDTH_KEY = "ManagerPaneWidth"     # pkg445: SolidWorks keeps the pane width the user dragged to, between sessions
 
 
 def start_width():
-    ""
+    """The pane width to open with, in SolidWorks pixels: the one the user dragged to last, else PANE_WIDTH."""
     try:
         w = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetInt(WIDTH_KEY, 0)
     except Exception:
@@ -635,7 +635,7 @@ class LeftPane(QtWidgets.QWidget):
         self.header = PaneHeader(self)
         self.stack = PageStack(self)
         self.stack.setObjectName("SWLeftStack")
-
+        # SolidWorks' split pane: the upper half (header + pages) sits in a splitter; dragging the grip
         # row down adds a lower half with its own manager tabs, double-clicking its grip row removes it
         self.splitter = QtWidgets.QSplitter(Qt.Vertical, self)
         self.splitter.setObjectName("SWPaneSplitter")
@@ -677,7 +677,7 @@ class LeftPane(QtWidgets.QWidget):
         adopted = []
         for icon, tip, name in TABS:
             if name in OWN_PAGES:
-
+                # SolidWorks' DisplayManager and ConfigurationManager: pages of FreeWorks' own
                 try:
                     import importlib
                     module, cls = OWN_PAGES[name]
@@ -1001,7 +1001,7 @@ class LeftPane(QtWidgets.QWidget):
             self.split()
 
     # ------------------------------------------------------------------ width
-
+    # SolidWorks keeps the pane at one width, the one the user gave it, for the
     # tree and the PropertyManager alike. It starts at PANE_WIDTH, which fits
     # FreeCAD's feature dialogs. A dialog that needs more room still widens it
     # (its fields would be cut off otherwise); once it closes the pane goes back
@@ -1035,11 +1035,11 @@ class LeftPane(QtWidgets.QWidget):
         self._user_dragged = False
 
     def _fit_tasks(self):
-        ""
-
-
-
-
+        """FreeCAD's TaskView fixes its minimum width to its page's widest moment when the page opens
+        (a group not laid out yet, a list's default width), then keeps it: the pane went 300 -> 338 on
+        Mirror and stayed there for every later PropertyManager. SolidWorks keeps one pane width, so the
+        minimum follows what the page needs now, up to the pane width, and a pane Qt widened (not the
+        user) goes back."""
         dock = self._dock()
         page = self.pages.get("Tasks")
         if dock is None or page is None or not alive(page):
@@ -1144,7 +1144,7 @@ class LeftPane(QtWidgets.QWidget):
             if page is obj and obj.isVisible():
                 if name == "Tasks" and (not self.shell.tasks_wanted() or not self.shell._auto_show_pm()):
                     # FreeCAD shows the Tasks panel for every dialog; while a
-
+                    # sketch is edited SolidWorks keeps the tree up.
                     self._switching = True
                     try:
                         obj.hide()
@@ -1187,7 +1187,7 @@ class LeftPane(QtWidgets.QWidget):
         return None
 
     def _filter_tree(self, text):
-
+        # the SolidWorks-ordered tree is the one shown: it filters its own rows
         from . import fmtree
         page = self.pages.get("Model")
         overlays = [t for t in (page.findChildren(fmtree.FeatureTree) if page is not None else [])

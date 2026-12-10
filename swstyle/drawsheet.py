@@ -479,6 +479,13 @@ def _set_format(page, path):
                     links[k] = links[ok]
                     if ok in soft:
                         soft.add(k)
+        if FORMAT_KEEPS_LINKS:             # a saved sheet format's own links, for fields with none yet
+            own, own_soft = format_links(_file_text(path))
+            for k, raw in own.items():
+                if k in texts and k not in links:
+                    links[k] = raw
+                    if k in own_soft:
+                        soft.add(k)
         drawlayout.set_field_links(page, links)
         if soft:
             drawlayout.set_soft_fields(page, sorted(soft))
@@ -602,20 +609,119 @@ def zone_counts(page, z=None):
 
 
 def zone_at(page, x, y):
-    """The zone at sheet point x, y: rows A.. from the bottom, columns 1.. from the right."""
+    """The zone at sheet point x, y: rows A.. from the bottom, columns 1.. from the right (ZONES_SHARED: as the
+    Automatic Border labels them: letters on rows or on columns, counted from its start corner)."""
     xs, ys = zone_cuts(page)
     cols, rows = len(xs) - 1, len(ys) - 1
     ci = sum(1 for e in xs[1:-1] if x >= e)          # 0 = leftmost column
     ri = sum(1 for e in ys[1:-1] if y >= e)          # 0 = bottom row
+    if ZONES_SHARED:
+        z = zones(page)
+        start = str(z.get("start", "Bottom right")).lower()
+        ck = cols - 1 - ci if "right" in start else ci
+        rk = ri if "bottom" in start else rows - 1 - ri
+        if z.get("labels", "letters_rows") == "numbers_rows":
+            return "%s%d" % (zone_label(ck, True), rk + 1)
+        return "%s%d" % (zone_label(rk, True), ck + 1)
     c = cols - ci
     letters = "ABCDEFGHJKLMNPRSTUVWXYZ"
     return "%s%d" % (letters[ri % len(letters)], c)
 
 
+# --------------------------------------------------------------------------- one zone layout
+# SolidWorks: the Automatic Border and Sheet Properties > Zone Parameters are one zone layout. The border's rows,
+# columns, margins, labels and start corner are the sheet's zones, so a zone a revision row, a view label or Go To
+# names is the one the border shows; changing the Zone Parameters draws the border again. Off: the border keeps its
+# own settings and zone references use the Zone Parameters only (rows A.. from the bottom, columns 1.. from right).
+ZONES_SHARED = False
+
+# Sheet Properties > Select Sheets to Modify: the other sheets picked take only what was changed in the dialog (as
+# in SolidWorks), so changing the format of every sheet keeps each sheet's own scale, projection, labels, zones and
+# property source. Off (as shipped): every picked sheet takes every value shown, as before.
+SHEETS_CHANGED_ONLY = False
+
+SHEET_FIELDS = ("scale", "projection", "view_label", "datum_label", "format", "zones", "source")
+
+
+def changed_fields(start, now):
+    """The Sheet Properties fields whose value differs from when the dialog opened."""
+    return {k for k in SHEET_FIELDS if start.get(k) != now.get(k)}
+
+
+def takes(field, front, changed):
+    """Whether a picked sheet takes this field: the sheet the dialog is on takes all of them; with
+    SHEETS_CHANGED_ONLY the other picked sheets take only the changed ones."""
+    return front or not SHEETS_CHANGED_ONLY or field in changed
+ZONE_LETTERS = "ABCDEFGHJKLMNPRSTUVWXYZ"      # I, O and Q left out (read as numbers)
+BORDER_KEYS = ("margins", "thickness", "zone_line", "tick", "text")
+
+
+def zone_label(i, letters):
+    """The i-th zone label (0 based): A, B, ... (I, O, Q left out; AA, AB ... past Z) or 1, 2, ..."""
+    if not letters:
+        return str(i + 1)
+    n = len(ZONE_LETTERS)
+    return ZONE_LETTERS[i] if i < n else zone_label(i // n - 1, True) + ZONE_LETTERS[i % n]
+
+
+def store_border_zones(page, kw):
+    """The Automatic Border's settings kw (drawmarkup.border_svg's) become the sheet's zones: evenly sized, inside
+    the margins (the border's margins and zone band), its labels and start corner; the border's look is kept too."""
+    top, bottom, left, right = (list(kw.get("margins", (10.0, 10.0, 10.0, 10.0))) + [10.0] * 4)[:4]
+    tick = float(kw.get("tick", 5.0))
+    z = zones(page)
+    z.update(cols=int(kw.get("cols", 8)), rows=int(kw.get("rows", 4)), sizing="even", region="margins",
+             left=left + tick, right=right + tick, top=top + tick, bottom=bottom + tick,
+             labels="letters_rows" if kw.get("letters_rows", True) else "numbers_rows",
+             start=str(kw.get("start", "Bottom right")))
+    z["border"] = {k: (list(kw[k]) if k == "margins" else kw[k]) for k in BORDER_KEYS if k in kw}
+    set_zones(page, z)
+    return z
+
+
+def border_options(page, z=None):
+    """drawmarkup.border_svg's settings for the sheet's zones: its rows and columns, their edges (cuts) when they
+    are 50mm from center or span the sheet, the labels and start corner, and the border's own look."""
+    z = z or zones(page)
+    b = dict(z.get("border") or {})
+    tick = float(b.get("tick", 5.0))
+    if "margins" in b:
+        margins = tuple(float(v) for v in b["margins"])
+    elif z.get("region") == "margins":
+        margins = tuple(max(0.0, float(z[k]) - tick) for k in ("top", "bottom", "left", "right"))
+    else:
+        margins = (10.0, 10.0, 10.0, 10.0)
+    cols, rows = zone_counts(page, z)
+    out = dict(rows=rows, cols=cols, margins=margins, letters_rows=z.get("labels", "letters_rows") != "numbers_rows",
+               start=str(z.get("start", "Bottom right")))
+    out.update({k: b[k] for k in BORDER_KEYS if k in b and k != "margins"})
+    W, H = _sheet_size(page)
+    ix = (margins[2] + tick, W - margins[3] - tick)
+    iy = (margins[1] + tick, H - margins[0] - tick)
+    xs, ys = zone_cuts(page, z)
+    even = z.get("sizing") != "center" and abs(xs[0] - ix[0]) < 1e-6 and abs(xs[-1] - ix[1]) < 1e-6 and \
+        abs(ys[0] - iy[0]) < 1e-6 and abs(ys[-1] - iy[1]) < 1e-6
+    if not even:
+        out["cuts"] = (list(xs), list(ys))
+    return out
+
+
+def redraw_border(page):
+    """The sheet's Automatic Border drawn again from its zones (ZONES_SHARED); None when it has none."""
+    from . import drawmarkup
+    if not drawmarkup.borders_of(page):
+        return None
+    return drawmarkup.automatic_border(page, **border_options(page))
+
+
 # --------------------------------------------------------------------------- Sheet Properties
 def pages(doc):
     ""
-    ps = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
+    try:
+        from . import docgen
+        ps = list(docgen.objects_of_type(doc, "TechDraw::DrawPage"))       # kept for the generation
+    except Exception:
+        ps = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
     return sorted(ps, key=lambda p: (getattr(p, "SWSheetOrder", 0) or ps.index(p) + 1, ps.index(p)))
 
 
@@ -876,7 +982,26 @@ class SheetPropertiesDialog(QtWidgets.QDialog):
                     _fw_log("drawsheet.py:850", _fw_err)
         self.model_view.currentIndexChanged.connect(self.source_changed)
         self.same_as.toggled.connect(self.source_changed)
+        self.start = self.snapshot()
         self.dirty = False
+
+    def snapshot(self):
+        """What the dialog shows, field by field (for SHEETS_CHANGED_ONLY)."""
+        try:
+            fmt = self.format.chosen()
+        except Exception as _fw_err:
+            _fw_log("drawsheet.py:snapshot", _fw_err)
+            fmt = None
+        try:
+            z = tuple(sorted(self.zone_values().items()))
+        except Exception as _fw_err:
+            _fw_log("drawsheet.py:snapshot zones", _fw_err)
+            z = None
+        return dict(scale=(self.scale_a.value(), self.scale_b.value()),
+                    projection="Third angle" if self.third.isChecked() else "First angle",
+                    view_label=self.view_label.text().strip(), datum_label=self.datum_label.text().strip(),
+                    format=fmt, zones=z,
+                    source=(self.model_view.currentText(), bool(self.same_as.isChecked())))
 
     def changed(self, *_):
         self.dirty = True
@@ -1080,12 +1205,15 @@ class SheetPropertiesDialog(QtWidgets.QDialog):
         doc.openTransaction("Sheet Properties")
         try:
             fmt = self.format.chosen()
+            changed = changed_fields(getattr(self, "start", {}), self.snapshot()) if SHEETS_CHANGED_ONLY else set()
             for p in self.targets:
+                front = p is self.page
                 if p is self.page and self.name.text().strip():
                     p.Label = self.name.text().strip()
-                p.Scale = self.scale_a.value() / float(self.scale_b.value())
+                if takes("scale", front, changed):
+                    p.Scale = self.scale_a.value() / float(self.scale_b.value())
                 want = "Third angle" if self.third.isChecked() else "First angle"
-                if p.ProjectionType != want:
+                if takes("projection", front, changed) and p.ProjectionType != want:
                     p.ProjectionType = want
                     try:
                         from . import drawings as _D      # the projected views go to the other side
@@ -1095,14 +1223,28 @@ class SheetPropertiesDialog(QtWidgets.QDialog):
                 for o in p.Views:
                     if o.TypeId == "TechDraw::DrawProjGroup":
                         o.ProjectionType = p.ProjectionType
-                _set_label_prop(p, "FreeWorksNextViewLabel", self.view_label.text().strip() or "A",
-                                "Next view label")
-                _set_label_prop(p, "FreeWorksNextDatumLabel", self.datum_label.text().strip() or "A",
-                                "Next datum label")
-                self.store_source(p)
-                if fmt and fmt != page_template_path(p):
+                if takes("view_label", front, changed):
+                    _set_label_prop(p, "FreeWorksNextViewLabel", self.view_label.text().strip() or "A",
+                                    "Next view label")
+                if takes("datum_label", front, changed):
+                    _set_label_prop(p, "FreeWorksNextDatumLabel", self.datum_label.text().strip() or "A",
+                                    "Next datum label")
+                if takes("source", front, changed):
+                    self.store_source(p)
+                if fmt and fmt != page_template_path(p) and takes("format", front, changed):
                     set_format(p, fmt)
-                set_zones(p, self.zone_values())
+                if not takes("zones", front, changed):
+                    pass                  # SHEETS_CHANGED_ONLY: this sheet keeps its own zones
+                elif ZONES_SHARED:          # the border's labels, start corner and look stay; the border follows
+                    z = zones(p)
+                    z.update(self.zone_values())
+                    set_zones(p, z)
+                    try:
+                        redraw_border(p)
+                    except Exception as error:
+                        App.Console.PrintWarning("FreeCAD: automatic border: %s\n" % error)
+                else:
+                    set_zones(p, self.zone_values())
             try:
                 from . import drawlayout
                 for p in self.targets:
@@ -1261,6 +1403,42 @@ def add_sheet(doc=None, like=None):
 
 SHEET_CLIP = {}
 
+# SolidWorks copies a sheet from one drawing and pastes it into another (sheet tab right-click > Copy, then Paste on a
+# tab of the other drawing), and a pasted sheet goes in after the sheet picked. On: Paste shows on the tabs of every
+# open drawing once a sheet is copied; in another drawing the sheet, its format, views and annotations are copied in
+# and the views still show the same models; the pasted sheet goes in right after the sheet right-clicked. Off (as
+# shipped): Paste only in the drawing the sheet was copied from, at the end, as before.
+SHEET_PASTE_ANY = False
+
+
+def _model_links(objs):
+    """{object name: the models its view shows} for the views among objs (they stay outside the copy)."""
+    out = {}
+    for o in objs:
+        if "Source" in getattr(o, "PropertiesList", ()) and "XSource" in o.PropertiesList:
+            out[o.Name] = list(o.Source or []) + list(o.XSource or [])
+    return out
+
+
+def _relink_models(pairs, models):
+    """A pasted view in another drawing shows the same models as its original (an external link, as SolidWorks
+    keeps the model path); its 3D references (model edges) do not come along."""
+    n = 0
+    for orig, c in pairs:
+        if orig.Name in models:
+            try:
+                c.Source = []
+                c.XSource = models[orig.Name]
+                n += 1
+            except Exception as _fw_err:
+                _fw_log("drawsheet.py:paste models", _fw_err)
+        if "References3D" in getattr(c, "PropertiesList", ()):
+            try:
+                c.References3D = []
+            except Exception as _fw_err:
+                _fw_log("drawsheet.py:paste refs3d", _fw_err)
+    return n
+
 
 def copy_sheet(page):
     """Copy (sheet tab right-click / tree): the sheet with everything on it, for Paste."""
@@ -1269,7 +1447,7 @@ def copy_sheet(page):
     return True
 
 
-def paste_sheet(doc=None):
+def paste_sheet(doc=None, after=None):
     ""
 
     try:
@@ -1280,7 +1458,9 @@ def paste_sheet(doc=None):
         return None
     doc = doc or src.Document
     if doc is not src.Document:
-        return None
+        if not SHEET_PASTE_ANY:
+            return None
+        return paste_sheet_into(src, doc, after)
     from . import drawkeys as K
     items = K.sheet_items(src)
     objs = [src] + ([src.Template] if getattr(src, "Template", None) is not None else []) + items
@@ -1303,6 +1483,8 @@ def paste_sheet(doc=None):
                 page.addView(c)
             except Exception as _fw_err:
                 _fw_log("drawsheet.py:1258", _fw_err)
+    if SHEET_PASTE_ANY and after is not None:
+        _place_after(page, after)
     sw_names(doc)
     doc.recompute()
     try:
@@ -1310,6 +1492,58 @@ def paste_sheet(doc=None):
         DV.project_now(page, [c for c in copies if c.isDerivedFrom("TechDraw::DrawViewPart")], doc)
     except Exception as _fw_err:
         _fw_log("drawsheet.py:1265", _fw_err)
+    refresh_all_fields(doc, every=False)
+    show_page(page)
+    QtCore.QTimer.singleShot(300, sheet_tabs_refresh)
+    return page
+
+
+def _place_after(page, after):
+    """The pasted sheet right after the sheet picked (SolidWorks' Paste on a sheet tab)."""
+    order = [p for p in pages(page.Document) if p is not page]
+    if after in order:
+        move_sheet(page, order.index(after) + 1)
+
+
+def paste_sheet_into(src, doc, after=None):
+    """SHEET_PASTE_ANY: the copied sheet from another drawing pasted into doc, in one undo step."""
+    from . import drawkeys as K
+    items = K.sheet_items(src)
+    objs = [src] + ([src.Template] if getattr(src, "Template", None) is not None else []) + items
+    models = _model_links(objs)
+    doc.openTransaction("Paste Sheet")
+    try:
+        copies = doc.copyObject(objs, False)     # from the other drawing: links among the copies point to the copies
+        copies = copies if isinstance(copies, (list, tuple)) else [copies]
+        _relink_models(list(zip(objs, copies)), models)
+        page = copies[0]
+        have = {o.Label for o in doc.Objects if o is not page}
+        if src.Label in have:
+            k = 2
+            while "%s(%d)" % (src.Label, k) in have:
+                k += 1
+            page.Label = "%s(%d)" % (src.Label, k)
+        else:
+            page.Label = src.Label
+        for c in copies[1:]:
+            if c.isDerivedFrom("TechDraw::DrawView") and c not in page.Views and not any(
+                    g.TypeId == "TechDraw::DrawProjGroup" for g in c.InList):
+                try:
+                    page.addView(c)
+                except Exception as _fw_err:
+                    _fw_log("drawsheet.py:paste into", _fw_err)
+    finally:
+        doc.commitTransaction()
+    order = [p for p in pages(doc) if p is not page]
+    at = order.index(after) + 1 if after in order else len(order)
+    move_sheet(page, at)
+    sw_names(doc)
+    doc.recompute()
+    try:
+        from . import drawviews as DV
+        DV.project_now(page, [c for c in copies if c.isDerivedFrom("TechDraw::DrawViewPart")], doc)
+    except Exception as _fw_err:
+        _fw_log("drawsheet.py:paste into project", _fw_err)
     refresh_all_fields(doc, every=False)
     show_page(page)
     QtCore.QTimer.singleShot(300, sheet_tabs_refresh)
@@ -1716,6 +1950,80 @@ def _annotation_svg(v, h):
             '</text></g>' % (v.Name, x, y, font, size, spans))
 
 
+# Save Sheet Format keeps the title block's property links, as SOLIDWORKS's sheet formats keep their $PRP / $PRPSHEET
+# notes: the saved .svg carries the links (an SVG <metadata> block), linked fields go back to the format's own text,
+# and a sheet given that format links its fields again. Off: the format is saved with the values shown, no links.
+FORMAT_KEEPS_LINKS = False
+LINKS_ID = "freecad-field-links"
+_EDITABLE = re.compile(r'(<text\b[^>]*\bfreecad:editable="([^"]+)"[^>]*>)(.*?)(</text>)', re.S)
+_TSPAN = re.compile(r"(<tspan\b[^>]*>)(.*?)(</tspan>)", re.S)
+_META = re.compile(r'<metadata\b[^>]*\bid="%s"[^>]*>(.*?)</metadata>' % LINKS_ID, re.S)
+
+
+def editable_values(svg):
+    """{field: its text} of a sheet format's editable fields."""
+    from xml.sax.saxutils import unescape
+    out = {}
+    for m in _EDITABLE.finditer(svg or ""):
+        out.setdefault(m.group(2), unescape(re.sub(r"<[^>]+>", "", m.group(3))))
+    return out
+
+
+def set_editable_values(svg, values):
+    """svg with the editable fields named in values holding those texts (in their first tspan when they have one)."""
+    from xml.sax.saxutils import escape
+
+    def one(m):
+        if m.group(2) not in values:
+            return m.group(0)
+        text = escape(str(values[m.group(2)]))
+        inner = m.group(3)
+        if _TSPAN.search(inner):
+            inner = _TSPAN.sub(lambda t: t.group(1) + text + t.group(3), inner, count=1)
+        else:
+            inner = text
+        return m.group(1) + inner + m.group(4)
+    return _EDITABLE.sub(one, svg or "")
+
+
+def with_links(svg, links, soft, own):
+    """The sheet format to save: the linked fields back to the format's own text (own: {field: text}), the links
+    (and which are soft) in a <metadata> block. Earlier links metadata is replaced."""
+    import json
+    from xml.sax.saxutils import escape
+    svg = _META.sub("", svg or "")
+    if not links:
+        return svg
+    svg = set_editable_values(svg, {k: own.get(k, "") for k in links})
+    block = '<metadata id="%s">%s</metadata>' % (
+        LINKS_ID, escape(json.dumps({"links": links, "soft": sorted(soft)}, sort_keys=True)))
+    i = svg.rfind("</svg>")
+    return svg[:i] + block + "\n" + svg[i:] if i >= 0 else svg + block
+
+
+def format_links(svg):
+    """({field: link}, [soft fields]) a saved sheet format carries, else ({}, [])."""
+    import json
+    from xml.sax.saxutils import unescape
+    m = _META.search(svg or "")
+    if not m:
+        return {}, []
+    try:
+        d = json.loads(unescape(m.group(1)))
+    except ValueError:
+        return {}, []
+    links = {str(k): str(v) for k, v in dict(d.get("links") or {}).items() if "$PRP" in str(v)}
+    return links, [str(k) for k in d.get("soft") or [] if str(k) in links]
+
+
+def _file_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+
 def save_sheet_format(page, path=None):
     """File > Save Sheet Format...: the sheet's format (with its title block values and what was drawn on the
     format) to an .svg file."""
@@ -1734,13 +2042,25 @@ def _save_sheet_format(page, path=None):
         if not path:
             return None
     src = getattr(tpl, "PageResult", "") or tpl.Template
-    if not format_items(page):
+    links = {}
+    if FORMAT_KEEPS_LINKS:
+        try:
+            from . import drawlayout
+            links = {k: v for k, v in drawlayout.field_links(page).items() if "$PRP" in str(v)}
+            soft = set(drawlayout.soft_fields(page)) & set(links)
+        except Exception as _fw_err:
+            _fw_log("drawsheet.py:save links", _fw_err)
+            links = {}
+    if not format_items(page) and not links:
         shutil.copyfile(src, path)
         return path
     with open(src, encoding="utf-8") as f:
         text = f.read()
+    text = _format_svg(page, text)
+    if links:
+        text = with_links(text, links, soft, editable_values(_file_text(tpl.Template)))
     with open(path, "w", encoding="utf-8") as f:
-        f.write(_format_svg(page, text))
+        f.write(text)
     return path
 
 
@@ -1954,13 +2274,15 @@ class SheetTabs(QtWidgets.QWidget):
         m.setObjectName("SWSheetTabMenu")
         self.last_menu = m
         acts = [("Properties...", lambda: sheet_properties(p)), ("Add Sheet...", lambda: add_sheet(d, p)),
-                ("Copy", lambda: copy_sheet(p)), ("Paste", lambda: paste_sheet(d)),
+                ("Copy", lambda: copy_sheet(p)),
+                ("Paste", lambda: paste_sheet(d, after=p) if SHEET_PASTE_ANY else paste_sheet(d)),
                 ("Rename", lambda: self.rename(i)), ("Delete", lambda: delete_sheet(p))]
         for text, fn in acts:
             if text == "Delete" and len(pages(d)) < 2:
                 continue
-            if text == "Paste" and SHEET_CLIP.get("doc") != d.Name:
-                continue               # nothing copied in this drawing
+            if text == "Paste" and SHEET_CLIP.get("doc") != d.Name and not (
+                    SHEET_PASTE_ANY and SHEET_CLIP.get("doc") in App.listDocuments()):
+                continue               # nothing copied in this drawing (on: nothing copied in any open drawing)
             a = m.addAction(text)
             a.triggered.connect(fn)
         m.popup(self.tabs.mapToGlobal(pos))

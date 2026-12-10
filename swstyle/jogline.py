@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Jog Line (Tools > Sketch Tools > Jog Line): a rectangular jog put into a line.
 
-
-
-
-
-
-
-
-
-
+Click a line where the jog goes; the page sets its width and depth (Flip side puts it on the
+other side). The line is cut at the jog's two ends and the piece between them is replaced by
+the jog's three sides. The line's relations and dimensions stay with the right piece: its end's
+go to the far piece, and a length along it (Distance, DistanceX/Y) now runs from the start of
+the near piece to the end of the far one, as FreeCAD's Split does (which crashes FreeCAD 1.1 on
+a line with both an Angle and a length, so it isn't used), and relations keep the shape: the ends collinear, the sides square to
+the line and the top parallel to it. Every change shows at once; the check keeps it, one
+"Jog Line" Undo step.
+"""
 
 _FW_SEEN = set()
 
@@ -28,6 +28,33 @@ from . import geomkeep
 
 V = App.Vector
 UNDEF = -2000
+
+
+def drag_on():
+    """SOLIDWORKS makes a jog by clicking the line where the jog starts, moving the pointer (the jog's width
+    along the line, its depth to either side, previewed as it moves) and clicking again; the page's Width,
+    Depth and Flip side follow the pointer and can still be typed after. Off by default:
+    Sketcher/General FwJogLineDrag; off, the first click centres a jog of the page's width and depth."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool("FwJogLineDrag", False)
+    except Exception:
+        return False
+
+
+def from_pointer(line, start, pointer):
+    """(centre distance along the line, width, signed depth) of a jog from the line's point start (distance
+    along) to the pointer (sketch x, y); None while the pointer is too close."""
+    a, b = line.StartPoint, line.EndPoint
+    length = (b - a).Length
+    d = (b - a) * (1.0 / length)
+    n = V(-d.y, d.x, 0)
+    p = V(pointer[0], pointer[1], 0) - a
+    t = max(0.0, min(length, p.dot(d)))
+    width = abs(t - start)
+    depth = p.dot(n)
+    if width < 1e-6 or abs(depth) < 1e-6:
+        return None
+    return (start + t) / 2.0, width, depth
 
 
 def _like(old, new):
@@ -130,6 +157,75 @@ def _page_class():
             point = page.sketch.getGlobalPlacement().inverse().multVec(V(*pnt))
             QtCore.QTimer.singleShot(0, lambda s=sub.rsplit(".", 1)[-1], p=point: page.picked(s, p))
 
+    class Drag(QtCore.QObject):
+        """FwJogLineDrag: the pointer's moves in the 3D view size the jog; the next click there places it."""
+
+        def __init__(self, page):
+            super().__init__()
+            self.page = page
+            self._pending = None
+            self._pressed = False
+            QtWidgets.QApplication.instance().installEventFilter(self)
+
+        def stop(self):
+            try:
+                QtWidgets.QApplication.instance().removeEventFilter(self)
+            except Exception as _fw_err:
+                _fw_log("jogline.py: drag stop", _fw_err)
+            self.page = None
+
+        def _view(self, obj):
+            try:
+                view = Gui.ActiveDocument.ActiveView
+                return view if obj is view.graphicsView().viewport() else None
+            except Exception:
+                return None
+
+        def eventFilter(self, obj, event):
+            if not isinstance(event, QtCore.QEvent):
+                return False
+            page = self.page
+            t = event.type()
+            if t == QtCore.QEvent.MouseButtonRelease and self._pressed:
+                self._pressed = False
+                return True     # the release of the click that placed the jog
+            if page is None or page.start is None:
+                return False
+            if t not in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease):
+                return False
+            view = self._view(obj)
+            if view is None:
+                return False
+            pos = event.position() if hasattr(event, "position") else event.pos()
+            ratio = obj.devicePixelRatioF()
+            x, y = int(pos.x() * ratio), int((obj.height() - pos.y()) * ratio)
+            if t == QtCore.QEvent.MouseMove:
+                self._pending = (view, x, y)
+                QtCore.QTimer.singleShot(0, self._follow)       # once per burst of moves
+                return False
+            if event.button() != QtCore.Qt.LeftButton:
+                return False
+            if t == QtCore.QEvent.MouseButtonPress:
+                # the jog stays as the last move showed it (sizing it again inside the press, Coin's own
+                # event handling, lost the preview)
+                page.placed()
+                self._pressed = True
+                return True     # the click places the jog; it picks nothing
+            return False
+
+        def _follow(self):
+            pending, self._pending = self._pending, None
+            page = self.page
+            if pending is None or page is None or page.start is None:
+                return
+            view, x, y = pending
+            try:
+                p = page.sketch.getGlobalPlacement().inverse().multVec(view.getPoint(x, y))
+            except Exception as _fw_err:
+                _fw_log("jogline.py: pointer", _fw_err)
+                return
+            page.pointer(p.x, p.y)
+
     class JogPage(sketchtoolpm.ToolPage):
         TITLE = "Jog Line"
         ICON = "SKETCH_JOG_LINE"
@@ -159,6 +255,11 @@ def _page_class():
             self.observer = Observer(self)
             Gui.Selection.addObserver(self.observer)
             Gui.Selection.clearSelection()
+            self.start = None       # FwJogLineDrag: the jog's start along the line while the pointer sizes it
+            self.drag = None
+            if drag_on():
+                self.box.item(0).setText("Click the line where the jog starts")
+                self.drag = Drag(self)
 
         def _number(self, g, name, value):
             box = QtWidgets.QDoubleSpinBox(g.body)
@@ -172,6 +273,8 @@ def _page_class():
             return box
 
         def picked(self, sub, point):
+            if self.start is not None:
+                return          # the jog is being sized: the second click is the Drag's
             try:
                 Gui.Selection.clearSelection()
             except Exception as _fw_err:
@@ -188,6 +291,12 @@ def _page_class():
             d = line.EndPoint - line.StartPoint
             self.at = max(0.0, min(d.Length, (point - line.StartPoint).dot(d) / d.Length))
             self.line = geo
+            if self.drag is not None:
+                self.start = self.at            # the pointer sizes it now; the next click keeps it
+                self.box.clear()
+                self.box.addItem(relationspm._entity_names(self.sketch.Geometry)[geo])
+                self.show_note("Move the pointer to size the jog, then click.")
+                return
             self.box.clear()
             self.box.addItem(relationspm._entity_names(self.sketch.Geometry)[geo])
             if self.width.value() >= d.Length / 2:
@@ -211,7 +320,35 @@ def _page_class():
             sketchtoolpm._refresh(self.sketch)
             self.show_note("")
 
+        def pointer(self, x, y):
+            """The pointer at sketch point (x, y) while the jog is being sized (FwJogLineDrag)."""
+            if self.start is None or self.line is None:
+                return
+            self.undo_work()
+            got = from_pointer(self.sketch.Geometry[self.line], self.start, (x, y))
+            if got is None:
+                sketchtoolpm._refresh(self.sketch)
+                return
+            centre, width, depth = got
+            for box, value in ((self.width, width), (self.depth, abs(depth))):
+                box.blockSignals(True)
+                box.setValue(value)
+                box.blockSignals(False)
+            self.flip.blockSignals(True)
+            self.flip.setChecked(depth < 0)
+            self.flip.blockSignals(False)
+            self.at = centre
+            self.changed()
+
+        def placed(self):
+            """The second click: the jog stays as sized; Width / Depth / Flip side still change it."""
+            self.start = None
+            self.show_note("")
+
         def closing(self):
+            if self.drag is not None:
+                self.drag.stop()
+                self.drag = None
             try:
                 Gui.Selection.removeObserver(self.observer)
             except Exception as _fw_err:

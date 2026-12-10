@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Orientation box.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Space puts it at the top left of the 3D view, where SolidWorks 2024 has it: a small panel with
+New View, Update Standard Views, Reset Standard Views, the View Selector and Previous View
+buttons, a pin and a close mark in its title, the standard views as buttons laid out as SolidWorks
+2024 has them (an unfolded cube: Top, Left / Front / Right / Back, Bottom, with Isometric (its
+arrow holds Trimetric and Dimetric) and Normal To at the right), the views saved with New View
+under "Saved Views" (a double-click goes there, a right-click renames or deletes a saved one;
+namedviews.py keeps them in the document), and the viewport buttons (Single, Two Horizontal, Two
+Vertical, Four View) with Link Views. The button of the standard view on screen is pressed. The
+heads-up View Orientation flyout is the same panel without the title (OrientationPanel). Unpinned it goes away once a
+view is picked, on Escape, on Space again or on a click in the 3D view; pinned it stays until
+Space, its close mark or the pin. The View Selector button switches SolidWorks' box in the 3D
+view (viewselector.py) and remembers its state for the next time.
+"""
 
 _FW_SEEN = set()
 
@@ -34,7 +34,7 @@ from .widgets import CommandButton, alive, ui_font
 
 Qt = QtCore.Qt
 
-STATUS = "Keep the dialog displayed by pinning"
+STATUS = "Keep the dialog displayed by pinning"     # SolidWorks 2024's status bar while the box is open (read 11-20)
 
 
 def _status(text):
@@ -52,15 +52,15 @@ def _status(text):
 
 VIEWS = ("ViewFront", "ViewBack", "ViewLeft", "ViewRight", "ViewTop", "ViewBottom",
          "ViewIsometric", "NormalTo")
-
+# SolidWorks 2024 keeps Trimetric and Dimetric under Isometric's arrow; the button shows the last one picked
 ISO_KEYS = ("ViewIsometric", "ViewTrimetric", "ViewDimetric")
 UP_KEYS = ("YUpViewOrientation", "ZUpViewOrientation")
 STANDARD_OF = {"ViewFront": "Front", "ViewBack": "Back", "ViewLeft": "Left", "ViewRight": "Right",
                "ViewTop": "Top", "ViewBottom": "Bottom", "ViewIsometric": "Isometric",
                "ViewTrimetric": "Trimetric", "ViewDimetric": "Dimetric"}
 ARROW_W = 11               # a qat button's flyout arrow
-CLOSE_RED = QtGui.QColor("#d24c4c")
-
+CLOSE_RED = QtGui.QColor("#d24c4c")     # SolidWorks 2024's close mark on the Orientation title
+# SolidWorks' list: the standard views, starred
 LIST = (("*Normal To", "NormalTo"), ("*Front", "ViewFront"), ("*Back", "ViewBack"), ("*Left", "ViewLeft"),
         ("*Right", "ViewRight"), ("*Top", "ViewTop"), ("*Bottom", "ViewBottom"),
         ("*Isometric", "ViewIsometric"), ("*Trimetric", "ViewTrimetric"), ("*Dimetric", "ViewDimetric"))
@@ -104,7 +104,7 @@ LIST_QSS = ("QListWidget#SWOrientationList { background: ${base}; border: 1px so
 
 
 def glyph_cube(painter, rect):
-    ""
+    """A small box seen from the front-right-top, SolidWorks' View Selector mark."""
     painter.save()
     painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
     w, h = rect.width(), rect.height()
@@ -206,7 +206,7 @@ def glyph_reset_views(painter, rect):
 
 
 def glyph_close_red(painter, rect):
-    ""
+    """SolidWorks 2024's Orientation close: a white cross on red."""
     painter.save()
     painter.fillRect(rect.adjusted(-1, -1, 1, 1), CLOSE_RED)
     painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
@@ -218,7 +218,7 @@ def glyph_close_red(painter, rect):
 
 
 def current_view_key(tolerance=0.5):
-    ""
+    """The standard view the camera is turned to now, or None: SolidWorks shows its button pressed."""
     try:
         import FreeCADGui as Gui
         view = Gui.ActiveDocument.ActiveView
@@ -247,10 +247,10 @@ _LAST_ISO = ["ViewIsometric"]      # Isometric, Trimetric or Dimetric: last used
 
 
 class OrientationPanel(QtWidgets.QWidget):
-    ""
-
-
-
+    """The standard views as SolidWorks 2024 lays them out: Top over Front; Left, Front, Right, Back
+    across; Bottom under Front; Isometric (Trimetric and Dimetric on its arrow) at the top right and
+    Normal To beside Bottom; under them the viewport buttons with Link Views at the right. The button
+    of the view on screen is drawn pressed. picked: a view or viewport button was used."""
 
     picked = QtCore.Signal()
 
@@ -380,7 +380,7 @@ class OrientationPanel(QtWidgets.QWidget):
 
 
 class GlyphButton(QtWidgets.QAbstractButton):
-    ""
+    """A flat button with a drawn mark; checkable ones show SolidWorks' blue when on."""
 
     def __init__(self, glyph, tooltip, parent, checkable=False, size=BUTTON):
         super().__init__(parent)
@@ -432,7 +432,7 @@ class OrientationBox(QtWidgets.QWidget):
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.pinned = False
         self.shows = 0                 # for checks
-
+        # SolidWorks 2024's first row: Previous View, New View, Update Standard Views, Reset Standard
         # Views, the up axis (Y-Up / Z-Up on its arrow), the View Selector, and the pin at the right
         self.previous = CommandButton(shell, "PreviousView", None, "qat", self)
         self.previous.resize(BUTTON, BUTTON)
@@ -502,12 +502,12 @@ class OrientationBox(QtWidgets.QWidget):
 
     # -- layout ----------------------------------------------------------------------
     def _layout(self):
-        ""
-
-
-
-
-
+        """SolidWorks 2024's box (Space, Ati's SolidWorks 2024 and the 2024 beginners' guide at 8:16): the
+        title with a red close mark; Previous View, New View, Update / Reset Standard Views, the up axis
+        and the View Selector on the first row with the pin at the right; then the standard views panel,
+        with the views saved with New View under "Saved Views" (only when there are some) above the
+        viewport buttons."""
+        # SolidWorks 2024: the "Saved Views" row is always there (its globe and title over a rule);
         # the list under it only while there are saved views
         saved = self.list.count() > 0
         self.saved.setVisible(True)
@@ -561,7 +561,7 @@ class OrientationBox(QtWidgets.QWidget):
         self.panel.update()
 
     def fill_list(self):
-        ""
+        """The active document's saved views (SolidWorks 2026 shows the standard views as buttons only)."""
         self.list.clear()
         try:
             saved = [name for name, _camera in namedviews.views()]
@@ -616,7 +616,7 @@ class OrientationBox(QtWidgets.QWidget):
             return False
         try:
             from . import tabstrip
-            down = tabstrip.top()
+            down = tabstrip.top()       # SolidWorks 2026: the box sits under the tab row on the graphics area
         except Exception:
             down = 0
         at = host.mapTo(self.shell.window, QtCore.QPoint(OFFSET[0], OFFSET[1] + down))
@@ -649,7 +649,7 @@ class OrientationBox(QtWidgets.QWidget):
             selector.hide("pick")
 
     def after_pick(self):
-        ""
+        """A view was picked here: unpinned, the box and the selector go away, as SolidWorks."""
         if self.pinned:
             return
         self.hide_box("pick")
@@ -679,7 +679,7 @@ class OrientationBox(QtWidgets.QWidget):
             QtCore.QTimer.singleShot(0, self.after_pick)
 
     def _list_menu(self, pos):
-        ""
+        """SolidWorks' right-click on a saved view: Rename, Delete."""
         item = self.list.itemAt(pos)
         saved = item.data(Qt.UserRole + 1) if item is not None else None
         if not saved:
@@ -740,9 +740,9 @@ class _SelectorView(object):
 
 
 class SelectorToggle(CommandButton):
-    ""
-
-
+    """look audit VO-1 (11-26): the heads-up flyout's View Selector is the same on/off toggle as the
+    Orientation box's (SolidWorks 2024 live read 11-20: the toggle shows pressed while it is on). Before,
+    it was never pressed and a click only put the box up once, leaving the setting as it was."""
 
     def __init__(self, shell, parent=None):
         super().__init__(shell, "ViewSelector", None, "qat", parent)
@@ -779,9 +779,9 @@ def set_selector(shell, on):
 
 
 class FlyoutPanel(QtWidgets.QWidget):
-    ""
-
-
+    """The heads-up View Orientation flyout as SolidWorks 2024 draws it (beginners' guide 7:28): New View
+    and the View Selector at the top right with an arrow for the rest (Update / Reset Standard Views,
+    Y-Up, Z-Up), then the standard views panel. done: a pick was made, the flyout closes."""
 
     done = QtCore.Signal()
 

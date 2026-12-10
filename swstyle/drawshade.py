@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: Shaded and Shaded With Edges drawing views, as in SolidWorks.
 
-
-
-
-
-
+TechDraw draws lines only, so a shaded view gets a picture of its model, rendered off screen (Coin) from the view's
+direction at the view's scale and laid under its lines (a TechDraw image view kept in the drawing file). Shaded
+With Edges keeps the view's lines over it; Shaded makes the lines hairlines. Any other display style takes it away.
+The picture follows the view (place, scale, direction) and is rendered again by Update View / rebuild.
+"""
 
 _FW_SEEN = set()
 
@@ -25,6 +25,7 @@ import os
 import FreeCAD as App
 
 from . import drawings as D
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 PPM = 20.0             # picture pixels per sheet millimetre
 REZ = 10.0             # TechDraw draws an image one pixel per scene unit (10 per mm)
@@ -74,7 +75,7 @@ def _alpha(o):
     vo = getattr(o, "ViewObject", None)
     try:
         if vo.OverrideMaterial:
-            return max(0.0, min(1.0, 1.0 - float(vo.ShapeMaterial.Transparency)))
+            return max(0.0, min(1.0, 1.0 - float(linkmat.get(vo).Transparency)))
     except Exception as _fw_err:
         _fw_log("drawshade.py:77", _fw_err)
     try:
@@ -88,8 +89,8 @@ def _alpha(o):
 
 
 def _decals(v, shapes):
-    ""
-
+    """The shown decals on view v's model: (decal, picture). SolidWorks draws a part's decals in its shaded
+    drawing views (Decals PM; the drawing view's Display Style Shaded)."""
     names = set()
     for o, _sh in shapes:
         names.add(o.Name)
@@ -114,10 +115,10 @@ def _decals(v, shapes):
 
 
 def render(v, path, ppm=PPM):
-    ""
-
-
-
+    """A picture of view v's model as SolidWorks shades it, written to path (PNG, transparent background).
+    Returns (width, height) on the sheet in mm, else None. The picture is centred on the model's box centre, as
+    TechDraw centres the view. Drawn in software (each facet lit by its normal, far ones first), so it needs no
+    OpenGL and comes out the same on any computer."""
     from PySide import QtCore, QtGui
     shapes = _shapes(v)
     if not shapes:
@@ -460,7 +461,7 @@ def apply(v, style):
 
 # --------------------------------------------------------------------------- reduced display data
 OPTION = "save_tess"      # Document Properties > Detailing: Save tessellated data for drawings with shaded and
-DROPPED = {}
+DROPPED = {}              # draft quality views (on, as SolidWorks). doc name -> [(picture name, png)] while saving
 
 
 def saves_display_data(doc):

@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Leave stock FreeCAD as it was when FreeWorks is removed or switched off.
 
+FreeWorks changes some of FreeCAD's own settings (sketcher options, theme colours, gizmos, shortcuts)
+and hides FreeCAD's toolbars, which FreeCAD then saves as hidden when it closes. Once the add-on is
+gone none of its code runs, so stock FreeCAD came back with no toolbars at all and FreeWorks' sketcher
+settings (2026-11-13 remove test).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- snapshot(): at the first start with FreeWorks, before it changes anything, FreeCAD's settings in
+  GROUPS are written to <user data>/FreeWorks/stock-baseline.json. That folder is outside Mod, so it
+  outlives the add-on. A profile that already had FreeWorks gets a baseline marked "after", since the
+  values in it may be FreeWorks' own.
+- At every close (aboutToQuit, after FreeCAD saved its toolbar states, before it writes user.cfg)
+  the toolbar settings go back to the baseline, so a disabled or deleted add-on leaves FreeCAD's
+  toolbars showing. FreeWorks hides them again at its next start.
+- uninstall(): run by the Addon Manager (uninstall.py) before it deletes the folder: the FreeWorks
+  interface is switched off, every group in GROUPS goes back to the baseline (a baseline marked
+  "after": the settings FreeWorks is known to write are removed, so FreeCAD's defaults apply), and
+  FreeWorks' own settings are removed. Files people made (templates, the baseline) stay.
+"""
 
 _FW_SEEN = set()
 
@@ -59,7 +59,7 @@ KEYS = (
     ("Preferences/View", "SketchSelectionColor"),
     ("Preferences/View", "UseVBO"),
 )
-
+# a baseline taken after FreeWorks ran: these are FreeWorks' and are removed (FreeCAD's defaults apply)
 KNOWN = (
     ("Preferences/Gui/Gizmos", "EnableGizmos"),
     ("Preferences/MainWindow", "QuickMeasureEnabled"),
@@ -146,7 +146,7 @@ def load():
 
 
 def snapshot():
-    ""
+    """At start-up, before FreeWorks changes anything: the baseline, once."""
     if load() is not None:
         return False
     data = {"clean": not _has_own_settings(), "groups": {}, "keys": {}}
@@ -155,7 +155,7 @@ def snapshot():
     for path, name in KEYS:
         data["keys"]["%s:%s" % (path, name)] = [x for x in _contents(path) if x[1] == name]
     if not data["clean"]:
-
+        # FreeWorks ran here before this file existed: the look's own backup, taken at its first
         # start, still has FreeCAD's toolbars as they were
         try:
             from . import paths
@@ -270,15 +270,15 @@ def remove_own_settings():
             mod.RemGroup(path.rsplit("/", 1)[1])
         except Exception as _fw_err:
             _fw_log("stockrestore.py:266", _fw_err)
-
+    # cleaninstall-1120: FreeWorks' own keys inside FreeCAD's groups (the sketch selection colour kept aside)
     for path, name in OWN_KEYS:
         _remove(path, name)
 
 
-
+# cleaninstall-1120: settings of FreeWorks' own that live in FreeCAD's groups
 OWN_KEYS = (("Preferences/View", "FreeWorksSelectionColorOutsideSketch"),
             ("Preferences/View", "FreeWorksSelectionColorOutsideSketchSet"))
-
+# FreeWorks' own logs and caches in the user data and cache folders (never files people made: templates,
 # decals, textures and the baseline stay). (folder: "data" or "cache", path inside it, glob pattern or None)
 OWN_FILES = (("data", "FreeWorks-commands.log", None), ("data", "FreeWorks-toolbars.log", None),
              ("data", "SolidWorksStyle/slicer", "*-presets.pickle"),
@@ -288,12 +288,12 @@ OWN_FILES = (("data", "FreeWorks-commands.log", None), ("data", "FreeWorks-toolb
 
 
 def uninstalled():
-    ""
+    """True once uninstall() ran in this session (the close hooks then write nothing of FreeWorks')."""
     return bool(_uninstalled[0])
 
 
 def remove_own_files():
-    ""
+    """cleaninstall-1120: FreeWorks' logs and caches go with it; emptied folders of its own go too."""
     import glob
     roots = {"data": App.getUserAppDataDir()}
     try:
@@ -425,9 +425,9 @@ def _main_thread():
 
 
 def uninstall():
-    ""
-
-
+    """Run by the Addon Manager (uninstall.py) before it removes FreeWorks. The Addon Manager runs it
+    in a worker thread: there only settings are written; the window (toolbars, look) is put back
+    by the close hook in the main thread, and FreeCAD asks for a restart anyway."""
     _uninstalled[0] = True              # the close hook finishes the job after FreeCAD saved its toolbars
     if _main_thread():
         try:

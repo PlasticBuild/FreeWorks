@@ -1,0 +1,493 @@
+{
+  "matched": {
+    "document-new": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/document-new.svg",
+      "palette": "STANDARD_NEW"
+    },
+    "document-open": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/document-open.svg",
+      "palette": "STANDARD_OPEN"
+    },
+    "document-save": {
+      "source": "FreeCAD-1.1.4/src/Mod/TechDraw/Gui/Resources/icons/MRTE/document-save.svg",
+      "palette": "STANDARD_SAVE"
+    },
+    "document-save-as": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/document-save-as.svg",
+      "palette": "STANDARD_SAVEAS"
+    },
+    "Std_SaveAll": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/Std_SaveAll.svg",
+      "palette": "STANDARD_SAVEALL"
+    },
+    "document-print": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/document-print.svg",
+      "palette": "STANDARD_PRINT"
+    },
+    "document-print-preview": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/document-print-preview.svg",
+      "palette": "STANDARD_PRINT_PREVIEW"
+    },
+    "edit-undo": {
+      "source": "FreeCAD-1.1.4/src/Mod/TechDraw/Gui/Resources/icons/MRTE/edit-undo.svg",
+      "palette": "STANDARD_UNDO"
+    },
+    "edit-redo": {
+      "source": "FreeCAD-1.1.4/src/Mod/TechDraw/Gui/Resources/icons/MRTE/edit-redo.svg",
+      "palette": "STANDARD_REDO"
+    },
+    "edit-cut": {
+      "source": "FreeCAD-1.1.4/src/Mod/TechDraw/Gui/Resources/icons/MRTE/edit-cut.svg",
+      "palette": "STANDARD_CUT"
+    },
+    "edit-copy": {
+      "source": "FreeCAD-1.1.4/src/Mod/TechDraw/Gui/Resources/icons/MRTE/edit-copy.svg",
+      "palette": "STANDARD_COPY"
+    },
+    "edit-paste": {
+      "source": "FreeCAD-1.1.4/src/Mod/TechDraw/Gui/Resources/icons/MRTE/edit-paste.svg",
+      "palette": "STANDARD_PASTE"
+    },
+    "edit-delete": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/edit-delete.svg",
+      "palette": "STANDARD_DELETE"
+    },
+    "view-refresh": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/view-refresh.svg",
+      "palette": "STANDARD_REBUILD"
+    },
+    "preferences-system": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/preferences-system.svg",
+      "palette": "STANDARD_OPTIONS"
+    },
+    "document-properties": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/document-properties.svg",
+      "palette": "STANDARD_FILE_PROP"
+    },
+    "help-browser": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/help-browser.svg",
+      "palette": "STANDARD_HELP"
+    },
+    "edit-select-all": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/edit-select-all.svg",
+      "palette": "STANDARD_SELECT_ENTIRE_DOC"
+    },
+    "edit-select-box": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/edit-select-box.svg",
+      "palette": "STANDARD_SELECT_OVER_GEOMETRY"
+    },
+    "zoom-all": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/zoom-all.svg",
+      "palette": "I3DVIEW_ZOOM_FIT"
+    },
+    "zoom-border": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/zoom-border.svg",
+      "palette": "I3DVIEW_ZOOM_AREA"
+    },
+    "zoom-selection": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/zoom-selection.svg",
+      "palette": "I3DVIEW_ZOOM_SELECTION"
+    },
+    "zoom-in": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/zoom-in.svg",
+      "palette": "I3DVIEW_ZOOM_IN_OUT"
+    },
+    "zoom-out": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/zoom-out.svg",
+      "palette": "I3DVIEW_ZOOM_IN_OUT"
+    },
+    "view-front": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/view-front.svg",
+      "palette": "VIEWORIENT_FRONT"
+    },
+    "view-rear": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/view-rear.svg",
+      "palette": "VIEWORIENT_BACK"
+    },
+    "view-left": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/view-left.svg",
+      "palette": "VIEWORIENT_LEFT"
+    },
+    "view-right": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/view-right.svg",
+      "palette": "VIEWORIENT_RIGHT"
+    },
+    "view-top": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/view-top.svg",
+      "palette": "VIEWORIENT_TOP"
+    },
+    "view-bottom": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/view-bottom.svg",
+      "palette": "VIEWORIENT_BOTTOM"
+    },
+    "view-axonometric": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/view-axonometric.svg",
+      "palette": "VIEWORIENT_ISOMETRIC"
+    },
+    "view-isometric": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/view-isometric.svg",
+      "palette": "VIEWORIENT_ISOMETRIC"
+    },
+    "Std_ViewDimetric": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/Std_ViewDimetric.svg",
+      "palette": "VIEWORIENT_DIAMETRIC"
+    },
+    "Std_ViewTrimetric": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/Std_ViewTrimetric.svg",
+      "palette": "VIEWORIENT_TRIMETRIC"
+    },
+    "align-to-selection": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/align-to-selection.svg",
+      "palette": "VIEWORIENT_NORMAL_TO"
+    },
+    "Std_ToggleClipPlane": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/Std_ToggleClipPlane.svg",
+      "palette": "I3DVIEW_SECT_VIEW"
+    },
+    "view-perspective": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/view-perspective.svg",
+      "palette": "I3DVIEW_PERSPECTIVE"
+    },
+    "Std_AxisCross": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/Std_AxisCross.svg",
+      "palette": "I3DVIEW_AXES"
+    },
+    "DrawStyleFlatLines": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/DrawStyleFlatLines.svg",
+      "palette": "I3DVIEW_SHADED_EDGES"
+    },
+    "DrawStyleShaded": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/DrawStyleShaded.svg",
+      "palette": "I3DVIEW_SHADED"
+    },
+    "DrawStyleHiddenLine": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/DrawStyleHiddenLine.svg",
+      "palette": "I3DVIEW_HLR"
+    },
+    "DrawStyleNoShading": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/DrawStyleNoShading.svg",
+      "palette": "I3DVIEW_HLV"
+    },
+    "DrawStyleWireFrame": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/DrawStyleWireFrame.svg",
+      "palette": "I3DVIEW_WIREFRAME"
+    },
+    "Document": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/Document.svg",
+      "palette": "PART"
+    },
+    "Std_CoordinateSystem": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/Std_CoordinateSystem.svg",
+      "palette": "TREE_ORIGIN"
+    },
+    "Std_Plane": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/Std_Plane.svg",
+      "palette": "REFGEO_PLANE"
+    },
+    "Std_Axis": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/Std_Axis.svg",
+      "palette": "REFGEO_AXIS"
+    },
+    "Std_Point": {
+      "source": "FreeCAD-1.1.4/src/Gui/Icons/Std_Point.svg",
+      "palette": "REFGEO_POINT"
+    },
+    "Sketcher_Sketch": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/Sketcher_Sketch.svg",
+      "palette": "SKETCH_SKETCH"
+    },
+    "PartDesign_Body": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Body.svg",
+      "palette": "PART"
+    },
+    "PartDesign_Pad": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Pad.svg",
+      "palette": "FEATURES_EXTRUDE_BOSS"
+    },
+    "PartDesign_Pocket": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Pocket.svg",
+      "palette": "FEATURES_EXTRUDE_CUT"
+    },
+    "PartDesign_Revolution": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Revolution.svg",
+      "palette": "FEATURES_REVOLVED_BOSS_BASE"
+    },
+    "PartDesign_Groove": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Groove.svg",
+      "palette": "FEATURES_REVOLVED_CUT"
+    },
+    "PartDesign_Hole": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Hole.svg",
+      "palette": "FEATURES_HOLE_WIZARD"
+    },
+    "PartDesign_AdditivePipe": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_AdditivePipe.svg",
+      "palette": "FEATURES_SWEPT_BOSS"
+    },
+    "PartDesign_SubtractivePipe": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_SubtractivePipe.svg",
+      "palette": "FEATURES_SWEPT_CUT"
+    },
+    "PartDesign_AdditiveLoft": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_AdditiveLoft.svg",
+      "palette": "FEATURES_LOFTED_BOSS"
+    },
+    "PartDesign_SubtractiveLoft": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_SubtractiveLoft.svg",
+      "palette": "FEATURES_LOFTED_CUT"
+    },
+    "PartDesign_AdditiveHelix": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_AdditiveHelix.svg",
+      "palette": "FEATURES_SWEPT_BOSS"
+    },
+    "PartDesign_SubtractiveHelix": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_SubtractiveHelix.svg",
+      "palette": "FEATURES_SWEPT_CUT"
+    },
+    "PartDesign_Fillet": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Fillet.svg",
+      "palette": "FEATURES_FILLET"
+    },
+    "PartDesign_Chamfer": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Chamfer.svg",
+      "palette": "FEATURES_CHAMFER"
+    },
+    "PartDesign_Draft": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Draft.svg",
+      "palette": "FEATURES_DRAFT"
+    },
+    "PartDesign_Thickness": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Thickness.svg",
+      "palette": "FEATURES_SHELL"
+    },
+    "PartDesign_Mirrored": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Mirrored.svg",
+      "palette": "FEATURES_MIRROR"
+    },
+    "PartDesign_LinearPattern": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_LinearPattern.svg",
+      "palette": "FEATURES_LINEAR_PATTERN"
+    },
+    "PartDesign_PolarPattern": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_PolarPattern.svg",
+      "palette": "FEATURES_CIRCULAR_PATTERN"
+    },
+    "PartDesign_MultiTransform": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_MultiTransform.svg",
+      "palette": "FEATURES_MIRROR_PATTERN"
+    },
+    "PartDesign_Scaled": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Scaled.svg",
+      "palette": "FEATURES_SCALE"
+    },
+    "PartDesign_Boolean": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Boolean.svg",
+      "palette": "FEATURES_COMBINE"
+    },
+    "PartDesign_Plane": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Plane.svg",
+      "palette": "REFGEO_PLANE"
+    },
+    "PartDesign_Line": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Line.svg",
+      "palette": "REFGEO_AXIS"
+    },
+    "PartDesign_Point": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Point.svg",
+      "palette": "REFGEO_POINT"
+    },
+    "PartDesign_CoordinateSystem": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_CoordinateSystem.svg",
+      "palette": "REFGEO_CSYS"
+    },
+    "PartDesign_ShapeBinder": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_ShapeBinder.svg",
+      "palette": "REFGEO_MATE_REF"
+    },
+    "PartDesign_SubShapeBinder": {
+      "source": "FreeCAD-1.1.4/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_SubShapeBinder.svg",
+      "palette": "REFGEO_MATE_REF"
+    },
+    "Sketcher_NewSketch": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/general/Sketcher_NewSketch.svg",
+      "palette": "SKETCH_SKETCH"
+    },
+    "Sketcher_LeaveSketch": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/general/Sketcher_LeaveSketch.svg",
+      "palette": "EXIT_SKETCH_CANCEL"
+    },
+    "Sketcher_EditSketch": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/general/Sketcher_EditSketch.svg",
+      "palette": "SKETCH_MODIFY"
+    },
+    "Sketcher_ViewSketch": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/general/Sketcher_ViewSketch.svg",
+      "palette": "VIEWORIENT_NORMAL_TO"
+    },
+    "Sketcher_ViewSection": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/general/Sketcher_ViewSection.svg",
+      "palette": "I3DVIEW_SECT_VIEW"
+    },
+    "Sketcher_ValidateSketch": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/general/Sketcher_ValidateSketch.svg",
+      "palette": "TOOLS_CHECK"
+    },
+    "Sketcher_CreatePoint": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreatePoint.svg",
+      "palette": "SKETCH_POINT"
+    },
+    "Sketcher_CreateLine": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateLine.svg",
+      "palette": "SKETCH_LINE"
+    },
+    "Sketcher_CreatePolyline": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreatePolyline.svg",
+      "palette": "SKETCH_MIDPT_LINE"
+    },
+    "Sketcher_CreateArc": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateArc.svg",
+      "palette": "SKETCH_CPRPT_ARC"
+    },
+    "Sketcher_Create3PointArc": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_Create3PointArc.svg",
+      "palette": "SKETCH_3PT_ARC"
+    },
+    "Sketcher_CreateElliptical_Arc": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateElliptical_Arc.svg",
+      "palette": "SKETCH_PARTIAL_ELLIPSE"
+    },
+    "Sketcher_CreateHyperbolic_Arc": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateHyperbolic_Arc.svg",
+      "palette": "SKETCH_CONIC"
+    },
+    "Sketcher_CreateParabolic_Arc": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateParabolic_Arc.svg",
+      "palette": "SKETCH_PARABOLA"
+    },
+    "Sketcher_CreateCircle": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateCircle.svg",
+      "palette": "SKETCH_CIRCLE"
+    },
+    "Sketcher_Create3PointCircle": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_Create3PointCircle.svg",
+      "palette": "SKETCH_CTRPT_CIRCLE"
+    },
+    "Sketcher_CreateEllipseByCenter": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateEllipseByCenter.svg",
+      "palette": "SKETCH_ELLIPSE"
+    },
+    "Sketcher_CreateEllipse_3points": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateEllipse_3points.svg",
+      "palette": "SKETCH_ELLIPSE"
+    },
+    "Sketcher_CreateRectangle": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateRectangle.svg",
+      "palette": "SKETCH_CORNER_RECT"
+    },
+    "Sketcher_CreateRectangle_Center": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateRectangle_Center.svg",
+      "palette": "SKETCH_CTR_RECT"
+    },
+    "Sketcher_CreateOblong": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateOblong.svg",
+      "palette": "SKETCH_3PT_CENTER_RECT"
+    },
+    "Sketcher_CreateHexagon": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateHexagon.svg",
+      "palette": "SKETCH_POLYGON"
+    },
+    "Sketcher_CreateRegularPolygon": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateRegularPolygon.svg",
+      "palette": "SKETCH_POLYGON"
+    },
+    "Sketcher_CreateSlot": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateSlot.svg",
+      "palette": "SKETCH_STRAIGHT_SLOT"
+    },
+    "Sketcher_CreateArcSlot": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateArcSlot.svg",
+      "palette": "SKETCH_CTRPT_ARC_SLOT"
+    },
+    "Sketcher_CreateBSpline": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateBSpline.svg",
+      "palette": "SKETCH_SPLINE"
+    },
+    "Sketcher_Create_Periodic_BSpline": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_Create_Periodic_BSpline.svg",
+      "palette": "SKETCH_SPLINE"
+    },
+    "Sketcher_CreateBSplineByInterpolation": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateBSplineByInterpolation.svg",
+      "palette": "SKETCH_STYLE_SPLINE"
+    },
+    "Sketcher_CreateFillet": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateFillet.svg",
+      "palette": "SKETCH_FILLET"
+    },
+    "Sketcher_CreateChamfer": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CreateChamfer.svg",
+      "palette": "SKETCH_CHAMFER"
+    },
+    "Sketcher_Trimming": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_Trimming.svg",
+      "palette": "SKETCH_TRIM"
+    },
+    "Sketcher_Extend": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_Extend.svg",
+      "palette": "SKETCH_EXTEND_ENTITIES"
+    },
+    "Sketcher_Split": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_Split.svg",
+      "palette": "SKETCH_SPLIT_ENTITIES"
+    },
+    "Sketcher_Projection": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_Projection.svg",
+      "palette": "SKETCH_CONVERT_ENTITIES"
+    },
+    "Sketcher_Intersection": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_Intersection.svg",
+      "palette": "SKETCH_INTERSECTION_CURVE"
+    },
+    "Sketcher_CarbonCopy": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_CarbonCopy.svg",
+      "palette": "SKETCH_COPY_ENTITIES"
+    },
+    "Sketcher_Symmetry": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/tools/Sketcher_Symmetry.svg",
+      "palette": "SKETCH_MIRROR_ENTITIES"
+    },
+    "Sketcher_Offset": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/tools/Sketcher_Offset.svg",
+      "palette": "SKETCH_OFFSET_ENTITIES"
+    },
+    "Sketcher_Rotate": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/tools/Sketcher_Rotate.svg",
+      "palette": "SKETCH_ROTATE_ENTITIES"
+    },
+    "Sketcher_Scale": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/tools/Sketcher_Scale.svg",
+      "palette": "SKETCH_SCALE_ENTITIES"
+    },
+    "Sketcher_Translate": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/tools/Sketcher_Translate.svg",
+      "palette": "SKETCH_MOVE_ENTITIES"
+    },
+    "Sketcher_ToggleConstruction": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/geometry/Sketcher_ToggleConstruction.svg",
+      "palette": "SKETCH_CONSTRUCT_GEOM"
+    },
+    "Sketcher_RectangularArray": {
+      "source": "FreeCAD-1.1.4/src/Mod/Sketcher/Gui/Resources/icons/tools/Sketcher_RectangularArray.svg",
+      "palette": "SKETCH_LINEAR_PATTERN"
+    },
+    "umf-measurement": {
+      "source": "FreeCAD-1.1.4/src/Mod/Measure/Gui/Resources/icons/umf-measurement.svg",
+      "palette": "TOOLS_MEASURE"
+    },
+    "Part_CheckGeometry": {
+      "source": "FreeCAD-1.1.4/src/Mod/Part/Gui/Resources/icons/booleans/Part_CheckGeometry.svg",
+      "palette": "TOOLS_CHECK"
+    }
+  },
+  "nativeFallback": {}
+}

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Thread: a real helical thread on a cylinder or in a hole.
 
+SolidWorks: Insert > Features > Thread. Pick the circular edge where the thread starts; the
+PropertyManager has Thread Location (edge, offset, reverse), End Condition (Blind length or
+Revolutions), Specification (Metric Die for a shaft, Metric Tap for a hole, size and pitch),
+the thread method (Cut thread / Extrude thread) and the hand.
 
-
-
-
-
-
-
-
+Here it is a PartDesign feature of its own (PartDesign::FeatureSubtractivePython): an ISO 60
+degree profile swept along a helix, cut from (or, Extrude thread, added to) the part.
+"""
 
 _FW_SEEN = set()
 
@@ -106,8 +106,8 @@ V = App.Vector
 
 # --------------------------------------------------------------------------- geometry
 def _shape_profile(points, mirror=None, tilt=0.0):
-    ""
-
+    """SolidWorks' Mirror Profile (Horizontal: across the profile's own line along the axis;
+    Vertical: across its radial middle) and Rotation Angle (turned about its centre)."""
     if not mirror and not tilt:
         return points
     xs = [p.x for p in points]; zs = [p.z for p in points]
@@ -255,9 +255,9 @@ def size_for(diameter, internal, kind=None):
 def thread_shape(base, edge, kind, size, length, offset=0.0, reverse=False, left=False, extrude=False,
                  diameter=None, pitch=None, angle=0.0, trim_start=True, trim_end=True,
                  starts=1, mirror=None, tilt=0.0):
-    ""
-
-
+    """(result, tool) for a thread on base starting at the circular edge. diameter / pitch
+    override the size's (SolidWorks' Override Diameter / Override Pitch); angle is the start
+    angle round the axis."""
     circle = _circle(edge)
     if circle is None:
         raise RuntimeError("Pick a circular edge of a shaft or a hole")
@@ -280,12 +280,12 @@ def thread_shape(base, edge, kind, size, length, offset=0.0, reverse=False, left
         direction = -direction
     major = nominal / 2.0
     if extrude and not internal:
-
+        # SolidWorks builds an extruded thread outwards: the shaft is the root, the teeth stand on it
         major = radius + (depth or 0.61343 * pitch)
     if extrude and internal:
         # Extrude thread in a hole: the hole wall is the root, the teeth stand inwards from it
         major = radius + 0.54127 * pitch
-
+    # SolidWorks' Trim with start face / Trim with end face: the thread is cut flush at that end. Not
     # trimmed, the thread's last turn runs on half a pitch past it (an extruded thread stands out there)
     before = 0.0 if trim_start else 0.5 * pitch
     after = 0.0 if trim_end else 0.5 * pitch
@@ -356,7 +356,7 @@ class ThreadFeature:
                           ("TrimEnd", "Trim with end face: the thread cut flush at its end")):
             if name not in obj.PropertiesList:
                 add("App::PropertyBool", name, tip)
-                setattr(obj, name, True)
+                setattr(obj, name, True)        # FreeWorks' threads were always cut flush
         if "Starts" not in obj.PropertiesList:
             add("App::PropertyBool", "MultipleStart", "Multiple Start: several threads side by side (lead = pitch x starts)")
             add("App::PropertyInteger", "Starts", "Number of starts (Multiple Start)")
@@ -368,7 +368,7 @@ class ThreadFeature:
             add("App::PropertyEnumeration", "PreviewMode", "Preview Options while the PropertyManager is open")
             obj.PreviewMode = list(PREVIEWS)
         if "UseOffset" not in obj.PropertiesList:
-
+            # SolidWorks' Thread Location: Optional start location and the Offset check box
             add("App::PropertyLinkSub", "StartAt", "Optional start location: a vertex, edge, plane or flat face the thread starts at")
             add("App::PropertyBool", "UseOffset", "Offset: start the thread Offset away from the edge (or the start location)")
             obj.UseOffset = abs(float(obj.Offset)) > 1e-9      # a thread made before kept its offset
@@ -383,7 +383,7 @@ class ThreadFeature:
             if current in values:
                 setattr(obj, name, current)
             elif name == "Kind":
-                obj.Kind = "Metric Die"
+                obj.Kind = "Metric Die"         # SolidWorks lists Inch first; a new thread starts metric
         if float(obj.Length) == 0:
             obj.Length = 10.0
         if not obj.Revolutions:
@@ -711,7 +711,7 @@ class ThreadPanel:
                 if sub.startswith("Face"):
                     try:
                         if not isinstance(picked.Shape.getElement(sub).Surface, Part.Plane):
-                            return
+                            return          # SolidWorks takes a flat face only
                     except Exception:
                         return
                 QtCore.QTimer.singleShot(0, lambda: self.set_start(picked, sub))
@@ -750,7 +750,7 @@ class ThreadPanel:
         self._changed()
 
     def locate_profile(self):
-        ""
+        """SolidWorks' Locate Profile: the view zooms to where the thread starts."""
         try:
             source, subs = self.obj.Edge
             center, axis, radius = _circle(source.Shape.getElement(subs[0]))
@@ -807,7 +807,7 @@ class ThreadPanel:
             self.busy = True
             self._fill_sizes(obj.Kind)
             if obj.Kind == BOTTLE:
-
+                # SolidWorks' SP4xx Bottle: an extruded thread on the neck, the finish's turns long
                 self.extrude.setChecked(True)
                 self.end.setCurrentText("Revolutions")
             self.busy = False
@@ -843,10 +843,10 @@ class ThreadPanel:
         self._show()
 
     def _show_size_values(self, obj):
-        ""
-
-
-
+        """The greyed Override diameter / Override pitch fields and the greyed Revolutions show the
+        values the thread is built with (the size's diameter and pitch, the turns of the Blind
+        length), so ticking an override starts from them, as in SolidWorks; they showed 6 mm and
+        1 mm for every size."""
         found = spec(obj.Kind, obj.Size)
         pairs = []
         if found and not obj.OverrideDiameter:
@@ -900,7 +900,7 @@ class ThreadPanel:
         self.mirror_h.setEnabled(bool(obj.MirrorProfile))
         self.mirror_v.setEnabled(bool(obj.MirrorProfile))
         self.starts.setEnabled(bool(obj.MultipleStart))
-        self.extrude.setEnabled(True)
+        self.extrude.setEnabled(True)               # SolidWorks offers Extrude thread for shafts and holes
         bad = "Invalid" in obj.State
         self.error.setText(obj.getStatusString() if bad else "")
         self.error.setVisible(bad)
@@ -1031,7 +1031,7 @@ class _Command:
             return False
         from . import simplefeature as _sf
         body = _sf.body_of(doc)
-        return body is not None and _sf.has_solid(body)
+        return body is not None and _sf.has_solid(body)       # greyed in an empty part, as SolidWorks
 
     def Activated(self):
         make(edge=_picked_edge())

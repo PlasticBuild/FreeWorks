@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""The "?" on a PropertyManager: SolidWorks opens the help page of that PropertyManager. Here it
+opens FreeWorks' own help window on a page written for the open page: what the feature does, how
+to use it, then the page's groups and fields read from the page itself (so every page, FreeCAD's
+or the add-on's, has a page), with a link to FreeCAD's page at the end.
+"""
 
 _FW_SEEN = set()
 
@@ -21,7 +21,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtWidgets
 
-
+# Hand-written text by the PropertyManager's title (SolidWorks' wording of what it does).
 HELP = {
     "Boss-Extrude": ("Extrudes a sketch or selected sketch contours in one or two directions to add material.",
                      ["Pick a sketch, a plane, or a flat face. With a plane or face the sketch opens first; "
@@ -272,7 +272,7 @@ for _k, _v in MORE.items():
     if _v is not None and _k not in HELP:
         HELP[_k] = _v
 
-
+# PropertyManager titles that differ from the feature's name (SW read 11-20: the page is "Knit Surface",
 # the feature Surface-Knit1): both find the same help
 for _title, _feature in (("Knit Surface", "Surface-Knit"), ("Offset Surface", "Surface-Offset"),
                          ("Fill Surface", "Filled Surface")):
@@ -385,7 +385,7 @@ _window = []
 
 
 def show(view, title, native=None):
-    ""
+    """FreeWorks Help on the page for the open PropertyManager: its entry in the User Guide, else the help window."""
     try:
         from . import helpguide
         guide = helpguide.show_pm(title)

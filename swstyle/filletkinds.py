@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Face Fillet and Full Round Fillet (Fillet PropertyManager, Fillet Type).
 
+FreeCAD fillets edges only. These two features fill the gap the SolidWorks way:
 
+Face Fillet: two sets of faces and a radius. Where the two sets meet, their
+common edges are rounded (FreeCAD's edge fillet does the work). Two flat faces
+that do not touch (a chamfer or a small face between them, or a groove) get a
+round that touches both and replaces what lies between, as SolidWorks makes it.
 
-
-
-
-
-
-
-
-
-
-
-
+Full Round Fillet: Side Face Set 1, Center Face Set and Side Face Set 2. The
+center face is replaced by a half round that touches all three faces, its
+radius half the distance between the side faces, as SolidWorks makes it. Here
+the side faces must be flat and parallel and the center face flat across them
+(a tab, a rib, a wall top), which is how it is used in the recordings.
+"""
 
 _FW_SEEN = set()
 
@@ -94,9 +94,9 @@ def _face_fillet(obj, base):
 
 
 def _conic_on_sets(base, edges, set1, d1, d2, profile, obj, symmetric):
-    ""
-
-
+    """Distance 1 on Face Set 1, Distance 2 on Face Set 2 (Reverse direction swaps them), as SolidWorks
+    measures them: conicfillet takes D1 on an edge's first face, so the edges whose first face is
+    in Face Set 2 go in a second pass with the distances the other way round."""
     from . import conicfillet
     flip = bool(getattr(obj, "ReverseDirection", False))
     groups = {False: [], True: []}
@@ -136,8 +136,8 @@ def _opening(base, edge):
 
 
 def chord_radius(base, edge, width):
-    ""
-
+    """SolidWorks' Chord Width: the round's two tangent lines are width apart. Between faces whose
+    normals are phi apart that is a radius of width / (2 sin(phi / 2))."""
     import math
     phi = _opening(base, edge)
     if phi is None or phi < 1e-6:
@@ -167,9 +167,9 @@ def chord_fillet(base, edges, width, profile="Circular", obj=None):
 
 
 def gap_fillet(base, set1, set2, r):
-    ""
-
-
+    """SolidWorks' face fillet between faces that do not meet (a chamfer or a small face between
+    them, or a groove): the round touches the two faces and takes the place of whatever lies between
+    them, adding or taking material as SolidWorks does. Flat faces only."""
     if len(set1) != 1 or len(set2) != 1:
         raise RuntimeError("Faces that do not meet: pick one face in each set")
     a, b = _plane(set1[0]), _plane(set2[0])
@@ -221,9 +221,9 @@ def gap_fillet(base, set1, set2, r):
 
 
 def hold_line_fillet(base, edges, holds):
-    ""
-
-
+    """SolidWorks' Hold line: the fillet runs out on the hold line, so its size at each end of an
+    edge is how far the hold line is from that end (along the face, measured square to the
+    edge). A hold line that comes closer or goes away makes the fillet grow or shrink."""
     from . import multiradius
     line = Part.makeCompound([h for h in holds])
     rows = []
@@ -238,7 +238,7 @@ def hold_line_fillet(base, edges, holds):
         return multiradius.per_edge(base, "Fillet", rows)
     except Exception as first:
         # the round's tangent line lands exactly on the hold line, an edge of the face: OpenCascade refuses
-
+        # that coincidence (SolidWorks takes it), so the round stops a hair short of the line
         for gap in (1e-3, 1e-2, 5e-2):
             try:
                 return multiradius.per_edge(base, "Fillet", [(i, max(a - gap, 1e-3), max(b - gap, 1e-3))
@@ -357,18 +357,18 @@ def _full_round(obj, base):
     return result, None
 
 
-
+# SolidWorks 2026 (Triple Clamp video 11:42, pixels read off the 1080p frame): Side Face Set 1 BLUE, Center
 # Face Set PURPLE, Side Face Set 2 PINK, as a 14 px bar at the left of a white box (the active box pale blue);
 # the faces in the view take the same colours
-
+# pkg437: installed SW 2024 measured (SOLIDWORKS read: full round face set colours): #53A9FF, #8000FF, #FF80C0
 SET_COLOURS = {"SideFace1": ("#53a9ff", (0.325, 0.663, 1.0)),
                "CenterFace": ("#8000ff", (0.502, 0.0, 1.0)),
                "SideFace2": ("#ff80c0", (1.0, 0.502, 0.753))}
 
 if Gui is not None:
     class FullRoundPanel(sf.Panel):
-        ""
-
+        """SolidWorks' Full Round Fillet page: Items To Fillet with the three colour-coded face sets, Tangent propagation and Full / Partial / No
+        preview. The faces of each set are tinted in its colour in the view."""
 
         def __init__(self, obj):
             super().__init__(obj)
@@ -506,10 +506,10 @@ FACE_FILLET = sf.Spec(
      Field("KeepFeatures", "bool", "Keep features", True, box="Fillet Options",
            tip="A boss or cut inside the fillet stays (off: the fillet rolls over it and it goes)")],
     _face_fillet)
-FACE_FILLET.fields[0].split_to = "FaceSet2"
+FACE_FILLET.fields[0].split_to = "FaceSet2"   # two faces picked first: one per set, as SolidWorks takes them
 
 FULL_ROUND_FILLET = sf.Spec(
-
+    # tree label: SolidWorks numbers a Full Round fillet with the other fillets (Triple Clamp video 11:45: "Fillet2")
     "SWStyle_FullRoundFillet", "Full Round Fillet", "Fillet",
     "Replaces a face with a half round touching it and the two faces beside it.",
     "FEATURES_FILLET", "PartDesign_Fillet",
@@ -526,7 +526,7 @@ def _fillet_type_box(obj):
     return filletchamfer.type_box(obj)
 
 
-for _spec in (FACE_FILLET, FULL_ROUND_FILLET):
+for _spec in (FACE_FILLET, FULL_ROUND_FILLET):     # SolidWorks: one Fillet page, its Fillet Type tiles on top
     _spec.head_box = _fillet_type_box
     _spec.pm_title = "Fillet"
 

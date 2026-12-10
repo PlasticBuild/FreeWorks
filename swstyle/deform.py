@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Features > Deform: Point, Curve to curve and Surface push.
 
-
-
-
-
+The part is turned into B-spline faces, made finer by the Shape accuracy, and every control point
+is moved by a smooth field: a bulge round a point, the pull of initial curves onto target curves,
+or a tool body pushed into the part. The moved faces are sewn back into a solid.
+"""
 
 _FW_SEEN = set()
 
@@ -202,7 +202,7 @@ def _point_field(obj, base):
         normal = face.normalAt(*face.Surface.parameter(centre))
     move = _direction(obj, normal) * float(obj.Distance)
     if not getattr(obj, "DeformRegion", True):
-
+        # SolidWorks with Deform region off: the whole body takes part; a Deform axis makes the
         # deform a ridge along the line through the point parallel to it
         box = base.BoundBox
         radius = max(box.DiagonalLength, 1e-6)
@@ -273,9 +273,9 @@ def _frame(d):
 
 
 def built_in_tool(kind, centre, d, size, size2, depth, sides=6):
-    ""
-
-
+    """SolidWorks' built-in Surface push tools: a solid of the kind, its face square to d, set into the
+    part by depth at centre (Polygon, Rectangle, Circle and Ellipse are rounded-edged pads of that
+    outline; Ellipsoid and Sphere are the solids)."""
     import math
     x, y = _frame(d)
     a, b = size / 2.0, (size2 or size) / 2.0
@@ -450,8 +450,8 @@ def _heights(text, n, m):
 
 
 def symmetric(heights, sym1=False, sym2=False):
-    ""
-
+    """SolidWorks' Direction 1 / Direction 2 symmetry: the first half of the points drives the
+    mirrored half."""
     m = len(heights)
     n = len(heights[0]) if heights else 0
     out = [row[:] for row in heights]
@@ -561,8 +561,8 @@ if Gui is not None:
             return self.panel.eventFilter(widget, event)
 
     class FreeformPanel(sf.Panel):
-        ""
-
+        """Freeform's PropertyManager, with the control points shown on the face and dragged in the
+        view as in SolidWorks: a point dragged moves along the face normal, the offset follows."""
         PICK = 12          # pixels
 
         def __init__(self, obj):
@@ -589,8 +589,8 @@ if Gui is not None:
             self._display()
 
         def _display(self):
-            ""
-
+            """SolidWorks' Display group: Face transparency, then Mesh preview, Zebra stripes and
+            Curvature combs (curvdisplay)."""
             from . import curvdisplay
             page = self.form[-1] if isinstance(self.form, list) else self.form
             form = page.layout()
@@ -619,7 +619,7 @@ if Gui is not None:
             self.node = coin.SoSeparator()
             self.node.setName("FreeWorksFreeformPoints")
             try:
-                top = coin.SoDepthBuffer()
+                top = coin.SoDepthBuffer()       # drawn over the face, as SolidWorks shows its points
                 top.test = False
                 self.node.addChild(top)
             except Exception as _fw_err:
@@ -775,8 +775,8 @@ if Gui is not None:
             super()._close()
 
     class FreeformSurfacePanel(FreeformPanel):
-        ""
-
+        """Freeform on a surface body: OK hides the surface it was made from, as the new surface takes
+        its place (SolidWorks changes the surface body itself)."""
 
         def accept(self):
             sources = [o for o, _ in sf.elements(self.obj, "Face")]
@@ -837,8 +837,8 @@ def _surface_bodies(doc):
 
 if Gui is not None:
     class FreeformCommand(sf.Command):
-        ""
-
+        """Freeform works on the solid when there is one, and on a surface body when the part has only
+        surfaces (SolidWorks runs Freeform on surface bodies; look audit AJ3)."""
 
         def IsActive(self):
             doc = App.ActiveDocument

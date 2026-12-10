@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Trim Surface. FreeCAD's nearest commands are Boolean Fragments and Slice Apart,
+which cut everything into loose pieces and leave the cleaning up to you.
 
+SolidWorks:
+- Standard: pick a trimming tool (a surface, a plane or a sketch), then click the pieces of
+  the other surfaces to keep (or to remove).
+- Mutual: pick two or more surfaces that cut each other, then click the pieces to keep or
+  remove; what is left is one surface.
 
-
-
-
-
-
-
-
-
-
-
-
-
+Here it is a Part feature of its own (outside bodies, like FreeWorks' other surfaces). It
+splits the surfaces with the tool (or with each other), groups the split faces into the pieces
+the cut lines bound, and keeps or removes the pieces that hold a picked point. The picked
+points are stored, not face names, so the trim survives a change of the surfaces it trims.
+The trimmed surfaces and the tool are hidden and shown under the trim in the tree.
+"""
 
 _FW_SEEN = set()
 
@@ -82,7 +82,7 @@ def _grown(face, size, how):
                 grow.append((size if du else 0, size if dv else 0))   # these run on for ever: reach past the targets
             grow += [(du * k, dv * k) for k in (4.0, 2.0, 1.0, 0.5)]
             # a closed surface (cylinder, cone, sphere, torus) runs on round its whole period:
-
+            # SolidWorks' Natural carries a partial arc on round the circle
             full_u = s.isUPeriodic() and (u1 - u0) < s.UPeriod() - 1e-9
             full_v = s.isVPeriodic() and (v1 - v0) < s.VPeriod() - 1e-9
             for gu, gv in grow:
@@ -227,7 +227,7 @@ def trim(targets, cutters, points, keep=True):
     pieces = split(targets, cutters)
     chosen = [p for p in pieces if any(_holds(p, pt) for pt in points)]
     # a change earlier in the tree moved the surfaces (the crown raised): a picked point is on no
-
+    # piece now. SolidWorks keeps the piece that was picked, so the nearest piece takes the pick
     lost = [pt for pt in points if not any(_holds(p, pt) for p in pieces)]
     if lost and pieces:
         try:
@@ -337,7 +337,7 @@ class View:
         return ":/icons/booleans/Part_BooleanFragments.svg"
 
     def claimChildren(self):
-
+        # SolidWorks: Surface-Trim1 takes in only a sketch used as the trim tool; the trimmed surfaces
         # (Surface-Sweep1 ...) stay in the tree where they were made (surface run 11-27)
         obj = self.Object
         tool = obj.TrimmingTool if obj.TrimType == "Standard" else None
@@ -375,7 +375,7 @@ def current():
 
 
 class Panel:
-    ""
+    """Trim Type, Selections (tool, pieces, keep/remove) as in SolidWorks."""
 
     def __init__(self, obj, new=False):
         _open["panel"] = self
@@ -541,7 +541,7 @@ class Panel:
         self._begin()
         self.obj.TrimType = "Standard" if self.standard.isChecked() else "Mutual"
         if self.obj.TrimType == "Mutual" and self.obj.TrimmingTool is not None:
-
+            # SolidWorks' Mutual has no separate tool: the tool becomes one of the surfaces
             tool = self.obj.TrimmingTool
             self.obj.TrimmingTool = None
             if tool.TypeId not in ("App::Plane", "Sketcher::SketchObject") and tool not in self.obj.Surfaces:
@@ -606,7 +606,7 @@ class Panel:
                     return
                 obj.Surfaces = surfaces + [holder]
                 if standard:
-
+                    # SolidWorks: a click on a piece of a surface picks the surface and that piece
                     obj.Pieces = list(obj.Pieces) + [point]
                     self.active = self.pieces
             else:

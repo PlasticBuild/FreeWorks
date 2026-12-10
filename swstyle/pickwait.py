@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A feature whose PropertyManager is open and still waiting for its picks builds nothing, quietly.
 
-
-
-
-
-
+SolidWorks opens the PM and waits: nothing goes red and no message lands in the report view until
+the user has picked. FreeCAD runs execute() as soon as the object is made, so the features that
+raise "Pick ..." for empty inputs would show a traceback and an error mark in the tree before the
+first click (addintabs audit-02). While their PM is open such an error is kept for the PM instead.
+"""
 import FreeCAD as App
 
 try:

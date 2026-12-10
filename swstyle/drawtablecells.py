@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: how a table's cells feel, as in SolidWorks.
 
-
-
-
-
-
-
-
-
-
+- A click in a table selects its cell: the cell is outlined, the column letters (A, B, C ...) show above the
+  table and the row numbers on its left. A click on a letter selects the column (on a Bill of Materials it also
+  opens the Column type pop-up: Item No., Part Number, Quantity, Custom Property + Property name, User Defined),
+  a click on a number selects the row.
+- A double-click edits the cell where it is, with the Formatting toolbar over it (Bold, Italic, Underline,
+  Left, Center, Right). Enter keeps the text, Esc drops it, Tab / Shift+Tab go to the next / previous cell,
+  Up / Down to the cell above / below. A click elsewhere keeps the text.
+Tables are drawtables' spreadsheet views; drawtableedit keeps the current cell and rewrites tables.
+"""
 
 _FW_SEEN = set()
 
@@ -141,7 +141,7 @@ class _Outline(QtWidgets.QWidget):
         p.end()
 
 
-TABLE_BAR = (
+TABLE_BAR = (    # SolidWorks' table toolbar over selected cells: (object name, text, tip, action)
     ("SWTableBarHeaderTop", "\u2191H", "Table Header Top", "cmd:FreeWorks_DrawTableHeaderTop"),
     ("SWTableBarHeaderBottom", "\u2193H", "Table Header Bottom", "cmd:FreeWorks_DrawTableHeaderBottom"),
     ("SWTableBarFormat", "Aa", "Table Format", "cmd:FreeWorks_DrawTableEntireTable"),
@@ -202,7 +202,7 @@ def table_bar_action(action):
 
 
 class TableBar(QtWidgets.QFrame):
-    ""
+    """The Table toolbar over a table's selected cells (SolidWorks' pop-up table toolbar)."""
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -415,7 +415,7 @@ def set_column_type(t, c, kind, prop=""):
 
 
 def property_names(t):
-    names = list(DT.BOM_PROPERTIES)
+    names = DT.bom_property_names() if hasattr(DT, "bom_property_names") else list(DT.BOM_PROPERTIES)
     try:
         from . import customprops
         for n in customprops.name_list():
@@ -432,7 +432,7 @@ def property_names(t):
 
 
 class ColumnPopup(QtWidgets.QFrame):
-    ""
+    """SolidWorks' BOM column pop-up: Column type, and Property name for a Custom Property column."""
 
     def __init__(self, t, c):
         super().__init__(Gui.getMainWindow(), QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint)
@@ -553,8 +553,8 @@ def _pick_color(start=None):
 
 
 def _font_box(parent, t):
-    ""
-
+    """The Formatting toolbar's font and size boxes (TechDraw draws one font and size per table: they set the
+    table's, SolidWorks' rough match)."""
     font = QtWidgets.QFontComboBox(parent)
     font.setObjectName("SWCellFont")
     font.setToolTip("Font")

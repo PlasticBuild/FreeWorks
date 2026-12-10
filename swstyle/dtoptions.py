@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Design Table PropertyManager boxes past Source: Link to file, Edit Control and Options.
 
+- Link to file: the table keeps the file it came from and reads it again when the file changes
+  (checked when a configuration is shown, and from Edit Feature > Reload).
+- Edit Control: Allow model edits to update the design table (a configured value changed in the
+  model goes into the table) or Block model edits that would update the design table (the change
+  is refused with SolidWorks' message).
+- Options, Allow new parameters / configurations to be added to the table:
+  New parameters (a value configured for the first time gets its column; off: the model changes
+  and the table does not), New configurations (Add Configuration adds the table's row; off: the
+  table takes no new configuration), Warn when updating design table (asks first), Enable cell
+  drop-down lists (may slow down performance): Edit Table gives the cells of columns that take
+  a few values a list to pick from (suppression states, the material, the BOM part number mode).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The values live on the table's sheet (DesignTableOptions). Edit Feature on the table's row in the
+ConfigurationManager opens the same boxes.
+"""
 
 _FW_SEEN = set()
 
@@ -44,8 +44,8 @@ BLOCKED = "The design table blocks model edits that would update it (Edit Contro
 
 
 def _sheet(doc):
-    ""
-
+    """The design table's sheet; None when the part has no design table (none inserted, or Delete on
+    it: the configurations stay and nothing blocks or warns any more, as in SolidWorks)."""
     from . import configmanager, cmflows
     t = configmanager.table(doc)
     if t is None or cmflows.table_deleted(doc):
@@ -138,7 +138,7 @@ def reload_link(sheet, force=False):
     except Exception:
         sw_form = False
     if sw_form:
-
+        # a SolidWorks-form table (title, D1@Sketch1 / $STATE@ headers, a row per configuration), as
         # Save Table writes it: read the way Insert > Design Table > From file reads it
         set_options(sheet, mtime=str(mtime))
         cmflows.apply_table(sheet.Document, rows)

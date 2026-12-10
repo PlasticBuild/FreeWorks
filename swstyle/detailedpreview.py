@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Detailed Preview: the eye button beside the check and cross of a feature's
+PropertyManager.
 
+Pressed in, the feature's own boxes go and a Detailed Preview box takes their place under the
+buttons, as in SolidWorks, with its two options:
 
+- Highlight new or modified faces: the faces the feature makes or changes are drawn in
+  see-through yellow over the part (on by default).
+- Show only new or modified bodies: every other body in the document is hidden while the
+  preview is on, and shown again after.
 
-
-
-
-
-
-
-
-
-
-
-
+Pressed again, or when the PropertyManager closes, the preview goes and everything is shown as
+it was. It works for the feature being made or edited in FreeCAD's panels (Extrude, Cut,
+Revolve...) and in FreeWorks' own pages (Fillet, Chamfer, Shell, Draft).
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -128,7 +128,7 @@ class DetailedPreview(QtWidgets.QWidget):
         return self.isVisibleTo(self.parentWidget()) if self.parentWidget() else False
 
     def _page(self, on):
-        ""
+        """SolidWorks: Detailed Preview replaces the feature's controls until it is pressed off."""
         header = self.parentWidget()
         view = getattr(header, "view", None)
         lay = view.layout() if alive(view) else None
@@ -250,7 +250,7 @@ def make_button(header):
     return button, box
 
 
-
+# SolidWorks shows the Detailed Preview eye on the sketch-based solid features only: Extrude,
 # Cut-Extrude, Revolve, Revolved Cut, Sweep, Swept Cut, Loft, Lofted Cut, Boundary, and Draft
 # (its Detailed Preview box shows which faces the draft turns). Fillet and Chamfer have Full /
 # Partial / No preview, Shell and Dome a Show preview box, the rest nothing.
@@ -263,12 +263,12 @@ EYE_KINDS = {"BoundaryBoss", "BoundaryCut", "BoundaryBase", "Boundary"}
 
 
 def feature_page():
-    ""
+    """True while the open PropertyManager is one SolidWorks gives the eye (see EYE_TYPES)."""
     try:
         from . import filletpm
         page = filletpm.current()
         if page is not None and type(page).__name__ == "DraftPanel":
-            return True
+            return True     # FreeWorks' own Draft page holds no FreeCAD edit
     except Exception as _fw_err:
         _fw_log("detailedpreview.py:271", _fw_err)
     try:

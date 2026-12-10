@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' relation glyphs and clashing-dimension colours on stock FreeCAD (packages 26, 29, 34).
 
-
-
-
-
-
-
-
-
-
-
-
+- Relation glyphs are squares with the relation's symbol, as SolidWorks draws them, in place of
+  FreeCAD's icons. Stock FreeCAD draws a glyph from its pixmap cache under the key type + size
+  ("Constraint_Horizontal15") and fills its shape with the glyph colour, so one colour shows: the
+  square is solid and the symbol is cut out of it. install() puts those squares in the cache
+  before FreeCAD draws a glyph (Gui.addIcon); a key FreeCAD has drawn already stays FreeCAD's.
+  Parameter Mod/Sketcher/General SolidWorksGlyphs (default true) turns it off.
+- The dimensions and glyphs of clashing relations take the over-defined colours (yellow "Item
+  Conflicts", red "Item is Unsolvable", scene.conflict_color / unsolvable_color): paint() sets them
+  in FreeCAD's constraint nodes after each redraw (overdefined.Overlay.refresh calls it), and again
+  after FreeCAD repaints them on a preselection or selection change.
+"""
 
 _FW_SEEN = set()
 
@@ -68,7 +68,7 @@ def max_dpr():
 
 
 def _symbol(p, type_, u):
-    ""
+    """The symbol on a 16-unit square, as the FreeWorks C++ glyphs (package 29)."""
     def line(x1, y1, x2, y2):
         p.drawLine(QtCore.QPointF(x1 * u, y1 * u), QtCore.QPointF(x2 * u, y2 * u))
     if type_ == "Constraint_Horizontal":
@@ -103,7 +103,7 @@ def _symbol(p, type_, u):
         line(1.5, 14.5, 6.5, 9.5)
         line(9.5, 6.5, 14.5, 1.5)
     elif type_ == "SW_EqualCurvature":
-
+        # fix316: a quarter arc running into a flatter curve, two bars under it (FreeWorks' own art)
         p.drawArc(QtCore.QRectF(2 * u, 2.5 * u, 9 * u, 9 * u), 90 * 16, 90 * 16)
         path = QtGui.QPainterPath(QtCore.QPointF(6.5 * u, 2.5 * u))
         path.cubicTo(QtCore.QPointF(10 * u, 2.5 * u), QtCore.QPointF(12.5 * u, 4 * u), QtCore.QPointF(14.5 * u, 7.5 * u))
@@ -240,7 +240,7 @@ def _set_icon(node, colour):
         for x in parts[3:3 + w * h]:
             v = int(x, 16)
             if v == MARK:
-                out.append("0x%08x" % MARK)
+                out.append("0x%08x" % MARK)      # SolidWorks' black symbol stays black
             else:
                 out.append("0x%08x" % (rgb | (v & 0xFF)) if v & 0xFF else "0x00000000")
         node.image.set("%d %d %d %s" % (w, h, nc, " ".join(out)))
@@ -250,11 +250,11 @@ def _set_icon(node, colour):
 
 
 painted = {}     # constraint index: "label" / "icon", the last paint(), for tests
-collinear = []
+collinear = []   # constraint indexes whose glyph became SolidWorks' Collinear, the last paint()
 
 
 def _collinear_ids(sketch):
-    ""
+    """Tangent relations between two lines: FreeCAD's Collinear (SolidWorks shows its own glyph)."""
     out = set()
     try:
         geos = sketch.Geometry
@@ -304,15 +304,15 @@ def _swap_square(node, type_):
         return False
 
 
-MARK = 0x000000FF
+MARK = 0x000000FF       # SolidWorks draws the relation's symbol as a solid black mark on the square
 MAX_MARKED = 400        # glyph images filled per redraw at most (big sketches keep FreeCAD's speed)
 _marked_cache = {}      # FreeCAD's image text -> the same image with its symbol filled
 
 
 def _fill_mark(node):
-    ""
-
-
+    """FreeCAD fills a glyph's shape with one colour, so the symbol shows as a hole in the square.
+    SolidWorks draws it black: the holes inside the square become black (the number beside a grouped
+    glyph stays as it is). Returns True when the image changed."""
     from pivy import coin
     try:
         if not node.isOfType(coin.SoImage.getClassTypeId()):
@@ -359,7 +359,7 @@ _marked_values = set()  # images already filled (a second pass leaves them)
 
 
 def fill_marks(view):
-    ""
+    """Every relation glyph of the sketch being edited with its symbol in black, as SolidWorks."""
     if not wanted():
         return 0
     group = _constraint_group(view)
@@ -383,8 +383,8 @@ def fill_marks(view):
 
 
 def symmetric_points(sketch):
-    ""
-
+    """[(constraint index, (geo, pos) of the second point)] for SolidWorks Symmetric relations (two
+    points about a line or a point; a line's Midpoint, also a FreeCAD Symmetric, is left out)."""
     out = []
     try:
         from .. import relationspm as RP
@@ -436,10 +436,10 @@ def _pad(node, n):
 
 
 def paint_symmetric(view, sketch):
-    ""
-
-
-
+    """SolidWorks draws a Symmetric relation as a glyph square by each of the two points, not
+    FreeCAD's two arrowheads with one glyph between them: the arrows go (both ends of the label
+    on the first point: nothing to draw) and FreeCAD's glyph (still the one to pick) moves beside the
+    first point; pointglyphs draws the second point's square. Returns the constraint indexes."""
     done = []
     if not wanted():
         return done
@@ -482,7 +482,7 @@ def paint_symmetric(view, sketch):
 
 
 def paint_collinear(view, sketch):
-    ""
+    """SolidWorks' Collinear glyph on FreeCAD's line-to-line Tangent relations."""
     collinear[:] = []
     if not wanted():
         return collinear
@@ -508,11 +508,11 @@ def paint_collinear(view, sketch):
     return collinear
 
 
-patterned = []
+patterned = []   # constraint indexes whose glyph became SolidWorks' Patterned, the last paint()
 
 
 def paint_patterned(view, sketch):
-    ""
+    """SolidWorks' Patterned glyph on the Equal sides of FreeWorks' polygons (polygon.py)."""
     patterned[:] = []
     if not wanted():
         return patterned
@@ -547,8 +547,8 @@ grouped = {}     # constraint index: group number shown on its glyph, the last p
 
 
 def group_numbers(sketch):
-    ""
-
+    """{constraint index: group number (1, 2, ...)} for the relations of SolidWorks 2026 Relation
+    Groups (relationspm names them FWGroup_<k>_<j>, FWGroup_C<k>_<j> for Coradial)."""
     import re
     keys, out = [], {}
     for i, c in enumerate(sketch.Constraints):
@@ -561,8 +561,8 @@ def group_numbers(sketch):
 
 
 def _number_image(node, number):
-    ""
-
+    """Redraws the number beside the square of FreeCAD's glyph image as the group number, in the
+    square's colour (SolidWorks: the members of a group show the same number)."""
     from pivy import coin
     try:
         if not node.isOfType(coin.SoImage.getClassTypeId()):
@@ -636,8 +636,8 @@ named = []       # constraint indexes whose name was taken off their glyph, the 
 
 
 def paint_named(view, sketch):
-    ""
-
+    """FreeCAD writes a named relation's name beside its glyph ("Patterned0_3", "FWOffset_2"...).
+    SolidWorks shows the glyph alone: the name goes (Relation Group members show their number)."""
     named[:] = []
     if not wanted():
         return named
@@ -667,9 +667,9 @@ _SELECTION_ONLY = [False]       # set while SelectionRepaint repaints
 
 
 def place_hv(view, sketch):
-    ""
-
-
+    """SolidWorks puts a Horizontal glyph below its line and a Vertical glyph on its right,
+    whichever way the line was drawn (PC recheck 11-11); FreeCAD puts them on the line's left as
+    drawn. The offset FreeCAD gave is kept, only its side changes. Returns how many moved."""
     if not wanted() or _SELECTION_ONLY[0]:
         # a preselection or selection repaint: FreeCAD recolours the glyphs then but does not
         # move them, and a pass over every H/V glyph cost 80 ms a hover in a 640 H/V sketch
@@ -709,11 +709,11 @@ def _packed_rgb(name, fallback):
 
 
 def merged_points(view):
-    ""
-
-
-
-
+    """FreeCAD draws every point in a Coincident relation of an under defined sketch in the
+    relation-glyph colour (View/ConstrainedIcoColor, our SolidWorks glyph green). SolidWorks draws
+    merged endpoints in the sketch line colour with no glyph (view/display audit 11-19, shots 07
+    and 09). Those points get the under defined line colour back; fully defined, selected and
+    preselected points keep FreeCAD's colour. Returns how many changed."""
     from pivy import coin
     green = _packed_rgb("ConstrainedIcoColor", 0x00CC33FF)
     line = _packed_rgb("EditedEdgeColor", 0x0000FFFF)
@@ -807,7 +807,7 @@ def paint(view, sketch, yellow, red):
         return painted
     constraints = sketch.Constraints
     clash = set(yellow) | set(red)
-
+    # scene's colour settings, or its SolidWorks constants before that change is in
     conflict = getattr(scene, "conflict_color", lambda: scene.CONFLICT_COLOR)()
     unsolvable = getattr(scene, "unsolvable_color", lambda: scene.UNSOLVABLE_COLOR)()
     for indexes, colour in ((yellow, conflict), (red, unsolvable)):

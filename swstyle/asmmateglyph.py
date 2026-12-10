@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' mate glyphs: a mate picked (in the FeatureManager tree or anywhere else) shows its
+icon in a small framed square in the graphics area, beside each entity it holds, the way
+SolidWorks draws them. They go when the mate is no longer picked. The glyphs are part of the 3D
+scene (they follow the view as it turns) and are drawn over the model, the same size at any zoom.
 
-
-
-
-
-
+Only the view of the assembly the mate is in gets them; a Selection observer (not a document
+observer) keeps them up to date."""
 
 _FW_SEEN = set()
 
@@ -136,7 +136,7 @@ def _build(items):
     pick = coin.SoPickStyle()
     pick.style = coin.SoPickStyle.UNPICKABLE
     root.addChild(pick)
-    ann = coin.SoAnnotation()
+    ann = coin.SoAnnotation()          # over the model, as SolidWorks draws them
     root.addChild(ann)
     for pt, kind in items:
         w, h, data = _image(kind)

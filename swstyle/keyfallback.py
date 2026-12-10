@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' keys keep working when FreeCAD has not made the command's button yet.
 
-
-
-
-
-
-
-
+FreeCAD gives a command its keyboard shortcut through the command's QAction, and makes that action
+only once a menu or toolbar shows the command. Go straight into a sketch (or a drawing) and the view
+commands, for one, have no action yet, so Ctrl+1 to Ctrl+7 did nothing there. SolidWorks' keys work in
+every mode. This layer looks at a key the 3D view or the drawing page gets (a key that no shortcut
+took) and, when it is one of SolidWorks' keys (keys.KEYS, or the key Customize > Keyboard gave the
+command) and the command has no action at all, runs the command. Text boxes keep their keys.
+"""
 
 _FW_SEEN = set()
 
@@ -30,12 +30,12 @@ SHORTCUT = "User parameter:BaseApp/Preferences/Shortcut"
 TEXT = (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSpinBox,
         QtWidgets.QComboBox, QtWidgets.QAbstractItemView)
 _FILTER = []
-ANYWHERE = ("FreeWorks_ContextHelp",
+ANYWHERE = ("FreeWorks_ContextHelp",     # SolidWorks' F1 works in every window, not only in the views
             "SWStyle_Welcome")          # kbmap-1127: Ctrl+F2 also with nothing open (no menu shows Welcome then)
 
 
 def table():
-    ""
+    """{key text: command name}: SolidWorks' defaults with the user's own keys over them."""
     try:
         from . import keys
         pairs = [(c, k) for c, k in keys.KEYS]
@@ -65,7 +65,7 @@ def key_text(event):
 
 
 def _view_widget(obj):
-    ""
+    """True for the 3D view's GL widget or a drawing page's view, the places SolidWorks' keys act on."""
     if isinstance(obj, TEXT):
         return False
     w = obj

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2026's "Simplified Interface" note in the status bar (Ati's SolidWorks 2026 SP4.1 recording,
+2026-10-25 17:22: "Editing Part   Simplified Interface   IPS").
 
-
-
-
-
+It shows while the Basic Modeling Tools tab, the Simplified Interface's tab, is on the CommandManager, and
+sits between 'Editing Part' and the units. Clicking it offers to turn the Simplified Interface off (the tab
+goes and so does the note); the CommandManager's right-click > Tabs brings it back."""
 
 _FW_SEEN = set()
 
@@ -82,14 +82,14 @@ class Indicator(QtWidgets.QLabel):
         super().mouseReleaseEvent(event)
 
 
-
-
+# Ati's SolidWorks 2026 status bar, right end: Editing Part, Simplified Interface, the units (IPS with its arrow),
+# then Tags and the last icon. These are the names of the ones FreeWorks has, in that order.
 ORDER = ("FW_AssemblyStatus", "SWStatusInfo", "SWSimplifiedInterface", "SWUnits", "SWStatusTags", "SWRebuildIndicator", "SWQuickTipsButton")
 
 
 def order():
-    ""
-
+    """Puts the right end of the status bar in Ati's SolidWorks 2026 order, each widget keeping its visibility.
+    True when anything moved."""
     sb = Gui.getMainWindow().statusBar()
     found = [(n, sb.findChild(QtWidgets.QWidget, n)) for n in ORDER]
     found = [(n, w) for n, w in found if w is not None and w.parent() is sb]

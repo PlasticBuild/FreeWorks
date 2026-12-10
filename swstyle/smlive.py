@@ -1,6 +1,6 @@
-""
-
-
+"""Sheet metal PMs without greyed boxes (NO DEAD CONTROLS, drawings-land271): a row that does not apply is hidden;
+a box that applies is live, and using it turns its option on, as a pick there does in SolidWorks (a radius typed
+turns Use default radius off, a K-Factor turns Custom Bend Allowance on, a relief size turns Custom Relief Type on)."""
 from PySide import QtWidgets
 
 

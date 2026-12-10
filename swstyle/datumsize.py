@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""New planes sized to the model, as in SolidWorks.
 
+FreeCAD 1.1 draws a datum plane (PartDesign::Plane, Resize mode Automatic) as a 60 mm square round
+the plane's own origin, whatever the model's size: on a 10 mm part a new plane is six times the part,
+and on a 300 mm part it is a small tile. SolidWorks draws a new plane over the model's outline seen
+along the plane's normal, a little bigger than the model, and it follows the model when it grows or
+shrinks.
 
-
-
-
-
-
-
-
-
-
-
+Here the plane's square (the Coordinate3 of FreeCAD's own drawing, so picking and highlighting follow)
+is reset after every recompute to the body's box seen in the plane, plus MARGIN of its size. Only the
+drawing changes: nothing in the document, so the file opens the same in stock FreeCAD. A plane with
+Resize mode Manual keeps the size typed into it. With no solid yet, FreeCAD's own size stays.
+"""
 
 _FW_SEEN = set()
 

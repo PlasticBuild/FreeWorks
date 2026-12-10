@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' FeatureManager Tags and the filter box's modes.
 
+Tags: keywords on features (and sketches, planes, bodies...), kept with the part. Pick items
+and click the tag button on the status bar (or Tools > Tags...): a small box lists the part's
+tags; tick the ones the picked items carry, or type a new one and press Enter. A tag is found
+again through the tree's filter box.
 
-
-
-
-
-
-
-
-
-
+Filter modes: a click on the funnel beside the filter box opens its menu. Filter Features (the
+names), Filter Tags, Filter Descriptions and Filter Comments say what the typed text is looked
+for in; Show Hierarchy Only keeps the rows above a match but not the ones under it (off: what
+sits under a matching row stays in view too). The choices are kept in Mod/FreeWorks/TreeFilter.
+"""
 
 _FW_SEEN = set()
 
@@ -349,7 +349,7 @@ if Gui is not None:
             button.setIcon(_tag_icon(16))
             button.setToolTip("Tags: add keywords to the picked items")
             button.clicked.connect(lambda: open_tags(button))
-
+            # SolidWorks' order on the right: Tags, the units box, Editing Part, the rebuild icon.
             # QStatusBar only appends, so the units box and what is right of it go back on after Tags.
             # (the units box is "SWUnits"; the rebuild icon is hidden while nothing needs a
             # rebuild, so it goes by name too and keeps its visibility)

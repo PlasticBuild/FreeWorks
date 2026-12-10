@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""No origin axis lines through the part, as in SolidWorks.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+SolidWorks draws no X/Y/Z lines through a part: only the triad in the corner, and the axes only
+when View > Hide/Show > Axes is on. FreeCAD shows a body's origin axes as long lines sized past
+the part while a task dialog picks references (attach, revolve, pattern ...), and a dialog that
+closes the FreeWorks way, or an older file, can leave them on. Here an origin axis (App::Line of
+an App::Origin) is hidden again once no task dialog is open, unless the person showed it:
+View > Hide/Show > Axes, Show on the axis in the tree or pop-up toolbar, or Space / Show with the
+axis picked. Opening a file hides its origin axes too.
+fix02: the same for the Origin itself. A shown Origin makes all three planes count as shown, and
+planes.py then draws its dotted crossing lines along X, Y and Z through the part (the lines Ati
+saw). An Origin the person did not show (View > Hide/Show > Planes / Primary Planes / Origins /
+Axes, Show in the tree, Space with it picked) is hidden once no task dialog and no FreeWorks
+sketch-plane pick is open. Nothing else changes.
+fix05: Hide/Show Items (Std_ToggleVisibility) on a picked origin plane, axis or point works as in
+SolidWorks: it shows that one item (the Origin with only it) or hides it, though FreeCAD keeps the
+item's own Visibility on while its Origin is hidden. A type set shown in View > Hide/Show (the
+document's FreeWorksHideShow flag, viewtypes.py) keeps its origin items shown after reopening.
+Mod/FreeWorks OriginAxesHidden false switches it off.
+"""
 
 _FW_SEEN = set()
 

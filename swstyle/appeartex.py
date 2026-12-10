@@ -1,14 +1,14 @@
-""
+"""SolidWorks' Appearances PropertyManager beyond colour: Color/Image's image, the Mapping tab and
+the Surface Finish tab, on a body (or a loose feature).
 
-
-
-
-
-
-
-
-
-
+The settings live in a hidden map on the body (SWAppearanceImage: image, mapping, direction, width,
+height, angle, mirror_h, mirror_v, finish, finish_scale). apply(body) draws them with Coin: an
+SoTexture2 with the image (or the generated finish pattern, or both multiplied together) and the
+texture coordinates the mapping asks for, inserted at the top of the tip's scene node so the shaded
+faces show it. A face with its own appearance (given to the face or to its feature) shows only that, as
+in SolidWorks: it is drawn again over the textured one, untextured in its own colour, and that copy steps
+aside while the face is highlighted or selected so the highlight shows. Nothing is written into the
+file but the map; opening the file paints it again."""
 
 _FW_SEEN = set()
 
@@ -68,8 +68,8 @@ def _on(s):
 
 
 def keyed(body):
-    ""
-
+    """{key: settings} of the faces and features with an image or finish of their own (SolidWorks puts an
+    image appearance on just the face or feature it is given)."""
     import json
     out = {}
     for k, v in (getattr(body, KEYED, {}) or {}).items():
@@ -238,7 +238,7 @@ def _coordinate_node(s, obj):
     if s["mirror_v"] == "1":
         tv = tuple(-x for x in tv)
     if mapping == "Automatic":
-
+        # SolidWorks' Automatic fits the image to the model once
         box = _bound(obj)
         if box is not None and box.isValid():
             w = max(box.XLength, box.YLength, box.ZLength, 0.01)

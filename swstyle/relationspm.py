@@ -1,33 +1,33 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' PropertyManager for picked sketch geometry.
 
+In a sketch with no tool running, picking sketch geometry opens its
+PropertyManager in the left pane, as in SolidWorks: "Line Properties" for one
+line, "Properties" for several items. It holds
 
+- Selected Entities (several items): Line1, Arc2, Point5, Point1@Origin...
+- Existing Relations of the picked items, named the SolidWorks way
+  (Horizontal0, Coincident2, Fix1...), and the state of the picked geometry:
+  Under Defined, Fully Defined or Over Defined. Their dimensions are listed
+  too (Distance1, Angle8), as in SolidWorks; FreeCAD's Lock (a point's two
+  distances from the origin) is listed as Fix. Right-click a relation for
+  Delete and Delete All, or press Delete.
+- Add Relations: only the relations that fit what is picked. A line:
+  Horizontal, Vertical, Fix. Two lines: Horizontal, Vertical, Collinear,
+  Perpendicular, Parallel, Equal, Fix. An arc and a point: Concentric,
+  Coincident, Fix. A point and the origin: Horizontal, Vertical, Coincident.
+  The status bar says what the button under the pointer does.
+- Options: For construction.
 
+A relation the sketch already has, or one that would over-define it, is not
+added and the panel says why. The check mark, Esc and a click on empty space
+clear the selection, which closes the PropertyManager. A sketch tool takes the
+pane over as before; FreeCAD's own sketch panel is still under the
+PropertyManager tab when nothing is picked.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD words: relations are constraints, the origin is the sketch's root
+point, H_Axis and V_Axis are its axes, and external geometry is "Edge<n>".
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -54,7 +54,7 @@ try:  # Decision 35: stock FreeCAD keeps the automatic part references in fwsket
     from .fwsketch import references as _fw_references
 except Exception:
     _fw_references = None
-try:
+try:  # SolidWorks' Silhouette Edge<n> (engine-block gap 7a)
     from .fwsketch import silhouette as _fw_silhouette
 except Exception:
     _fw_silhouette = None
@@ -66,7 +66,7 @@ try:  # hidden helper geometry (arc Midpoint, arc slot centre arc): not listed, 
     from .fwsketch import helpers as _fw_helpers
 except Exception:
     _fw_helpers = None
-try:
+try:  # SolidWorks' Equal Curvature: a spline's end held to an arc, a line or a spline (G2)
     from .fwsketch import eqcurv as _fw_eqcurv
 except Exception:
     _fw_eqcurv = None
@@ -81,7 +81,7 @@ UNDEF = -2000           # FreeCAD's GeoUndef
 NONE, START, END, MID = 0, 1, 2, 3
 SKETCH_PARAMS = "User parameter:BaseApp/Preferences/Mod/Sketcher"
 
-
+# SolidWorks' order in the Add Relations box (study 07: Merge after Fix, Equal Curve Length last).
 ORDER = ("Horizontal", "Vertical", "Collinear", "Coradial", "Perpendicular", "Parallel", "Tangent",
          "Concentric", "Midpoint", "Intersection", "Coincident", "Equal", "Symmetric", "Pierce", "Fix",
          "Merge", "Equal Curve Length", "Equal Curvature")
@@ -90,9 +90,9 @@ _equal_curve_length = None
 
 
 def equal_curve_length():
-    ""
-
-
+    """True when the running Sketcher's solver keeps a line as long as an arc under Equal
+    (relations package 34); stock FreeCAD refuses Equal between a line and an arc. Asked once
+    with a throwaway solver; Mod/FreeWorks/NativeFeatures equal_curve_length forces it."""
     global _equal_curve_length
     forced = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/NativeFeatures")
     if forced.GetBool("equal_curve_length", False) or not forced.GetBool("equal_curve_length", True):
@@ -113,7 +113,7 @@ def equal_curve_length():
     return _equal_curve_length
 
 
-
+# Part geometry class -> (SolidWorks entity name, relation kind)
 _TYPES = {
     "LineSegment": ("Line", "line"),
     "Circle": ("Arc", "arc"),
@@ -125,7 +125,7 @@ _TYPES = {
     "BSplineCurve": ("Spline", "curve"),
     "Point": ("Point", "point"),
 }
-
+# One picked element -> PropertyManager title, as SolidWorks names it
 _TITLES = {"LineSegment": "Line Properties", "Circle": "Circle", "ArcOfCircle": "Arc",
            "Ellipse": "Ellipse", "ArcOfEllipse": "Ellipse", "ArcOfParabola": "Parabola",
            "ArcOfHyperbola": "Conic", "BSplineCurve": "Spline", "Point": "Point"}
@@ -146,7 +146,7 @@ class Item:
         self.cls, self.axis, self.root, self.construction = cls, axis, root, construction
         # model: (object name, element) of a part edge or corner, or another sketch's
         # entity, picked while in the sketch; geo is a stand-in until it is referenced.
-
+        # pierce: that edge crosses the sketch plane (SolidWorks' Pierce fits).
         self.model, self.pierce = model, pierce
         self.refs = ()      # keys of the sketch's references to that element, for its relations
         self.at = None      # a point's place (x, y); an own element's end and centre places (ends)
@@ -174,11 +174,11 @@ def _class(geo):
 
 
 def _entity_names(geometry):
-    ""
+    """SolidWorks entity name for each geometry: each type counts from 1 (Line1, Arc1, Line2)."""
     counts, names = {}, []
     for geo in geometry:
         if _fw_helpers is not None and _fw_helpers.is_helper(geo):
-            names.append("")
+            names.append("")        # a hidden helper: not one of SolidWorks' entities, not counted (review 1119)
             continue
         base = _TYPES.get(_class(geo), ("Sketch Entity", "curve"))[0]
         counts[base] = counts.get(base, 0) + 1
@@ -260,9 +260,9 @@ MODEL_GEO = -100000     # stand-in geo of the first model pick (not own, not an 
 
 
 def picked_with_model(sketch):
-    ""
-
-
+    """picked_subs() and, after them, the part edges and corners and other sketches'
+    entities picked while in the sketch, as '@Object.Element' (SolidWorks relates sketch
+    entities to model edges and to other sketches in Add Relations)."""
     out = picked_subs(sketch)
     try:
         selection = Gui.Selection.getSelectionEx()
@@ -279,6 +279,10 @@ def picked_with_model(sketch):
             element = sub.rsplit(".", 1)[-1] if sub else ""
             if element.startswith(("Edge", "Vertex")):
                 out.append("%s%s.%s" % (MODEL_PREFIX, obj.Name, element))
+                continue
+            if element.startswith("Face"):
+                if model_faces_on():        # a planar face (Sketcher/General FwRelationsModelFaces)
+                    out.append("%s%s.%s" % (MODEL_PREFIX, obj.Name, element))
                 continue
             # a plane, axis or reference point picked as a whole (in the tree, or Body > Origin > Front Plane)
             parts = [p for p in sub.split(".") if p and not p.startswith(";")]
@@ -321,11 +325,11 @@ def _reference_item(sketch, sub, obj, count):
         local = App.Vector(1, 0, 0) if obj.isDerivedFrom("App::Line") else App.Vector(0, 0, 1)
         along = abs(rot.multVec(local).dot(normal))
         if along > 1 - 1e-6:
-
+            # SolidWorks: a sketch point and an axis through the sketch plane: Pierce, as an upright model
             # edge (refpierce-fix01; it was a point offering Coincident / Horizontal / Vertical)
             item = Item(sub, "pierce", geo, NONE, label, "LineSegment", model=(obj.Name, ""), pierce=True)
         else:
-
+            # an axis that crosses the sketch plane at an angle also offers Pierce (SolidWorks)
             item = Item(sub, "line", geo, NONE, label, "LineSegment", axis=True, model=(obj.Name, ""),
                         pierce=along > 1e-6)
     else:
@@ -364,6 +368,8 @@ def _model_item(sketch, sub, count):
                     model=(name, element))
         item.refs = _references_of(sketch, name, element)
         return item
+    if element.startswith("Face"):
+        return _face_item(sketch, sub, obj, element, shape, geo) if model_faces_on() else None
     edge = shape
     curve = edge.Curve
     cls = _class(curve)
@@ -385,7 +391,7 @@ def _model_item(sketch, sub, count):
         kind = "curve"
     pierce = False
     if not flat:
-
+        # SolidWorks offers Pierce for any edge off the sketch plane; one that never reaches the
         # plane gets "No intersection found for pierce point." when Pierce is clicked
         pierce = True if _pierce_point(sketch, obj, element) is not None else MISSED
     if obj.isDerivedFrom("Sketcher::SketchObject"):
@@ -398,9 +404,44 @@ def _model_item(sketch, sub, count):
     else:
         title = "Edge<%s>@%s" % (element[4:], label)
     if _fw_silhouette is not None and _fw_silhouette.is_silhouette(obj):
-        title = _fw_silhouette.name_of(obj)
+        title = _fw_silhouette.name_of(obj)     # SolidWorks: Silhouette Edge<1>@Boss-Extrude1
     item = Item(sub, kind, geo, NONE, title, cls, model=(name, element), pierce=pierce)
     item.refs = _references_of(sketch, name, element)
+    return item
+
+
+MODEL_FACES_OPTION = "FwRelationsModelFaces"      # Sketcher/General, off by default
+
+
+def model_faces_on():
+    """Add Relations takes a planar model face picked with sketch geometry (SOLIDWORKS). Off: a face is
+    left out of the pick, as before."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(MODEL_FACES_OPTION, False)
+    except Exception:
+        return False
+
+
+def _face_item(sketch, sub, obj, element, face, geo):
+    """A planar model face upright to the sketch plane is the line the sketch sees it as, as an upright
+    reference plane is (_reference_item): with a sketch point it offers Coincident, with a sketch line
+    Collinear, Parallel and Perpendicular, as SOLIDWORKS does for a plane or planar face. Its hidden
+    reference is the face's projection (one line). A face parallel or slanted to the sketch, or a curved
+    one: None (not offered until a SOLIDWORKS read says what it offers)."""
+    try:
+        surface = face.Surface
+        if "Plane" not in getattr(surface, "TypeId", type(surface).__name__):
+            return None
+        _origin, normal = _sketch_frame(sketch)
+        n = face.normalAt(0, 0)
+        if abs(n.dot(normal)) > 1e-6:
+            return None
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:face item", _fw_err)
+        return None
+    title = "Face<%s>@%s" % (element[4:], obj.Label)
+    item = Item(sub, "line", geo, NONE, title, "LineSegment", axis=True, model=(obj.Name, element))
+    item.refs = _references_of(sketch, obj.Name, element)
     return item
 
 
@@ -434,11 +475,11 @@ def _references_of(sketch, name, element):
 
 
 def _reference_name(sketch, g):
-    ""
+    """SolidWorks' name of the element behind external geometry (Edge<5>@Box, Line1@Sketch2)."""
     name, element, _automatic = _external_ref(sketch, g)
     obj = sketch.Document.getObject(name) if name else None
     if obj is not None and not element and _reference_geometry(obj):
-        return obj.Label
+        return obj.Label        # SolidWorks: Front Plane, Axis1, Point1
     if obj is None or not element:
         return None
     obj = getattr(obj, "FWExtRefOf", None) or obj      # a solid outside the Body: named, not its hidden binder
@@ -461,7 +502,7 @@ MESSAGES = []           # tests: a callable taking the text answers the dialog
 
 
 def no_pierce_dialog():
-    ""
+    """SolidWorks' message box when Pierce has no crossing to go to."""
     for hook in MESSAGES:
         return hook(NO_PIERCE)
     QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "FreeCAD", NO_PIERCE)
@@ -581,8 +622,8 @@ def items_of(sketch, subs):
 
 
 def _spline_of_point(sketch, item):
-    ""
-
+    """(spline geo, (x, y)) for a picked point of a FreeWorks spline: one of its spline points
+    (a point held on it) or its start or end, else (None, None)."""
     from . import splinepm
     from .fwsketch import splineedit
     g = item.geo
@@ -648,8 +689,8 @@ def _centerline(lines):
 
 
 def window_items(items):
-    ""
-
+    """A box around a shape picks its segments and their ends; SolidWorks' Add Relations only
+    counts the segments, so an end or centre of a picked element is left out."""
     whole = [e for e in items if e.kind != "point"]
     ends = [e for e in items if e.kind == "point" and any(_belongs(e, o) for o in whole)]
     if len(ends) < 2:
@@ -657,13 +698,13 @@ def window_items(items):
     kept = [e for e in items if e not in ends]
     if sum(e.kind == "line" and not e.construction for e in kept) >= 3:
         # a box round a polygon also takes its construction circle and the origin at its centre;
-
+        # SolidWorks still offers the line relations (tester, 2026-10-30)
         kept = [e for e in kept if not e.root and not (e.kind == "arc" and e.construction)]
     return kept or items
 
 
 def relations_for(items):
-    ""
+    """SolidWorks' Add Relations for the picked items, in SolidWorks' order."""
     n = len(items)
     if not n:
         return []
@@ -698,7 +739,7 @@ def relations_for(items):
             keys += ["Horizontal", "Vertical"]
             if n == 2 and not (points[0].geo == points[1].geo and not points[0].root and not points[1].root):
                 fixed = any(e.root or e.model for e in points)     # the origin, a part corner
-                keys += ["Coincident"] if fixed else ["Coincident", "Merge"]
+                keys += ["Coincident"] if fixed else ["Coincident", "Merge"]   # SolidWorks offers both
     elif len(arcs) == n:
         if any(e.own for e in arcs):
             if n == 2:
@@ -713,6 +754,8 @@ def relations_for(items):
         if (point.own or other.own) and not _belongs(point, other):
             if other.kind == "arc":
                 keys += ["Concentric"]
+                if other.cls == "ArcOfCircle" and point.own and not other.model and arc_midpoint_on():
+                    keys += ["Midpoint"]        # SOLIDWORKS: a point at the middle of an arc
             if other.kind == "line" and not other.axis:
                 keys += ["Midpoint"]
             keys += ["Coincident"]
@@ -731,7 +774,7 @@ def relations_for(items):
                 and _meet_at_ends(items[0], items[1]):
             keys += ["Equal Curvature"]
     elif n == 3 and len(lines) == 1 and len(arcs) == 2 and (lines[0].construction or lines[0].axis):
-
+        # symcl-01: SolidWorks' Symmetric takes a centerline and two arcs (circles) too, not only points and lines
         if any(e.own for e in arcs):
             keys += ["Symmetric"]
     elif n == 3 and len(points) == 2 and len(lines) == 1:
@@ -793,7 +836,7 @@ def _is_round(sketch, g):
 
 
 def constraint_keys(sketch, c):
-    ""
+    """The SolidWorks entities a constraint relates (Item.key form); None hides it."""
     t = c.Type
     f, fp, s, sp, th, tp = c.First, int(c.FirstPos), c.Second, int(c.SecondPos), c.Third, int(c.ThirdPos)
     same_line_ends = f == s and f != UNDEF and {fp, sp} == {START, END}
@@ -830,7 +873,7 @@ def constraint_keys(sketch, c):
 
 
 def relation_name(sketch, c):
-    ""
+    """SolidWorks' name for a FreeCAD constraint, without the number."""
     t = c.Type
     f, fp, s, sp, tp = c.First, int(c.FirstPos), c.Second, int(c.SecondPos), int(c.ThirdPos)
     if t == "Coincident":
@@ -859,7 +902,7 @@ def relation_name(sketch, c):
 
 
 DIMENSIONS = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle", "Weight")
-_DIMENSION_NAMES = {"DistanceX": "Distance", "DistanceY": "Distance"}
+_DIMENSION_NAMES = {"DistanceX": "Distance", "DistanceY": "Distance"}     # SolidWorks' names in the lists
 
 
 def _locks(sketch):
@@ -892,7 +935,7 @@ _HELD_GROUPS = (("FWOffset_", "Offset Entities"), ("FWOnEdge_", "On Edge"), ("FW
                 ("FWMidLnC_", "Coincident"), ("FWMidLnM_", "Midpoint"), ("FWInter_", "Intersection"),
                 ("FWEqCurv_", "Equal Curvature"))
 GROUP_PREFIX = "FWGroup_"
-
+# SolidWorks 2026 SP1 Relation Groups: one relation added to three or more entities at once is one
 # group (one row in Existing Relations, deleted as one), not a relation per pair
 GROUPED = ("Parallel", "Equal", "Collinear", "Coradial")
 
@@ -900,10 +943,14 @@ GROUPED = ("Parallel", "Equal", "Collinear", "Coradial")
 def _name_group(sketch, key, items, first):
     """Names the relations just added (from index first) FWGroup_<k>_<j> when they make one
     relation over three or more picked entities."""
-
+    # symcl-01: a centerline and two arcs or circles: SolidWorks' one Symmetric relation (here mirrored centres or ends
     # and Equal) is one row, Symmetric<n>, on the arcs and the centerline
     sym_arcs = key == "Symmetric" and any(getattr(e, "cls", "") in ("Circle", "ArcOfCircle") for e in items)
-    if (key not in GROUPED and not sym_arcs) or len([e for e in items if e.kind != "point"]) < 3:
+    curves = len([e for e in items if e.kind != "point"])
+    # featcapr5 (FwRelationsOneRow, off by default): SolidWorks lists Coradial on two arcs and Symmetric on two
+    # lines and a centerline as one relation each (swConstraintType CORADIAL / SYMMETRIC), not one row a part
+    one_row = one_row_on() and ((key == "Coradial" and curves >= 2) or (key == "Symmetric" and curves >= 3))
+    if not one_row and ((key not in GROUPED and not sym_arcs) or curves < 3):
         return
     new = list(range(first, len(sketch.Constraints)))
     if len(new) < 2:
@@ -921,8 +968,8 @@ def _name_group(sketch, key, items, first):
 
 
 def _midline_keys(sketch, indices):
-    ""
-
+    """A Midpoint Line's middle held by a hidden point (fwsketch/helpers.py): its row relates the
+    line and what the middle is on, as SolidWorks lists it (the helper itself is not named)."""
     hs = _fw_helpers.helper_ids(sketch) if _fw_helpers is not None else set()
     keys = []
     for j in indices:
@@ -937,8 +984,8 @@ def _midline_keys(sketch, indices):
 
 
 def _held_group(name):
-    ""
-
+    """(name prefix of the group, SolidWorks relation name) for a constraint that is part of
+    one Offset Entities / On Edge relation (offsetentities, convertentities), else None."""
     for prefix, base in _HELD_GROUPS:
         if name and name.startswith(prefix):
             if prefix in ("FWOnEdge_", GROUP_PREFIX, "FWMidArc_", "FWMidLnC_", "FWMidLnM_", "FWInter_", "FWEqCurv_"):
@@ -949,18 +996,18 @@ def _held_group(name):
 
 def existing_relations(sketch, items, everything=False, any_of=False, where=None, merged=False,
                        dimensions=False):
-    ""
-
-
-
-
-
-
-
-
-
-
-
+    """[((constraint indices), 'Horizontal0')] for the picked items. One item: every
+    relation it is in. Several: the relations among them (each entity it relates is
+    picked), or with any_of every relation of any of them (Display/Delete Relations,
+    Selected Entities). A picked arc or circle also stands for its centre point
+    (Concentric). everything: all relations of the sketch (Display/Delete Relations); where:
+    those whose entity keys it accepts. SolidWorks numbers each kind of relation through the
+    sketch from 0.
+    Two of the sketch's points held together (FreeCAD's Coincident: the corners of a rectangle,
+    the joints of a chain of lines) are one shared point in SolidWorks, with no relation: they
+    are left out (and so never deleted by Delete All), unless merged is set.
+    dimensions: the picked items' dimensions are listed too, as SolidWorks' Existing Relations
+    does (Distance1, Angle8: each kind numbered through the sketch from 0)."""
     covered = where or ((lambda keys: True) if everything else _covering(sketch, items, any_of))
     locks = _locks(sketch)
     in_locks = {j for indices, _ in locks.values() for j in indices}
@@ -973,7 +1020,7 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
         group = _pattern_of(c)
         if group is not None and group in patterns and c.Type != "Tangent":
             # fix275: each side's Tangent to the circle is also its own row, Tangent0.. beside
-
+            # Patterned0 (SolidWorks 2025 Line Properties, 16-min guide 5:20)
             indices = patterns[group]
             if i != indices[0]:
                 continue        # one Patterned relation for the polygon, at its first member
@@ -1002,7 +1049,7 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
             if not keys and prefix.startswith(("FWMidLnC_", "FWMidLnM_")):
                 keys = _midline_keys(sketch, indices)
             if prefix.startswith(GROUP_PREFIX + "S"):
-
+                # symcl-01: two arcs' mirrored ends are the arcs themselves (SolidWorks relates the arcs)
                 ends = []
                 for k in keys:
                     k = ("e", k[1]) if k[0] != "e" and k[1] >= 0 and k[2] in (START, END) else k
@@ -1033,7 +1080,7 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
 
 
 def entity_names(sketch, keys):
-    ""
+    """SolidWorks' names of the entities behind constraint keys (Line1, Point3, Point1@Origin)."""
     names = _entity_names(sketch.Geometry)
     vertices = {}
     for v in range(100000):
@@ -1212,18 +1259,18 @@ def replace_entity(sketch, index, old, new):
     return i
 
 
-
+# Display/Delete Relations: SolidWorks' filters for the list
 DD_ALL, DD_BAD, DD_EXTERNAL, DD_SELECTED = (
     "All in this sketch", "Overdefining/Not Solved", "External", "Selected Entities")
 DD_DANGLING, DD_CONTEXT, DD_LOCKED, DD_BROKEN = ("Dangling", "Defined in Context", "Locked", "Broken")
 DD_FILTERS = (DD_ALL, DD_DANGLING, DD_BAD, DD_EXTERNAL, DD_CONTEXT, DD_LOCKED, DD_BROKEN,
-              DD_SELECTED)
+              DD_SELECTED)    # in SolidWorks' order
 
 
 def external_references(sketch):
-    ""
-
-
+    """{external geo id (-3, -4 ...): (object, element, found, other document)} for the sketch's
+    external geometry: found is False when the object or its element is gone (a dangling
+    reference); other document when it comes from another file (SolidWorks' in context)."""
     out = {}
     k = 0
     try:
@@ -1328,9 +1375,9 @@ def _remap_external(sketch, old, new):
 
 
 def find_replacement(sketch, k, entry=None):
-    ""
-
-
+    """SolidWorks 2025 Find Replacement: for dangling external reference k, the edge of the same
+    object now lying where it was (the same kind, within a tenth of its size): (object, "EdgeN"),
+    or None."""
     if entry is None:
         entry = next((m for m in _missing_externals(sketch) if m[0] == k), None)
     if entry is None:
@@ -1375,9 +1422,9 @@ def repair_one(sketch, k, found):
 
 
 def repair_dangling(sketch):
-    ""
-
-
+    """SolidWorks 2025 Repairing Dangling Relations: each dangling reference (its model edge gone)
+    is re-attached to the edge of the same object that now lies where it was (the same kind, the
+    nearest within a tenth of its size), its relations kept. Returns (repaired, left)."""
     missing = _missing_externals(sketch)
     if not missing:
         return 0, 0
@@ -1420,14 +1467,14 @@ def listed_relations(sketch, items, dd=None):
             k[1] <= -3 and wanted(refs.get(k[1])) for k in keys))
     if dd == DD_BAD:
         try:
-            bad = set(sketch.ConflictingConstraints) | set(sketch.RedundantConstraints)
+            bad = set(sketch.ConflictingConstraints) | set(sketch.RedundantConstraints) | malformed(sketch)
         except Exception:
             bad = set()
         # a shared point that over-defines the sketch is listed too: it may be the one to delete
         return [(ix, name) for ix, name in existing_relations(sketch, items, everything=True, merged=True)
                 if any(i + 1 in bad for i in ix)]       # FreeCAD counts from 1 there
     if dd == DD_SELECTED and not items:
-
+        # a relation picked (its glyph's right-click > Display/Delete Relations): SolidWorks lists
         # that relation under Selected Entities (sketch right-click hand check 11-12)
         picked = picked_relations(sketch)
         if picked:
@@ -1436,9 +1483,24 @@ def listed_relations(sketch, items, dd=None):
     return existing_relations(sketch, items, any_of=dd == DD_SELECTED, dimensions=dd is None)
 
 
-def invalid_solution(sketch):
-    ""
+MALFORMED_OPTION = "FwMalformedNotSolved"
 
+
+def malformed(sketch):
+    """Option Sketcher/General FwMalformedNotSolved (off by default): FreeCAD's malformed relations
+    (ones the solver cannot apply, e.g. On a model edge seen end-on) count as SolidWorks' Not
+    Solved; 1-based like FreeCAD's other lists. Off: empty, as before."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(MALFORMED_OPTION, False):
+            return set()
+        return set(getattr(sketch, "MalformedConstraints", None) or [])
+    except Exception:
+        return set()
+
+
+def invalid_solution(sketch):
+    """SolidWorks' "Invalid Solution Found": the solver gave up without a clash (FreeCAD's State
+    Invalid with no conflicting, redundant or malformed relation), as the status bar reads it."""
     try:
         return "Invalid" in sketch.State and not (list(sketch.ConflictingConstraints)
                                                   or list(sketch.RedundantConstraints)
@@ -1452,13 +1514,13 @@ SATISFIED, OVER_DEFINING, NOT_SOLVED, DANGLING, SUPPRESSED = (
 
 
 def relation_status(sketch, indices):
-    ""
-
-
+    """SolidWorks' status of one listed relation (Display/Delete Relations, fix66): Satisfied,
+    Over Defining (FreeCAD: redundant), Not Solved (conflicting), Dangling (to a model element
+    that is gone) or Suppressed."""
     try:
         if suppressed(sketch, indices):
             return SUPPRESSED
-        conflicting = set(sketch.ConflictingConstraints)
+        conflicting = set(sketch.ConflictingConstraints) | malformed(sketch)
         redundant = set(sketch.RedundantConstraints)
     except Exception:
         conflicting, redundant = set(), set()
@@ -1489,10 +1551,10 @@ def _relation_kind(name):
 
 
 def defined_state(sketch, items):
-    ""
-
-
-
+    """Under Defined, Fully Defined, Over Defined, Not Solved or Invalid, for the picked geometry.
+    Not Solved: a relation on it contradicts the others (FreeCAD: conflicting), SolidWorks'
+    unsolvable sketch; Over Defined: one only repeats what is already given (FreeCAD: redundant);
+    Invalid: the sketch could not be solved without a clash (invalid_solution)."""
     if not any(e.own for e in items):
         return ""       # only part edges or the origin: nothing of the sketch to rate
     if invalid_solution(sketch):
@@ -1608,10 +1670,10 @@ _IMPLIED = {
 
 
 def _implied(sketch, key, a, b):
-    ""
-
-
-
+    """The relations on line b that the new relation with line a makes redundant: two
+    Horizontal lines made collinear or parallel, a Vertical line made perpendicular to a
+    Horizontal one. SolidWorks takes such a relation and the sketch stays as defined as
+    it was; in FreeCAD the leftover Horizontal over-defines it, so it goes."""
     out = []
     for t in ("Horizontal", "Vertical"):
         other = _IMPLIED.get((key, t))
@@ -1702,7 +1764,7 @@ def plan(sketch, key, items):
         for e in edges[1:]:
             once("Equal", (edges[0].geo, NONE), (e.geo, NONE))
     elif key == "Equal Curve Length":
-        once("Equal", (lines[0].geo, NONE), (arcs[0].geo, NONE))
+        once("Equal", (lines[0].geo, NONE), (arcs[0].geo, NONE))   # FreeWorks' solver: line length = arc length
     elif key == "Symmetric":
         if len(points) == 2:
             once("Symmetric", pt(points[0]), pt(points[1]), (lines[0].geo, NONE))
@@ -1851,9 +1913,9 @@ def _auto_recompute(sketch):
 
 
 def _referenced(sketch, key, items):
-    ""
-
-
+    """The items with each model pick turned into a hidden reference of the sketch (as
+    SolidWorks keeps no copy of the edge), or for Pierce into the point where the edge
+    crosses the sketch plane. Raises ValueError when an element cannot be referenced."""
     out = []
     for e in items:
         if not e.model:
@@ -1875,7 +1937,7 @@ def _referenced(sketch, key, items):
 
 
 def _add_reference(sketch, name, element):
-    ""
+    """geoId of the automatic (SolidWorks: hidden) reference to element of object name."""
     if hasattr(sketch, "addAutomaticReference"):
         return sketch.addAutomaticReference(name, element)
     g = _fw_references.add(sketch, name, element) if _fw_references is not None else None
@@ -1930,11 +1992,107 @@ def _is_pierce(sketch, g):
     return bool(element) and element.startswith("Edge")
 
 
+ARC_MIDPOINT_OPTION = "FwArcMidpointRelation"      # Sketcher/General, off by default
+
+
+def arc_midpoint_on():
+    """Add Relations offers Midpoint for a point and an arc (SOLIDWORKS). Off: Midpoint for a point
+    and a line only, as before."""
+    if _fw_helpers is None:
+        return False
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(ARC_MIDPOINT_OPTION, False)
+    except Exception:
+        return False
+
+
+HIDE_EXISTING_OPTION = "FwRelationsHideExisting"     # Sketcher/General, off by default
+ONE_ROW_OPTION = "FwRelationsOneRow"                 # Sketcher/General, off by default
+
+
+def one_row_on():
+    """Coradial on two arcs, and Symmetric on two lines and a centerline, are one relation row each in
+    Display/Delete Relations (SOLIDWORKS). Off: one row for each part of them, as before."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(ONE_ROW_OPTION, False)
+    except Exception:
+        return False
+
+
+def hide_existing_on():
+    """Add Relations leaves out a relation the picked entities already have (SOLIDWORKS). Off: every
+    relation that fits the pick is offered, as before."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(HIDE_EXISTING_OPTION, False)
+    except Exception:
+        return False
+
+
+def already_related(sketch, items):
+    """The relation names (Parallel, Horizontal, Tangent...) the picked entities already have among
+    exactly themselves: SolidWorks lists those under Existing Relations and does not offer them again.
+    A relation that ties only some of the picked entities (two of three lines Parallel) still lets
+    the relation be added to all of them, so it does not count."""
+    picked = {e.geo for e in items}
+    if not items or any(e.geo <= MODEL_GEO for e in items):
+        return set()
+    out = set()
+    try:
+        cons = sketch.Constraints
+        for indices, label in existing_relations(sketch, items):
+            geos = set()
+            for i in indices:
+                c = cons[i]
+                geos.update(g for g in (c.First, c.Second, c.Third) if g is not None and g != UNDEF)
+            if geos == picked:
+                out.add(label.rstrip(string.digits))
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:already related", _fw_err)
+    return out
+
+
+def _add_arc_midpoint(sketch, items):
+    """Midpoint of a point and an arc, one undo step: the point On the arc and held at its middle by
+    the hidden helper the sketch tools use (one Midpoint row in the relations lists)."""
+    import Sketcher
+    doc = sketch.Document
+    point = next(e for e in items if e.kind == "point")
+    arc = next(e for e in items if e.kind == "arc")
+    g, pos, a = point.geo, int(point.pos), arc.geo
+    for c in sketch.Constraints:
+        if (c.Name or "").startswith(_fw_helpers.MIDPOINT_GROUP) and c.Type == "PointOnObject" \
+                and c.First == g and int(c.FirstPos) == pos and c.Second == a:
+            return False, "The selection already has the Midpoint relation."
+    before = _state(sketch)
+    doc.openTransaction("Add Midpoint Relation")
+    try:
+        on_edge = next((i for i, c in enumerate(sketch.Constraints) if c.Type == "PointOnObject" and c.First == g
+                        and int(c.FirstPos) == pos and c.Second == a), None)
+        if on_edge is None:
+            on_edge = sketch.addConstraint(Sketcher.Constraint("PointOnObject", g, pos, a))
+        sketch.solve()
+        held = _fw_helpers.lock_arc_midpoint(sketch, g, pos, a, on_edge)
+        reason = "over" if held is None else _worse(_state(sketch), before)
+    except Exception as error:
+        doc.abortTransaction()
+        sketch.solve()
+        return False, "Midpoint could not be added: %s" % error
+    if reason is not None:
+        doc.abortTransaction()
+        sketch.solve()
+        return False, "Not added: Midpoint would over-define the sketch."
+    doc.commitTransaction()
+    _auto_recompute(sketch)
+    return True, ""
+
+
 def add_relation(sketch, key, items):
     """Add one relation as one undo step. Each part of it (Horizontal for one of
     several lines...) is first tried and taken back; a part that would over-define the
     sketch, or that the other relations already give, is left out. (added, message)."""
     doc = sketch.Document
+    if key == "Midpoint" and any(e.kind == "arc" for e in items) and arc_midpoint_on():
+        return _add_arc_midpoint(sketch, items)
     if key == "Equal Curve Length" and _fw_curvelength is not None \
             and (not equal_curve_length() or not any(e.kind == "line" for e in items)):
         return _add_curve_length_stock(sketch, items)
@@ -1990,12 +2148,35 @@ def add_relation(sketch, key, items):
             return False, "Not added: %s would over-define the sketch.%s" % (key, _clash_text(clashes))
         return False, "Not added: %s conflicts with the sketch's other relations." % key
     before = _state(sketch)
-    doc.openTransaction("Add %s Relation" % key)
+    tiers = _hold_still_tiers(sketch, picked) if (doc.UndoMode and not models) else []
+    for points in tiers + [None]:
+        doc.openTransaction("Add %s Relation" % key)
+        if points is None:
+            break
+        # FwSolveMoveLeast (off by default): the entity drawn first is held still while the relation solves, as
+        # SolidWorks moves only the other one (fwsketch/holdstill.py); the holds are taken out again at once
+        try:
+            from .fwsketch import holdstill
+            held_from = len(sketch.Constraints)
+            temps = holdstill.hold(sketch, points)
+            _apply(sketch, accepted)
+            ok = sketch.solve() == 0
+            holdstill.release(sketch, temps)
+            ok = ok and sketch.solve() == 0
+        except Exception:
+            ok = False
+        if ok:
+            break
+        doc.abortTransaction()
+        sketch.solve()
     try:
         if models:
             _referenced(sketch, key, picked)
         existing = len(sketch.Constraints)
-        _apply(sketch, accepted)
+        if points is not None:
+            existing = held_from
+        else:
+            _apply(sketch, accepted)
         reason = _worse(_state(sketch), before) if doc.UndoMode else None
         if reason == "over":
             _add_clashes(sketch, existing, clashes)
@@ -2017,6 +2198,15 @@ def add_relation(sketch, key, items):
     if reasons:
         return True, "%s added where it fits; the rest would over-define the sketch." % key
     return True, ""
+
+
+def _hold_still_tiers(sketch, picked):
+    try:
+        from .fwsketch import holdstill
+        return holdstill.relation_tiers(sketch, picked)
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:hold_still", _fw_err)
+        return []
 
 
 def _add_curve_length_stock(sketch, items):
@@ -2083,8 +2273,8 @@ def _add_equal_curvature(sketch, items):
 
 
 def _add_clashes(sketch, existing, clashes):
-    ""
-
+    """The sketch's own relations the solver names as conflicting with the ones just added
+    (SolidWorks lists them when a relation over-defines), as 'Tangent(Line2, Arc1)'."""
     try:
         listed = sketch.ConflictingConstraints     # FreeCAD counts from 1 there
     except Exception:
@@ -2190,7 +2380,7 @@ def delete_relations(sketch, indices):
 
 
 def set_suppressed(sketch, indices, suppressed):
-    ""
+    """SolidWorks' Suppressed relation is FreeCAD's deactivated constraint: kept, not solved."""
     indices = [i for i in sorted(set(indices)) if bool(sketch.getActive(i)) == suppressed]
     if not indices:
         return
@@ -2237,8 +2427,8 @@ INFINITE_REACH = 5000.0     # fwsketch.line: how far an infinite line runs past 
 
 
 def is_infinite(sketch, geo):
-    ""
-
+    """A line FreeWorks made infinite (SolidWorks' Infinite length): one far longer than any
+    sketch needs."""
     try:
         g = sketch.Geometry[geo]
         return type(g).__name__ == "LineSegment" and g.length() >= 2 * INFINITE_REACH * 0.99
@@ -2289,7 +2479,7 @@ def set_infinite(sketch, geo, on):
 
 
 # --------------------------------------------------------------------------- parameters
-
+# SolidWorks' Parameters of one picked element, in the sketch's own coordinates (mm, degrees):
 # Line Properties has Length and Angle, and the folded Additional Parameters group the ends
 # and deltas; Circle, Arc and Point have one group.
 _NAMES = {"length": "Length", "angle": "Angle", "x1": "Start X Coordinate", "y1": "Start Y Coordinate",
@@ -2329,8 +2519,8 @@ def _degrees(vector):
 
 
 def parameter_values(sketch, item):
-    ""
-
+    """{key: value} of the element's parameters; lines measure the angle from the start to the
+    end, counterclockwise from the sketch's X axis, as SolidWorks does (0 to 360)."""
     g = item.geo
     if item.kind == "point":
         p = sketch.getPoint(g, item.pos)
@@ -2543,7 +2733,7 @@ def set_parameter(sketch, item, key, value):
 
 
 # --------------------------------------------------------------------------- highlight
-
+# SolidWorks shows the entities of the relation picked in the list in pink on the sketch, and
 # those of a relation whose glyph is under the pointer in magenta.
 PINK = (1.0, 0.41, 0.71)
 MAGENTA = (1.0, 0.0, 1.0)
@@ -2651,7 +2841,7 @@ class _Highlight:
         if self.node is not None and self.graph is not None:
             try:
                 if self.graph.findChild(self.node) >= 0:
-                    self.graph.removeChild(self.node)
+                    from . import scenedetach; scenedetach.detach_later(self.graph, self.node)
             except Exception as _fw_err:
                 _fw_log("relationspm.py:2389", _fw_err)
         self.node = self.graph = self.signature = None
@@ -2690,7 +2880,7 @@ def _glyph_colour(group, index):
 
 
 # --------------------------------------------------------------------------- theme
-
+# The look's themes (style.T: Light, Dark, AMOLED). The light theme keeps the SolidWorks colours
 # written here; the dark ones take the look's tokens. A look without themes is light.
 def _dark():
     try:
@@ -2715,9 +2905,9 @@ _FIELD_FALLBACK = {"field": "base", "field_text": "text", "field_line": "line_mi
 
 
 def _field(name, light):
-    ""
-
-
+    """List boxes and edit fields. SolidWorks keeps them white in its Dark background, so the
+    look has tokens for them (field, field_text, field_line; black in AMOLED); a look without
+    those gives its dark base and text."""
     if _dark():
         try:
             from . import style
@@ -3096,7 +3286,7 @@ QWidget#SWRelationsPM QAbstractSpinBox::up-arrow:disabled, QWidget#SWRelationsPM
 
 
 def _qss():
-    ""
+    """The panel's style sheet in the current theme (light: SolidWorks' colours)."""
     colours = {"pane": ("pane", "#f7f7f7"), "text": ("text", "#000000"), "line_light": ("line_light", "#d5d5d5"),
                "base": ("base", "#ffffff"), "line_mid": ("line_mid", "#a9a9a9"),
                "selection": ("selection", "#cce4f7"), "entities": ("selection", "#cfe6fb"),
@@ -3106,7 +3296,7 @@ def _qss():
     values["note"] = "#ff6b6b" if _dark() else "#b00000"
     values.update(field=_field("field", "#ffffff").name(), field_text=_field("field_text", "#000000").name(),
                   field_line=_field("field_line", "#a9a9a9").name())
-    if _light_field():
+    if _light_field():      # SolidWorks' light list colours, also in its Dark background
         values.update(selection="#cce4f7", entities="#cfe6fb", entity_line="#9cc3e8",
                       field_off="#f0f0f0", field_off_text="#8a8a8a")
     else:
@@ -3135,8 +3325,8 @@ def _checkbox_qss():
 
 
 class RelationButton(QtWidgets.QAbstractButton):
-    ""
-
+    """One Add Relations entry: the relation's picture in a small frame, then its name.
+    The name turns black and bold under the pointer, as in SolidWorks."""
 
     def __init__(self, key, parent=None):
         super().__init__(parent)
@@ -3199,7 +3389,8 @@ class Group(QtWidgets.QWidget):
         self.header.setCursor(Qt.ArrowCursor)
         row = QtWidgets.QHBoxLayout(self.header)
         row.setContentsMargins(8, 5, 6, 4)
-        self.title = QtWidgets.QLabel(title, self.header)
+        from .i18n import tr
+        self.title = QtWidgets.QLabel(tr(title), self.header)
         self.title.setProperty("swGroupTitle", True)
         self.title.setWordWrap(True)    # "Additional Parameters" takes two lines in a narrow pane
         self.fold = QtWidgets.QToolButton(self.header)
@@ -3212,7 +3403,7 @@ class Group(QtWidgets.QWidget):
         row.addWidget(self.fold)
         self.body = QtWidgets.QWidget(self)
         self.content = QtWidgets.QVBoxLayout(self.body)
-        self.content.setContentsMargins(8, 2, 8, 4)
+        self.content.setContentsMargins(8, 2, 8, 4)      # read 16: SolidWorks groups sit close (Linear Sketch Pattern scrolled)
         self.content.setSpacing(4)
         outer.addWidget(self.header)
         outer.addWidget(self.body)
@@ -3411,7 +3602,7 @@ class Panel(QtWidgets.QWidget):
         self.title.setWordWrap(True)    # "Display/Delete Relations" takes two lines in a narrow pane
         top.addWidget(self.title_icon, 0, Qt.AlignTop)
         top.addWidget(self.title, 1)
-
+        # SolidWorks' "?" at the right of the title (study shots/07, 09), as on every PropertyManager
         self.help = QtWidgets.QToolButton(header)
         self.help.setObjectName("SWRelationsHelp")
         self.help.setAutoRaise(True)
@@ -3467,7 +3658,7 @@ class Panel(QtWidgets.QWidget):
         self.entities.customContextMenuRequested.connect(self._entities_menu)
         row.addWidget(self.entities)
         self.entities_group.content.addLayout(row)
-
+        # Display/Delete Relations: SolidWorks' Entities table (Entity, Status, Defined In) and
         # Replace: the picked row's entity swapped for the entity picked in the graphics area
         self.dd_table = QtWidgets.QTreeWidget(self.entities_group.body)
         self.dd_table.setObjectName("SWRelationEntitiesTable")
@@ -3483,7 +3674,7 @@ class Panel(QtWidgets.QWidget):
         self.dd_replace_with.setObjectName("SWRelationsReplaceWith")
         self.dd_replace_with.setReadOnly(True)
         self.dd_replace_with.setPlaceholderText("Entity to replace the one selected above")
-
+        # SolidWorks 2025: Find Replacement fills the box with the edge now in a dangling entity's place
         self.dd_find = QtWidgets.QPushButton("Find Replacement", self.entities_group.body)
         self.dd_find.setObjectName("SWRelationsFindReplacement")
         self.dd_find.setToolTip("Looks for the model edge now in the place of the dangling entity picked above")
@@ -3527,7 +3718,7 @@ class Panel(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout(self.dd_buttons)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
-
+        # SolidWorks' Undo last relation change, beside Delete and Delete All
         self.dd_undo = QtWidgets.QToolButton(self.dd_buttons)
         self.dd_undo.setObjectName("SWRelationsUndo")
         self.dd_undo.setToolTip("Undo last relation change")
@@ -3554,7 +3745,7 @@ class Panel(QtWidgets.QWidget):
             button.setMinimumWidth(10)
             button.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
             row.addWidget(button)
-
+        # SolidWorks 2025: dangling relations are repaired from Display/Delete Relations in one click
         self.dd_repair = QtWidgets.QPushButton("Repair All Dangling", self.relations_group.body)
         self.dd_repair.setObjectName("SWRelationsRepairDangling")
         self.dd_repair.setFocusPolicy(Qt.NoFocus)
@@ -3605,7 +3796,7 @@ class Panel(QtWidgets.QWidget):
         self.construction.setFocusPolicy(Qt.NoFocus)
         self.construction.clicked.connect(self._construction_clicked)
         self.options_group.content.addWidget(self.construction)
-
+        # Line Properties: SolidWorks' Infinite length, for one line picked
         self.infinite = QtWidgets.QCheckBox("Infinite length", self.options_group.body)
         self.infinite.setObjectName("SWLineInfinite")
         self.infinite.setFocusPolicy(Qt.NoFocus)
@@ -3614,12 +3805,29 @@ class Panel(QtWidgets.QWidget):
         self.options_group.content.addWidget(self.infinite)
         self.column.addWidget(self.options_group)
 
-    def _build_parameters(self, body):
-        ""
+        # Display/Delete Relations only: SW's "Show PropertyManager when the sketch becomes over defined or unsolvable" (off by default)
+        self.dd_options = Group("Options", body)
+        self.dd_show_pm = QtWidgets.QCheckBox("Show PropertyManager when the sketch becomes over defined or unsolvable", self.dd_options.body)
+        self.dd_show_pm.setObjectName("SWShowPMWhenOverDefined")
+        self.dd_show_pm.setFocusPolicy(Qt.NoFocus)
+        self.dd_show_pm.clicked.connect(self._dd_show_pm_clicked)
+        self.dd_options.content.addWidget(self.dd_show_pm)
+        self.dd_options.setVisible(False)
+        self.column.addWidget(self.dd_options)
 
+    def _dd_show_pm_clicked(self, on):
+        try:
+            from . import customizedlg
+            customizedlg.set_option("ShowPMWhenOverDefined", bool(on))
+        except Exception as _fw_err:
+            _fw_log("relationspm.py:show pm option", _fw_err)
+
+    def _build_parameters(self, body):
+        """SolidWorks' Parameters and the folded Additional Parameters: a field per value of the
+        picked line, circle, arc or point, made when the kind of pick changes."""
         self.parameters_group = Group("Parameters", body)
         self.more_group = Group("Additional Parameters", body)
-        self.more_group.body.setVisible(False)
+        self.more_group.body.setVisible(False)      # folded, as SolidWorks shows it
         self.more_group._update_fold()
         self.parameter_note = QtWidgets.QLabel("", self.parameters_group.body)
         self.parameter_note.setObjectName("SWParametersNote")
@@ -3629,7 +3837,7 @@ class Panel(QtWidgets.QWidget):
         self._wheel = _FieldWheel(self)
         self.column.addWidget(self.parameters_group)
         self.column.addWidget(self.more_group)
-
+        # a picked FreeWorks spline: SolidWorks' Spline Options and Parameters (splinepm)
         self.spline_group = Group("Parameters", body)
         self.spline_group.setObjectName("SWGroup_SplineParameters")
         self.spline_group.hide()
@@ -3651,7 +3859,7 @@ class Panel(QtWidgets.QWidget):
         box.setToolTip(_NAMES[key])
         box.setFocusPolicy(Qt.StrongFocus)          # the wheel scrolls the pane, not the value
         box.setProperty("unit", "deg" if key in ANGLES else "mm")
-
+        # bareunits-1121: a sketch entity's values read as SW writes them there: "53.06442274", "40.66173321°"
         box.setProperty("fw_bare_units", True)
         box.setProperty("minimum", -1e7)
         box.setProperty("maximum", 1e7)
@@ -3710,7 +3918,7 @@ class Panel(QtWidgets.QWidget):
         self._filling = True
         try:
             for key, (row, picture, box) in self.fields.items():
-                box.setEnabled(free)
+                box.setEnabled(free)        # SolidWorks greys the values of fully defined geometry
                 if key in self._typed and box.hasFocus():
                     continue                # the user is typing there
                 self._typed.discard(key)
@@ -3721,9 +3929,9 @@ class Panel(QtWidgets.QWidget):
             self._filling = False
 
     def _show_value(self, box, key, value):
-        ""
-
-
+        """The value as SolidWorks shows it: up to eight decimals, no trailing zeros, at least the
+        user's own number of decimals. The solver's last few billionths do not show: a typed 270
+        reads 270.00, not 270.00000001."""
         exact, value = value, round(value, 8) + 0.0
         quantity = App.Units.Quantity(value, App.Units.Unit("deg" if key in ANGLES else "mm"))
         try:
@@ -3768,7 +3976,7 @@ class Panel(QtWidgets.QWidget):
             return
         if shown is not None:
             # FreeCAD's spin box steps from its text, rounded to the user's decimals: step from
-
+            # the exact value instead, as SolidWorks does
             least = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
             count = round((value - shown) / step)
             if count and abs(value - (shown + count * step)) <= 0.5 * 10 ** -least + 1e-9:
@@ -3789,10 +3997,26 @@ class Panel(QtWidgets.QWidget):
         self.parameter_note.setVisible(bool(text))
 
     # ------------------------------------------------------------------ fill
+    def _rebuild_relations(self, listed, previous, current):
+        """The relations list anew from listed; the same row stays current when the names are unchanged."""
+        self.relations.clear()
+        for indices, name in listed:
+            entry = QtWidgets.QListWidgetItem(name)
+            entry.setData(Qt.UserRole, list(indices))
+            kind = _relation_kind(name)
+            if kind not in DIMENSIONS and kind != "Distance":
+                try:
+                    entry.setIcon(relation_icon(kind))     # each row with its relation's icon (fix66)
+                except Exception as _fw_err:
+                    _fw_log("relationspm.py:3516", _fw_err)
+            self.relations.addItem(entry)
+        if 0 <= current < self.relations.count() and [n for _, n in listed] == [n for _, n in previous]:
+            self.relations.setCurrentRow(current)
+
     def fill(self, sketch, items, dd=None):
-        ""
-
-
+        """Show the picked items, or with dd (a filter of DD_FILTERS) SolidWorks' Display/Delete
+        Relations; only what changed is rebuilt, so a highlighted relation stays highlighted
+        while the sketch is idle."""
         self.sketch = sketch
         if not dd:
             items = window_items(items)     # a box's corner points are not listed (tester 2026-10-30)
@@ -3836,27 +4060,27 @@ class Panel(QtWidgets.QWidget):
         if not dd:
             names = [e.name for e in items]
             if [self.entities.item(i).text() for i in range(self.entities.count())] != names:
-                self.entities.clear()
-                self.entities.addItems(names)
+                held = self.entities.blockSignals(True)
+                try:
+                    self.entities.clear()
+                    self.entities.addItems(names)
+                finally:
+                    self.entities.blockSignals(held)
             self._fit(self.entities, len(names), 2, 6)
 
         listed = listed_relations(sketch, items, dd)
         if listed != self._listed:
             current = self.relations.currentRow()
-            self.relations.clear()
-            for indices, name in listed:
-                entry = QtWidgets.QListWidgetItem(name)
-                entry.setData(Qt.UserRole, list(indices))
-                kind = _relation_kind(name)
-                if kind not in DIMENSIONS and kind != "Distance":
-                    try:
-                        entry.setIcon(relation_icon(kind))     # each row with its relation's icon (fix66)
-                    except Exception as _fw_err:
-                        _fw_log("relationspm.py:3516", _fw_err)
-                self.relations.addItem(entry)
-            if 0 <= current < self.relations.count() and [n for _, n in listed] == [n for _, n in self._listed]:
-                self.relations.setCurrentRow(current)
-            self._listed = listed
+            previous, self._listed = self._listed, listed
+            # fw-snap-01d (FreeCAD 26.3): clearing the list fired its row signal, and a fill reached again
+            # from there rebuilt the list again without end. The list is rebuilt with its signals held and
+            # the row change is told once at the end.
+            held = self.relations.blockSignals(True)
+            try:
+                self._rebuild_relations(listed, previous, current)
+            finally:
+                self.relations.blockSignals(held)
+            self._current_relation_changed()
         self._fit(self.relations, len(listed), 6 if dd else 4, 14 if dd else 8)
         if dd:
             self._show_relation_entities()
@@ -3867,19 +4091,21 @@ class Panel(QtWidgets.QWidget):
         try:
             unsolvable_set = set(sketch.ConflictingConstraints)
             bad_set = unsolvable_set | set(sketch.RedundantConstraints)
+            not_applied = malformed(sketch)
         except Exception:
-            unsolvable_set, bad_set = set(), set()
+            unsolvable_set, bad_set, not_applied = set(), set(), set()
         invalid = bad == "Invalid"
         for row in range(self.relations.count()):
             entry = self.relations.item(row)
             wrong = any(i + 1 in bad_set for i in entry.data(Qt.UserRole))
-
+            # FreeCAD names every relation of the clash; SolidWorks reds the one that broke it,
             # the newest, and the others show as conflicting (yellow)
             unsolvable = bool(unsolvable_set) and max(unsolvable_set) - 1 in entry.data(Qt.UserRole)
-
+            unsolvable = unsolvable or any(i + 1 in not_applied for i in entry.data(Qt.UserRole))
+            # Invalid Solution Found: SolidWorks yellows the newest relation, the one that broke it
             wrong = wrong or (invalid and len(sketch.Constraints) - 1 in entry.data(Qt.UserRole))
             off = suppressed(sketch, entry.data(Qt.UserRole))
-
+            # SolidWorks marks a relation that cannot be solved with a red row ("Not Solved")
             # and one that only over-defines with a yellow row
             entry.setBackground(QtGui.QBrush(UNSOLVABLE_RED) if unsolvable
                                 else QtGui.QBrush(conflict_yellow()) if wrong else QtGui.QBrush())
@@ -3897,11 +4123,20 @@ class Panel(QtWidgets.QWidget):
         if dd:
             self.add_group.setVisible(False)
             self.options_group.setVisible(False)
+            try:
+                from . import customizedlg
+                self.dd_show_pm.setChecked(bool(customizedlg.option("ShowPMWhenOverDefined", False)))
+            except Exception as _fw_err:
+                _fw_log("relationspm.py:show pm sync", _fw_err)
+            self.dd_options.setVisible(True)
             self._fill_parameters(sketch, items)
             self.spline_group.hide()
             return
 
         keys = relations_for(window_items(items))
+        if keys and hide_existing_on():
+            have = already_related(sketch, window_items(items))
+            keys = [k for k in keys if k not in have]
         if keys != self._keys:
             for b in self.buttons:
                 self.add_box.removeWidget(b)
@@ -3916,10 +4151,11 @@ class Panel(QtWidgets.QWidget):
             self._keys = keys
         self.add_group.setVisible(bool(keys))
 
-
+        # Add Relations (the command) is SolidWorks' three-group page: Selected Entities, Existing
         # Relations, Add Relations; Options and Parameters belong to the entity's Properties page
         adding = getattr(self.owner, "_add", None) is not None and not self.dd
         targets = [] if adding else [e for e in items if e.own and e.kind != "point"]
+        self.dd_options.setVisible(False)
         self.options_group.setVisible(bool(targets))
         if targets:
             on = [e.construction for e in targets]
@@ -3937,11 +4173,11 @@ class Panel(QtWidgets.QWidget):
         self._fill_spline(sketch, [] if adding else items)
 
     def _fill_spline(self, sketch, items):
-        ""
-
+        """One FreeWorks spline picked, no tool running: the Spline page's Options and Parameters
+        edit it here, as SolidWorks' Spline PropertyManager does."""
         geo = None
         style = False
-        at = None
+        at = None       # a picked spline point: the Spline point number shows that point (SolidWorks)
         try:
             from . import splinepm
             if len(items) == 1 and items[0].own and items[0].kind == "curve" and \
@@ -4010,7 +4246,7 @@ class Panel(QtWidgets.QWidget):
         self.owner.close_and_clear()
 
     def show_help(self):
-        ""
+        """The help page for this PropertyManager (FreeWorks' own words, as the other PMs' "?")."""
         title = self.title.text()
         try:
             from . import pmhelp
@@ -4040,8 +4276,8 @@ class Panel(QtWidgets.QWidget):
             self.column.insertWidget(at + 1 if dd else at, self.entities_group)
 
     def _plain_entities(self, plain):
-        ""
-
+        """Display/Delete Relations lists a relation's entities in a plain box of the full width;
+        several picked entities show in SolidWorks' blue selection box."""
         name = "SWRelationEntities" if plain else "SWSelectedEntities"
         if self.entities.objectName() != name:
             self.entities.setObjectName(name)
@@ -4309,8 +4545,8 @@ class _DocumentObserver:
 
 
 class _ViewEscape(QtCore.QObject):
-    ""
-
+    """Esc in the 3D view closes Display/Delete Relations, as Esc closes a PropertyManager in
+    SolidWorks (a sketch tool that runs has Esc for itself)."""
 
     def __init__(self, owner):
         super().__init__(owner)
@@ -4400,15 +4636,15 @@ class _HoverWatch(QtCore.QObject):
 
 
 # --------------------------------------------------------------------------- controller
-
+# SolidWorks' colours for an over-defined sketch (dataset study 03): clashing items yellow,
 # items that cannot be solved red
 CONFLICT_YELLOW = QtGui.QColor(214, 228, 12)
 OVERDEFINED_PARAM = "OverDefinedColor"   # View group, packed RGBA as FreeCAD's sketch colours
 
 
 def conflict_yellow():
-    ""
-
+    """The over-defined colour (Options > Colors "Sketch, Over Defined"), SolidWorks' yellow by
+    default; the same parameter colours the sketch."""
     try:
         grp = App.ParamGet("User parameter:BaseApp/Preferences/View")
         packed = grp.GetUnsigned(OVERDEFINED_PARAM, 0xD6E40CFF)
@@ -4416,7 +4652,7 @@ def conflict_yellow():
     except Exception:
         return QtGui.QColor(CONFLICT_YELLOW)
 UNSOLVABLE_RED = QtGui.QColor(235, 0, 8)
-DANGLING_BROWN = QtGui.QColor(150, 100, 30)
+DANGLING_BROWN = QtGui.QColor(150, 100, 30)     # SolidWorks' dangling colour (fix66)
 LEGEND_PARAM = "ConflictLegend"
 
 
@@ -4433,7 +4669,7 @@ def sketch_trouble(sketch):
 
 SHADING_PARAM = "ShadeSketchContours"
 SHADING_NAME = "SWSketchShading"
-SHADING_COLOUR = (0.43, 0.44, 0.59)
+SHADING_COLOUR = (0.43, 0.44, 0.59)   # SolidWorks' grey blue, half see-through (Ati's 2024 picture)
 
 
 def _stop(timer):
@@ -4469,8 +4705,8 @@ def _node_key(node):
 
 
 class SketchShading(QtCore.QObject):
-    ""
-
+    """SolidWorks' "Shaded sketch contours": every closed region of the sketch in edit is filled
+    grey blue under its lines (holes left open), never picked. Rebuilt when the geometry changes."""
 
     def __init__(self):
         super().__init__(None)
@@ -4672,7 +4908,7 @@ class SketchShading(QtCore.QObject):
         if self.node is not None and self.graph is not None:
             try:
                 if self.graph.findChild(self.node) >= 0:
-                    self.graph.removeChild(self.node)
+                    from . import scenedetach; scenedetach.detach_later(self.graph, self.node)
             except Exception as _fw_err:
                 _fw_log("relationspm.py:4291", _fw_err)
         self.node = self.graph = self.signature = None
@@ -4685,8 +4921,8 @@ class SketchShading(QtCore.QObject):
 
 
 class ConflictLegend(QtWidgets.QWidget):
-    ""
-
+    """SolidWorks' corner legend in the 3D view of an over-defined sketch: a red box "Item is
+    Unsolvable" and a yellow box "Item Conflicts"."""
     @property
     def LINES(self):
         return ((UNSOLVABLE_RED, "Item is Unsolvable"), (conflict_yellow(), "Item Conflicts"))
@@ -4902,7 +5138,7 @@ class RelationsPM(QtCore.QObject):
             return None, []
         try:
             if self.shell.tasks_wanted() or contextbar.tool_running(self.shell):
-                self._dd = self._add = None
+                self._dd = self._add = None     # a tool takes the pane over, as in SolidWorks
                 return None, []
         except Exception as _fw_err:
             _fw_log("relationspm.py:4532", _fw_err)
@@ -4914,13 +5150,13 @@ class RelationsPM(QtCore.QObject):
             self._dd = self._add = None
         if self._add is not None:
             if self._add == (sketch.Document.Name, sketch.Name):
-                return sketch, items
+                return sketch, items        # SolidWorks' Add Relations stays open with nothing picked
             self._add = None
         return (sketch, items) if items else (None, [])
 
     def add_relations(self):
-        ""
-
+        """SolidWorks' Add Relations (Tools > Relations > Add...): the page with the Selected Entities
+        box, open with nothing picked; picks fill it and the relations that fit them show."""
         sketch = contextbar.sketch_in_edit()
         if sketch is None:
             return False
@@ -4935,10 +5171,10 @@ class RelationsPM(QtCore.QObject):
         return self._dd_filter if self._dd is not None else None
 
     def display_delete(self, dd=None):
-        ""
-
-
-
+        """SolidWorks' Display/Delete Relations: the sketch's relations to review or delete; all
+        of them, or those of the picked entities when something is picked. dd (one of DD_FILTERS)
+        opens it on that filter: DD_BAD for the status bar's "Over Defined", as SolidWorks' "click
+        here to resolve"."""
         sketch = contextbar.sketch_in_edit()
         if sketch is None:
             return False
@@ -4957,6 +5193,18 @@ class RelationsPM(QtCore.QObject):
             self.update()
 
     def update(self):
+        """The page for what is picked now. One at a time: an update asked for while one runs (from a
+        signal or an event loop inside it, fw-snap-01d) comes after it, never inside it."""
+        if getattr(self, "_updating", False):
+            self.soon()
+            return
+        self._updating = True
+        try:
+            self._update()
+        finally:
+            self._updating = False
+
+    def _update(self):
         pane = self._left_pane()
         if pane is None:
             return
@@ -4970,7 +5218,7 @@ class RelationsPM(QtCore.QObject):
             try:
                 from . import blocks
                 if blocks.show_block_pm(sketch, items):
-                    return
+                    return              # SolidWorks: a picked block shows the Block PropertyManager
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: Block PropertyManager: %s\n" % error)
         if sketch is None:
@@ -5044,7 +5292,7 @@ class RelationsPM(QtCore.QObject):
         return True
 
     def repair_all(self):
-        ""
+        """Display/Delete Relations' Repair All Dangling (SolidWorks 2025), one Undo step."""
         sketch, items = self.wanted()
         if sketch is None:
             return
@@ -5074,9 +5322,9 @@ class RelationsPM(QtCore.QObject):
             App.Console.PrintWarning("FreeCAD: relation highlight: %s\n" % error)
 
     def preselected(self, doc, obj, sub):
-        ""
-
-
+        """SolidWorks: the pointer on a relation's glyph turns the relation's entities magenta and
+        names them in a tooltip, e.g. Tangent(Line2, Arc1). FreeCAD preselects the glyph as
+        ConstraintN; the overlay changes after FreeCAD's own mouse handling, never inside it."""
         self._hover_want = (doc, obj, sub) if sub else None
         if not self._hover_pending:
             self._hover_pending = True
@@ -5086,7 +5334,7 @@ class RelationsPM(QtCore.QObject):
         want = self._hover_want
         sketch = contextbar.sketch_in_edit() if getattr(self.shell, "enabled", False) else None
         if not want or sketch is None or contextbar.tool_running(self.shell):
-            return None
+            return None     # SolidWorks does this with the Select tool only
         doc, obj, sub = want
         last = sub.split(".")[-1]
         if doc != sketch.Document.Name or not last.startswith("Constraint") \
@@ -5252,8 +5500,8 @@ ADD_COMMAND = "SWStyle_AddRelations"
 
 
 class AddRelationsCommand:
-    ""
-
+    """Tools > Relations > Add... and the Sketch tab's Add Relation: SolidWorks' Add Relations page
+    (it ran FreeCAD's Coincident before)."""
 
     def GetResources(self):
         return {"Pixmap": "Constraint_Coincident", "MenuText": "Add Relation",
@@ -5278,8 +5526,8 @@ REPAIR_COMMAND = "SWStyle_RepairDanglingRelations"
 
 
 class RepairDanglingCommand:
-    ""
-
+    """SolidWorks 2025 Repairing Dangling Relations: one click re-attaches the sketch's dangling
+    references to the model edges now where they were."""
     def GetResources(self):
         return {"MenuText": "Repair Dangling Relations", "Pixmap": "Sketcher_ValidateSketch",
                 "ToolTip": "Re-attaches the sketch's dangling relations to the model edges now in their place",
@@ -5356,9 +5604,9 @@ def _edited_picks():
 
 
 class AutoRepairCommand:
-    ""
-
-
+    """SolidWorks 2025: right-click a dangling relation (or its dangling entity), Auto Repair Sketch
+    Relation or Dimension on the context toolbar: that one reference is re-attached to the model
+    edge now in its place."""
     def GetResources(self):
         return {"MenuText": "Auto Repair Sketch Relation or Dimension", "Pixmap": "Sketcher_ValidateSketch",
                 "ToolTip": "Re-attaches the picked dangling relation to the model edge now in its place",

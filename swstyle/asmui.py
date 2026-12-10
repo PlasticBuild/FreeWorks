@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks assemblies in the FreeWorks interface.
 
-
-
-
-
-
-
-
-
+- Commands: Insert Components, Mate, Fix, Float, and New Assembly (New > Assembly).
+- The CommandManager shows SolidWorks' assembly tabs (Assembly, Sketch, Evaluate, Add-Ins)
+  while an assembly document is active, and the part tabs again for a part.
+- The FeatureManager tree lays an assembly out the SolidWorks way: the assembly, History,
+  Sensors, Annotations, Front/Top/Right Plane, Origin, the components ("(f) Plate<1>",
+  "(-) Pin<1>"), then the Mates folder with "Concentric1 (Plate<1>,Pin<1>)".
+- The status bar says "Under Defined" or "Fully Defined" and "Editing Assembly".
+"""
 
 _FW_SEEN = set()
 
@@ -42,6 +42,7 @@ from PySide import QtCore, QtGui, QtWidgets
 from . import asmcore as ac
 from . import paths
 from .widgets import alive
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 Qt = QtCore.Qt
 SOON = 150
@@ -241,13 +242,13 @@ def activate(asm):
         if hasattr(asm.ViewObject, "EnableMovement"):
             asm.ViewObject.EnableMovement = asmoptions.move_by_dragging()
         if hasattr(asm.ViewObject, "MoveOnlyPreselected"):
-
+            # a pick shows no FreeCAD drag arrows (SolidWorks shows none) and a drag moves the part
             # under the pointer: FreeCAD otherwise walks every mate for every picked part on each
             # pick (picking 200 parts took 200 s)
             asm.ViewObject.MoveOnlyPreselected = True
         try:
             from . import asmseltriad
-            asmseltriad.ensure()
+            asmseltriad.ensure()        # SolidWorks 2026: the orange triad on a component picked on its own
         except Exception as _fw_err:
             _fw_log("asmui.py:seltriad", _fw_err)
     except Exception as error:
@@ -257,9 +258,9 @@ def activate(asm):
 
 
 def activate_opened(doc):
-    ""
-
-
+    """An assembly file opened: SolidWorks drags its components at once, with no click to make
+    the assembly active first. Not for a file opened only as another assembly's subassembly, nor
+    in Large Design Review / Quick View (nothing there moves)."""
     gdoc = Gui.ActiveDocument
     if not doc.FileName or gdoc is None or gdoc.Document is not doc or gdoc.getInEdit() is not None \
             or Gui.Control.activeDialog():
@@ -303,7 +304,7 @@ COMMANDS = (("SWStyle_InsertComponents", InsertComponentsCommand), ("SWStyle_Mat
 
 
 def _app_filter(name, types, flt, on=True):
-    ""
+    """FreeWorks' one application event filter (events.py) when it is there, else Qt's own."""
     try:
         from . import events
         if on:
@@ -319,11 +320,17 @@ def _app_filter(name, types, flt, on=True):
 
 # ============================================================================= CommandManager
 ASSEMBLY_BUTTONS = (
-
+    # key, label, natives, SolidWorks icon family, tip, caption
     ("EditComponent", "Edit Component", ("SWStyle_EditComponent",), "ASSEMBLIES_EDIT_COMPONENT",
      "Edits the selected part in the context of the assembly; click again to go back.", "Edit\nComponent"),
     ("NoExternalReferences", "No External References", ("SWStyle_NoExternalReferences",), None,
      "When on, editing a part in the assembly makes no external references.", None),
+    ("AsmTransparencyOpaque", "Opaque Assembly", ("SWStyle_AsmTransparencyOpaque",), None,
+     "While a part is edited in the assembly, the other components show solid.", None),
+    ("AsmTransparencyMaintain", "Maintain Assembly Transparency", ("SWStyle_AsmTransparencyMaintain",), None,
+     "While a part is edited in the assembly, the other components keep their own look.", None),
+    ("AsmTransparencyForce", "Force Assembly Transparency", ("SWStyle_AsmTransparencyForce",), None,
+     "While a part is edited in the assembly, the other components show see-through.", None),
     ("InsertComponents", "Insert Components", ("SWStyle_InsertComponents",), "ASSEMBLIES_INSERT_COMPONENTS",
      "Brings a part or subassembly into the assembly.", "Insert\nComponents"),
     ("NewPartInAssembly", "New Part", ("SWStyle_NewPartInAssembly",), "ASSEMBLIES_NEW_PART",
@@ -389,7 +396,7 @@ ASSEMBLY = (
                                                  "CurveComponentPattern", "ChainComponentPattern", "MirrorComponents")),
     ("large", "SmartFasteners", None),
     ("large", "MoveComponent", ("MoveComponent", "RotateComponent", "FixComponent", "FloatComponent")),
-    ("sep",),
+    ("sep",),           # Ati's groups (his SolidWorks tab): Show Hidden | Reference Geometry | ...
     ("large", "ShowHiddenComponents", None),
     ("sep",),
     ("large", "AssemblyFeatures", ("AsmHoleSeries", "AsmHoleWizard", "AsmSimpleHole", "AsmExtrudedCut", "AsmRevolvedCut", "AsmSweptCut", "AsmFillet", "AsmChamfer", "AsmWeldBead", "AsmBeltChain")),
@@ -399,7 +406,7 @@ ASSEMBLY = (
     ("sep",),
     ("large", "BillOfMaterials", None),
     ("sep",),
-    ("large", "ExplodedView", ("ExplodedView", "ExplodeLineSketch", "ExplodeCollapse")),
+    ("large", "ExplodedView", ("ExplodedView", "ExplodeLineSketch", "ExplodeCollapse")),     # SolidWorks' flyout: Exploded View, Explode Line Sketch
     ("sep",),
     ("large", "Instant3D", None),
     ("sep",),
@@ -410,6 +417,22 @@ ASSEMBLY = (
                                                  "LargeNoEdges", "LargeNoPreview", "LargeNoVerify", "LargeOptimize", "LargeSuspend")),
 )
 TAB = "Assembly"
+TRANSPARENCY_KEYS = ("AsmTransparencyOpaque", "AsmTransparencyMaintain", "AsmTransparencyForce")
+
+
+def assembly_group():
+    """The Assembly tab. With the Assembly Transparency flyout on (off by default), SolidWorks'
+    Opaque / Maintain / Force Assembly Transparency join the Edit Component flyout."""
+    try:
+        from . import asmtools
+        if not asmtools.transparency_flyout_on():
+            return ASSEMBLY
+    except Exception:
+        return ASSEMBLY
+    return tuple(("large", "EditComponent", g[2] + TRANSPARENCY_KEYS) if g[:2] == ("large", "EditComponent")
+                 else g for g in ASSEMBLY)
+
+
 _part_tabs = None
 _showing = "part"
 
@@ -422,7 +445,7 @@ def extend_catalog():
             catalog.BY_KEY[key] = catalog.c(key, label, natives, family, tip, caption=caption)
             continue
         # A key the catalog already has (say "Mate" on FreeCAD's joint tool) must still open
-
+        # our SolidWorks tool first: FreeCAD's joint panel fades the parts and looks nothing alike.
         ours = tuple(n for n in natives if n.startswith("SWStyle_"))
         if ours:
             cmd.icon = cmd.icon or family
@@ -452,7 +475,7 @@ def extend_catalog():
         if key not in catalog.BY_KEY:
             catalog.BY_KEY[key] = catalog.c(key, label, (native,), None, tip)
     # The part tabs' big Assembly button switched to FreeCAD's own Assembly workbench, whose
-
+    # joint panel fades the parts. SolidWorks' button makes an assembly (Make Assembly from Part).
     wb = catalog.BY_KEY.get("WB_Assembly")
     if wb is not None:
         wb.natives = ("SWStyle_NewAssembly",)
@@ -462,11 +485,11 @@ def extend_catalog():
 
 
 def assembly_tabs(part_tabs):
-    ""
+    """SolidWorks' assembly CommandManager: Assembly, Sketch, Evaluate, Add-Ins."""
     by_title = dict(part_tabs)
-    tabs = [(TAB, ASSEMBLY)]
+    tabs = [(TAB, assembly_group())]
     from . import asmevaluate
-    by_title["Evaluate"] = asmevaluate.EVALUATE
+    by_title["Evaluate"] = asmevaluate.EVALUATE     # SolidWorks' assembly Evaluate tab
     for title in ("Sketch", "Evaluate", "Add-Ins"):
         if title in by_title:
             tabs.append((title, by_title[title]))
@@ -525,8 +548,8 @@ def update_tabs(force=False):
         _fw_log("asmui.py:toolbars-kind", _fw_err)
     if want == "assembly":
         catalog.TABS = assembly_tabs(_part_tabs)
-    elif want == "edit":
-        catalog.TABS = ((TAB, ASSEMBLY),) + tuple(t for t in _part_tabs if t[0] != TAB)
+    elif want == "edit":       # SolidWorks' Edit Component: the part's tabs, the Assembly tab kept first
+        catalog.TABS = ((TAB, assembly_group()),) + tuple(t for t in _part_tabs if t[0] != TAB)
     elif want == "drawing":    # a drawing: Drawing, Sketch, Evaluate, Add-Ins (the interface's catalog)
         catalog.TABS = catalog.drawing_tabs(_part_tabs)
     try:
@@ -568,14 +591,14 @@ def plain(text):
 
 
 def tree_names():
-    ""
+    """Tree Display: (show configuration names, show display state names); SolidWorks shows both."""
     p = paths.params()
     return p.GetBool("TreeConfigNames", True), p.GetBool("TreeDisplayStateNames", True)
 
 
 def component_suffix(comp, show=None):
-    ""
-
+    """ (Default) <<Default>_Display State 1>: the component's configuration and display state, as
+    SolidWorks 2024 and later write them after its name (each in its own bracket, as a part's top row)."""
     cfg_on, state_on = show or tree_names()
     if not cfg_on and not state_on:
         return ""
@@ -584,7 +607,7 @@ def component_suffix(comp, show=None):
         cfg = asmmenu.config_names(comp)[1] or "Default"
     except Exception:
         cfg = "Default"
-
+    # SolidWorks 2024/2026: "BasePlate<1> (Default) <<Default>_Display State 1>"
     return (" (%s)" % cfg if cfg_on else "") + (" <<%s>_Display State 1>" % cfg if state_on else "")
 
 
@@ -611,7 +634,7 @@ def top_text(asm, show=None):
         except Exception as _fw_err:
             _fw_log("asmui.py:510", _fw_err)
         out += " <%s>" % (state or "Display State-1")
-    return out
+    return out      # SolidWorks 2024/2026: "Assem2 (Default) <Display State-1>", as a part's top row
 
 
 def wanted_texts(asm):
@@ -638,13 +661,13 @@ def wanted_texts(asm):
             elif o.TypeId in ("App::Link", "Assembly::AssemblyLink"):
                 out[o.Label] = _sub_prefix(comp, o) + ac.source_label(o)
             elif o.TypeId == "App::Origin":
-
+                # FreeCAD's copy of the subassembly's origin ("Top Plane001"): SolidWorks' names
                 out[o.Label] = "Origin"
                 for f in getattr(o, "OriginFeatures", None) or []:
                     name = ORIGIN_ROLE_NAMES.get(getattr(f, "Role", ""))
                     if name and f.Label != name:
                         out[f.Label] = name
-    try:
+    try:            # SolidWorks' external reference marks on the parts' features (Sketch1->)
         from . import asmextref
         docs = {}
         for comp in ac.components(asm):
@@ -659,7 +682,7 @@ def wanted_texts(asm):
     return out
 
 
-EDIT_BLUE = "#0a64d8"
+EDIT_BLUE = "#0a64d8"      # SolidWorks' blue for the component being edited in context
 ORIGIN_ROLE_NAMES = {"XZ_Plane": "Front Plane", "XY_Plane": "Top Plane", "YZ_Plane": "Right Plane",
                      "X_Axis": "X-axis", "Y_Axis": "Y-axis", "Z_Axis": "Z-axis", "Origin": "Origin"}
 
@@ -690,18 +713,18 @@ _applying = False
 
 
 SHOWN = {}       # row text -> the text drawn (configuration and display state added), for _NameDelegate
-PLAIN_INK = set()
+PLAIN_INK = set()   # rows drawn in the normal text colour though hidden: SolidWorks greys only what
                     # is suppressed (a hidden component shows by its icon; Origin is never grey)
 GREY_INK = set()    # suppressed components: grey whatever FreeCAD's own status colour says
 
 
-from . import treerowlook as _treerowlook
+from . import treerowlook as _treerowlook     # tree-1119: SolidWorks' picked row look under the names
 
 
 class _NameDelegate(_treerowlook.RowDelegate):
-    ""
-
-
+    """Draws SolidWorks' "(Default) <<Default>_Display State 1>" after a component's name and the
+    document's name, configuration and display state on the assembly's top row. Only the drawn
+    text changes: the rows' own text (which the menus and checks read) stays the name."""
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
@@ -798,10 +821,10 @@ def apply_tree():
                 elif not blue and is_blue:
                     model.setData(index, None, Qt.ForegroundRole)
                 if blue and index.data(Qt.BackgroundRole) is not None:
-
+                    # SolidWorks marks the edited part by its blue name only: not FreeCAD's edit background
                     model.setData(index, None, Qt.BackgroundRole)
             if target is not None and target in want.values() and " (" in target:
-
+                # a mate row: red while it over defines the assembly, as SolidWorks marks it
                 # a missing face: yellow warning, or red with Messages > Treat missing mate references as errors
                 colour = "#e03030" if target in errors else (missing_colour if target in missing else None)
                 has = index.data(Qt.ForegroundRole)
@@ -825,7 +848,7 @@ class _Status:
             self.label = QtWidgets.QLabel()
             self.label.setObjectName("FW_AssemblyStatus")
             bar.addPermanentWidget(self.label)
-
+            # SolidWorks' order: Under Defined, Editing Assembly, then the unit system and rebuild icon
             for w in list(bar.findChildren(QtWidgets.QWidget)):
                 if type(w).__name__ in ("UnitsButton", "RebuildIndicator") and w.parent() is not None:
                     shown = w.isVisibleTo(bar)
@@ -833,7 +856,7 @@ class _Status:
                     bar.addPermanentWidget(w)
                     w.setVisible(shown)
             try:
-
+                # simplifiedui keeps the right end in SolidWorks 2026's order: the assembly's
                 # "Under Defined  Editing Assembly" goes right after 'Editing Part', before the units
                 from . import simplifiedui
                 order = tuple(simplifiedui.ORDER)
@@ -851,7 +874,7 @@ class _Status:
         self.label.setStyleSheet("color: #e03030;" if state == "Over Defined" else "")
         self._follow()
         if self.timer is None or not alive(self.timer):
-
+            # SolidWorks shows one state: the sketch's while a sketch is open (the status bar's own
             # label then reads "Under Defined  Editing Sketch1"), the assembly's otherwise
             self.timer = QtCore.QTimer(self.label)
             self.timer.setInterval(400)
@@ -916,9 +939,9 @@ _TREE_HELD = []
 
 
 def _tree_hold(on):
-    ""
-
-
+    """While a component is dragged FreeCAD changes its placement at every pointer move, and the
+    FeatureManager tree drew all its rows again each time (a fifth of each drag step with 65
+    components). SolidWorks' tree does not change during a drag: its rows are drawn once at the end."""
     try:
         if on:
             if _TREE_HELD:
@@ -952,11 +975,11 @@ def _tree_watch():
 
 
 class _DragStart(QtCore.QObject):
-    ""
-
-
-
-
+    """SolidWorks drags the component under the pointer where the button went down. FreeCAD's
+    active assembly picks it at the first pointer move after the press, from what is under the
+    pointer by then: a quick drag off a thin component (a pin's round side) grabbed the plate
+    behind it, or nothing. The first move with the button down is preceded by a move at the
+    press point, so FreeCAD starts the drag on the component that was pressed."""
 
     def __init__(self):
         super().__init__()
@@ -970,7 +993,7 @@ class _DragStart(QtCore.QObject):
         if t == QtCore.QEvent.KeyPress and _smart.get("first") is not None:
             try:
                 if event.key() == Qt.Key_Tab:
-
+                    # SolidWorks: Tab during an Alt-drag SmartMate flips the mate's alignment
                     _smart["flip"] = not _smart.get("flip", False)
                     Gui.getMainWindow().statusBar().showMessage(
                         "SmartMates: %s" % ("Aligned" if _smart["flip"] else "Anti-Aligned"), 3000)
@@ -998,11 +1021,11 @@ class _DragStart(QtCore.QObject):
                 smart_see_through(None, False)      # a drag whose release was never seen
                 if event.button() == Qt.LeftButton and _dragging_assembly() and event.modifiers() & Qt.AltModifier:
                     asm = ac.assembly_of(App.ActiveDocument)
-                    if asm is not None:
+                    if asm is not None:     # SolidWorks' Alt-drag SmartMates: the entity pressed
                         _smart["first"] = smart_ref_at(asm, obj, event.position())
                         if _smart["first"] is not None:
                             _smart["start"] = App.Placement(_smart["first"][0].Placement)
-                            smart_see_through(_smart["first"][0], True)
+                            smart_see_through(_smart["first"][0], True)     # SolidWorks: transparent while dragged
                 if event.button() == Qt.LeftButton and _dragging_assembly():
                     self.press = (QtCore.QPointF(event.position()), QtCore.QPointF(event.globalPosition()),
                                   event.modifiers())
@@ -1114,8 +1137,8 @@ _CURSOR = {"kind": None, "at": 0.0}
 
 
 def _smart_cursor(kind):
-    ""
-
+    """SolidWorks' SmartMates pointer: the mate's icon by the arrow while over an entity it
+    would mate to; None puts the pointer back."""
     app = QtWidgets.QApplication
     if kind == _CURSOR["kind"]:
         return
@@ -1167,15 +1190,15 @@ def _smart_hover(widget, pos):
 
 
 def smart_see_through(comp, on):
-    ""
-
+    """SolidWorks' SmartMates: the component dragged with Alt shows transparent until the drop.
+    Its own look comes back after (an override material, as Change Transparency; never the part's)."""
     was = _smart.pop("see", None)
     if was is not None:
         c, override, material = was
         try:
             vo = c.ViewObject
             if material is not None:
-                vo.ShapeMaterial = material
+                linkmat.put(vo, material)
             vo.OverrideMaterial = override
         except Exception as _fw_err:      # deleted meanwhile
             _fw_log("asmui.py:smart see-through", _fw_err)
@@ -1186,14 +1209,14 @@ def smart_see_through(comp, on):
         return
     try:
         override = bool(vo.OverrideMaterial)
-        material = vo.ShapeMaterial
-        m = vo.ShapeMaterial
+        material = linkmat.get(vo)
+        m = linkmat.get(vo)
         if not override:
             source = getattr(getattr(comp, "LinkedObject", None), "ViewObject", None)
             m.DiffuseColor = tuple((getattr(source, "ShapeColor", None) or (0.8, 0.8, 0.8))[:3])
         m.Transparency = max(float(m.Transparency), 0.6)
         _smart["see"] = (comp, override, material)
-        vo.ShapeMaterial = m
+        linkmat.put(vo, m)
         vo.OverrideMaterial = True
     except Exception as _fw_err:
         _fw_log("asmui.py:smart see-through", _fw_err)
@@ -1234,8 +1257,8 @@ def smart_drop(first, widget, pos, refs=None, flip=False):
 
 
 class _SmartPopup:
-    ""
-
+    """What the mate pop-up toolbar drives after an Alt-drag SmartMate (SolidWorks shows it
+    there too): another mate type that fits, Flip Mate Alignment, Undo, Add/Finish Mate."""
 
     def __init__(self, asm, joint, first, target, start):
         self.asm, self.joint, self.first, self.target, self.start = asm, joint, first, target, start
@@ -1283,7 +1306,7 @@ class _SmartPopup:
                            for c in ac.components(self.asm) if c.Name in turns)
             ac.change_mate(self.asm, self.joint, kind, value)
             if kind == "Distance" and value and turned():
-
+                # FreeCAD's solver may turn the component over to reach the distance: SolidWorks
                 # keeps its orientation and goes to the other side, so try the other sign
                 UtilsAssembly.restoreAssemblyPartsPlacements(self.asm, before)
                 ac.change_mate(self.asm, self.joint, kind, -value)
@@ -1414,8 +1437,8 @@ def _pressed(asm, widget, event):
 
 
 def _symmetric_now():
-    ""
-
+    """pkg304: Symmetric mates follow a drag as in SolidWorks. A Symmetric mate is FreeCAD's Distance from
+    the plane, set from the first entity's side: set it to where the drag has the first entity now."""
     try:
         asm = ac.assembly_of(App.ActiveDocument)
         if asm is not None and any(getattr(j, ac.MATE_PROP, "") == "Symmetric" for j in ac.mates(asm)):
@@ -1427,8 +1450,8 @@ def _symmetric_now():
 
 
 def _patterns_now():
-    ""
-
+    """pkg305: component pattern instances follow their seed while it is dragged, as in SolidWorks, and a
+    dragged instance stays in its pattern (SW instances are placed by the pattern, not free)."""
     try:
         from . import asmcpattern
         asm = ac.assembly_of(App.ActiveDocument)
@@ -1549,8 +1572,8 @@ _observer = None
 
 # ============================================================================= tree layout
 def assembly_layout(model, doc):
-    ""
-
+    """fmtree: an assembly document's rows the SolidWorks way. Returns True when it laid them
+    out, False to leave the part layout to fmtree."""
     from . import fmtree
     asm = ac.assembly_of(doc)
     if asm is None:
@@ -1564,14 +1587,14 @@ def assembly_layout(model, doc):
     asm_index = next((i for i in kids if fmtree._object(doc, i.data(Qt.DisplayRole)) is asm), None)
     if asm_index is None:
         return False
-
+    # the assembly's row stands for the document, as SolidWorks' top row
     part = model.part = model.root.add(fmtree.Node(src=QtCore.QPersistentModelIndex(asm_index), obj=asm))
     model.by_id.setdefault(asm_index.internalId(), []).append(part)
     for name, _draw, tip in fmtree.VIRTUAL:
         part.add(fmtree.Node(text=name, icon=model.icons[name], tip=tip))
     rows = [(i, fmtree._object(doc, plain(i.data(Qt.DisplayRole)))) for i in model._children(asm_index)]
     rows += _stray_components(asm, kids, rows, doc)
-
+    # SolidWorks' Tables folder (after Annotations) holds the assembly's Bill of Materials
     from . import asmbom
     tables = [(i, o) for i, o in rows if asmbom.is_bom(o)]
     if tables:
@@ -1609,7 +1632,7 @@ def assembly_layout(model, doc):
             mates_rows.append(i)
             continue
         if asmfeature.is_feature(o) or asmcpattern.is_pattern(o):
-            feature_rows.append(i)
+            feature_rows.append(i)      # SolidWorks lists assembly features and patterns after the Mates folder
             continue
         if o is not None and ac.is_subassembly(o):
             lay_out_subassembly(model, part, i, doc, o)
@@ -1657,8 +1680,8 @@ def _has_rows(comp):
 
 
 def _component_mates(model, part, doc, asm, mates_rows):
-    ""
-
+    """SolidWorks' "Mates in <assembly>" folder at the top of each component's rows: the mates
+    that hold that component (the same rows as under the Mates folder: picking one picks the mate)."""
     from . import fmtree
     by_name, todo = {}, list(mates_rows)
     while todo:
@@ -1751,9 +1774,9 @@ SUB_ORIGIN_NAMES = {"XZ_Plane": "Front Plane", "XY_Plane": "Top Plane", "YZ_Plan
 
 
 def lay_out_subassembly(model, parent, index, doc, comp):
-    ""
-
-
+    """A subassembly's rows as SolidWorks shows them: Front, Top and Right Plane, Origin, its
+    components, then its Mates folder last. A rigid subassembly shows its own mates (read only)
+    in that folder too; a flexible one's are the mates solved here."""
     from . import fmtree
     node = model._mirror(parent, index, doc, deep=False)
     rows = [(i, fmtree._object(doc, plain(i.data(Qt.DisplayRole)))) for i in model._children(index)]
@@ -1762,7 +1785,7 @@ def lay_out_subassembly(model, parent, index, doc, comp):
         roles = {f.Name: getattr(f, "Role", "") for f in getattr(origin[1], "OriginFeatures", None) or []}
         okids = [(i, fmtree._object(doc, i.data(Qt.DisplayRole))) for i in model._children(origin[0])]
         planes = {roles.get(o.Name): i for i, o in okids if o is not None and roles.get(o.Name) in fmtree.PLANES}
-        for role in fmtree.PLANES:
+        for role in fmtree.PLANES:          # SolidWorks' names, not FreeCAD's copies ("Top Plane001")
             if role in planes:
                 model._mirror(node, planes[role], doc, deep=False).text = SUB_ORIGIN_NAMES[role]
         model._mirror(node, origin[0], doc, deep=False).text = "Origin"
@@ -1787,7 +1810,7 @@ def lay_out_subassembly(model, parent, index, doc, comp):
 
 
 def _rigid_mates(node, comp):
-    ""
+    """The Mates folder of a rigid subassembly: its own mates, as SolidWorks lists them."""
     from . import fmtree
     try:
         sub = comp.LinkedObject
@@ -1817,8 +1840,8 @@ _FLEX_ICONS = {}
 
 
 def flexible_icon(base):
-    ""
-
+    """A flexible subassembly's tree icon: the subassembly icon with SolidWorks' flexible mark (a
+    small bent double arrow at the lower right) drawn over it."""
     if not isinstance(base, QtGui.QIcon) or base.isNull():
         return base
     key = base.cacheKey()
@@ -1865,8 +1888,8 @@ def _hidden_component(obj):
 
 
 def hollow_icon(base):
-    ""
-
+    """SolidWorks' tree icon for a hidden component: the same picture drawn hollow (its outline and
+    strokes only, the fill left white)."""
     if not isinstance(base, QtGui.QIcon) or base.isNull():
         return base
     try:
@@ -1947,11 +1970,11 @@ def _patch_fmtree():
             if flexible:
                 own = flexible_icon(own or data0(self, index, role))
             if own is not None and _hidden_component(obj):
-                return hollow_icon(own)
+                return hollow_icon(own)     # SolidWorks: a hidden component's icon is drawn hollow
             if own is not None:
                 return own
         if role == Qt.EditRole and index.isValid():
-
+            # SolidWorks' rename box holds the name only: no "(f) ", "(-) " or "(+) " in front (asmpkg355)
             text = data0(self, index, role)
             return plain(text) if isinstance(text, str) else text
         return data0(self, index, role)
@@ -1964,8 +1987,8 @@ def _patch_fmtree():
 
 
 def row_icon(obj):
-    ""
-
+    """SolidWorks' FeatureManager picture for an assembly row: the Mates folder, a mate (by its
+    type), a part component, a subassembly. None for any other row (FreeCAD's own picture)."""
     try:
         from . import icons
         if ac.assembly_of(obj.Document) is None:
@@ -2025,7 +2048,7 @@ def _patch_newdoc():
             from . import asmpm
             if paths.params().GetBool(asmpm.START_PARAM, True):
                 QtCore.QTimer.singleShot(300, lambda: start_insert(begin=True))
-        try:
+        try:            # SolidWorks 2025: Default Templates > Up axis for new parts and assemblies
             if hasattr(newdoc, "apply_up_axis"):
                 newdoc.apply_up_axis(doc)
         except Exception as error:
@@ -2053,18 +2076,38 @@ def _patch_joint_edit():
         return edit_mate(joint)
 
     cls.doubleClicked = doubleClicked
+    # FreeCAD 26.3: the joint's own right-click "Edit Joint" (and its double-click) go through editJoint,
+    # which opens FreeCAD's joint panel on a mate; a mate is edited in the Mate PropertyManager, and its
+    # menu already has Edit Feature (asmmenu), so FreeCAD's entry is left off for mates
+    edit = getattr(cls, "editJoint", None)
+    if edit is not None:
+        def editJoint(self, vobj):
+            joint = vobj.Object
+            if not getattr(joint, ac.MATE_PROP, ""):
+                return edit(self, vobj)
+            return edit_mate(joint)
+
+        cls.editJoint = editJoint
+    menu_setup = cls.__dict__.get("setupContextMenu")
+    if menu_setup is not None:
+        def setupContextMenu(self, vobj, menu):
+            if getattr(getattr(vobj, "Object", None), ac.MATE_PROP, ""):
+                return False
+            return menu_setup(self, vobj, menu)
+
+        cls.setupContextMenu = setupContextMenu
     cls._fw_mate = True
 
 
-
+# FreeCAD joint index -> the SolidWorks standard mate it stands for (CommandCreateJoint order).
 JOINT_MATES = {0: "Lock", 2: "Concentric", 3: "Concentric", 5: "Coincident", 6: "Parallel",
                7: "Perpendicular", 8: "Angle"}
 
 
 def _patch_joint_create():
-    ""
-
-
+    """FreeCAD's own joint buttons (a toolbar, a shortcut, a stale catalog key) open the Mate
+    PropertyManager for the standard mates, and FreeCAD's panel never fades the parts: its
+    isolate mode makes everything but the picks see-through, which SolidWorks never does."""
     import CommandCreateJoint
     import JointObject
     if getattr(CommandCreateJoint, "_fw_mate", False):
@@ -2225,7 +2268,7 @@ def register():
         App.Console.PrintLog("FreeCAD: assembly change count: %s\n" % error)
     try:
         from . import asmloadprogress
-        asmloadprogress.install()
+        asmloadprogress.install()      # large assembly open: stages and time, as SolidWorks
         from . import asmautorepair
         asmautorepair.install()        # Auto Repair on a component pattern whose pick is gone
     except Exception as error:
@@ -2237,7 +2280,7 @@ def register():
         App.Console.PrintLog("FreeCAD: in-context picks: %s\n" % error)
     try:
         from . import asmmateglyph
-        asmmateglyph.install()
+        asmmateglyph.install()         # a mate picked shows its glyph by each entity it holds (SolidWorks)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: mate glyphs: %s\n" % error)
     _patch_mates_in_menu()      # asmpkg363: "Mates in <assembly>" rows have the Mates folder's menu
@@ -2261,7 +2304,7 @@ def _patch_menus():
     asmmenu.install()
     from . import asmquickmates
     asmquickmates.install()      # Quick Mates on two picks (after asmmenu's component toolbar)
-    asmmenubar.install()
+    asmmenubar.install()        # SolidWorks' File/Edit/View/Insert/Tools in an assembly
     from . import asmrollback
     asmrollback.install()       # the rollback bar in an assembly
     from . import asmexplines
@@ -2283,7 +2326,7 @@ def _patch_menus():
         from . import asmctrlcopy
         asmctrlcopy.install()   # Ctrl+drag copies a component; tree drag into the view adds one
         from . import asmappearance
-        asmappearance.install()
+        asmappearance.install() # Edit Appearance on a component: SolidWorks' drop-down, Component level
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: lightweight: %s\n" % error)
     try:
@@ -2313,3 +2356,26 @@ def _patch_later():
         _patch_joint_create()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: mate commands: %s\n" % error)
+
+
+try:        # SolidWorks: the assembly's Sensors and Annotations folders hold its sensors and annotations (asmtreefolders)
+    import sys as _fw_sys
+    from . import asmtreefolders as _fw_asmtreefolders
+    _fw_asmtreefolders.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("asmui.py:asmtreefolders install", _fw_err)
+
+
+try:        # SolidWorks 2022+: Tree Display > Component Name and Description... (asmnamedesc, off by default)
+    import sys as _fw_sys
+    from . import asmnamedesc as _fw_asmnamedesc
+    _fw_asmnamedesc.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("asmui.py:asmnamedesc install", _fw_err)
+
+
+try:        # SolidWorks: drag a picked entity from a part's window into the assembly's: SmartMates (asmpartdrag, off by default)
+    from . import asmpartdrag as _fw_asmpartdrag
+    _fw_asmpartdrag.install()
+except Exception as _fw_err:
+    _fw_log("asmui.py:asmpartdrag install", _fw_err)

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Hem on the SheetMetal add-on's hem (SheetMetalHem.SMHem).
 
-
-
-
-
-
+Pick edges of the sheet metal part. The Hem PropertyManager follows SolidWorks' groups: Edges
+(with Reverse Direction and the Material Inside / Bend Outside position), Type and Size (Closed,
+Open, Tear Drop, Rolled with Length, Gap distance, Angle and Radius as each type uses them),
+Miter Gap, Custom Bend Allowance and Custom Relief Type.
+"""
 
 _FW_SEEN = set()
 
@@ -32,14 +32,14 @@ from .smedgeflange import RELIEF_TYPES, EdgePicks, _radio, _root, edge_list, err
 COMMAND = "SWStyle_SMHem"
 TITLE = "Hem"
 LABEL = "Hem"
-
+# SolidWorks type -> SheetMetal's HemType, and which size fields it uses
 TYPES = (("Closed", "Flat", ("length",)), ("Open", "Open", ("length", "gap")),
          ("Tear Drop", "Teardrop", ("angle", "radius")), ("Rolled", "Rolled", ("angle", "radius")))
 POSITIONS = (("Material Inside", "Material Inside"), ("Bend Outside", "Thickness Outside"))
 # A Closed hem has no bend radius, and the engine can't cut a zero-width strip for Thickness
 # Outside; Material Outside gives the same solid there.
 CLOSED_OUTSIDE = "Material Outside"
-
+# The engine's "Flat" hem has a zero bend radius, which no flat pattern can unfold. SolidWorks' Closed hem
 # flattens, so a Closed hem is built as the engine's Open hem with this tiny gap (SWClosedHem marks it).
 CLOSED_GAP = 0.01
 
@@ -80,7 +80,7 @@ def _type_icon(kind):
 
 
 def set_kind(obj, kind, gap=None):
-    ""
+    """The SolidWorks hem type on the engine's hem: kind is a TYPES value ("Flat" = Closed)."""
     if "SWClosedHem" not in obj.PropertiesList:
         obj.addProperty("App::PropertyBool", "SWClosedHem", "Sheet Metal", "Closed hem")
         obj.setEditorMode("SWClosedHem", 2)
@@ -101,7 +101,7 @@ def kind_of(obj):
 
 
 # A hem folded to the inside at a corner runs into the flange beside it; the engine fuses the two and the part
-
+# no longer flattens. SolidWorks stops the hem short of that flange, so each end that runs in gets a gap of one
 # sheet thickness on the engine's own end gaps (gap1/gap2, not shown in the PM); SWHemEndClear holds what was
 # added so the user's gaps stay as set.
 END_CLEAR = "SWHemEndClear"
@@ -281,7 +281,7 @@ class Panel(EdgePicks):
         self.edges = edge_list(self)
         self.invert = QtWidgets.QCheckBox("Reverse Direction")
         from . import pmvalues
-        self.invert.setIcon(pmvalues.reverse_icon())
+        self.invert.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.invert.setObjectName("SWSMHemReverse")
         self.invert.setChecked(bool(obj.invert) if obj else False)
         f.addRow(self.edges)
@@ -295,7 +295,7 @@ class Panel(EdgePicks):
         current = obj.BendType if obj else "Material Inside"
         current = "Thickness Outside" if current == CLOSED_OUTSIDE else current
         from . import pmpics
-        prow = QtWidgets.QHBoxLayout()
+        prow = QtWidgets.QHBoxLayout()      # pkg439: picture buttons, as Edge Flange's Flange Position (SolidWorks)
         for i, (text, value) in enumerate(POSITIONS):
             b = pmpics.button("SWSMHemPosition" + text.replace(" ", ""), "flange_position", text)
             b.setChecked(value == current)
@@ -309,13 +309,13 @@ class Panel(EdgePicks):
         size = _box("Type and Size")
         f = size.layout()
         self.types = QtWidgets.QButtonGroup(size)
-        current = kind_of(obj) if obj else "Open"
+        current = kind_of(obj) if obj else "Open"      # a new hem starts as Open, as in SolidWorks 2024
         row = QtWidgets.QGridLayout()      # two by two, as the Fillet types (the panel is narrow)
         for i, (text, value, _uses) in enumerate(TYPES):
             b = QtWidgets.QToolButton()
             b.setObjectName("SWSMHemType" + text.replace(" ", ""))
             b.setToolTip(text)
-            b.setIcon(_type_icon(value))
+            b.setIcon(_type_icon(value))       # SolidWorks shows the four types as pictures
             b.setIconSize(QtCore.QSize(28, 28))
             b.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
             b.setCheckable(True)
@@ -458,8 +458,8 @@ class Panel(EdgePicks):
 
 
     def edit_width(self):
-        ""
-
+        """Edit Hem Width (SolidWorks): a sketch on the edge holding one line; the hem covers only that
+        stretch of the edge. OK, then the sketch opens."""
         obj = self.obj
         if obj is None or self.edges.count() != 1:
             return

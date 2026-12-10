@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' other Simulation study types, where CalculiX can back them.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- New Study PM: Name, and the type as SolidWorks lists it: General Simulation (Static, Thermal, Frequency, Buckling,
+  Fatigue, Drop Test) and Design Insight (Design Study). Nonlinear, Linear Dynamic, Pressure Vessel, Topology and
+  Submodeling are left out (no FreeCAD backing here).
+- Study Properties per type: Frequency (number of frequencies, upper bound), Buckling (number of modes), Thermal
+  (steady state / transient, total time, time increment), Fatigue (alternating stress, mean stress correction,
+  fatigue strength reduction factor Kf, infinite life), Drop Test (Result Options).
+- Thermal Loads PMs: Temperature (and Initial temperature), Convection, Heat Flux, Heat Power, Radiation.
+- Frequency / Buckling results: Amplitude1 (-Res amp- Mode Shape 1-), List Resonant Frequencies, List Mass
+  Participation, List Buckling Factors; the plot's title says "Mode Shape : 1  Value = 835.8 Hz".
+- Thermal results: Thermal1 (-Temperature-), gradient and heat flux plots, the time step of a transient study.
+- Fatigue: events (cycles, Fully Reversed / Zero Based / loading ratio, the static study and its scale factor), the
+  material's S-N curve (estimated from its ultimate strength, or typed in), Run; Results1 (-Damage-) and Results2
+  (-Life-), and the Load factor plot. Miner's rule over the events.
+- Drop Test: Setup (drop height from the centroid or the lowest point, or the velocity at impact; gravity) and Result
+  Options (solution time after impact, number of plots); CalculiX solves the impact on a rigid floor (gap elements on
+  the part's lowest nodes, initial velocity, implicit dynamics); stress, displacement and strain at each saved time.
+"""
 import json
 import math
 import re
@@ -47,7 +47,7 @@ FATIGUE_RESULTS = "FwFatigueResults"
 DROP = "FwDrop"
 # New Study PM: (group, label, kind, icon)
 TYPES = (
-
+    # SolidWorks' Study PM groups and their order (interface read swread/READ-LIST-1119.md, part 4)
     ("General Simulation", "Static", "static", "SIM_Static"),
     ("General Simulation", "Frequency", "frequency", "SIM_Frequency"),
     ("Design Insight", "Topology Study", "topology", "SIM_Topology"),
@@ -75,13 +75,13 @@ MESSAGES = {"static": "Stresses, displacements and the factor of safety under lo
             "drop": "Stresses in the part just after it hits a floor.",
             "pressure": "Load cases from static studies combined by factors (or as the square root of the sum of "
                         "squares), and stresses split into membrane, bending and peak, as pressure vessel codes ask."}
-
+# SolidWorks' ultimate tensile strength of the library materials (MPa) for the S-N curve estimate
 ULTIMATE = {"Plain Carbon Steel": 399.8, "AISI 304 Stainless": 517.0, "6061-T6 Aluminium": 310.0, "Brass": 478.6,
             "ABS": 30.0, "PLA": 50.0, "Nylon 6/6": 82.7}
 ALTERNATING = ("Stress intensity (P1-P3)", "Equivalent stress (von Mises)", "Maximum absolute principal (P1)")
 MEAN_CORRECTION = ("None", "Goodman", "Gerber", "Soderberg")
 LOADING = ("Fully Reversed (LR=-1)", "Zero Based (LR=0)", "Loading Ratio")
-
+# Nonlinear (static) study: SolidWorks' material models and the study's own options (FwNonlinear on the analysis)
 NL = "FwNonlinear"
 SOFT_TYPES = ("static", "check", None, "", "frequency", "buckling")
 INERTIAL = "FwInertialRelief"  # Static "Use inertial relief": the part, unheld, balanced by its own inertia
@@ -119,8 +119,8 @@ def _next_label(doc, base):
 
 
 def new_typed_study(doc, kind, name=None, obj=None, analysis=None):
-    ""
-
+    """A study of a SolidWorks type on the part (or the assembly). Returns the analysis (a Design Study: None, its
+    window opens)."""
     from . import addintabs
     name = name or _next_label(doc, LABELS.get(kind, "Static"))
     asm = _assembly(doc)
@@ -187,8 +187,8 @@ def nonlinear_values(a):
 
 
 def yield_points(sy, e, et):
-    ""
-
+    """CalculiX *PLASTIC points (von Mises stress MPa, plastic strain) of SolidWorks' bilinear Plasticity - von
+    Mises: yield at sy, then the tangent modulus et (0: perfectly plastic)."""
     if et <= 0:
         return ["%.6g, 0.0" % sy]
     h = e * et / (e - et)                      # the plastic hardening modulus of a bilinear curve
@@ -209,9 +209,9 @@ def stress_strain(a):
 
 
 def curve_points(points, e):
-    ""
-
-
+    """CalculiX *PLASTIC points (von Mises stress MPa, plastic strain) of a total stress-strain curve (strain, stress
+    N/m^2), e in MPa. As SolidWorks reads it, the first point is the yield point: the plastic strain is the strain less
+    stress / E, counted from there."""
     from . import simpms
     pts = sorted((x, y / 1e6) for x, y in points)
     if pts[0][0] <= 0:                        # a curve typed from the origin: its yield is the first bend
@@ -230,6 +230,25 @@ def curve_points(points, e):
     return out
 
 
+def is_nonlinear(s, name="GeometricalNonlinearity"):
+    """A CalculiX solver's nonlinearity switch: FreeCAD 1.1 keeps "linear"/"nonlinear" text, 26.3 a bool."""
+    v = getattr(s, name, None) if s is not None else None
+    return v is True or v == "nonlinear"
+
+
+def set_nonlinear(s, on, name="GeometricalNonlinearity"):
+    """Sets the switch in the form the solver's property takes (bool on 26.3, "linear"/"nonlinear" on 1.1)."""
+    kind = ""
+    try:
+        kind = s.getTypeIdOfProperty(name)
+    except Exception:
+        pass
+    if kind == "App::PropertyBool" or isinstance(getattr(s, name, None), bool):
+        setattr(s, name, bool(on))
+    else:
+        setattr(s, name, "nonlinear" if on else "linear")
+
+
 def apply_nonlinear(a):
     """The study's options onto its CalculiX solver (large displacement, time and increments) and its material
     (Plasticity - von Mises: a nonlinear material on the study's material)."""
@@ -242,9 +261,9 @@ def apply_nonlinear(a):
     end, inc = float(v["end"]), float(v["increment"])
     if end <= 0 or inc <= 0 or inc > end:
         raise simpms.SetupError("The time increment must be above 0 and no more than the end time.")
-    s.GeometricalNonlinearity = "nonlinear" if v["large"] else "linear"
+    set_nonlinear(s, v["large"])
     plastic = v["model"] == NL_MODELS[1]
-    s.MaterialNonlinearity = "nonlinear" if plastic else "linear"
+    set_nonlinear(s, plastic, "MaterialNonlinearity")
     for name, val in (("TimePeriod", end), ("TimeInitialIncrement", inc), ("TimeMaximumIncrement", inc),
                       ("TimeMinimumIncrement", inc / 1000.0)):
         if name in s.PropertiesList:
@@ -252,16 +271,23 @@ def apply_nonlinear(a):
     if "IncrementsMaximum" in s.PropertiesList:
         s.IncrementsMaximum = max(100, int(round(end / inc)) * 20)
     if "OutputFrequency" in s.PropertiesList:
-        s.OutputFrequency = 1
+        s.OutputFrequency = 1                  # a result at each time step, as SolidWorks saves them
     nl_type = "Fem::MaterialMechanicalNonlinear"
     nls = [o for o in a.Group if getattr(getattr(o, "Proxy", None), "Type", "") == nl_type]
+    base = next((m for m in simtree._materials(a) if getattr(getattr(m, "Proxy", None), "Type", "") != nl_type), None)
+    # FreeCAD 26.3: the nonlinear material hangs on its base material (base.Nonlinear), outside the study
+    linked = base is not None and "Nonlinear" in base.PropertiesList
+    if linked and base.Nonlinear is not None and base.Nonlinear not in nls:
+        nls.insert(0, base.Nonlinear)
     if not plastic:
+        if linked and base.Nonlinear is not None:
+            base.Nonlinear = None
         for o in nls:
-            a.removeObject(o)
+            if o in a.Group:
+                a.removeObject(o)
             a.Document.removeObject(o.Name)
         a.Document.recompute()
         return
-    base = next((m for m in simtree._materials(a) if getattr(getattr(m, "Proxy", None), "Type", "") != nl_type), None)
     if base is None:
         raise simpms.SetupError("Apply a material first: Plasticity - von Mises builds on it.")
     card = getattr(base, "Material", {}) or {}
@@ -275,11 +301,17 @@ def apply_nonlinear(a):
         raise simpms.SetupError("The tangent modulus must be below the elastic modulus (%.6g MPa)." % e)
     nl = nls[0] if nls else ObjectsFem.makeMaterialMechanicalNonlinear(a.Document, base, "Plasticity")
     for extra in nls[1:]:
-        a.removeObject(extra)
+        if extra in a.Group:
+            a.removeObject(extra)
         a.Document.removeObject(extra.Name)
-    if nl not in a.Group:
-        a.addObject(nl)
-    nl.LinearBaseMaterial = base
+    if linked:
+        if nl in a.Group:
+            a.removeObject(nl)
+        base.Nonlinear = nl
+    else:
+        if nl not in a.Group:
+            a.addObject(nl)
+        nl.LinearBaseMaterial = base
     nl.MaterialModelNonlinearity = "isotropic hardening" if v["hardening"] == NL_HARDENING[0] else "kinematic hardening"
     curve = stress_strain(a) if v.get("curve") else []
     if v.get("curve") and not curve:
@@ -363,7 +395,7 @@ def frequencies(a):
             rows.append((n, 2 * math.pi * hz, hz, 1.0 / hz if hz else 0.0))
     have = {r[0] for r in rows}
     for n in rigid_modes(a, text):
-        if n not in have:
+        if n not in have:          # a free part's rigid-body mode: SolidWorks lists it too, at about 0 Hz
             rows.append((n, 0.0, 0.0, 0.0))
     return sorted(rows)
 
@@ -385,8 +417,8 @@ def rigid_modes(a, text=None):
 
 
 def mass_participation(a):
-    ""
-
+    """List Mass Participation: [(mode, Hz, X, Y, Z)] as fractions of the total effective mass, as SolidWorks gives
+    them (its Sum row is the last line of each column)."""
     text = _dat(a)
     if "E F F E C T I V E   M O D A L   M A S S" not in text or "T O T A L   E F F E C T I V E   M A S S" not in text:
         return []
@@ -584,7 +616,7 @@ def fatigue_base(a):
 
 
 def ultimate_mpa(mat):
-    ""
+    """The material's ultimate tensile strength in MPa (its card, else SolidWorks' library value)."""
     if isinstance(mat, dict):
         for key in ("UltimateTensileStrength", "TensileStrength"):
             if mat.get(key):
@@ -792,8 +824,8 @@ TARGET_KINDS = ("Rigid target", "Flexible target")
 
 
 def direction_of(doc, ref):
-    ""
-
+    """The direction a reference gives (SolidWorks' gravity and target references): a planar face's or a datum plane's
+    normal, a straight edge's or a datum line's direction. ref is "Object:FaceN", "Object:EdgeN" or "Object"."""
     name, _c, sub = (ref or "").partition(":")
     o = doc.getObject(name) if name else None
     if o is None:
@@ -851,7 +883,7 @@ def set_drop(a, **values):
         raise simpms.SetupError("Give the gravity.")
     if int(v["plots"]) < 1:
         raise simpms.SetupError("Save at least one plot.")
-    if v.get("gravity_ref"):
+    if v.get("gravity_ref"):                   # SolidWorks: gravity along a reference (normal of a plane, an edge)
         ref = direction_of(a.Document, v["gravity_ref"])
         if ref is None:
             raise simpms.SetupError("Pick a flat face, a plane or a straight edge for the gravity direction.")
@@ -932,7 +964,7 @@ def impact_velocity(a, shape=None):
 
 
 def solution_time(a, shape):
-    ""
+    """Seconds after impact: SolidWorks' default is a few times the time a stress wave crosses the part."""
     v = drop_values(a)
     if float(v.get("time") or 0.0) > 0:
         return float(v["time"]) * 1e-6
@@ -957,8 +989,8 @@ def _num(x):
 
 
 def target_stiffness(v, points, normal, band):
-    ""
-
+    """The stiffness of each floor gap (N/mm): a rigid target's 1e6, or a flexible target's normal stiffness per unit
+    area (N/m^3, as SolidWorks gives it) times the area each node near the impact carries."""
     if v.get("target") != TARGET_KINDS[1]:
         return 1e6
     u = normal.cross(App.Vector(1, 0, 0))
@@ -1298,9 +1330,9 @@ STATIC_TEMPERATURE = ("static", "nonlinear")       # the study types whose Exter
 
 
 def add_static_temperature(doc, a, obj, faces, value, unit="Kelvin", reference=298.0, ref_unit="Kelvin", edit=None):
-    ""
-
-
+    """SolidWorks' Temperature load of a static study: the faces (none: the whole part) at a temperature; the part
+    expands from the reference temperature at zero strain. FreeCAD: an Initial Temperature (the reference) with its
+    Final Temperature (the load), which CalculiX applies in the static step with the material's expansion."""
     import ObjectsFem
     from . import simpms, simtree, simxpress as sx
     if a is None or study_type(a) not in STATIC_TEMPERATURE:
@@ -1314,7 +1346,8 @@ def add_static_temperature(doc, a, obj, faces, value, unit="Kelvin", reference=2
     with sx.fem_safe():
         o = edit if edit is not None else ObjectsFem.makeConstraintInitialTemperature(doc, "Temperature")
         o.References = [(obj, list(faces))] if faces else []
-        o.initialTemperature = "%r K" % r
+        setattr(o, "InitialTemperature" if "InitialTemperature" in o.PropertiesList else "initialTemperature",
+                "%r K" % r)            # FreeCAD 26.3: InitialTemperature
         o.EnableFinalTemperature = True
         o.FinalTemperature = "%r K" % k
         simpms._add(a, o, "Temperature", edit)
@@ -1349,8 +1382,10 @@ def add_heatflux(doc, a, obj, faces, kind, edit=None, **v):
             o.Emissivity = e
             o.AmbientTemp = "%r K" % to_kelvin(v.get("ambient", 300.0), v.get("unit", "Kelvin"))
         else:
-            o.ConstraintType = "DFlux"
-            o.DFlux = "%r W/m^2" % (float(v.get("flux", 0.0)) * (-1.0 if v.get("reverse") else 1.0))
+            new = "DistributedHeatFlux" in o.PropertiesList        # FreeCAD 26.3: Flux / DistributedHeatFlux
+            o.ConstraintType = "Flux" if new else "DFlux"
+            setattr(o, "DistributedHeatFlux" if new else "DFlux",
+                    "%r W/m^2" % (float(v.get("flux", 0.0)) * (-1.0 if v.get("reverse") else 1.0)))
         simpms._add(a, o, kind, edit)
     simpms._keep(o, thermal=kind, **v)
     doc.recompute()
@@ -1444,7 +1479,7 @@ def set_properties(a, **v):
                     except Exception as _fw_err:
                         _fw_log("simtypes.py:time", _fw_err)
             if "IterationsUserDefinedIncrementations" in s.PropertiesList:
-                s.IterationsUserDefinedIncrementations = True
+                s.IterationsUserDefinedIncrementations = True       # fixed steps, as SolidWorks' time increment
     a.Document.recompute()
 
 
@@ -1481,8 +1516,8 @@ def properties(a):
 
 # =========================================================================== tree hooks (simtree calls these)
 def study_rows(a, Row):
-    ""
-
+    """A fatigue study's own tree (SolidWorks: Parts, Loading (-Constant Amplitude-) with its events, Results); None for
+    the other types."""
     from . import simpressure
     if simpressure.is_pressure(a):
         return simpressure.study_rows(a, Row)
@@ -1714,8 +1749,8 @@ if Gui is not None:
     STUDY_GRID = QtCore.QSize(78, 58)
 
     def _fit_types(lw, count=None):
-        ""
-
+        """A study type list just tall enough for its rows at its width (all four groups fit the pane, like
+        SolidWorks' Study PM, and no type is cut off when only two fit across)."""
         count = lw.count() if count is None else count
         cols = max(1, (lw.width() - 6) // STUDY_GRID.width()) if lw.width() > 50 else 3
         h = 6 + STUDY_GRID.height() * ((count + cols - 1) // cols)
@@ -1733,8 +1768,8 @@ if Gui is not None:
     _TYPES_FIT = _TypesFit()
 
     class NewStudyPM(_Panel):
-        ""
-
+        """SolidWorks' Study PM: Message, Name, then the type (General Simulation, Design Insight, Advanced Simulation,
+        Specialized Simulation); Linear Dynamic asks which analysis."""
         PM = "Study"
 
         def __init__(self, doc, kind="static"):
@@ -1874,7 +1909,7 @@ if Gui is not None:
 
     # ------------------------------------------------------------------- Study Properties
     class PropertiesPM(_Panel):
-        ""
+        """Study Properties of a Frequency, Buckling, Thermal or Fatigue study (SolidWorks' Options tab)."""
         PM = "Study Properties"
 
         def __init__(self, a):
@@ -1926,7 +1961,7 @@ if Gui is not None:
                 self.transient.toggled.connect(self._enable)
                 self._enable()
             elif self.k == "nonlinear":
-
+                # SolidWorks' Nonlinear - Static: Solution (end time, time increment), Large displacement; the
                 # material model (Plasticity - von Mises, its tangent modulus and hardening) sits here too
                 for name, label, suffix in (("end", "End time:", " sec"), ("increment", "Time increment:", " sec")):
                     sp = QtWidgets.QDoubleSpinBox()
@@ -1959,7 +1994,7 @@ if Gui is not None:
                 hard.addItems(list(NL_HARDENING))
                 hard.setCurrentText(v["hardening"])
                 mf.addRow("Model type:", model)
-
+                # SolidWorks: the material's stress-strain curve in place of the tangent modulus, offered only
                 # when the material has one (no dead control)
                 self.use_curve = QtWidgets.QCheckBox("Use stress-strain curve")
                 self.use_curve.setObjectName("SWSimPropCurve")
@@ -2038,7 +2073,7 @@ if Gui is not None:
         k = study_type(a)
         from . import simstudy
         if k in ("frequency", "buckling") and hasattr(simstudy, "open_modal_properties"):
-            return simstudy.open_modal_properties(a)
+            return simstudy.open_modal_properties(a)        # SolidWorks' Properties dialog, titled "Frequency" / "Buckling"
         if k in ("frequency", "buckling", "thermomech", "fatigue", "nonlinear"):
             return _show(PropertiesPM(a))
         if k == "drop":
@@ -2051,7 +2086,7 @@ if Gui is not None:
             return simpressure.open_setup(a)
         from . import simstudy
         if k in ("static", "check", None, "") and hasattr(simstudy, "open_static_properties"):
-            return simstudy.open_static_properties(a)
+            return simstudy.open_static_properties(a)       # SolidWorks' Properties dialog, titled "Static"
         return _show(simstudy.PropsPanel(a))
 
     # ------------------------------------------------------------------- Thermal Loads
@@ -2206,7 +2241,7 @@ if Gui is not None:
             self._enable()
 
         def _enable(self, *_a):
-            on = self.loading.currentText() == LOADING[2]
+            on = self.loading.currentText() == LOADING[2]     # SolidWorks shows the ratio only for Loading Ratio
             self.ratio.setVisible(on)
             if self.ratio_label is not None:
                 self.ratio_label.setVisible(on)
@@ -2316,7 +2351,7 @@ if Gui is not None:
             self.gravity.setValue(float(v["gravity"]))
             self.gravity.setSuffix(" m/s^2")
             gl.addRow("Gravity:", self.gravity)
-
+            # SolidWorks: gravity along a reference (a plane's or flat face's normal, a straight edge), Reverse
             self.gref = sx._PickList("SWSimDropGravityRef")
             self.gref.setFixedHeight(26)
             self.gref.setToolTip("Pick a plane, a flat face or a straight edge: gravity acts along it")
@@ -2418,7 +2453,7 @@ if Gui is not None:
             self.dir_note.setText("Direction: (%.3g, %.3g, %.3g)" % (x, y, z))
 
         def _enable(self, *_a):
-            on = self.height_on.isChecked()
+            on = self.height_on.isChecked()                  # the picked set only, as SolidWorks swaps them
             _row_visible(self.frm, on)
             _row_visible(self.height, on)
             _row_visible(self.velocity, not on)
@@ -2658,7 +2693,7 @@ KEYS = (
      "Heat radiated from faces to the surroundings.", None),
     ("SIM_InitialTemp", "Initial Temperature", ("SWStyle_SimTemperature", "FEM_ConstraintInitialTemperature"),
      "The temperature the part starts from (Temperature PM, Initial temperature).", None),
-
+    # SolidWorks' thermal study: Thermal Loads in place of Fixtures and External Loads (simfit shows one or the other)
     ("SIM_BaseExcitation", "Uniform Base Excitation", ("SWStyle_SimBaseExcitation",),
      "The fixtures shaken together: Random Vibration's acceleration PSD, Response Spectrum's acceleration spectrum.", None),
     ("SIM_ThermalLoads", "Thermal Loads", ("SWStyle_SimTemperature", "FEM_ConstraintTemperature"),
@@ -2740,9 +2775,9 @@ def _fresh_run(a):
 
 
 def design_sensors(doc):
-    ""
-
-
+    """What a Design Study can constrain or aim at, as SolidWorks' sensors: Mass, Volume, and each study's result
+    (max von Mises stress, max displacement, first frequency, first buckling factor, max temperature).
+    [(label, needs a run (study or None), fn(doc) -> value)]."""
     from . import evaluate, simplots
     out = []
 
@@ -2805,8 +2840,8 @@ def meets(value, condition, lo, hi=None):
 
 
 def optimal(rows, constraints, goals):
-    ""
-
+    """The index of SolidWorks' Optimal scenario: among those meeting every constraint, the best on the goals (each
+    goal's values scaled 0..1 over those scenarios, summed); None when none qualifies or there is no goal."""
     ok = [i for i, r in enumerate(rows) if all(meets(r[c[0]], c[1], c[2], c[3] if len(c) > 3 else None) for c in constraints)]
     if not ok or not goals:
         return None

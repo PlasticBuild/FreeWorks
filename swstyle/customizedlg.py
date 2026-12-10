@@ -1,11 +1,11 @@
-""
+"""SolidWorks' Tools > Customize... box, tab for tab: Toolbars, Shortcut Bars, Commands, Menus,
+Keyboard, Mouse Gestures, Customization (SolidWorks 2024; solidworks-study/FINDINGS.md lines 104-113).
 
-
-
-
-
-
-
+What each tab changes is kept in Mod/SolidWorksStyle/Customize and read by the owner of the thing:
+swtoolbars (toolbars, extra buttons, lock), ribbon (large buttons with text), widgets (tooltips),
+keys (shortcut bar extras, keyboard), swmenus (menu text and position), gestures (count and the
+command of each direction), fmmenu (Customize Menu entries). Commands dragged from the Commands tab
+drop on any SolidWorks toolbar while the box is open, as in SolidWorks."""
 
 _FW_SEEN = set()
 
@@ -35,16 +35,16 @@ TOOLBAR_DEFAULTS = {
     "LargeButtonsWithText": True, "IconSize": 0, "ShowTooltips": True, "TooltipStyle": 0,
     "ShowOnSelection": True, "QuickConfigurations": True, "QuickMates": True, "FlipAlignment": True,
     "ShowInShortcutMenu": True, "QatShowInMenuBar": True, "LockToolbars": False, "CustomizeMenuItems": True,
-
+    # job 81: Shortcut Bars tab, as SolidWorks 2024 (Ati's read 11-19: both on)
     "ShortcutBarSearch": True, "ShortcutBarSearchActivate": True,
 }
 ICON_SIZES = ((0, "Small", 20), (1, "Medium", 24), (2, "Large", 32))
 TOOLTIP_STYLES = ("Large tooltips with images", "Large tooltips without images", "Small tooltips")
 MODES = (("part", "Part"), ("assembly", "Assembly"), ("drawing", "Drawing"), ("sketch", "Sketch"))
 MENU_TITLES = ("File", "Edit", "View", "Insert", "Tools", "Window", "Help")
-MENU_CATEGORIES = ("File", "Edit", "View", "Insert", "Tools", "Simulation", "Window", "Help", "Others", "Search", "Macros")
+MENU_CATEGORIES = ("File", "Edit", "View", "Insert", "Tools", "Simulation", "Window", "Help", "Others", "Search", "Macros")      # extapps89: SolidWorks' Menus tab also lists commands no menu has
 POSITIONS = ("Default", "At Beginning", "At End", "Hidden")
-
+# customtabs-1119: SolidWorks' Position on menu choices, shown for the stored positions (Hidden: Remove)
 POSITION_NAMES = (("Auto", "Default"), ("At Top", "At Beginning"), ("At Bottom", "At End"))
 
 _open = []        # the open dialog, for the toolbars' drop test
@@ -110,7 +110,7 @@ def _hud_changed(shell, name):
 
 # ---- what the owners read
 def toolbar_extras(name):
-    ""
+    """Commands dropped on a SolidWorks toolbar from the Commands tab."""
     return [k for k in _list("ToolbarExtra." + name) if k in catalog.BY_KEY]
 
 
@@ -192,7 +192,7 @@ def tooltip_for(label, tip, extra=""):
 
 
 # ---- keyboard
-
+# kbpage-1126: SolidWorks' default search shortcuts (Keyboard tab read 11-20): Rebuild r, Zoom to Fit zf, Line l
 SEARCH_DEFAULTS = {"SWStyle_Rebuild": "r", "Std_Refresh": "r", "SWStyle_ZoomFit": "zf", "Std_ViewFitAll": "zf",
                    "FreeWorks_Line": "l", "Sketcher_CreatePolyline": "l"}
 
@@ -239,7 +239,7 @@ def search_keys():
 
 
 def _sw_key_names(text):
-    ""
+    """kbpage-1126: keys written as SolidWorks writes them in its Keyboard list (SpaceBar, Delete)."""
     parts = []
     for k in (text or "").split(", "):
         bits = k.split("+")
@@ -317,9 +317,9 @@ _KEY_ACTIONS = {}
 
 
 def _keep_on_window(actions):
-    ""
-
-
+    """A key only works while its action sits on a shown widget. FreeWorks hides FreeCAD's own menus,
+    so a command that lives only there (Std_ViewIsometric...) got its new key and never ran: the
+    action also goes on the main window, where its key works wherever the focus is."""
     mw = Gui.getMainWindow()
     if mw is None:
         return
@@ -450,7 +450,7 @@ _APPLIED = set()
 # ---- mouse gestures
 GESTURE_COUNTS = (("2v", "2 Gestures (Vertical)"), ("2h", "2 Gestures (Horizontal)"), ("3", "3 Gestures"),
                   ("4", "4 Gestures"), ("8", "8 Gestures"), ("12", "12 Gestures"))
-
+# angles counter-clockwise from the right (0 = right, 90 = top), in SolidWorks' clockwise-from-top order
 GESTURE_ANGLES = {
     "2v": (90, 270), "2h": (0, 180), "3": (90, 330, 210), "4": (90, 0, 270, 180),
     "8": (90, 45, 0, 315, 270, 225, 180, 135),
@@ -460,7 +460,7 @@ DIRECTION_NAMES = {90: "Up", 0: "Right", 270: "Down", 180: "Left", 45: "Up-Right
                    225: "Down-Left", 135: "Up-Left", 60: "Up-Right (steep)", 30: "Right (up)", 330: "Right (down)",
                    300: "Down-Right (steep)", 240: "Down-Left (steep)", 210: "Left (down)", 150: "Left (up)",
                    120: "Up-Left (steep)"}
-
+# SolidWorks 2024's defaults, clockwise from the top (FINDINGS.md lines 107-113)
 GESTURE_DEFAULTS = {
     ("4", "part"): ("ViewTop", "ViewRight", "ViewBottom", "ViewLeft"),
     ("4", "assembly"): ("ViewTop", "ViewRight", "ViewBottom", "ViewLeft"),
@@ -471,7 +471,7 @@ GESTURE_DEFAULTS = {
     ("8", "sketch"): ("SmartDimension", "ExitSketch", "Circle", "SketchFillet", "CornerRectangle", "Trim", "Line", "NormalTo"),
     ("8", "drawing"): ("SmartDimension", "DrawCenterMark", "DrawDetailView", "DrawCenterline", "DrawNote", "DrawSectionView",
                        "DrawHoleCallout", "DrawModelView"),     # Interface read 11-20 (sw-keys-read-1120.md)
-
+    # 2 and 3 gestures as SolidWorks 2024 (registry Mouse Gestures\<mode>): part OK/Cancel, assembly
     # Mate/Measure, sketch Smart Dimension/exit Sketch, drawing Smart Dimension/Note; 3 adds the Shortcut Bar up.
     ("2v", "part"): ("PM_OK", "PM_Cancel"), ("2v", "assembly"): ("Mate", "Measure"),
     ("2v", "sketch"): ("SmartDimension", "ExitSketch"), ("2v", "drawing"): ("SmartDimension", "DrawNote"),
@@ -480,7 +480,7 @@ GESTURE_DEFAULTS = {
     ("3", "part"): ("ShortcutBar", "PM_OK", "PM_Cancel"), ("3", "assembly"): ("ShortcutBar", "Mate", "Measure"),
     ("3", "sketch"): ("ShortcutBar", "SmartDimension", "ExitSketch"), ("3", "drawing"): ("ShortcutBar", "SmartDimension", "DrawNote"),
 }
-
+# 12 gestures: the 8 ring plus SolidWorks' four diagonal *12 commands in the in-between slots
 GESTURE_DIAGONALS_12 = {
     "part": ("ViewOrientation", "ZoomFit", "Pan", "Redo"), "assembly": ("ViewOrientation", "ZoomFit", "Pan", "Redo"),
     "sketch": ("RelConstruction", "Offset", "Spline", "Slot"),
@@ -548,7 +548,7 @@ def _icon(shell, key):
 
 # --------------------------------------------------------------------------- command lists
 def categories():
-    ""
+    """SolidWorks' Categories: the CommandManager tabs, the heads-up and quick access rows."""
     out = []
     seen = set()
     for title, spec in catalog.TABS:
@@ -583,9 +583,9 @@ def categories():
 
 
 def toolbar_categories(cats=None):
-    ""
-
-
+    """SolidWorks 2024's "Toolbars:" list on the Commands and Shortcut Bars tabs (job 81): (All Toolbars),
+    Flyout Toolbars, then every toolbar by name. Commands on no toolbar stay under their CommandManager tab's
+    name after them, so every button can still be dragged."""
     from . import swtoolbars
     cats = cats if cats is not None else categories()
     fly = []
@@ -619,13 +619,13 @@ def toolbar_categories(cats=None):
     return [("(All Toolbars)", every), ("Flyout Toolbars", fly)] + bars + rest
 
 
-
+# customkeys-1119: the Keyboard and Mouse Gestures tabs list commands by SolidWorks' menus (Category: All
 # Commands, File, Edit, View, Insert, Tools, Window, Help, then Others and Macros), not by CommandManager tab
 MENU_ORDER = ("File", "Edit", "View", "Insert", "Tools", "Window", "Help")
 
 
 def _menu_of():
-    ""
+    """{catalog key: the top menu it sits in} from the SolidWorks menus (swmenus.MENUS)."""
     out = {}
     try:
         from . import swmenus
@@ -656,7 +656,7 @@ SEARCH_KEYS = (("FW_SearchHelp", "Help", "SWStyle_SearchHelp", "Searches the hel
 
 
 def _sim_search_groups(groups):
-    ""
+    """SW's Simulation and Search categories (rcmenus menucats-1126): the Simulation tab's commands leave Others."""
     try:
         from . import addintabs
         sim = []
@@ -689,7 +689,7 @@ def _sim_search_groups(groups):
 
 
 def menu_categories(cats=None):
-    ""
+    """[(title, keys)] in SolidWorks' menu order; a command no menu has goes to Others, macros to Macros."""
     cats = categories() if cats is None else cats
     where = _menu_of()
     groups = {}
@@ -709,7 +709,7 @@ def menu_categories(cats=None):
     return [(t, groups[t]) for t in order]
 
 
-
+# keyrows-1121: the category and name SolidWorks 2024's Keyboard tab gives these commands (Ati's PC, Customize >
 # Keyboard, /mnt/project-files/commands/sw2024-options/menus-and-shortcuts.md); they had landed under Others,
 # some by another name
 SW_KEY_ROWS = {
@@ -735,8 +735,8 @@ SW_KEY_ROWS = {
 
 
 def _sw_key_rows(rows):
-    ""
-
+    """rows with SolidWorks' category and name for SW_KEY_ROWS; a FreeCAD command whose name another row already
+    shows (Zoom to Fit, Close, Isometric...) gets "(FreeCAD)" after it, so the two can be told apart."""
     out = []
     for title, key, label, native in rows:
         if native in SW_KEY_ROWS:
@@ -757,8 +757,8 @@ _NAV_KEYS = (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right, Qt.Key_PageUp, Q
 
 
 class KeyTable(QtWidgets.QTableWidget):
-    ""
-
+    """The Keyboard tab's list. As in SolidWorks, pick a command and press the keys: the shortcut is
+    given to it (the arrows, Tab, Enter and Esc still move about the list)."""
 
     def __init__(self, rows, cols, parent=None):
         super().__init__(rows, cols, parent)
@@ -859,8 +859,8 @@ class CommandGrid(QtWidgets.QListWidget):
 
 
 class DropList(QtWidgets.QListWidget):
-    ""
-
+    """A list that takes commands dropped from a CommandGrid (the shortcut bar's extras). A button dragged
+    off it, or picked and Delete, comes off (SolidWorks, job 81)."""
     dropped = QtCore.Signal(str)
     placed = QtCore.Signal(str, int, bool)      # key, the row it was let go at, moved along the bar (cmorder-1121)
     dragged_off = QtCore.Signal(object)
@@ -934,8 +934,8 @@ class DropList(QtWidgets.QListWidget):
 
 # --------------------------------------------------------------------------- the dialog
 class CustomizeDialog(QtWidgets.QDialog):
-    TABS = ("Toolbars", "Shortcut Bars", "Commands", "Menus", "Keyboard", "Mouse Gestures")
-
+    TABS = ("Toolbars", "Shortcut Bars", "Commands", "Menus", "Keyboard", "Mouse Gestures")    # SolidWorks 2024: six
+    # each tab's own Reset to Defaults; SolidWorks shows one, at the foot of the dialog, for the tab in front
     RESETS = ("SWCustomizeToolbarsReset", "SWCustomizeShortcutReset", "SWCustomizeCommandsReset", "SWCustomizeMenusReset",
               "SWCustomizeKeysReset", "SWCustomizeGesturesReset")
 
@@ -973,21 +973,21 @@ class CustomizeDialog(QtWidgets.QDialog):
         lay.addLayout(row)
         _open[:] = [self]
         try:
-
+            # SolidWorks: while Customize is open, CommandManager buttons can be dragged on and off
             from . import cmcustom
             cmcustom.start(shell)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: CommandManager customize: %s\n" % error)
 
     def _reset_current(self):
-        ""
+        """SolidWorks' Reset to Defaults at the foot of Customize: the tab in front's reset."""
         b = self.findChild(QtWidgets.QPushButton, self.RESETS[self.tabs.currentIndex()])
         if b is not None:
             b.click()
 
     def _shortcut_window(self):
-        ""
-
+        """SolidWorks shows the shortcut bar being customized as a small window beside the dialog:
+        "Part Shortcuts toolbar" (job 81)."""
         win = getattr(self, "sb_window", None)
         if win is None:
             return
@@ -1042,7 +1042,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         lay = QtWidgets.QHBoxLayout(w)
         left = QtWidgets.QVBoxLayout()
         kind = {"part": "Part", "assembly": "Assembly", "drawing": "Drawing"}.get(swtoolbars.doc_kind(), "Part")
-        left.addWidget(QtWidgets.QLabel("Toolbars"))
+        left.addWidget(QtWidgets.QLabel("Toolbars"))   # customtabs-1119; SolidWorks: just "Toolbars"
         self.toolbar_list = QtWidgets.QListWidget(w)
         self.toolbar_list.setObjectName("SWCustomizeToolbars")
         for name, _keys in swtoolbars.TOOLBARS:
@@ -1095,7 +1095,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         right.addWidget(ctx)
         qat = QtWidgets.QGroupBox("Quick Access Tools", w)
         ql = QtWidgets.QVBoxLayout(qat)
-
+        # SolidWorks 2024: two round buttons (read 11-19); the menu bar one is the stored option
         self.qat_menu = QtWidgets.QRadioButton("Show in the Menu Bar", qat)
         self.qat_menu.setObjectName("SWCustomize_QatShowInMenuBar")
         self.qat_cm = QtWidgets.QRadioButton("Show in the CommandManager", qat)
@@ -1107,7 +1107,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         ql.addWidget(self.qat_menu)
         ql.addWidget(self.qat_cm)
         right.addWidget(qat)
-
+        # SolidWorks 2024 has no Customization tab: its lock box sits here (job 81)
         right.addWidget(self._bool_check(w, "Lock CommandManager and toolbars", "LockToolbars", self._lock))
         right.addStretch(1)
         reset = QtWidgets.QPushButton("Reset to Defaults", w)
@@ -1121,7 +1121,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         return w
 
     def _reset_ask(self, name, choices):
-        ""
+        """SolidWorks' Reset to Defaults: a question with one button per thing it can put back, and Cancel."""
         box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, "Customize", "What do you want to reset to the defaults?",
                                     QtWidgets.QMessageBox.NoButton, self)
         box.setObjectName(name)
@@ -1204,10 +1204,10 @@ class CustomizeDialog(QtWidgets.QDialog):
 
     # ---- Shortcut Bars
     def _shortcut_bars_tab(self):
-        ""
-
-
-
+        """SolidWorks 2024's Shortcut Bars tab (Ati's read 11-19, job 81): Search for, the Toolbars list and its
+        Buttons, the four bars to pick (Part, Assembly, Drawing, Sketch) shown as "<Type> Shortcuts toolbar" in a
+        small window beside the dialog, Description, and the two Command Search boxes. A button is dragged onto the
+        bar and dragged off it (or Delete) to take it away."""
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         lay.addWidget(QtWidgets.QLabel("Select a Toolbar or search, then drag a button to a Shortcut Bar", w))
@@ -1234,7 +1234,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         QtWidgets.QVBoxLayout(buttons).addWidget(self.sb_grid)
         mid.addWidget(buttons, 2)
         lay.addLayout(mid, 1)
-
+        # the bar being customized: SolidWorks' four picture buttons; the combo keeps the choice (and its name)
         self.sb_mode = QtWidgets.QComboBox(w)
         self.sb_mode.setObjectName("SWCustomizeShortcutMode")
         for mode, name in MODES:
@@ -1278,7 +1278,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         self.sb_search_go = self._bool_check(w, "Activate Command Search when the shortcut bar is launched",
                                              "ShortcutBarSearchActivate")
         self.sb_search_go.setContentsMargins(20, 0, 0, 0)
-        self.sb_search_go.setEnabled(self.sb_search_on.isChecked())
+        self.sb_search_go.setEnabled(self.sb_search_on.isChecked())     # SolidWorks: a sub-option of the first
         self.sb_search_on.toggled.connect(self.sb_search_go.setEnabled)
         lay.addWidget(self.sb_search_on)
         lay.addWidget(self.sb_search_go)
@@ -1295,7 +1295,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         self.sb_list.dragged_off.connect(self._shortcut_dragged_off)
         wl.addWidget(self.sb_list)
         self.tabs.currentChanged.connect(lambda _i: self._shortcut_window())
-
+        # kept for the checks and the keyboard (Delete on the bar); SolidWorks shows no Remove or Reset here
         remove = QtWidgets.QPushButton("Remove", w)
         remove.setObjectName("SWCustomizeShortcutRemove")
         remove.clicked.connect(self._shortcut_remove)
@@ -1312,7 +1312,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         return w
 
     def _shortcut_dragged_off(self, item):
-        ""
+        """A button dragged off the bar comes off it (SolidWorks)."""
         self.sb_list.setCurrentItem(item)
         self._shortcut_remove()
 
@@ -1364,7 +1364,7 @@ class CustomizeDialog(QtWidgets.QDialog):
             self.sb_list.addItem(item)
 
     def _shortcut_placed(self, key, row, moving):
-        ""
+        """A button let go on the bar goes where it was let go (SolidWorks); dragged along the bar, it moves."""
         before = [self.sb_list.item(i).data(Qt.UserRole) for i in range(self.sb_list.count())]
         if not moving:
             self._shortcut_dropped(key)
@@ -1396,7 +1396,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         if item.data(Qt.UserRole + 1) == "extra":
             _set_list("ShortcutBar." + mode, [k for k in shortcut_extras(mode) if k != key])
         else:
-
+            # SolidWorks takes stock buttons off the shortcut bar too
             _set_list("ShortcutBarRemoved." + mode, shortcut_removed(mode) + [key])
         self._fill_shortcut_bar()
 
@@ -1409,9 +1409,9 @@ class CustomizeDialog(QtWidgets.QDialog):
 
     # ---- Commands
     def _search_box(self, parent, name, grid, cats):
-        ""
-
-
+        """SolidWorks 2021+: a search box over the button grid of the Commands and Shortcut Bars tabs. What is
+        typed lists the buttons of every category whose name holds it; an empty box shows the category
+        picked again."""
         box = QtWidgets.QLineEdit(parent)
         box.setObjectName(name)
         box.setPlaceholderText("")
@@ -1439,7 +1439,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         from . import swtoolbars
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
-
+        # SolidWorks 2024's Commands tab (Ati's read 11-19, job 81)
         lay.addWidget(QtWidgets.QLabel("Select a category or search, click a button to see its description. "
                                        "Drag the button to any toolbar", w))
         self.cmd_search = self._search_box(w, "SWCustomizeCommandSearch", lambda: self.cmd_grid, lambda: self.cmd_cats)
@@ -1471,8 +1471,8 @@ class CustomizeDialog(QtWidgets.QDialog):
         mid.addWidget(buttons, 2)
         lay.addLayout(mid, 1)
         lay.addWidget(desc)
-
-
+        # FreeCAD's own extra (no SolidWorks row): the buttons added to a toolbar, Add and Remove. Kept (never lose a
+        # feature) but out of sight; dragging a button onto a toolbar and off it does the same, as in SolidWorks.
         extra = QtWidgets.QWidget(w)
         extra.setObjectName("SWCustomizeCommandExtrasRow")
         extra.setVisible(False)
@@ -1524,9 +1524,9 @@ class CustomizeDialog(QtWidgets.QDialog):
             _hint(self.sender(), "%s is already on the %s toolbar." % (_label(key), self.cmd_toolbar.currentText()))
 
     def add_to_toolbar(self, name, key):
-        ""
+        """Adds a command to a SolidWorks toolbar (a drop on it, or Add). Returns True when added."""
         from . import swtoolbars
-        if key == macrobuttons.NEW_KEY:
+        if key == macrobuttons.NEW_KEY:             # SolidWorks' New Macro Button: make the button, then add it
             key = macrobuttons.new_button(self)
             self.refresh_macro_category()
         if not key or key not in catalog.BY_KEY or not name:
@@ -1620,7 +1620,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         self.menu_pos.activated.connect(lambda _i: setattr(self, "_pos_hidden", False))
         self.menu_text = QtWidgets.QLineEdit(box)
         self.menu_text.setObjectName("SWCustomizeMenuText")
-
+        # SolidWorks 2024's Menus tab wording: Change what menu / Position on menu / Command name /
         # Description, with Rename and Remove under them
         form.addRow("Change what menu:", self.menu_menu)
         form.addRow("Position on menu:", self.menu_pos)
@@ -1651,7 +1651,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         buttons.addStretch(1)
         form.addRow("", buttons)
         right.addWidget(box)
-
+        # FreeCAD's own (SolidWorks 2024 has no Customization tab, job 81): the Customize Menu row in shortcut menus
         right.addWidget(self._bool_check(w, "Show Customize Menu in shortcut menus", "CustomizeMenuItems"))
         right.addStretch(1)
         reset = QtWidgets.QPushButton("Reset to Defaults", w)
@@ -1668,7 +1668,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         return w
 
     def _menu_labels(self, title):
-        ""
+        """The entries of a top menu as SolidWorks lists them: a catalog key's label, or an entry's own text."""
         from . import swmenus
         out = []
 
@@ -1735,7 +1735,7 @@ class CustomizeDialog(QtWidgets.QDialog):
             self.menu_desc.setText(self._menu_description(item))
 
     def _menu_description(self, item):
-        ""
+        """The command's one-line help, as SolidWorks shows it under Command name."""
         label = item.data(Qt.UserRole)
         cmd = getattr(self, "_menu_cmds_by_label", {}).get(label)
         tip = ""
@@ -1779,7 +1779,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         self._menu_apply()
 
     def _set_pos(self, stored):
-        ""
+        """Shows a stored position (Default / At Beginning / At End) as SolidWorks names it; Hidden is kept aside."""
         self._pos_hidden = stored == "Hidden"
         i = self.menu_pos.findData(stored)
         self.menu_pos.setCurrentIndex(i if i >= 0 else 0)
@@ -1823,14 +1823,14 @@ class CustomizeDialog(QtWidgets.QDialog):
     def _keyboard_tab(self):
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
-
+        # keystab-1120: SolidWorks 2024 stacks Category / Show / Search for down the left, with Print List...,
         # Copy List and Remove Shortcut beside them on the right
         top = QtWidgets.QGridLayout()
         top.addWidget(QtWidgets.QLabel("Category:"), 0, 0)
         self.key_cat = QtWidgets.QComboBox(w)
         self.key_cat.setObjectName("SWCustomizeKeyCategory")
         self.key_cat.addItem("All Commands")
-        self._mcats = menu_categories(self._cats)
+        self._mcats = menu_categories(self._cats)       # customkeys-1119: by menu, as SolidWorks
         for title, _k in self._mcats:
             self.key_cat.addItem(title)
         for title in ("View", "Selection", "Others"):
@@ -1840,7 +1840,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         top.addWidget(QtWidgets.QLabel("Show:"), 1, 0)
         self.key_show = QtWidgets.QComboBox(w)
         self.key_show.setObjectName("SWCustomizeKeyShow")
-
+        # kbpage-1126: SolidWorks' Show list (Keyboard tab read 11-20)
         self.key_show.addItems(["All Commands", "Commands with Keyboard Shortcuts", "Commands with Search Shortcuts",
                                 "Commands with Keyboard or Search Shortcuts"])
         top.addWidget(self.key_show, 1, 1)
@@ -1861,7 +1861,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         self.key_table.cellClicked.connect(self._key_clicked)
         self.key_table.setSortingEnabled(True)          # a column heading sorts by that column
         lay.addWidget(self.key_table, 1)
-        kdesc = QtWidgets.QGroupBox("Description", w)
+        kdesc = QtWidgets.QGroupBox("Description", w)          # SolidWorks 2024's Keyboard tab has one
         self.key_desc = QtWidgets.QLabel("", kdesc)
         self.key_desc.setObjectName("SWCustomizeKeyDescription")
         self.key_desc.setWordWrap(True)
@@ -1882,7 +1882,7 @@ class CustomizeDialog(QtWidgets.QDialog):
             b.clicked.connect(slot)
             side = ("SWCustomizeKeysPrint", "SWCustomizeKeysCopy", "SWCustomizeKeysRemove")
             if name in side:
-                top.addWidget(b, side.index(name), 2)
+                top.addWidget(b, side.index(name), 2)       # keystab-1120: beside the fields, as SolidWorks
             else:
                 row.addWidget(b)
         row.addStretch(1)
@@ -1919,10 +1919,10 @@ class CustomizeDialog(QtWidgets.QDialog):
             for native_name, tb in tbkeys.names():
                 if native_name not in seen and Gui.Command.get(native_name) is not None:
                     seen.add(native_name)
-                    rows.append(("View", None, tb + " toolbar", native_name))
+                    rows.append(("View", None, tb + " toolbar", native_name))   # View > Toolbars, as SolidWorks
         except Exception as _fw_err:
             _fw_log("customizedlg.py:1302", _fw_err)
-
+        # SolidWorks 2026: the Selection category has every selection filter (Filter Surface Bodies,
         # Solid Bodies, Midpoints, Center Marks, Centerlines...), so each one can take a key
         try:
             from . import selfilter
@@ -1936,7 +1936,7 @@ class CustomizeDialog(QtWidgets.QDialog):
                     rows.append(("Selection", None, label, native))
         except Exception as _fw_err:
             _fw_log("customizedlg.py:1316", _fw_err)
-
+        # SolidWorks' Keyboard tab lists every command: those with a SolidWorks key that no tab or
         # toolbar here has (Normal To, the selection filters, Previous View...) go under Others
         from . import keys
         for native, _k in keys.KEYS:
@@ -1950,7 +1950,7 @@ class CustomizeDialog(QtWidgets.QDialog):
             if label:
                 seen.add(native)
                 rows.append(("Others", None, label, native))
-
+        # filterkeys-1126: SolidWorks lists Enter, Tab, Shift+Tab, Ctrl+Shift+Tab, D and A as commands too
         try:
             from . import filterkeys
             for native, title, label, _k in filterkeys.COMMANDS:
@@ -1959,7 +1959,7 @@ class CustomizeDialog(QtWidgets.QDialog):
                     rows.append((title, None, label, native))
         except Exception as _fw_err:
             _fw_log("customizedlg.py:filterkeys", _fw_err)
-
+        # keyrows-1121: Cut, Copy, Paste and Delete are listed with their keys under Edit, as SolidWorks
         for label, native in (("Cut", "Std_Cut"), ("Copy", "Std_Copy"), ("Paste", "Std_Paste"), ("Delete", "Std_Delete")):
             try:
                 ok = native not in seen and Gui.Command.get(native) is not None
@@ -2006,7 +2006,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         return -1
 
     def _key_clicked(self, row, column):
-        ""
+        """SolidWorks: a click in a Shortcut(s) or Search Shortcut cell starts typing the keys there."""
         if column in (2, 3):
             self._key_edit(row, column)
 
@@ -2052,9 +2052,9 @@ class CustomizeDialog(QtWidgets.QDialog):
         esc.activated.connect(lambda: finish(False))
 
     def set_shortcut(self, native, key, ask=True):
-        ""
-
-
+        """Gives the command the key. A key another command has is taken off it only after SolidWorks'
+        question ("The shortcut is already assigned to X. Do you want to remove it from X and assign
+        it to Y?"); No leaves both commands as they were."""
         if key and key == current_key(native):
             return key
         if key:
@@ -2144,7 +2144,7 @@ class CustomizeDialog(QtWidgets.QDialog):
 
     def _copy(self, table):
         QtWidgets.QApplication.clipboard().setText(self._table_text(table))
-
+        # kbpage-1126: SolidWorks says so in a small box
         QtWidgets.QMessageBox.information(self, "Customize", "The list is on the clipboard.")
 
     def _print(self, table):
@@ -2203,7 +2203,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         self.g_show = QtWidgets.QComboBox(w)
         self.g_show.setObjectName("SWCustomizeGesturesShow")
         self.g_show.addItems(["All Commands", "Commands with gestures assigned", "Commands without gestures"])
-        self.g_show.setVisible(False)
+        self.g_show.setVisible(False)       # SolidWorks 2024's Mouse Gestures tab: Category and Search for only
         mid.itemAt(mid.count() - 1).widget().setVisible(False)      # its "Show:" label
         mid.addWidget(self.g_show)
         mid.addWidget(QtWidgets.QLabel("Search for:"))
@@ -2218,17 +2218,17 @@ class CustomizeDialog(QtWidgets.QDialog):
         self.g_table.setSelectionBehavior(QtWidgets.QTableWidget.SelectRows)
         self.g_table.setEditTriggers(QtWidgets.QTableWidget.NoEditTriggers)
         self.g_table.cellDoubleClicked.connect(self._gesture_edit)
-        self.g_table.cellClicked.connect(self._gesture_edit)
+        self.g_table.cellClicked.connect(self._gesture_edit)     # customkeys-1119: one click, as SolidWorks
         self.g_table.setSortingEnabled(True)
         lay.addWidget(self.g_table, 1)
-        gdesc = QtWidgets.QGroupBox("Description", w)
+        gdesc = QtWidgets.QGroupBox("Description", w)          # SolidWorks 2024's Mouse Gestures tab has one
         self.g_desc = QtWidgets.QLabel("", gdesc)
         self.g_desc.setObjectName("SWCustomizeGestureDescription")
         self.g_desc.setWordWrap(True)
         QtWidgets.QVBoxLayout(gdesc).addWidget(self.g_desc)
         self.g_table.currentCellChanged.connect(lambda r, _c, _pr, _pc: self._describe_row(self.g_desc, self.g_table, r))
         lay.addWidget(gdesc)
-        hint = QtWidgets.QLabel("Drag a command to any mouse gesture guide.", w)
+        hint = QtWidgets.QLabel("Drag a command to any mouse gesture guide.", w)        # SolidWorks' wording
         hint.setToolTip("Drag it off a guide to remove it, or click a Part, Assembly, Drawing or Sketch cell to choose its direction.")
         lay.addWidget(hint)
         self._guide = guide
@@ -2239,7 +2239,7 @@ class CustomizeDialog(QtWidgets.QDialog):
             b = QtWidgets.QPushButton(text, w)
             b.setObjectName(name)
             b.clicked.connect(slot)
-            b.setVisible(name != "SWCustomizeGesturesCopy")
+            b.setVisible(name != "SWCustomizeGesturesCopy")     # SolidWorks' Mouse Gestures tab has no Copy List
             row.addWidget(b)
         row.addStretch(1)
         lay.addLayout(row)
@@ -2315,7 +2315,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         return tuple(keys)
 
     def _gestures_reset_ask(self):
-        ""
+        """SolidWorks: Reset to Defaults puts back the mouse gesture guides, or every customization on every tab."""
         box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, "Customize", "What do you want to reset to the defaults?",
                                     QtWidgets.QMessageBox.NoButton, self)
         box.setObjectName("SWCustomizeGesturesResetAsk")
@@ -2335,7 +2335,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         return guide.grab().toImage() if guide is not None else QtGui.QImage()
 
     def _print_guides(self):
-        ""
+        """SolidWorks' Print Gestures Guides: the rings of every mode, then the list of commands."""
         try:
             from .drawprint import print_support
             QtPrintSupport = print_support()
@@ -2368,7 +2368,7 @@ class CustomizeDialog(QtWidgets.QDialog):
         lay.addWidget(QtWidgets.QLabel("While this box is open, buttons from the Commands tab can be dragged onto any toolbar, "
                                        "and the CommandManager shows every tab."))
         lay.addStretch(1)
-        reset = QtWidgets.QPushButton("Reset to Defaults", w)
+        reset = QtWidgets.QPushButton("Reset to Defaults", w)        # SolidWorks has no Reset All
         reset.setObjectName("SWCustomizeResetAll")
         reset.clicked.connect(self._reset_all)
         lay.addWidget(reset, 0, Qt.AlignRight)
@@ -2434,7 +2434,7 @@ class GestureRing(QtWidgets.QWidget):
         self.setObjectName("SWGestureRing_" + mode)
         self.setFixedSize(self.SIZE, self.SIZE + 18)
         self.setMouseTracking(True)
-        self.setAcceptDrops(True)
+        self.setAcceptDrops(True)        # SolidWorks: drag a command from the list onto a direction
         self.count = "4"
         self.changed = None              # the dialog's refresh, set by it
         self.highlight = None            # direction index under a drag
@@ -2457,8 +2457,8 @@ class GestureRing(QtWidgets.QWidget):
         return best
 
     def _assign(self, key, index, keep=False):
-        ""
-
+        """Puts key on direction index (None: off the ring). keep: Ctrl+drag, so the command stays where it
+        was too and is copied rather than moved, as in SolidWorks."""
         keys = list(gesture_keys(self.count, self.mode))
         if not keep:
             keys = [k if k != key else "" for k in keys]

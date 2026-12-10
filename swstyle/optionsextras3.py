@@ -230,7 +230,7 @@ def _wrap():
 
             def after_rebuild(doc, _old=old_after):
                 if str(_kept(REBUILD_ERROR)) == "Continue":
-                    return None
+                    return None         # SolidWorks goes on without the What's Wrong box
                 return _old(doc)
             after_rebuild._fw_opt3 = True
             whatswrong.after_rebuild = after_rebuild

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Drawing sketch hatch and sketch pictures in drawings, as in SolidWorks 2024 (extapps85).
 
+Sketch hatch: Area Hatch/Fill clicked inside a closed drawing sketch entity (rectangle, polygon, circle, slot,
+ellipse, closed spline) hatches that sketch profile. System Options > Drawings > Display sketch hatch behind geometry
+puts such hatches under the view's model lines (on) or over them (off, SolidWorks' default).
 
-
-
-
-
-
-
-
-
+Sketch pictures: a part's Sketch Picture (Tools > Sketch Tools > Sketch Picture, an image plane kept with its sketch)
+shows in each drawing view that looks square at it, at its place, size and angle, under the view's lines, while
+System Options > Drawings > Display sketch pictures in drawings is ticked. The pictures follow the view (move, scale)
+and are made again when the view's direction or the picture changes; unticked, they are taken off.
+"""
 
 _FW_SEEN = set()
 
@@ -93,9 +93,9 @@ def mark_hatch(hatch, view):
 
 
 def clear_faces(doc):
-    ""
-
-
+    """A view with something under its lines (a sketch hatch behind geometry, a sketch picture) draws its faces
+    clear, so that it shows through (TechDraw fills a view's faces; SolidWorks' drawing views have no fill). The
+    view's own face transparency comes back when nothing is under it any more."""
     under = set()
     if option(HATCH_ROW, False):
         under |= {getattr(o, "SWHatchView", "") for o in doc.Objects if getattr(o, "SWHatchSketch", False)}

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks lets Esc stop a view change while it is still turning (Normal To, a standard view, Zoom to
+Fit), and says so on the status bar while the view moves. FreeCAD animates these view changes too, but
+Esc did nothing to them.
 
-
-
-
-
-
+A light timer watches the active 3D view's camera. When the camera moves with no mouse button held, the
+view is animating: the status bar says Esc stops it, and Esc stops it where it is (FreeCAD's
+stopAnimating). Esc does nothing more then, as in SolidWorks; at any other time it works as before."""
 
 _FW_SEEN = set()
 

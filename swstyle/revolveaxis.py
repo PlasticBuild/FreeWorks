@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Revolve about the sketch's centerline, as SolidWorks does.
 
+SolidWorks' Revolve (and Revolved Cut) takes the sketch's centerline as the
+Axis of Revolution when the sketch has one. FreeCAD's Revolution and Groove
+start on the sketch's vertical axis whatever the sketch holds, so a part
+drawn beside its centerline revolves about the wrong axis until the axis is
+picked again.
 
-
-
-
-
-
-
-
-
-
-
+When a new Revolution or Groove opens its panel and its sketch has exactly
+one construction line (SolidWorks' centerline), the panel's axis is set to
+that line, the way choosing "Construction line 1" by hand does. With two or
+more centerlines it is left for the user to pick, as SolidWorks asks.
+"""
 
 _FW_SEEN = set()
 
@@ -113,10 +113,10 @@ _MUTED = []
 
 
 def _quiet_first_compute(feature):
-    ""
-
-
-
+    """A Revolve just made on a sketch with no centerline: FreeCAD's command points it at the sketch's
+    vertical axis and computes once, and the rectangle crosses that axis, so "Revolve axis intersects the
+    sketch" lands in the Report view and the notification area. SolidWorks shows nothing here (it waits for
+    the axis pick), so errors are held back until the command's own compute is over."""
     import time
     try:
         if _MUTED or time.time() - _FRESH.get(feature.Document.Name + "." + feature.Name, 0) > 5.0:

@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Undercut Analysis (Evaluate): which faces a two-part mould pulling apart along a
+direction could not release.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Each face is sampled; from each sample a ray goes out along the direction of pull (direction 1)
+and against it (direction 2), and a sample is seen from a side when its ray leaves the part
+without hitting it. A face that faces direction 1 (its normal has a part along the pull) is:
+- No undercut when every sample is seen from direction 1;
+- Direction 1 undercut when only some are (the part hangs over it);
+- Occluded undercut when none is.
+Faces facing direction 2 are judged the same way from below (Direction 2 undercut). A face
+whose normal turns from one side to the other is a Straddle undercut; a face along the pull
+(a wall) is No undercut when seen whole from either side, and Occluded when some of it is seen
+from neither. The faces are coloured while the window is open, with a count per class; as in
+Draft Analysis, a planar face or a straight edge picked before Calculate sets the direction.
+"""
 
 _FW_SEEN = set()
 
@@ -112,8 +112,8 @@ def analyse(shape, pull):
 
 
 class UndercutWindow(evaluate.ReportWindow):
-    ""
-
+    """SolidWorks: Evaluate > Undercut Analysis: Direction of Pull, then the face classes with
+    their colours and counts."""
 
     def __init__(self):
         super().__init__("Undercut Analysis", ["Undercut faces", "Faces"])

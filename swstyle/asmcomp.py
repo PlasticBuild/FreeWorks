@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The component commands of SolidWorks' assembly right-click menus (screen read 2, A1 and A2),
+in Python: Open Part in Position, Open Drawing, Suppress / Set to Resolved, Temporary Fix/Group,
+Form New Subassembly, Make Independent, Component Display, Set to Lightweight, Reload and
+Replace Components.
 
-
-
-
-
-
+The menus themselves are built by the right-click menus (rcmenus); they take these entries from
+asmmenu.sw_component_items and asmmenu.sw_component_rows."""
 
 _FW_SEEN = set()
 
@@ -28,7 +28,7 @@ from PySide import QtCore, QtWidgets
 
 from . import asmcore as ac
 
-SUPPRESS_PROP = "FwComponentSuppressed"
+SUPPRESS_PROP = "FwComponentSuppressed"     # the component is suppressed (SolidWorks' Suppress)
 SUPPRESSED_MATES_PROP = "FwSuppressedWith"  # the mates its suppression suppressed
 TEMP_PROP = "FwTemporaryFix"                # a fix or group joint made by Temporary Fix/Group
 LIGHT_PROP = "FwLightweight"
@@ -49,7 +49,7 @@ def _tell(title, text):
                                     QtWidgets.QMessageBox.Ok, Gui.getMainWindow())
         box.setObjectName("FW_ComponentMessage")
         box.setAttribute(QtCore.Qt.WA_DeleteOnClose)
-        box.open()
+        box.open()          # window modal, as SolidWorks' message; the caller goes on
     App.Console.PrintMessage("%s: %s\n" % (title, text))
 
 
@@ -137,7 +137,7 @@ def drawing_files(path):
 
 
 def open_drawing(comp):
-    ""
+    """The drawing of the component's part, opened; SolidWorks says so when there is none."""
     doc = part_document(comp)
     if doc is None:
         doc = comp.getLinkedObject(True).Document if hasattr(comp, "getLinkedObject") else None
@@ -180,6 +180,8 @@ def suppress(comp, on=True, solve=None):
         setattr(comp, SUPPRESS_PROP, True)
         if comp.ViewObject is not None:
             comp.ViewObject.Visibility = False
+        else:
+            comp.Visibility = False
     else:
         for name in getattr(comp, SUPPRESSED_MATES_PROP, []) or []:
             j = comp.Document.getObject(name)
@@ -189,6 +191,8 @@ def suppress(comp, on=True, solve=None):
         setattr(comp, SUPPRESS_PROP, False)
         if comp.ViewObject is not None:
             comp.ViewObject.Visibility = True
+        else:
+            comp.Visibility = True
     _with_seed(asm, comp, on)
     if (not on) if solve is None else solve:
         ac.solve(asm)
@@ -199,9 +203,9 @@ WITH_SEED_PROP = "FwSuppressedWithSeed"
 
 
 def _with_seed(asm, comp, on):
-    ""
-
-
+    """rv32: a component pattern's seed suppressed takes its instances with it, as SolidWorks does
+    (an instance depends on its seed); Set to Resolved on the seed brings back those it took, not
+    an instance suppressed on its own before."""
     try:
         from . import asmcpattern as cp
         if on:
@@ -380,8 +384,8 @@ def _virtual_name(doc):
 
 
 def virtual_assembly(doc):
-    ""
-
+    """A new empty assembly kept inside doc (SolidWorks' virtual subassembly [Assem1^Top]),
+    not shown on its own: the subassembly component shows it."""
     name = _virtual_name(doc)
     sub = doc.addObject("Assembly::AssemblyObject", "Assembly")
     sub.Type = "Assembly"
@@ -452,14 +456,18 @@ def save_sub_external(asm, comp, path=None):
     return form_new_subassembly(asm, comps, path=path, virtual=False)
 
 
-def form_new_subassembly(asm, comps, path=None, virtual=None):
-    ""
-
-
-
+def form_new_subassembly(asm, comps, path=None, virtual=None, origin=None):
+    """The picked components move into a new subassembly, inserted here in their place; the
+    mates among them go with them. As SolidWorks, it is virtual ([Assem1^Top], kept in this
+    document); with a path (Save Assembly in External File) it is the file Assem1.FCStd.
+    origin (asmpkg378, SW read 1127b): the subassembly's origin in this assembly's frame (None: this
+    assembly's own origin, "Reuse the parent assembly origin"); the components keep where they are.
+    Returns the subassembly component."""
     comps = [c for c in comps if c is not None and not ac.is_subassembly(c)]
     if not comps:
         return None
+    origin = App.Placement(origin) if origin is not None else App.Placement()
+    inside = {c: origin.inverse().multiply(c.Placement) for c in comps}     # each where it is, in the new frame
     if virtual is None:
         virtual = path is None
     top_doc = asm.Document
@@ -471,7 +479,7 @@ def form_new_subassembly(asm, comps, path=None, virtual=None):
         name = _next_assembly_name(folder)
         path = path or os.path.join(folder, name + ".FCStd")
         try:
-            new_doc = App.newDocument(name, name, True, False)
+            new_doc = App.newDocument(name, name, True, False)    # no window of its own, as SolidWorks
         except TypeError:
             new_doc = App.newDocument(name)
         sub = ac.make_assembly(new_doc)
@@ -487,14 +495,14 @@ def form_new_subassembly(asm, comps, path=None, virtual=None):
         link = sub.newObject("App::Link", "Component")
         link.LinkedObject = target
         link.Label = c.Label
-        link.Placement = c.Placement
+        link.Placement = inside[c]
         copies[c] = link
         configs[link] = config
     sub.Document.recompute()
     for link, config in configs.items():
         asmreorg._same_configuration(link, config)
     first = copies[comps[0]]
-    ac.fix(sub, first)
+    ac.fix(sub, first)          # SolidWorks fixes the first component of a new subassembly
     # the mates among the picked components go with them
     from . import asmmenu
     moved = []
@@ -518,18 +526,18 @@ def form_new_subassembly(asm, comps, path=None, virtual=None):
         except Exception as error:
             App.Console.PrintLog("FreeCAD: form new subassembly, mate %s: %s\n" % (j.Label, error))
     ac.solve(sub)
-
+    # SolidWorks leaves the components where they were: the solve can slide one along a mate that
     # lets it (a piston along its pin, which only the bore in the top assembly held)
     solved = {l: App.Placement(l.Placement) for l in copies.values()}
     for c, l in copies.items():
-        l.Placement = c.Placement
+        l.Placement = inside[c]
     if not all(ac.satisfied(j) for j in ac.mates(sub) if not getattr(j, "Suppressed", False)):
         for l, p in solved.items():
             l.Placement = p
     new_doc.recompute()
     if not virtual:
         new_doc.save()
-
+    # mates between a picked component and the rest stay in the top assembly, as SolidWorks keeps
     # them: made again on the component inside the new subassembly
     across = []
     for j in list(ac.mates(asm)):
@@ -558,7 +566,8 @@ def form_new_subassembly(asm, comps, path=None, virtual=None):
     was_fixed = any(c in fixed for c in comps)
     for c in comps:
         top_doc.removeObject(c.Name)
-    link = ac.insert(asm, sub, App.Placement())
+    link = ac.insert(asm, sub, origin)
+    link.Placement = origin
     if virtual:
         mark_virtual(asm, link)
     if was_fixed and link not in ac.grounded(asm):
@@ -620,7 +629,7 @@ def make_independent(asm, comp, path=None):
         _tell("Make Independent", "Save the part first.")
         return None
     if doc.isTouched() if hasattr(doc, "isTouched") else False:
-        doc.save()
+        doc.save()      # SolidWorks saves the part before copying it (never discards)
     stem, ext = os.path.splitext(doc.FileName)
     if path is None:
         n = 2
@@ -681,12 +690,12 @@ def _holder_refs(asm, holder):
 
 
 def make_nested_independent(comp):
-    ""
-
-
-
-
-
+    """Make Independent on a part inside a subassembly, picked in the top assembly (SolidWorks
+    makes the parent subassembly independent with it): this instance of the subassembly gets its
+    own copy of the subassembly file (Sub_2.FCStd) in which the part has its own copy (Plate_2.FCStd).
+    The subassembly's other instances, here and in other files, keep the old files; the top
+    assembly's mates on the parts inside it follow the new copies. Returns the new subassembly
+    document, or None. (asmpkg357; provisional until the SolidWorks read A3-3)"""
     from . import asmmenu
     got = asmmenu.inner_source(comp)
     holder = _holder(comp)
@@ -701,7 +710,7 @@ def make_nested_independent(comp):
         return None
     for d in (part_doc, sub_doc):
         if d.isTouched() if hasattr(d, "isTouched") else False:
-            d.save()
+            d.save()        # SolidWorks saves before copying (never discards)
     part_path = _next_copy(part_doc.FileName)
     sub_path = _next_copy(sub_doc.FileName)
     shutil.copyfile(part_doc.FileName, part_path)
@@ -831,8 +840,8 @@ def set_lightweight(comp, on=True):
 
 # ----------------------------------------------------------------------------- Reload
 def reload(comp):
-    ""
-
+    """Reload: the component's part read again from its file. A part with unsaved changes is not
+    thrown away: SolidWorks asks, and here it says to save first."""
     doc = part_document(comp)
     if doc is None or not doc.FileName:
         return False
@@ -868,6 +877,6 @@ def replace_component(asm, comp, target, all_instances=False):
 
 
 def replace_dialog(comp):
-    ""
+    """SolidWorks' Replace Components PropertyManager (it was a file dialog)."""
     from . import asmreplacecomp
     return asmreplacecomp.start(comp)

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""The Custom Bend Allowance rows of SolidWorks' flange PropertyManagers (Edge Flange, Miter Flange, Hem,
+Jog, Sketched Bend, Swept Flange): K-Factor, Bend Table, Bend Allowance, Bend Deduction or Bend
+Calculation. SheetMetal bends with a K-Factor, so each choice is turned into the K-Factor it gives for the
+feature's bend (its thickness, radius and angle); the choice and its value stay on the feature."""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtWidgets

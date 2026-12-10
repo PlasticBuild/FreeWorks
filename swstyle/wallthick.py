@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
+"""Wall thickness as SolidWorks' Thickness Analysis reads it: the diameter of the biggest ball that
+touches the surface at a point and stays inside the part."""
 import FreeCAD as App
 import Part
 
@@ -75,11 +75,11 @@ def thickness_at(solid, point, normal, limit=None, on_surface=False):
 
 
 def face_thickness(solid, face, n=5, corners_zero=False):
-    ""
-
-
-
-
+    """A face's thickness from n x n samples. A sample whose ball reaches the face's own edge
+    (thickness = twice its distance to the edge, within 5 %) is limited by the corner, not by the
+    wall. corners_zero (SolidWorks' Treat corners as zero thickness): the thinnest sample of all.
+    Otherwise the thinnest sample not limited by a corner; when every sample is, the face lies in a
+    wall no thicker than its thickest sample (a sheet's end face), so that one."""
     try:
         u0, u1, v0, v1 = face.ParameterRange
         edges = Part.Compound(face.Edges)

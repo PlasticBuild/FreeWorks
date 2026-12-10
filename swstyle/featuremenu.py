@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menu in the graphics area while a feature PropertyManager is open.
 
+SolidWorks 2024 (screen read 2026-11-02, items 12-14): no icon row and no chevron. Box Selection,
+Lasso Selection, Select Other, Clear Selections, Zoom/Pan/Rotate >, OK, Cancel, then the feature's
+own items, then Customize Menu:
+- Extrude and Cut: "Direction 1" with Reverse Direction and the end conditions (the one in use
+  ticked), "Direction 2" with Direction 2 Off and its end conditions; Select Midpoint on an edge.
+- Fillet and Chamfer: Tangent Propagation and Multiple Radius (the page's own check boxes), and
+  on an edge Select Midpoint and Select Loop.
+- Shell: Check Body/Faces, Display Mesh, Display Curvature (drawn over the body until the page
+  closes) and Shell Outward.
+Fillet and Chamfer with their items picked: a right-click in empty space is OK and no menu opens.
+Shell takes its first right-click in empty space as OK; when that fails, the next one opens the menu.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The press is kept from FreeCAD and the menu shows on the release, as sketchtoolmenu does; a
+right-drag still starts a mouse gesture (gestures holds the press and replays it when the button
+comes up without a drag). The item under the pointer is not picked by the right-click: it would
+go into the PropertyManager's selection box. Mod/FreeWorks FeatureMenu false gives FreeCAD's menu
+back.
+"""
 
 _FW_SEEN = set()
 
@@ -52,7 +52,7 @@ def enabled():
 
 
 def page():
-    ""
+    """FreeWorks' own Fillet, Chamfer, Shell or Draft page when one is open."""
     try:
         from . import filletpm
         p = filletpm.current()
@@ -77,7 +77,7 @@ def _dialog_open():
 
 
 def edited():
-    ""
+    """The feature being made or edited in a PropertyManager, else None (the page for FreeWorks' own)."""
     p = page()
     if p is not None:
         return getattr(p, "feature", None) or p
@@ -87,11 +87,11 @@ def edited():
         return MATE
     obj = _in_edit()
     if obj is None:
-
-
-
+        # FreeWorks' own PropertyManagers (sheet metal, weldments, surfaces ...) open without an
+        # object in edit: any PropertyManager with OK and Cancel gets SolidWorks' menu
+        # pkg427: also one of FreeWorks' own pages still waiting for its sketch or first pick (OK not
         # ready yet: Extrude, Revolve, Rib, Base Flange ...): its Cancel is there, so it gets the menu,
-
+        # without OK. v2: FreeWorks' pages only; other workbenches' panels (Draft Line, Part Boolean)
         # keep FreeCAD's own menu and their Finish / Close items
         if _sketch3d_open():
             return None
@@ -126,7 +126,7 @@ def _sketch3d_open():
 
 
 def _own_page():
-    ""
+    """True while the task panel holds one of FreeWorks' own pages (its form carries swstyle_pm_title)."""
     try:
         window = Gui.getMainWindow()
         for w in window.findChildren(QtWidgets.QWidget):
@@ -149,8 +149,8 @@ def _class_chain(w):
 
 
 def _button(role):
-    ""
-
+    """The task panel's OK or Cancel (FreeWorks hides the box behind its check and cross: hidden
+    ones count)."""
     try:
         window = Gui.getMainWindow()
     except Exception:
@@ -244,9 +244,9 @@ def _page_type(p=None):
 
 
 def right_click_accepts(on_model=False):
-    ""
-
-
+    """SolidWorks (screen read 13b, 14): with the PropertyManager's items picked, a right-click
+    in empty space is OK and no menu opens (Fillet, Chamfer). Shell takes its first one as OK
+    too; when that fails the PropertyManager stays and the next right-click opens the menu."""
     if on_model:
         return False        # only a right-click in empty space is OK; on the model the menu opens
     p = page()
@@ -300,7 +300,7 @@ def _selection_items():
     clear = clearable()
     if clear is not None:       # pkg260: nothing picked, nothing to clear: left out, not greyed (no dead controls)
         out.append(rcmenus.action("ClearSelections", rcmenus.T_CLEAR, clear))
-    try:
+    try:                        # selmanrow-1127: SolidWorks' SelectionManager while Sweep/Loft/Boundary take picks
         from . import selman
         sm = selman.menu_action()   # None when no page takes model picks: left out, not greyed
         if sm is not None:
@@ -308,7 +308,7 @@ def _selection_items():
     except Exception as _fw_err:
         _fw_log("featuremenu.py:selman", _fw_err)
     out.append(rcmenus.zoom_menu())
-
+    # SolidWorks' own green check and red cross (PATCH-MERGE features/373, Look audit row 21), as on the
     # PM's graphics-area menu (pmconfirm.view_menu); Qt's Windows icons only when those cannot be had
     style = QtWidgets.QApplication.style()
     ok_icon = cancel_icon = None
@@ -361,7 +361,7 @@ def _direction_items():
     return out
 
 
-
+# SolidWorks' Direction 2 end conditions (screen read 12a) and FreeCAD's side 2 modes for them
 DIRECTION2_ITEMS = ("Blind", "Up To Vertex", "Up To Surface", "Offset From Surface", "Up To Body")
 SIDE2_MODES = {"Blind": ("Blind", "Dimension", "Length"), "Up To Vertex": ("Up To Surface", "Up to face", "UpToFace"),
                "Up To Surface": ("Up To Surface", "Up to face", "UpToFace"),
@@ -407,7 +407,7 @@ def _set_side2(second, text):
 
 
 def _panel_of(widget):
-    ""
+    """The Python PropertyManager that holds widget (FreeWorks' sheet metal pages keep no global)."""
     import gc
     if widget is None:
         return None
@@ -469,7 +469,7 @@ class _DepthPick:
 
 DEPTH_PICK = _DepthPick()
 
-
+# SolidWorks' Base Flange end conditions (screen read 2, B1)
 FLANGE_END1 = ("Blind", "Up To Vertex", "Up To Surface", "Offset From Surface", "Mid Plane")
 FLANGE_END2 = ("Blind", "Up To Vertex", "Up To Surface", "Offset From Surface")
 
@@ -576,8 +576,8 @@ def _pointer_point(view, plane_point, plane_normal):
 
 
 def edge_flange_height(panel, view=None):
-    ""
-
+    """SolidWorks (screen read 2, B2): the flange height follows the pointer, so a right-click
+    sets it where the pointer is. The height is measured along the flange, from its edge."""
     view = view or Gui.ActiveDocument.ActiveView
     obj, base = panel.obj, panel.base
     sub = panel.edges.item(0).text()
@@ -644,8 +644,8 @@ def _shell_items(p):
 
 
 def _flex_items():
-    ""
-
+    """Flex (features/165): Reset Flex, Align Trim Plane Axis / Bend Axis to Selection, Center and
+    Align to Principle, as SolidWorks' right-click menu during Flex."""
     obj = _in_edit()
     if obj is None or "FlexType" not in getattr(obj, "PropertiesList", []):
         return None
@@ -658,9 +658,9 @@ def _flex_items():
 
 
 def items(edge=None):
-    ""
-
-
+    """SolidWorks 2024 (screen read 12-14): Box Selection, Lasso Selection, Select Other, Clear
+    Selections, Zoom/Pan/Rotate >, OK, Cancel, then the feature's own items, then Customize Menu.
+    No chevron and no icon row."""
     mate = _mate_panel()
     if mate is not None:
         from . import asmviewmenu
@@ -929,7 +929,7 @@ class FeatureMenu(QtCore.QObject):
             return None
         flange = edge_flange_panel()
         if flange is not None:
-            edge_flange_accept(flange)
+            edge_flange_accept(flange)      # SolidWorks: no menu, OK with the height at the pointer
             return None
         edge = _edge_under_pointer()
         if right_click_accepts(edge is not None or _model_under_pointer()):

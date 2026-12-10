@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' face hover: the face under the pointer is outlined, not filled.
 
+SolidWorks lights up the edges around a face in orange while the pointer is over it and fills
+the face only once it is picked (blue). FreeCAD fills the hovered face with its preselection
+colour, which its lighting turns from orange into yellow (Ati 03:17Z). Here a hovered face's
+preselection is cleared as soon as FreeCAD sets it, so nothing is filled, and its boundary edges
+are drawn in the preselection colour over the model instead. A hovered edge goes the same way:
+FreeCAD draws a preselected edge lit, about 1.85 times brighter, so orange (255,140,0) came out
+yellow (255,255,10) on screen (Ati: "if I click on a edge its yellow not orange"); the edge is
+drawn unlit in the exact colour instead. Corners keep FreeCAD's own preselection. A click still picks the face: FreeCAD picks from the pointer, not from
+the preselection. Off inside a sketch, where the Sketcher does its own hover.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Edges come before faces near the pointer, as in SolidWorks: with the pointer on a face but within
+the pick radius of one of that face's edges, the edge is the one hovered, outlined and picked.
+FreeCAD gives the face the pick there, right on the line of an outside edge too (a click on the
+middle of a part's top-left edge picked the top face, E1 2026 Fillet). A PropertyManager box that
+takes faces only, or a selection filter without edges, keeps the face.
+"""
 
 _FW_SEEN = set()
 
@@ -424,13 +424,13 @@ LAST_NEAR = []      # [edge subname, nearest screen point on it, pointer] from t
 
 
 def ray_edge(doc, at):
-    ""
-
-
-
-
-
-
+    """(document, object, edge subname, (x, y, z)) of the edge that the active view's own pick finds
+    at the pointer (at, view pixels with y up), or None. doc: unused, kept for callers (FreeCAD's
+    hover names a part kept in its own file by that file's document, not the assembly's).
+    Where a shaft fills a hole, the hole's edge lies on the shaft's face: the view's pick sees the
+    edge, but FreeCAD's hover and click in an assembly take the shaft's face, or nothing. A sketch
+    drawn on a face of the part: the pick gives the face, the curve lies on it (_edge_on_face).
+    SolidWorks gives the edge or curve in both."""
     try:
         view = Gui.ActiveDocument.ActiveView
         # one pick along the whole ray: its first record is what getObjectInfo gives
@@ -477,8 +477,8 @@ def _hit(info):
 
 
 def _edge_on_face(view, at, many, face):
-    ""
-
+    """An edge of another object lying on the face hit (a sketch drawn on the part's face): the view's
+    pick gives the face, SolidWorks gives the curve. None when there is none."""
     try:
         d = App.Vector(*view.getViewDirection())
         mm = (App.Vector(*view.getPoint(int(at[0]) + 1, int(at[1]))) - App.Vector(*view.getPoint(int(at[0]), int(at[1])))).Length
@@ -500,9 +500,9 @@ def _edge_on_face(view, at, many, face):
 
 
 def face_under(doc, obj, edge_sub, at):
-    ""
-
-
+    """The face of the edge edge_sub right under the pointer (at, view pixels with y up), or None.
+    FreeCAD's pick radius gives an edge a click a few pixels inside the face next to it; a box that
+    takes faces only gets that face, as in SolidWorks."""
     import Part
     element = edge_sub.rsplit(".", 1)[-1]
     prefix = edge_sub[:len(edge_sub) - len(element)]
@@ -605,7 +605,7 @@ class _Observer:
     def setPreselection(self, doc, obj, sub):
         self.owner.preselected(doc, obj, sub)
 
-
+    # look-audit MF-1 (BB25): picked corners drawn as SolidWorks' dot (PickedCorners)
     def addSelection(self, *args):
         PICKED.changed()
 
@@ -620,9 +620,9 @@ class _Observer:
 
 
 class PickedCorners:
-    ""
-
-
+    """A picked corner as SolidWorks draws it: a dot the size of the hovered one (POINT_PX) in the exact
+    pick colour. FreeCAD lights its picked point, so the edge pick blue #53a9ff came out pale cyan
+    #a3ffff, and draws it at the part's Point Size (2 px), nearly lost on the model (look audit MF-1)."""
 
     def __init__(self):
         self.nodes = []             # (scene graph, node)
@@ -755,7 +755,7 @@ class FaceHover(QtCore.QObject):
             edge = near_edge(doc, obj, sub)
             if edge is not None:
                 self.won = (doc, obj, sub, edge)
-                sub = edge
+                sub = edge                      # the edge by the pointer wins, as in SolidWorks
                 self.edge_first += 1
             else:
                 self.won = None
@@ -978,7 +978,7 @@ class FaceHover(QtCore.QObject):
         if self.key != (doc, obj, sub):
             return                              # the pointer moved on already
         if self.pressed and not self.held:
-
+            # a middle or right button turns or pans the view: SolidWorks shows no hover outline then, and
             # finding the outline's seen stretches cost 0.2 s at each turn's start on a 150-part assembly
             self.key = None
             return
@@ -1091,7 +1091,7 @@ class FaceHover(QtCore.QObject):
                 return
         if leaf.startswith("Edge") and mine.startswith("Face"):
             # a Selection Filter that refuses the edge FreeCAD finds there: the face behind it stays
-
+            # outlined (boxselect.py puts it up from the pointer, as SolidWorks does)
             try:
                 from . import selfilter
                 top = App.getDocument(doc).getObject(self.key[1])
@@ -1109,7 +1109,7 @@ class FaceHover(QtCore.QObject):
             t.stop()
         if self.node is not None and self.root is not None:
             try:
-                self.root.removeChild(self.node)
+                from . import scenedetach; scenedetach.detach_later(self.root, self.node)   # issue #17: not mid-traversal
             except Exception as _fw_err:
                 _fw_log("facehover.py:624", _fw_err)
         had = self.key is not None

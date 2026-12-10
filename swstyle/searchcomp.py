@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Component commands that only live in the right-click menu, found by Search Commands as in SolidWorks.
 
-
-
-
-
-
-
+Add SpeedPak, Remove SpeedPak, Replace Components, Dissolve Subassembly, Make Subassembly Flexible/Rigid, Form New Subassembly, Make
+Independent, Make Virtual, Temporary Fix/Group, Set to Lightweight/Resolved, Component Properties, Copy with Mates, View Mates and the
+rest of the component menu (asmmenu.component_items + sw_component_items) become real FreeCAD commands. They run on the selected
+component, exactly the entry the right-click menu would run (same function, same undo step), and are greyed (not runnable) when no
+component of an assembly is picked or the entry does not apply to it; the hover tip in the list says what is needed.
+"""
 
 _FW_SEEN = set()
 
@@ -29,7 +29,7 @@ try:
 except ImportError:
     Gui = None
 
-
+# SolidWorks label of the menu entry (as asmmenu builds it)
 LABELS = ("Add SpeedPak", "Remove SpeedPak", "Replace Components", "Dissolve Subassembly", "Make Subassembly Flexible",
           "Make Subassembly Rigid", "Form New Subassembly", "Make Independent", "Make Virtual", "Temporary Fix/Group",
           "Release Temporary Fix/Group", "Set to Lightweight", "Set to Resolved", "Component Properties...", "Copy with Mates",

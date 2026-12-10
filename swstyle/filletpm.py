@@ -1,38 +1,38 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Fillet and Chamfer PropertyManagers.
 
+SolidWorks opens Fillet and Chamfer with the Items box already taking picks: click edges,
+faces or a feature in the tree, in any order, before or after typing the size; a second click
+on an item takes it out again. The part stays on screen and a yellow preview shows the result
+while the PropertyManager is open (Full preview, Partial preview = the last item only,
+No preview), and a callout on the last picked item shows the size, which can be typed there.
+FreeCAD's own panels need their "Select" button pressed first, hide the part while picking and
+offer "Show final result" instead of the preview.
 
+Shell and Draft work the same way (Faces to Remove; Neutral Plane then Faces to Draft).
 
+These pages build FreeCAD's PartDesign::Fillet, ::Chamfer, ::Thickness and ::Draft in the active body, the same
+objects FreeCAD makes. Any start of FreeCAD's Fillet or Chamfer (its ribbon button, the
+context toolbar, Edit Feature, a double-click in the tree) ends on these pages: FreeCAD's own
+panel is closed the moment it opens and this page takes its picks and values.
 
+Editing a fillet offers Chamfer under Fillet Type, editing a chamfer offers Fillet under
+Chamfer Type: the feature is replaced in place by the other kind with the same items, as in
+SolidWorks.
 
+    Fillet:  Items To Fillet -> Base (edges, faces); a feature in the tree -> Use all edges
+             Radius -> Radius
+    Chamfer: Angle Distance -> ChamferType "Distance and Angle" (Size, Angle)
+             Distance Distance -> "Equal distance" (Symmetric) / "Two distances" (Asymmetric)
+             Flip direction -> FlipDirection
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Built in Python where FreeCAD has nothing: Multi Radius Fillet (multiradius.py), Vertex
+chamfer (vertexchamfer.py), Shell multi-thickness (multishell.py), Select through faces.
+Offset Face and Face Face chamfers (offsetchamfer.py), Asymmetric fillet and the Conic Rho /
+Conic Radius / Curvature Continuous profiles (conicfillet.py). Setbacks, Partial Edge Parameters,
+Round corners and Keep features off: setbackfillet.py; Overflow type: conicfillet.py. Tangent propagation off: conicfillet.py makes only the
+picked edges. FreeCAD keeps features. The check keeps the feature as one Undo step; the cross or Esc takes it back.
+"""
 
 _FW_SEEN = set()
 
@@ -115,12 +115,12 @@ PARAMS = paths.PARAM_PATH + "/FilletChamfer"     # shared with filletchamfer.py 
 FILLET, CHAMFER = "PartDesign::Fillet", "PartDesign::Chamfer"
 SHELL, DRAFT = "PartDesign::Thickness", "PartDesign::Draft"
 PREVIEWS = ("Full preview", "Partial preview", "No preview")
-
-
+# Partial Edge Parameters conditions: (shown on the page as SolidWorks names them, stored on the feature)
+# features-481: SolidWorks 2024's four (SW read 040b, FE-10): None, Distance Offset, Percentage Offset, Reference Offset
 PARTIAL_SHOWN = (("None", "None"), ("Distance Offset", "Distance"), ("Percentage Offset", "Percentage"),
                  ("Reference Offset", "Reference"))
 PARTIAL_PERCENT, PARTIAL_REFERENCE = 2, 3
-PARTIAL_PURPLE = "#a03cc8"
+PARTIAL_PURPLE = "#a03cc8"      # SW's purple-edged pick box of a Reference Offset
 FILLET_TYPES = (    # (tooltip, icon family, command): Constant Size is this page
     ("Constant Size Fillet", "FEATURES_FILLET", None),
     ("Variable Size Fillet", "FEATURES_VARIABLE_FILLET", "SWStyle_VariableFillet"),
@@ -250,7 +250,7 @@ def to_base(base, obj, sub):
             if _same_face(element, f):
                 return "Face%d" % i
         # a face the preview has trimmed (its neighbour's edges rounded): the base face it is part of,
-
+        # as SolidWorks takes a face picked on the previewed part
         inside = _point_inside(element)
         if inside is not None:
             for i, f in enumerate(base.Shape.Faces, 1):
@@ -346,8 +346,8 @@ def _self_crossing(shape, most=400):
 
 
 def _section_curves(faces, count=6):
-    ""
-
+    """SolidWorks draws a fillet's preview with yellow cross-section curves across the round
+    (ChatGPT F11-04): curves across each curved face, the short way."""
     out = []
     for face in faces[:60]:
         try:
@@ -427,7 +427,7 @@ class Overlay:
         self._lines(self.picks, edges, EDGE_BLUE, 3)
 
     def show_hint(self, edges):
-        ""
+        """The edges a selection toolbar button would add, in magenta (SolidWorks)."""
         if self.root is None:
             return
         self.hints.removeAllChildren()
@@ -510,8 +510,8 @@ class Overlay:
             sep.addChild(node)
 
     def show_preview(self, faces, sections=True):
-        ""
-
+        """sections: the fillet's yellow cross-section curves (SolidWorks draws them on a fillet's
+        round, not on an extrude's preview)."""
         if self.root is None:
             return
         self.preview.removeAllChildren()
@@ -551,15 +551,15 @@ class Overlay:
     def remove(self):
         if self.root is not None:
             try:
-                self.view.getSceneGraph().removeChild(self.root)
+                from . import scenedetach; scenedetach.detach_later(self.view.getSceneGraph(), self.root)   # issue #17: not mid-traversal
             except Exception as _fw_err:
                 _fw_log("filletpm.py:500", _fw_err)
             self.root = None
 
 
 class Callout(QtWidgets.QFrame):
-    ""
-
+    """SolidWorks' callout on the last picked item: "Radius: 10mm" (Fillet), "Distance: 10mm /
+    Angle: 45deg" (Chamfer); click a value to type a new one."""
 
     def __init__(self, panel, view_widget):
         super().__init__(view_widget)
@@ -625,6 +625,13 @@ class Callout(QtWidgets.QFrame):
         self.place()
 
     def _typed(self, n=0):
+        try:
+            self._typed_now(n)
+        except RuntimeError as _fw_err:
+            # latepick050: the box lost focus after its page closed (the callout outlives the page): nothing to set
+            _fw_log("filletpm.py:typed-late", _fw_err)
+
+    def _typed_now(self, n=0):
         if n >= len(self.setters):
             return
         unit, setter = self.setters[n]
@@ -677,8 +684,8 @@ def _view_widget():
 
 # --------------------------------------------------------------------------- page parts
 def _box(title, collapsed=False, bare=False):
-    ""
-
+    """One task box. bare: no title row (SolidWorks' Manual | FilletXpert tabs sit right
+    under the check and cross, outside any group)."""
     w = QtWidgets.QWidget()
     w.setWindowTitle(title)
     w.setProperty("swstyle_pm_collapsed", collapsed)
@@ -726,9 +733,9 @@ def name_headers(form):
 
 
 def collapse_boxes(form):
-    ""
-
-
+    """Folds the boxes SolidWorks shows folded (Setback Parameters, Multi-thickness Settings):
+    a click on the fold button of their task box header. A box the user left open on this
+    page stays open (SolidWorks keeps each PropertyManager's folds)."""
     for w in form:
         try:
             folded, bare = w.property("swstyle_pm_collapsed"), w.property("swstyle_pm_bare")
@@ -929,7 +936,7 @@ def _icon_button(parent, name, tip, family):
     try:
         from . import style
         if style.dark():
-
+            # SolidWorks' dark look: light text, the checked one a dark blue tile with a light blue
             # line (the Light colours drew blue text on blue here, PM dark audit)
             b.setStyleSheet(DARK_TOGGLE)
         else:
@@ -954,8 +961,8 @@ LIGHT_TOGGLE = ("QToolButton { color: #1e1e1e; background: #ffffff; border: 1px 
 
 
 def _xpert_title(tabs, index):
-    ""
-
+    """SolidWorks titles the page after the tab: "FilletXpert" / "DraftXpert" on the Xpert tab, the
+    Manual title (Fillet, Draft1) back on Manual (swreads-1119/pm-heights-1120 filletxpert, draftxpert)."""
     try:
         page = tabs
         while page is not None and not page.property("swstyle_pm_title"):
@@ -1002,10 +1009,10 @@ def _fw_retyped(spin):
 
 
 class _LengthSpin(QtWidgets.QDoubleSpinBox):
-    ""
-
-
-
+    """A length field in the document's units, as SolidWorks shows them (0.13in in an IPS part,
+    tester run05): value() and setValue() stay in mm; the text is FreeCAD's user string for the
+    active document's unit system, and typed text may carry any unit (0.125, 0.125in, 3mm).
+    The value keeps 6 decimals, so 0.125in is not cut to 0.12."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1013,10 +1020,10 @@ class _LengthSpin(QtWidgets.QDoubleSpinBox):
 
     @staticmethod
     def _unit():
-        ""
-
-
-
+        """(factor to mm, unit text) of the document's length unit, as SolidWorks' unit system
+        names it: inch in an Imperial part, mm in a metric one. FreeCAD's preferred unit for a
+        small value is thou in the Imperial schema (tester run07: {39.37 thou}, and a typed 0.125
+        read as thou), so the unit is the one FreeCAD picks for one inch."""
         try:
             text, factor, unit = App.Units.Quantity(25.4, App.Units.Length).getUserPreferred()
             factor = float(factor) or 1.0
@@ -1037,14 +1044,14 @@ class _LengthSpin(QtWidgets.QDoubleSpinBox):
 
     @staticmethod
     def text_of(value):
-        ""
-
+        """SolidWorks' way: the number in the document's unit, then the unit (0.125in, 10.00mm).
+        The document's decimals, or more when the value needs them (0.125 is never 0.13)."""
         factor, unit = _LengthSpin._unit()
         try:
             v = float(value) / factor
         except Exception:
             return "%.2fmm" % value
-        d = _LengthSpin._decimals()
+        d = _LengthSpin._decimals()         # SolidWorks' IPS default .12: 10 mm shows 0.39in
         for extra in range(d, 7):
             if abs(round(v, extra) - v) < 1e-9:
                 d = extra
@@ -1108,14 +1115,14 @@ def _spin(parent, name, suffix, low, high, decimals=2):
 
 
 class _ItemsList(QtWidgets.QListWidget):
-    ""
-
+    """The Items box: SolidWorks names (Edge<1>, Face<1>, the feature's name), light blue
+    while it takes picks; right-click Clear Selections / Delete."""
 
     def __init__(self, panel, name):
         super().__init__()
         self.panel = panel
         self.setObjectName(name)
-        self.setFixedHeight(56)
+        self.setFixedHeight(56)            # SolidWorks' Items box is about 55 px at 1440x900 (read 16); the dot under it drags it taller
         self.setStyleSheet("QListWidget { background: %s; }" % PICK_BLUE)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._menu)
@@ -1164,7 +1171,7 @@ class _SetTwoList(_ItemsList):
 
 
 class _FaceSetClick(QtCore.QObject):
-    ""
+    """A click in Face Set 1 or Face Set 2 makes it the box the next face goes to (SolidWorks)."""
 
     def __init__(self, panel, n, widget):
         super().__init__(widget)
@@ -1198,10 +1205,10 @@ class DressUpPanel:
     """What Fillet and Chamfer share: the items, the feature, the preview, check and cross."""
 
     TYPE = None
-    NUMBERED_TITLE = False
+    NUMBERED_TITLE = False  # pkg436: True where SolidWorks titles the new feature's PM with its name (Shell1)
 
     def _new_title(self, doc):
-        ""
+        """The PM title of a new feature: the feature's name-to-be where SolidWorks shows it, else TITLE."""
         if not self.NUMBERED_TITLE:
             return self.TITLE
         try:
@@ -1224,7 +1231,7 @@ class DressUpPanel:
         return None if self.items else "Select items."
 
     def __init__(self, doc, body, picks=(), feature=None, values=None, transaction=True):
-        self._vis_before = _shown_now(body)
+        self._vis_before = _shown_now(body)     # Cancel puts back what was shown (SolidWorks: Cancel changes nothing)
         global _current
         _current = self
         self.doc, self.body = doc, body
@@ -1298,6 +1305,8 @@ class DressUpPanel:
 
     def _when_shown(self, tries):
         try:
+            if not self.form:
+                return      # latepick050: the page closed before it was shown (its form is gone)
             first = self.form[0]
             if self.closing or not alive(first) or getattr(self, "_shown_done", False):
                 return
@@ -1332,7 +1341,7 @@ class DressUpPanel:
         except RuntimeError as _fw_err:
             _fw_log("filletpm.py:1058", _fw_err)
 
-
+    # SolidWorks opens the page with the main value (radius, distance, thickness, angle) focused
     # and its text selected, so the first keystrokes replace it
     FOCUS = None
 
@@ -1365,7 +1374,7 @@ class DressUpPanel:
     def remember(self):
         pass
 
-
+    # --- SolidWorks 2022+: Repair Missing References (Fillet and Chamfer)
     def _repair_row(self, box):
         self.repair_note = None
         if self.edit is None or self.edit.TypeId not in (FILLET, CHAMFER):
@@ -1427,7 +1436,7 @@ class DressUpPanel:
             tip = self.body.Tip
             shown = _features(self.body)
             if tip is not None and tip not in shown:
-                shown.append(tip)
+                shown.append(tip)       # FreeWorks' own features (FeaturePython) have no AddSubShape
             for f in shown:
                 want = f is tip
                 if f.ViewObject.Visibility != want:
@@ -1448,7 +1457,7 @@ class DressUpPanel:
         QtCore.QTimer.singleShot(0, lambda: self._picked(obj, sub, pnt))
 
     # --- Select through faces (Fillet and Chamfer Options): a click on a face near an edge
-
+    # hidden behind it takes that edge, as SolidWorks does with the option on
     def _through_box(self, parent):
         self.through = QtWidgets.QCheckBox("Select through faces", parent)
         self.through.setObjectName("SWSelectThroughFaces")
@@ -1484,8 +1493,8 @@ class DressUpPanel:
         return name
 
     def _corner_near(self, obj, sub, pnt, pixels=8):
-        ""
-
+        """Vertex chamfer takes corners only, like SolidWorks' vertex filter: a click a few pixels from a corner
+        of the edge or face under it picks that corner. FreeCAD gives the edge or face there (features-430)."""
         try:
             shape = obj.Shape
             edge = shape.getElement(sub)
@@ -1538,7 +1547,7 @@ class DressUpPanel:
             self._strip_after(before)
 
     def _strip_after(self, before):
-        ""
+        """The selection toolbar next to a newly picked edge (SolidWorks), else away."""
         strip = getattr(self, "strip", None)
         if strip is None or not alive(strip):
             return
@@ -1570,7 +1579,7 @@ class DressUpPanel:
         if not sub and self.FACES_ONLY:
             return False
         if not sub:
-
+            # A feature in the tree: the edges it made (SolidWorks' Features to Fillet); picked
             # again, they come out. The body, or a feature whose edges cannot be told: all edges.
             own = feature_edges(self.base, obj) if obj is not self.body and obj in _features(self.body) else None
             if own:
@@ -1600,7 +1609,7 @@ class DressUpPanel:
         if "" in self.items:
             self.items.remove("")
         if name in self.items:
-            self.items.remove(name)
+            self.items.remove(name)     # a second pick takes it out, as in SolidWorks
         else:
             self.items.append(name)
         return True
@@ -1619,7 +1628,7 @@ class DressUpPanel:
             self.update()
 
     def item_names(self):
-        ""
+        """SolidWorks' names in the box: Edge<1>, Face<1>... in pick order."""
         counts, names = {}, []
         for sub in self.items:
             if not sub:
@@ -1641,8 +1650,8 @@ class DressUpPanel:
         return self.feature
 
     def _new_native(self):
-        ""
-
+        """FreeCAD's own feature, named as SolidWorks (Draft1): the number is counted before
+        it exists (FreeCAD labels it "Draft001" once a cancelled one held "Draft")."""
         label = None
         try:
             from . import naming
@@ -1711,7 +1720,7 @@ class DressUpPanel:
                 if not bad and not same and self.TYPE == FILLET and len(self.items) > 1 and \
                         not f.Shape.isValid():
                     # OpenCascade "made" it but the solid fails its own check (the wheel's four hub
-
+                    # circles at R5): SolidWorks would round them, so OK tries it in passes
                     bad = True
                     self._brep_fail = True
                     text = ("The %s could not be made with these items at this size: try a "
@@ -1719,7 +1728,7 @@ class DressUpPanel:
                 if not bad and not same and self.TYPE in (FILLET, CHAMFER) and _self_crossing(f.Shape) and \
                         not self._base_crossing():
                     # OpenCascade's "valid" round wider than the wall folds through it (PM ff2):
-
+                    # SolidWorks refuses it
                     bad = True
                     text = ("The %s could not be made with these items at this size: try a "
                             "smaller value, or fewer items." % self.TITLE.lower())
@@ -1768,7 +1777,7 @@ class DressUpPanel:
         self._fill()
         self._draw()
         if not self.ok and getattr(self, "_brep_fail", False) and not getattr(self, "_live_retry", False):
-
+            # a few edges OpenCascade refuses: SolidWorks previews them, so FreeWorks' own fillet
             # (passes, overflow, corner blend) is tried at once; many edges wait for OK (slow)
             try:
                 few = len(self._edges_of_items()) <= 6
@@ -1782,10 +1791,10 @@ class DressUpPanel:
                     self._live_retry = False
 
     def _hair_less(self, f):
-        ""
-
-
-
+        """OpenCascade cannot make two fillets that meet exactly (R21 across a 42 mm wall, a
+        full round crown) while SolidWorks does: the radius a micrometre less gives the same round
+        (volume to 1e-3 mm3; closer than that the two rounds leave a sliver OpenCascade's own check
+        calls self-crossing). True when that worked."""
         prop = "Radius" if "Radius" in f.PropertiesList else None
         if prop is None:
             return False
@@ -1843,10 +1852,10 @@ class DressUpPanel:
         return edges
 
     def _build_preview(self):
-        ""
-
-
-
+        """The preview rebuild. SolidWorks: the status bar says "Press <ESC> to cancel Preview"
+        while it builds, and Esc stops it. No events run during a rebuild, so an Esc pressed during
+        a slow one (SLOW_PREVIEW) arrives just after it ends and is caught then: the preview is
+        dropped, the page and its picks stay, and the green check still makes the feature."""
         from . import rebuildstatus
         rebuildstatus.PREVIEW[0] = True
         began = time.monotonic()
@@ -1891,6 +1900,11 @@ class DressUpPanel:
                     e = last[0]
                     anchor = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
             self.callout.set_rows(self.callout_rows(), anchor)
+            try:
+                from . import filletcallouts     # filletcallouts-050: a callout on every Multi Radius item
+                filletcallouts.update(self)
+            except Exception as _fw_err:
+                _fw_log("filletpm.py:itemcallouts", _fw_err)
         try:
             # a redraw of the 3D view is asked for; Gui.updateGui() here ran the whole event loop
             # inside every preview (50-120 ms on a page open)
@@ -1974,6 +1988,11 @@ class DressUpPanel:
                 except Exception as _fw_err:
                     _fw_log("filletpm.py:1650", _fw_err)
         self._views = []
+        try:
+            from . import filletcallouts
+            filletcallouts.remove(self)          # filletcallouts-050
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:itemcallouts-gone", _fw_err)
         for step in (lambda: self.overlay.remove(),
                      lambda: alive(self.strip) and self.strip.remove(),
                      lambda: alive(self.callout) and (self.callout.timer.stop(), self.callout.hide(),
@@ -2008,6 +2027,11 @@ class DressUpPanel:
                 _fw_log("filletpm.py:1683", _fw_err)
         self._views = []
         self.overlay.remove()
+        try:
+            from . import filletcallouts
+            filletcallouts.remove(self)          # filletcallouts-050
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:itemcallouts-close", _fw_err)
         strip = getattr(self, "strip", None)
         if strip is not None and alive(strip):
             strip.remove()
@@ -2020,9 +2044,9 @@ class DressUpPanel:
         Gui.Control.closeDialog()
 
     def _take_typed(self):
-        ""
-
-
+        """A number still being typed when the check is clicked counts, as in SolidWorks: the fields take
+        their value when the typing ends (Enter, Tab), and a click on OK does not end it (R3 typed then
+        OK made the fillet at R10)."""
         try:
             from . import pmvalues as _fw_pmv
             _fw_pmv.hide_lists()
@@ -2045,7 +2069,7 @@ class DressUpPanel:
         self._take_typed()
         need = self.missing()
         if need:
-
+            # SolidWorks keeps the PropertyManager open until the picks are made, and says what is missing
             # in its red message (OK with nothing picked said nothing here)
             try:
                 self.message.setText(need)
@@ -2133,7 +2157,7 @@ def replace(old, type_id, base, items, size):
     new.Base = (base, [] if items == [""] else [s for s in items if s])
     new.UseAllEdges = items == [""]
     if type_id == CHAMFER:
-        new.ChamferType = "Distance and Angle"
+        new.ChamferType = "Distance and Angle"     # SolidWorks' default chamfer type
         new.Size = size
         new.Angle = 45.0
     else:
@@ -2182,8 +2206,8 @@ class _Escape(QtCore.QObject):
 
 
 def _feature_type_box(panel, kind):
-    ""
-
+    """SolidWorks' Feature Type box when a fillet or chamfer is edited: Chamfer and Fillet
+    buttons, the feature's own one pressed; the other converts it in place."""
     box = _box("Feature Type")
     row = QtWidgets.QHBoxLayout()
     row.setSpacing(0)
@@ -2265,7 +2289,7 @@ class FilletPanel(DressUpPanel):
     def make_boxes(self):
         self.type_buttons = []
         if self.edit is not None:
-
+            # Editing (SolidWorks): no Manual / FilletXpert tabs and no Fillet Type; a Feature
             # Type box with Chamfer and Fillet turns the fillet into a chamfer in place.
             boxes = [_feature_type_box(self, FILLET)]
         else:
@@ -2356,7 +2380,7 @@ class FilletPanel(DressUpPanel):
         self.multi_box = QtWidgets.QCheckBox("Multi Radius Fillet", parms)
         self.multi_box.setObjectName("SWFilletMultiRadius")
         from . import setbackfillet
-
+        # a plain fillet FreeWorks makes in passes (OpenCascade refused the edges in one go) opens
         # as the plain fillet it is
         self._split = bool(self.edit is not None and multiradius.is_multi_radius(self.edit)
                            and getattr(self.edit, "InPasses", False))
@@ -2392,7 +2416,7 @@ class FilletPanel(DressUpPanel):
 
         setback = self._setback_box()
         partial = self._partial_box()
-        options = _box("Fillet Options", collapsed=True)
+        options = _box("Fillet Options", collapsed=True)     # SolidWorks opens Fillet with it folded (read 16)
         for text, on in (("Select through faces", False), ("Keep features", True), ("Round corners", False)):
             if text == "Select through faces":
                 options.layout().addWidget(self._through_box(options))
@@ -2444,7 +2468,7 @@ class FilletPanel(DressUpPanel):
     def _partial_box(self):
         from . import setbackfillet
         e = self.edit if self.edit is not None and setbackfillet.is_setback_fillet(self.edit) else None
-
+        # SolidWorks 2024 (read 16): the group starts open with its title check box off (features-464)
         box = _box("Partial Edge Parameters", collapsed=False)
         self.partial = {}
         self.partial_ref_box, self.partial_refs = {}, {}
@@ -2455,9 +2479,9 @@ class FilletPanel(DressUpPanel):
                                                         or getattr(e, "PartialEnd", "None") != "None"))
         self.partial_tick.toggled.connect(self._partial_ticked)
         box.layout().addWidget(self.partial_tick)
-
+        # SolidWorks 2024 (Ati's shot fillet-manual-dark): "Start condition:" / "End condition:", each a
         # condition list (Distance Offset first) over its value; the feature keeps FreeCAD's names
-
+        # (setbackfillet.PARTIAL_CONDITIONS), the page shows SolidWorks' (PARTIAL_SHOWN)
         for end in ("Start", "End"):
             label = QtWidgets.QLabel("%s condition:" % end, box)
             label.setObjectName("SWFilletPartial%sLabel" % end)
@@ -2513,7 +2537,7 @@ class FilletPanel(DressUpPanel):
         return PARTIAL_SHOWN[max(0, parts[end][0].currentIndex())][1]
 
     def _partial_kind_picked(self, end, index):
-        ""
+        """features-481: Reference Offset chosen: its pick box takes the next pick (SolidWorks)."""
         if index == PARTIAL_REFERENCE:
             self.active = "partial:" + end
             self._fill()
@@ -2688,7 +2712,7 @@ class FilletPanel(DressUpPanel):
             return True
         for entry in self.setbacks:
             if entry[0] == name:
-                self.setbacks.remove(entry)
+                self.setbacks.remove(entry)     # a second pick takes it out, as in SolidWorks
                 return True
         self.setbacks.append([name, dict((e, None) for e in self._edges_at(name))])
         self._setback_row = len(self.setbacks) - 1
@@ -2814,9 +2838,9 @@ class FilletPanel(DressUpPanel):
             return False
 
     def keeps_over(self):
-        ""
-
-
+        """Keep features on and a boss or cut inside the fillet's reach: SolidWorks rounds the
+        edge as if the feature were not there and puts the feature back on (setbackfillet.py
+        tries FreeCAD's own fillet first)."""
         keep = getattr(self, "keep", None)
         return keep is not None and keep.isChecked() and self._engulfs()
 
@@ -2890,7 +2914,7 @@ class FilletPanel(DressUpPanel):
         return self.profile.currentText()
 
     def conic(self):
-        ""
+        """True when the fillet needs FreeWorks' own profile feature."""
         return self.asymmetric() or self.profile_name() != "Circular"
 
     def _profile_rows(self):
@@ -2916,8 +2940,8 @@ class FilletPanel(DressUpPanel):
         self.update()
 
     def stops_at_tangent(self):
-        ""
-
+        """Tangent propagation off and a picked edge runs on into a tangent one: FreeWorks'
+        own fillet makes only the picked edges."""
         if getattr(self, "tangent", None) is None or self.tangent.isChecked() or self.base is None:
             return False
         from . import conicfillet
@@ -2942,14 +2966,14 @@ class FilletPanel(DressUpPanel):
         return None
 
     def try_passes(self, f):
-        ""
-
-
+        """OpenCascade refused the edges in one go ("BRep_API: command not done"): SolidWorks
+        still makes them, so the fillet becomes FreeWorks' own one that rounds a few chains at a
+        time (multiradius.in_passes). True when it is worth building again."""
         if getattr(self, "_split", False) or self._wanted() is not None:
             return False
         if not any(s.startswith("Edge") or s.startswith("Face") for s in self.items):
             return False
-
+        # one edge too: FreeWorks' fillet also tries the ways SolidWorks makes what OpenCascade
         # refuses (an overflowing fillet, a corner of three or more edges: filletrescue.py)
         self._split = True
         return True
@@ -2979,7 +3003,7 @@ class FilletPanel(DressUpPanel):
         if self.multi_radius():
             sub = self._highlighted()
             if sub is not None:
-                self.radii[sub] = value
+                self.radii[sub] = value     # SolidWorks: R is the highlighted item's radius
         self.update()
 
     def _row_changed(self, row):
@@ -3179,7 +3203,7 @@ class FilletPanel(DressUpPanel):
         p.SetFloat("FilletConicRadius", self.conic_radius.value())
 
     def switch(self, command):
-        ""
+        """Another Fillet Type: SolidWorks keeps the picked edges for the new type."""
         picks = [(self.base.Document.Name, self.base.Name, s) for s in self.items if s.startswith("Edge")]
         self.reject()
 
@@ -3235,7 +3259,7 @@ class ChamferPanel(DressUpPanel):
         items = _box("Items To Chamfer")
         self.list = _ItemsList(self, "SWChamferItems")
         items.layout().addWidget(self.list)
-
+        # Face Face: SolidWorks' Face Set 1 and Face Set 2 boxes (one face each here)
         self.set1_label = QtWidgets.QLabel("Face Set 1", items)
         self.set1_label.setObjectName("SWChamferFaceSet1Label")
         items.layout().insertWidget(items.layout().indexOf(self.list), self.set1_label)
@@ -3256,7 +3280,7 @@ class ChamferPanel(DressUpPanel):
             w.setVisible(False)
         self.toolbar_box = QtWidgets.QCheckBox("Show selection toolbar", items)
         self.toolbar_box.setObjectName("SWChamferSelectionToolbar")
-        self.face_accelerators = True
+        self.face_accelerators = True       # SolidWorks 2024 SP2: face picks get accelerators too
         self.toolbar_box.setChecked(params().GetBool("ChamferSelectionToolbar", True))
         self.toolbar_box.toggled.connect(lambda on: self._toolbar_toggled("Chamfer", on))
         items.layout().addWidget(self.toolbar_box)
@@ -3353,7 +3377,7 @@ class ChamferPanel(DressUpPanel):
             kind = p.GetString("ChamferType", "Distance and Angle")
             d1, d2, a = p.GetFloat("ChamferSize", 10.0), p.GetFloat("ChamferSize2", 10.0), p.GetFloat("ChamferAngle", 45.0)
             if self.edit is None and p.GetString("ChamferMode", "") in offsetchamfer.MODES:
-                kind = p.GetString("ChamferMode", "")
+                kind = p.GetString("ChamferMode", "")      # SolidWorks starts on the last type
         for w, v in ((self.d1, d1), (self.d2, d2), (self.angle, a)):
             w.blockSignals(True)
             w.setValue(v)
@@ -3375,7 +3399,7 @@ class ChamferPanel(DressUpPanel):
         return next((i for i, b in enumerate(self.type_buttons) if b.isChecked()), 1)
 
     def mode(self):
-        ""
+        """SolidWorks' chamfer type: Angle Distance, Distance Distance, Vertex, Offset Face, Face Face."""
         return CHAMFER_TYPES[self.type_index()][0]
 
     def _wanted(self):
@@ -3396,8 +3420,8 @@ class ChamferPanel(DressUpPanel):
         return wanted
 
     def _engulfs_chamfer(self):
-        ""
-
+        """A boss or cut inside the chamfer's reach of the picked edges: Keep features decides
+        (on: chamfered as if it were not there and put back; off: taken out), as in SolidWorks."""
         if getattr(self, "keep", None) is None or self.base is None:
             return False
         from . import setbackfillet
@@ -3691,18 +3715,18 @@ class ChamferPanel(DressUpPanel):
 
 
 class ShellPanel(DressUpPanel):
-    ""
-
-
-
+    """SolidWorks' Shell: Parameters (thickness first, Faces to Remove, Shell outward, Show
+    preview), Multi-thickness Settings (a thickness and the faces that get it). With no
+    multi-thickness faces the feature is FreeCAD's Thickness; with some it is FreeWorks'
+    multi-thickness shell (multishell.py), FreeCAD's Thickness having one wall thickness."""
 
     TYPE = SHELL
     TITLE = "Shell"
-    NUMBERED_TITLE = True
+    NUMBERED_TITLE = True   # pkg436: SW 2024 titles a new Shell's PM "Shell1" (solidworks-study shot 52)
     ICON = "FEATURES_SHELL"
     UNDO = "Shell"
     FACES_ONLY = True
-    ASK_ALWAYS = False
+    ASK_ALWAYS = False      # SolidWorks' Shell PM has no message line (look audit Z8): OK alone hollows the part
 
     FOCUS = "thickness"
 
@@ -3717,7 +3741,7 @@ class ShellPanel(DressUpPanel):
         super().__init__(*args, **kw)
 
     def missing(self):
-
+        # SolidWorks: OK with no faces to remove makes a closed hollow part (built on OK only, so
         # opening the page does not hollow the whole part at once; an edited closed shell rebuilds)
         if not self.items and getattr(self, "_closed_ok", False):
             return None
@@ -3756,13 +3780,13 @@ class ShellPanel(DressUpPanel):
         self.show_preview.toggled.connect(self._preview_toggled)
         top.layout().addWidget(self.show_preview)
         self.preview_buttons = []
-
+        # shellmulti-1121: open on a new Shell too, as the E1 SW 2024 and 2026 videos show it
         multi = _box("Multi-thickness Settings", collapsed=False)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("D1", multi))
         self.multi_thickness = _spin(multi, "SWShellMultiThickness", "mm", 0.001, 1e6)
         self.multi_thickness.setToolTip("Multi-thickness(es)")
-
+        # SW read 040b (FE-3): a new Shell page's Multi-thickness starts at the wall thickness
         self.multi_thickness.setValue(self.multi[-1][1] if self.multi else value)
         self.multi_thickness.valueChanged.connect(self._multi_value)
         row.addWidget(self.multi_thickness)
@@ -3787,7 +3811,7 @@ class ShellPanel(DressUpPanel):
             return True     # a face to remove has no wall
         for entry in self.multi:
             if entry[0] == name:
-                self.multi.remove(entry)
+                self.multi.remove(entry)        # a second pick takes it out, as in SolidWorks
                 return True
         self.multi.append([name, self.multi_thickness.value()])
         return True
@@ -3839,8 +3863,8 @@ class ShellPanel(DressUpPanel):
         return bool(self.multi) or not self.items or self._native_fails()
 
     def _native_fails(self):
-        ""
-
+        """FreeCAD's Thickness cannot shell this (an open face tangent to a fillet): FreeWorks' shell
+        does it, as SolidWorks does."""
         from . import multishell
         try:
             if not self.items or self.base is None or self.outward.isChecked():
@@ -3994,7 +4018,7 @@ class _MultiList(QtWidgets.QListWidget):
         self.setFixedHeight(70)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._menu)
-        self.setProperty("swpickbox", True)
+        self.setProperty("swpickbox", True)     # a selection box: SolidWorks' pink strip under the blue Faces to Remove
 
     def _menu(self, pos):
         try:
@@ -4056,12 +4080,12 @@ def _tangent_across(shape, edge, i, j):
 
 
 def propagate(shape, picked, mode, plane=None):
-    ""
+    """SolidWorks' Face propagation for Draft: the face names to draft.
 
-
-
-
-
+    None: the picked faces. Along Tangent: and every face joined to them tangentially. All Faces /
+    Inner Faces / Outer Faces: the faces that run from the neutral plane (that share an edge with
+    the part's faces lying in it), all of them, those on its inner loops (holes) or those on its
+    outer loop; with their tangent faces, plus the picked ones."""
     names = list(picked)
     if mode == "None":
         return names
@@ -4120,12 +4144,12 @@ def propagate(shape, picked, mode, plane=None):
 
 
 class DraftPanel(DressUpPanel):
-    ""
-
+    """SolidWorks' Draft (Manual): Type of Draft, Draft Angle, Neutral Plane (pink box, picked
+    first) and Faces to Draft (blue box), Face propagation."""
 
     TYPE = DRAFT
     TITLE = "Draft"
-    NUMBERED_TITLE = True
+    NUMBERED_TITLE = True   # SW 2024 titles a new Draft's Manual PM "Draft1" (swreads-1119/pm-heights-1120/draft-manual.jpg)
     ICON = "FEATURES_DRAFT"
     UNDO = "Draft"
     FACES_ONLY = True
@@ -4209,7 +4233,7 @@ class DraftPanel(DressUpPanel):
             kind.layout().addWidget(r)
             self.type_radios.append(r)
             if text == "Step Draft":
-
+                # SolidWorks: Tapered steps / Perpendicular steps under the Step Draft type
                 self.steps_widget = QtWidgets.QWidget(kind)
                 steps_lay = QtWidgets.QVBoxLayout(self.steps_widget)
                 steps_lay.setContentsMargins(24, 0, 0, 0)
@@ -4294,7 +4318,7 @@ class DraftPanel(DressUpPanel):
         faces.layout().addWidget(prop)
         self.show_preview = QtWidgets.QCheckBox("Show preview", faces)
         self.show_preview.setObjectName("SWDraftShowPreview")
-        self.show_preview.setChecked(params().GetBool("DraftPreview", False))
+        self.show_preview.setChecked(params().GetBool("DraftPreview", False))   # SW read 040b: Draft opens with Show preview off
         self.show_preview.toggled.connect(self._preview_toggled)
         faces.layout().addWidget(self.show_preview)
         # Parting Line / Step Draft: Direction of Pull (a plane, Reverse) and Parting Lines (edges,
@@ -4346,7 +4370,7 @@ class DraftPanel(DressUpPanel):
         self.preview_buttons = []
         out = [kind, angle_box, neutral, faces, pull, lines]
         if self.edit is None:
-
+            # DraftXpert (new drafts only, as SolidWorks: an edit shows Manual)
             from . import draftxpert
             out[1:1] = draftxpert.boxes(self)
             out.insert(0, bar)
@@ -4479,7 +4503,7 @@ class DraftPanel(DressUpPanel):
             draftxpert.paint(self)
 
     def _pull_arrow(self, shape, at):
-        ""
+        """SolidWorks: the direction-of-pull arrow on the neutral plane; Reverse Direction flips it."""
         try:
             import Part
             face = shape.Faces[0] if getattr(shape, "Faces", None) else None
@@ -4506,8 +4530,8 @@ class DraftPanel(DressUpPanel):
             return []
 
     def _draw_neutral(self):
-        ""
-
+        """SolidWorks: the picked neutral plane's whole rim in cyan with a "Neutral Plane" label,
+        and a "Faces to Draft" label on the faces (Parting Line: "Direction of Pull")."""
         edges, texts = [], []
         try:
             shape = self._plane_shape()
@@ -4569,9 +4593,9 @@ class DraftPanel(DressUpPanel):
         return True
 
     def _add(self, obj, sub):
-        ""
-
-
+        """Parting Line / Step Draft: a pick on a sketch edge (the Split Line's sketch lying on
+        the seam) takes the part's edges that run along it, as SolidWorks takes the solid edge
+        (ChatGPT E13-21)."""
         try:
             o, s = refplane.resolve(obj, sub or "")
         except Exception:
@@ -4661,7 +4685,7 @@ class _OnShow(QtCore.QObject):
 
 
 class _Activate(QtCore.QObject):
-    ""
+    """A click in a selection box makes it the one taking picks (SolidWorks)."""
 
     def __init__(self, panel, key, widget):
         super().__init__(widget)
@@ -4688,7 +4712,7 @@ def _body_of(obj):
 
 
 def open_page(feature, transaction=True):
-    ""
+    """Edit an existing fillet or chamfer on its SolidWorks page."""
     body = _body_of(feature)
     from . import multishell
     from . import vertexchamfer, multiradius, offsetchamfer, conicfillet, partingdraft, setbackfillet
@@ -4716,7 +4740,7 @@ def start_new(type_id, doc=None, picks=None):
     if doc is None:
         return False
     if type_id == FILLET and picks is None:
-
+        # edges of a surface body picked: SolidWorks' Fillet rounds surfaces on the same page
         try:
             from . import surfacefillet, surfacefilletpm
             edges, faces = surfacefillet._preselected()
@@ -4726,7 +4750,7 @@ def start_new(type_id, doc=None, picks=None):
             _fw_log("filletpm.py:surface-fillet", _fw_err)
     body = refplane.body_of(doc)
     if body is None:
-        from . import solidbody
+        from . import solidbody          # a Part or imported solid is the body, the SolidWorks way
         body = solidbody.adopt(doc)
     if body is None or (body.Tip is None and getattr(body, "BaseFeature", None) is None):
         return False
@@ -4831,8 +4855,8 @@ _passing = [False]
 
 
 def _run(name):
-    ""
-
+    """FreeCAD's Fillet or Chamfer command was started: open the SolidWorks page instead. A
+    FreeWorks page already open goes first, as SolidWorks closes one PropertyManager for the next."""
     page = current()
     if page is not None and Gui.Control.activeDialog():
         try:

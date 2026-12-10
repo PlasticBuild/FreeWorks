@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The CircuitWorks tab: printed circuit boards between the ECAD program and FreeCAD, as SolidWorks' CircuitWorks.
 
-
-
-
-
-
-
-
-
-
-
+Open ECAD File reads an IDF board (IDF 2.0/3.0: the board file .emn / .brd / .bdf / .idb with its component file
+.emp / .lib next to it) into the CircuitWorks window: the board (outline, thickness, cutouts, drilled holes) and
+its components (reference designator, part number, package, height, side) in a tree, with filters (minimum height,
+name, side) and a tick per component. Build Model makes an assembly: the board fixed, one component per placement
+(the package from the Library when it has a model, else its IDF outline extruded to its height). Build Model as
+Part makes one part with a body per component. Update Model reads the file again and moves, adds and removes
+components by reference designator. Export to ECAD writes the board and its components back as IDF 3.0 (.emn and
+.emp): the board's outline, cutouts and round holes, and each other part as a placed component (its footprint and
+height). Library: the package name -> model file table. CircuitWorks Options: what Build Model makes by default.
+"""
 
 _FW_SEEN = set()
 
@@ -601,7 +601,7 @@ def guess_board(doc, objs=None):
 # ============================================================================= windows
 if Gui is not None:
     class CircuitWorksWindow(QtWidgets.QDialog):
-        ""
+        """SolidWorks' CircuitWorks window: the board and its components in a tree, filters, Build Model."""
 
         def __init__(self, board, parent=None):
             super().__init__(parent or Gui.getMainWindow())

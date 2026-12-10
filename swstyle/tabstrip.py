@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2026 puts the CommandManager's tab row on the top strip of the graphics area, not under the
+CommandManager on a row of its own (Ati's SolidWorks 2026 recording, 1920x1152: the graphics area starts
+right under the CommandManager at y 117, the tabs run from the window's left edge over the pane's top,
+and the heads-up view toolbar shares the strip, centred over the view). The FeatureManager pane starts
+under the tabs.
 
-
-
-
-
-
-
-
-
-
-
-
-
+Here the TopBar gives up its tab row (ribbon.TopBar.tabs_on_view), the same TabRow widget floats on the
+main window at the top of the work area, as wide as its tabs, and the left pane gets a blank band as tall
+as the row. Everything on the tabs works as before: clicks, double-click to collapse, the wheel, and
+right-click > Tabs (that filter sits on the row itself). Overlays on the 3D view that sat at its top
+(task pane tabs, confirmation corner, flyout tree, breadcrumbs) go down by top() so they stay where they
+were on screen. The heads-up toolbar floats under the tab row, centred over the view, and the tabs get the
+row's whole width so their names are not cut short (hudbelow-1122, the owner's screenshot).
+Options: User Parameter:BaseApp/Preferences/Mod/SolidWorksStyle  TabsOnGraphicsArea (default True)."""
 
 _FW_SEEN = set()
 
@@ -35,6 +35,12 @@ _state = {"shell": None, "filter": None, "timer": None, "band": None, "geometry"
 
 
 def wanted():
+    try:
+        from . import ribbon
+        if ribbon.TABS_IN_TITLE:
+            return False        # macOS: the tabs are in the title row (ribbon.TopBar._tabs_into_title)
+    except Exception as _fw_err:
+        _fw_log("tabstrip.py:title-tabs", _fw_err)
     return App.ParamGet(PARAM).GetBool("TabsOnGraphicsArea", True)
 
 
@@ -90,7 +96,7 @@ class _Filter(QtCore.QObject):
         t = event.type()
         tb = _topbar()
         if tb is not None and obj is tb.tabs and t == QtCore.QEvent.Wheel:
-
+            # SolidWorks: the wheel over the tabs steps through them, toward you to the right
             delta = event.angleDelta().y()
             tb._wheel = getattr(tb, "_wheel", 0) + delta
             notches = int(tb._wheel / 120)
@@ -132,6 +138,12 @@ def _left_band(sh, height):
     lay = pane.layout() if pane is not None and _alive(pane) else None
     if lay is None:
         return
+    try:
+        dock = getattr(sh, "left_dock", None)
+        if dock is not None and dock.isFloating():
+            height = 0          # the glass side pane (macwindow.py) starts under the tab row itself: no band in it
+    except Exception as _fw_err:
+        _fw_log("tabstrip.py:left-band", _fw_err)
     m = lay.contentsMargins()
     if m.top() != height:
         lay.setContentsMargins(m.left(), height, m.right(), m.bottom())
@@ -198,9 +210,11 @@ def place():
         row.setParent(mw)
         row.show()
     from .widgets import scaled
-    h = scaled(21.5 + 0.5, tb.k)
-    x = 0
-    y = _work_top(sh)
+    from . import ribbon
+    capsule = getattr(ribbon, "TAB_CAPSULE", False)
+    h = scaled(ribbon.TABS_H + 0.5, tb.k)
+    x = 0                                           # from the window's left edge (the capsule is a peninsula)
+    y = _work_top(sh) + (scaled(1, tb.k) if capsule else 0)
     reserve = scaled(60, tb.k)                       # the task pane tabs on the right stay clear
     room = mw.width() - x - reserve
     try:            # hudbelow-1122: the row stops short of the document's own buttons on the same strip

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Top of the window: quick access row, CommandManager pages and tab row.
 
-
-
-
-
+All bands are painted in device pixels so the 1-pixel SolidWorks lines stay
+1 pixel at 200 %. Logical sizes: quick access 33.5, line 0.5, ribbon 70.5,
+line 0.5, tabs 21.5, line 0.5 (127 total).
+"""
 
 _FW_SEEN = set()
 
@@ -18,13 +18,15 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
 import time
 
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import catalog, customizedlg, icons, style
+from .i18n import tr
+from . import catalog, customizedlg, icons, paths, style
 from .widgets import (CommandButton, FlatButton, Separator, alive, draw_arrow, glyph_caret_down,
                       glyph_caret_up, glyph_chevron_right, glyph_close, glyph_ellipsis, glyph_help, glyph_maximize, glyph_span,
                       glyph_minimize, glyph_triangle_right, popup_menu, scaled, ui_font, ui_scale)
@@ -82,11 +84,40 @@ def _sweep():
         _sweep_timer.stop()
 
 Qt = QtCore.Qt
+# macOS shows the menu bar outside the window, at the top of the screen
+NATIVE_MENU_BAR = sys.platform == "darwin"
+# macOS: room between the ribbon's items and around its group separators (none on Windows, as before)
+RIBBON_ITEM_GAP = 4 if sys.platform == "darwin" else 0
+# the CommandManager's tabs in the title row's free room instead of a row of their own: off by default (TabsInTitleRow)
+try:
+    TABS_IN_TITLE = sys.platform == "darwin" and App.ParamGet(
+        "User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("TabsInTitleRow", False)
+except Exception:
+    TABS_IN_TITLE = False
+RIBBON_SEP_GAP = 11 if sys.platform == "darwin" else 0
+RIBBON_ISLANDS = sys.platform == "darwin"
 
 T = style.T                        # the theme's colours (T.pane, T.qat, ...), read when painting
 LOGO_RED = QtGui.QColor("#d4202a")
+LOGO_BLUE = QtGui.QColor("#2f6fd6")
+
+
+def logo_colours():
+    """The wordmark's two colours for "FreeWorks": (Free, Works). The add-on's blue and red unless the preferences
+    Mod/FreeWorks/WordmarkColor1 and WordmarkColor2 name others (#rrggbb), for a look with its own icon set."""
+    out = []
+    for name, default in (("WordmarkColor1", LOGO_BLUE), ("WordmarkColor2", LOGO_RED)):
+        try:
+            colour = QtGui.QColor(paths.params().GetString(name, ""))
+        except Exception:
+            colour = QtGui.QColor()
+        out.append(colour if colour.isValid() else default)
+    return out
 
 QAT_H, LINE_H, RIBBON_H, TABS_H = 33.5, 0.5, 70.5, 21.5
+TAB_CAPSULE = sys.platform == "darwin"       # the CommandManager's tabs as one floating capsule (macOS)
+if TAB_CAPSULE:
+    TABS_H = 27.5
 
 SMALL_H = 26.5
 
@@ -99,15 +130,23 @@ def large_buttons():
 
 
 def band_h():
+    # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
     ""
-    return RIBBON_H if large_buttons() else SMALL_H
+    return (RIBBON_H + 2 * ISLAND_VPAD) if large_buttons() else SMALL_H
+
+
+# macOS: room above and below the buttons inside each island of the ribbon
+ISLAND_VPAD = 6 if sys.platform == "darwin" else 0
 
 
 def shown_title(page):
     """The tab's name as the row shows it: a tab renamed with Rename Tab... keeps its own title inside."""
     try:
         from . import cmcustom
-        return cmcustom.shown_name(page.title)
+        name = cmcustom.shown_name(page.title)
+        if name != page.title or page.title in cmcustom.custom_tabs():
+            return name
+        return tr(page.title)
     except Exception:
         return page.title
 LOGO_W = 110.5
@@ -117,7 +156,7 @@ def px(value, dpr):
     return int(round(value * dpr))
 
 
-
+# The sizes above and below are SolidWorks pixels: widgets.ui_scale() says how many pixels one
 # takes here (1 when Qt scales the window for the screen).
 
 
@@ -168,9 +207,9 @@ class GroupBox(QtWidgets.QWidget):
 
 
 class OverflowStrip(QtWidgets.QFrame):
-    ""
-
-
+    """cmstrip-1121: the floating strip SolidWorks opens from the CommandManager's >> (read 12, 11-20): the buttons
+    that did not fit, drawn as in the CommandManager, under the >> and right-aligned to the window's edge, spilling
+    left over the window. A click on a command (or Esc, or a click outside) closes it."""
 
     def __init__(self, shell, title, spec, parent=None):
         super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
@@ -214,10 +253,10 @@ class OverflowStrip(QtWidgets.QFrame):
 
 
 class RibbonPage(QtWidgets.QWidget):
-    LEFT = 3
+    LEFT = 15 if sys.platform == "darwin" else 3
     RESERVED = 26   # chevron / collapse column on the right
 
-
+    # what the buttons show, widest first: SolidWorks drops the text of the small buttons, then
     # of the large ones, before it moves tools behind the >> chevron
     MODES = ((CommandButton.FULL, CommandButton.FULL),
              (CommandButton.NO_TEXT, CommandButton.FULL),
@@ -235,7 +274,7 @@ class RibbonPage(QtWidgets.QWidget):
         self.built = False       # the buttons are made on the first show or layout (startup time)
         self._spec_of = {}       # cmstrip-1121: id(widget) -> its spec item (the >> strip rebuilds the hidden ones)
         self.hidden_spec = []
-        self.setFixedHeight(self.s(70))
+        self.setFixedHeight(self.s(70 + 2 * ISLAND_VPAD))
 
     def ensure_built(self):
         if self.built:
@@ -264,7 +303,10 @@ class RibbonPage(QtWidgets.QWidget):
                 dark = QtGui.QColor(T.pane).lightness() < 128
             except Exception:
                 dark = False
-            w = Separator(color="text_disabled" if dark else "line_light", height=self.s(70), parent=self)
+            # macOS: a faint rule, as a Mac toolbar's (the bright one looked cheap there)
+            tone = "line_mid" if NATIVE_MENU_BAR else ("text_disabled" if dark else "line_light")
+            w = Separator(color=tone, height=self.s(70), parent=self)
+            w.blank = NATIVE_MENU_BAR     # macOS: groups are parted by room, as in a Mac toolbar, not by rules
             w.setFixedSize(self.s(2), self.s(70))
             self.items.append((w, []))
         elif kind == "large":
@@ -317,7 +359,7 @@ class RibbonPage(QtWidgets.QWidget):
     def _set_compact(self, on):
         """Use Large Buttons with Text off: every button a small icon, the groups side by side in one row
         (the separators between them kept)."""
-        h = self.s(SMALL_H if on else 70)
+        h = self.s(SMALL_H if on else 70 + 2 * ISLAND_VPAD)
         self.setFixedHeight(h)
         for w, _ in self.items:
             if isinstance(w, Separator):
@@ -339,11 +381,18 @@ class RibbonPage(QtWidgets.QWidget):
                         b.set_show_mode(CommandButton.FULL)
                 w.arrange()
 
+    def _step(self, w):
+        """The room an item takes in the row: its width, plus the gap after it (macOS: wider around the group
+        separators, as a Mac toolbar spaces its items)."""
+        if isinstance(w, Separator):
+            return w.width() + 2 * self.s(RIBBON_SEP_GAP)
+        return w.width() + self.s(RIBBON_ITEM_GAP)
+
     def needed_width(self):
-        widths = [w.width() for w, _ in self.items if not (isinstance(w, CommandButton) and w.idle())]
-        if self.items and isinstance(self.items[-1][0], Separator):
-            widths.pop()
-        return self.s(self.LEFT) + sum(widths)
+        items = [w for w, _ in self.items if not (isinstance(w, CommandButton) and w.idle())]
+        if items and isinstance(items[-1], Separator):
+            items.pop()
+        return self.s(self.LEFT) + sum(self._step(w) for w in items)
 
     def _drop_text(self, limit):
         """Takes the text off one button at a time, from the right: the small (stacked) buttons
@@ -367,7 +416,7 @@ class RibbonPage(QtWidgets.QWidget):
     def relayout(self, width):
         self.ensure_built()
         large = large_buttons()
-
+        # Use Large Buttons with Text off: one row of small buttons, as in SolidWorks (the >> and the
         # collapse arrow sit side by side at its right end)
         limit = width - self.s(self.RESERVED if large else 2 * self.RESERVED - 6)
         if large:
@@ -378,7 +427,8 @@ class RibbonPage(QtWidgets.QWidget):
         else:
             self._set_compact(True)
             self.mode = len(self.MODES) - 1
-        y = 0 if large else self.s(1)
+        y = self.s(ISLAND_VPAD) if large else self.s(1)
+        box_y = self.s(ISLAND_VPAD) if large else 0
         x = self.s(self.LEFT)
         self.hidden_keys = []
         self.hidden_spec = []
@@ -389,9 +439,11 @@ class RibbonPage(QtWidgets.QWidget):
                 continue
             ww = w.width()
             if not overflow and x + ww <= limit:
-                w.move(x, y if isinstance(w, CommandButton) else 0)   # a box places its own buttons
+                sep = isinstance(w, Separator)
+                w.move(x + (self.s(RIBBON_SEP_GAP) if sep else 0),
+                       y if isinstance(w, CommandButton) else box_y)   # a box places its own buttons
                 w.show()
-                x += ww
+                x += self._step(w)
             else:
                 overflow = True
                 w.hide()
@@ -403,7 +455,49 @@ class RibbonPage(QtWidgets.QWidget):
         visible = [w for w, _ in self.items if not w.isHidden()]
         if visible and isinstance(visible[-1], Separator):
             visible[-1].hide()
+        self._note_islands()
         return overflow
+
+    # macOS: each group of the ribbon sits on a rounded "island" a shade off the bar, as the toolbar groups of
+    # recent Mac apps do, in place of rules between the groups
+    ISLAND_PAD = 11
+    ISLAND_RADIUS = 9
+    islands = ()
+
+    def _note_islands(self):
+        if not RIBBON_ISLANDS:
+            return
+        spans, current = [], None
+        for w, _keys in self.items:
+            if w.isHidden():
+                continue
+            if isinstance(w, Separator):
+                if current is not None:
+                    spans.append(current)
+                current = None
+                continue
+            g = w.geometry()
+            current = (g.left(), g.right()) if current is None else (min(current[0], g.left()), max(current[1], g.right()))
+        if current is not None:
+            spans.append(current)
+        pad = self.s(self.ISLAND_PAD)
+        spans = tuple((max(0, a - pad), b + pad) for a, b in spans)
+        if spans != self.islands:
+            self.islands = spans
+            self.update()
+
+    def paintEvent(self, event):
+        if not (RIBBON_ISLANDS and self.islands):
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QtGui.QColor(255, 255, 255, 16) if style.dark() else QtGui.QColor(0, 0, 0, 12))
+        r = self.s(self.ISLAND_RADIUS)
+        top = 0
+        for a, b in self.islands:
+            p.drawRoundedRect(QtCore.QRectF(a, top, b - a, self.height() - 2 * top), r, r)
+        p.end()
 
     def buttons(self):
         """The page's CommandButtons; a page not yet built has none (its state is read when built)."""
@@ -624,8 +718,8 @@ class TabRow(QtWidgets.QWidget):
         return widths
 
     def _short(self, i, room, dpr):
-        ""
-
+        """cmtabfit-1120: tab i's text cut to room device px the SolidWorks way: "SOLIDW...", down to
+        its first letter and "..". Returns (text, device px the tab takes)."""
         title = self.titles[i]
         fm = QtGui.QFontMetricsF(ui_font(i == self.current))
         pad = 2 * self.PAD * self.k
@@ -646,7 +740,7 @@ class TabRow(QtWidgets.QWidget):
         limit = (self.width() if width is None else width) * dpr - (scaled(22, self.k) * dpr if self.collapsed else 0)
         total = sum(widths) + n
         if n and total > limit:
-
+            # cmtabfit-1120: SolidWorks never hides a tab behind >>; it shortens the names from the row's
             # right end first ("SOLIDW...", then "S.."), so every tab stays in the row and can be clicked.
             # The open tab is shortened too, and stays where it is.
             excess = total - limit
@@ -744,7 +838,60 @@ class TabRow(QtWidgets.QWidget):
         if self._index_at(e.position()) >= 0:
             self.toggle_collapse.emit()
 
+    def _paint_capsule(self):
+        """macOS: the tabs as one floating capsule, a segmented control as the Mac draws it: the current tab a
+        lighter pill inside it, the others dimmer, no rules between them. Left aligned, as the tab row was."""
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        dpr = self.devicePixelRatioF()
+        spans = self._compute(dpr)[:self._shown]
+        if not spans:
+            p.end()
+            return
+        dark = style.dark()
+        h = float(self.height())
+        more = self.more_rect()
+        right = (more.right() + 1.0) if more is not None else spans[-1][1] / dpr
+        radius = min((h - 3.0) / 2.0, scaled(9, self.k))     # as the ribbon's islands, not a full capsule
+        # a peninsula from the window's left edge: the left end runs off the widget, so only the right is round
+        body = QtCore.QRectF(-radius - 2.0, 1.5, max(10.0, right - 1.0) + radius + 2.0, h - 3.0)
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 34) if dark else QtGui.QColor(0, 0, 0, 40), 1.0))
+        p.setBrush(QtGui.QColor(58, 58, 60, 235) if dark else QtGui.QColor(244, 244, 246, 240))
+        p.drawRoundedRect(body, radius, radius)
+        p.setPen(Qt.NoPen)
+        for pos, (a, b) in enumerate(spans):
+            i = self._order[pos]
+            if i != self.current and i != self._hover:
+                continue
+            pill = QtCore.QRectF(a / dpr + 2.5, body.top() + 2.5, (b - a) / dpr - 4.0, body.height() - 5.0)
+            if i == self.current:
+                p.setBrush(QtGui.QColor(255, 255, 255, 58) if dark else QtGui.QColor(255, 255, 255, 255))
+            else:
+                p.setBrush(QtGui.QColor(255, 255, 255, 22) if dark else QtGui.QColor(0, 0, 0, 16))
+            p.drawRoundedRect(pill, max(2.0, radius - 2.5), max(2.0, radius - 2.5))
+        if more is not None:
+            p.setPen(T.text_dim if self._hover != -2 else T.text)
+            p.setFont(ui_font(False))
+            p.drawText(more, Qt.AlignCenter, "\u203a")
+        for pos, (a, b) in enumerate(spans):
+            i = self._order[pos]
+            title = self._labels[i] if i < len(self._labels) else self.titles[i]
+            font = ui_font(i == self.current)
+            p.setFont(font)
+            p.setPen(T.text if i == self.current else T.text_dim)
+            p.drawText(QtCore.QRectF(a / dpr, body.top(), (b - a) / dpr, body.height()), Qt.AlignCenter, title)
+        if self._dragging and self._press is not None and self._drop >= 0:
+            pos_of = {self._order[k]: k for k in range(min(len(spans), len(self._order)))}
+            k = pos_of.get(self._drop)
+            if k is not None:
+                x = (spans[k][1] if self._drop > self._press[0] else spans[k][0]) / dpr
+                p.fillRect(QtCore.QRectF(x - 1, body.top() + 4, 2, body.height() - 8), T.text)
+        p.end()
+
     def paintEvent(self, e):
+        if TAB_CAPSULE:
+            self._paint_capsule()
+            return
         p = QtGui.QPainter(self)
         dpr = self.devicePixelRatioF()
         W = px(self.width(), dpr)
@@ -801,7 +948,7 @@ class TabRow(QtWidgets.QWidget):
 
 # --------------------------------------------------------------------------- quick access
 class LogoArea(QtWidgets.QWidget):
-    ""
+    """FreeCAD name where SolidWorks shows its logo, plus the menu flyout arrow."""
 
     hovered = QtCore.Signal()
 
@@ -809,6 +956,10 @@ class LogoArea(QtWidgets.QWidget):
         super().__init__(parent)
         self.k = ui_scale()
         self.setFixedSize(scaled(int(LOGO_W), self.k), scaled(33, self.k))
+        if wordmark() == "FreeWorks":      # the word alone: as wide as it is, the rest of the row stays free
+            w = QtGui.QFontMetricsF(ui_font(True, 11.0)).horizontalAdvance("Free") + \
+                QtGui.QFontMetricsF(ui_font(False, 11.0)).horizontalAdvance("Works")
+            self.setFixedWidth(int(w + 16.0 * self.k))
         self.setAttribute(Qt.WA_Hover, True)
         self.setMouseTracking(True)
         self.setToolTip("Menus")
@@ -830,6 +981,10 @@ class LogoArea(QtWidgets.QWidget):
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         p.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
         k = self.k
+        if wordmark() == "FreeWorks":
+            self._paint_freeworks(p, k)
+            p.end()
+            return
         if not self.app_icon.isNull():
             style.paint_icon(p, self.app_icon, QtCore.QRect(scaled(6, k), scaled(7, k), scaled(19, k), scaled(19, k)))
         bold = ui_font(True, 10.5)
@@ -849,12 +1004,39 @@ class LogoArea(QtWidgets.QWidget):
         path.closeSubpath()
         p.setPen(Qt.NoPen)
         p.setBrush(c)
-        p.drawPath(path)
+        if not NATIVE_MENU_BAR:     # the arrow opens the menus beside the logo: none on macOS (its menu bar has them)
+            p.drawPath(path)
         p.end()
+
+    def _paint_freeworks(self, p, k):
+        """The FreeWorks word: Free in blue, Works in red, no icon (Mod/FreeWorks/Wordmark = FreeWorks)."""
+        bold = ui_font(True, 11.0)
+        thin = ui_font(False, 11.0)
+        x = 8.0 * k
+        fm = QtGui.QFontMetricsF(bold)
+        # the baseline that puts the letters' cap height in the row's middle (the traffic lights and the quick
+        # access icons are centred on it)
+        y = (self.height() + fm.capHeight()) / 2.0
+        free, works = logo_colours()
+        p.setPen(free)
+        p.setFont(bold)
+        p.drawText(QtCore.QPointF(x, y), "Free")
+        x += QtGui.QFontMetricsF(bold).horizontalAdvance("Free")
+        p.setPen(works)
+        p.setFont(thin)
+        p.drawText(QtCore.QPointF(x, y), "Works")
+
+
+def wordmark():
+    """The word at the left of the title row: FreeCAD (the default, with FreeCAD's icon) or FreeWorks."""
+    try:
+        return paths.params().GetString("Wordmark", "FreeCAD")
+    except Exception:
+        return "FreeCAD"
 
 
 class MenuStrip(QtWidgets.QWidget):
-    ""
+    """SolidWorks-style menu bar that slides out of the logo; shares FreeCAD's menus."""
 
     def __init__(self, shell, parent=None):
         super().__init__(parent)
@@ -875,7 +1057,7 @@ class MenuStrip(QtWidgets.QWidget):
         self.hide()
 
     # mbletters-1127: the strip follows the menu bar while it shows (pinned, a part opened or closed, a
-
+    # workbench switch): SolidWorks' pinned menus gain Edit, Insert, Window and Help with a document
     def eventFilter(self, obj, event):
         try:
             if event.type() in (QtCore.QEvent.ActionChanged, QtCore.QEvent.ActionAdded, QtCore.QEvent.ActionRemoved):
@@ -913,11 +1095,11 @@ class MenuStrip(QtWidgets.QWidget):
         self.pinned = on
         self.pin.set_icon(icons.family("PIN_ACTIVE" if on else "PIN_NORMAL"))
         self.pin.setToolTip("Unpin the menus" if on else "Keep the menus visible")
-        try:
+        try:        # qatflyout-1119: SolidWorks keeps the menus pinned in the next session
             customizedlg._p().SetBool("MenusPinned", bool(on))
         except Exception as _fw_err:
             _fw_log("ribbon.py:pin_save", _fw_err)
-        if not on:
+        if not on:      # unpin-1126: unpinned menus fold away once the pointer is off them, as SolidWorks
             try:
                 self.parentWidget()._hide_timer.start()
             except Exception as _fw_err:
@@ -962,13 +1144,32 @@ class MenuStrip(QtWidgets.QWidget):
         return any(b.menu() is not None and b.menu().isVisible() for b in self._buttons if alive(b))
 
 
-SEARCH_W = 196
+SEARCH_W = 196          # SolidWorks' Search Commands box
 SEARCH_H = 24
 SEARCH_QSS = """
 QLineEdit#SWSearchBox { background: ${base}; border: 1px solid ${field_line}; border-radius: 2px;
                         padding: 1px 4px 1px 2px; color: ${text}; selection-background-color: ${accent}; }
 QLineEdit#SWSearchBox:focus { border: 1px solid ${accent}; }
 """
+
+
+# macOS: a search field as AppKit draws one (NSSearchField): a capsule filled a shade off the bar, no outline,
+# the accent ring when it has the focus, a thin grey magnifier
+SEARCH_H_MAC = 22
+SEARCH_QSS_MAC = """
+QLineEdit#SWSearchBox { background: ${search_fill}; border: 1px solid ${search_line}; border-radius: ${radius}px;
+                        padding: 1px 8px 1px 2px; color: ${text}; selection-background-color: ${accent}; }
+QLineEdit#SWSearchBox:focus { border: 2px solid ${accent}; padding: 0px 7px 0px 1px; }
+"""
+
+
+def search_qss():
+    if not NATIVE_MENU_BAR:
+        return style.fill(SEARCH_QSS)
+    dark = style.dark()
+    return style.fill(SEARCH_QSS_MAC, radius=str(scaled(SEARCH_H_MAC) // 2),
+                      search_fill="rgba(255, 255, 255, 22)" if dark else "rgba(0, 0, 0, 13)",
+                      search_line="rgba(255, 255, 255, 18)" if dark else "rgba(0, 0, 0, 20)")
 
 
 def search_icon(dpr=1.0):
@@ -992,8 +1193,8 @@ COMMANDS = "SWStyle_SearchCommands"
 
 
 class SearchBox(QtWidgets.QLineEdit):
-    ""
-
+    """SolidWorks' Search Commands box in the title row: type, and the matching commands drop
+    down under it, Up and Down walk them, Enter runs the one picked, Esc clears."""
 
     def __init__(self, shell, parent=None):
         super().__init__(parent)
@@ -1006,21 +1207,21 @@ class SearchBox(QtWidgets.QLineEdit):
         # the Search key still works.
         self.setFocusPolicy(Qt.NoFocus)
         self.setFont(ui_font())
-        self.setPlaceholderText("Search Commands")
+        self.setPlaceholderText(tr("Search Commands"))
         self.setClearButtonEnabled(True)
-        self.setFixedSize(scaled(SEARCH_W), scaled(SEARCH_H))
-        icon = icons.family("SEARCH_COMMANDS")
+        self.setFixedSize(scaled(SEARCH_W), scaled(SEARCH_H_MAC if NATIVE_MENU_BAR else SEARCH_H))
+        icon = icons.family("SEARCH_COMMANDS") if not NATIVE_MENU_BAR else QtGui.QIcon()   # macOS: the thin lens
         self._drawn_lens = icon.isNull()
         if self._drawn_lens:
             icon = search_icon(self.devicePixelRatioF())
         self.lens = self.addAction(icon, QtWidgets.QLineEdit.LeadingPosition)
         self.lens.setToolTip("Search Help, Commands, Files and Models or Community")
         self.lens.triggered.connect(self.show_kinds)
-        self.setStyleSheet(style.fill(SEARCH_QSS))
+        self.setStyleSheet(search_qss())
         self.textEdited.connect(self._typed)
         self.returnPressed.connect(self._enter)
         self.kind = COMMANDS
-        try:
+        try:                      # searchkind-1119: SolidWorks keeps the kind picked last
             from . import paths
             kept = paths.params().GetString("SearchKind", COMMANDS)
             if kept in [n for _t, n in self.KINDS] and self._available(kept):
@@ -1039,11 +1240,11 @@ class SearchBox(QtWidgets.QLineEdit):
             return False
 
     def set_kind(self, name, remember=True):
-        ""
-
+        """searchkind-1119: SolidWorks' drop-down picks what the box searches; the box says so ("Search Help"...),
+        Enter searches that, and only Commands drops the command list down while typing."""
         self.kind = name
         text = dict((n, t) for t, n in self.KINDS).get(name, "Commands")
-        self.setPlaceholderText("Search " + text)
+        self.setPlaceholderText(tr("Search " + text))
         if name != COMMANDS:
             self._search().hide()
         if remember:
@@ -1054,13 +1255,13 @@ class SearchBox(QtWidgets.QLineEdit):
                 _fw_log("ribbon.py:search-kind-save", _fw_err)
 
     def kinds_menu(self):
-        ""
-
+        """SolidWorks' search drop-down under the magnifier: what the box searches. Commands is this box;
+        the others open their own search with the words typed so far."""
         menu = QtWidgets.QMenu(self)
         menu.setObjectName("SWSearchKinds")
         words = self.text().strip()
         for text, name in self.KINDS:
-            act = menu.addAction(text)
+            act = menu.addAction(tr(text))
             act.setObjectName("SWSearchKind_" + text.replace(" ", ""))
             act.setCheckable(True)
             act.setChecked(name == getattr(self, "kind", COMMANDS))
@@ -1092,7 +1293,7 @@ class SearchBox(QtWidgets.QLineEdit):
 
     def retheme(self):
         """A theme change: the box's colours and the drawn magnifier follow."""
-        self.setStyleSheet(style.fill(SEARCH_QSS))
+        self.setStyleSheet(search_qss())
         if self._drawn_lens:
             self.lens.setIcon(search_icon(self.devicePixelRatioF()))
 
@@ -1187,7 +1388,7 @@ class QatRow(QtWidgets.QWidget):
         self.more.clicked.connect(self._show_more)
         self.more.hide()
         self._hidden = []
-
+        # SolidWorks writes the document's name right after the quick access row
         self.document = QtWidgets.QLabel(self)
         self.document.setObjectName("SWDocumentName")
         self.document.setFont(ui_font())
@@ -1203,7 +1404,7 @@ class QatRow(QtWidgets.QWidget):
                                    glyph=glyph_minimize)
         self.minimize.clicked.connect(win.showMinimized)
         self.span = FlatButton(icons.family("MINMAX_SPAN_TB"), "Span Displays", (36, 33), 20, self,
-                               glyph=glyph_span)
+                               glyph=glyph_span)        # spandisp-1127: SolidWorks' Span Displays
         self.span.clicked.connect(shell.span_displays)
         self.maximize = FlatButton(icons.family("MINMAX_MAXIMIZE"), "Maximize", (36, 33), 20, self,
                                    glyph=glyph_maximize)
@@ -1226,6 +1427,8 @@ class QatRow(QtWidgets.QWidget):
             _fw_log("ribbon.py:pin_restore", _fw_err)
 
     def _restore_pin(self):
+        if NATIVE_MENU_BAR:
+            return
         if alive(self) and not self.menus.pinned:
             self.show_menus()
             self.menus.pin.setChecked(True)
@@ -1243,15 +1446,17 @@ class QatRow(QtWidgets.QWidget):
         maxed = mw.isMaximized() or self.shell._fills(mw.geometry())     # a full-screen "normal" size too
         self.maximize.set_icon(icons.family("MINMAX_RESTORE" if maxed else "MINMAX_MAXIMIZE"))
         self.maximize.setToolTip("Restore Down" if maxed else "Maximize")
-        try:
+        try:        # spandisp-1127: spanned, the button is SolidWorks' Restore
             self.span.setToolTip("Restore" if self.shell.spanned() else "Span Displays")
         except Exception as _fw_err:
             _fw_log("ribbon.py:span_tip", _fw_err)
 
     def show_menus(self):
+        if NATIVE_MENU_BAR:
+            return          # the menus are in the Mac's own menu bar (swmenus): no copy of them in the window
         if not self.menus.isVisible():
             self.menus.rebuild()
-            self.menus.move(self.logo.width() + 1, 1)
+            self.menus.move(self.lights + self.logo.width() + 1, 1)
             self.menus.resize(self.menus.sizeHint().width(), self.s(31))
             self.menus.show()
             self.menus.raise_()
@@ -1272,13 +1477,19 @@ class QatRow(QtWidgets.QWidget):
         self.relayout()
         super().resizeEvent(e)
 
+    lights = 0      # px kept free at the left for macOS's traffic lights (macwindow.py)
+
     def relayout(self):
-        x = self.s(self.LEFT)
+        self.logo.move(self.lights, 0)
+        x = self.lights + max(self.logo.width() + self.s(self.LEFT - LOGO_W), 0)   # 120 px with the FreeCAD logo
         if self.menus.isVisible() and self.menus.pinned:
-            x = self.logo.width() + 1 + self.menus.width() + self.s(6)
+            x = self.lights + self.logo.width() + 1 + self.menus.width() + self.s(6)
         right = self.width()
+        if NATIVE_MENU_BAR:
+            self.help.hide()                # macOS: Help is in the menu bar; the search box keeps a margin instead
+            right -= self.s(12)
         for b in reversed(self.window_buttons):
-            if b.isHidden() and b is not self.help:
+            if b.isHidden() and (b is not self.help or NATIVE_MENU_BAR):
                 continue
             right -= b.width()
             b.move(right, 0)
@@ -1298,7 +1509,7 @@ class QatRow(QtWidgets.QWidget):
                 limit -= self.search.width()
                 self.search.move(limit, (self.s(33) - self.search.height()) // 2)
                 limit -= self.s(8)
-            self._place_document(x, limit)
+            self._place_document(self._reserve_tabs(x, limit), limit)
             try:        # extapps94: a button shown or hidden for "nothing open" is placed again at once
                 top = getattr(self.shell, "topbar", None)
                 if top is not None and top is not self:
@@ -1311,7 +1522,7 @@ class QatRow(QtWidgets.QWidget):
                 b.hide()            # nothing open: only Home, New, Open and Options (nodocstate.py)
         left = [b for b in self.left if not getattr(b, "fw_no_document", False)]
         total = sum(b.width() for b in left)
-
+        # SolidWorks drops the search box first, then cuts the quick access row
         show_search = x + total + self.s(8) + self.search.width() <= limit
         self.search.setVisible(show_search)
         if show_search:
@@ -1332,7 +1543,7 @@ class QatRow(QtWidgets.QWidget):
         if self._hidden:
             self.more.move(x, self.s(2))
             x += self.more.width()
-        self._place_document(x, limit)
+        self._place_document(self._reserve_tabs(x, limit), limit)
 
     def _home_buttons(self, in_row):
         """Show in the Menu Bar: the quick access buttons live in this row; Show in the CommandManager: they are the
@@ -1347,6 +1558,18 @@ class QatRow(QtWidgets.QWidget):
                 else:
                     b.resize(self.s(30 if b.width() < self.s(36) else 40), self.s(30))
 
+    tabs_space = 0          # px the top bar puts its tabs in, after the quick access buttons (TABS_IN_TITLE)
+    free_span = (0, 0)      # (from, to): the row's room between the quick access buttons and the search box
+
+    def _reserve_tabs(self, x, limit):
+        """Notes the room after the quick access buttons, keeps tabs_space of it for the tabs, and returns where
+        the document's name may start."""
+        start = x + self.s(10)
+        self.free_span = (start, limit)
+        if not self.tabs_space:
+            return x
+        return min(limit, start + self.tabs_space)
+
     DOC_GAP = 14
     DOC_MAX = 260
 
@@ -1356,10 +1579,10 @@ class QatRow(QtWidgets.QWidget):
             self.relayout()
 
     def _place_document(self, x, limit):
-        ""
-
-
-
+        """The document name sits centred in what is left between the row and the search box
+        (SolidWorks 2024, Ati's shots 01/10/46: 'Part1' and 'Sketch1 of Part1 *' are both centred on
+        x 747 of 1389, midway between the Options button and the search box), elided like SolidWorks
+        does ('ReferencePlate80x50x10-...') when it does not fit."""
         text = self._document_text
         room = limit - x - self.s(self.DOC_GAP) - self.s(8)
         if not text or room < self.s(40):
@@ -1369,7 +1592,13 @@ class QatRow(QtWidgets.QWidget):
         width = min(metrics.horizontalAdvance(text) + self.s(4), room, self.s(self.DOC_MAX))
         self.document.setText(metrics.elidedText(text, Qt.ElideRight, width))
         left = x + self.s(self.DOC_GAP)
-        self.document.setGeometry(left + (room - width) // 2, 0, width, self.s(33))
+        place = left + (room - width) // 2          # the middle of the room between the buttons and the search box
+        if NATIVE_MENU_BAR:
+            # macOS: a window's title sits in the middle of the window, when the buttons leave it room there
+            centred = (self.width() - width) // 2
+            if centred >= left and centred + width <= limit - self.s(8):
+                place = centred
+        self.document.setGeometry(place, 0, width, self.s(33))
         self.document.show()
 
     def _show_more(self):
@@ -1387,7 +1616,9 @@ class TopBar(QtWidgets.QWidget):
         self.shell = shell
         self.k = ui_scale()
         self.collapsed = False
+        # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
         self.tabs_on_view = False
+        self.tabs_in_title = TABS_IN_TITLE
         self.qat = QatRow(shell, self)
         self.stack = QtWidgets.QStackedWidget(self)
         self.stack.setAutoFillBackground(False)
@@ -1411,15 +1642,15 @@ class TopBar(QtWidgets.QWidget):
 
     # the wheel --------------------------------------------------------------------
     def wheelEvent(self, e):
-        ""
-
-
+        """SolidWorks: the wheel over the CommandManager, its tools or its tabs, steps through
+        the tabs, toward you to the right. A wheel over a tool button comes here, the buttons
+        leave it alone."""
         if not self.over_command_manager(e.position().toPoint()):
             e.ignore()
             return
         delta = e.angleDelta().y()
         if abs(delta) >= 120:
-
+            # a notch, or a burst of notches in one event: one tab per event, as SolidWorks does
             self._wheel = 0
             self.step_tab(1 if delta < 0 else -1)
         else:
@@ -1470,6 +1701,7 @@ class TopBar(QtWidgets.QWidget):
         for page in self.pages:
             self.stack.addWidget(page)
         self.tabs.set_titles([shown_title(p) for p in self.pages])
+        self._title_tabs_changed()
         index = 0
         for i, page in enumerate(self.pages):
             if page.title == current_title:
@@ -1482,6 +1714,7 @@ class TopBar(QtWidgets.QWidget):
         self.pages.append(page)
         self.stack.addWidget(page)
         self.tabs.set_titles([shown_title(p) for p in self.pages])
+        self._title_tabs_changed()
         self._layout_pages()
 
     def remove_page(self, page):
@@ -1492,6 +1725,7 @@ class TopBar(QtWidgets.QWidget):
             self.stack.removeWidget(page)
             park(page)
             self.tabs.set_titles([shown_title(p) for p in self.pages])
+            self._title_tabs_changed()
             if current >= len(self.pages):
                 current = len(self.pages) - 1
             self.tabs.current = -1
@@ -1510,8 +1744,8 @@ class TopBar(QtWidgets.QWidget):
         return self.pages[self.stack.currentIndex()]
 
     def _reorder(self, src, dst):
-        ""
-
+        """tabdrag-1126: SolidWorks lets a CommandManager tab be dragged to another place in the row, and keeps the
+        order. The shown tab stays shown; the order is saved (cmtabs.remember_order)."""
         if not (0 <= src < len(self.pages) and 0 <= dst < len(self.pages)) or src == dst:
             return
         shown = self.pages[self.tabs.current] if 0 <= self.tabs.current < len(self.pages) else None
@@ -1520,6 +1754,7 @@ class TopBar(QtWidgets.QWidget):
         self.stack.removeWidget(page)
         self.stack.insertWidget(dst, page)
         self.tabs.set_titles([shown_title(p) for p in self.pages])
+        self._title_tabs_changed()
         self.tabs.current = self.pages.index(shown) if shown in self.pages else 0
         self.stack.setCurrentIndex(self.tabs.current)
         self.tabs.update()
@@ -1541,7 +1776,7 @@ class TopBar(QtWidgets.QWidget):
         k = self.k
         if self.property("swNoDocument"):
             return int(round(k * (QAT_H + LINE_H)))   # nothing open: the quick access row alone (nodocstate.py)
-        tabs = 0.0 if self.tabs_on_view else TABS_H + LINE_H
+        tabs = 0.0 if (self.tabs_on_view or self.tabs_in_title) else TABS_H + LINE_H
         if self.collapsed:
             return int(round(k * (QAT_H + LINE_H + tabs)))
         return int(round(k * (QAT_H + LINE_H + band_h() + LINE_H + tabs)))
@@ -1570,13 +1805,16 @@ class TopBar(QtWidgets.QWidget):
         band = int(band_h())
         self.qat.setGeometry(0, 0, w, s(33))
         self._place_qat(w)
+        own_row = not (self.tabs_on_view or self.tabs_in_title)
         if self.collapsed:
-            if not self.tabs_on_view:
+            if own_row:
                 self.tabs.setGeometry(0, s(33), w, self.height() - s(33))
         else:
             self.stack.setGeometry(0, s(34), w, s(band))
-            if not self.tabs_on_view:
+            if own_row:
                 self.tabs.setGeometry(0, s(34 + band), w, self.height() - s(34 + band))
+        if self.tabs_in_title:
+            self._tabs_into_title()
         if band >= 70:
             self.collapse_button.move(w - s(20), s(34 + 50))
             self.chevron.move(w - s(20), s(34 + 14))
@@ -1584,6 +1822,23 @@ class TopBar(QtWidgets.QWidget):
             self.collapse_button.move(w - s(20), s(34 + 5))
             self.chevron.move(w - s(38), s(34 + 5))
         self._layout_pages()
+
+    def _title_tabs_changed(self):
+        if self.tabs_in_title:
+            self._tabs_into_title()         # other tabs (a workbench or document switch): other room in the row
+
+    def _tabs_into_title(self):
+        """macOS: the tabs sit in the title row's free room, between the quick access buttons and the search box,
+        as a Mac app's toolbar holds its view switcher; the row of their own under the ribbon is not kept."""
+        need = self.tabs.natural_width()
+        if self.qat.tabs_space != need:
+            self.qat.tabs_space = need
+            self.qat.relayout()
+        start, limit = self.qat.free_span
+        height = scaled(TABS_H, self.k)
+        self.tabs.setGeometry(start, max(0, (scaled(33, self.k) - height) // 2), max(0, min(need, limit - start)), height)
+        self.tabs.raise_()
+        self.tabs.show()
 
     def _place_qat(self, w):
         """Customize > Toolbars > Quick Access Tools > Show in the CommandManager (extapps89): the quick access
@@ -1647,7 +1902,7 @@ class TopBar(QtWidgets.QWidget):
             spec.pop()
         if spec:
             try:
-
+                # cmstrip-1121: SolidWorks' >> opens a floating strip under it with the hidden buttons as they look
                 # in the CommandManager (big icons and text), right-aligned to the window's edge; Esc closes it
                 strip = OverflowStrip(self.shell, page.title, spec, self)
                 strip.show_under(self.chevron)
@@ -1667,8 +1922,11 @@ class TopBar(QtWidgets.QWidget):
         p.fillRect(0, 0, W, qat, T.qat)
         logo = px(LOGO_W * self.k, dpr)
         p.fillRect(0, 0, logo, qat, T.pane)
-        p.fillRect(logo, 0, 1, qat, T.line_light)
-        p.fillRect(0, qat, W, line, T.line_light)
+        if NATIVE_MENU_BAR:
+            p.fillRect(0, qat, W, line, T.pane)     # macOS: the title row and the ribbon are one surface, no rules
+        else:
+            p.fillRect(logo, 0, 1, qat, T.line_light)
+            p.fillRect(0, qat, W, line, T.line_light)
         if not self.collapsed:
             p.fillRect(0, qat + line, W, px(band_h() * self.k, dpr), T.pane)
         if self.tabs_on_view:                       # the CommandManager's bottom edge over the graphics area

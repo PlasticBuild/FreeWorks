@@ -1,13 +1,13 @@
-""
+"""Display Mode per component instance, as SolidWorks keeps it.
 
-
-
-
-
-
-
-
-
+A component (an App::Link) draws its part's own scene, so setting the part's DisplayMode
+changes every instance of the part and marks the part's file as modified. SolidWorks keeps a
+component's display mode in the assembly. This keeps it the same way: the mode sits in a
+hidden property on the link (saved with the assembly) and is drawn by two callback nodes on
+the link's own view root. The first points the part's shared display-mode switch at the
+wanted child while this instance is traversed, and the second puts it back. The part's
+document is never touched.
+"""
 
 import FreeCAD as App
 

@@ -1,6 +1,6 @@
-""
-
-
+"""Drawing annotation PMs without greyed boxes (NO DEAD CONTROLS, drawings-land272): a row that does not apply is
+hidden with its label; a box that applies is live, and using it turns its option off or on, as using that box does
+in SolidWorks (a frame style picked turns Use document display off, a font picked turns Use document font off)."""
 from PySide import QtWidgets
 
 

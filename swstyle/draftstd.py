@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-""
-
-
+"""SolidWorks' Document Properties > Drafting Standard buttons for a part or assembly:
+Save to External File... and Load From External File... (a .fwstd JSON file of the Drafting
+Standard page and every page under it). Drawings have their own (drawdocprops)."""
 
 import json
 
@@ -9,7 +9,7 @@ import FreeCAD as App
 from PySide import QtWidgets
 
 FILTER = "FreeCAD drafting standards (*.fwstd)"
-
+# the Drafting Standard page and the pages under it (SolidWorks 2024, part documents)
 PAGES = ("Drafting Standard", "Annotations", "Balloons", "Datums", "Geometric Tolerances", "Notes",
          "Revision Clouds", "Surface Finishes", "Weld Symbols", "Dimensions", "Angle", "Angular Running",
          "Arc Length", "Chamfer", "Diameter", "Hole Callout", "Linear", "Ordinate", "Radius", "Virtual Sharps",
@@ -102,4 +102,4 @@ def buttons():
     """The two buttons, as Options rows (run(dialog))."""
     from .optionspages import Button
     return [Button("Load From External File...", load, "Loads a drafting standard saved to a .fwstd file"),
-            Button("Save to External File...", save, "Saves this drafting standard to a .fwstd file")]
+            Button("Save to External File...", save, "Saves this drafting standard to a .fwstd file")]     # optl24 L4: SW order

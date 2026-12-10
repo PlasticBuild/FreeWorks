@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""SolidWorks' Tools > Sketch Entities, Tools > Sketch Tools and Tools > Spline Tools submenus: the
+tools in SolidWorks' order, each running the same command as its CommandManager button (the first
+of its catalog commands that exists)."""
 import FreeCAD as App
 import FreeCADGui as Gui
 
@@ -14,7 +14,7 @@ KEYS = ("SketchFillet", "SketchChamfer", "Offset", "Convert", "IntersectionCurve
         "MirrorEntities", "DynamicMirror", "StretchEntities", "MoveEntities", "RotateEntities", "ScaleEntities",
         "CopyEntities", "LinearSketchPattern", "CircularSketchPattern", "ReplaceEntity",
         "CheckSketchForFeature", "RepairSketch", "SketchXpert",
-
+        # SolidWorks' Align submenu, flat here: a dropdown command's items can't hold another dropdown
         "AlignSketch", "AlignGridOrigin")
 SPLINE_KEYS = ("InsertSplinePoint", "InsertControlVertex", "ShowInflectionPoints", "ShowMinimumRadius",
                "ShowCurvatureCombs", "SimplifySpline", "ShowSplineHandles")

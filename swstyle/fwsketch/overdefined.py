@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The over-defined and dangling look on stock FreeCAD (packages 26 and 34, fix56): the geometry
+of a relation or dimension to a model edge or point that is gone is drawn in SolidWorks' brown
+(Dangling); the geometry of redundant or
+conflicting relations is drawn over the sketch in SolidWorks' yellow ("Item Conflicts"); when the
+sketch cannot be solved, the geometry of the newest clashing relation in red ("Item is Unsolvable").
+FreeCAD's own colours stay underneath (stock paints the whole sketch red); the dimensions and
+glyphs of those relations take the same colours in FreeCAD's own nodes (glyphs.paint). The
+add-on's corner legend and the Existing Relations rows are Python already (relationspm.py).
 
-
-
-
-
-
-
-
-
-
+A document observer watches the sketch in edit: every change of its geometry or relations redraws
+the overlay a moment later, after FreeCAD's own solve."""
 
 _FW_SEEN = set()
 
@@ -86,9 +86,9 @@ def clashing(sketch):
 
 
 def unsolvable(sketch, tries=24):
-    ""
-
-
+    """fix312: a sketch the solver cannot solve while FreeCAD lists no conflict (Horizontal + Vertical on one
+    line: the solver fails, no list): [the newest relation without which it solves], else []. Tried on a
+    scratch solver (Sketcher.Sketch), the sketch itself is never touched. SolidWorks draws it red."""
     try:
         if "Invalid" not in sketch.State:
             return []
@@ -123,8 +123,8 @@ def unsolvable(sketch, tries=24):
 
 
 def dangling(sketch):
-    ""
-
+    """Constraint indexes (0-based) of the relations and dimensions to external geometry whose
+    model element is gone (SolidWorks' Dangling)."""
     try:
         from .. import relationspm
         refs = relationspm.external_references(sketch)
@@ -190,11 +190,12 @@ class Overlay(ViewMath):
             return
         self.clash = (yellow_c, red_c)
         self.paint_nodes()
+        self._overshow(bool(yellow_c or red_c))
         try:
             brown_c = dangling(self.sketch)
         except Exception:
             brown_c = []
-        try:
+        try:        # fix317: the red dots to drag onto a model edge or vertex (SolidWorks' dangling repair)
             from . import danglingdrag
             danglingdrag.start().update(self.view, self.sketch)
         except Exception as _fw_err:
@@ -225,6 +226,25 @@ class Overlay(ViewMath):
                     lines.append(outline(g))
             self.scene.lines(name, [l for l in lines if l])
             self.scene.points(name, points)
+
+    def _overshow(self, bad):
+        """SW option "Show PropertyManager when the sketch becomes over defined or unsolvable" (off by default): on the change from clean
+        to bad, open Display/Delete Relations on its Over Defining/Not Solved filter."""
+        was = getattr(self, "_was_bad", False)
+        self._was_bad = bad
+        if not bad or was:
+            return
+        try:
+            from .. import customizedlg
+            if not customizedlg.option("ShowPMWhenOverDefined", False):
+                return
+            from .. import shell as shell_module
+            from .. import relationspm
+            owner = getattr(shell_module.shell(), "relations_pm", None)
+            if owner is not None:
+                owner.display_delete(relationspm.DD_BAD)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/overdefined.py:show pm", _fw_err)
 
     def remove(self):
         self.repaint.stop()
@@ -311,10 +331,10 @@ class Watcher:
                     QtCore.QTimer.singleShot(0, lambda s=obj: self._settle(s))
 
     def _settle(self, sketch):
-        ""
-
-
-
+        """The clash deleted (Display/Delete, the Delete key): FreeCAD only solves, and the sketch keeps
+        its Invalid mark from the last rebuild until the next one, so the status bar still read
+        "Invalid Solution Found". SolidWorks shows the new state at once: rebuild the sketch when the
+        solve is clean again (fix154)."""
         self._settling = False
         try:
             if "Invalid" not in sketch.State or sketch.ConflictingConstraints or sketch.RedundantConstraints \

@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' custom properties of a document (File > Properties > Custom, and the Task Pane's
+Custom Properties tab): rows of Property Name, Type (Text, Date, Number, Yes or no), Value / Text
+Expression and Evaluated Value, kept in the document (its Meta, saved with the file).
 
+A value written as "$PRP:Mass" (or Volume, Density, Material, File Name, Description, Surface Area,
+Center of Mass, Configuration Name, Title, Author, Subject, Keywords, Comments, Created Date, Last
+Saved Date, Last Saved By, Short Date, Long Date, Folder Name) shows the part's own value in Evaluated
+Value, as SolidWorks' linked properties do. SolidWorks' spellings work too ("SW-Mass@Part1.SLDPRT").
+A value naming another property ($PRP:"PartNo") shows that property's value, and a dimension
+("D1@Sketch1", as SolidWorks links them) shows the dimension's value.
 
+SolidWorks' Task Pane tab holds a property tab made with its Property Tab Builder; here the tab is a
+form of the Edit List's property names (PropertyTab), with the full grid one click away.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+SolidWorks 2024 units in file properties: a value may end with a unit in brackets, from the Value box's
+units at the end of its list: '"LENGTH@@@Cut-List-Item1@Part1" [in]' shows the value in inches with the
+unit; [units] uses the document's own units (MMGS, IPS...), so changing them converts the value."""
 
 _FW_SEEN = set()
 
@@ -41,7 +41,7 @@ from PySide import QtCore, QtGui, QtWidgets
 Qt = QtCore.Qt
 PREFIX = "CustomProperty:"
 TYPES = ("Text", "Date", "Number", "Yes or no")
-
+# SolidWorks 2024: a Number property can carry a unit of measure, shown with its value
 UNITS = ("", "units", "mm", "cm", "m", "in", "ft", "g", "kg", "lb", "°", "rad", "s", "min", "h", "mm²", "mm³", "N",
          "N·m", "Pa", "MPa", "kg/m³")
 UNIT_ALIAS = {"°": "deg", "mm³": "mm^3"}         # the unit box's spellings in convert_unit's table
@@ -95,7 +95,7 @@ LINKS = ("Mass", "Volume", "Density", "Material", "File Name", "Description", "S
          "Last Saved Date", "Last Saved By", "Short Date", "Long Date", "Folder Name",
          "Total Bounding Box Length", "Total Bounding Box Width", "Total Bounding Box Thickness",
          "Total Bounding Box Volume")
-
+# SolidWorks' Bounding Box properties: Insert > Reference Geometry > Bounding Box adds them to each
 # configuration's own properties, their values follow the box
 BOX_LINKS = {"Total Bounding Box Length": "BoxLength", "Total Bounding Box Width": "BoxWidth",
              "Total Bounding Box Thickness": "BoxHeight", "Total Bounding Box Volume": "BoxVolume"}
@@ -121,7 +121,7 @@ def read(doc):
 
 
 def write(doc, rows):
-    ""
+    """Stores the rows in the document (saved with it; like SolidWorks' File Properties, not an Undo step)."""
     meta = {k: v for k, v in dict(doc.Meta or {}).items() if not k.startswith(PREFIX)}
     for i, (name, kind, value) in enumerate(rows):
         name = name.strip()
@@ -259,7 +259,7 @@ class _NameDelegate(QtWidgets.QStyledItemDelegate):
     def paint(self, painter, option, index):
         super().paint(painter, option, index)
         try:
-
+            # fh200: SolidWorks' last row reads <Type a new property> (grey) until a name is typed in it
             if not (index.data() or "") and index.row() == index.model().rowCount() - 1:
                 painter.save()
                 painter.setPen(option.palette.color(QtGui.QPalette.Disabled, QtGui.QPalette.Text))
@@ -274,8 +274,8 @@ NEW_ROW_TEXT = "<Type a new property>"
 
 
 def link_text(doc, name, config=None):
-    ""
-
+    """fh264: SolidWorks' linked value for one of the part's own values: '"SW-Mass@Bracket.FCStd"', or
+    '"SW-Mass@@Long@Bracket.FCStd"' for a configuration's own properties (the file's own name)."""
     file_name = os.path.basename(doc.FileName) if getattr(doc, "FileName", "") else doc.Label + ".FCStd"
     if config:
         return '"SW-%s@@%s@%s"' % (name, config, file_name)
@@ -283,8 +283,8 @@ def link_text(doc, name, config=None):
 
 
 class _ValueDelegate(QtWidgets.QStyledItemDelegate):
-    ""
-
+    """The Value / Text Expression cell: typed text, or a drop-down of the part's own values (Mass,
+    Volume, ..., the other properties, the sketch dimensions) that links it as SolidWorks does."""
 
     def createEditor(self, parent, option, index):
         box = QtWidgets.QComboBox(parent)
@@ -293,8 +293,8 @@ class _ValueDelegate(QtWidgets.QStyledItemDelegate):
         editor = self.parent().parent() if self.parent() is not None else None
         doc = getattr(editor, "doc", None) or App.ActiveDocument
         config = getattr(editor, "config", None) if type(editor).__name__ == "ConfigEditor" else None
-
-
+        # fh264: SolidWorks lists the part's values by name (Mass, Volume, ...); picking one writes its link,
+        # "SW-Mass@Bracket.FCStd" ("SW-Mass@@Long@Bracket.FCStd" on a configuration's own properties)
         links = list(LINKS)
         box.textActivated.connect(lambda t, b=box, d=doc, c=config: self._link_picked(b, t, d, c))
         try:
@@ -306,10 +306,10 @@ class _ValueDelegate(QtWidgets.QStyledItemDelegate):
                     links += ['"%s@%s"' % (sw, o.Label) for _i, sw, _n in configtable.dimension_names(o)]
         except Exception as _fw_err:
             _fw_log("customprops.py:271", _fw_err)
-        links += cut_list_links(doc)
+        links += cut_list_links(doc)            # SolidWorks 2026: a part property linked to a cut list property
         box.addItems(links)
         box.insertSeparator(box.count())
-        box.addItems(UNIT_CHOICES)
+        box.addItems(UNIT_CHOICES)              # SolidWorks 2024: the units, added to what is written
         box.setProperty("swLastText", "")
         box.currentTextChanged.connect(lambda t, b=box: self._unit_picked(b, t))
         return box
@@ -351,7 +351,7 @@ def cut_list_items(doc):
 
 
 def cut_list_links(doc):
-    ""
+    """'"LENGTH@@@Cut-List-Item1@Part1"' for each cut list item's properties: SolidWorks' link form."""
     out = []
     try:
         from . import wecutlist
@@ -416,7 +416,7 @@ def _bodies(doc):
 
 
 def _link_name(text):
-    ""
+    """'$PRP:"SW-Mass@Part1.SLDPRT"' -> 'Mass'; '"D1@Sketch1@Part1"' -> 'D1@Sketch1'."""
     what = text.strip().strip('"').strip()
     if what.startswith("SW-"):
         what = what[3:].split("@")[0]
@@ -427,7 +427,7 @@ def _link_name(text):
 
 
 def _link_config(text):
-    ""
+    """'"SW-Mass@@Long@Part1.SLDPRT"' -> 'Long': the configuration a SolidWorks link names, else None."""
     what = text.strip().strip('"').strip()
     if not what.startswith("SW-") or "@@" not in what or "@@@" in what:
         return None
@@ -439,8 +439,8 @@ CFG_MASS = "FreeWorks:CfgMass:"
 
 
 def remember_mass(doc, config=None):
-    ""
-
+    """Keeps the shown configuration's mass properties, so another configuration's link
+    ("SW-Mass@@Long@Part1.SLDPRT") reads that configuration's values, as SolidWorks does."""
     import json
     try:
         from . import fileprops
@@ -495,8 +495,8 @@ def _config_material(doc, config):
 
 
 def _mass_text(grams, doc=None):
-    ""
-
+    """A linked mass in the part's mass unit, as SolidWorks gives SW-Mass (MMGS / CGS grams, MKS kilograms,
+    IPS pounds). fh238: the part's own units (doc), not those of the document that happens to be active."""
     unit = _doc_unit("mass", doc) or "g"
     return "%.4f %s" % (grams / UNIT_SIZES["mass"][unit], unit)
 
@@ -519,7 +519,7 @@ def _area_text(mm2, doc=None):
 
 
 def _density_text(kg_m3, doc=None):
-    ""
+    """fh238: SolidWorks gives the density in the part's mass and length units (g/mm^3 in MMGS, lb/in^3 in IPS)."""
     length, mass = _doc_unit("length", doc) or "mm", _doc_unit("mass", doc) or "g"
     g_mm3 = kg_m3 * 1.0e-6
     value = g_mm3 * UNIT_SIZES["length"][length] ** 3 / UNIT_SIZES["mass"][mass]
@@ -532,8 +532,8 @@ def _point_text(p, doc=None):
 
 
 def _kept_with_material(doc, what, config, kept):
-    ""
-
+    """Another configuration's Material, Density and Mass follow its material and its Override Mass Properties now;
+    its volume and centre are those it had when last rebuilt (SolidWorks: shown, or Rebuild All Configurations)."""
     from . import massprops
     name, density = _config_material(doc, config)
     if what == "Material":
@@ -555,8 +555,8 @@ def _kept_with_material(doc, what, config, kept):
 
 
 def _in_config(o, prop, config):
-    ""
-
+    """The value prop has in config when it is set per configuration (SolidWorks reads a linked dimension
+    in the configuration asked: a BOM row or a drawing view of another configuration), else None."""
     if not config:
         return None
     try:
@@ -613,7 +613,7 @@ def _measured(doc, bodies, density):
 
 
 def _mass(doc, bodies, density):
-    ""
+    """g, as Mass Properties reports it (SolidWorks' SW-Mass is the Mass Properties mass)."""
     try:
         r = _measured(doc, bodies, density)
         if r is not None:
@@ -632,7 +632,7 @@ def _box_value(doc, what):
         if box.Shape.isNull():
             return None
         v = getattr(box, BOX_LINKS[what])
-        return ("%.2f" % float(getattr(v, "Value", v))).rstrip("0").rstrip(".")
+        return ("%.2f" % float(getattr(v, "Value", v))).rstrip("0").rstrip(".")    # SolidWorks: a bare number, 40
     except Exception:
         return None
 
@@ -806,7 +806,7 @@ def evaluate(doc, kind, value, config=None, depth=0):
         got = _linked(doc, what, config, depth)
         return got if got is not None else text
     if text.startswith('"') and text.endswith('"') and text.strip('"').strip().startswith("SW-") and depth < 8:
-        got = _linked(doc, _link_name(text), _link_config(text) or config, depth + 1)
+        got = _linked(doc, _link_name(text), _link_config(text) or config, depth + 1)     # "SW-Mass@@Long@Part1.SLDPRT"
         if got is not None:
             return got
     if text.startswith('"') and text.endswith('"') and "@" in text:
@@ -830,7 +830,7 @@ def evaluate(doc, kind, value, config=None, depth=0):
 
 
 class _TypeCell(QtWidgets.QWidget):
-    ""
+    """The Type cell: the type, and for a Number its unit of measure (SolidWorks 2024)."""
     currentTextChanged = QtCore.Signal(str)
     unitChanged = QtCore.Signal(str)
 
@@ -913,7 +913,7 @@ class Editor(QtWidgets.QWidget):
         self.table.setObjectName("SWCustomPropertiesTable")
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
         self.table.horizontalHeader().setStretchLastSection(True)
-
+        # save112: every heading readable, as SolidWorks' grid ("Value / Text Expression" was cut off)
         try:
             fm = self.table.horizontalHeader().fontMetrics()
             least = (140, 100, 200)
@@ -972,7 +972,7 @@ class Editor(QtWidgets.QWidget):
             have = units(self.doc)
             for name, kind, value in read(self.doc):
                 self._add_row(name, kind, value, have.get(name, "") if kind == "Number" else "")
-            self._add_row()
+            self._add_row()                  # SolidWorks' <Type a new property> row
             self.table.item(self.table.rowCount() - 1, 0).setToolTip("<Type a new property>")
         finally:
             self._filling = False
@@ -1043,8 +1043,8 @@ class Editor(QtWidgets.QWidget):
         self._re_evaluate()
 
     def _name_taken(self, item):
-        ""
-
+        """SolidWorks: a property name is used once; the same name typed again is refused (the row's own
+        value stayed, and on OK the second row overwrote the first)."""
         name = item.text().strip()
         if not name:
             return False
@@ -1063,7 +1063,7 @@ class Editor(QtWidgets.QWidget):
         return False
 
     def _link_named(self, item):
-        ""
+        """SolidWorks: Material or Weight picked as a name fills its Value with the part's own (linked) value."""
         name = item.text().strip()
         value = self.table.item(item.row(), 2)
         if name in LINKED_FIELDS and value is not None and not value.text().strip():
@@ -1103,9 +1103,9 @@ LINKED_FIELDS = {"Material": '$PRP:"Material"', "Weight": '$PRP:"Mass"'}     # f
 
 
 def is_link(value):
-    ""
-
-
+    """A value read from the part: $PRP:"Mass", or SolidWorks' quoted link ("SW-Mass@Part1.SLDPRT",
+    "D1@Sketch1@Part1.SLDPRT"). The Custom Properties tab shows its evaluated value, read only, as
+    SolidWorks does."""
     text = str(value or "").strip()
     return text.startswith("$PRP") or (len(text) > 2 and text.startswith('"') and text.endswith('"') and "@" in text)
 
@@ -1153,7 +1153,7 @@ class PropertyTab(QtWidgets.QWidget):
         self.apply_btn.clicked.connect(lambda checked=False: self.apply())
         self.cancel_btn.clicked.connect(lambda checked=False: self._fill())
         self.grid_btn.clicked.connect(lambda checked=False: self._grid())
-
+        # PATCH-MERGE (PM thread 11-12): SolidWorks' Property Tab Builder designs this tab (proptabbuilder.py)
         self.builder_btn = QtWidgets.QPushButton("Property Tab Builder...")
         self.builder_btn.setObjectName("SWPropertyTabBuilderButton")
         self.builder_btn.clicked.connect(lambda checked=False: self._builder())

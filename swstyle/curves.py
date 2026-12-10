@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Curves and Reference Geometry built as parametric FreeCAD features:
+Composite Curve, Curve Through XYZ Points, Curve Through Reference Points, Offset On Surface,
+Center of Mass and Bounding Box.
 
-
-
-
-
-
+Insert > Curve in SolidWorks; each becomes a feature in the tree that updates when the
+geometry it was made from changes. Curves carry SWCurve = True so View Curves finds them.
+"""
 
 _FW_SEEN = set()
 
@@ -29,7 +29,8 @@ from . import pmboxes
 from .widgets import ui_font
 
 
-SW_LABELS = {"Composite Curve": "CompCurve", "Curve": "Curve"}
+SW_LABELS = {"Composite Curve": "CompCurve", "Curve": "Curve",
+             "Center of Mass Reference Point": "Center of Mass Reference Point"}
 
 
 def _add_feature(name, proxy_cls, label):
@@ -38,7 +39,7 @@ def _add_feature(name, proxy_cls, label):
     proxy_cls(obj)
     if App.GuiUp:
         _CurveView(obj.ViewObject)
-
+    # SolidWorks numbers these in the tree: CompCurve1, Curve1, Curve2 (Center of Mass and Bounding Box are one each)
     prefix = SW_LABELS.get(label)
     if prefix is not None:
         from . import naming
@@ -64,7 +65,7 @@ def assembly_of(doc):
 
 
 def _put_in_assembly(obj):
-    ""
+    """SolidWorks keeps an assembly's Center of Mass and Bounding Box in the assembly's tree."""
     asm = assembly_of(obj.Document)
     if asm is not None and obj not in asm.Group:
         try:
@@ -108,8 +109,8 @@ def _solids(obj):
 
 
 def _element(shape, sub):
-    ""
-
+    """shape.getElement that survives a reference FreeCAD marked missing ('?Vertex2'): the plain
+    index name is used then, the way SolidWorks keeps a curve's point while it still exists."""
     try:
         return shape.getElement(sub)
     except Exception:
@@ -172,7 +173,7 @@ class CurveThroughPoints(_Base):
         import Part
         pts = []
         if not obj.References and getattr(obj, "CoordSystem", None) is not None:
-
+            # SolidWorks 2025: the table's X, Y, Z in the picked coordinate system
             try:
                 frame = obj.CoordSystem.getGlobalPlacement()
             except Exception:
@@ -208,10 +209,10 @@ class CurveThroughPoints(_Base):
 
 
 def offset_on_face(face, edges, distance, reverse=False, euclidean=False):
-    ""
-
-
-
+    """Edges of a face moved across the face by distance, staying on it (SolidWorks' Offset On
+    Surface): into the face, or out of it when reverse. Geodesic measures the distance along the
+    surface, Euclidean in a straight line from the edge (the same on a plane). A planar face gets an
+    exact 2D offset; a curved one is walked in small steps along the surface, square to each edge."""
     import Part
     if distance <= 0 or not edges:
         return Part.Shape()
@@ -343,8 +344,8 @@ def offset_groups(sources, reverse):
 
 
 class OffsetOnSurface(_Base):
-    ""
-
+    """Offset On Surface: edges and faces offset across their faces by a distance, kept on the faces, in a
+    3D sketch (3DSketch1), as SolidWorks makes them."""
 
     def __init__(self, obj):
         super().__init__(obj)
@@ -408,13 +409,13 @@ class CenterOfMass(_Base):
         bodies = list(obj.Bodies)
         asm = assembly_of(obj.Document)
         if asm is not None and obj in asm.Group:
-
+            # an assembly's: every shown component, those placed after it too (SolidWorks)
             bodies = bodies + [c for c in assembly_components(asm, hidden=False) if c not in bodies]
             bodies = [b for b in bodies if getattr(getattr(b, "ViewObject", None), "Visibility", True)]
         if not bodies:
             from .evaluate import visible_bodies
             bodies = [b for b in visible_bodies(obj.Document) if b != obj]
-
+        # rgdeep: SolidWorks' point is Mass Properties' centre of mass: a body with its own material weighs with its
         # density (it sat at the volume centre), and a part's Override Mass Properties centre of mass moves it
         own = {}
         try:
@@ -447,11 +448,91 @@ class CenterOfMass(_Base):
         obj.Shape = Part.Vertex(c * (1.0 / total))
 
 
+class CenterOfMassReferencePoint(_Base):
+    """Insert > Reference Geometry > Center of Mass Reference Point (SolidWorks): a point where the
+    center of mass is when it is made. It stays there when the part changes (the Center of Mass
+    point moves), so the two show how far the center of mass went."""
+
+    def __init__(self, obj):
+        super().__init__(obj)
+        obj.SWCurve = False
+        obj.addProperty("App::PropertyVector", "Position", "Center of Mass Reference Point",
+                        "Where the center of mass was when the point was made")
+        obj.setEditorMode("Position", 1)
+
+    def execute(self, obj):
+        import Part
+        obj.Shape = Part.Vertex(obj.Position)
+
+
+def com_reference_on():
+    """Options > General "Enable Center of Mass Reference Point". Off by default (FreeWorks parameter
+    ComReferencePoint): the command is left out of Insert > Reference Geometry."""
+    try:
+        from . import paths
+        return paths.params().GetBool("ComReferencePoint", False)
+    except Exception:
+        return False
+
+
+class _Moment:
+    """Stands in for a Center of Mass feature to measure the part now (CenterOfMass.execute)."""
+
+    def __init__(self, doc):
+        self.Document = doc
+        self.Bodies = []
+        self.Shape = None
+
+
+def current_center_of_mass(doc):
+    """Where the part's center of mass is now: its Center of Mass point's, else measured the same way."""
+    old = [o for o in doc.Objects if type(getattr(o, "Proxy", None)).__name__ == "CenterOfMass"]
+    if old:
+        doc.recompute()
+        verts = getattr(old[0].Shape, "Vertexes", [])
+        if verts:
+            return App.Vector(verts[0].Point)
+    probe = _Moment(doc)
+    CenterOfMass.execute(None, probe)
+    verts = getattr(probe.Shape, "Vertexes", []) if probe.Shape is not None else []
+    return App.Vector(verts[0].Point) if verts else None
+
+
+def center_of_mass_reference_point():
+    """A Center of Mass Reference Point at the center of mass as it is now (one undo step)."""
+    doc = App.ActiveDocument
+    if doc is None:
+        return None
+    if not _has_solid(doc):
+        if App.GuiUp:
+            from . import notready
+            notready.show("CenterOfMass", text="Center of Mass Reference Point needs a solid body. Make a base "
+                          "feature first (Extruded Boss/Base, Revolved Boss/Base...), then use it again.")
+        return None
+    at = current_center_of_mass(doc)
+    if at is None:
+        return None
+    doc.openTransaction("Center of Mass Reference Point")
+    try:
+        obj = _add_feature("CenterOfMassReferencePoint", CenterOfMassReferencePoint, "Center of Mass Reference Point")
+        obj.Position = at
+        _put_in_assembly(obj)
+        doc.recompute()
+    except BaseException:
+        try:
+            doc.abortTransaction()
+        except Exception:
+            pass
+        raise
+    doc.commitTransaction()
+    return obj
+
+
 BOX_REFERENCES = ["Best Fit", "Custom Plane", "Coordinate System"]
 
 
 def ensure_box_props(obj, new=False):
-    ""
+    """SolidWorks' Bounding Box options (added to boxes made before they existed)."""
     add = obj.addProperty
     have = obj.PropertiesList
     if "Reference" not in have:
@@ -464,7 +545,7 @@ def ensure_box_props(obj, new=False):
     if "CoordSystem" not in have:
         add("App::PropertyLinkGlobal", "CoordSystem", "Bounding Box", "The coordinate system whose axes the box follows")
     if "FixDirections" not in have:
-
+        # SolidWorks 2026: off, Length is the longest side, Width the next, Thickness the shortest;
         # on, each stays on its axis (X, Y, Z). Boxes from before keep their axes.
         add("App::PropertyBool", "FixDirections", "Bounding Box", "Length, Width, Thickness stay on X, Y, Z")
         obj.FixDirections = not new
@@ -537,8 +618,8 @@ def _circle_of(pts):
 
 
 def enclosing_cylinder(shapes, frames, axes=(0, 1, 2)):
-    ""
-
+    """SolidWorks' cylindrical Bounding Box: the smallest cylinder round the shapes with its axis
+    along one of the frames' axes. Returns (volume, centre of the base, axis, radius, length)."""
     pts = _cloud(shapes)
     if not pts:
         return None
@@ -587,8 +668,8 @@ def box_candidates(obj):
 
 
 def watch_bodies(obj):
-    ""
-
+    """The box follows the part as SolidWorks' does on every rebuild: it is linked (a hidden property, like the Center of Mass point's Bodies) to the
+    bodies it may box, so a change to any of them rebuilds it."""
     if "Watched" not in obj.PropertiesList:
         obj.addProperty("App::PropertyLinkList", "Watched", "Bounding Box", "Bodies the box follows")
         obj.setEditorMode("Watched", 2)
@@ -697,10 +778,10 @@ def _best_frames(shapes):
 
 
 class BoundingBox(_Base):
-    ""
-
-
-
+    """Insert > Reference Geometry > Bounding Box: the box round the part, drawn as its 12 edges,
+    with its sizes as properties (SolidWorks puts them in the cut-list/custom properties).
+    Best Fit sits it the way that boxes the part tightest (the part's axes or its main body's
+    principal axes); Custom Plane sits it on a plane or flat face."""
 
     def __init__(self, obj):
         super().__init__(obj)
@@ -807,13 +888,13 @@ class _CurveView:
 
     def getIcon(self):
         if type(getattr(self.Object, "Proxy", None)).__name__ == "OffsetOnSurface":
-            return ":/icons/Sketcher_Sketch.svg"
+            return ":/icons/Sketcher_Sketch.svg"        # it is SolidWorks' 3D sketch
         return ""
 
     def setEdit(self, vobj, mode=0):
         kind = type(getattr(vobj.Object, "Proxy", None)).__name__
-        if kind == "CenterOfMass":
-            return False
+        if kind in ("CenterOfMass", "CenterOfMassReferencePoint"):
+            return False        # rgcom-01: worked out from the part: no edit, no FreeCAD drag handles (SolidWorks)
         if mode == 0 and kind in EDITORS:
             QtCore.QTimer.singleShot(0, lambda o=vobj.Object: EDITORS[kind](o))
             return False
@@ -837,8 +918,8 @@ class _CurveView:
 
     def doubleClicked(self, vobj):
         kind = type(getattr(vobj.Object, "Proxy", None)).__name__
-        if kind == "CenterOfMass":
-            return True
+        if kind in ("CenterOfMass", "CenterOfMassReferencePoint"):
+            return True         # rgcom-01: SolidWorks' Center of Mass has no PropertyManager (it opened a drag box)
         if kind in EDITORS:
             EDITORS[kind](vobj.Object)
             return True
@@ -943,8 +1024,8 @@ _UNITS = {"": 1.0, "mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4, "\"": 25.4, "
 
 
 def doc_unit(doc=None):
-    ""
-
+    """(symbol, mm per unit) of the part's length unit (Document Properties > Units): a bare number in the
+    points table or a curve file is in it, as in SolidWorks."""
     try:
         from . import unitspage
         sym, mm = unitspage.length_unit(doc or App.ActiveDocument)
@@ -955,8 +1036,8 @@ def doc_unit(doc=None):
 
 
 def _length(text):
-    ""
-
+    """A number of a curve file or the points table, in mm: SolidWorks writes the unit after it (12.5mm,
+    0.5in); a bare number is in the part's unit."""
     import re
     m = re.match(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([a-zA-Z\"']*)\s*$", text)
     if m is None or m.group(2).lower() not in _UNITS:
@@ -971,7 +1052,7 @@ def cell_text(v):
 
 
 def read_points_file(path):
-    ""
+    """SolidWorks .sldcrv / .txt: one point per line, X Y Z separated by spaces, tabs or commas."""
     pts = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -1034,8 +1115,8 @@ class XYZDialog(QtWidgets.QDialog):
             self.set_points(read_points_file(path))
 
     def save(self, ask=False):
-        ""
-
+        """Save writes the points back to the file Browse opened; Save As (or Save before any
+        file) asks where, as SolidWorks' Curve File dialog does."""
         path = self.path
         if ask or not path:
             path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save curve file", path or "curve.sldcrv",
@@ -1071,7 +1152,7 @@ class XYZDialog(QtWidgets.QDialog):
 
 
 def write_points_file(path, points):
-    ""
+    """SolidWorks' curve file: one point per line, X Y Z in the part's length unit, written after each."""
     sym, mm = doc_unit()
     with open(path, "w", encoding="utf-8") as f:
         for p in points:
@@ -1103,7 +1184,7 @@ def ensure_xyz_props(obj):
 
 def curve_through_xyz_points():
     if App.GuiUp:
-        from . import curvepms
+        from . import curvepms         # SolidWorks 2025: a PropertyManager, not the Curve File dialog
         return curvepms.curve_through_xyz_points()
     dlg = XYZDialog()
     if dlg.exec() != QtWidgets.QDialog.Accepted:
@@ -1148,7 +1229,7 @@ class OffsetPanel:
         self.reverse = QtWidgets.QToolButton()
         self.reverse.setObjectName("SWOOSReverse")
         from . import pmvalues
-        self.reverse.setIcon(pmvalues.reverse_icon())
+        self.reverse.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.reverse.setToolTip("Reverse Direction")
         self.reverse.setCheckable(True)
         self.reverse.setChecked(bool(obj.Reverse))
@@ -1353,8 +1434,8 @@ def _new_offset(doc):
 
 
 def offset_on_surface():
-    ""
-
+    """Opens the Offset On Surface PropertyManager: edges and faces picked before go in its box, and
+    picks made with it open go in too (the tool first or the picks first, as in SolidWorks)."""
     doc = App.ActiveDocument
     if doc is None:
         return None
@@ -1381,7 +1462,7 @@ def center_of_mass():
     doc = App.ActiveDocument
     old = [o for o in doc.Objects if getattr(o, "Proxy", None).__class__.__name__ == "CenterOfMass"]
     if old:
-
+        # SolidWorks allows one Center of Mass per part and greys the command once there is one. NO DEAD CONTROLS:
         # the click picks the one there is and the status line says why (rgcom-01; it did nothing before)
         if App.GuiUp:
             Gui.Selection.clearSelection()
@@ -1390,7 +1471,7 @@ def center_of_mass():
                 "The part has its Center of Mass already (one per part); it is selected.", 8000)
         return old[0]
     if App.GuiUp and not _has_solid(doc):
-
+        # SolidWorks greys Center of Mass with no solid; here the Message page says what to do first (it added a
         # point at the origin that measured nothing)
         from . import notready
         notready.show("CenterOfMass", text="Center of Mass needs a solid body. Make a base feature first "
@@ -1432,7 +1513,7 @@ def existing_bounding_box(doc):
 
 
 def new_bounding_box(doc):
-    ""
+    """A Bounding Box of every body of the part (it follows bodies added later, as SolidWorks')."""
     App.setActiveDocument(doc.Name)
     obj = _add_feature("BoundingBox", BoundingBox, "Bounding Box")
     _put_in_assembly(obj)
@@ -1442,8 +1523,8 @@ def new_bounding_box(doc):
 
 
 def bounding_box():
-    ""
-
+    """Insert > Reference Geometry > Bounding Box: its PropertyManager (on the part's box when it
+    has one: SolidWorks allows one per part)."""
     doc = App.ActiveDocument
     if App.GuiUp:
         from . import refgeom2
@@ -1470,6 +1551,9 @@ COMMANDS = {
     "SWStyle_CurveThroughReferencePoints": ("Curve Through Reference Points", "Makes a curve through the selected vertices and points.", curve_through_reference_points),
     "SWStyle_OffsetOnSurface": ("Offset On Surface", "Offsets edges and faces across their faces, staying on them, in a 3D sketch.", offset_on_surface),
     "SWStyle_CenterOfMass": ("Center of Mass", "Adds a point at the part's center of mass that follows the part.", center_of_mass),
+    "SWStyle_CenterOfMassReferencePoint": ("Center of Mass Reference Point", "Adds a point where the center of mass "
+                                           "is now; it stays there when the part changes.",
+                                           center_of_mass_reference_point),
     "SWStyle_BoundingBox": ("Bounding Box", "Adds the box round the part, with its length, width and height.", bounding_box),
 }
 
@@ -1486,6 +1570,8 @@ class _Cmd:
         COMMANDS[self.name][2]()
 
     def IsActive(self):
+        if self.name == "SWStyle_CenterOfMassReferencePoint" and not com_reference_on():
+            return False
         return App.ActiveDocument is not None and not Gui.Control.activeDialog()
 
 
@@ -1512,7 +1598,7 @@ def install():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: reference geometry PropertyManagers not added: %s\n" % error)
     try:
-
+        # the Surfaces tab's Extruded/Revolved/Swept/Lofted/Knit/Offset Surface with SolidWorks' PMs
         from . import surfacepms
         surfacepms.register()
     except Exception as error:

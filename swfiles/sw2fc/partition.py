@@ -16,6 +16,7 @@
 
 
 
+import re
 import struct
 import zlib
 
@@ -55,6 +56,10 @@ def sections(stream):
         q = pos + 28 + compressed
         while q + 8 <= end - 8:
             ci, cc = struct.unpack_from("<II", stream, q)
+            if not ci and not cc and any(stream[q + 8:end]):
+                # an empty frame adds no bytes; the next frame follows it
+                q += 8
+                continue
             if not cc or q + 8 + cc > end:
                 break
             try:
@@ -81,11 +86,27 @@ def kind_of(section):
     return "unknown"
 
 
+_ACTIVE = re.compile(rb"\bswConfigurationId=[\"'](\d+)[\"']")
+_CONFIG = re.compile(r"^Config-(\d+)-Partition$")
+
+
+def active_configuration(streams):
+    """The id of the configuration the part was saved in, or None.
+
+    It is the first swModel row of swXmlContents/Features (the part itself)."""
+    manifest = streams.get("swXmlContents/Features") or b""
+    match = _ACTIVE.search(manifest[:65536])
+    return int(match.group(1)) if match else None
+
+
 def candidates(streams):
     """Every Parasolid section found, best candidates first.
 
+    The active configuration's partition comes first (cadmpeg sldprt.md 3.2: a
+    Ghost or ResolvedFeatures section is not a partition substitute).
     Returns a list of (stream_name, index, kind, payload).
     """
+    active = active_configuration(streams)
     found = []
     for name, data in streams.items():
         if GUID not in data:
@@ -98,8 +119,12 @@ def candidates(streams):
     def rank(item):
         name, i, k, _ = item
         base = name.rsplit("/", 1)[-1]
-        if base == "Config-0-Partition":
+        config = _CONFIG.match(base)
+        number = int(config.group(1)) if config else -1
+        if config and number == active:
             r = 0
+        elif base == "Config-0-Partition":
+            r = 0.5
         elif "LocalBodies" in name:
             r = 1
         elif base.startswith("Config-") and base.endswith("-Partition"):
@@ -110,7 +135,7 @@ def candidates(streams):
             r = 9
         else:
             r = 4
-        return (r, name, i)
+        return (r, number if config else 0, name, i)
 
     found.sort(key=rank)
     return found

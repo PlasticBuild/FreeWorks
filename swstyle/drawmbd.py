@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Insert > Annotations and Insert > Tables in a part or an assembly: 3D annotations on the model,
+the SolidWorks way (MBD), built on mbd.py's PMI objects.
 
+In a part or assembly window the drawing commands (Note, Balloon, Stacked Balloon, Surface Finish,
+Weld Symbol, Geometric Tolerance, Datum Feature, Datum Target, Area Hatch/Fill, Location Label,
+General Table, Hole Table, Title Block Table) open a PropertyManager here instead of greying out.
+A pick on a part face is kept as the annotation's reference; in an assembly the pick is kept by
+its point on the component (the leader follows that point).
 
-
-
-
-
-
-
-
-
+Also the MBD commands General Profile Tolerance, Import Scheme and Delete All Tolerances.
+"""
 
 _FW_SEEN = set()
 
@@ -617,7 +617,7 @@ if Gui is not None:
              "Title Block Table": "The part's properties as a table."}
 
     def active(name):
-        doc = model_doc()
+        doc = model_doc()            # SolidWorks: a tool started over an open PM closes that PM (run)
         if doc is None:
             return False
         what = NAMES.get(name)
@@ -630,8 +630,8 @@ if Gui is not None:
         return has_model(doc)
 
     def run(name):
-        ""
-
+        """The annotation's PM, right away: a PM already open (another annotation, a feature) is closed first,
+        as SolidWorks ends one tool when the next starts (Gui.Control shows one task dialog only)."""
         doc = model_doc()
         if doc is None or name not in NAMES:
             return

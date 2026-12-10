@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Line Format toolbar on a drawing: Layer Properties, Line Color, Line Thickness, Line Style,
+Hide/Show Edges and Color Display Mode.
 
+lineformat.py does the part side (sketches). On a drawing SolidWorks uses the same buttons on what is picked:
 
+- model edges of a view (picked on the sheet): colour, thickness and style of those edges
+  (TechDraw's per-edge format, DrawViewPart.formatGeometricEdge), kept on the view in SWEdgeFormats;
+- a whole drawing view: thickness is the view's line width, colour and style go to every edge of it;
+- dimensions, balloons and other annotations: colour and thickness (their ViewObject Color / LineWidth);
+  their line style is their own (SolidWorks greys Line Style for them too).
 
-
-
-
-
-
-
-
-
-
-
-
+Color Display Mode: off shows every drawing line black (as SolidWorks' button off), on shows the colours set.
+Each change is one Undo step. Installed by drawmenus.register; it waits for the toolbar (linebar.py) and adds
+the drawing buttons to it, shown on a drawing only.
+"""
 
 _FW_SEEN = set()
 
@@ -34,7 +34,7 @@ from PySide import QtCore, QtGui, QtWidgets
 from . import drawings as D
 
 Qt = QtCore.Qt
-
+# SolidWorks' Line Style list -> Qt pen style TechDraw draws (1 solid, 2 dash, 3 dot, 4 dash-dot, 5 dash-dot-dot)
 STYLES = (("Solid", 1), ("Dashed", 2), ("Phantom", 5), ("Chain", 4), ("Center", 4), ("Stitch", 3),
           ("Thin/Thick Chain", 4))
 THICKNESS = (("Default", None), ("0.18mm", 0.18), ("0.25mm", 0.25), ("0.35mm", 0.35), ("0.5mm", 0.5),
@@ -56,7 +56,8 @@ def active():
 
 
 def picked():
-    """[("edge", view, index)], [("view", view)], [("anno", obj)] from the selection on the drawing."""
+    """[("edge", view, index)], [("view", view)], [("anno", obj)], [("cosmetic", view, tag)] from the selection
+    on the drawing."""
     out = []
     for s in Gui.Selection.getSelectionEx("", 0):
         o = s.Object
@@ -65,6 +66,16 @@ def picked():
         subs = [n.split(".")[-1] for n in s.SubElementNames if n]
         if o.isDerivedFrom("TechDraw::DrawViewPart"):
             edges = [int(n[4:]) for n in subs if n.startswith("Edge") and n[4:].isdigit()]
+            try:            # the drawing's own lines (center marks, centerlines...): off unless CosmeticLineFormat
+                from . import drawcosmeticfmt as CF
+                if edges and CF.enabled():
+                    cos = [(i, CF.tag_of(o, "Edge%d" % i)) for i in edges]
+                    out += [("cosmetic", o, t) for _i, t in cos if t]
+                    edges = [i for i, t in cos if not t]
+                    if not edges and any(t for _i, t in cos):
+                        continue
+            except Exception as _fw_err:
+                _fw_log("drawlineformat.py:cosmetic pick", _fw_err)
             if edges:
                 out += [("edge", o, i) for i in edges]
             elif not subs:
@@ -185,6 +196,9 @@ def _change(label, items, edge_fn, anno_fn=None, view_fn=None):
                 table[i] = edge_fn(table.get(i, DEFAULT))
             _store(v, table)
             apply_view(v)
+        if any(it[0] == "cosmetic" for it in items):
+            from . import drawcosmeticfmt
+            drawcosmeticfmt.change(items, edge_fn)
         for it in items:
             if it[0] == "anno" and anno_fn is not None:
                 anno_fn(it[1].ViewObject)
@@ -258,6 +272,13 @@ def style_menu(parent=None):
     for v, ids in _edges_of(items).items():
         table = formats(v)
         cur |= {table.get(i, DEFAULT)[0] for i in ids}
+    for it in items:
+        if it[0] == "cosmetic":
+            try:
+                from . import drawcosmeticfmt
+                cur.add((drawcosmeticfmt.get_format(it[1], it[2]) or DEFAULT)[0])
+            except Exception as _fw_err:
+                _fw_log("drawlineformat.py:cosmetic style", _fw_err)
     patterns = {"Solid": "solid", "Dashed": "dash", "Phantom": "phantom", "Chain": "chain", "Center": "center",
                 "Stitch": "stitch", "Thin/Thick Chain": "chain"}
     for text, st in STYLES:
@@ -293,6 +314,9 @@ def pick_color(parent=None):
             start = QtGui.QColor.fromRgbF(*formats(it[1]).get(it[2], DEFAULT)[2])
         elif it[0] == "anno" and "Color" in it[1].ViewObject.PropertiesList:
             start = QtGui.QColor.fromRgbF(*it[1].ViewObject.Color[:3])
+        elif it[0] == "cosmetic":
+            from . import drawcosmeticfmt
+            start = QtGui.QColor.fromRgbF(*(drawcosmeticfmt.get_format(it[1], it[2]) or DEFAULT)[2])
     except Exception as _fw_err:
         _fw_log("drawlineformat.py:295", _fw_err)
     box = QtWidgets.QColorDialog(start, parent or Gui.getMainWindow())
@@ -390,7 +414,7 @@ def _patch_toolbar():
             b.setChecked(True)
         b.clicked.connect(lambda _c=False, k=key, w=b: _extra_clicked(k, w))
         if key == "LayerProperties" and first is not None:
-            acts.append(tb.insertWidget(first, b))
+            acts.append(tb.insertWidget(first, b))       # SolidWorks: Layer Properties comes first
         else:
             acts.append(tb.addWidget(b))
     tb.setProperty("sw_drawing_buttons", True)

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""More of SolidWorks' Insert > Features: Split, Cavity, Join and Stud Wizard.
 
-
-
-
-
+Each is a PartDesign feature with a PropertyManager made by simplefeature; here is only the
+shape each one makes. Split leaves several solid bodies in the Body (multibody.py lists them
+in Solid Bodies(N)).
+"""
 
 _FW_SEEN = set()
 
@@ -152,7 +152,7 @@ def _split(obj, base):
 
 
 def split_files(obj):
-    ""
+    """{body number (text): file path} the Split saves (SolidWorks' File column)."""
     import json
     try:
         return json.loads(getattr(obj, "Files", "") or "{}")
@@ -206,8 +206,8 @@ def save_split_bodies(obj):
 
 if Gui is not None:
     class SplitPanel(sf.Panel):
-        ""
-
+        """SolidWorks' Split PM: Trim Tools, Cut Part, the Resulting Bodies table (a tick per body to keep
+        and its File), Consume cut bodies and Propagate visual properties."""
 
         def __init__(self, obj):
             if "Files" not in obj.PropertiesList:
@@ -227,7 +227,7 @@ if Gui is not None:
             self.table.setObjectName("SWSplitBodies")
             self.table.setHorizontalHeaderLabels(["", "Body", "File"])
             self.table.verticalHeader().hide()
-
+            # splitcols-1121: the three columns fit the 300 px pane, as SolidWorks' table does
             head = self.table.horizontalHeader()
             head.setMinimumSectionSize(22)
             head.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
@@ -364,7 +364,7 @@ def _cavity(obj, base):
     cutters = []
     frame = App.Placement()
     if obj.About == "Coordinate System":
-
+        # SolidWorks' Cavity: scale about a coordinate system (its axes for a non-uniform scale)
         cs = getattr(obj, "CoordinateSystem", None)
         if cs is None:
             raise RuntimeError("Pick the coordinate system to scale about")
@@ -464,8 +464,8 @@ STUD_TYPES = ["Stud on surface", "Stud on shaft"]
 
 
 def _stud_on_shaft(obj, base):
-    ""
-
+    """SolidWorks' Stud on shaft (2024: a plain shaft the size of the thread too): the thread goes on
+    the shaft from the circular edge at its end, inwards; the shaft's own diameter is the thread's."""
     where = sf.elements(obj, "Position")
     if not where:
         return None, None
@@ -508,7 +508,7 @@ def _stud_on_shaft(obj, base):
         result = result.cut(piece)
     try:
         if obj.Size != name:
-            obj.Size = name
+            obj.Size = name               # the shaft sets the size, as SolidWorks matches it
     except Exception as _fw_err:
         _fw_log("insertfeatures.py:506", _fw_err)
     marker = Part.makeCylinder(radius, length, V(0, 0, 0), V(0, 0, 1))
@@ -517,7 +517,7 @@ def _stud_on_shaft(obj, base):
 
 
 def _undercut_radius(obj, radius, pitch):
-    ""
+    """SolidWorks' Undercut diameter (0: the thread's root, its default)."""
     d = float(getattr(obj, "UndercutDiameter", 0.0) or 0.0)
     r = d / 2.0 if d > 0 else radius - 0.61343 * pitch
     return max(min(r, radius - 1e-3), 0.05)

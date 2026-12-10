@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Tools > Add-Ins... box, in SolidWorks' layout: one table with the columns Active
+Add-ins, Start Up and Last Load Time, two groups.
 
-
-
-
-
-
-
-
-
-
+- FreeWorks Add-ins: the parts of the add-on that SolidWorks ships as add-ins (Motion, MBD, Toolbox,
+  Markup, Simulation = FreeCAD's FEM, CAM...). Active loads it now (its workbench, or its module);
+  Start Up keeps it loaded at the next start (FreeCAD's background autoload list for a workbench, the
+  add-on's AddInStartup.<name> param for a module).
+- Other Add-ins: every other FreeCAD workbench. Active puts it in FreeCAD's workbench list and loads
+  it; Start Up adds it to the autoload list.
+Last Load Time: how long the add-in took to load this session (SolidWorks' column), blank until loaded.
+OK applies the ticks; Cancel leaves everything."""
 
 _FW_SEEN = set()
 
@@ -37,7 +37,7 @@ WORKBENCHES = "User parameter:BaseApp/Preferences/Workbenches"
 AUTOLOAD = "BackgroundAutoloadModules"
 _load_times = {}        # name -> seconds
 
-
+# SolidWorks' add-ins and what stands for each here: (name, kind, target)
 # kind "workbench": a FreeCAD workbench; kind "module": a module of the add-on with install()
 FREEWORKS = (
     ("FreeCAD Motion", "module", "asmmotion"),
@@ -51,8 +51,8 @@ FREEWORKS = (
     ("FreeCAD Surfacing", "workbench", "SurfaceWorkbench"),
     ("FreeCAD Mesh", "workbench", "MeshWorkbench"),
 )
-
-
+# the add-in apps with their own CommandManager tab (SolidWorks lists third-party add-ins under
+# Other Add-ins): (name, kind, target); kind "extapp" = an extapps tab, kind "tab" = a FreeWorks tab
 APPS = (
     ("3D Slicer (Orca Slicer, Bambu Studio)", "tab", "3D Slicer"),
     ("ScanRuler", "extapp", "ScanRuler"),
@@ -138,7 +138,7 @@ def workbench_loaded(name):
 
 
 def workbench_enabled(name):
-    ""
+    """In FreeCAD's workbench list (Preferences > Workbenches): the way SolidWorks' Active tick shows."""
     try:
         disabled = App.ParamGet(WORKBENCHES).GetString("Disabled", "")
         enabled = App.ParamGet(WORKBENCHES).GetString("Enabled", "")
@@ -242,8 +242,8 @@ def _time_text(key):
 
 
 def _icon(kind, target):
-    ""
-
+    """The add-in's icon in the first column, as SolidWorks shows one on every row: a workbench's own
+    icon, else the application's icon."""
     import os
     icon = None
     if kind == "workbench":
@@ -286,7 +286,7 @@ class AddInsDialog(QtWidgets.QDialog):
         self.tree.setObjectName("SWAddInsTree")
         self.tree.setColumnCount(3)
         self.tree.setHeaderLabels(list(self.COLUMNS))
-        self.tree.setRootIsDecorated(True)
+        self.tree.setRootIsDecorated(True)          # SolidWorks: each group folds open and shut
         self.tree.setIconSize(QtCore.QSize(16, 16))
         self.tree.setAlternatingRowColors(True)
         self.tree.header().setStretchLastSection(False)
@@ -296,7 +296,7 @@ class AddInsDialog(QtWidgets.QDialog):
         self._fill()
         self._apps_row(lay)
         row = QtWidgets.QHBoxLayout()
-        store = QtWidgets.QPushButton("Addon Manager...", self)
+        store = QtWidgets.QPushButton("Addon Manager...", self)      # FreeCAD's own, kept (not in SolidWorks)
         store.setObjectName("SWAddInsAddonManager")
         store.setToolTip("FreeCAD's Addon Manager: finds and installs more add-ins")
         store.clicked.connect(self._store)
@@ -310,7 +310,7 @@ class AddInsDialog(QtWidgets.QDialog):
         lay.addLayout(row)
 
     def _apps_row(self, lay):
-        ""
+        """# look-audit addinapps-1120: the settings of the former Options > Add-In Apps page (SolidWorks keeps add-in settings here)."""
         try:
             from . import extapps
         except Exception as _fw_err:
@@ -484,8 +484,10 @@ def show():
 
 class AddInsCommand:
     def GetResources(self):
+        from . import icons
+
         return {"MenuText": "Add-Ins...", "ToolTip": "Loads and unloads add-ins, and picks the ones loaded at start-up.",
-                "Pixmap": ""}
+                "Pixmap": icons.pixmap_path("FLYOUT_ADD_INS")}
 
     def Activated(self):
         show()

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The part CommandManager tabs SolidWorks 2024 has and FreeWorks lacked, one for one with Ati's
+CommandManager (commands/swreg/cm-options.txt, PartContext): Freeshape, Mold Tools, Mesh Modeling,
+Data Migration, Direct Editing, Markup, MBD Dimensions (mbd.py) and Render Tools, in SolidWorks' tab order,
+and the Evaluate tab's last group (evaltools.py).
 
-
-
-
-
-
-
-
-
+Tabs > (right-click the tab row, or Tools > Customize CommandManager Tabs...) shows or hides any
+tab, as SolidWorks' right-click > Tabs does. The tabs SolidWorks hides on a new install start
+hidden here too (Mold Tools, Mesh Modeling, Data Migration, Direct Editing, Render Tools); the
+choice is kept in BaseApp/Preferences/Mod/FreeWorks/CommandManager HiddenTabs.
+"""
 
 _FW_SEEN = set()
 
@@ -32,14 +32,14 @@ except ImportError:
 
 PREFS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/CommandManager"
 DEFAULT_HIDDEN = ("Mold Tools", "Mesh Modeling", "Data Migration", "Direct Editing", "Render Tools")
-
-
+# swtabs-1127: SolidWorks' default part tabs are Features, Sketch, Markup, Evaluate, MBD Dimensions, Add-Ins,
+# Simulation, MBD, CAM and Analysis Preparation (Ati's SolidWorks, 11-27). These start hidden too; Tabs > shows them.
 SW_HIDDEN = ("Basic Modeling Tools", "Freeshape", "Sketch Ink", "Surfaces", "Sheet Metal", "Structure System",
              "Weldments", "CircuitWorks", "Flow Simulation", "Flow (CFD)")
 DEFAULT_HIDDEN = DEFAULT_HIDDEN + SW_HIDDEN
 DEFAULT_SET = 2          # a tab choice saved before swtabs-1127 gets SW_HIDDEN hidden once
 
-
+# SolidWorks' order of the part tabs (cm-options.txt Tab0..Tab17)
 ORDER = ("Features", "Freeshape", "Sketch", "Sketch Ink", "3D Slicer", "Surfaces", "Sheet Metal",
          "Structure System", "Weldments", "Mold Tools", "Mesh Modeling", "Data Migration", "Direct Editing",
          "Markup", "Evaluate", "MBD Dimensions", "MBD", "Render Tools", "Add-Ins")
@@ -164,7 +164,7 @@ TABS = {
 }
 
 
-
+# the catalog's Surfaces tab laid out as SolidWorks' (cm-options.txt Tab4); kept here, not in catalog.py,
 # because the two copies' catalogs differ
 OVERRIDE = {
     "Surfaces": (
@@ -172,7 +172,7 @@ OVERRIDE = {
         L("FilledSurface"), L("Freeform"),
         SEP,
         ST("PlanarSurface", "OffsetSurface", "RuledSurface"), L("SurfaceFlatten"),
-        L("SurfaceFillet", ("SurfaceFillet", "Chamfer")),
+        L("SurfaceFillet", ("SurfaceFillet", "Chamfer")),      # surfmatch-1126: SW read 17: Surfaces > Fillet: Fillet, Chamfer
         SEP,
         ST("DeleteFace", "ReplaceFace", "DeleteHole"),
         SEP,
@@ -181,7 +181,7 @@ OVERRIDE = {
         ST("Thicken", "ThickenedCut", "CutWithSurface"),
         SEP,
         L("ReferenceGeometry", ("Plane", "Axis", "CoordinateSystem", "Point", "CenterOfMass", "BoundingBox",
-                                "MateReference")),
+                                "MateReference")),      # surfmatch-1126: SW read 17 lists Mate Reference here too
         L("Curves", ("SplitLine", "ProjectedCurve", "CompositeCurve", "CurveThroughXYZPoints",
                      "CurveThroughReferencePoints", "HelixSpiral")),   # Slicing stays in the Insert and Tools menus
     ),
@@ -195,7 +195,7 @@ def hidden():
         return list(DEFAULT_HIDDEN)
     text = p.GetString("HiddenTabs", "")
     out = [t for t in text.split("|") if t]
-    if p.GetInt("DefaultSet", 1) < DEFAULT_SET:
+    if p.GetInt("DefaultSet", 1) < DEFAULT_SET:          # swtabs-1127: once, back to SolidWorks' default tabs
         out += [t for t in SW_HIDDEN if t not in out]
         p.SetString("HiddenTabs", "|".join(out))
         p.SetInt("DefaultSet", DEFAULT_SET)
@@ -236,7 +236,7 @@ def set_hidden(titles):
 
 
 # --------------------------------------------------------------------- catalog
-_ALL_TABS = []
+_ALL_TABS = []          # every part tab, shown or not, in SolidWorks' order
 
 
 def _add_keys():
@@ -252,7 +252,7 @@ def _add_keys():
     catalog.ALL = tuple(catalog._ALL)
 
 
-
+# tabs that come with a FreeWorks add-in: unticked in Tools > Add-Ins, the tab goes (SolidWorks 2025 unloads MBD)
 ADDIN_TABS = {"mbd": ("MBD Dimensions", "MBD")}
 
 
@@ -270,7 +270,7 @@ def _rank(title):
 
 
 def all_tabs():
-    ""
+    """Every part tab: the catalog's (as other modules extended it) and ours, in SolidWorks' order."""
     from . import catalog
     have = {t[0]: t for t in _ALL_TABS}
     for t in catalog.TABS:
@@ -287,7 +287,7 @@ def all_tabs():
             have["Add-Ins"] = ("Add-Ins", addinapps.extend(have["Add-Ins"][1]))
         except Exception as _fw_err:
             _fw_log("cmtabs.py:addinapps", _fw_err)
-    if "Evaluate" in have:
+    if "Evaluate" in have:                 # SolidWorks' last Evaluate group: the wizards and checks
         from . import evaltools, floxpress, dwxpress
         for mod in (floxpress, dwxpress):          # their keys must be in the catalog before the tab is built
             try:
@@ -361,7 +361,7 @@ if Gui is not None:
         row.setProperty("fw_tabs_menu", True)
 
     def tabs_menu(parent=None):
-        ""
+        """SolidWorks' right-click > Tabs: every tab with a tick when shown."""
         menu = QtWidgets.QMenu(parent)
         sub = menu.addMenu("Tabs")
         off = set(hidden())

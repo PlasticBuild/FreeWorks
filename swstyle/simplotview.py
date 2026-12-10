@@ -1,21 +1,21 @@
-""
+"""Result plots as SolidWorks Simulation shows them: Animate, Section Clipping and Iso Clipping.
 
+simtree puts these on a shown plot's right-click (plot_menu). All of them work on the plot that simplots.show
+drew, and go away when another plot is shown or the plot is hidden (show/clear are wrapped here, on first use).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Animate: the plot moves from the model as it is to its deformed shape and back, in the PM's number of frames
+  and at its speed. Play, Pause, Stop, Restart. Save as AVI file writes the frames (Motion JPEG, written here,
+  nothing to install) as you see them, the legend and title included.
+- Section Clipping: up to 6 sections, each a plane, cylinder or sphere from the Front, Top or Right plane with
+  its distance (the radius for a cylinder or sphere), two rotations (a plane) and Flip. The model is cut where
+  every section keeps it, and the cut faces show the plot's values inside the part (from the mesh's volumes).
+  Show section plane, Plot on section only, Show contour on uncut portion of the model, Clipping on/off, Reset.
+- Iso Clipping: up to 6 iso values; the part of the model at or above the value is kept (Flip: at or below), and
+  the iso surfaces show inside. Plot on iso surface only, Show contour on uncut portion of the model, Clipping
+  on/off, Reset.
+The cut model is drawn with the plot's own Settings (Continuous, Discrete, Line or Point fringe; Model or Mesh
+boundary) and colours (simplots.node_colours, so the yield and factor-of-safety colours hold).
+"""
 
 import math
 
@@ -32,7 +32,7 @@ REFERENCES = ("Front Plane", "Top Plane", "Right Plane")
 NORMALS = {"Front Plane": (0.0, 0.0, 1.0), "Top Plane": (0.0, 1.0, 0.0), "Right Plane": (1.0, 0.0, 0.0)}
 TYPES = ("Planar", "Cylindrical", "Spherical")
 GREY = (0.78, 0.78, 0.78)
-FRAMES = 5
+FRAMES = 5           # SolidWorks' default number of frames
 SPEED = 5            # 1 (slow) .. 10 (fast)
 
 CUTS = {}            # a cut frame's node -> its triangles (T, 3, 3) and their values (T, 3), for value_at
@@ -154,7 +154,7 @@ class Field:
             f = np.sqrt((d * d).sum(axis=1)) - self.distance
         else:                                               # iso: at or above the value kept
             f = vals - self.iso
-
+        # SolidWorks keeps the side a plane's normal points away from, the inside of a cylinder or sphere
         if self.kind in ("Planar", "Cylindrical", "Spherical"):
             f = -f
         return -f if self.flip else f
@@ -592,7 +592,7 @@ def _refresh():
     else:
         st.show_frame(len(scales) - 1)
     st.extra.removeAllChildren()
-    if clip is not None and isinstance(STATE.get("pm"), ClipPM):
+    if clip is not None and isinstance(STATE.get("pm"), ClipPM):     # the planes while you place them (SolidWorks)
         clip.draw_planes(st.extra)
 
 
@@ -850,7 +850,7 @@ class Iso:
 
 
 class Clipping:
-    ""
+    """Section Clipping (kind "section") or Iso Clipping (kind "iso"): one at a time, as SolidWorks."""
 
     def __init__(self, kind, data):
         self.kind = kind
@@ -942,8 +942,8 @@ PLANE_MARGIN = 0.08      # Show section plane: the plane is this much (of the mo
 
 
 def plane_half_sizes(lo, hi, rot):
-    ""
-
+    """(half width, half height) of a section plane just larger than the model, as SolidWorks draws it: the
+    model's box seen along the plane's normal (rot turns the plane's own x / y into the model's axes)."""
     from pivy import coin
     axes = []
     for a in ((1, 0, 0), (0, 1, 0)):
@@ -1011,7 +1011,7 @@ def _spin(lo, hi, value, step, suffix, name, decimals=2):
 
 
 class AnimatePM:
-    ""
+    """SolidWorks' Animation PM: Play, Pause, Stop, Restart; Frames; Speed; Save as AVI file."""
 
     def __init__(self, a, name):
         self.a, self.name = a, name
@@ -1167,8 +1167,8 @@ class AnimatePM:
 
 
 class ClipPM:
-    ""
-
+    """Section Clipping / Iso Clipping. The clipping stays on the plot after OK (Clipping on/off and Reset as
+    SolidWorks); Cancel takes it off."""
 
     def __init__(self, a, name, kind):
         self.a, self.name, self.kind = a, name, kind
@@ -1238,7 +1238,7 @@ class ClipPM:
                 b = QtWidgets.QToolButton()
                 b.setObjectName("SWSimClipType_" + t)
                 b.setText(t)
-                b.setIcon(type_icon(t))
+                b.setIcon(type_icon(t))             # icon buttons, as SolidWorks (the name is the tooltip)
                 b.setIconSize(QtCore.QSize(22, 22))
                 b.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
                 b.setAutoRaise(True)
@@ -1462,8 +1462,8 @@ def comparable(doc):
 
 
 class Comparison:
-    ""
-
+    """SolidWorks' Compare Results: the graphics area split into up to 4 views, one plot each with its legend and
+    name; turning, panning or zooming one turns them all. Exit Compare puts the single view back."""
 
     def __init__(self, items):
         self.timer, self.exit_btn, self.nodes, self.overlays, self.made, self.hidden = None, None, [], [], [], []

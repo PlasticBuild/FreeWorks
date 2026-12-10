@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' View > Hide/Show > Sketch Relations and Sketch Dimensions.
 
+Two remembered toggles. Off, the sketch being edited shows no relation glyphs
+(Horizontal, Coincident, Tangent...) or no dimensions; whatever is added while
+it is off stays hidden too. On again shows them. Hidden ones can't be picked,
+as in SolidWorks.
 
-
-
-
-
-
-
-
-
+FreeCAD keeps a shown/hidden flag on each constraint (its constraint list's
+Hide/Show), saved with the sketch; the toggles set that flag for the sketch
+being edited.
+"""
 
 _FW_SEEN = set()
 
@@ -112,7 +112,7 @@ class ViewToggleCommand:
                 blocked = action.blockSignals(True)
                 action.setChecked(on)
                 action.blockSignals(blocked)
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
     def Activated(self, checked=0):
         try:

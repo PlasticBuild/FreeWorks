@@ -81,8 +81,8 @@ class FullCommand:
             tab.status.setText(note)
 
     def _offer_download(self, s):
-        ""
-
+        """FreeWorks has no copy of its own: say so and offer to get one (asked until the person says to use the
+        installed copy). True when the Slicer Updates box was opened for the download."""
         from . import slicerupdate
         if backend.params().GetBool(self.key + "UseInstalled", False):
             return False

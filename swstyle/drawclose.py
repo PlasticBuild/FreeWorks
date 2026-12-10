@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: a sheet closed safely.
 
-
-
-
-
-
-
-
+FreeCAD's TechDraw can crash when a drawing closes while the mouse rests on a dimension: the sheet's scene still
+holds the dimension as hovered, and once the document is gone a hover leave (Qt replays the last mouse move from a
+timer) asks the deleted document for its view provider (QGIDatumLabel::hoverLeaveEvent -> QGIView::isVisible ->
+Gui::Document::getViewProvider). Before a sheet's window or its document goes, the scene is told the mouse has
+left (while the document is still there), mouse input to the scene is stopped and the preselection is cleared.
+The same rule holds for any timer slot: never touch a Qt object or a document after it may have gone (check, and
+end the timer when its window closes)."""
 
 _FW_SEEN = set()
 
@@ -108,10 +108,10 @@ def SHOWN_GONE(D, doc):
 
 
 def end_pm_of(doc):
-    ""
-
-
-
+    """SolidWorks ends a document's PropertyManager when the document closes: a drawing PM open on doc (or on a
+    drawing of doc's model) is ended first (OK when it placed something, else Cancel), so no document closes inside
+    an open Undo step.
+    Returns True when one was ended."""
     if doc is None:
         return False
     ended = False

@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2024's Options pages, one for one, for the Options box (options.py).
 
+Every page and setting SolidWorks 2024 shows for a part (read on Ati's PC: commands/sw2024-options)
+is here, in SolidWorks' order and wording. Each setting is one of:
 
+- a FreeCAD setting that does the same thing (its parameter is read and written directly);
+- one of the look's own settings (Mod/SolidWorksStyle);
+- Fixed: FreeCAD always works one way; the box shows that way, greyed;
+- Later: nothing in FreeCAD does it yet; greyed, SolidWorks' default shown, "Not in FreeCAD yet".
 
+Settings that need something running (spin box increments, the unsaved reminder, opening the last
+documents, a sketch on a new part) are done by optionsextras.py; the box only writes them.
 
+The look writes FreeCAD's colours, the viewport background and some view settings at every start
+(style.apply_settings). A value the user picks here for one of those entries is kept as the
+user's own (style.set_user_setting), so it survives the next start and a change of look.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+system_pages(base) and document_pages(base) return the pages in options.py's form:
+(title, [(heading or None, [settings])], FreeCAD page or None, children). base is options.py's
+own list; its settings that are not on a page here are kept at the top of that page.
+PLANNED lists the Later settings, for the inventory.
+"""
 
 _FW_SEEN = set()
 
@@ -41,7 +41,8 @@ import re
 
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import paths
+from . import optionslanguage, paths
+from .i18n import tr
 from .sketchoptions import GENERAL as SK_GENERAL, PREFERENCES, SKETCHER, Bool, Number, Setting, _param
 
 Qt = QtCore.Qt
@@ -126,7 +127,7 @@ class LookBool(Bool):
 
 
 class SwFixed(Setting):
-    ""
+    """SolidWorks itself shows this greyed (always on): shown greyed, as SolidWorks does."""
 
     def __init__(self, text, on=True, tip=""):
         super().__init__("", "fixed:" + text, on, text, tip or "Always on")
@@ -149,9 +150,9 @@ class SwFixed(Setting):
         pass
 
 
-STORE = "Options"
+STORE = "Options"          # Mod/FreeWorks/Options: the settings FreeCAD has no parameter for
 
-
+# (page, text) -> the drop-down's choices, SolidWorks' wording
 CHOICES = {
     ("Units", "Decimal rounding"): ("Round half away from zero", "Round half towards zero", "Round half to even",
                                     "Truncate without rounding"),
@@ -165,7 +166,7 @@ CHOICES = {
     ("Area Hatch/Fill", "Pattern"): ("ANSI31 (Iron BrickStone)", "ANSI32 (Steel)", "ANSI33 (Bronze Brass)",
                                      "ANSI34 (Plastic Rubber)", "ANSI35 (Fire Brick)", "ANSI36 (Marble)",
                                      "ANSI37 (Lead Zinc)", "ANSI38 (Aluminum)", "Concrete", "Earth", "Wood"),
-    ("Colors", "Icon color"): ("Default", "FreeCAD stock icons (next start)"),
+    # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
     ("Colors", "Current color scheme"): ("Default", "Blue Highlight", "Green Highlight", "Orange Highlight"),  # extapps82
     ("General", "Custom property used as component description"): ("Description", "Title", "Number", "Revision"),
     ("Colors", "Default scene"): ("00 3 point faded", "01 3 point white", "02 Plain white", "03 Studio room"),
@@ -278,7 +279,7 @@ def _store():
 
 
 def stored(page, text, default=None):
-    ""
+    """The value a FreeWorks-kept setting has (what the Options box shows); default when never set."""
     key = _store_key(page, text)
     g = _store()
     if isinstance(default, bool):
@@ -305,7 +306,7 @@ def set_stored(page, text, value):
 
 
 # Part and assembly Document Properties rows for annotations a part never has (balloons, weld symbols,
-
+# tables, ordinate/chamfer/arc length/angular running dimensions): greyed, as SolidWorks greys a row that
 # does not apply. A drawing's own Document Properties (drawdocprops.py) have these and use them.
 DRAWING_ONLY = "Applies to drawings: set it in the drawing's Document Properties"
 GREYED = {(p, t): DRAWING_ONLY for p, t in (
@@ -392,7 +393,7 @@ class SwatchButton(QtWidgets.QPushButton):
             self.setText(colour.name())
 
 
-
+# extapps82: kept rows shown in SolidWorks' wording (the stored key keeps the first wording); drop-downs you can type in
 SHOWN = {
     ("General", "Check for solutions when the program crashes"): "Check for solutions when FreeCAD crashes",
     ("General", "Enable sounds for events"): "Enable sounds for FreeCAD events",
@@ -401,13 +402,13 @@ SHOWN = {
     ("Import", "Enable 3D Interconnect"): "Open assemblies with their structure (linked parts)",
 }
 EDITABLE = {("General", "Custom property used as component description")}
-
+# optsw: SolidWorks' font rows are a font name with a Font... button (Choose Font), never a typed box
 FONT_ROWS = ("Font", "Name font", "Label font")
 FONT_ASK = {}       # checks: {"family": name} answers the Choose Font box
 
 
 def choose_font(parent, family):
-    ""
+    """SolidWorks' Choose Font: the font list with the current font picked; the picked family, or None."""
     if FONT_ASK.get("family"):
         return FONT_ASK["family"]
     box = QtWidgets.QDialog(parent)
@@ -433,9 +434,9 @@ def choose_font(parent, family):
 
 
 class Later(Setting):
-    ""
-
-
+    """A SolidWorks setting FreeCAD has no parameter for: kept by FreeWorks (Mod/FreeWorks/Options) and
+    honoured by optionsextras.py where it changes something (stored(page, text) reads it). A check box
+    for on/off, a drop-down where SolidWorks has one (CHOICES), otherwise a text box."""
 
     def __init__(self, text, default=None, page=""):
         super().__init__("Mod/FreeWorks/" + STORE, _store_key(page, text), default, text, "")
@@ -469,7 +470,7 @@ class Later(Setting):
             self.box.setRange(-1e6, 1e6)
             self.box.setDecimals(0 if isinstance(self.default, int) else 3)
         elif isinstance(self.default, str) and _HEX.match(self.default):
-            self.box = SwatchButton(self.text)
+            self.box = SwatchButton(self.text)      # SolidWorks: a colour swatch button, not a hex text box
         elif self.default == "" and self.text.lower().endswith(" color"):
             self.box = SwatchButton(self.text, empty_ok=True)     # a colour not set yet (Model Display)
         else:
@@ -544,8 +545,8 @@ class Later(Setting):
 
 
 def Fixed(text, on=True, tip=""):
-    ""
-
+    """A row FreeCAD always did one way: now a check box kept with FreeWorks (page "Fixed"),
+    starting at FreeCAD's way; optionsextras honours the ones it can."""
     row = Later(text, bool(on), "Fixed")
     if tip:
         row.tip = tip
@@ -553,9 +554,9 @@ def Fixed(text, on=True, tip=""):
 
 
 class FolderLater(Later):
-    ""
-
-
+    """A kept folder shown as SolidWorks does: the real path in a text box with a Browse... button.
+    Until a folder is picked the box shows FreeCAD's own recovery folder (its temp folder, where each
+    document's auto-recover data is written); only a folder the user picks or types is kept."""
 
     def __init__(self, text, page=""):
         super().__init__(text, "", page)
@@ -577,7 +578,7 @@ class FolderLater(Later):
         self.box.setObjectName("SWKept_" + self.key)
         self.tag(self.box)
         label.setBuddy(self.box)
-        browse = QtWidgets.QPushButton("...")
+        browse = QtWidgets.QPushButton("...")      # extapps82: SolidWorks' browse button
         browse.setObjectName("SWKeptBrowse_" + self.key)
         browse.setFixedWidth(_browse_width(browse))     # look-audit optcut-1120: narrow, "..." whole
         browse.clicked.connect(self._browse)
@@ -602,8 +603,24 @@ def _tipped(row, tip):
     return row
 
 
+NO_DEBUGGER = "This FreeCAD has no built-in macro debugger (removed in FreeCAD 26.3), so there is nothing to stop"
+
+
+def _no_debugger(row):
+    """The 'Stop VSTA debugger' row greyed with the reason where FreeCAD has no macro debugger
+    (26.3 removed Std_MacroStopDebug): a box that changes nothing is a dead control."""
+    try:
+        import FreeCADGui as Gui
+        gone = Gui.Command.get("Std_MacroStopDebug") is None
+    except Exception:
+        gone = False
+    if gone:
+        GREYED[(row.page, row.text)] = NO_DEBUGGER
+    return row
+
+
 def FixedValue(text, shown, tip=""):
-    ""
+    """A value FreeCAD always used: now kept with FreeWorks (page "Fixed")."""
     row = Later(text, shown, "Fixed")
     if tip:
         row.tip = tip
@@ -611,8 +628,8 @@ def FixedValue(text, shown, tip=""):
 
 
 class Radio(Setting):
-    ""
-
+    """SolidWorks' round buttons: [(label, value)] over read() and write(value). A value of None
+    is an option FreeCAD does not have yet (greyed)."""
 
     def __init__(self, key, text, choices, read, write, tip="", reset_to=None):
         super().__init__("", key, None, text, tip)
@@ -728,8 +745,8 @@ class NumberFn(Number):
 
 
 class QualityFn(NumberFn):
-    ""
-
+    """SolidWorks' Image Quality row: a Low (faster) .. High (slower) slider over the number box; the
+    slider and the box move together (the slider runs on a log scale of the box's range)."""
 
     STEPS = 100
 
@@ -761,7 +778,7 @@ class QualityFn(NumberFn):
         return math.log(low), math.log(high)
 
     partner = None     # the shaded slider also moves the curves' angular deviation (QualityFn), as
-
+                       # SolidWorks' one shaded slider sets how finely curved faces are drawn
 
     def _from_slider(self, v):
         if self._quiet:
@@ -794,7 +811,7 @@ class QualityFn(NumberFn):
 
 
 class Slider(Setting):
-    ""
+    """SolidWorks' Off .. Fast slider (four stops: Off, Slow, Medium, Fast) over read() and write()."""
 
     STOPS = ("Off", "Slow", "Medium", "Fast")
 
@@ -820,7 +837,7 @@ class Slider(Setting):
         lay.addWidget(label)
         lay.addWidget(QtWidgets.QLabel("Off"))
         lay.addWidget(self.box)
-        lay.addWidget(QtWidgets.QLabel("Fast"))
+        lay.addWidget(QtWidgets.QLabel("Fast"))     # extapps82: SolidWorks shows no value after "Fast"
         lay.addStretch(1)
         return row
 
@@ -839,8 +856,8 @@ class Slider(Setting):
 
 
 class PercentSlider(Setting):
-    ""
-
+    """extapps86: SolidWorks' plain slider over a percentage (read() and write(value)); off_stop: the left end
+    is Off (value 0) and the rest runs from low to high in steps."""
 
     def __init__(self, key, text, read, write, low=0, high=100, step=1, left="0%", right="100%", off_stop=False,
                  tip="", indent=False):
@@ -912,7 +929,7 @@ class ModeRadio(Radio):
 
 
 class Note(Setting):
-    ""
+    """extapps86: a line of SolidWorks' explaining text on a page."""
 
     def __init__(self, text):
         super().__init__("", "note:" + text[:40], None, text, "")
@@ -933,8 +950,8 @@ class Note(Setting):
 
 
 class LaterSlider(Later):
-    ""
-
+    """extapps82: SolidWorks' slider over a kept choice (View > Mouse speed, Transitions): the choices are its
+    stops, the first and the last named at its ends."""
 
     def widget(self):
         row = QtWidgets.QWidget()
@@ -987,7 +1004,7 @@ def _backup_here_write(value):
 
 
 def _configure_sounds(dialog=None):
-    ""
+    """extapps82: General > Configure Sounds...: Windows' Sound control panel, Sounds tab (as SolidWorks)."""
     import subprocess
     try:
         subprocess.Popen(["control.exe", "mmsys.cpl,,2"])
@@ -1025,7 +1042,7 @@ class Button(Setting):
 
 
 def _browse_width(button):
-    ""
+    """SolidWorks' narrow "..." browse button, wide enough for its text and the theme's padding."""
     return max(28, button.fontMetrics().horizontalAdvance("...") + 28)
 
 
@@ -1117,8 +1134,8 @@ class TextFn(Setting):
 
 
 class FolderList(Setting):
-    ""
-
+    """SolidWorks' File Locations: Show folders for (a drop-down), its folder list, Add..., Delete,
+    Move Up, Move Down. Each kind's folders are kept as one ';'-separated string."""
 
     def __init__(self, kinds, read, write):
         super().__init__("", "folders:FileLocations", None, "Show folders for", "")
@@ -1165,7 +1182,7 @@ class FolderList(Setting):
         self.box.addItems(self.data.get(self._shown, []))
 
     def _edit_all(self):
-        ""
+        """extapps86: SolidWorks' Edit All: every kind's folders in one table, separated by ';'."""
         self._keep()
         d = QtWidgets.QDialog(self.box.window())
         d.setObjectName("SWEditAllLocations")
@@ -1255,7 +1272,7 @@ def _to_unsigned(c):
 
 
 SK = "Mod/Sketcher/General"
-
+# SolidWorks' colour scheme rows (the part ones) -> FreeCAD's entries [(group, key)]; None: not yet
 COLOR_ROWS = (
     ("Selected Item 1", [(VIEW, "SelectionColor"), (VIEW, "SketchSelectionColor")]),
     ("Selected Item 2", None), ("Selected Item 3", None), ("Selected Item 4", None),
@@ -1346,14 +1363,14 @@ ROW_NEEDS = {"Sketch, Over Defined": "overdefined_color"}
 
 
 def _kept_color(name):
-    ""
-
+    """A colour FreeCAD has no entry for: kept with FreeWorks (Mod/FreeWorks/Colors), read by the
+    code that draws that item (colors_kept(name))."""
     import re
     return [("Mod/FreeWorks/Colors", re.sub(r"[^A-Za-z0-9]+", "", name))]
 
 
 def kept_color(name, default=None):
-    ""
+    """(r, g, b) 0..1 of a FreeWorks-kept colour row, or default when never set."""
     path, key = _kept_color(name)[0]
     u = _param(path).GetUnsigned(key, 0)
     if not u:
@@ -1362,7 +1379,7 @@ def kept_color(name, default=None):
 
 
 def kept_hex(name, default=None):
-    ""
+    """optioncolors-1119: a FreeWorks-kept colour row as #rrggbb, or default when never set."""
     rgb = kept_color(name)
     if rgb is None:
         return default
@@ -1387,8 +1404,8 @@ def _restyle():
 
 
 def _row_target(name, target):
-    ""
-
+    """The row's FreeCAD entries; FreeWorks keeps the colour when FreeCAD has none (or the running
+    Sketcher does not read the entry)."""
     need = ROW_NEEDS.get(name)
     if target is None:
         return _kept_color(name)
@@ -1402,7 +1419,7 @@ def _row_target(name, target):
 
 
 class ColorList(Setting):
-    ""
+    """SolidWorks' 'Color scheme settings' list: a swatch, Edit..., Reset Colors To Defaults."""
 
     def __init__(self):
         super().__init__("", "colors", None, "Color scheme settings")
@@ -1563,22 +1580,11 @@ def _background_write(choice):
 
 # ---------------------------------------------------------------- read/write helpers
 def _english_read():
-    return _param("General").GetString("Language", "") == "English"
+    return optionslanguage.english_selected()
 
 
 def _english_write(on):
-    g = _param("General")
-    if on:
-        now = g.GetString("Language", "")
-        if now and now != "English":
-            _fw().SetString("LanguageBeforeEnglish", now)
-        g.SetString("Language", "English")
-    else:
-        before = _fw().GetString("LanguageBeforeEnglish", "")
-        if before:
-            g.SetString("Language", before)
-        else:
-            g.RemString("Language")
+    optionslanguage.set_english(on)
 
 
 def _fw_bool(key, default):
@@ -1640,7 +1646,7 @@ def _transition_write(stop):
 
 
 def _onview_read():
-
+    # FreeWorks' Line tool reads Mod/Sketcher/General OnScreenNumericInput (the menu's switch too)
     return _param("Mod/Sketcher/General").GetBool("OnScreenNumericInput",
                                                   _param("Mod/Sketcher/Tools").GetInt("OnViewParameterVisibility", 0) != 0)
 
@@ -1696,7 +1702,7 @@ def _grid_size():
             return 10.0
 
 
-
+# fh267: SolidWorks' Grid/Snap is the document's own. The three rows that act on the sketch grid (Major grid spacing,
 # Minor-lines per major, Automatic scaling) are kept in the document ("major_mm;minor;auto", saved with the file);
 # a document without its own reads GRID_DEFAULT, the values FreeCAD's sketcher settings had before the first
 # document took its own. When a document becomes the active one its values go into FreeCAD's sketcher settings
@@ -1781,7 +1787,7 @@ def _major_read():
 
 
 def _sketches_grid(prop, value):
-    ""
+    """optsw: SolidWorks' Grid/Snap is the document's: every sketch in it takes the row, not new ones only."""
     from . import viewtypes
     for sk in viewtypes._sketches(None):
         vo = getattr(sk, "ViewObject", None)
@@ -1871,9 +1877,9 @@ def _deviation_read():
 
 
 def _deviation_write(v):
-    ""
-
-
+    """SolidWorks keeps the image quality in the document: every shape of the open document takes
+    it, and so do shapes made in it later (matte.document_quality); other and new documents keep
+    their own (FreeWorks' 8° default stays the default)."""
     _each_view_object("Deviation", float(v))
     _keep_quality("Deviation", v)
 
@@ -1888,7 +1894,7 @@ def _angular_write(v):
     _keep_quality("Angular deviation", v)
 
 
-SHADED_ANGULAR = (28.5, 2.0)
+SHADED_ANGULAR = (28.5, 2.0)     # degrees at Low (faster) and High (slower): FreeWorks' 8° default is mid-slider
 
 
 def shaded_angular(t):
@@ -1968,9 +1974,9 @@ def _material_density(label):
 
 
 class DensityRow(Setting):
-    ""
-
-
+    """SolidWorks' Material Properties > Density, in the document's units (g/mm^3 in MMGS). It shows the density of
+    the material picked above at once; typed with <not specified>, it is the part's density (Mass Properties uses
+    it), typed with a material, that material's density in this part."""
 
     def __init__(self):
         super().__init__("", "Density", None, "Density", "")
@@ -2046,8 +2052,8 @@ def _set_shown(key, on):
 
 
 def _annotations_read():
-    ""
-
+    """Document Properties > Detailing > Display annotations: the annotations' own visibility, or
+    (a part with none yet) the document's choice, kept in the document like SolidWorks."""
     doc = App.ActiveDocument
     if doc is None:
         return True
@@ -2096,8 +2102,8 @@ DOC_META = "FreeWorks:"
 
 
 def doc_value(doc, page, text, default=None):
-    ""
-
+    """A Document Properties value: the document's own (kept in its file, doc.Meta), else the default
+    FreeWorks keeps for new documents."""
     key = DOC_META + _store_key(page, text)
     meta = dict(getattr(doc, "Meta", {}) or {}) if doc is not None else {}
     if key not in meta:
@@ -2119,7 +2125,7 @@ def doc_value(doc, page, text, default=None):
 
 
 # Document Properties rows that are lengths (kept in mm) or angles (degrees): shown with the unit, lengths in the
-
+# document's own (inches in an IPS part), as SolidWorks shows them
 LENGTH_ROWS = {"Arrow width", "Arrow length", "Arrow length with extension", "Leader length", "Bent leader length",
                "Offset from model", "Offset between dimensions", "Maximum arc radius", "Position tolerance",
                "Profile tolerance", "Primary datums, tolerance", "Block tolerance, length"}
@@ -2322,7 +2328,7 @@ def _tree_filter_on():
 
 
 def _set_tree_filter(on):
-    ""
+    """SolidWorks: off hides the filter box above the FeatureManager tree (on again shows it)."""
     set_stored(TREE_FILTER[0], TREE_FILTER[1], bool(on))
     for w in QtWidgets.QApplication.allWidgets():
         try:
@@ -2338,14 +2344,14 @@ def _doc_stub(page, items):
 
 
 def _not_yet(value, key=""):
-    ""
+    """read/write for a Radio FreeCAD has no setting for: kept with FreeWorks (stored("Radio", key))."""
     return (lambda: stored("Radio", key, value)), (lambda v: set_stored("Radio", key, v))
 
 
 def _edge_option(value, key):
-    ""
-
-
+    """Hidden edges displayed as / Edge display in shaded with edges mode: kept with FreeWorks, and the
+    view drawn again with it at once (HLV kept its old dashes, Shaded With Edges its old edges, until the
+    next redraw)."""
     def write(v):
         set_stored("Radio", key, v)
         try:
@@ -2389,7 +2395,7 @@ def _general():
                      lambda: _param("RecentFiles").GetInt("RecentFiles", 50),
                      lambda v: write("RecentFiles", "Integer", "RecentFiles", int(v))),
             L("Include documents opened from other documents", False),
-            Combo("OpenLastDocuments", "Open last used document(s) at startup", [("Never", "Never"), ("Always", "Always")],
+            Combo("OpenLastDocuments", "Open last used document(s) at startup", [(tr("Never"), "Never"), (tr("Always"), "Always")],
                   lambda: _fw().GetString("OpenLastDocuments", "Never"),
                   lambda v: _fw().SetString("OpenLastDocuments", v),
                   "Always: the files open when FreeCAD closed open again at the next start"),
@@ -2399,8 +2405,8 @@ def _general():
                  "The Modify box opens when a dimension is placed"),
             BoolFn("SingleCommandPerPick", "Single command per pick", _single_command_read, _single_command_write,
                    "Sketch tools and dimensions end after one use"),
-
-
+            # extapps82: Show dimension names is not on SolidWorks 2024's General page (View > Hide/Show keeps it)
+            # # look-audit addinapps-1120: "Maximize document on open" left off (not on SolidWorks 2024's page); always on
             Bool(DOCUMENT, "SaveThumbnail", True, "Show thumbnail graphics in Windows Explorer",
                  "Saves a picture of the model in the file"),
             Button("Restore File Associations", lambda d: _restore_associations(d),
@@ -2410,7 +2416,7 @@ def _general():
                    lambda v: _param("General").SetInt("UseLocaleFormatting", 0 if v else 2),
                    "The operating system's decimal separator; off: a point"),
             BoolFn("EnglishMenus", "Use English language menus", _english_read, _english_write,
-                   tip="FreeCAD's language set to English (after a restart); off goes back to the language before"),
+                   tip="Use English menus. Clear this option to restore the previous language."),
             Fixed("Use English language feature and file names", False),
             BoolFn("ConfirmationCorner", "Enable Confirmation Corner", lambda: _fw().GetBool("ConfirmationCorner", True),
                    _corner_write),
@@ -2418,10 +2424,34 @@ def _general():
             L("Auto-size PropertyManager when panels are split", True),
             Fixed("Automatically edit macro after recording", False,
                   "The macro opens in FreeCAD's macro editor when recording stops"),
-            _tipped(L("Stop VSTA debugger on macro exit", True),    # BB39 OP-2: what it does in FreeCAD
-                    "FreeCAD's macro debugger stops when a macro run from Tools > Macro > Run ends"),
+            _no_debugger(_tipped(L("Stop VSTA debugger on macro exit", True),    # BB39 OP-2: what it does in FreeCAD
+                                 "FreeCAD's macro debugger stops when a macro run from Tools > Macro > Run ends")),
             L("Enable FeatureXpert", True),
             BoolFn("FreezeBar", "Enable Freeze bar", *_fw_bool("FreezeBar", False)),
+            BoolFn("ComReferencePoint", "Enable Center of Mass Reference Point", *_fw_bool("ComReferencePoint", False),
+                   tip="Insert > Reference Geometry > Center of Mass Reference Point: a point where the center of "
+                       "mass is now, which stays when the part changes"),
+            BoolFn("FwPatternModifyInstance", "Enable Modify Instance in patterns",
+                   *_fw_bool("FwPatternModifyInstance", False),
+                   tip="Linear and Circular Pattern > Instances to Vary: right-click an instance's marker > Modify "
+                       "Instance... moves or turns it, or changes its depth and size, on its own"),
+            BoolFn("FwLoftConnectorChains", "Enable more than one loft connector per profile",
+                   *_fw_bool("FwLoftConnectorChains", False),
+                   tip="Loft and Lofted Surface > Connectors: pick a corner on each profile, then another on each: the loft is "
+                       "cut there and the pieces between connectors match, also between profiles with "
+                       "different numbers of edges"),
+            BoolFn("FwLoftGuideTangency", "Enable loft guide tangency type",
+                   *_fw_bool("FwLoftGuideTangency", False),
+                   tip="Loft and Lofted Surface > Guide Curves: Guide 1..4 tangency type (Normal To Profile, "
+                       "Direction Vector, Tangency To Face) for how the loft leaves each guide curve"),
+            BoolFn("FwProjectedCurveDirection", "Enable Projected Curve projection direction",
+                   *_fw_bool("FwProjectedCurveDirection", False),
+                   tip="Projected Curve > Sketch on faces: a Projection direction box (a line, edge, plane or flat "
+                       "face) to project along instead of normal to the sketch"),
+            BoolFn("FwIntersectionCurve3D", "Enable Intersection Curve with no sketch open",
+                   *_fw_bool("FwIntersectionCurve3D", False),
+                   tip="Tools > Sketch Tools > Intersection Curve with no sketch open: a 3D sketch opens with the "
+                       "picked faces, planes, surfaces or bodies; OK sketches where they meet"),
             L("Custom property used as component description", "Description"),
             L("Show latest Technical Alerts and News in Welcome dialog", True),
             BoolFn("StartScreenSwitch", "Show the Welcome / Start page switch",    # startswitch-1127
@@ -2433,7 +2463,7 @@ def _general():
             L("Enable sounds for events", True),
         ] + ([Button("Configure Sounds...", _configure_sounds, "Windows' Sound control panel")]
              if os.name == "nt" else [])),    # extapps82
-        ("Donate and feedback", [
+        ("Donate and feedback", [      # feedbackpill-1127 (not a SolidWorks row: the add-on's own button)
             BoolFn("FeedbackButton", "Show Donate and Feedback button", lambda: _fw().GetBool("FeedbackButton", True),
                    lambda v: __import__("swstyle.feedbackpill", fromlist=["x"]).set_enabled(v),
                    "The Donate | Feedback button in the bottom right of the window"),
@@ -2452,6 +2482,11 @@ def _general():
                    "Looks now, whatever the switch says"),
             Button("Go Back to Previous Version", lambda d: __import__("swstyle.selfupdate", fromlist=["x"]).go_back(d),
                    "Puts back the version kept at the last update, the next time FreeCAD starts"),
+        ]),
+        ("Stock FreeCAD", [    # stockswitch-050
+            Button("Switch to Stock FreeCAD...", lambda d: __import__("swstyle.stockswitch", fromlist=["x"]).run(d),
+                   "Turns FreeCAD's interface add-on off from the next start, as Tools > Addon manager does. "
+                   "Files and settings are kept; the box says how to turn it on again"),
         ]),
         # optdead-1120: optl24's "Allow cosmetic threads for upgrade" row is taken off again: FreeCAD files
         # have no older cosmetic threads to upgrade, so the row changed nothing (a dead control)
@@ -2474,8 +2509,8 @@ def _colors():
             Fixed("Use specified color for Shaded With Edges mode", True,
                   "Edges in Shaded With Edges use the 'Edges In Shaded With Edges Mode' color above"),
             # drawmaint.py colours a drawing's dimensions changed since the last save, on open (Drawings land117)
-            L("Use specified color for changed drawing dimensions on open", False),
-            L("Use specified colors when editing parts in assemblies", True),
+            L("Use specified color for changed drawing dimensions on open", False),   # SolidWorks 2024: off
+            L("Use specified colors when editing parts in assemblies", True),     # SolidWorks: on (asmrefopts)
             Button("Go To Document Colors", go_to(1, "Model Display")),
         ]),
     ]
@@ -2487,7 +2522,7 @@ def _sketch():
     sections = dict(sketchoptions.SKETCH[1])
     tools = [s for h, ss in sketchoptions.SKETCH[1] if h != "Over defining dimensions" for s in ss
              if s.key not in ("ShowDialogOnDistanceConstraint", "ContinuousCreationMode",
-                              "OnScreenNumericInput")]
+                              "OnScreenNumericInput")]      # that one is the SW row above (it showed twice)
     return [
         (None, [
             Fixed("Auto-rotate view normal to sketch plane on sketch creation and sketch edit", True),
@@ -2506,6 +2541,59 @@ def _sketch():
             L("Enable spline tangency and curvature handles", True),
             Bool(SK_GENERAL, "BSplineControlPolygonVisible", False, "Show spline control polygon by default",
                  "Splines show the lines between their control points when a sketch opens"),
+            Bool(SK_GENERAL, "FwSplineAddControls", False, "Add tangency and curvature controls on 2D splines",
+                 "Add Tangency Control and Add Curvature Control put a spline point with a driving handle where "
+                 "you click, the shape kept; off: they insert a knot as before"),
+            Bool(SK_GENERAL, "FwDimRightClickLock", False, "Right-click locks dimension orientation",
+                 "While Smart Dimension places a linear or angle dimension, a right-click keeps it horizontal, "
+                 "vertical, aligned or at the angle shown; then move the text and click to place it"),
+            Bool(SK_GENERAL, "FwDimSecondArcCondition", False, "First and second arc condition for dimensions between circles",
+                 "The Dimension PropertyManager's Leaders tab sets the centre, near side (Min) or far side (Max) "
+                 "of each circle of a dimension between two circles or arcs"),
+            Bool(SK_GENERAL, "FwDimFitTolerances", False, "Fit tolerances for sketch dimensions",
+                 "The Dimension PropertyManager's Tolerance/Precision offers Fit, Fit with tolerance and "
+                 "Fit (tolerance only), with Classification, Hole Fit and Shaft Fit (ISO 286)"),
+            Bool(SK_GENERAL, "FwPowerTrimShiftExtend", False, "Shift + Power trim extends entities",
+                 "Trim Entities, Power trim: hold Shift while dragging across lines and arcs to extend them "
+                 "to the next entity instead of trimming them"),
+            Bool(SK_GENERAL, "FwFullyDefineEllipses", False, "Fully Define Sketch defines ellipses",
+                 "Fully Define Sketch also sets an ellipse's major axis horizontal, vertical or at its angle, "
+                 "and dimensions its major and minor axes"),
+            Bool(SK_GENERAL, "FwFullyDefineSplines", False, "Fully Define Sketch defines splines",
+                 "Fully Define Sketch also fixes a spline's control point weights and dimensions the control "
+                 "points"),
+            Bool(SK_GENERAL, "FwDetachKeepsTangency", False, "Detach Segment on Drag keeps Tangent and Perpendicular",
+                 "With Detach Segment on Drag, a segment pulled loose keeps its Tangent or Perpendicular relation to "
+                 "the entity it was joined to; only the shared end point goes"),
+            Bool(SK_GENERAL, "FwMalformedNotSolved", False, "Relations the solver cannot apply show as Not Solved",
+                 "Display/Delete Relations lists a relation FreeCAD reports as malformed (for example On a model "
+                 "edge seen end-on) as Not Solved, in red, and under Overdefining/Not Solved"),
+            Bool(SK_GENERAL, "FwPolygonEditPlaced", False, "Polygon Sides change the polygon just placed",
+                 "In the Polygon PropertyManager, Sides and Inscribed/Circumscribed circle redraw the polygon "
+                 "just placed, until New Polygon or the next polygon is started"),
+            Bool(SK_GENERAL, "FwLineCloseKeepsTool", False, "Line tool stays on after a closed profile",
+                 "Closing a profile with the Line tool ends only the chain: the tool stays on and the next "
+                 "click starts a new profile (Esc or Select ends it)"),
+            Bool(SK_GENERAL, "FwDynamicMirrorSymbols", False, "Dynamic Mirror shows symmetry symbols",
+                 "While Dynamic Mirror is on, two short ticks across each end of the mirror line show it"),
+            Bool(SK_GENERAL, "FwTrimClosestDragExtends", False, "Trim to closest: drag extends entities",
+                 "In Trim to closest, press on a line or arc and drag past its end: it extends to the closest "
+                 "entity it meets"),
+            Bool(SK_GENERAL, "FwRotateFollowPointer", False, "Rotate Entities follows the pointer",
+                 "Rotate Entities: after the center of rotation, the entities turn with the pointer and a click "
+                 "sets the angle (typing an angle still works)"),
+            Bool(SK_GENERAL, "FwSplineCurvatureControl", False, "Spline radius of curvature at spline points",
+                 "The spline's Parameters show the Radius of curvature at the spline point; typing one sets it "
+                 "on both sides of the point (its handle lengths change)"),
+            Bool(SK_GENERAL, "FwPatternDeletedInstances", False, "Deleted sketch pattern instances are skipped",
+                 "Delete an instance of a Linear or Circular Sketch Pattern and Edit Pattern lists it in "
+                 "Instances to Skip instead of making it again"),
+            Bool(SK_GENERAL, "FwArcMidpointRelation", False, "Midpoint relation for a point and an arc",
+                 "Add Relations offers Midpoint for a sketch point and an arc: the point stays at the middle "
+                 "of the arc"),
+            Bool(SK_GENERAL, "FwDimConcentricCircles", False, "Dimension between concentric circles",
+                 "Smart Dimension on two concentric circles or arcs gives the distance between them "
+                 "(the difference of the radii)"),
             L("Ghost image on drag", True),
             L("Show curvature comb bounding curve", False),
             BoolFn("AutoScaleMode", "Scale sketch on first dimension creation",
@@ -2518,14 +2606,14 @@ def _sketch():
                    lambda: _param("Mod/Sketcher/General").GetBool("DimensionOnlyWhenEntered", True),
                    lambda v: write("Mod/Sketcher/General", "Boolean", "DimensionOnlyWhenEntered", bool(v)),
                    "Off: with on-screen numeric input, every line drawn keeps its length as a dimension",
-                   needs="OnScreenNumericInput", indent=True),
+                   needs="OnScreenNumericInput", indent=True),      # fix297: shown only under its parent, as SW greys it
             BoolFn("PreviewSketchDimension", "Preview sketch dimension when selected",
                    *_fw_bool("PreviewSketchDimension", False),
                    tip="Picking a sketch line, circle or arc shows its length or radius"),
         ]),
         ("Over defining dimensions", sections.get("Over defining dimensions", [])),
         (None, [
-
+            # fix297: SolidWorks 2024 has a check box and a number here (2000), not a drop-down
             (_solve_off := L("Turn off Automatic Solve Mode and Undo when sketch contains more than", True)),
             _needs(L("sketch entities", 2000), _solve_off),
             L("Hide missing geometry error for suppressed dimensions", False),
@@ -2540,7 +2628,7 @@ def _relations_snaps():
         list(sketchoptions.RELATIONS_SNAPS[1])
 
 
-_fw_asm_display = True
+_fw_asm_display = True     # extapps86: the assembly rows are placed here, in SolidWorks' order (asmoptions)
 _fw_asm_perf = True        # and Performance's Assembly loading group (asmlight)
 
 
@@ -2604,13 +2692,27 @@ def _display():
         ] + ([speedpak] if speedpak is not None else []) + [
             L("Display pattern information tooltips", True),
         ]),
+        ("Document windows", [
+            BoolFn("PerWindowManagerPane", "Each tiled window has its own pane and Model tabs",
+                   *_fw_bool("PerWindowManagerPane", False),
+                   tip="With part windows tiled, the FeatureManager/PropertyManager pane and the Model | Motion "
+                       "Study tabs sit in the active window; the other windows show theirs as they were left"),
+            BoolFn("SWWindowTitles", "Window titles name the sketch being edited",
+                   *_fw_bool("SWWindowTitles", False),
+                   tip="A document window's title reads \"Sketch4 of Part1 *\" while a sketch is edited, and "
+                       "\"Part1:2\" for a second window of the same document"),
+            BoolFn("SWInWindowViewports", "Two View and Four View split the window itself",
+                   *_fw_bool("SWInWindowViewports", False),
+                   tip="Window > Viewport divides the active window into two or four views with one title bar "
+                       "and one pane, instead of opening more windows"),
+        ]),
         ("Breadcrumbs", [
             BoolFn("Breadcrumbs", "Show breadcrumbs on selection", *_fw_bool("Breadcrumbs", True)),
             L("Show breadcrumbs at mouse pointer", False),
         ]),
         (None, [
             L("Display unique equation identifier", True),
-            L("Display facet fins in Mesh BREP bodies", True),
+            L("Display facet fins in Mesh BREP bodies", True),     # Ati's SolidWorks: Show Facet Fins = 1
             L("Projection type for four view viewport", "First Angle"),
         ]),
     ]
@@ -2654,8 +2756,8 @@ def _assemblies():
 
 
 def _assembly_loading():
-    ""
-
+    """extapps86: SolidWorks 2024's Assembly loading group (asmlight's settings). Automatically optimize
+    resolved mode hides the lightweight rows and sets them the way it works: resolved, sub-assemblies too."""
     from . import asmlight as al
     p = al._p
     auto = ModeRadio("AsmLoadingMode", "", [("Automatically optimize resolved mode, hide lightweight mode", True),
@@ -2684,7 +2786,7 @@ def _assembly_loading():
               "An assembly that needs a rebuild when it opens"),
     ]
     for row in rows[1:6]:
-        row.needs = auto.key
+        row.needs = auto.key        # hidden with Automatically optimize resolved mode, as SolidWorks
     return rows
 
 
@@ -2692,7 +2794,7 @@ def _set_auto_optimize(on):
     from . import asmlight as al
     p = al._p()
     p.SetBool("PerfAutoOptimize", bool(on))
-    if on:
+    if on:      # the way SolidWorks' automatic mode loads: resolved, sub-assemblies resolved, nothing asked
         p.SetBool(al.AUTO_LIGHT, False)
         p.SetBool(al.RESOLVE_SUBS, True)
         p.SetString(al.CHECK_OOD, al.CHECK_CHOICES[0])
@@ -2723,11 +2825,11 @@ def _performance():
                    lambda: stored("Performance", "High quality for dynamic view mode", True),
                    lambda v: set_stored("Performance", "High quality for dynamic view mode", bool(v)),
                    "Off: while the view turns, pans or zooms, transparent parts draw the quick way; "
-                   "the high quality comes back when the view stops (optionsextras6)"),
+                   "the high quality comes back when the view stops"),
         ]),
         (None, [
             L("Curvature generation", "Only on demand"),
-            LaterSlider("Level of detail", "More (slower)", "Performance"),
+            LaterSlider("Level of detail", "More (slower)", "Performance"),     # extapps86: a slider, as SolidWorks
         ]),
     ] + loading + [
         ("Mates", [
@@ -2820,7 +2922,7 @@ def _view():
         ("View rotation", [
             NumberFn("ArrowKeyStep", "Arrow keys", "°", 1, 90, lambda: _fw().GetFloat("ArrowKeyStep", 15.0),
                      lambda v: _fw().SetFloat("ArrowKeyStep", float(v)), decimals=2),
-            LaterSlider("Mouse speed", "Fast", "View"),
+            LaterSlider("Mouse speed", "Fast", "View"),     # extapps82: sliders, as SolidWorks
         ]),
         ("Transitions", [
             Slider("ViewTransition", "View transition", _transition_read, _transition_write),
@@ -2852,19 +2954,44 @@ def _backup():
             BackupFolder("Backup folder", "Backup/Recover"),
             L("Remove backups older than 7 days", False),
         ]),
-    ]
+    ] + _save_notification(True)
+
+
+SAVE_NOTE_PARAM = "SaveNotificationOnBackup"
+
+
+def _save_note_on_backup():
+    """savenote-050: SolidWorks keeps Save notification on the Backup/Recover page ("There are three sections here":
+    Auto-recover, Backup, Save notification: Javelin, "SOLIDWORKS Backup / Recovery Settings Explained", 2019).
+    Off by default: Mod/FreeWorks/SaveNotificationOnBackup (bool; the next time Options opens)."""
+    try:
+        return _fw().GetBool(SAVE_NOTE_PARAM, False)
+    except Exception:
+        return False
+
+
+def _reminder_rows(label):
+    return [BoolFn("SaveReminder", label, *_fw_bool("SaveReminder", True),
+                   tip="A note with Save Now, Save All and Remind Me Later at the lower right"),
+            NumberFn("SaveReminderMinutes", "", "minutes", 1, 240, lambda: _fw().GetInt("SaveReminderMinutes", 20),
+                     lambda v: _fw().SetInt("SaveReminderMinutes", int(v)), needs="SaveReminder")]
+
+
+def _save_notification(on_backup):
+    """The save reminder's rows for the Backup/Recover page (switch on) or for Messages/Errors/Warnings (off)."""
+    if on_backup != _save_note_on_backup():
+        return []
+    if on_backup:
+        return [("Save notification", _reminder_rows("Show reminder if document has not been saved for:"))]
+    return _reminder_rows("Remind me when a document has not been saved for")
 
 
 def _messages():
     L = _later("Messages/Errors/Warnings")
     return [
-        ("Notifications", [
-            BoolFn("SaveReminder", "Remind me when a document has not been saved for", *_fw_bool("SaveReminder", True),
-                   tip="A note with Save Now, Save All and Remind Me Later at the lower right"),
-            NumberFn("SaveReminderMinutes", "", "minutes", 1, 240, lambda: _fw().GetInt("SaveReminderMinutes", 20),
-                     lambda v: _fw().SetInt("SaveReminderMinutes", int(v)), needs="SaveReminder"),
+        ("Notifications", _save_notification(False) + [
             Bool("NotificationArea", "AutoRemoveUserNotifications", True, "Automatically dismiss notifications"),
-            Number("NotificationArea", "NotificationTime", 5, "after", "seconds", 1, 120,
+            Number("NotificationArea", "NotificationTime", 5, "after", "seconds", 1, 120,      # fh231: SolidWorks' 5 s
                    needs="AutoRemoveUserNotifications"),
         ]),
         ("Rebuild errors", [
@@ -2882,7 +3009,7 @@ def _messages():
 
 
 
-
+# SolidWorks' Messages/Errors/Warnings > Dismissed Messages: every message that was answered with
 # "Don't show again", ticked here to show it again. (text, parameter group, key, value while dismissed,
 # value that shows it, what was answered)
 DISMISSABLE = (
@@ -2976,7 +3103,7 @@ class DismissedList(Setting):
 
 
 def _dismissed():
-
+    # SolidWorks 2026: the status bar icon for dismissed messages (dismissedicon.py), on by default
     return [(None, [BoolFn("ShowDismissedMessagesIcon", "Show dismissed messages icon in status bar",
                            *_fw_bool("ShowDismissedMessagesIcon", True),
                            tip="An icon at the right of the status bar while messages are dismissed; "
@@ -2985,10 +3112,10 @@ def _dismissed():
 
 
 class FormatPicker(Setting):
-    ""
-
-
-
+    """export87: SolidWorks' File Format list at the top of System Options > Import and > Export: the page shows the
+    boxes of that format only. formats: [(name, (box titles...))]. when: {box title: (radio key, value)}, a box
+    shown only while that round button is picked (Print capture's DPI and paper). The format picked is kept, as
+    SolidWorks opens the page on the format used last."""
 
     def __init__(self, key, formats, when=None):
         super().__init__("", key, None, "File Format:", "Pick a file type to see its settings")
@@ -3022,8 +3149,9 @@ class FormatPicker(Setting):
         want = dict(self.formats).get(self.box.currentText(), ())
         boxes = page.findChildren(QtWidgets.QGroupBox, options=Qt.FindDirectChildrenOnly)
         for gb in boxes:
-            shown = gb.title() in want
-            cond = self.when.get(gb.title())
+            title = gb.property("fwTitleSource") or gb.title()   # the English title (the box shows tr(title))
+            shown = title in want
+            cond = self.when.get(title)
             if shown and cond is not None:
                 shown = radio_picked(page, cond[0], cond[1], self.show_boxes)
             gb.setVisible(shown)
@@ -3057,8 +3185,8 @@ def radio_picked(parent, key, value, follow=None):
     return any(b.isChecked() and b.text() == value for b in buttons)
 
 
-
-
+# fh236: SolidWorks 2024's Import > General holds 3D Interconnect, Import Diagnostics, the entity check,
+# Unit and Solid and Surface (as read on SolidWorks 2024, commands/sw2024-options/system-options.md)
 IMPORT_FORMATS = (("General", ("General", "Unit", "Solid and Surface")), ("Mesh", ("Mesh body options",)))
 IMPORT_UNITS = (("File specified unit", "File specified unit"),
                 ("Document template specified unit", "Document template specified unit"))
@@ -3073,11 +3201,11 @@ def import_unit():
 
 def _import():
     L = _later("Import")
-
+    # export87: SolidWorks' File Format list over the page (General, Mesh)
     return [
         (None, [FormatPicker("ImportFileFormat", IMPORT_FORMATS)]),
         ("General", [
-            _tipped(L("Enable 3D Interconnect", True),
+            _tipped(L("Enable 3D Interconnect", True),     # shown with a neutral name (SHOWN), kept under SW's
                     "A STEP assembly opens as an assembly of linked parts, its structure kept; off, as one part"),
             L("Automatically run Import Diagnostics - healing", True),
             L("Perform full entity check and repair errors", True),
@@ -3088,7 +3216,7 @@ def _import():
                   "the document keeps the units new documents get", reset_to="File specified unit"),
         ]),
         ("Solid and Surface", [
-
+            # fh236: SolidWorks' round buttons (kept where the drop-down kept them)
             Radio("ImportSolidSurface", "", [(c, c) for c in CHOICES[("Import", "Solid and Surface")]],
                   lambda: stored("Import", "Solid and Surface", "Try forming solid(s)"),
                   lambda v: set_stored("Import", "Solid and Surface", v),
@@ -3097,7 +3225,7 @@ def _import():
         ]),
         ("Mesh body options", [
             L("Import as", "Graphics Body"),
-
+            # imp117: SolidWorks' Unit for mesh files that carry none (3MF and AMF say theirs)
             L("Unit (STL, OBJ, OFF, PLY)", "Millimeters"),
         ]),
     ]
@@ -3125,8 +3253,8 @@ def _iges_surfaces_write(v):
 
 
 class CheckCombo(Setting):
-    ""
-
+    """fh236: SolidWorks' check box with a drop-down on the same line; the value is (on, choice);
+    read() gives it and write(value) keeps it."""
 
     def __init__(self, key, text, choices, read, write, tip=""):
         super().__init__("", key, None, text, tip)
@@ -3170,11 +3298,12 @@ class CheckCombo(Setting):
 
 
 SHARED_CURVES = "3D curves and faces (IGES and STEP)"
-OUTPUT_CS_BOX = "Output coordinate system"
+OUTPUT_CS_BOX = "Output coordinate system"     # fh237: SolidWorks' last row of IGES, STEP and STL/3MF
 EXPORT_FORMATS = (("IGES 5.3", ("IGES solid/surface features", SHARED_CURVES, "IGES assembly structure", OUTPUT_CS_BOX)),
                   ("STEP", ("STEP", SHARED_CURVES, OUTPUT_CS_BOX)), ("VRML", ("VRML",)),
                   ("STL/3MF/AMF", ("STL/3MF/AMF", "3MF", OUTPUT_CS_BOX)),
-                  ("PDF", ("PDF",)), ("TIF/JPG/PNG", ("TIF/JPG/PNG", "Print capture")), ("DXF/DWG", ("DXF/DWG",)))
+                  ("PDF", ("PDF",)), ("TIF/JPG/PNG", ("TIF/JPG/PNG", "Print capture")), ("DXF/DWG", ("DXF/DWG",)),
+                  ("SOLIDWORKS Part", ("SOLIDWORKS Part",)))
 EXPORT_WHEN = {"Print capture": ("ImageOutput", "Print capture")}
 
 
@@ -3185,12 +3314,14 @@ def export_sections(fmt):
 
 
 def _export():
-    L = _later("Export")
+    from swfiles import part_save_version
 
+    L = _later("Export")
+    # export87: SolidWorks' File Format list over the page; each format shows its own boxes
     return [
         (None, [FormatPicker("ExportFileFormat", EXPORT_FORMATS, EXPORT_WHEN)]),
         ("IGES solid/surface features", [
-
+            # fh236: SolidWorks 2024's Output as: two check boxes, each with its entity type (both: one file with both)
             CheckCombo("IGESSurfaces", "IGES solid/surface entities:",
                        [("Manifold Solid (type 186)", 1), ("Trimmed Surface (type 144)", 0)],
                        lambda: (_fw().GetBool("IGESSurfaces", True), _param("Mod/Part/IGES").GetInt("BrepMode", 0)),
@@ -3212,9 +3343,14 @@ def _export():
             L("Save all components of an assembly in one file", True),
             L("Flatten assembly hierarchy", True),
         ]),
-
+        # dxfopts91: SolidWorks' one DXF/DWG page for parts, sheet metal and drawings (the drawings' Save As
         # Options use the same settings, drawexport.py)
         ("DXF/DWG", _dxf_rows()),
+        ("SOLIDWORKS Part", [
+            Combo(part_save_version.SETTING, "Default save year:", part_save_version.choices,
+                  part_save_version.default_choice, part_save_version.set_default_choice,
+                  "The default file version for SOLIDWORKS Part Save As"),
+        ]),
     ] + _mesh_export() + _output_cs_rows() + _other_export()
 
 
@@ -3226,8 +3362,8 @@ def _output_cs_choices():
 
 
 def _output_cs_rows():
-    ""
-
+    """fh237: SolidWorks' Output coordinate system: the file's numbers are measured from the coordinate
+    system picked (-- default --: the model's origin)."""
     try:
         S = _sa()
     except Exception:
@@ -3239,7 +3375,7 @@ def _output_cs_rows():
 
 
 def _step_scheme_rows():
-    ""
+    """stepopts94: SolidWorks' STEP Output as: AP203 / AP214 / AP242 (the ones this FreeCAD writes)."""
     try:
         S = _sa()
         names = dict((w, t) for t, w in S.STEP_SCHEMES)
@@ -3323,8 +3459,8 @@ def _print3d_printers():
 
 
 def _mesh_export():
-    ""
-
+    """SolidWorks' Export options for STL/3MF/AMF (File Format list): the same settings as Save As >
+    Options..., so the next STL or 3MF written uses them."""
     try:
         S = _sa()
     except Exception:
@@ -3378,7 +3514,7 @@ def _dx():
 
 
 def _dxf_rows():
-    ""
+    """dxfopts91: SolidWorks' Export > DXF/DWG rows, in its order."""
     try:
         from . import drawdxf
         versions = [v for v, _a in drawdxf.VERSIONS]
@@ -3442,8 +3578,8 @@ def folders(kind):
     if kind == "Macros":
         return [App.getUserMacroDir(True)]
     if kind == "Document Templates":
-
-
+        # fh252: SolidWorks lists its templates folder here; the list was empty although New's Advanced tabs and
+        # Save As > Part Template use FreeWorks' own templates folder
         try:
             from . import newdoc
             return [newdoc.templates_folder()]
@@ -3516,11 +3652,12 @@ def _default_templates():
                      "and in the novice mode of the New FreeCAD Document dialog.")]),
         ("Templates used where a template is not asked for", [
             PathFn("PartTemplate", "Parts", lambda: fw.GetString("PartTemplate", ""),
-                   lambda v: fw.SetString("PartTemplate", v), filt="FreeCAD documents (*.FCStd)",
+                   lambda v: fw.SetString("PartTemplate", v), filt="Part templates (*.FCStd *.prtdot *.PRTDOT)",
                    tip="A part made by New starts as a copy of this document (empty: an empty part)",
                    empty="Part (built in)"),
             PathFn("AssemblyTemplate", "Assemblies", lambda: fw.GetString("AssemblyTemplate", ""),
-                   lambda v: fw.SetString("AssemblyTemplate", v), filt="FreeCAD documents (*.FCStd)",
+                   lambda v: fw.SetString("AssemblyTemplate", v),
+                   filt="Assembly templates (*.FCStd *.asmdot *.ASMDOT)",
                    empty="Assembly (built in)"),
             PathFn("DrawingTemplate", "Drawings", _tech_template_read, _tech_template_write,
                    filt="Drawing templates (*.svg)", tip="TechDraw's default template"),
@@ -3618,7 +3755,7 @@ def _collaboration():
 
 
 def _drawings_rows():
-    ""
+    """extapps83: System Options > Drawings, SolidWorks 2024's rows that the drawing code backs, in its order."""
     L = _later("Drawings")
     qty = L("Override quantity column name in BOM", False)
     name = L("Name to use", "")             # extapps84: shown while Override quantity column name is ticked
@@ -3649,7 +3786,7 @@ def _drawings_rows():
 
 
 def system_pages(base=()):
-    ""
+    """SolidWorks 2024's System Options tree for a part."""
     _managed[:] = []
     base = {t: (s, f) for t, s, f, _c in base}
     pages = [
@@ -3662,7 +3799,7 @@ def system_pages(base=()):
                                         lambda v: _param("Mod/FreeWorks/Drawings").SetFloat("KeyboardMovementIncrement", float(v)),
                                         decimals=2, tip="How far the arrow keys move a picked drawing item")])],
          ("TechDraw", 0, "TechDraw"), [
-
+            # SolidWorks 2024's three pages under Drawings
             ("Display Style", _stub("Display Style", [("Display style", "Hidden lines removed"),
                                                       ("Tangent edges", "Visible"),
                                                       ("Edge quality for new views", "High quality")]), None, []),
@@ -3672,7 +3809,7 @@ def system_pages(base=()):
                                      _HatchNumber("Angle", "0.00deg", "Area Hatch/Fill")])], None, []),
             ("Performance", _stub("Performance", [("Show contents while dragging drawing view", True),
                                                   ("Allow auto-update when opening drawings", True),
-
+                                                  # SolidWorks 2024: File > Open's Mode starts on Detailing
                                                   ("Open drawings in Detailing mode by default", False)]),
              None, [])]),
         ("Colors", _colors(), ("Display", 4, "Display > Colors"), []),
@@ -3733,7 +3870,7 @@ def _configurations():
     ]
 
 
-
+# Document Properties sub-pages SolidWorks 2024 has (exact rows: screen read pending, see
 # features/options-read-list.md); each holds the settings that page is about, kept per document.
 SUB_PAGES = {
     "Annotations": (("Text", (("Font", "Century Gothic"),)), ("Leader", (("Leader style", "Straight"),
@@ -3818,7 +3955,7 @@ SUB_PAGES = {
                     ("Bend notes", (("Display sheet metal bend notes", True), ("Bend note style",
                     "Above Bend Line"))), (None, (("Simplify bends", True), ("Corner treatment", True),
                     ("Show fixed face", False), ("Show grain direction", False))),
-
+                    # SolidWorks 2025 (smedgeflange.py: Edit Flange Profile sketches come fully defined)
                     ("Edge Flange Options", (("Automatically add Flange Length dimensions to flange profiles",
                                               False),))),
     "Weldments": ((None, (("Rename cut list folders with Description property value", False),
@@ -3844,8 +3981,8 @@ def _sub_page(page):
 
 
 def _shown(setting, head):
-    ""
-
+    """A row whose stored key carries its group (two groups both list "Style"/"Size") shows the plain
+    label SolidWorks shows: "Stacked Style" is stored apart from "Style" but reads "Style"."""
     if head and setting.text.startswith(head.split()[0] + " "):
         plain = setting.text[len(head.split()[0]) + 1:]
         base = type(setting)
@@ -3867,7 +4004,7 @@ def _shown(setting, head):
 
 
 def document_pages(base=()):
-    ""
+    """SolidWorks 2024's Document Properties tree for a part."""
     _managed[:] = []
     base = {t: (s, f) for t, s, f, _c in base}
     drafting, drafting_fc = base.get("Drafting Standard", ([], None))
@@ -4017,7 +4154,7 @@ def document_pages(base=()):
         return [(t, stub(t), None, []) for t in titles]
 
     pages = [
-
+        # SolidWorks 2024 nests these under Drafting Standard, each with its own sub-pages (read on
         # Ati's screen 2026-11-01)
         ("Drafting Standard", drafting, drafting_fc, [
             ("Annotations", stub("Annotations"), None, subs("Balloons", "Datums", "Geometric Tolerances",
@@ -4046,6 +4183,6 @@ def document_pages(base=()):
     ]
     if is_assembly:
         # an assembly's Document Properties have no Material Properties, Sheet Metal MBD, Sheet Metal
-
+        # or Weldments pages in SolidWorks
         pages = [p for p in pages if p[0] not in ASSEMBLY_HIDDEN]
     return pages

@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Picked edges and faces found again by their geometry, as SolidWorks' persistent references.
 
+In SolidWorks a fillet keeps its edges, and a sketch keeps its face, when a dimension before it
+changes, a feature is suppressed and back, or a configuration changes. FreeCAD names picks
+(Edge12, Face4) and tracks them through its element maps. When a map loses the name, FreeCAD
+falls back to the plain number. The fillet then rounds whatever edge now has that number, or a
+sketch fails with "?Face4", and changing the dimension back can leave the part different from
+before.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+This module remembers each pick by what it is:
+- an edge: curve type, direction or axis, radius, length, the kinds of faces on either side, and
+  where it sits in the part's box;
+- a face: surface type, normal or axis, area, number of edges and place;
+- a vertex: place and number of edges.
+It learns a pick from the file as it was saved and after every good rebuild. After a rebuild, a
+pick whose name now points at a different kind of element, or at one somewhere else, is moved to
+the element that matches best, but only when that match is clear. Then the features are rebuilt
+once. The links covered are those of PartDesign features, sketches and datums: fillet, chamfer
+and draft edges and faces, sketch and datum attachments, up-to faces, pattern directions and
+mirror planes.
+"""
 
 _FW_SEEN = set()
 
@@ -211,7 +211,7 @@ def find(shape, sig, taken=()):
 # has two new corners next to it, and the nearer one would get the fillet without a word. The two
 # cases differ in the faces the edge ran between. When the edge moved, one of them moved (the
 # side of a plate made wider). When both are still where they were and the edge found does not
-
+# lie on both, they no longer meet: the edge is gone, and SolidWorks says the feature is missing
 # a reference instead of moving it.
 def _surface_key(face):
     """A plane or cylinder as numbers that do not depend on the face's outline, or None."""
@@ -344,8 +344,8 @@ def links(obj):
 
 
 def _target_ok(target):
-    ""
-
+    """The target's shape is the one the picks are on: it built, or it failed and shows the model
+    as it was before it (rebuildretry.carry_on, as SolidWorks)."""
     try:
         if target.Shape.isNull():
             return False
@@ -496,11 +496,11 @@ def _any_suppressed(doc):
 
 
 def _upstream_suppressed(obj, any_suppressed=None):
-    ""
-
-
-
-
+    """A feature obj is built on is suppressed: obj's picks are gone only for now (in SolidWorks
+    too, the children of a suppressed feature fail and come back with it), so they are not moved.
+    "Built on" is SolidWorks' parent/child relation (suppress.parents: the features that made the
+    edges and faces obj picks), not every feature that comes before obj: with a cut suppressed, a
+    later fillet on the first extrude's edges still has its edges, under other names."""
     try:
         if any_suppressed is False or (any_suppressed is None and
                                        not any(getattr(o, "Suppressed", False) for o in obj.Document.Objects)):

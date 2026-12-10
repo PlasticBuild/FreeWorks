@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A help page for every CommandManager command, and F1 / "?" to the page for what you are doing.
 
+Every button on every CommandManager tab (part, assembly and drawing tab rows) has a page: its name as
+the heading, its one-line description (the catalog's own words, the same as its tooltip), how to use it,
+where it is (tab and keyboard shortcut) and the User Guide section that covers it. "How to use it" is
+the hand-written text of the PropertyManager it opens when there is one (pmhelp.HELP), else the text
+written here for that command (STEPS), else the steps shared by its kind of command (sketch entity,
+relation, dimension, snap, toggle, evaluate tool, feature...).
 
+F1 (keys.py: FreeWorks_ContextHelp) opens, most specific first: the page of the open PropertyManager
+(the same page as its "?"), else the User Guide chapter for what is on screen (helpguide.context()).
 
-
-
-
-
-
-
-
-
-
-
+All text is our own words. The product is called FreeCAD in every page.
+"""
 
 import re
 

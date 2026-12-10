@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The rest of SolidWorks' default keys (Customize > Keyboard on SolidWorks 2024, copied on Ati's PC),
+with the commands they need. keys.py lists the keys themselves.
 
+R pops up the recent documents at the pointer, L starts a line, T arms Select over Geometry (a box
+from anywhere), W puts the cursor in the Search Commands box, H opens the help, Ctrl+F2 the Welcome
+page, Ctrl+R redraws, Ctrl+Shift+B and Ctrl+Shift+Q rebuild (a FreeCAD part has one configuration,
+so "all configurations" is the part), Ctrl+Shift+C and Ctrl+Shift+V copy and paste an appearance,
+Ctrl+F opens Find/Modify, C opens or closes the picked item of the FeatureManager tree and Shift+C
+closes them all, Home and End scroll the tree to its top and bottom, Q shows or hides the planes,
+axes, origins and coordinate systems together, F9 shows or hides the FeatureManager tree area, F10
+the CommandManager, F11 is full screen, Ctrl+Space the View Selector, Ctrl+Page Up and Ctrl+Page Down
+step the CommandManager tabs. F3 switches Quick Snaps (all sketch snapping) off and on, I searches files
+and models, Ctrl+T shows the FeatureManager tree flat, F8 shows or hides the Display Pane beside the tree.
+N and Y walk a chain of edges: with an edge picked, N lights up the next edge joined to its end (again
+for the one after), Y adds the lit edge to the selection.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+In the 3D view Tab hides the body under the pointer, Shift+Tab shows the hidden body under the
+pointer and Ctrl+Shift+Tab shows every body Tab hid (HoverKeys). Tab is not a window key there: it
+would take Tab away from the PropertyManager's fields.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -60,7 +60,7 @@ def _later(func):
 
 # --------------------------------------------------------------------------- the FeatureManager tree
 def feature_tree():
-    ""
+    """The tree the FeatureManager shows: FreeWorks' own (fmtree.py) when it is up, else FreeCAD's."""
     mw = Gui.getMainWindow()
     if mw is None:
         return None
@@ -100,7 +100,7 @@ def collapse_all():
     if view is None:
         return False
     view.collapseAll()
-
+    # SolidWorks keeps the part's own row open: its features stay in sight
     model = view.model()
     root = view.rootIndex()
     for row in range(model.rowCount(root) if model is not None else 0):
@@ -132,8 +132,8 @@ def _checked(name):
 
 
 def toggle_reference_geometry():
-    ""
-
+    """SolidWorks' Q: planes, axes, origins and coordinate systems go off together if any is shown,
+    else all come back."""
     have = set(Gui.listCommands())
     names = [n for n in REFERENCE_TOGGLES if n in have]
     if not names:
@@ -165,7 +165,7 @@ def recent_actions():
 
 
 def browse_recent(pos=None):
-    ""
+    """SolidWorks' Browse Recent Documents (R): the recent documents at the pointer, a click opens one."""
     menu = QtWidgets.QMenu(Gui.getMainWindow())
     menu.setObjectName("SWRecentDocuments")
     menu.setAttribute(Qt.WA_DeleteOnClose, True)
@@ -192,7 +192,7 @@ def snaps_on():
 
 
 def toggle_quick_snaps():
-    ""
+    """SolidWorks' F3: all sketch snapping off, or back on. The running sketch tool follows at once."""
     try:
         from .fwsketch import snap
         if hasattr(snap, "toggle_snaps"):
@@ -358,8 +358,8 @@ def open_file(path):
 
 
 class FileSearch(QtWidgets.QFrame):
-    ""
-
+    """SolidWorks' Search Files and Models: a box at the title row's search box; the files whose name
+    holds the typed text drop down, Enter or a double click opens one, Esc closes."""
     MOST = 20
 
     @staticmethod
@@ -392,7 +392,7 @@ class FileSearch(QtWidgets.QFrame):
         if self.option("Search while typing (incremental search)", True):
             self.box.textChanged.connect(self.fill)
         else:
-            self.box.returnPressed.connect(lambda: self.fill(self.box.text()))
+            self.box.returnPressed.connect(lambda: self.fill(self.box.text()))      # SolidWorks: Enter searches
         self.box.returnPressed.connect(self.open_current)
         self.list.itemActivated.connect(lambda item: self.open_current())
         self.box.installEventFilter(self)
@@ -495,8 +495,8 @@ def toggle_flat_tree():
 
 
 class DisplayPane(QtWidgets.QWidget):
-    ""
-
+    """SolidWorks' Display Pane, beside the FeatureManager tree: for each row of a body or feature,
+    whether it is shown (click to hide or show) and its colour."""
     WIDTH = 46
 
     def __init__(self, view):
@@ -715,7 +715,7 @@ class RedrawCommand(_Command):
     def Activated(self):
         view = getattr(Gui.ActiveDocument, "ActiveView", None)
         if view is not None and not hasattr(view, "redraw") and hasattr(view, "getPage"):
-            try:
+            try:        # a drawing sheet in front: as SolidWorks' Ctrl+R there, the sheet is drawn again
                 Gui.runCommand("TechDraw_RedrawPage", 0)
                 return
             except Exception as _fw_err:
@@ -743,7 +743,7 @@ class SearchHelpCommand(_Command):
 
     def Activated(self):
         try:
-            from . import helpmenu
+            from . import helpmenu          # FreeWorks Help (Use Web Help: FreeCAD's online help)
             helpmenu.show()
             return
         except Exception as error:
@@ -761,7 +761,7 @@ class SearchHelpCommand(_Command):
 
 
 class _DocCommand(_Command):
-    ""
+    """A FeatureManager tree or pane command: greyed with no document, as SolidWorks greys them."""
 
     def IsActive(self):
         return _shell() is not None and App.ActiveDocument is not None
@@ -812,7 +812,25 @@ class FeatureManagerAreaCommand(_DocCommand):
         s = _shell()
         dock = getattr(s, "left_dock", None) if s is not None else None
         if dock is not None and alive(dock):
-            dock.setVisible(not dock.isVisible())
+            pane = getattr(s, "left_pane", None)
+            if dock.isVisible():
+                try:
+                    _PANE_PAGE[:] = [pane.current_name()] if pane is not None and alive(pane) else []
+                except Exception:
+                    _PANE_PAGE[:] = []
+                dock.setVisible(False)
+                return
+            dock.setVisible(True)
+            # flywin050: shown again, the pane comes back on the page it had (an open PropertyManager stays
+            # in front, as SolidWorks); FreeCAD's dock show put the Model page up over it
+            page = _PANE_PAGE[0] if _PANE_PAGE else None
+            if page == "Tasks" and not Gui.Control.activeDialog():
+                page = None
+            if page and pane is not None:
+                QtCore.QTimer.singleShot(0, lambda p=pane, n=page: alive(p) and p.select_name(n))
+
+
+_PANE_PAGE = []
 
 
 class CommandManagerCommand(_Command):
@@ -979,7 +997,7 @@ def _radial_picks():
 
 
 def toggle_radial(picks=None):
-    ""
+    """SolidWorks' Toggle radial dimension display (Ctrl+D): a radius dimension shows the diameter, and back."""
     import Sketcher
     picks = _radial_picks() if picks is None else picks
     for kind, o, i in picks:
@@ -1042,8 +1060,8 @@ def _dimension_picks():
 
 
 class AnnotationViewCommand(_Command):
-    ""
-
+    """SolidWorks' Others > Select Annotation View (the ' key, Interface keyboard read 11-20): the picked
+    dimensions go to the annotation view chosen in the box, as the dimension right-click's entry does."""
     MENU, TIP = "Select Annotation View", "Puts the picked dimensions in an annotation view (')"
 
     def Activated(self):
@@ -1128,7 +1146,7 @@ def menu_items(have):
 
 
 # --------------------------------------------------------------------------- FreeCAD's key sequences
-
+# keys SolidWorks gives on their own; other files' plain keys (A in the line tool, D for the breadcrumbs)
 OWN_KEYS = ("A", "D", "N", "Y")
 
 
@@ -1176,9 +1194,9 @@ def drop_copies(widget=None):
 
 
 def drop_sequences(widget=None):
-    ""
-
-
+    """FreeCAD's two-key sequences (W, 1 for a workbench, T, 1 for the tree...) make Qt hold a
+    plain SolidWorks key back to wait for the second one. Takes those sequences off. Returns the
+    names (or texts) of the actions cleared."""
     widget = widget or Gui.getMainWindow()
     if widget is None:
         return []
@@ -1265,7 +1283,7 @@ def top_body(obj):
         body = obj.getParentGeoFeatureGroup() if hasattr(obj, "getParentGeoFeatureGroup") else None
     except Exception:
         body = None
-
+    # up to the top: in an assembly the component (an App::Part) is the unit SolidWorks hides
     for _ in range(20):
         try:
             parent = body.getParentGeoFeatureGroup() if body is not None else None
@@ -1351,7 +1369,7 @@ class HoverKeys(QtCore.QObject):
                               QtWidgets.QPlainTextEdit)):
             return None
         # the keyboard in a PropertyManager (or another pane: tree, task panel): Tab moves between its
-
+        # boxes, as in SolidWorks, even with the pointer over the graphics area (it hid the model before)
         w = focus
         while w is not None:
             if isinstance(w, QtWidgets.QDockWidget) or w.metaObject().className() == "Gui::TaskView::TaskView":

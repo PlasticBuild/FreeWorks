@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Mesh Details: the small window SolidWorks shows from Mesh > Details..., a two-column table of the active study's
+mesh (in place of FreeCAD's "Dump contents of mesh" message box).
 
+Rows, in SolidWorks' order: Study name, Mesh type, Mesher Used, Jacobian points, Max / Min Element Size, Mesh quality,
+Total nodes, Total elements, Maximum Aspect Ratio, Percentage of elements with Aspect Ratio < 3 / > 10, Percentage and
+Number of distorted elements, Reuse mesh for identical bodies, Time to complete mesh, Computer name (last). A row whose value FreeCAD does
+not know is left out, never filled with a guess.
 
+Aspect ratio of a tetrahedron: its longest edge over its smallest height, scaled so a regular tetrahedron is 1.
+Distorted: a corner volume (the 4 corner points) of zero, or of the other sign from the rest of the mesh. Faces (shell mesh): longest edge over the
+smallest height of the triangle, scaled the same way.
 
-
-
-
-
-
-
-
-
-
-
-
+details(mesh, study) -> [(name, value)]; show(mesh, study) opens the window. simmeshinfo.TIMES[mesh.Name] may hold
+the seconds the last meshing took (whoever runs the mesher can set it).
+"""
 
 import math
 import socket
@@ -139,7 +139,7 @@ def details(mesh, study=None):
     if t:
         rows.append(("Mesh type", t))
     kind = k.get("kind")
-
+    # SolidWorks' rows and order (2024 Mesh Details); sizes in the part's units; Computer name last
     if kind:
         rows.append(("Mesher Used", "Curvature-based mesh" if kind == "Curvature-based" else "Standard mesh"))
     else:

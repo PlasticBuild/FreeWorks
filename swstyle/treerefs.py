@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Dynamic Reference Visualization on the SolidWorks-ordered FeatureManager tree.
 
-
-
-
-
-
-
+Hover a row: arrows in the tree's left margin run from it to the rows it is built on (its
+parents, blue) and to the rows built on it (its children, purple). View > User Interface >
+Dynamic Reference Visualization (Parent) / (Child) turn each kind on and off (uiextras.py keeps
+the setting; its own arrows work on FreeCAD's plain tree, these on fmtree's tree, which is the one
+shown). The arrows are drawn over the rows and let the mouse through.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
@@ -15,7 +15,7 @@ from .widgets import alive, scaled
 
 Qt = QtCore.Qt
 PARENT = QtGui.QColor(0, 102, 204)
-CHILD = QtGui.QColor(128, 0, 160)
+CHILD = QtGui.QColor(128, 0, 160)      # drv-1120b: purple, as SolidWorks (parents blue)
 # links that are not a "built on" (the body holding a feature, an origin, the tip)
 SKIP_TYPES = ("App::Origin", "PartDesign::Body", "App::Part", "App::DocumentObjectGroup")
 
@@ -73,9 +73,9 @@ def _linked_parents(obj):
 
 
 def _made_by(obj, linked):
-    ""
-
-
+    """SolidWorks' parent of a picked edge or face is the feature that MADE it. FreeCAD links the
+    pick to the feature just before in the tree, which only passes most of them on: a fillet on the
+    block's own edge, put in after a hole, is the block's child, not the hole's (suppress.owner)."""
     try:
         from . import suppress
         raw = suppress._raw_links(obj)
@@ -178,8 +178,8 @@ class Arrows(QtWidgets.QWidget):
         return y0, out
 
     def _through(self, obj, related, step):
-        ""
-
+        """A sketch folded under its feature has no row of its own: SolidWorks points past it, to
+        what it is on (the feature whose face the cut's sketch sits on) or to the feature built on it."""
         out = []
         for o in related:
             if o.TypeId == "Sketcher::SketchObject" and not self.rows_of([o]):
@@ -210,7 +210,7 @@ class Arrows(QtWidgets.QWidget):
         ends = self._ends()
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
-        xr = self.width() - scaled(12)
+        xr = self.width() - scaled(12)               # SolidWorks keeps the arrows in the tree's right margin
         x0 = min(ends.get(y0, xr - scaled(40)), xr - scaled(10))
         grey = QtGui.QColor(110, 110, 110)
         p.setPen(QtGui.QPen(grey, 1, Qt.DotLine))

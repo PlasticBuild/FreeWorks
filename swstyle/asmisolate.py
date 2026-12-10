@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Isolate in an assembly: only the picked components show, and the Isolate toolbar
+says how the others look (Visibility of Removed Components: Wireframe, Hidden or Transparent),
+Save as Display State keeps the isolated look as a display state, and Exit Isolate puts the view
+back as it was.
 
-
-
-
-
-
-
-
-
-
-
+- Save as Display State keeps the isolated look as a new display state; the display state shown
+  before stays the active one, so Exit Isolate goes back to it (the new one is there to show later).
+- Isolate including suppressed (View > Display, or the right-click with suppressed components
+  picked): the picked suppressed components are resolved for as long as the isolate lasts, and
+  suppressed again on Exit Isolate.
+- Components picked inside a subassembly: the subassembly stays and its other components are
+  removed the same way."""
 
 _FW_SEEN = set()
 
@@ -29,6 +29,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 MODES = ("Wireframe", "Hidden", "Transparent")
 STATE = {"iso": None}
@@ -83,7 +84,7 @@ class Isolate:
             if vo is None:
                 continue
             self.saved[c.Name] = (vo.Visibility, getattr(vo, "DisplayMode", None),
-                                  getattr(vo, "OverrideMaterial", False), getattr(vo, "ShapeMaterial", None))
+                                  getattr(vo, "OverrideMaterial", False), linkmat.get(vo))
         self.bar = None
         self.apply()
         self._show_bar()
@@ -133,7 +134,7 @@ class Isolate:
                 if dmode is not None and vo.DisplayMode != dmode:
                     vo.DisplayMode = dmode
                 if mat is not None:
-                    vo.ShapeMaterial = mat
+                    linkmat.put(vo, mat)
                 vo.OverrideMaterial = override
                 vo.Visibility = vis
             except Exception as _fw_err:
@@ -144,7 +145,7 @@ class Isolate:
         from . import displaystates as ds
         doc = self.asm.Document
         if not ds.names(doc):
-
+            # SolidWorks always has the display state shown before Isolate (Display State-1):
             # it keeps the look from before Isolate, and the isolated look is the next one
             _settle()
             self._put_back(list(self.units) + list(self.holders))
@@ -231,8 +232,8 @@ def _settle():
 
 
 class _SaveWatch:
-    ""
-
+    """Isolate is a view state (SolidWorks): saving while isolated writes every component as it was
+    before Isolate, then the isolated look comes back."""
 
     def slotStartSaveDocument(self, doc, filename):
         iso = STATE.get("iso")
@@ -281,7 +282,7 @@ def isolate(comps, including_suppressed=False):
 
 
 def _mated(asm, joint):
-    ""
+    """A mate picked in the tree stands for the components it holds (SolidWorks: Isolate on a mate)."""
     out = []
     for prop in ("Reference1", "Reference2"):
         ref = getattr(joint, prop, None)

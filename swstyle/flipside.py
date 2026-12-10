@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Flip side to cut (Cut-Extrude): the cut takes away the material OUTSIDE the
+profile instead of inside it.
 
+FreeCAD's Pocket cuts inside its profile only. Here the Pocket's profile becomes a helper
+sketch in the body, made from the person's sketch: every edge of it (external geometry that
+follows the sketch, kept defining so it is part of the profile) inside a square larger than the
+part. The profile is then "everything but the sketch", and the Pocket cuts that away, with all
+its end conditions, depth, draft and both directions as before.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- The helper is hidden, sits right after the person's sketch, is named after it ("Sketch2
+  Flip side"), and is rebuilt whenever that sketch changes (new or deleted entities).
+- Turning the option off puts the person's sketch back as the profile and deletes the helper.
+- The person's sketch stays the one to edit; the Cut-Extrude still depends on it.
+- Cut-Revolve (SolidWorks 2024): the same on a Groove. The outside is a rectangle that starts at the
+  axis of revolution and lies on the profile's side of it (a profile region may not cross the axis),
+  so the groove takes away everything outside the revolved profile within its angle. A centreline of
+  the sketch used as the axis is copied into the helper as its own construction line.
+"""
 
 _FW_SEEN = set()
 
@@ -263,7 +263,7 @@ def set_flipped(pocket, on):
     doc = pocket.Document
     body = pocket.getParentGeoFeatureGroup()
     if _contours(pocket) is not None:
-
+        # picked regions or contours: the outside of the picks is cut (SolidWorks with Selected Contours)
         from . import contours
         contours.set_options(pocket, FlipSide=bool(on))
         install()

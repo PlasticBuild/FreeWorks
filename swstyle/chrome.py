@@ -13,6 +13,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
 import math
 
 import FreeCAD as App
@@ -20,7 +21,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import catalog, icons, paths, style
-from .widgets import CommandButton, FlatButton, alive, popup_menu, scaled, ui_font, ui_scale
+from .widgets import CommandButton, FlatButton, alive, popup_menu, pt, scaled, ui_font, ui_scale
 
 Qt = QtCore.Qt
 
@@ -66,7 +67,9 @@ class HeadsUpBar(QtWidgets.QWidget):
             b.move(x, 0)
             x += b.width() + 1
             self.buttons.append(b)
-        self.resize(x, max([b.height() for b in self.buttons] + [scaled(24)]))
+        self._row_h = max([b.height() for b in self.buttons] + [scaled(24)])
+        self._laid = None
+        self.resize(x, self._row_h)
         self._optional = [b for b in self.buttons if getattr(b, "_hud_key", None) in self.ONLY_WITH_PMI]
         if self._optional:
             self._opt_timer = QtCore.QTimer(self)
@@ -75,7 +78,7 @@ class HeadsUpBar(QtWidgets.QWidget):
             self._opt_timer.start(1000)
             QtCore.QTimer.singleShot(0, self._relayout)
 
-
+    # SolidWorks 2026 shows Dynamic Annotation Views on the heads-up bar only while the part has 3D
     # annotations (a new part's bar: Zoom to Fit, Zoom to Area, Previous View, Section View, View
     # Orientation, Display Style, Hide/Show Items, Edit Appearance, Apply Scene, View Settings)
     ONLY_WITH_PMI = ("DynamicAnnotationViews",)
@@ -104,35 +107,49 @@ class HeadsUpBar(QtWidgets.QWidget):
         # pack the visible buttons left to right; when nothing changes (same visibility, same x
         # positions and width) leave the bar alone. Checked by position as well as visibility so a
         # bar that started with a button already hidden still closes up the gap (PC run of hud164)
-        want, x = [], 0
-        for b in self.buttons:
-            if (b in self._optional and not show) or getattr(b, "_hud_key", None) in hidden:
-                want.append((b, None))
-                continue
-            want.append((b, x))
-            x += b.width() + 1
-        if all((b.isVisibleTo(self) == (px is not None)) and (px is None or b.x() == px) for b, px in want) \
-                and self.width() == x:
+        want = [(b, not ((b in self._optional and not show) or getattr(b, "_hud_key", None) in hidden))
+                for b in self.buttons]
+        shown = tuple(id(b) for b, on in want if on)
+        if all(b.isHidden() != on for b, on in want) and self._laid is not None and self._laid[0] == shown:
             return
-        for b, px in want:
-            if px is None:
-                b.setVisible(False)
-            else:
-                b.setVisible(True)
-                b.move(px, 0)
-        self.resize(x, self.height())
-        self.place()
+        for b, on in want:
+            b.setVisible(on)
+        self.place()            # hudwrap050: place() packs the shown buttons, in rows when the view is narrow
+
+    def _wrap(self, avail):
+        """hudwrap050: the shown buttons left to right; when the view is narrower than the row (six windows tiled
+        side by side) they go on to a second row instead of past the view's edge, where they could not be
+        clicked. One row, as before, whenever they fit."""
+        shown = [b for b in self.buttons if alive(b) and not b.isHidden()]
+        row_h = getattr(self, "_row_h", None) or max([b.height() for b in shown] + [scaled(24)])
+        x = y = widest = 0
+        for b in shown:
+            if x > 0 and x + b.width() > avail:
+                widest = max(widest, x)
+                x, y = 0, y + row_h + 1
+            if b.pos() != QtCore.QPoint(x, y):
+                b.move(x, y)
+            x += b.width() + 1
+        widest = max(widest, x)
+        size = QtCore.QSize(max(widest, 1), y + row_h)
+        if self.size() != size:
+            self.resize(size)
+        self._laid = (tuple(id(b) for b in shown), avail)
 
     def place(self):
         host = self.parentWidget()
         if host is None:
             return
         width = host.width() - host.contentsMargins().right()     # a pinned Task Pane takes the right side
+        try:
+            self._wrap(max(1, width))
+        except Exception as _fw_err:
+            _fw_log("chrome.py:hud-wrap", _fw_err)
         x, y = max(0, (width - self.width()) // 2), scaled(5)
         g = _strip_row()
         if g is not None:
             # hudbelow-1122: under the CommandManager tabs on the view's top strip, still centred over the
-
+            # view, never on the tab row itself (owner's SolidWorks screenshot 2026-11-22: the tabs run full
             # width with their whole names and the view tools sit on a row of their own below them)
             tl = host.mapFrom(host.window(), g.topLeft())
             if tl.y() + g.height() > 0:
@@ -142,9 +159,9 @@ class HeadsUpBar(QtWidgets.QWidget):
 
 
 class TaskPaneTabs(QtWidgets.QWidget):
-    ""
+    """Collapsed SolidWorks task pane: a column of tabs on the right edge."""
 
-
+    # SolidWorks 2024's Task Pane tabs, top to bottom (Ati's PC: no Forum tab), then SolidWorks 2026's Import Model, with their tooltips (the pages are taskpane.py's;
     # the commands here only stand in when a page cannot be made)
     ITEMS = (
         ("TASKPANE_HOME_TAB", "FreeCAD Resources", ("Start_Start", "Std_Start")),
@@ -153,7 +170,7 @@ class TaskPaneTabs(QtWidgets.QWidget):
         ("DVE_TAB", "View Palette", ("Std_DlgMacroExecute",)),
         ("DISPMGR_APPEAR", "Appearances, Scenes, and Decals", ("Std_SetAppearance", "Std_SetMaterial")),
         ("CONFIG_HIDE_SHOW_CUSTOM_PROPS", "Custom Properties", ("Std_ProjectInfo",)),
-        ("DATA_MIGRATION_IMPORTED_GEOMETRY", "Import Model", "import"),
+        ("DATA_MIGRATION_IMPORTED_GEOMETRY", "Import Model", "import"),   # SolidWorks 2026 (importpane.py)
     )
 
     BOX_W, BOX_H = 25.5, 23.5
@@ -167,8 +184,14 @@ class TaskPaneTabs(QtWidgets.QWidget):
         self.hover = -1
         self.active = 0
         self.k = ui_scale()
-        self.box_h = self.BOX_H * self.k
+        self.box_h = self.BOX_H * self.k      # SolidWorks pixels times ui_scale
         self.resize(self.width_here(), int(len(self.ITEMS) * self.box_h + 1))
+
+    def retheme(self):
+        self.icons = [icons.family(item[0]) for item in self.ITEMS]
+        self.update()
+
+    refresh_icons = retheme
 
     @classmethod
     def width_here(cls):
@@ -192,7 +215,7 @@ class TaskPaneTabs(QtWidgets.QWidget):
         if e.type() == QtCore.QEvent.ToolTip:
             i = self._index(QtCore.QPointF(e.pos()))
             if i >= 0:
-
+                # tptips-1126: SolidWorks' two-line tab tip: the page's name, then what a click does
                 QtWidgets.QToolTip.showText(
                     e.globalPos(), "%s\nClick to display this task pane tab." % self.ITEMS[i][1], self)
             return True
@@ -204,7 +227,7 @@ class TaskPaneTabs(QtWidgets.QWidget):
         i = self._index(e.position())
         if i < 0:
             return
-
+        # SolidWorks: the tab slides the Task Pane open with its page (taskpane.py); the same
         # tab again slides it shut
         try:
             from . import taskpane
@@ -264,7 +287,7 @@ class TaskPaneTabs(QtWidgets.QWidget):
 
 # --------------------------------------------------------------------------- triad and view name
 # FreeCAD's standard camera orientations (Gui/Camera.cpp) as quaternions (x, y, z, w),
-
+# with SolidWorks' names for them.
 _R = 0.70710678
 STANDARD_VIEWS = (
     ("*Top", (0.0, 0.0, 0.0, 1.0)),
@@ -340,10 +363,10 @@ def _has_family(name):
 
 
 def view_font(points):
-    ""
+    """SolidWorks writes the view name and the triad letters in Century Gothic."""
     if _has_family("Century Gothic"):
         font = QtGui.QFont("Century Gothic")
-        font.setPointSizeF(points)
+        font.setPointSizeF(pt(points))
         return font
     return ui_font(points=points)
 
@@ -359,11 +382,11 @@ def confirmation_corner_on():
 
 
 class ViewCorner(QtWidgets.QWidget):
-    ""
+    """Bottom left of the graphics area as in SolidWorks: the axis triad turning with
+    the camera, and the name of the standard view the camera is in ('*Isometric').
+    FreeCAD's own corner axes (bottom right) are off while the style is on."""
 
-
-
-
+    # Measured on the SolidWorks reference picture (2.09 pixels per logical pixel,
     # the scale its ribbon heights give): arrows 29 long, 3.6 wide, heads 8.5 x 7.5,
     # origin 38 from the left and 47 from the bottom, name 5 from the left.
     W, H = 110, 90
@@ -372,7 +395,7 @@ class ViewCorner(QtWidgets.QWidget):
     HEAD = 8.5
     HEAD_W = 7.5
     SHAFT_W = 3.6
-
+    # SolidWorks sets the letters close to the tips, a little up and right.
     LABEL_GAP = 5.0
     LABEL_SHIFT = (0.5, -2.0)
     # axis, letter, (light, base, dark) for the shaded arrow, letter colour
@@ -408,8 +431,8 @@ class ViewCorner(QtWidgets.QWidget):
         self.timer.start()
 
     def _tabs_h(self):
-        ""
-
+        """Height of assemblies' Model / Motion Study tab strip (FW_StudyTabs, pkg112) at the bottom of
+        the view, 0 when there is none: the view name sits above it, as in SolidWorks."""
         host = self.parentWidget()
         try:
             tabs = host.findChild(QtWidgets.QTabBar, "FW_StudyTabs") if host is not None else None
@@ -518,8 +541,8 @@ class ViewCorner(QtWidgets.QWidget):
 
 
 # --------------------------------------------------------------------------- confirmation corner
-OK_GREEN = "#74a257"
-CANCEL_RED = "#d9261c"
+OK_GREEN = "#74a257"     # SolidWorks' check mark
+CANCEL_RED = "#d9261c"   # SolidWorks' cross
 
 
 def tinted(icon, colour):
@@ -538,10 +561,10 @@ def tinted(icon, colour):
 
 
 def trimmed(icon, side=64, fill=0.86):
-    ""
-
-
-
+    """ccsize-1127 (Ati 11-27, "look at the X and check"): the icon's drawing cropped to what it really covers
+    and centred in a square, so the check and the X come out the same size. The pack's check mark is a small
+    tick in a large empty square while its Cancel X fills its own, so the corner showed a tiny faint check
+    next to a big red X; SolidWorks draws the two at the same size."""
     if icon is None or icon.isNull():
         return icon
     try:
@@ -574,7 +597,7 @@ def glyph_check(painter, rect, widget):
     painter.save()
     painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
     pen = QtGui.QPen(QtGui.QColor(OK_GREEN if widget.isEnabled() else T.hex("text_disabled")))
-    pen.setWidthF(max(2.0, rect.width() / 4.5))
+    pen.setWidthF(max(2.0, rect.width() / 4.5))    # SolidWorks' heavy strokes (Ati's 2026 frame: ~6 px)
     pen.setCapStyle(Qt.RoundCap)
     pen.setJoinStyle(Qt.RoundJoin)
     painter.setPen(pen)
@@ -590,7 +613,7 @@ def glyph_cross(painter, rect, widget):
     painter.save()
     painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
     pen = QtGui.QPen(QtGui.QColor(CANCEL_RED if widget.isEnabled() else T.hex("text_disabled")))
-    pen.setWidthF(max(2.0, rect.width() / 4.5))
+    pen.setWidthF(max(2.0, rect.width() / 4.5))    # SolidWorks' heavy strokes (Ati's 2026 frame: ~6 px)
     pen.setCapStyle(Qt.RoundCap)
     painter.setPen(pen)
     m = rect.adjusted(rect.width() * 0.2, rect.height() * 0.2, -rect.width() * 0.2, -rect.height() * 0.2)
@@ -625,8 +648,8 @@ def dialog_buttons(box):
 
 
 def _end_sketch_tool():
-    ""
-
+    """Ends a running FreeWorks sketch tool and closes its PM (Smart Dimension and its Dimension
+    PM), so Exit Sketch is not spent on closing them (PC workflow pass 11-12, step 14)."""
     try:
         from .fwsketch import toolbase
         t = toolbase.active()
@@ -654,20 +677,21 @@ def _editing_component():
 
 
 class ConfirmationCorner(QtWidgets.QWidget):
-    ""
+    """SolidWorks' confirmation corner at the top right of the graphics area: OK and
+    Cancel while a feature is being edited, Exit Sketch and the red X (exit without
+    saving, sketchexit.py) in a sketch. The buttons press the task panel's own buttons
+    (or run Sketcher_LeaveSketch), so FreeCAD does the work."""
 
-
-
-
-    CELL = 32
-    ICON = 26
+    # macOS: bigger marks (on a Retina display the 32 px cells read much smaller than SOLIDWORKS' corner)
+    CELL = 46 if sys.platform == "darwin" else 32
+    ICON = 38 if sys.platform == "darwin" else 26
     MARGIN = 4
-
+    # Ati's SolidWorks 2026 (1920x1152, 0:30): the check sits up and to the left of the X, centres 44 px
     # apart across and 31 px down, both faint (about 35 % over the view) until pointed at
     STEP = (44, 31)
     TOP = 8
     FAINT = 0.38
-
+    # look-audit corner-1121: 0.38 is SolidWorks' strength over its light view; over a dark viewport the
     # dark-blue Exit Sketch icon and the red X all but vanish at that strength
     FAINT_DARK = 0.7
 
@@ -744,8 +768,8 @@ class ConfirmationCorner(QtWidgets.QWidget):
         return None
 
     def state(self):
-        ""
-
+        """(mode, ok button, cancel button); mode is None, 'sketch', 'dialog' or 'component' (Edit
+        Component in an assembly: one button that goes back to editing the assembly, as SolidWorks)."""
         try:
             if not Gui.Control.activeDialog():
                 return ("component", None, None) if _editing_component() else (None, None, None)
@@ -821,7 +845,7 @@ class ConfirmationCorner(QtWidgets.QWidget):
         if self.size() != size:
             self.resize(size)
         # only the buttons take the pointer: the empty corners of this box belong to the graphics
-
+        # area (a sketch click beside the icons must land in the sketch, as in SolidWorks)
         region = QtGui.QRegion()
         for b in shown:
             region = region.united(QtGui.QRegion(b.geometry()))
@@ -841,7 +865,7 @@ class ConfirmationCorner(QtWidgets.QWidget):
         taken = host.contentsMargins().right()      # a pinned Task Pane (with the tabs) sits there
         right = host.width() - (taken or TaskPaneTabs.width_here()) - scaled(self.MARGIN)
         # cmrow-1120: never over the Task Pane's tab column (a PM open could leave a small right margin that
-
+        # put the check and X on the top tabs); left of wherever the column really is, as in SolidWorks
         try:
             cols = [w for w in host.children() if isinstance(w, TaskPaneTabs) and w.isVisible()]
             if cols:
@@ -873,7 +897,7 @@ class ConfirmationCorner(QtWidgets.QWidget):
         return True
 
     def eventFilter(self, obj, event):
-        ""
+        """Pointed at, a button shows at full strength; otherwise it is faint, as in SolidWorks."""
         if obj in (self.ok, self.cancel) and event.type() in (QtCore.QEvent.Enter, QtCore.QEvent.Leave):
             effect = obj.graphicsEffect()
             if effect is not None:
@@ -889,7 +913,7 @@ class ConfirmationCorner(QtWidgets.QWidget):
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: Edit Component: %s\n" % error)
         elif self.mode == "sketch":
-            _end_sketch_tool()
+            _end_sketch_tool()      # SolidWorks: one click exits, whatever tool or tool PM is open
             try:
                 Gui.runCommand("Sketcher_LeaveSketch", 0)
             except Exception as error:
@@ -909,10 +933,10 @@ class ConfirmationCorner(QtWidgets.QWidget):
 
 
 def _model_workbench():
-    ""
-
-
-
+    """Back in a part or assembly window after a drawing: SolidWorks shows the part's (or assembly's) tabs
+    again. A drawing leaves FreeCAD's TechDraw workbench active, whose own toolbar tab then stayed in the
+    part's tab row (PC check 2026-11-11), so the model's workbench comes back unless the document itself holds
+    drawing sheets."""
     try:
         if Gui.activeWorkbench().name() != "TechDrawWorkbench":
             return
@@ -932,7 +956,7 @@ class ViewOverlay(QtCore.QObject):
         super().__init__(shell)
         self.shell = shell
         self.hud = HeadsUpBar(shell)
-
+        # the sheet's own heads-up bar (SolidWorks shows one on a drawing too: zoom, 3D Drawing View,
         # Display Style, Hide/Show Items; drawings-land50 display commands)
         self.hud_sheet = HeadsUpBar(shell, spec=getattr(catalog, "HEADS_UP_SHEET", ()), name="SWHeadsUpSheet")
         self.tasks = TaskPaneTabs(shell)
@@ -954,14 +978,14 @@ class ViewOverlay(QtCore.QObject):
         host = self._active_view_widget()
         if host is not None:
             QtCore.QTimer.singleShot(0, _model_workbench)
-
+        # the Task Pane tabs also sit on a drawing sheet's window, as in SolidWorks (View Palette);
         # the heads-up bar, triad and view name only on 3D views
         sheet = self._active_sheet_widget() if host is None else None
-
+        # taskpane-nodoc-1120: with nothing open SolidWorks still has the Task Pane tabs at the right edge
         # of the empty window; they sit on the empty document area (the pane opened at the screen's corner)
         blank = self.mdi if host is None and sheet is None and self.mdi is not None and alive(self.mdi) else None
         # tilewin-1127: documents side by side (Window > Tile, Cascade): the Task Pane tabs stay at the window
-
+        # area's right edge, as in SolidWorks, and not inside whichever document is active (a pinned pane
         # made that window wider than its tile, over its neighbour)
         side = self.mdi if self._tiled() else None
         if host is self.host and alive(host) and (sheet is None or sheet is self.sheet) and \
@@ -1121,7 +1145,7 @@ class ModelTabs(QtWidgets.QWidget):
         self.setObjectName("SWModelTabs")
         self.shell = shell
         self.mdi = shell.window.findChild(QtWidgets.QMdiArea)
-        self.k = ui_scale()
+        self.k = ui_scale()                     # NAV_W, PAD and the 18 px row are SolidWorks pixels
         self.nav_w = self.NAV_W * self.k
         self.setFixedHeight(scaled(18, self.k))
         self.setMouseTracking(True)
@@ -1149,7 +1173,7 @@ class ModelTabs(QtWidgets.QWidget):
             self.mdi = self._find_mdi()
         if self.mdi is None or not alive(self.mdi):
             return []
-
+        # SolidWorks has one document per window: the row is the document in front, so only its view gets
         # a tab ("Model"); the other documents are on FreeCAD's document tabs
         active = self.mdi.activeSubWindow() or self.mdi.currentSubWindow()
         return [active] if active is not None and self._is_model(active) else []
@@ -1163,7 +1187,7 @@ class ModelTabs(QtWidgets.QWidget):
 
     @staticmethod
     def _is_model(sub):
-        ""
+        """A document's view. The Start page and help/web pages get no tab: SolidWorks has none."""
         try:
             w = sub.widget()
             name = w.metaObject().className() if w is not None else ""
@@ -1174,7 +1198,7 @@ class ModelTabs(QtWidgets.QWidget):
     def _rows(self, subs, active):
         """(title, active) of every tab: one per view, else 'Model' for the document in front, then the extras."""
         if self._drawing_in_front():
-            return []
+            return []          # a drawing: its own sheet tabs (Sheet1, +) are the row, as in SolidWorks
         rows = [(self._title(sub, len(subs)), sub is active) for sub in subs]
         if not rows and App.ActiveDocument is not None:
             rows = [("Model", True)]
@@ -1187,9 +1211,9 @@ class ModelTabs(QtWidgets.QWidget):
         return rows
 
     def extras(self):
-        ""
-
-
+        """SolidWorks' other bottom tabs after Model: 3D Views, and one Motion Study tab per study of the
+        assembly in front. [(title, kind, payload, active)]. None in a drawing: SolidWorks shows only its sheet
+        tabs there (drawsheet's sheet tab bar)."""
         out = []
         if _drawing_in_front():
             return out
@@ -1208,7 +1232,7 @@ class ModelTabs(QtWidgets.QWidget):
                 found = list(asmmotion.studies(asm))
                 for sim in found:
                     out.append((sim.Label, "motion", (asm, sim), shown is sim))
-                if not found:
+                if not found:      # SolidWorks always has Motion Study 1: the first click makes it
                     out.append(("Motion Study 1", "motion_new", asm, False))
             elif App.ActiveDocument is not None:
                 from . import partmotion       # a part: an Animation study (Rotate Model, Play, Save Animation)
@@ -1235,9 +1259,9 @@ class ModelTabs(QtWidgets.QWidget):
             App.Console.PrintLog("FreeCAD: %s tab: %s\n" % (title, error))
 
     def _title(self, sub, count=None):
-        ""
-
-
+        """SolidWorks has one document per window and calls its tab 'Model'; the
+        document's name is in the title row. With several views open the tabs
+        keep FreeCAD's 'Name : 1' so they can be told apart."""
         if count is None:
             count = len(self.subwindows())
         if count == 1:
@@ -1265,7 +1289,7 @@ class ModelTabs(QtWidgets.QWidget):
         if 0 <= index < len(subs):
             self.mdi.setActiveSubWindow(subs[index])
             try:
-                from . import partmotion
+                from . import partmotion       # Model: back from the Motion Study, as in SolidWorks
                 partmotion.hide_pane()
             except Exception as _fw_err:
                 _fw_log("chrome.py:1108", _fw_err)
@@ -1394,22 +1418,22 @@ class ModelTabs(QtWidgets.QWidget):
 
 
 def sketch_state(sketch):
-    ""
-
+    """SolidWorks' words for the result of the sketch's last solve. FullyConstrained is kept in
+    the file and set by every solve; DoF reads 0 until a loaded sketch is solved once."""
     try:
-
+        # SolidWorks' split (relations package 32): clashing relations make the sketch
         # unsolvable, only redundant ones make it over defined. FreeCAD marks both Invalid.
         if sketch.ConflictingConstraints or sketch.MalformedConstraints:
             return "No Solution Found"
         if sketch.RedundantConstraints:
             return "Over Defined"
         if "Invalid" in sketch.State:
-
+            # the solver gave up without a clash: SolidWorks' third state, the sketch not
             # updated because the result would be invalid geometry (study 06)
             return "Invalid Solution Found"
         count = getattr(sketch, "GeometryCount", None)   # fix232: no copy of every curve at each status tick
         if (count == 0) if count is not None else not sketch.Geometry:
-            return "Under Defined"
+            return "Under Defined"      # SolidWorks: a new, empty sketch is under defined (shots/03)
         fully = getattr(sketch, "FullyConstrained", None)
         if fully is None:
             fully = sketch.DoF == 0
@@ -1436,7 +1460,7 @@ def _decimals(kind="length"):
 
 
 def _trim(value, n=None):
-    ""
+    """'37.7', '0', '-56.19': n decimals, trailing zeros dropped, never '-0' (SolidWorks' status bar)."""
     text = "%.*f" % (_decimals() if n is None else n, value)
     if "." in text:
         text = text.rstrip("0").rstrip(".")
@@ -1444,7 +1468,7 @@ def _trim(value, n=None):
 
 
 def _point_text(point):
-    ""
+    """'-31.82mm,-31.82mm,0mm': a point as SolidWorks' status bar writes a centre."""
     return ",".join(_measure_text(v) for v in (point.x, point.y, point.z))      # '0mm,44mm,-228mm': no trailing zeros
 
 
@@ -1559,15 +1583,15 @@ def _two_readout(a, b, sketch=None):
 
 
 def selection_readout(sketch=None):
-    ""
-
-
-
-
-
-
-
-
+    """SolidWorks' status bar measurement of what is picked (recordings, video-study): 'X: 19mm Y: 54mm
+    Z: -61mm' for a point; 'Length: 30mm' for a line or other curve, 'Arc Length: 4.77mm' for an arc,
+    'Diameter: 18mm  Center: -31.82mm,-31.82mm,0mm' for a circle; 'Area: 1200mm^2  Perimeter: 140mm'
+    for a flat face, 'Diameter: 45mm' for a round one, 'Area: ...' for another; for two items
+    'Distance: 27mm dX: 0mm dY: -27mm dZ: 0mm' (points, or a point and anything, or edges, then
+    with 'Total Length: ...'), 'Normal Distance: 80mm' for parallel flat faces or lines (lines with
+    'Total Length'), 'Angle: 90deg' for flat faces or lines at an angle, 'Distance between circular
+    centers: 8mm' for two circles; 'Total Length: 300mm' for more edges, 'Total Area: ...' for more
+    faces. "" for anything else."""
     try:
         shapes = _picked_shapes(sketch)
     except Exception:
@@ -1594,7 +1618,7 @@ def sketch_readout(sketch):
 
 
 def _measure_text(value):
-    ""
+    """'45mm', '22.5mm': SolidWorks' status bar measurement, no trailing zeros, no space."""
     try:
         shown, factor, unit = App.Units.Quantity(10.0, App.Units.Length).getUserPreferred()
         value, unit = value / factor, unit
@@ -1604,9 +1628,9 @@ def _measure_text(value):
 
 
 def hover_readout():
-    ""
-
-
+    """SolidWorks' status bar measurement of what the pointer is over: 'Diameter: 45mm' on a round
+    face (1000-hour recording 89dcda7d), 'Radius: 5mm' on a round edge, 'Length: 30mm' on a
+    straight one, or "" for anything else."""
     try:
         pre = Gui.Selection.getPreselection()
         from . import teardown
@@ -1640,20 +1664,20 @@ def hover_readout():
 
 
 def _coordinate_text(value):
-    ""
+    """'-43.33mm': SolidWorks' pointer coordinate, two decimals and no space before the unit."""
     try:
         # the document's length unit, not one scaled to the value (FreeCAD writes 25 µm)
         shown, factor, unit = App.Units.Quantity(10.0, App.Units.Length).getUserPreferred()
         value = value / factor
-        return _trim(value) + unit
+        return _trim(value) + unit          # SW 2024: '37.76mm', '37.7mm', '0mm'; the Units page decimals
     except Exception:
         return _trim(value) + "mm"
 
 
 def pointer_position(sketch):
-    ""
-
-
+    """The pointer's place on the sketch plane in sketch coordinates as SolidWorks shows it at the
+    right of the status bar while sketching ('17.69mm 71.54mm 0mm', 1000-hour recordings), or ""
+    when the pointer is not over the 3D view."""
     try:
         view = Gui.ActiveDocument.ActiveView
         widget = view.graphicsView() if hasattr(view, "graphicsView") else None
@@ -1672,7 +1696,7 @@ def pointer_position(sketch):
         at = start - along * (start.z / along.z)
     except Exception:
         return ""
-    zero = _coordinate_text(0.0)
+    zero = _coordinate_text(0.0)        # SolidWorks writes '0mm'
     return "%s    %s    %s" % (_coordinate_text(at.x), _coordinate_text(at.y), zero)
 
 
@@ -1714,8 +1738,8 @@ def _warning_png():
 
 
 class _Balloon(QtWidgets.QFrame):
-    ""
-
+    """SolidWorks' notice balloon above the status bar: a bold title and a line of text; a click
+    runs `action` and closes it."""
 
     def __init__(self, title, text, action, parent=None):
         super().__init__(parent, Qt.ToolTip)
@@ -1744,9 +1768,9 @@ class _Balloon(QtWidgets.QFrame):
 
 
 class StatusInfo(QtWidgets.QLabel):
-    ""
-
-
+    """'Editing Part' / 'Editing Sketch001' and the sketch definition state.
+    Like SolidWorks it names what is being edited: the sketch while one is open,
+    otherwise the part, also while a feature's PropertyManager is open."""
 
     OVER_TIP = "The sketch is over defined. Click here to resolve the conflict."
     UNSOLVED_TIP = "The sketch is unsolvable. Click here to resolve the conflict."
@@ -1764,10 +1788,10 @@ class StatusInfo(QtWidgets.QLabel):
         self.setObjectName("SWStatusInfo")
         self.setFont(ui_font())
         self.setMinimumWidth(150)
-
+        # SolidWorks keeps "Editing ..." at one place left of the units: the block is right aligned and grows to
         # the left (coordinates, sketch state), see shots/01, 03, 07 (statusbar-1119)
         self.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-
+        # SolidWorks writes "Over Defined" in red and a click on it opens SketchXpert (Display/Delete
         # Relations on the conflicting relations when SketchXpert isn't there).
         self.setTextFormat(Qt.RichText)
         self.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
@@ -1807,7 +1831,7 @@ class StatusInfo(QtWidgets.QLabel):
             if words not in text:
                 continue
             red = "#ff6b6b" if style.dark() else "#e00000"
-
+            # SolidWorks puts its yellow warning triangle in front of the red words
             warn = _warning_png()
             size = self.fontMetrics().height() - 2
             mark = '<img src="%s" width="%d" height="%d" style="vertical-align:middle">&nbsp;' % (warn, size, size) \
@@ -1817,8 +1841,8 @@ class StatusInfo(QtWidgets.QLabel):
         return html
 
     def _notify(self, name, state):
-        ""
-
+        """SolidWorks' one-shot notices when the same sketch's state changes: a balloon when it
+        becomes unsolvable, a plain tip when it stops being over defined (video study 05)."""
         before_name, before = self.last
         self.last = (name, state)
         if name is None or name != before_name or state == before:
@@ -1877,9 +1901,9 @@ class StatusInfo(QtWidgets.QLabel):
                     if readout:
                         text = readout + "    " + text
                     if _sketch_tool_running():
-                        text += " (Locked Focus)"
+                        text += " (Locked Focus)"       # SolidWorks, while a sketch tool draws
                 elif _sketch3d_open() is not None:
-
+                    # fix311: SolidWorks' 3D sketch: its defined state and "Editing 3DSketch1", not "Editing Part"
                     obj3, state3 = _sketch3d_open()
                     text = "Editing " + obj3.Label
                     if state3:
@@ -1890,7 +1914,7 @@ class StatusInfo(QtWidgets.QLabel):
                 else:
                     text = "Editing " + editing_what()
                     if _drawing_in_front():
-                        text = "Under Defined    " + text
+                        text = "Under Defined    " + text     # SolidWorks: a sheet's sketch state first
                     readout = hover_readout() or selection_readout()
                     if readout:
                         text = readout + "    " + text
@@ -1906,16 +1930,16 @@ class StatusInfo(QtWidgets.QLabel):
         self._hold_width(sketching)
 
     def _hold_width(self, sketching):
-        ""
-
-
+        """SolidWorks: while a sketch is open the coordinates change at every move and "Editing Sketch1" stays
+        where it is. The field only grows while sketching and goes back when the sketch closes. Without the
+        Simplified Interface label beside it, SolidWorks leaves a wide gap before the units box (shots/01)."""
         try:
             base = 150
             want = self.sizeHint().width()
             self.setMinimumWidth(max(self.minimumWidth(), want, base) if sketching else base)
             beside = self.parentWidget().findChild(QtWidgets.QWidget, "SWSimplifiedInterface") \
                 if self.parentWidget() is not None else None
-
+            # sbgaps-1127: Ati's SolidWorks 2024 (11-27) leaves about 125 px from "Editing Assembly" to "MMGS"; 84 px
             # here (with the units box's own padding and the bar's spacing) came to about 190, "very spread apart"
             gap = scaled(12) if beside is not None and beside.isVisible() else scaled(16)
             if self.contentsMargins().right() != gap:
@@ -1946,7 +1970,7 @@ def editing_what():
                 from . import drawings
                 page = drawings.active_page()
                 if page is not None:
-                    try:
+                    try:   # Edit Sheet Format: SolidWorks names the sheet format ("Editing Sheet Format1")
                         from . import drawsheet
                         tpl = getattr(page, "Template", None)
                         if tpl is not None and drawsheet.editing_format(page):
@@ -1969,7 +1993,7 @@ def editing_what():
 
 
 def _open_mode_suffix():
-    ""
+    """SolidWorks shows how the document was opened: Lightweight or Large Design Review."""
     try:
         from . import saveas
         mode = saveas.open_mode()
@@ -1988,8 +2012,8 @@ def _sketch_tool_running():
 
 
 class RebuildIndicator(QtWidgets.QToolButton):
-    ""
-
+    """SolidWorks' rebuild icon at the right end of the status bar: the traffic light shows while
+    the model needs a rebuild; a click rebuilds (Ctrl+B)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2054,8 +2078,8 @@ class RebuildIndicator(QtWidgets.QToolButton):
 
 
 def document_title():
-    ""
-
+    """The active document's name as SolidWorks writes it in the title bar: the file name with its
+    extension once saved ("Bracket.FCStd"), the document name before ("Part1"); ' *' when changed."""
     # winmenu-1119
     try:
         doc = App.ActiveDocument
@@ -2064,7 +2088,7 @@ def document_title():
         text = __import__("os").path.basename(doc.FileName) if doc.FileName else doc.Label
         gdoc = Gui.ActiveDocument
         try:
-
+            # # look-audit skflow-1120: SolidWorks' title bar while a sketch is edited: "Sketch1 of Part1 *"
             edit = gdoc.getInEdit() if gdoc is not None else None
             obj = getattr(edit, "Object", None) if edit is not None else None
             if obj is None or obj.TypeId != "Sketcher::SketchObject":
@@ -2074,7 +2098,7 @@ def document_title():
                 text = "%s of %s" % (obj.Label, text)
         except Exception as _fw_err:
             _fw_log("chrome.py:document_title", _fw_err)
-        try:
+        try:        # winhelp-1126: SolidWorks marks a read-only document in the title row
             from . import windowmenu
             text += windowmenu.read_only_mark(doc)
         except Exception as _fw_err:
@@ -2094,17 +2118,45 @@ def _short_class(widget):
         return ""
 
 
-
+# FreeCAD's status bar items SolidWorks has no place for, by object name: the toolbar
 # area FreeCAD parks toolbars in, and the navigation style button the Tux module adds.
-
+# rightSideLabel is FreeCAD 1.1's selection measurement ("Area: 12.00 cm^2"): SolidWorks shows
 # one measurement, the StatusInfo's own ("Area: 1200mm^2  Perimeter: 140mm").
-STATUS_EXTRAS = ("StatusBarArea", "NavigationIndicator", "rightSideLabel")
+STATUS_EXTRAS = ("StatusBarArea", "NavigationIndicator", "rightSideLabel",
+                 "toggleBottomPanelsButton")     # FreeCAD 26.3's bottom panels button
+
+
+def keep_status_last(status_bar, ours):
+    """ours (the StatusInfo, units and rebuild widgets, in order) back at the right end of the
+    status bar when a shown FreeCAD item sits right of them. FreeCAD 26.3 takes its items out and
+    puts them back in on every status bar change (a workbench adding an item), which leaves them
+    right of ours. Returns True when they were moved."""
+    ours = [w for w in ours if w is not None and alive(w)]
+    if not ours or not status_bar.isVisible():
+        return False
+    first = min(w.x() for w in ours if w.isVisible()) if any(w.isVisible() for w in ours) else None
+    if first is None:
+        return False
+    for widget in status_bar.findChildren(QtWidgets.QWidget):
+        if widget.parentWidget() is not status_bar or widget in ours or widget.isHidden() \
+                or isinstance(widget, QtWidgets.QSizeGrip):
+            continue
+        if widget.x() > first:
+            break
+    else:
+        return False
+    shown = [not w.isHidden() for w in ours]       # removeWidget hides: the rebuild icon keeps its state
+    for widget, was in zip(ours, shown):
+        status_bar.removeWidget(widget)
+        status_bar.addPermanentWidget(widget)
+        widget.setVisible(was)
+    return True
 
 
 def freecad_status_items(status_bar):
-    ""
-
-
+    """FreeCAD's own status bar items that SolidWorks has no place for: the toolbar
+    area, the navigation style button and the viewport size button. All of them
+    keep working from the menus and preferences."""
     found = []
     for widget in status_bar.findChildren(QtWidgets.QWidget):
         if widget.parentWidget() is not status_bar:
@@ -2115,8 +2167,8 @@ def freecad_status_items(status_bar):
 
 
 UNITS = "User parameter:BaseApp/Preferences/Units"
-
-
+# SolidWorks' unit system for each FreeCAD 1.1 schema name (App.Units.listSchemas()).
+# Feet-based schemas have no SolidWorks system; SolidWorks would call them Custom.
 UNIT_NAMES = {"Internal": "MMGS", "MKS": "MKS", "Imperial": "IPS", "ImperialDecimal": "IPS",
               "Centimeter": "CGS", "ImperialBuilding": "Custom", "MmMin": "MMGS",
               "ImperialCivil": "Custom", "FEM": "MMGS", "MeterDecimal": "MKS"}
@@ -2125,8 +2177,8 @@ UNIT_SYSTEMS = {"mm": "MMGS", "m": "MKS", "cm": "CGS", "in": "IPS"}
 
 
 def schema_label(name, description=""):
-    ""
-
+    """SolidWorks' name for a FreeCAD unit schema: 'Internal' or
+    'Standard (mm, kg, s, °)' -> 'MMGS'."""
     if name in UNIT_NAMES:
         return UNIT_NAMES[name]
     text = description or name
@@ -2183,8 +2235,8 @@ def set_schema(index):
 
 
 class UnitsButton(QtWidgets.QToolButton):
-    ""
-
+    """SolidWorks' unit system box at the right end of the status bar (MMGS, IPS, ...);
+    the menu lists FreeCAD's unit schemas."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2201,7 +2253,7 @@ class UnitsButton(QtWidgets.QToolButton):
         self._group.setExclusive(True)
         self._group.triggered.connect(self._choose)
         self.setMenu(self._menu)
-
+        # Ati's SolidWorks 2026: "IPS" and, a gap to its right, a small up-pointing arrow (the menu opens upwards)
         self.setStyleSheet("QToolButton#SWUnits::menu-indicator { image: none; width: 0px; }"
                            "QToolButton#SWUnits { padding-left: 6px; padding-right: 34px; }")
         self._known = None
@@ -2224,7 +2276,7 @@ class UnitsButton(QtWidgets.QToolButton):
         set_schema(int(action.data()))
         self.refresh()
 
-
+    # SolidWorks' unit systems, in its menu order, each with the FreeCAD schema that stands for it
     SYSTEMS = (("MKS", "MKS (meter, kilogram, second)", ("MKS",)),
                ("CGS", "CGS (centimeter, gram, second)", ("Centimeter",)),
                ("MMGS", "MMGS (millimeter, gram, second)", ("Internal", "Standard")),
@@ -2249,7 +2301,7 @@ class UnitsButton(QtWidgets.QToolButton):
                 action.setData(index)
                 action.setEnabled(index >= 0)
                 self._group.addAction(action)
-
+            # SolidWorks' "Custom...": the Units page with Custom picked (the length unit chosen there picks the schema)
             self._custom = self._menu.addAction("Custom...")
             self._custom.setObjectName("SWUnitsCustom")
             self._custom.setCheckable(True)
@@ -2273,7 +2325,7 @@ class UnitsButton(QtWidgets.QToolButton):
                 custom.setChecked(False)
 
     def edit_document_units(self, custom=False):
-        ""
+        """SolidWorks: Document Properties opened on its Units page (custom: with the Custom system picked)."""
         try:
             from . import options
             box = options.OptionsDialog(tab=1)

@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Routing, electrical: cables, wires and harnesses (Routing > Electrical).
 
-
-
-
-
-
-
-
-
-
-
-
-
+- The wire library (Cable/Wire Library Wizard): wire specs (name, gauge, outside diameter,
+  colour); the built-in AWG list, plus the user's own (User data/FreeWorks/Routing/wires.json).
+- Edit Wires: the wires a cable route carries (Wire ID, spec, From connector/pin, To
+  connector/pin); the route's diameter is the bundle's calculated diameter.
+- Import From-To list: a CSV (Wire ID, Spec, From, From pin, To, To pin; From/To are component
+  names or labels). Each connector pair gets one cable route with its wires, auto routed between
+  the connectors' electrical connection points.
+- Flatten Route: the route laid out flat (Manufacture style): a sketch in the assembly with each
+  run end to end, its length a dimension, a mark at each bend and clip.
+- Harness report: the wire list with cut lengths (route length + the extra at each end), saved
+  as CSV.
+"""
 
 _FW_SEEN = set()
 
@@ -41,7 +41,7 @@ from . import asmroute as ar
 
 V = App.Vector
 PACKING = 1.15          # bundle diameter: sqrt(sum d^2) x packing (round wires in a round bundle)
-EXTRA = 50.0
+EXTRA = 50.0            # cut length extra at each end (mm), as SolidWorks' wire "Extra length"
 # name: (gauge, OD mm, colour)
 WIRES = {
     "24 AWG": ("24", 1.2, "Black"), "22 AWG": ("22", 1.4, "Black"), "20 AWG": ("20", 1.7, "Black"),

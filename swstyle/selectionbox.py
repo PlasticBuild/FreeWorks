@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Right-click menu of a PropertyManager selection box, SolidWorks style.
 
-
-
-
-
-
-
-
+SolidWorks lists the picked faces, edges or features in a box, and its
+right-click menu has Delete (the highlighted item) and Clear Selections (all of
+them). FreeCAD's boxes (Fillet, Chamfer, Shell, Draft, Mirror, patterns...)
+have only "Remove". This renames it Delete and adds Clear Selections, which
+removes every item through FreeCAD's own Remove so the feature updates the way
+it always does.
+"""
 
 _FW_SEEN = set()
 

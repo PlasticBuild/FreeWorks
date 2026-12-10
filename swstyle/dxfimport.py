@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' DXF/DWG Import wizard, for a DXF or DWG opened with File > Open.
 
-
-
-
-
-
-
-
-
-
+Page 1 (Import method): Create new drawing, or Import to a new part as 2D sketch / 3D curves.
+Page 2 (Document Settings): the layers to bring in (each with its entity count), the units the file's
+numbers are in (the file's own $INSUNITS picked), and Geometry Positioning: Move (X, Y), Rotate, and Select
+a point to Position on origin (a click on the preview picks the nearest end point or centre). A 2D sketch
+also has Merge points closer than and Add constraints (coincident, horizontal, vertical).
+Finish makes the document: a part with the geometry as Sketch1 on the Front plane of its body, a part with
+the curves as one feature, or a drawing with the geometry on Sheet1 at 1:1 in sheet coordinates.
+The file is read once, by FreeCAD's DXF reader, into a hidden document that is closed afterwards.
+"""
 
 _FW_SEEN = set()
 
@@ -38,12 +38,12 @@ except ImportError:
 
 V = App.Vector
 
-
+# The units SolidWorks offers for a DXF's numbers, with their size in mm and $INSUNITS code
 UNITS = (("Millimeters", 1.0, 4), ("Centimeters", 10.0, 5), ("Meters", 1000.0, 6), ("Inches", 25.4, 1),
          ("Feet", 304.8, 2))
 FILE_MM = {1: 25.4, 2: 304.8, 4: 1.0, 5: 10.0, 6: 1000.0}       # what FreeCAD's reader scaled the file by
 METHODS = ("drawing", "sketch", "curves")
-LAST_METHOD = "DxfImportMethod"
+LAST_METHOD = "DxfImportMethod"         # SolidWorks remembers the last import method
 
 
 def _params():
@@ -337,7 +337,7 @@ def make_drawing(stem, edges):
     except Exception as _fw_err:
         _fw_log("dxfimport.py:scaletype", _fw_err)
     bb = src.Shape.BoundBox
-    view.X, view.Y = bb.Center.x, bb.Center.y
+    view.X, view.Y = bb.Center.x, bb.Center.y       # the file's coordinates are the sheet's (SolidWorks)
     if Gui is not None and src.ViewObject is not None:
         src.ViewObject.Visibility = False
     doc.recompute()

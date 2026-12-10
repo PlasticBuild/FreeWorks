@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Pen Sketch and Tools > Sketch Tools > Pen Tools, for a 2D sketch.
 
-
-
-
-
-
-
-
-
+Pen Sketch opens the Pen page: ink drawn freehand stays ink (it is kept in the sketch) until it is
+converted. Pen Tools: Draw (ink with the left mouse button or a pen), Eraser (drag over ink to rub it
+out), Select (click ink to pick it; the converts work on the picked ink, else on all of it), Ruler
+(drag to lay a straight edge: ink drawn along it comes out straight), Protractor (drag from the
+centre out: ink drawn along its rim comes out round), Convert to Shape (each stroke becomes lines,
+arcs or circles: a stroke with corners becomes lines joined end to end) and Convert to Entities (each
+stroke becomes a spline through it).
+"""
 
 _FW_SEEN = set()
 
@@ -36,7 +36,7 @@ MODES = ("Draw", "Eraser", "Select", "Power Modify", "Ruler", "Protractor")
 PICK_PX = 10            # how near the pointer counts, in screen pixels
 GUIDE_PX = 14           # how near a guide ink has to stay to follow it
 
-
+# Tools > Sketch Settings > Pen Settings (SolidWorks): Pen Properties, Touch, Auto Convert to Shape,
 # Auto Convert to Entities
 SETTINGS = {"FreeWorks_PenTouch": ("Touch", "PenTouch", True,
                                    "Draws ink with a finger on a touch screen too (off: pen and mouse only)."),
@@ -49,7 +49,7 @@ SETTINGS = {"FreeWorks_PenTouch": ("Touch", "PenTouch", True,
             "FreeWorks_PenAutoSketchEntities": ("Auto Sketch Entities", "PenAutoSketchEntities", False,
                                                 "Each stroke becomes the sketch entity it looks like (line, arc, "
                                                 "circle), else a spline, as it is drawn.")}
-AUTO = ("PenAutoShape", "PenAutoEntities", "PenAutoSketchEntities")
+AUTO = ("PenAutoShape", "PenAutoEntities", "PenAutoSketchEntities")     # one at a time, as SolidWorks
 
 
 def params():
@@ -277,10 +277,10 @@ def _nearest_line(sketch, p, tol):
 
 
 def corner_gesture(sketch, stroke, tol):
-    ""
-
-
-
+    """A stroke drawn across a corner from one line to the other, crossing neither: (kind, corner,
+    detail) with kind "chamfer" (a straight stroke; detail the two distances along the lines from the
+    corner, the first along the line the stroke starts on, and that line) or "fillet" (a curved one;
+    detail the radius), else None (SolidWorks 2020 Power Modify: an arc or a line on a corner)."""
     from . import sketchink
     if len(stroke) < 3:
         return None
@@ -576,9 +576,9 @@ def _page_class():
             self.redraw()
 
         def power_modify(self, stroke):
-            ""
-
-
+            """SolidWorks' Power Modify gestures (2020): scratch back and forth to delete; a stroke across
+            entities trims them there; two strokes crossing as an X on an entity split it; two strokes side
+            by side across an entity offset it; an arc on a corner fillets it, a line on a corner chamfers it."""
             if len(stroke) < 2:
                 return []
             xs, ys = [p[0] for p in stroke], [p[1] for p in stroke]
@@ -684,7 +684,7 @@ def _page_class():
             return [g]
 
         def _pm_offer(self, found):
-            ""
+            """SolidWorks offers the conversion at the pointer: Convert to Sketch Fillet / Chamfer."""
             kind, corner, detail = found
             menu = QtWidgets.QMenu(self.widget() if hasattr(self, "widget") and callable(self.widget) else None)
             menu.setObjectName("SWPowerModifyOffer")
@@ -879,7 +879,7 @@ class _Command:
 
     def IsActive(self):
         if self._sketch3d() is not None:
-
+            # SolidWorks in a 3D sketch: Pen Sketch, Draw, Eraser, Select, Ruler and the converts live, Protractor
             # greyed; the converts need ink
             if self.name == "FreeWorks_PenProtractor":
                 return False
@@ -937,7 +937,7 @@ class _Setting:
         return res
 
     def IsActive(self):
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
     def Activated(self, checked=None):
         on = (not setting(self.key)) if checked is None else bool(checked)
@@ -945,13 +945,15 @@ class _Setting:
         if on and self.key in AUTO:
             for other in AUTO:
                 if other != self.key:
-                    params().SetBool(other, False)
+                    params().SetBool(other, False)      # one at a time, as SolidWorks
         _sync_ticks()
 
 
 def _sync_ticks():
     try:
-        for a in Gui.getMainWindow().findChildren(QtWidgets.QAction):
+        from PySide import QtGui
+        action_type = getattr(QtGui, "QAction", None) or QtWidgets.QAction     # PySide6: QAction is in QtGui
+        for a in Gui.getMainWindow().findChildren(action_type):
             name = a.objectName() or ""
             for cmd, (_t, key, _d, _tip) in SETTINGS.items():
                 if name == cmd and a.isCheckable():
@@ -969,7 +971,7 @@ class _Properties:
         return {"MenuText": "Pen Properties", "ToolTip": "The color and width of the ink.", "CmdType": "ForEdit"}
 
     def IsActive(self):
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
     def Activated(self):
         from PySide import QtGui

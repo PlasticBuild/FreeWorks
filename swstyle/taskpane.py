@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Task Pane: a click on a tab at the right edge of the graphics area slides the pane open
+over the view with that tab's page; the pin at the top keeps it open, otherwise a click in the view
+slides it shut again, and a second click on the same tab closes it.
 
-
-
-
-
-
-
-
-
-
+Pages (one per tab, chrome.TaskPaneTabs.ITEMS order):
+- FreeCAD Resources (the Home tab): SolidWorks 2024's Resources page (Welcome, Tools, Online Resources);
+- Design Library (designlib.py), Appearances, Scenes, and Decals (appearpane.py): their own pages;
+- View Palette (viewpalette.py), Custom Properties (customprops.py): their own pages;
+- File Explorer: Open in FreeCAD (the open documents), Recent Documents, Desktop, Documents and the
+  drives, folders opening as they are expanded; a double-click opens a file;
+- Import Model (importpane.py): neutral files imported in the background, a notice for each."""
 
 _FW_SEEN = set()
 
@@ -33,7 +33,7 @@ from . import icons
 from .widgets import alive, scaled
 
 Qt = QtCore.Qt
-WIDTH = 300
+WIDTH = 300            # SolidWorks pixels
 ROLE = Qt.UserRole + 1
 OPENABLE = (".fcstd", ".step", ".stp", ".iges", ".igs", ".stl", ".obj", ".brep", ".brp", ".dxf", ".svg",
             ".sldprt", ".sldasm", ".fcmacro", ".py", ".3mf", ".ply", ".off", ".dae", ".ifc")
@@ -146,7 +146,7 @@ def _command_live(name):
         return False
 
 
-
+# SolidWorks 2024's Resources page (Ati's PC, solidworks-study shots/01): a link to the Welcome dialog, then
 # collapsible groups of links. Only what FreeCAD can back is listed: Performance Benchmark Test, Compare My Score,
 # My Products, Partner Solutions and Subscription Services have nothing behind them and are left out.
 RESOURCES = (
@@ -159,7 +159,7 @@ RESOURCES = (
 
 
 def _link(text, family, command):
-    b = QtWidgets.QPushButton(text)
+    b = QtWidgets.QPushButton(text)          # left-aligned like SolidWorks' links (a tool button centres its text)
     b.setFlat(True)
     b.setCursor(Qt.PointingHandCursor)
     b.clicked.connect(lambda checked=False: _run_first((command,)))
@@ -182,8 +182,8 @@ def _link(text, family, command):
 
 
 def _section(title, rows):
-    ""
-
+    """A group as SolidWorks draws it: a bold title with a rule under it and a chevron at the right that folds the
+    links away (kept per group)."""
     box = QtWidgets.QWidget()
     box.setObjectName("SWTaskPaneSection_" + title.replace(" ", ""))
     v = QtWidgets.QVBoxLayout(box)
@@ -229,7 +229,7 @@ def _section(title, rows):
 
 
 def home_page(pane):
-    ""
+    """The first tab: FreeCAD Resources, laid out as SolidWorks 2024's Resources page."""
     w = QtWidgets.QWidget()
     w.setObjectName("SWTaskPaneHome")
     lay = QtWidgets.QVBoxLayout(w)
@@ -251,7 +251,7 @@ def home_page(pane):
 
 
 TUTORIALS_URL = "https://wiki.freecad.org/Tutorials"
-
+# FreeWorks' own tips (our words): one shows at a time, Next Tip steps on, the last one is remembered
 TIPS = (
     "Hold Shift while sketching a line to snap its length to the grid step; hold Ctrl to place it with no snaps "
     "and no automatic relations.",
@@ -291,7 +291,7 @@ def tip_box():
     nxt.setFlat(True)
     nxt.clicked.connect(lambda checked=False: text.setText(TIPS[_tip_index(1)]))
     v.addWidget(nxt, 0, Qt.AlignRight)
-    text.setText(TIPS[_tip_index(1)])
+    text.setText(TIPS[_tip_index(1)])          # a new tip each time FreeWorks starts the page
     box.next_tip = nxt.click
     return box
 
@@ -309,7 +309,7 @@ def _run_first(names):
 
 # --------------------------------------------------------------------------- File Explorer
 class Explorer(QtWidgets.QTreeWidget):
-    ""
+    """SolidWorks' File Explorer tree."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -318,7 +318,7 @@ class Explorer(QtWidgets.QTreeWidget):
         self.itemExpanded.connect(self._expand)
         self.itemDoubleClicked.connect(self._open)
         self.provider = QtWidgets.QFileIconProvider()
-        self.setDragEnabled(True)
+        self.setDragEnabled(True)       # SolidWorks: drag a file into the graphics area (Design Library's drop)
         self.setDragDropMode(QtWidgets.QAbstractItemView.DragOnly)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(
@@ -326,9 +326,9 @@ class Explorer(QtWidgets.QTreeWidget):
         self.refresh()
 
     def menu_for(self, item):
-        ""
-
-
+        """SolidWorks' File Explorer right-click: an open document Show / Save / Close; a file Open / Insert /
+        Open Containing Folder / Copy Path; a folder Refresh / Open in Explorer / Add File Location to the
+        Design Library."""
         menu = QtWidgets.QMenu(self)
         menu.setObjectName("SWTaskPaneExplorerMenu")
         if item is None:
@@ -438,8 +438,8 @@ class Explorer(QtWidgets.QTreeWidget):
         self._apply_options()
 
     def _apply_options(self):
-        ""
-
+        """SolidWorks' File Explorer page: which top rows show (My Documents, My Computer, My Network
+        Places, Recent Documents, Samples); Hidden referenced documents is read when a folder opens."""
         home = os.path.expanduser("~")
         wanted = {
             "Recent Documents": explorer_option("Recent Documents", False),
@@ -573,8 +573,8 @@ FORUM_FEED = "https://forum.freecad.org/app.php/feed?mode=topics"
 
 
 def forum_page(pane):
-    ""
-
+    """SolidWorks' Forum tab: the latest topics, a double-click opens one in the browser, Refresh,
+    and Open the forum. Read from the forum's feed; offline it says so."""
     from PySide import QtNetwork
     w = QtWidgets.QWidget()
     w.setObjectName("SWTaskPaneForum")
@@ -665,7 +665,7 @@ def forum_page(pane):
     return w
 
 
-register_page(6, _own("importpane", 6))
+register_page(6, _own("importpane", 6))     # SolidWorks 2024 has no Forum tab (Ati's PC): Help > User Forum
 
 
 # --------------------------------------------------------------------------- the pane
@@ -689,7 +689,7 @@ class Pane(QtWidgets.QFrame):
         self.back = self._tool("Back", "ARROW_BACK", self.go_back)
         self.forward = self._tool("Forward", "ARROW_FORWARD", self.go_forward)
         self.home = self._tool("Home", "TASKPANE_HOME_TAB", lambda: self.show_tab(0))
-
+        # SolidWorks 2024's title row: a double chevron that folds the pane away at the left, the
         # page's name in bold in the middle, Options (gear) and Keep Visible (pin) at the right; the
         # tabs at the edge are the way between pages (back, forward and home kept for the code, unshown)
         for w in (self.back, self.forward, self.home):
@@ -721,7 +721,7 @@ class Pane(QtWidgets.QFrame):
         self.dock_button.setToolTip("Dock Task Pane")
         self.dock_button.clicked.connect(lambda checked=False: self.dock())
         self.dock_button.setObjectName("SWTaskPaneDock")
-        self.dock_button.hide()
+        self.dock_button.hide()             # only on the floating pane, as SolidWorks
         row.addWidget(self.dock_button)
         row.addWidget(self.gear)
         row.addWidget(self.pin)
@@ -730,7 +730,7 @@ class Pane(QtWidgets.QFrame):
         lay.addWidget(self.stack, 1)
         self.hide()
         self._filtered = None
-
+        # SolidWorks: the pin is kept; the title drags the pane off as a floating window and a
         # double-click on it docks it again; the left edge sets the docked width (kept)
         self.floating = False
         self._press = None
@@ -761,7 +761,7 @@ class Pane(QtWidgets.QFrame):
         return b
 
     def _options(self):
-        ""
+        """The gear: the Options dialog (System Options), as SolidWorks' Task Pane gear."""
         try:
             from . import shell
             shell.shell().binding("Options").run()
@@ -778,7 +778,7 @@ class Pane(QtWidgets.QFrame):
 
     # -- floating and docking ---------------------------------------------------------------
     def float_pane(self, at=None):
-        ""
+        """The pane as its own small window (SolidWorks: drag its title off the edge)."""
         if self.floating:
             return
         geo = self.geometry()
@@ -812,7 +812,7 @@ class Pane(QtWidgets.QFrame):
         self._watch(True)
         self.reserve()
 
-
+    # -- pinned: the graphics area gives the pane its width (SolidWorks) ---------------------
     def reserve(self):
         """Pinned and docked and open: the 3D view (or sheet) shrinks so the pane sits beside it;
         otherwise the pane slides over the view and the view keeps its full width."""
@@ -1022,7 +1022,7 @@ class Pane(QtWidgets.QFrame):
 
 
 def open_tab(index):
-    ""
+    """Opens the Task Pane on a tab from code (e.g. SolidWorks' View Palette command). None when no shell."""
     try:
         from . import shell as sh
         s = sh.shell()
@@ -1037,10 +1037,10 @@ def open_tab(index):
 
 
 def shut_on_drag_out(widget):
-    ""
-
-
-
+    """SolidWorks: an item dragged out of an unpinned Task Pane slides the pane shut once the pointer
+    leaves it, so the model behind it can take the drop (the pane stayed over a third of the view, and
+    over the OK/Cancel corner of the Appearances PropertyManager an Alt+drag opens). Call before the
+    drag starts; returns a function to call when it ends."""
     pane = widget
     while pane is not None and not isinstance(pane, Pane):
         pane = pane.parentWidget()
@@ -1078,3 +1078,11 @@ def pane_of(tabs):
             p._watch(True)
         p.reserve()                 # the old view gets its width back, the new one makes room
     return p
+
+
+try:        # File Explorer: live Open in FreeCAD, referenced documents, previews (off by default: taskexplorer)
+    import sys as _fw_sys
+    from . import taskexplorer as _fw_texp
+    _fw_texp.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("taskpane.py:taskexplorer install", _fw_err)

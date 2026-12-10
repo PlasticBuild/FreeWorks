@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Expressions on sketch dimensions follow their dimension when other constraints are deleted.
 
+Stock FreeCAD 1.1 keeps a sketch's ExpressionEngine keyed by constraint index (".Constraints[7]")
+and does not move or drop those keys when constraints are deleted: the expression then sits on the
+wrong dimension, or past the end of the list, and the sketch goes Invalid. Nothing new in it draws
+or can be picked until the sketch is fixed. A Circular Sketch Pattern's spacing angles, Offset
+Entities' tied offsets and equations all put expressions on sketch dimensions, so deleting a
+pattern (or any dimension before one of those) broke the sketch. SolidWorks just deletes.
 
-
-
-
-
-
-
-
-
-
+This App observer remembers the dimensions before a delete and, right after it, moves each
+expression to where its dimension went; an expression whose dimension was deleted, or that names
+a dimension that is gone, is dropped (its dimension keeps its value). One undo step."""
 
 _FW_SEEN = set()
 
@@ -172,8 +172,8 @@ class Keeper:
                 _fw_log("fwsketch/exprkeep.py:later", _fw_err)
 
     def drop_followers(self, obj):
-        ""
-
+        """fix304: a hidden follower (<name>_t<k>, bound by name to <name>: Sketch Chamfer's equal distance)
+        goes with the dimension it followed; SolidWorks shows that one dimension only."""
         try:
             gone = _followers(obj, dangling=True)
         except Exception:

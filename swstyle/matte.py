@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Parts saved with FreeCAD's shiny default look are shown matte too.
 
+style.SETTINGS makes new parts matte (DefaultSpecularColor, DefaultShapeShininess), but a file keeps
+the look its parts were made with, and FreeCAD's default (specular 0.53 at 90 % shininess) turns a
+face seen square on white. When a file opens, every appearance still at that default gets the matte
+shine; a colour or material the user picked is left alone. Opening counts as no edit (cleanopen.py
+marks the file clean again). Mod/<look> MatteFaces false turns this off.
 
-
-
-
-
-
-
-
-
-
-
+Round faces are drawn smooth too, as SolidWorks draws them: FreeCAD's angular deviation of 28.5°
+makes a 10 mm hole a 13-sided polygon, and the orange hover outline (facehover.py), which follows
+the true circle, then cuts in and out of it (Ati, 2026-10-28). The default becomes 8° once (a value
+picked on the Options page stays), and parts still at FreeCAD's 28.5° are redrawn at it on open.
+Mod/<look> SmoothCurves false turns this off."""
 
 _FW_SEEN = set()
 

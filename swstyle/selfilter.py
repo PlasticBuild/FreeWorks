@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Selection Filter toolbar (F5): pick only some kinds of item in the graphics area.
 
+The toolbar docks at the bottom under the model tabs, as in SolidWorks 2024, with SolidWorks'
+buttons in SolidWorks' order: Toggle Selection Filters (F6), Clear All Filters, Select All
+Filters, Select, Invert Selection, then one button per kind (Vertices V, Edges E, Faces X,
+Surface Bodies, Solid Bodies, Axes, Planes, Sketch Points, Sketches, Sketch Segments, Midpoints,
+Center Marks, Centerlines, Dimensions/Hole Callouts, the annotation kinds, Cosmetic Threads,
+Blocks, Dowel Pin Symbols, Connection Points, Routing Points and the three mesh kinds).
+With any filter on, the graphics area only highlights and picks those kinds; picks from the
+FeatureManager tree, the PropertyManager boxes and scripts are not filtered (SolidWorks does the
+same). With only Solid Bodies, Surface Bodies or Sketches on, a click anywhere on one picks it
+whole.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD side: one Python selection gate (Gui.Selection.addSelectionGate). FreeCAD keeps one gate
+at a time, and a few FreeCAD tools put their own in while they run (the Sketcher's dimension
+tools), so the gate goes back in only when no tool or task panel is busy: when the filters
+change, when a task panel closes, or when a hover shows it has gone. The kinds of annotation
+SolidWorks puts on parts (notes, GD&T, weld symbols...) and mesh edges and vertices have nothing
+to pick in a FreeCAD part yet; their buttons filter all the same.
+"""
 
 _FW_SEEN = set()
 
@@ -42,7 +42,7 @@ from . import checkstate, paths
 
 Qt = QtCore.Qt
 
-
+# key, SolidWorks name, kinds of item it lets through, keyboard key in SolidWorks
 FILTERS = (
     ("Vertices", "Filter Vertices", ("vertex",), "V"),
     ("Edges", "Filter Edges", ("edge",), "E"),
@@ -103,7 +103,7 @@ TIPS = {
 # a click anywhere on one of these picks it whole when the finer filters are off
 WHOLE = {"solid_body": ("face", "edge", "vertex"), "surface_body": ("face", "edge", "vertex"),
          "sketch": ("sketch_segment", "centerline", "sketch_point"),
-
+         # SolidWorks 2026: Feature Filter and Component Filter pick the feature or top-level component
          "feature": ("face", "edge", "vertex"), "component": ("face", "edge", "vertex")}
 DIMENSIONAL = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle")
 
@@ -254,7 +254,7 @@ class _State(QtCore.QObject):
     def __init__(self):
         super().__init__()
         p = _params()
-
+        # SolidWorks starts every session with no filter pressed; the saved set is only kept
         # across a restart when KeepSelectionFilters is on (a stale filter blocked picks: E15-08)
         saved = p.GetString("SelectionFilters", "") if p.GetBool("KeepSelectionFilters", False) else ""
         self.on = {k for k in saved.split(",") if k in BY_KEY}
@@ -422,7 +422,7 @@ _CURSOR = []
 
 
 def filter_cursor():
-    ""
+    """SolidWorks' pointer while a selection filter is on: the arrow with a funnel beside it."""
     if not _CURSOR:
         from . import hidpi as _hidpi   # hidpi-1119: drawn at the screen's scale
         pm = _hidpi.canvas(32, 32)
@@ -516,7 +516,7 @@ class _Manager:
             widget.setCursor(Qt.ArrowCursor)
 
     def refused(self):
-        ""
+        """A pick the filters stopped: say why on the status bar, as SolidWorks' pointer does."""
         now = time.monotonic()
         if now - getattr(self, "_told", 0.0) < 2.0:
             return
@@ -894,7 +894,7 @@ def toolbar(create=True):
     if not create or mw is None:
         return None
     TOOLBAR = FilterToolbar(mw)
-
+    # SolidWorks: its own row at the bottom, under the model tabs and over the status bar. Qt
     # stacks a bottom area's rows from the window edge up, so it goes in before the tabs' row.
     tabs = mw.findChild(QtWidgets.QToolBar, "SWBottomToolBar")
     if tabs is not None and mw.toolBarArea(tabs) == Qt.BottomToolBarArea:
@@ -926,7 +926,7 @@ class _Cmd:
         self.label, self.tip, self.fn, self.checked = label, tip, fn, checked
 
     def GetResources(self):
-
+        # works in a sketch too (F5, F6 and the filters, as SolidWorks): FreeCAD greys a command while a
         # sketch or feature is edited unless it says ForEdit
         return {"MenuText": self.label, "ToolTip": self.tip, "CmdType": "ForEdit"}
 
@@ -973,7 +973,7 @@ def install():
         COMMANDS.append(name)
     MANAGER = _Manager()
     if not _params().GetBool("SelectionFilterToolbarReset1", False):
-
+        # checks on the PC left the bar switched on: start hidden once, as SolidWorks does (F5)
         _params().SetBool("SelectionFilterToolbar", False)
         _params().SetBool("SelectionFilterToolbarReset1", True)
     if _params().GetBool("SelectionFilterToolbar", False):

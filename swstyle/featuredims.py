@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Show Feature Dimensions (Annotations folder, or Document Properties > Detailing >
+Display filter > Feature dimensions): every feature's dimensions shown in the 3D view at once.
 
-
-
-
-
-
-
+Shown here: each sketch dimension of the sketches the part's features are built on (lengths,
+radii, diameters and angles, at the geometry they measure) and the depth of each Pad and Pocket
+(at the middle of the profile, out along the depth), in SolidWorks' dimension blue. They follow
+every rebuild while the setting is on.
+"""
 
 _FW_SEEN = set()
 
@@ -57,7 +57,7 @@ def _geo_point(sk, geo, pos):
 
 
 def _short(text):
-    ""
+    """SolidWorks shows a dimension without its length unit and trailing zeros: 10.00 mm -> 10."""
     t = text.strip()
     if t.endswith(" mm"):
         t = t[:-3]
@@ -119,8 +119,8 @@ def labels(doc):
 
 
 def flat_to_screen():
-    ""
-
+    """System Options > Display > Display dimensions flat to screen (SolidWorks: off, the text lies
+    in the dimension's plane)."""
     try:
         from . import optionspages
         return bool(optionspages.stored("Fixed", "Display dimensions flat to screen", False))
@@ -228,7 +228,7 @@ def refresh(doc=None):
         pick.style = coin.SoPickStyle.UNPICKABLE
         sep.addChild(pick)
         try:
-            depth = coin.SoDepthBuffer()
+            depth = coin.SoDepthBuffer()      # drawn over the part, as SolidWorks shows dimensions
             depth.test = False
             sep.addChild(depth)
         except Exception as _fw_err:

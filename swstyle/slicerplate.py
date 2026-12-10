@@ -26,7 +26,7 @@ import FreeCADGui as Gui
 BED_COLOUR = (0.24, 0.25, 0.27)      # the slicers' dark textured plate
 GRID_COLOUR = (0.45, 0.46, 0.50)
 PART_COLOUR = (0.30, 0.60, 0.90)       # an object on the plate
-SELECTED_COLOUR = (0.98, 0.62, 0.20)
+SELECTED_COLOUR = (0.98, 0.62, 0.20)   # a selected object (SolidWorks / slicer highlight orange)
 OVERHANG = math.cos(math.radians(45.0))  # faces steeper down than 45 degrees need support
 
 
@@ -737,7 +737,7 @@ class Plate:
         self.gizmo.clear()
         if self.root is not None and self.view is not None:
             try:
-                self.view.getSceneGraph().removeChild(self.root)
+                from . import scenedetach; scenedetach.detach_later(self.view.getSceneGraph(), self.root)
             except Exception as _fw_err:
                 _fw_log("slicerplate.py:651", _fw_err)
         self.root = None

@@ -1,35 +1,35 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menus in a 2D sketch and in a feature PropertyManager.
 
+Which menu shows depends on what runs and what is under the pointer, exactly as SolidWorks 2024
+shows them (live screen read 2026-11-02, /mnt/project-files/rcmenus/swread/sw-read-2d.md; item
+names from SolidWorks' own strings, sldresu.dll ids in the comments; submenu orders from its Tools
+menu). [..] = only in the long form, after the chevron »:
 
+- no tool, empty space: Selection Tools > / Zoom/Pan/Rotate > / Display Grid / Recent Commands > /
+  Sketch Entities > / More Dimensions > / "Relations": Display/Delete Relations..., Fully Define
+  Sketch..., Sketch Tools > / ». Long form: [Contour Select Tool] first, [Set Current View As... >]
+  after Zoom/Pan/Rotate, [Relations/Snaps Options...] before Sketch Tools, [Customize Menu] last.
+- on a line: Select Chain / Select Midpoint / the same top / Relations / "Selected Entity (Line3)":
+  Delete, Detach Segment On Drag, Sketch Tools >.
+- on a point: no Delete and no Select Chain; Sketch Tools > moves under "Selected Entity (Point5)"
+  in the long form.
+- on a dimension: ... Relations ..., Sketch Tools >, Delete / "Dimension (D1@Sketch1(6.48))": Link
+  Values, Reverse Direction, Driven, Mark For Drawing, Display Options >, Annotations > / "Selected
+  Entity (D1@Sketch1(6.48))": Hide, Select Annotation View (Unassigned Items.
+- on a relation glyph: ... Toggle Suppression, Delete, Sketch Tools > (no Contour Select Tool).
+- a tool running: Select / [End chain  (double-click) / Switch to arc ( A )] / Sketch Entities > /
+  Recent Commands > / More Dimensions > / "Selected Entity" (a point placed or something picked):
+  Delete, [Properties...], [Relations/Snaps Options...], Quick Snaps > / ». The Line tool shows
+  the length being drawn under the icon row. Trim and Smart Dimension show their whole menu at
+  once, ending in Customize Menu.
+- a feature PropertyManager: featuremenu.py.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Every sketch menu has SolidWorks' two-line icon row on top (rcextras.py). Customize Menu unticks
+items per menu (Mod/FreeWorks FMMenuHidden.RC.<menu>, fmmenu's dialog). Every item runs
+something; what FreeCAD has nothing for is built in rcextras.py. Mod/FreeWorks SketchToolMenu
+false gives FreeCAD's own right-click back.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -57,10 +57,10 @@ from .widgets import alive
 Qt = QtCore.Qt
 PARAM = "SketchToolMenu"
 
-
+# SolidWorks' strings (sldresu.dll id)
 T_SELECT = "Select"
-T_END_CHAIN = "End chain  (double-click)"
-T_TO_ARC = "Switch to arc ( A )"
+T_END_CHAIN = "End chain  (double-click)"        # 37581 (two spaces, as SolidWorks has it)
+T_TO_ARC = "Switch to arc ( A )"                 # 37582 + the key, spaced as SolidWorks 2024 shows it
 T_TO_LINE = "Switch to Line ( A )"               # 37583
 T_SELECTED = "Selected Entity"                   # 13286
 T_SELECTED_N = "Selected Entities"               # 13287
@@ -94,10 +94,10 @@ T_SELECTION_TOOLS = "Selection Tools"            # recordings
 T_DELETE = "Delete"                              # 37735
 T_HIDE = "Hide"
 T_OK, T_CANCEL = "OK", "Cancel"                  # 13300, 13301
-CHEVRON = "⌄"
+CHEVRON = "⌄"      # rclook-1127: was "»"; SolidWorks and our tree menus show a centred down chevron
 
 SEP = None
-
+# Tools > Sketch Entities, in SolidWorks' order (key, SolidWorks' text)
 SKETCH_ENTITIES = (
     ("Line", "Line"), ("CornerRectangle", "Corner Rectangle"), ("CenterRectangle", "Center Rectangle"),
     ("ThreePointCornerRectangle", "3 Point Corner Rectangle"), ("ThreePointCenterRectangle", "3 Point Center Rectangle"),
@@ -143,7 +143,7 @@ ZOOM_PAN_ROTATE = (("ZoomFit", "Zoom to Fit"), ("ZoomArea", "Zoom to Area"), ("Z
 DIMENSION_TYPES = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle", "Weight")
 
 LAST = []           # [the menu shown last, its name, its spec], for checks
-LONG = set()
+LONG = set()        # documents whose menus open long: SolidWorks keeps the long form after one
                     # chevron until a new document (screen read 2)
 
 
@@ -265,7 +265,7 @@ class Item:
 
 def action(key, text, run, **kw):
     if key == "SelectOther" and not kw.get("tip"):
-        kw["tip"] = T_SELECT_OTHER_TIP
+        kw["tip"] = T_SELECT_OTHER_TIP          # as SolidWorks' tip: what it does under the name
     return Item("action", key, text, run, **kw)
 
 
@@ -293,7 +293,7 @@ def dynamic(key, text, fill, more=False):
 
 
 def entry(key, text=None, more=False):
-    ""
+    """A FreeWorks catalog command (an action that runs it), or None when FreeCAD has nothing for it."""
     sh = shell()
     if sh is None:
         return None
@@ -369,7 +369,7 @@ class _More(QtWidgets.QWidgetAction):
 
 
 class MenuHeader(QtWidgets.QLabel):
-    ""
+    """A grey section title inside the menu ("Selected Entity", "Relations"), as SolidWorks draws one."""
 
     def __init__(self, text, parent=None):
         super().__init__(text, parent)
@@ -382,7 +382,7 @@ class MenuHeader(QtWidgets.QLabel):
         colour = "palette(text)"
         try:
             from . import style
-            colour = style.tokens()["text"]
+            colour = style.tokens()["text"]     # rclook-1127: SolidWorks draws the header bold in the item colour
         except Exception as _fw_err:
             _fw_log("rcmenus.py:header-colour", _fw_err)
         self.setStyleSheet("color: %s;" % colour)
@@ -393,10 +393,10 @@ class Builder:
 
     def __init__(self, name, items, long_form=False, row=None, readout=None, chevron=False, line_before_customize=False):
         self.name, self.items, self.row = name, items, row
-        self.line_before_customize = line_before_customize
+        self.line_before_customize = line_before_customize   # SolidWorks' tree menus: a line above Customize Menu
         self.long_form = long_form or sticky_long()
-        self.chevron = chevron
-        self.readout = readout
+        self.chevron = chevron    # SolidWorks shows » even when only Customize Menu is behind it
+        self.readout = readout    # SolidWorks' length readout under the icon row (a line being drawn)
         self.keep = []
         self.hidden = hidden(name)
 
@@ -419,14 +419,14 @@ class Builder:
             self.keep.append(label)
         has_more = self._fill(menu, self.items, top=True) or self.chevron
         if has_more and not self.long_form:
-            more = _More(menu)
+            more = _More(menu)          # rclook-1127: SolidWorks' centred down chevron, as the tree menus
             more.setObjectName("SWToolMenu_More")
             more.setToolTip("Show all items")
             more.triggered.connect(lambda: later(self._expand))
             menu.addAction(more)
             self.keep.append(more)
         else:
-
+            # SolidWorks: Customize Menu sits behind the chevron, or last when there is none
             acts = menu.actions()
             if self.line_before_customize and acts and not acts[-1].isSeparator():
                 menu.addSeparator()
@@ -498,12 +498,12 @@ class Builder:
             else:
                 try:
                     from . import rcextras
-                    pic = rcextras.item_icon(it.text) or it.icon
+                    pic = rcextras.item_icon(it.text) or it.icon      # SolidWorks' picture beside the item
                 except Exception:
                     pic = it.icon
                 from . import menunoicon
                 if menunoicon.none_for(getattr(it, "command", None)):
-                    pic = None
+                    pic = None          # SolidWorks shows no picture for this row
                 a = menu.addAction(pic or QtGui.QIcon(), it.text)
                 a.setObjectName("SWToolMenu_" + it.key)
                 if it.tip:
@@ -683,7 +683,7 @@ def _sketch_pick_box(sketch):
                     gi, pi = sketch.getGeoVertexIndex(int(leaf[6:]) - 1)
                     pts = [sketch.getPoint(gi, pi)]
                 elif leaf.startswith("Constraint"):
-
+                    # a picked dimension or relation: SolidWorks zooms to what it holds (FreeCAD's
                     # constraint rows have no box, so Zoom to Selection did nothing on them)
                     c = sketch.Constraints[int(leaf[10:]) - 1]
                     for gi, pi in ((c.First, c.FirstPos), (c.Second, c.SecondPos), (c.Third, c.ThirdPos)):
@@ -702,7 +702,7 @@ def _sketch_pick_box(sketch):
 
 
 def _mate_box(obj):
-    ""
+    """A mate picked in the tree: the box round the components it holds (SolidWorks zooms to them)."""
     try:
         from . import asmcore as ac, asmisolate
         asm = ac.assembly_of(obj.Document)
@@ -721,8 +721,8 @@ def _mate_box(obj):
 
 
 def _model_pick_box():
-    ""
-
+    """The box round the picked faces, edges and vertices (SolidWorks zooms to the element; FreeCAD's
+    Fit Selection to the whole object). None when only whole objects are picked."""
     box = App.BoundBox()
     elements = False
     for e in Gui.Selection.getSelectionEx("", 0):
@@ -759,7 +759,7 @@ class ZoomToSelectionCommand:
 
 
 def _eased_zoom(box):
-    ""
+    """SolidWorks eases Zoom to Selection as its other view moves (camanim.py). False: not eased."""
     try:
         from . import camanim
         if box is None:
@@ -779,8 +779,8 @@ def _eased_zoom(box):
 
 
 def zoom_to_selection():
-    ""
-
+    """SolidWorks' Zoom to Selection: in a sketch it fits the picked sketch entities (FreeCAD's Fit
+    Selection ignores sketch geometry while the sketch is open), elsewhere FreeCAD's Fit Selection."""
     sketch = editing_sketch()
     box = _sketch_pick_box(sketch) if sketch is not None else _model_pick_box()
     if _eased_zoom(box):
@@ -826,13 +826,13 @@ def recent_menu(more=False):
         except Exception:
             continue
         items.append(action("Recent_" + name, info[0], lambda n=name: run_command(n), icon=info[1]))
-
+    # SolidWorks shows it greyed while nothing ran yet; greyed counts as dead here (alpha AE5): it shows once a
     # command has run (an empty submenu is left out by _clean)
     return submenu("RecentCommands", T_RECENT, items, more)
 
 
 def box_lasso_select(select_run):
-    ""
+    """Box Selection / Lasso Selection / Select, as the top of SolidWorks' selection-tool menus."""
     out = []
     try:
         from . import boxselect
@@ -930,10 +930,10 @@ def under_pointer(sketch, at=None):
 
 
 def pick_under(item, sketch=None):
-    ""
-
-
-
+    """SolidWorks picks what a right-click is on; a pick that is already in the selection keeps it.
+    In a sketch the selection holds the element by its full path (Body, "Sketch.;g2;SKT.Edge2") while the pointer
+    gives it by the sketch (Sketch, "Edge2"): the same sketch element counts as already picked (real-click pass
+    11-21: two lines picked, a right-click on one dropped the other and the pair relations)."""
     if item is None:
         return
     doc, name, sub = item[:3]
@@ -960,7 +960,7 @@ def picked_elements(sketch):
 
 
 def element_name(sketch, element):
-    ""
+    """SolidWorks' name of a sketch element: Line5, Arc2, Point3, D1@Sketch1."""
     try:
         from . import relationspm
         if element.startswith("Edge"):
@@ -1063,7 +1063,7 @@ def _end_points(geo):
 
 
 def chain_of(sketch, index):
-    ""
+    """The edges joined end to end with edge index (SolidWorks' Select Chain)."""
     geos = sketch.Geometry
     tol = 1e-6
     ends = [_end_points(g) for g in geos]
@@ -1099,7 +1099,7 @@ def select_chain(item, sketch, index):
 
 # --------------------------------------------------------------------------- Select Midpoint
 def _has_midpoint(sketch, index):
-    try:
+    try:      # arcmid-1127: an arc has one too (SolidWorks read 11-19)
         return type(sketch.Geometry[index]).__name__ in ("LineSegment", "ArcOfCircle")
     except Exception:
         return False
@@ -1111,9 +1111,9 @@ def _midpoint(geo):
 
 
 def select_midpoint(item, sketch, index):
-    ""
-
-
+    """SolidWorks' Select Midpoint: the middle of the line picked, for a relation or a
+    dimension. FreeCAD has no point there, so a construction point held at the middle (Symmetric
+    about the ends) is made once and picked; a point already held there is picked again."""
     import Part
     import Sketcher
     geo = sketch.Geometry[index]
@@ -1155,10 +1155,10 @@ def select_midpoint(item, sketch, index):
 
 
 # --------------------------------------------------------------------------- Select Midpoint on the fly (arcmid-1127)
-
+# SolidWorks picks a line's or an arc's middle without adding a point to the sketch. FreeCAD can only pick a vertex, so
 # Select Midpoint adds a construction helper held at the middle and picks it. The helper is taken out again as soon as it
 # is no longer picked and nothing but its own holding constraints uses it, so nothing is saved unless a relation or a
-
+# dimension was made to the midpoint (then it stays, as SolidWorks keeps that relation).
 _MID_TEMP = []      # [{"sketch", "geos", "own", "vertex"}]
 _MID_TIMER = []
 
@@ -1282,7 +1282,7 @@ def _select_arc_midpoint(item, sketch, index):
         _mid_register(sketch, made, vertex)
 
 
-
+# pkg228: SolidWorks' Select Midpoint on a model edge picks the edge's midpoint as a point (for mates, Measure,
 # Up To Vertex). FreeCAD has no such element, so the edge is picked at its middle and remembered here:
 # midpoint_pick(doc, obj, sub) gives the point while that edge stays picked from Select Midpoint.
 MIDPOINTS = {}
@@ -1334,9 +1334,9 @@ _MID_WATCH = []
 
 
 def select_edge_midpoint(item):
-    ""
-
-
+    """Select Midpoint on a model edge (part, assembly component, feature PropertyManager): SolidWorks picks
+    the midpoint. The edge is picked at its middle and midpoint_pick reports the point to the Mate
+    PropertyManager, Measure and Up To Vertex."""
     doc, name, sub = item[:3]
     p = _edge_midpoint(doc, name, sub)
     if p is None:
@@ -1386,8 +1386,8 @@ def _vertex_of(sketch, geo, pos):
 
 # --------------------------------------------------------------------------- Contour Select Tool
 class ContourSelect(QtCore.QObject):
-    ""
-
+    """SolidWorks' Contour Select Tool: the next click inside a closed region of the sketch picks
+    the edges around it (the smallest closed contour holding the point); Esc or a right-click ends."""
 
     def __init__(self, sketch, widget):
         super().__init__(widget)
@@ -1498,7 +1498,7 @@ def contour_select_tool(sketch):
 
 
 # --------------------------------------------------------------------------- Mark For Drawing
-MARK_PROP = "FWNotForDrawing"
+MARK_PROP = "FWNotForDrawing"       # constraint names or indices SolidWorks would not carry to a drawing
 
 
 def _mark_key(sketch, index):
@@ -1510,10 +1510,10 @@ KEPT_PROPS = (MARK_PROP, "FWDimDisplay", "FWAnnotationView")   # right-click cho
 
 
 def stable_key(sketch, index):
-    ""
-
-
-
+    """The key a dimension's right-click choices are kept under, set inside the choice's undo step. An
+    unnamed dimension was kept under its index, so deleting an earlier relation moved its Mark For Drawing,
+    Display Options and Hide Dimension Line onto the next dimension (reviewer 11-19). It now gets
+    SolidWorks' D<n> name first (as Configure Dimension does), and choices kept under its index follow."""
     c = sketch.Constraints[index]
     if c.Name:
         return c.Name
@@ -1539,7 +1539,7 @@ def stable_key(sketch, index):
 
 
 def marked_for_drawing(sketch, index):
-    ""
+    """SolidWorks marks every model dimension for drawings until it is unticked."""
     return _mark_key(sketch, index) not in list(getattr(sketch, MARK_PROP, []) or [])
 
 
@@ -1575,7 +1575,7 @@ def relations_head(more_rs=True):
            entry("Relations", T_DISPLAY_DELETE),
            entry("FullyDefineSketch", T_FULLY_DEFINE)]
     if _has_dangling():
-
+        # SolidWorks 2025: Repair Dangling Relations in the sketch right-click, while the sketch has some
         out.append(entry("RepairDanglingRelations", "Repair Dangling Relations"))
     return out
 
@@ -1596,13 +1596,13 @@ def _rs_options(more=True):
 
 
 def sketch_rows(sketch, element=None, tool=None):
-    ""
+    """SolidWorks' two-line icon row over a sketch right-click (rcextras builds it)."""
     try:
         from . import rcextras
         kind = rcextras.row_kind(sketch, element, tool)
         rows = rcextras.row_entries(sketch, kind, tool)
         if tool is None and hasattr(rcextras, "pick_rows"):
-            rows = rcextras.pick_rows(sketch, element, rows)
+            rows = rcextras.pick_rows(sketch, element, rows)     # SW 2024 live read (pkg212)
         return rows
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: right-click icon row: %s\n" % error)
@@ -1617,8 +1617,8 @@ def sketch_row(sketch):
 
 # --------------------------------------------------------------------------- menus in a sketch
 def tool_menu(tool, pos=None):
-    ""
-
+    """SolidWorks' right-click while a sketch tool runs (fwsketch toolbase calls it on a real
+    right-click; sketchtoolmenu on FreeCAD's own tools). True: the menu is up."""
     if not enabled():
         return False
     sh = shell()
@@ -1644,7 +1644,7 @@ def tool_menu(tool, pos=None):
 
 
 def _readout(tool):
-    ""
+    """The length of the line being drawn, as SolidWorks shows it under the icon row."""
     if not _in_chain(tool):
         return None
     try:
@@ -1658,8 +1658,8 @@ def _readout(tool):
 
 
 def _spline_menu_wanted(tool):
-    ""
-
+    """The spline tools say so (WANTS_CONTEXT_MENU, fwsketch-fix16): SolidWorks opens the menu
+    and the spline goes on."""
     try:
         return bool(getattr(tool, "WANTS_CONTEXT_MENU", False))
     except Exception:
@@ -1717,10 +1717,10 @@ def _drawing(tool):
 
 
 def drawing_tool_items(tool, sketch, end):
-    ""
-
-
-
+    """SolidWorks 2024, a sketch tool running (screen read 1-3, 11): Select, [End chain, Switch to
+    arc], Sketch Entities >, Recent Commands >, More Dimensions >, then "Selected Entity" (a point
+    placed or something picked) with Delete (picked), Quick Snaps > and the chevron; the long form
+    adds Properties... (picked), Relations/Snaps Options... and Customize Menu."""
     items = [action("Select", T_SELECT, end)]
     if _in_chain(tool):
         items.append(action("EndChain", T_END_CHAIN, tool._end_chain))
@@ -1820,7 +1820,7 @@ def sketch_items(sketch, item):
     element = None
     hit = _model_hit(sketch) if item is None else None
     if hit is not None:
-
+        # a model face or edge under the pointer (SolidWorks 2024 read 11-20: its own short menu)
         items = sketch_model_items(sketch, hit)
         name = "SketchModelEdge" if hit[2].split(".")[-1].startswith("Edge") else "SketchModelFace"
     elif item is None:
@@ -1864,20 +1864,20 @@ def _model_hit(sketch, at=None):
         if obj is None or obj is sketch or obj.TypeId == "Sketcher::SketchObject" or is_helper(obj):
             continue
         found.append((doc, name, sub, xyz))
-
+    # an edge at the pointer wins over the face it bounds (SolidWorks highlights the edge there)
     edges = [f for f in found if f[2].split(".")[-1].startswith("Edge")]
     return (edges or found or [None])[0]
 
 
-
+# SolidWorks 2024, a sketch open, right-click on a model face or edge: Sketch Tools > holds these
 MODEL_SKETCH_TOOLS = (("Offset", "Offset Entities..."), ("Convert", "Convert Entities"), ("Trim", "Trim Entities"),
                       ("SketchFillet", "Sketch Fillet..."), ("MirrorEntities", "Mirror Entities..."), ("MakePath", "Make Path"))
 
 
 def sketch_model_items(sketch, hit):
-    ""
-
-
+    """A sketch open, right-click on a model face or edge (SolidWorks 2024 read 11-20): [Select Connected Faces],
+    Select Midpoint / Select Loop on an edge, the sketch view items, Relations (Display/Delete Relations...,
+    [Relations/Snaps Options...]), Sketch Tools >, Body (Hide, [Body Properties...])."""
     from . import partextras as px, partmenu
     doc, name, sub = hit[:3]
     leaf = sub.split(".")[-1]
@@ -1916,7 +1916,7 @@ def view_items(sketch, contour=True):
     items = []
     if contour:
         items.append(action("ContourSelect", T_CONTOUR_SELECT, lambda: contour_select_tool(sketch), more=True))
-
+    # rmbparity-1127: SolidWorks draws a line between Display Grid and Recent Commands (reads 11-19: line, circle, point, dimensions)
     items += [selection_tools_menu(), zoom_menu(), rcextras.set_view_menu(True), _grid_item(sketch), separator(), recent_menu(),
               sketch_entities_menu(), more_dimensions_menu()]
     return items
@@ -1936,7 +1936,7 @@ def _is_circle(sketch, element):
 
 
 def _selected_header(sketch, element, p):
-    if len(p) > 1 or _is_circle(sketch, element):
+    if len(p) > 1 or _is_circle(sketch, element):     # skrmb-1127: SolidWorks heads a circle "Selected Entities" (read 11-19)
         return header(T_SELECTED_N, "HeaderSelected")
     return header("%s (%s)" % (T_SELECTED, element_name(sketch, element)), "HeaderSelected")
 
@@ -1948,7 +1948,7 @@ def entity_items(sketch, item):
     items = []
     if element.startswith("Edge"):
         index = int(element[4:]) - 1
-
+        # skrmb-1127: SolidWorks shows Select Chain only on an entity joined end to end with others (a lone line, arc or
         # circle has none, reads 11-19), and no Select Midpoint once two or more entities are picked
         if len(chain_of(sketch, index)) > 1:
             items.append(action("SelectChain", T_SELECT_CHAIN, lambda: select_chain(item, sketch, index)))
@@ -1972,7 +1972,7 @@ def entity_items(sketch, item):
 
 
 def _path_items(sketch, index):
-    ""
+    """An entity of a path (Make Path): Dissolve Path, as SolidWorks."""
     try:
         from . import sketchpath
         if sketchpath.path_of(sketch, index) is None:
@@ -2015,8 +2015,8 @@ def _comb_items(sketch, index):
 
 
 def _spline_items(sketch, index):
-    ""
-
+    """A spline's own items under its Selected Entity heading (SolidWorks' spline shortcut menu;
+    order to be confirmed by screen read R12 item 68)."""
     try:
         g = sketch.Geometry[index]
     except Exception:
@@ -2032,7 +2032,7 @@ def _spline_items(sketch, index):
 
 
 # Relax Spline and Proportional (the Spline PM's own buttons) stay reachable behind the chevron; the
-
+# switches show their check mark like SolidWorks' (pkg206: the spline tools no longer add a second,
 # unordered copy of these entries below the chevron).
 SPLINE_MORE = (("RelaxSpline", "Relax Spline"), ("SplineProportional", "Proportional"))
 SPLINE_MARKS = ("ShowCurvatureCombs", "ShowInflectionPoints", "ShowMinimumRadius", "SplineProportional")
@@ -2078,7 +2078,7 @@ SPLINE_DISPLAY = (("SplineShowDegree", "Degree"), ("SplineShowPolygon", "Control
 
 
 def spline_display_menu(more=True):
-    ""
+    """FreeCAD's spline display toggles (no SolidWorks counterpart, kept reachable): behind the chevron."""
     return submenu("SplineDisplay", "Spline Display (FreeCAD)", [entry(k, t) for k, t in SPLINE_DISPLAY], more)
 
 
@@ -2123,8 +2123,8 @@ def sketch_display_menu(more=True):
 
 
 def _block_items(sketch, index):
-    ""
-
+    """An entity inside a sketch block: "Block (Block1-1)": Edit Block, Add/Remove Entities, Save Block...,
+    Explode Block (SolidWorks' block shortcut menu; read R12 item 69 to confirm)."""
     try:
         from . import blocks
         rec = blocks.block_of(sketch, index)
@@ -2176,8 +2176,8 @@ def dimension_items(sketch, index):
                      checked=marked_for_drawing(sketch, index)),
               _configure_dimension(sketch, index),
               entry("SelectAssociatedGeometry", "Select Associated Geometry (FreeCAD)", more=True)]
-
-
+    # SolidWorks 2024 (live read 11-19): Display As Diameter / Radius sits in Display Options, and there is no
+    # Hide Dimension Line at the top; FreeWorks keeps that toggle last in Display Options (pkg211)
     as_kind = None
     if c.Type in ("Radius", "Diameter"):
         as_kind = action("DisplayAsDiameter", T_AS_DIAMETER if c.Type == "Radius" else T_AS_RADIUS,
@@ -2195,8 +2195,8 @@ T_CONFIGURE_DIMENSION = "Configure Dimension"
 
 
 def _configure_dimension(sketch, index):
-    ""
-
+    """SolidWorks' Configure Dimension: the Modify Configurations box with this one dimension (configtable,
+    the features thread's). None when that module is not there."""
     try:
         from . import configtable
     except Exception:
@@ -2256,9 +2256,9 @@ def _is_face(sub):
 
 
 class _FaceHider:
-    ""
-
-
+    """SolidWorks' Select Other hides faces (not bodies) to reach what is behind them: each face is
+    made fully see-through (its own appearance), and every face comes back when the list closes.
+    The document's Modified mark is put back as it was: nothing in the part changes."""
 
     def __init__(self):
         self.saved = {}         # (doc, name) -> (appearance list, document modified)
@@ -2364,13 +2364,13 @@ class _FaceHider:
 
 
 class SelectOtherBox(QtWidgets.QWidget):
-    ""
-
-
-
-
-
-
+    """SolidWorks' Select Other: a small list beside the pointer of what is under it. Opening it hides
+    the face under the pointer at once, so the list shows what is behind it. Hovering a row
+    highlights it, a click picks it (or a click on the model picks the item under the pointer that is
+    not hidden). Right-click in the graphics area hides the face under the pointer, Shift+right-click
+    shows the last hidden face again; closing the list (its x, Esc or a pick) shows them all. Tab
+    hides the highlighted item's body, Shift+Tab shows it (the 3D view's keys). The rows are also the
+    widget's actions (actions(), trigger())."""
 
     EVENTS = (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.MouseButtonDblClick,
               QtCore.QEvent.ContextMenu, QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride)
@@ -2467,7 +2467,7 @@ class SelectOtherBox(QtWidgets.QWidget):
     # ---------------------------------------------------------------- open, close
     def open(self):
         first = self.found()
-
+        # SolidWorks hides the face under the pointer at once, so the list starts with what is behind it
         if len(first) > 1 and _is_face(first[0][2]):
             self.faces.hide(*first[0][:3])
         self.refill()
@@ -2591,8 +2591,8 @@ class SelectOtherBox(QtWidgets.QWidget):
 
 
 def select_other(pos=None, at=None):
-    ""
-
+    """SolidWorks' Select Other (see SelectOtherBox). Returns the list window, or None when nothing
+    is under the pointer (a note on the status bar instead)."""
     view = _view()
     if at is None and view is not None:
         try:
@@ -2698,9 +2698,9 @@ def clear_list_preview():
 
 
 def _preselect(doc, name, sub):
-    ""
-
-
+    """The hovered Select Other row lit in the view, as SolidWorks does: the item's outline (a face's
+    edges, the edge, the corner) in the hover colour, also where it lies behind other faces. FreeCAD's
+    own preselection would be dropped at once, the pointer being on the list and not on the view."""
     clear_list_preview()
     try:
         from pivy import coin
@@ -2774,7 +2774,7 @@ def _resolve_edge(doc, name, sub):
 
 
 def tangent_edges(shape, index, angle=1e-3):
-    ""
+    """Edge indices (from 1) joined tangentially to edge index, as SolidWorks' Select Tangency."""
     edges = shape.Edges
     chain, todo = {index}, [index]
 
@@ -2831,7 +2831,7 @@ def loop_edges(shape, index, flip=0):
 
 
 def select_loop(item, flip=0):
-    ""
+    """SolidWorks' Select Loop: every edge of the loop the edge under the pointer belongs to."""
     doc, name, sub = item[:3]
     got = _resolve_edge(doc, name, sub)
     if got is None:
@@ -2849,9 +2849,9 @@ T_SELECT_PARTIAL_LOOP = "Select Partial Loop"
 
 
 def partial_loop_edges(shape, first, last, flip=0):
-    ""
-
-
+    """Edge indices (from 1) from edge first to edge last along a loop holding both, ends included:
+    the shorter way round (flip: the other way), as SolidWorks' Select Partial Loop. [] when no
+    face loop holds both."""
     a, b = shape.Edges[first - 1], shape.Edges[last - 1]
     for face in shape.Faces:
         for wire in face.Wires:
@@ -2897,8 +2897,8 @@ def can_select_partial_loop():
 
 
 def select_partial_loop(flip=0):
-    ""
-
+    """SolidWorks' Select Partial Loop: with two edges of a loop picked, the edges between them join
+    the pick (the shorter way round)."""
     pair = picked_edge_pair()
     if pair is None:
         return []
@@ -2931,7 +2931,7 @@ def install(sh=None):
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: status-bar hints: %s\n" % error)
     try:
-        from . import recentdocs
+        from . import recentdocs        # Browse Recent Documents / Folders with SolidWorks' pins
         recentdocs.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: recent documents: %s\n" % error)
@@ -2983,7 +2983,7 @@ def install(sh=None):
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: view animation Esc: %s\n" % error)
     try:
-        from . import activewin
+        from . import activewin         # the active window outlined when windows are tiled (SolidWorks 2021)
         activewin.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: active window outline: %s\n" % error)
@@ -2993,12 +2993,12 @@ def install(sh=None):
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Alt hides a face: %s\n" % error)
     try:
-        from . import simplifiedui
+        from . import simplifiedui      # SolidWorks 2026's "Simplified Interface" in the status bar (after the shell's)
         QtCore.QTimer.singleShot(3000, simplifiedui.install)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Simplified Interface note: %s\n" % error)
     try:
-        from . import treelook
+        from . import treelook          # the FeatureManager's top row in plain type, as SolidWorks
         treelook.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: tree look: %s\n" % error)

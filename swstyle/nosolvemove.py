@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' No Solve Move (Tools > Sketch Settings): a sketch entity dragged on its own, its
+relations and dimensions not solved while it moves.
 
-
-
-
-
-
-
-
-
-
+With the setting on, a drag of a sketch point or segment (no drawing tool running) switches off
+the relations and dimensions on that entity, so it alone follows the pointer and nothing else
+moves. When the button comes up they are switched on again and the sketch is solved once, as
+SolidWorks' rebuild does: the entity stays where it was let go and what is tied to it follows,
+unless its relations or dimensions hold it elsewhere, which pull it back as far as they must.
+One "No Solve Move" Undo step; a plain click still picks. Off by default; the parameter is
+Mod/FreeWorks/SketchSettings NoSolveMove.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 
@@ -112,7 +112,7 @@ class _Toggle(overridedrag._Toggle):
                 blocked = action.blockSignals(True)
                 action.setChecked(state)
                 action.blockSignals(blocked)
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
 
 def register():

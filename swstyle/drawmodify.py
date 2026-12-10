@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: Tools > Sketch Tools > Modify... on a drawing, as SolidWorks' Modify Sketch dialog.
 
+It moves, turns and scales a whole drawing sketch at once:
+- the sketch of the picked view (its sketched lines, arcs and points, not the fixed ones), about the view's centre
+  (the sketch origin) or about a point typed in (Moveable origin);
+- the picked sheet sketch graphics (sketches on the bare sheet), each about its own centre.
 
-
-
-
-
-
-
-
+Translate (X value, Y value, sheet mm), Rotate (degrees, counterclockwise) and Scale About + Factor. Apply changes the
+sketch (one undo step); the dialog stays open (modeless) on whatever is picked, like SolidWorks; Close ends it.
+"""
 
 _FW_SEEN = set()
 

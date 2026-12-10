@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Weld Bead in an assembly (Insert > Assembly Feature > Weld Bead), with the part
+Weld Bead PropertyManager's controls (weweld):
 
+Weld Path list and New Weld Path; Settings: Weld Geometry (Weld From / Weld To faces) or Weld Path
+(edges, each welded where it meets another component's face); Tangent propagation; Bead size;
+Full length / Intermittent / Staggered with Weld length and Pitch; Other Side with its own size;
+Define Weld Symbol...; Smart Weld Selection Tool (drag across the faces: the first component's
+faces go in Weld From, the others' in Weld To).
 
-
-
-
-
-
-
-
-
-
-
+The beads are fillet welds (a triangle of the bead size in the corner), as in parts. The weld
+feature keeps its paths as json in WeldSettings; WeldFrom / WeldTo hold the first path's faces
+(older files without WeldSettings are read from them).
+"""
 
 _FW_SEEN = set()
 
@@ -38,7 +38,8 @@ from . import weweld
 V = App.Vector
 TYPES = weweld.TYPES
 DEFAULTS = {"mode": "Weld Geometry", "from": [], "to": [], "edges": [], "tangent": True, "type": "Full length",
-            "length": 10.0, "pitch": 20.0, "size": 3.0, "other": False, "other_size": 3.0, "symbol": {}}
+            "length": 10.0, "pitch": 20.0, "size": 3.0, "other": False, "other_size": 3.0, "symbol": {},
+            "fromto": False, "fromto_start": 0.0, "fromto_flip": False, "fromto_length": 10.0}
 
 
 def new_path(size=3.0):
@@ -162,6 +163,23 @@ def _path_welds(asm, path):
     return weweld.weld_edges([f for _s, f in froms], tos), shapes, tos
 
 
+def from_to(edge, start, length, flip=False):
+    """From/To Length: the part of a weld edge from `start` (measured from the edge's start, or from its end with
+    Flip) for `length`; None when the start is past the edge's end."""
+    import Part
+    total = edge.Length
+    start = max(0.0, float(start))
+    if start >= total - weweld.TOL or float(length) <= weweld.TOL:
+        return None
+    end = min(total, start + float(length))
+    a, b = (total - end, total - start) if flip else (start, end)
+    if a <= weweld.TOL and b >= total - weweld.TOL:
+        return edge
+    p0, p1 = edge.getParameterByLength(a), edge.getParameterByLength(b)
+    return (Part.Edge(edge.Curve, p0, p1) if edge.Curve.TypeId != "Part::GeomLine"
+            else Part.LineSegment(edge.valueAt(p0), edge.valueAt(p1)).toShape())
+
+
 def beads(asm, path):
     """The bead solids of one path (fillet welds), and the welded length."""
     welds, shapes, tos = _path_welds(asm, path)
@@ -175,6 +193,11 @@ def beads(asm, path):
     out, total = [], 0.0
     for welded, size, start in sides:
         for edge, f, g, *back in welded:
+            if path.get("fromto"):
+                edge = from_to(edge, path.get("fromto_start", 0.0), path.get("fromto_length", 0.0),
+                               bool(path.get("fromto_flip")))
+                if edge is None:
+                    continue
             for piece in weweld._pieces(edge, kind, length, pitch, start, bool(back and back[0])):
                 b = weweld.bead(piece, f, g, size)
                 if b is not None and not b.isNull():
@@ -228,7 +251,7 @@ def _spin(name, value, lo=0.0):
 
 
 class WeldPanel:
-    ""
+    """SolidWorks' Weld Bead PropertyManager in an assembly."""
 
     def __init__(self, asm, feat=None):
         from . import asmfeature as af
@@ -243,7 +266,7 @@ class WeldPanel:
         box, lay = asmpm._box("Weld Path", "Weld Bead", "WELDMENTS_WELD_BEAD")
         self.path_list = QtWidgets.QListWidget()
         self.path_list.setObjectName("FW_AsmWeldPaths")
-        self.path_list.setProperty("swpickbox", True)
+        self.path_list.setProperty("swpickbox", True)     # a selection box: its SolidWorks colour strip (every-PM pass)
         self.path_list.setFixedHeight(asmpm._rows(self.path_list, 2))
         lay.addWidget(self.path_list)
         row = QtWidgets.QHBoxLayout()
@@ -293,6 +316,20 @@ class WeldPanel:
         self.pitch = _spin("FW_AsmWeldPitch", 20.0, 0.001)
         form.addRow("Pitch:", self.pitch)
         slay.addLayout(form)
+        # From/To Length: the bead from a start point along each weld edge, for a length (off by default)
+        self.fromto = QtWidgets.QCheckBox("From/To Length")
+        self.fromto.setObjectName("FW_AsmWeldFromTo")
+        self.fromto.setToolTip("Sets a start point and a length for the weld bead")
+        slay.addWidget(self.fromto)
+        ftform = QtWidgets.QFormLayout()
+        self.fromto_start = _spin("FW_AsmWeldFromToStart", 0.0, 0.0)
+        ftform.addRow("Start point:", self.fromto_start)
+        self.fromto_flip = QtWidgets.QCheckBox("Flip start point")
+        self.fromto_flip.setObjectName("FW_AsmWeldFromToFlip")
+        ftform.addRow(self.fromto_flip)
+        self.fromto_length = _spin("FW_AsmWeldFromToLength", 10.0, 0.001)
+        ftform.addRow("Weld length:", self.fromto_length)
+        slay.addLayout(ftform)
         self.symbol = QtWidgets.QPushButton("Define Weld Symbol...")
         self.symbol.setObjectName("FW_AsmWeldSymbol")
         slay.addWidget(self.symbol)
@@ -311,7 +348,9 @@ class WeldPanel:
         for w, sig in ((self.geometry, "toggled"), (self.tangent, "toggled"), (self.other, "toggled"),
                        (self.kinds, "currentIndexChanged"), (self.size, "valueChanged"),
                        (self.weld_length, "valueChanged"), (self.pitch, "valueChanged"),
-                       (self.other_size, "valueChanged")):
+                       (self.other_size, "valueChanged"), (self.fromto, "toggled"),
+                       (self.fromto_start, "valueChanged"), (self.fromto_flip, "toggled"),
+                       (self.fromto_length, "valueChanged")):
             getattr(w, sig).connect(self._changed)
         self.new_button.clicked.connect(self.add_path)
         self.path_list.currentRowChanged.connect(self._select_path)
@@ -372,6 +411,10 @@ class WeldPanel:
         self.pitch.setValue(float(p["pitch"]))
         self.other.setChecked(bool(p["other"]))
         self.other_size.setValue(float(p["other_size"]))
+        self.fromto.setChecked(bool(p.get("fromto")))
+        self.fromto_start.setValue(float(p.get("fromto_start", 0.0)))
+        self.fromto_flip.setChecked(bool(p.get("fromto_flip")))
+        self.fromto_length.setValue(float(p.get("fromto_length", 10.0)))
         self._busy = False
         self._show()
 
@@ -396,6 +439,8 @@ class WeldPanel:
         _row_visible(self.pitch, inter)
         self.kinds.model().item(TYPES.index("Staggered")).setEnabled(bool(p["other"]))
         _row_visible(self.other_size, bool(p["other"]))
+        for w in (self.fromto_start, self.fromto_flip, self.fromto_length):
+            _row_visible(w, bool(p.get("fromto")))
         self._focus()
         self._show_length()
 
@@ -415,6 +460,10 @@ class WeldPanel:
         p["length"] = self.weld_length.value()
         p["pitch"] = self.pitch.value()
         p["other_size"] = self.other_size.value()
+        p["fromto"] = self.fromto.isChecked()
+        p["fromto_start"] = self.fromto_start.value()
+        p["fromto_flip"] = self.fromto_flip.isChecked()
+        p["fromto_length"] = self.fromto_length.value()
         self._show()
 
     def _show_length(self):
@@ -495,7 +544,7 @@ class WeldPanel:
         else:
             p[key].append(item)
         if key == "from" and not p["to"]:
-            self.active = "to"
+            self.active = "to"                      # SolidWorks goes on to Weld To
         self.error.hide()
         self._show()
         Gui.Selection.clearSelection()

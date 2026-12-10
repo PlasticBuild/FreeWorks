@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The Simulation study tree's right-click menus in SolidWorks' order (SW 2024 reads sim-1120 and plots-1120).
 
-
-
-
-
-
-
+simtree.menu_entries builds the rows FreeCAD can run and hands them here: arrange(what, entries, obj, study) puts
+them in SolidWorks' order with its separator lines, uses SolidWorks' words where ours differ, and adds the rows
+this module can run itself: Collapse Tree Items, Details... (study, part, fixture / load / connection items), Mass
+Properties... (study) and Hide All / Show All Mesh Control Symbols. A row FreeCAD cannot do stays out (never
+greyed); a row of ours that SolidWorks does not have goes last, after a line, so nothing is lost.
+"""
 
 import FreeCAD as App
 
@@ -70,7 +70,7 @@ ORDER = {
              "Delete...", "Copy"],
 }
 
-
+# SolidWorks' command icons beside the rows that carry one (its other rows are text only). "SIM_x" is a Simulation
 # icon (resources/simicons), ":/icons/x" one of FreeCAD's own.
 ICONS = {
     "Run": "SIM_Run", "Mesh and Run": "SIM_Run", "Copy Study": "SIM_Duplicate", "Properties...": "SIM_Props",
@@ -114,7 +114,7 @@ def icon_for(text):
         return None
 
 
-
+# our words -> SolidWorks' (the same command runs)
 RENAME = {
     "connections": {"Contact Set...": "Local Interaction..."},
     "loads": {"Centrifugal Force...": "Centrifugal..."},
@@ -123,10 +123,10 @@ RENAME = {
     "plot": {"Delete": "Delete..."},
 }
 
-
+# not in SolidWorks' menu for that row and run from the Simulation CommandManager instead
 DROP = {
     "study": ("Study Advisor...", "Report..."),
-
+    # SolidWorks 2024's Connections menu (sim-1120 read) has no rigid entry; Rigid Connection stays on the
     # CommandManager (Fixtures Advisor and Connections Advisor flyouts)
     "connections": ("Rigid...", "Rigid Connection..."),
 }
@@ -382,7 +382,7 @@ def extras(what, obj, a):
 
 
 def arrange(what, entries, obj=None, a=None):
-    ""
+    """entries [(text, fn)] ("-" a line) in SolidWorks' order for a row of kind `what`, with this module's rows."""
     order = ORDER.get(what)
     if not order:
         return entries

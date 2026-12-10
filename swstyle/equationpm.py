@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""SolidWorks' Equation Driven Curve PropertyManager: Equation Type (Explicit y = f(x), or
+Parametric x = f(t), y = f(t)), Parameters (the equation(s) and the range x1..x2 or t1..t2), and
+the curve shown as it will be made, at once on every change. The check keeps it (one Undo), the
+cross takes it back. The values are remembered for the next curve."""
 
 _FW_SEEN = set()
 

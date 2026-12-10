@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Rapid Sketch (Sketch tab, Mod/Sketcher/General RapidSketch, off by default).
 
+With it on and a sketch tool running in a sketch, before the tool has placed anything, the pointer
+over a flat face of the part that is not on the sketch's own plane lights the face; a click there
+closes the sketch (an empty one is not kept, sketchstart._EmptySketches) and opens a new sketch on
+that face with the same tool running, so sketch after sketch goes onto face after face without
+Exit Sketch and Sketch in between. A face on the sketch's plane, anything of the sketch under the
+pointer, a snap the tool has found and Ctrl leave the click to the tool.
 
-
-
-
-
-
-
-
-
-
-
+The FreeWorks sketch tools take the 3D view's mouse with an application event filter of their own,
+installed when each tool starts; Qt asks the newest application filter first, so this one is put
+back in front whenever another tool starts (polled).
+"""
 
 _FW_SEEN = set()
 
@@ -53,7 +53,7 @@ def _status(text):
 
 
 def _command_of(running):
-    ""
+    """The FreeWorks command that starts the running tool again."""
     from .fwsketch import commands
     title = running.title()
     if title == "Line" and getattr(running, "construction", False) and "FreeWorks_Centerline" in commands.COMMANDS:

@@ -1,32 +1,32 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The Motion Study tab of a part, as in SolidWorks: an Animation study in a MotionManager pane along the
+bottom of the window. Owned by the add-in tabs thread.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The MotionManager toolbar, in SolidWorks' order (only what a part's Animation study has):
+  Study type (Animation) | Calculate | Play from Start | Play | Stop | Playback speed | Playback mode
+  (Normal, Loop, Reciprocate) | Save Animation | Animation Wizard | Autokey | Add/Update Key |
+  Motion Study Properties | Collapse MotionManager
+The MotionManager tree and timeline, side by side:
+  - the part's row (the study's own row): its end key is the study's length; drag it to change it,
+  - Orientation and Camera Views: view keys (the camera's turn, place and zoom),
+  - one row per body: appearance keys (shown or hidden, colour, transparency).
+  Each row has a key at 0. Between keys the camera turns evenly and the colour and transparency fade;
+  hide/show changes at its key. Click or drag in the timeline to move the time bar; click a key to pick it
+  (Ctrl adds), drag it to another time; right-click a key: Edit Key Point Time, Delete, Interpolation Mode
+  (Linear, Snap, Ease in, Ease out, Ease in/out), Select All, Animation Wizard; right-click the timeline:
+  Place Key, Move Time Bar, Select All, Animation Wizard. Zoom In, Zoom Out and Zoom to Fit at the right.
+Autokey (on, as SolidWorks): with the time bar away from 0, turning the view or changing a body's look puts
+a key there when the time bar moves on, or on Calculate or Play. Add/Update Key keys the view and the bodies
+at the time bar.
+Calculate builds the frames from the keys (Frames per second in Motion Study Properties); Play, Play from
+Start and Stop play them, at the speed and in the mode picked.
+Animation Wizard: Rotate model (axis X, Y or Z, number of rotations, clockwise or counterclockwise), then
+Duration and Start Time. Explode and Collapse need an assembly and are not offered.
+Save Animation: AVI (or MP4 with ffmpeg) or a series of PNG files, image size, frames per second, the
+entire animation or a time range.
+The keys are kept in the part (Document Meta "FwPartMotion"). Back on the Model tab the view and the bodies'
+looks are as they were before the study opened.
+"""
 
 _FW_SEEN = set()
 
@@ -49,7 +49,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 FPS = 25
-DURATION = 5.0
+DURATION = 5.0              # SolidWorks' new study: 5 seconds
 META, OPT_META = "FwPartMotion", "FwPartMotionOptions"
 VIEW_ROW = "__view__"
 STUDY_ROW = "__study__"
@@ -239,7 +239,7 @@ def save(study, d):
 
 
 def ensure_start(study):
-    ""
+    """A key at 0 on every row, as a new SolidWorks study starts."""
     d = data(study)
     changed = False
     if not d["cams"]:
@@ -493,7 +493,7 @@ class Timeline(QtWidgets.QWidget):
             p.setPen(grid)
             p.drawLine(self.NAMES, y + self.ROW, w, y + self.ROW)
             times = key_times(study, row)
-
+            # the bar between keys of a row that changes (SolidWorks' changing bars)
             if row != STUDY_ROW and len(times) > 1:
                 p.setPen(Qt.NoPen)
                 p.setBrush(QtGui.QColor(90, 140, 220, 110) if row == VIEW_ROW else QtGui.QColor(230, 160, 40, 110))
@@ -634,8 +634,8 @@ class Timeline(QtWidgets.QWidget):
 
 
 class WizardDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Animation Wizard for a part: Rotate model, then its axis, rotations and direction, then
+    Duration and Start Time."""
 
     def __init__(self, pane):
         super().__init__(pane)
@@ -815,7 +815,7 @@ class MotionPane(QtWidgets.QWidget):
             bar.addWidget(self._button(name, text, icon, getattr(self, slot)))
         self.autokey = self._button("FW_PartMotionAutokey", "Autokey", "MOTION_AUTOKEY", None)
         self.autokey.setCheckable(True)
-        self.autokey.setChecked(True)
+        self.autokey.setChecked(True)            # SolidWorks starts with Autokey on
         bar.addWidget(self.autokey)
         bar.addWidget(self._button("FW_PartMotionAddKey", "Add/Update Key", "MOTION_ADD_KEY", self.add_key))
         bar.addWidget(self._button("FW_PartMotionProperties", "Motion Study Properties", "MOTION_STUDY_PROPERTIES",
@@ -951,7 +951,7 @@ class MotionPane(QtWidgets.QWidget):
         return (self.study.FwKeys, self.study.fps)
 
     def calculate(self):
-        ""
+        """Builds the frames from the keys (SolidWorks' Calculate)."""
         self.autokey_changes()
         d = data(self.study)
         fps = self.study.fps
@@ -1143,7 +1143,7 @@ def hide_pane():
     saved, PANE["camera"] = PANE["camera"], None
     if saved is not None:
         try:
-            saved[0].setCamera(saved[1])
+            saved[0].setCamera(saved[1])          # SolidWorks: back on Model, the model view is as it was
         except Exception as _fw_err:
             _fw_log("partmotion.py:camera", _fw_err)
     looks, PANE["looks"] = PANE["looks"], None

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Show command location, from SolidWorks' Search Commands results (the eyeglasses).
 
-
-
-
-
-
+On a command that has a CommandManager button SolidWorks brings up the tab and
+points a red arrow at the button; on a menu-only command it opens the menus
+down to the item and highlights it. A command in neither gets a line in the
+status bar.
+"""
 
 _FW_SEEN = set()
 
@@ -31,7 +31,7 @@ RED = QtGui.QColor("#e00000")
 
 
 def glasses_icon(colour, size=16, dpr=1.0):
-    ""
+    """The eyeglasses of SolidWorks' Show command location, drawn."""
     pm = QtGui.QPixmap(int(size * dpr), int(size * dpr))
     pm.setDevicePixelRatio(dpr)
     pm.fill(Qt.transparent)
@@ -102,7 +102,7 @@ def _buttons(widget, key):
 
 
 def ribbon_button(shell, key):
-    ""
+    """(tab title or None, button) for a SolidWorks command key, or (None, None)."""
     top = getattr(shell, "topbar", None)
     if top is None or not alive(top):
         return None, None
@@ -148,7 +148,7 @@ def menu_path(bar, name):
     def walk(menu, trail):
         if menu.objectName().startswith("SWMenu_"):
             try:
-                menu.aboutToShow.emit()
+                menu.aboutToShow.emit()      # the SolidWorks menus fill themselves as they open
             except Exception as _fw_err:
                 _fw_log("cmdlocate.py:fill", _fw_err)
         for action in menu.actions():

@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""dimdisp-1127 (Menus): Display As Linear and Foreshorten on a sketch's diameter and radius dimensions.
 
+SolidWorks 2024 (read 11-19, READ-LIST-1119 D3/D4):
+- a diameter dimension's icon row is Display As Radius | Display As Diameter | Display As Linear | Preview, and its
+  Display Options > lists Center Dimension, Display As Radius, Display As Linear, Show Parentheses, Foreshorten,
+  Show as Inspection;
+- a radius dimension's icon row has the same set, and its Display Options > lists Center Dimension, Display As
+  Diameter, Show Parentheses, Foreshorten, Show as Inspection.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The choice is kept with the sketch as display flags (rcextras' FWDimDisplay, "<name>:DisplayAsLinear" and
+"<name>:Foreshorten"), so drawings' model items can read it too. FreeCAD still owns the dimension (its value, the
+double-click to edit, the drag): after each redraw, paint() reshapes FreeCAD's own label node (fwsketch/glyphs.paint
+calls it), as fwsketch already does for the Symmetric relation:
+- Display As Linear: the diameter becomes a linear dimension across the circle, with two extension lines;
+- Foreshorten: the leader is cut short near the arc and ends in a zigzag, for a centre far away. A foreshortened
+  diameter shows one arrow, from just past the centre.
+No geometry or relation is added."""
 
 _FW_SEEN = set()
 
@@ -102,7 +102,7 @@ def toggle_foreshorten(sketch, index):
 
 
 def display_options(sketch, index, items):
-    ""
+    """Display Options > of a radius or diameter dimension in SolidWorks' order (see the module text)."""
     rc = _rc()
     try:
         c = sketch.Constraints[index]
@@ -174,7 +174,7 @@ def _pixel(view):
 
 
 def _zigzag(j, d, px):
-    ""
+    """A jog at j, going on along -d (towards the centre): SolidWorks' foreshortened leader."""
     n = (-d[1], d[0])
     step, side = 5.0 * px, 6.0 * px
     return [(j[0], j[1]),

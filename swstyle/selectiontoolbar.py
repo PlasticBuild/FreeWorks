@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' selection toolbar on the Fillet and Chamfer pages ("Show selection toolbar").
 
-
-
-
-
-
-
+After an edge is picked a small strip of buttons floats next to it. Each button stands for a
+set of edges found from that edge (the loops on its two faces, the edges of the feature that
+made it, all convex or all concave edges of the body). Hovering a button draws its edges in
+magenta and the tooltip says how many ("All concave, 17 Edges"); a click adds them to the
+Items box. The red cross closes the strip; the next edge pick brings it back.
+"""
 
 _FW_SEEN = set()
 
@@ -202,9 +202,9 @@ def _far_loops(shape, face, wires):
 
 
 def face_sets(panel, sub):
-    ""
-
-
+    """The Chamfer selection accelerators for a picked face (SolidWorks 2024 SP2): only the
+    outer edges, only the inner edges, the edges outside of the face, and the inner edges on
+    extrusions (the far loops of the bosses and cuts that stand on the face's inner loops)."""
     shape = panel.base.Shape
     try:
         face = shape.getElement(sub)
@@ -232,7 +232,7 @@ def face_sets(panel, sub):
 
 # --------------------------------------------------------------------------- pictures
 def _glyph(kind):
-    ""
+    """A small drawn picture per button (no SolidWorks artwork)."""
     from . import hidpi as _hidpi   # hidpi-1119: drawn at the screen's scale
     pm = _hidpi.canvas(20, 20)
     pm.fill(Qt.transparent)
@@ -408,7 +408,7 @@ class Strip(QtWidgets.QFrame):
         parent = self.parentWidget()
         ratio = parent.devicePixelRatioF() if hasattr(parent, "devicePixelRatioF") else 1.0
         x, y = x / ratio, parent.height() - y / ratio
-
+        # SolidWorks: just above-left of the picked edge, clear of the radius callout below it
         self.move(int(max(0, x - self.width() - 8)), int(max(0, y - self.height() - 6)))
         if not self.isVisible():
             self.show()

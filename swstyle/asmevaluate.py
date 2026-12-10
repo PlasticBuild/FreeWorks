@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' assembly-only Evaluate tools, built in Python on the components' shapes.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Clearance Verification: the smallest gap between the components picked (or every pair), listed
+  when it is under the Minimum acceptable clearance; Selected items vs Selected items and the rest
+  of the assembly, Ignore clearance equal to specified value, Treat subassemblies as components.
+- Hole Alignment: holes in different components that line up along one axis but whose centres
+  are off by more than zero and less than the Hole center deviation; each pair listed with its
+  deviation and both holes picked when the row is.
+- Assembly Visualization: the components listed with their quantity and a property (Mass, Volume,
+  Surface Area, Bodies, Faces, Triangles, Rebuild Time), sorted, and coloured in the view by it
+  from blue (least) to red (most); the colours go back when the window closes.
+- MateXpert: every mate checked on the real geometry; mates that do not hold are listed with
+  the components they tie, and Diagnose suppresses the fewest of them that lets the rest solve.
+- Performance Evaluation (AssemblyXpert): the assembly's counts (components, parts, unique parts,
+  subassemblies, flexible subassemblies, suppressed, lightweight, mates, top-level mates,
+  graphics triangles) and the components' rebuild times, slowest first, with SolidWorks'
+  advice lines.
+- Previous Release Check: which objects in the document need FreeWorks (Python objects) or
+  FreeCAD 1.0 or later (the Assembly workbench) to open, so the file can be checked before it
+  goes to someone on an older setup.
+"""
 
 _FW_SEEN = set()
 
@@ -41,6 +41,7 @@ from PySide import QtCore, QtGui, QtWidgets
 
 from . import evaluate
 from .evaluate import ReportWindow, _f
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 Qt = QtCore.Qt
 COMMANDS = {}
@@ -161,9 +162,43 @@ def clearances(asm, picked=None, minimum=1.0, mode="all", ignore_equal=False, su
     return out
 
 
-class ClearanceWindow(ReportWindow):
-    ""
+def face_clearances(asm, picks, minimum=1.0, mode="all", ignore_equal=False, subassemblies=True):
+    """Clearance Verification with Selection type Faces: [(a, face_a, b, face_b, clearance, p, q)] under minimum,
+    smallest first. picks: [(component, "FaceN")]. mode 'all': each pair of picked faces on different components;
+    'rest': each picked face against every component not picked (face_b None: the whole component)."""
+    units = _comps(asm, subassemblies)
+    faces = []
+    for comp, name in picks or []:
+        try:
+            f = _shape(comp).getElement(name)
+        except Exception:
+            continue
+        faces.append((comp, name, f))
+    if mode == "rest":
+        mine = {c.Name for c, _n, _f in faces}
+        pairs = [(fa, (u, None, _shape(u))) for fa in faces for u in units if u.Name not in mine]
+    else:
+        pairs = [(faces[i], faces[j]) for i in range(len(faces)) for j in range(i + 1, len(faces))
+                 if faces[i][0] is not faces[j][0]]
+    out = []
+    for (a, na, sa), (b, nb, sb) in pairs:
+        try:
+            if sb.isNull():
+                continue
+            d, pts, _info = sa.distToShape(sb)
+        except Exception:
+            continue
+        if d < 1e-7:
+            continue
+        if d < minimum - 1e-9 or (not ignore_equal and abs(d - minimum) <= 1e-9):
+            out.append((a, na, b, nb, d, pts[0][0], pts[0][1]))
+    out.sort(key=lambda r: r[4])
+    return out
 
+
+class ClearanceWindow(ReportWindow):
+    """SolidWorks' Clearance Verification PM: Selected Components, Check clearance between,
+    Minimum acceptable clearance, Options, Results."""
 
     def __init__(self):
         super().__init__("Clearance Verification", ["Components", "Clearance"])
@@ -211,8 +246,8 @@ class ClearanceWindow(ReportWindow):
 
 
 def clearance_verification():
-    ""
-
+    """The Clearance Verification PropertyManager (asmevalpm), as SolidWorks; the window stays for
+    a part-less check."""
     from . import asmevalpm
     return asmevalpm.clearance_verification()
 
@@ -261,7 +296,7 @@ def misaligned_holes(asm, deviation=0.5, subassemblies=True):
 
 
 class HoleAlignmentWindow(ReportWindow):
-    ""
+    """SolidWorks' Hole Alignment PM: Hole center deviation, Calculate, Results."""
 
     def __init__(self):
         super().__init__("Hole Alignment", ["Holes", "Deviation"])
@@ -294,18 +329,61 @@ class HoleAlignmentWindow(ReportWindow):
 
 
 def hole_alignment():
-    ""
+    """The Hole Alignment PropertyManager (asmevalpm), as SolidWorks."""
     from . import asmevalpm
     return asmevalpm.hole_alignment()
 
 
 # ============================================================================= Assembly Visualization
-PROPERTIES = ("Mass", "Volume", "Surface Area", "Bodies", "Faces", "Triangles", "Rebuild Time")
+OPEN_TIME_PARAM = "AssemblyOpenTime"     # SolidWorks' SW-Open Time column and slowest-to-open rows (off by default)
+
+
+def open_time_on():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(OPEN_TIME_PARAM, False)
+
+
+PROPERTIES = ("Mass", "Volume", "Surface Area", "Bodies", "Faces", "Triangles", "Rebuild Time") + \
+    (("Open Time",) if open_time_on() else ())
+TIMED = ("Rebuild Time", "Open Time")
+
+
+def part_open_time(comp):
+    """SolidWorks' SW-Open Time: seconds the component's file took to read when it was opened in this
+    session (asmloadprogress times every document read). A part kept inside the assembly file has no
+    file of its own: 0. A file opened before FreeCAD started timing: 0."""
+    part = comp.getLinkedObject(True)
+    doc = getattr(part, "Document", None)
+    if doc is None or doc is comp.Document:
+        return 0.0
+    try:
+        from . import asmloadprogress
+        t = asmloadprogress.file_time(doc.FileName)
+    except Exception:
+        t = None
+    return float(t) if t is not None else 0.0
+
+
+def slowest_opens(asm):
+    """[(component, seconds)] one per file, the slowest to open first (files with a time only)."""
+    from . import asmcore as ac
+    seen, out = set(), []
+    for c in ac.components(asm) + [k for s in ac.components(asm) if ac.is_subassembly(s) for k in ac.sub_components(s)]:
+        part = c.getLinkedObject(True)
+        doc = getattr(part, "Document", None)
+        if doc is None or doc.Name in seen:
+            continue
+        seen.add(doc.Name)
+        t = part_open_time(c)
+        if t > 0:
+            out.append((c, t))
+    return sorted(out, key=lambda x: -x[1])
 
 
 def _value(comp, prop, density=1000.0):
     shp = _shape(comp)
-    if shp.isNull() and prop != "Rebuild Time":
+    if prop == "Open Time":
+        return part_open_time(comp)
+    if shp.isNull() and prop not in TIMED:
         return 0 if prop in ("Bodies", "Faces", "Triangles") else 0.0
     if prop == "Volume":
         return shp.Volume
@@ -357,7 +435,7 @@ def _density(comp, default):
         from . import material
         doc = getattr(part, "Document", None)
         if doc is not None and doc is not comp.Document:
-
+            # a part in its own file weighs as SolidWorks weighs it: its material, else the density
             # typed in its Document Properties, else 1000 kg/m^3 (never FreeCAD's 1 kg/m^3 "Default")  (asmpkg356)
             return float(material.density(doc))
     except Exception as _fw_err:
@@ -365,7 +443,7 @@ def _density(comp, default):
     for obj in (part, getattr(part, "Tip", None)):
         mat = getattr(obj, "ShapeMaterial", None)
         if mat is not None and (getattr(mat, "UUID", "") == "7f9fd73b-50c9-41d8-b7b2-575a030c1eeb" or getattr(mat, "Name", "") == "Default"):
-            continue
+            continue        # FreeCAD's placeholder "Default" (1 kg/m^3): no material, SolidWorks' 1000 kg/m^3 (asmpkg355)
         try:
             d = mat.PhysicalProperties.get("Density") if mat is not None else None
             if d:
@@ -376,14 +454,14 @@ def _density(comp, default):
 
 
 def visualization(asm, prop="Mass"):
-    ""
-
+    """[(part name, quantity, value per instance, [components])], largest first; the same part
+    used several times is one row, as SolidWorks lists it."""
     from . import asmcore
     rows = {}
     for c in _comps(asm, subassemblies=False):
         target = c.getLinkedObject(True)
         doc = getattr(target, "Document", None)
-        key = doc.Label if doc is not None and doc is not asm.Document else target.Label
+        key = doc.Label if doc is not None and doc is not asm.Document else target.Label     # the file, as SolidWorks lists
         row = rows.setdefault(key, [key, 0, None, []])
         row[1] += 1
         row[3].append(c)
@@ -395,7 +473,7 @@ def visualization(asm, prop="Mass"):
 
 
 def ramp(t):
-    ""
+    """Blue (0) to green to red (1), SolidWorks' Assembly Visualization colours."""
     t = max(0.0, min(1.0, t))
     if t < 0.5:
         u = t / 0.5
@@ -405,8 +483,8 @@ def ramp(t):
 
 
 class VisualizationWindow(ReportWindow):
-    ""
-
+    """SolidWorks' Assembly Visualization tab: File Name, Quantity, the property picked, with
+    the colour ramp in the view."""
 
     def __init__(self):
         super().__init__("Assembly Visualization", ["File Name", "Quantity", "Mass"])
@@ -433,7 +511,7 @@ class VisualizationWindow(ReportWindow):
         prop = self.prop.currentText()
         self.table.headerItem().setText(2, prop)
         self.rows_ = visualization(asm, prop)
-        unit = {"Mass": " g", "Volume": " mm^3", "Surface Area": " mm^2", "Rebuild Time": " s"}.get(prop, "")
+        unit = {"Mass": " g", "Volume": " mm^3", "Surface Area": " mm^2", "Rebuild Time": " s", "Open Time": " s"}.get(prop, "")
         self.set_rows([((name, q, (_f(v, 3) if isinstance(v, float) else v) + unit if unit else v), _pick(cs))
                        for name, q, v, cs in self.rows_])
         self._paint()
@@ -453,10 +531,10 @@ class VisualizationWindow(ReportWindow):
                 if vo is None or not hasattr(vo, "OverrideMaterial"):
                     continue
                 try:
-                    self.saved[c] = (vo.OverrideMaterial, vo.ShapeMaterial)
+                    self.saved[c] = (vo.OverrideMaterial, linkmat.get(vo))
                     mat = App.Material()
                     mat.DiffuseColor = colour + (0.0,)
-                    vo.ShapeMaterial = mat
+                    linkmat.put(vo, mat)
                     vo.OverrideMaterial = True
                 except Exception as _fw_err:
                     _fw_log("asmevaluate.py:448", _fw_err)
@@ -465,14 +543,14 @@ class VisualizationWindow(ReportWindow):
         vo = comp.ViewObject
         if not getattr(vo, "OverrideMaterial", False):
             return None
-        return tuple(vo.ShapeMaterial.DiffuseColor[:3])
+        return tuple(linkmat.get(vo).DiffuseColor[:3])
 
     def cleanup(self):
         for c, (override, mat) in list(self.saved.items()):
             try:
                 vo = c.ViewObject
                 if mat is not None:
-                    vo.ShapeMaterial = mat
+                    linkmat.put(vo, mat)
                 vo.OverrideMaterial = override
             except Exception as _fw_err:
                 _fw_log("asmevaluate.py:464", _fw_err)
@@ -480,7 +558,7 @@ class VisualizationWindow(ReportWindow):
 
 
 def assembly_visualization():
-    ""
+    """A tab of the left pane, as SolidWorks shows it (a window when the pane is not there)."""
     from . import asmvistab
     tab = asmvistab.open_tab()
     return tab if tab is not None else evaluate._show(VisualizationWindow)
@@ -512,11 +590,11 @@ _PROBLEMS = {}      # assembly -> (its change count, the mate problems found the
 
 
 def mate_problems(asm, solve=True):
-    ""
-
-
-
-
+    """[(mate, components, why)]: the mates FreeWorks flagged with an error (left out of the
+    solve) and the ones that do not hold where the components are. Kept while the assembly is
+    unchanged (AssemblyXpert's statistics and checks both ask: one solve, not two). solve False:
+    as the mates stand now, without a rebuild (AssemblyXpert, as SolidWorks' reads the
+    assembly as it is)."""
     from . import asmcore, asmgen
     tag = (asm.Document.Name, asm.Name, bool(solve))
     g = asmgen.gen(asm.Document)
@@ -553,8 +631,8 @@ def _mate_problems(asm, solve=True):
 
 
 def diagnose(asm):
-    ""
-
+    """SolidWorks' Diagnose: the mates to leave out so the rest solve; mates that do not hold
+    are suppressed one at a time, the last added first, until the rest hold."""
     culprits = [p[0] for p in mate_problems(asm) if getattr(p[0], "Suppressed", False)]
     live = [p[0] for p in mate_problems(asm) if not getattr(p[0], "Suppressed", False)]
     for j in reversed(live):
@@ -566,7 +644,7 @@ def diagnose(asm):
 
 
 class MateXpertWindow(ReportWindow):
-    ""
+    """SolidWorks' MateXpert: Analyze Problem, Diagnose, the mates not satisfied."""
 
     def __init__(self):
         super().__init__("MateXpert", ["Mate", "Components", "Problem"])
@@ -606,7 +684,7 @@ class MateXpertWindow(ReportWindow):
 
 
 def matexpert():
-    ""
+    """The MateXpert PropertyManager (asmevalpm), as SolidWorks."""
     from . import asmevalpm
     return asmevalpm.matexpert()
 
@@ -672,7 +750,7 @@ def _all_components(asm):
 
 
 def more_statistics(asm):
-    ""
+    """The counts SolidWorks' AssemblyXpert adds to the ones above."""
     from . import asmcore
     allc = _all_components(asm)
     subs = [c for c, _d in allc if asmcore.is_subassembly(c)]
@@ -713,14 +791,14 @@ def more_statistics(asm):
     }
 
 
-LARGE_COUNT = 500
+LARGE_COUNT = 500      # SolidWorks' default "Use Large Assembly Mode ... more than 500 components"
 HEAVY_TRIANGLES = 500000
-DETAILED_TRIANGLES = 5000
+DETAILED_TRIANGLES = 5000     # SolidWorks 2025: parts over this many graphics triangles are listed to simplify
 
 
 def xpert_checks(asm, stats=None):
-    ""
-
+    """SolidWorks' AssemblyXpert checks: [(status, text, components, fix name or "")] where status
+    is "warning" or "ok"."""
     from . import asmcore
     stats = stats or statistics(asm)
     out = []
@@ -803,7 +881,7 @@ def xpert_fix(asm, fix, comps):
         asmlarge.set_mode(True)
         return True
     if fix == "open":
-
+        # SolidWorks 2025: the part opened straight from Performance Evaluation (the first one picked)
         from . import asmmenu
         return bool(comps) and asmmenu.open_part(comps[0])
     return False
@@ -829,9 +907,9 @@ MATE_TIME_LIMIT = 60    # at most this many mates are timed one by one (the firs
 
 
 def mate_times(asm, limit=MATE_TIME_LIMIT):
-    ""
-
-
+    """SolidWorks' Performance Evaluation mate solve times: [(mate, seconds)], slowest first.
+    Each mate's time is what the solve takes with it less what it takes with that mate left out
+    (never below zero). The components and every mate's suppression go back as they were."""
     import UtilsAssembly
     from . import asmcore
     live = [j for j in asmcore.mates(asm) if not getattr(j, "Suppressed", False) and not asmcore.mate_error(j)]
@@ -881,15 +959,52 @@ def component_triangles(asm, top=10):
 
 
 SECTIONS = ("Rebuild Performance", "Graphics Performance", "Mate Performance", "Settings Performance", "Statistics")
+# SolidWorks' Performance Evaluation opens with its own Open Performance section (the time to open
+# and the components slowest to open) and saves the report to a file (Save File...). Off by default.
+PERF_SW_PARAM = "PerformanceEvaluationSW"
+
+
+def perf_sw_on():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PERF_SW_PARAM, False)
+
+
+def sections():
+    return (("Open Performance",) + SECTIONS) if perf_sw_on() else SECTIONS
+
+
+def report_html(title, rows):
+    """rows: [(level, status, text)] level 0 = a section, 1 = a row under it. An HTML page."""
+    import html
+    marks = {"warning": "&#9888;", "ok": "&#10004;", "info": "&#8505;"}
+    out = ["<!DOCTYPE html>", "<html><head><meta charset=\"utf-8\"><title>%s</title>" % html.escape(title),
+           "<style>body{font-family:Segoe UI,Arial,sans-serif;font-size:10pt}h2{font-size:11pt;margin:12px 0 4px}"
+           "td{padding:1px 6px;vertical-align:top}.warning{color:#b36b00}</style></head><body>",
+           "<h1>%s</h1>" % html.escape(title)]
+    open_table = False
+    for level, status, text in rows:
+        if level == 0:
+            if open_table:
+                out.append("</table>")
+            out.append("<h2>%s %s</h2><table>" % (marks.get(status, ""), html.escape(text)))
+            open_table = True
+        else:
+            if not open_table:
+                out.append("<table>")
+                open_table = True
+            out.append("<tr class=\"%s\"><td>%s</td><td>%s</td></tr>" % (status, marks.get(status, ""), html.escape(text)))
+    if open_table:
+        out.append("</table>")
+    out.append("</body></html>")
+    return "\n".join(out) + "\n"
 CHECK_SECTION = {"verify": "Settings Performance", "large": "Settings Performance", "rigid": "Mate Performance",
                  "matexpert": "Mate Performance"}
 
 
 class AssemblyXpertWindow(ReportWindow):
-    ""
-
-
-
+    """SolidWorks' Performance Evaluation of an assembly (it took over AssemblyXpert): its
+    sections (Rebuild, Graphics, Mate and Settings Performance, Statistics), each check with a
+    warning or OK mark; clicking a check picks its components, and Fix (the button or the
+    right-click) does what the check suggests where it can."""
 
     ICONS = {"warning": "warning", "ok": "ok", "info": "information"}
 
@@ -903,6 +1018,13 @@ class AssemblyXpertWindow(ReportWindow):
         self.fix_button.clicked.connect(self.fix_current)
         self.options.addStretch(1)
         self.options.addWidget(self.fix_button)
+        self.save_file = None
+        if perf_sw_on():
+            self.save_file = QtWidgets.QPushButton("Save File...")
+            self.save_file.setObjectName("SWPerformanceSaveFile")
+            self.save_file.setToolTip("Saves the report as a web page (.html)")
+            self.save_file.clicked.connect(lambda *_: self.ask_save())
+            self.options.addWidget(self.save_file)
         self.table.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._menu)
         self.table.itemSelectionChanged.disconnect()
@@ -910,8 +1032,44 @@ class AssemblyXpertWindow(ReportWindow):
         self.stats = {}
         self.checks = []
 
+    def report_rows(self):
+        out = []
+        for i in range(self.table.topLevelItemCount()):
+            h = self.table.topLevelItem(i)
+            out.append((0, h.data(0, QtCore.Qt.UserRole + 1) or "ok", h.text(1)))
+            for k in range(h.childCount()):
+                c = h.child(k)
+                out.append((1, c.data(0, QtCore.Qt.UserRole + 1) or "info", c.text(1)))
+        return out
+
+    def save_report(self, path):
+        doc = App.ActiveDocument
+        title = "Performance Evaluation - %s" % (doc.Label if doc is not None else "")
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(report_html(title, self.report_rows()))
+        return path
+
+    def ask_save(self):
+        doc = App.ActiveDocument
+        start = "%s Performance Evaluation.html" % (doc.Label if doc is not None else "Assembly")
+        try:
+            import os
+            if doc is not None and doc.FileName:
+                start = os.path.join(os.path.dirname(doc.FileName), start)
+        except Exception as _fw_err:
+            _fw_log("asmevaluate.py:perf-save-dir", _fw_err)
+        path, _flt = QtWidgets.QFileDialog.getSaveFileName(self, "Save File", start, "Web page (*.html)")
+        if path:
+            if not path.lower().endswith((".html", ".htm")):
+                path += ".html"
+            try:
+                self.save_report(path)
+            except Exception as error:
+                QtWidgets.QMessageBox.warning(self, "Save File", "The report could not be saved:\n%s" % error)
+
     def _row(self, parent, status, text, check=None, comps=()):
         it = QtWidgets.QTreeWidgetItem(["", text])
+        it.setData(0, QtCore.Qt.UserRole + 1, status)
         from . import msgicons
         it.setIcon(0, msgicons.icon(self.ICONS[status]))
         it.setToolTip(0, {"warning": "Warning", "ok": "OK", "info": "Information"}[status])
@@ -930,7 +1088,7 @@ class AssemblyXpertWindow(ReportWindow):
         self.table.clear()
         self.rows = []
         heads = {}
-        for name in SECTIONS:
+        for name in sections():
             h = QtWidgets.QTreeWidgetItem(["", name])
             f = h.font(1)
             f.setBold(True)
@@ -945,12 +1103,15 @@ class AssemblyXpertWindow(ReportWindow):
                 _fw_log("asmevaluate.py:930", _fw_err)
         times.sort(key=lambda t: -t[1])
         opened = open_time(asm)
+        open_head = heads.get("Open Performance", heads["Rebuild Performance"])
         if opened:
             st = opened.get("stages", {})
-            self._row(heads["Rebuild Performance"], "info", "Total time to open the assembly: %s s (reading %s s, components %s s, display %s s)" %
+            self._row(open_head, "info", "Total time to open the assembly: %s s (reading %s s, components %s s, display %s s)" %
                       (_f(opened["total"], 2), _f(st.get("reading", 0), 2), _f(st.get("components", 0), 2), _f(st.get("display", 0), 2)))
         else:
-            self._row(heads["Rebuild Performance"], "info", "Total time to open the assembly: not opened from a file in this session")
+            self._row(open_head, "info", "Total time to open the assembly: not opened from a file in this session")
+        for c, t in (slowest_opens(asm)[:10] if open_time_on() or perf_sw_on() else []):      # SolidWorks: the components slowest to open
+            self._row(open_head, "info", "Open time of %s: %s s" % (_label(c), _f(t, 3)), None, [c])
         for c, t in times[:20]:
             self._row(heads["Rebuild Performance"], "info", "%s: %s s" % (_label(c), _f(t, 3)), None, [c])
         for i, (status, text, comps, fix) in enumerate(self.checks):
@@ -979,6 +1140,7 @@ class AssemblyXpertWindow(ReportWindow):
                         self.checks[h.child(i).data(0, QtCore.Qt.UserRole)][0] == "warning" for i in range(h.childCount()))
             from . import msgicons
             h.setIcon(0, msgicons.icon(self.ICONS["warning" if worst else "ok"]))
+            h.setData(0, QtCore.Qt.UserRole + 1, "warning" if worst else "ok")
         self.table.expandAll()
         self.table.resizeColumnToContents(0)
         warn = sum(1 for c in self.checks if c[0] == "warning")
@@ -1044,8 +1206,8 @@ def assembly_performance():
 
 # ============================================================================= Previous Release Check
 def release_needs(doc=None):
-    ""
-
+    """[(object, needs)] for the objects that need more than plain FreeCAD 0.21 to open: Python
+    objects (FreeWorks or another add-on) and FreeCAD 1.0's Assembly objects."""
     doc = doc or App.ActiveDocument
     out = []
     if doc is None:
@@ -1062,7 +1224,7 @@ def release_needs(doc=None):
 
 
 class ReleaseCheckWindow(ReportWindow):
-    ""
+    """SolidWorks' Previous Release Check: what an older setup cannot open."""
 
     def __init__(self):
         super().__init__("Previous Release Check", ["Item", "Needs"])
@@ -1142,7 +1304,7 @@ CATALOG = (
      "What an older setup cannot open.", None),
 )
 
-
+# SolidWorks' assembly Evaluate tab (names to confirm on Ati's SolidWorks)
 EVALUATE = (
     ("large", "DesignStudy", None),
     ("large", "Interference", None),

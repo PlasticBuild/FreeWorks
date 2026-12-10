@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Move Face: offset, translate or rotate faces of the part directly.
 
+SolidWorks: Insert > Face > Move. Pick faces; Offset moves each face along its own normal by a
+distance (a hole wall offset outwards makes the hole smaller), Translate moves them by
+Delta X / Delta Y / Delta Z. Neighbouring faces stretch to follow, and the result is a feature
+in the tree.
 
-
-
-
-
-
-
-
+Here: PartDesign::FeatureAdditivePython. Every picked face is grown (offset) or swept
+(translate) into a slab; a slab outside the material is added, one inside is taken away.
+"""
 
 _FW_SEEN = set()
 
@@ -108,7 +108,7 @@ def _tube(face):
 
 
 def _rigid(base, face, mode, delta, axis, angle):
-    ""
+    """SolidWorks moves a whole hole (or round boss) as one: the old one filled, the new one cut."""
     plug = _tube(face)
     if plug is None:
         return None
@@ -287,9 +287,9 @@ class MoveFacePanel:
         self.faces = QtWidgets.QListWidget()
         self.faces.setMaximumHeight(64)
         self.faces.setToolTip("Faces to move: pick them in the graphics area (pick again to remove)")
-        self.faces.setProperty("swpickbox", True)
+        self.faces.setProperty("swpickbox", True)       # a selection box: SolidWorks' blue strip, as the other pick boxes
         form.addRow(self.faces)
-
+        # SolidWorks: the values sit in their own Parameters group under Move Face
         self.params = QtWidgets.QWidget()
         self.params.setObjectName("SWMoveFaceParameters")
         self.params.setWindowTitle("Parameters")
@@ -511,7 +511,7 @@ class _Command:
             return False
         from . import simplefeature as _sf
         body = _sf.body_of(doc)
-        return body is not None and _sf.has_solid(body)
+        return body is not None and _sf.has_solid(body)       # greyed in an empty part, as SolidWorks
 
     def Activated(self):
         make(faces=_picked_faces())

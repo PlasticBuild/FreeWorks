@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Component Preview on the Assembly tab: the picked component alone in a window of
+its own beside the assembly, to turn and zoom on its own and to pick its faces and edges from
+(a pick there is a pick on the component in the assembly, so Mate takes it). Click the button
+again, or close the window, to end it.
 
-
-
-
-
-
-
-
+The window is a FreeCAD viewer with the component's own scene node (so it draws where the
+component sits); FreeCAD's viewer does not pick in a scene it was handed, so a click there is
+ray-picked here and turned into the assembly pick of the face or edge under it.
+"""
 
 _FW_SEEN = set()
 
@@ -110,7 +110,7 @@ def _fill_light(assembly_view, view, root):
 
 
 def _beside():
-    ""
+    """The assembly and the preview side by side, as SolidWorks splits the graphics area."""
     mdi = _mdi()
     if mdi is None:
         return

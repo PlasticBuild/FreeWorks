@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The FreeCAD drawing tools SolidWorks has no button for (Ati: users must never lose a FreeCAD feature;
+the extra tabs stay, merged into the SolidWorks-style interface).
 
+Before this, 27 TechDraw toolbar commands were only under Add-Ins > All FreeCAD Tools (rcmenus/reach-1113).
+They now sit on an extra drawing CommandManager tab, "Drawing Tools", after the SolidWorks drawing tabs,
+and in Tools > Drawing Tools, grouped the way SolidWorks groups its drawing tabs: sheet, views, dimensions,
+line format, centerlines and cosmetic geometry, annotation. FreeCAD's group buttons (one button with a
+drop-down) are opened up into their single commands, each in a flyout or a submenu.
 
-
-
-
-
-
-
-
-
-
+The tab is the drawing's own (catalog.drawing_tabs is wrapped here, like fcextratabs wraps the assembly
+tabs); hide it from the tab row like any extra tab (CommandManager HiddenTabs). Buttons whose command this
+FreeCAD does not have are dropped, never shown dead."""
 
 _FW_SEEN = set()
 
@@ -149,7 +149,7 @@ KEYS = (
     ("TDX_RichText", "Rich Text Annotation", "TechDraw_RichTextAnnotation", "A formatted text block, with or without a leader."),
 )
 NATIVE = {k: n for k, _l, n, _t in KEYS}
-OWN = "FreeWorks_"
+OWN = "FreeWorks_"          # each button runs FreeWorks_TDX_..., which runs FreeCAD's command (see ToolCommand)
 
 STACK = ("TDX_StackTop", "TDX_StackBottom", "TDX_StackUp", "TDX_StackDown")
 SECTION = ("TDX_SectionView", "TDX_ComplexSection")
@@ -170,7 +170,7 @@ OTHER_VIEWS = ("TDX_ActiveView", "TDX_DraftView", "TDX_ArchView", "TDX_ClipAdd")
 CASCADE = ("TDX_HCascade", "TDX_VCascade", "TDX_OCascade", "TDX_HPosChain", "TDX_VPosChain", "TDX_OPosChain")
 EDIT_COSMETIC = ("TDX_Eraser", "TDX_AlignVertH", "TDX_AlignVertV")
 
-
+# the tab, grouped like SolidWorks' drawing tabs: sheet | views | dimensions | line format | centerlines | cosmetic | annotation
 LAYOUT = (
     ("stack", (("TDX_FillTemplate", None), ("TDX_Redraw", None), ("TDX_StackTop", STACK))),
     ("stack", (("TDX_MoveView", SHARE),)),
@@ -263,9 +263,9 @@ def layout(have=None):
 
 
 class ToolCommand:
-    ""
-
-
+    """One FreeCAD drawing tool under its own name. FreeCAD keeps the button state of its TechDraw
+    commands only while its TechDraw workbench is in front, so on the FreeWorks tab their own QAction stayed
+    greyed although the command could run (bench tdtools165); this asks the command itself each time."""
 
     def __init__(self, key, label, native, tip):
         self.key, self.label, self.native, self.tip = key, label, native, tip
@@ -302,7 +302,7 @@ class ToolCommand:
     def Activated(self):
         _close_view_pm()
         if self.native in SECTION_TOOLS and not _view_picked():
-
+            # FreeCAD says "No base view selected"; SolidWorks' Section View PropertyManager asks for the view
             try:
                 if "FreeWorks_DrawSectionView" in Gui.listCommands():
                     Gui.runCommand("FreeWorks_DrawSectionView", 0)
@@ -312,7 +312,7 @@ class ToolCommand:
         want = PICK_COUNT.get(self.native)
         if want and not _fits(want[0]):
             # FreeCAD's tool would only say "Wrong selection" / "No sub-elements selected": its page says what to
-
+            # pick and starts the tool once that is picked (SolidWorks' PropertyManager waits the same way)
             try:
                 from . import toolfirst
                 if toolfirst.show_wait(OWN + self.key, self.key, want[1], want[0]) is not None:
@@ -329,7 +329,7 @@ class ToolCommand:
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: Drawing Tools pick: %s\n" % error)
         try:
-            from . import drawscene
+            from . import drawscene     # the views' faces take clicks only while a tool needs one (SolidWorks)
             if self.native in FACES_FIRST and not _face_picked():
                 drawscene.face_mode(run=self.native)        # pick the face, the tool then runs on it
                 return
@@ -475,9 +475,9 @@ def _face_picked():
 
 
 def _close_view_pm():
-    ""
-
-
+    """As in SolidWorks, a tool started while a view's Drawing View PM is open closes that PM first (FreeCAD's
+    tools refuse to start with a task dialog open: "Close the active task dialog and try again"). What was
+    picked stays picked."""
     try:
         from . import drawings as D
         if not (D.VIEW_PM and Gui.Control.activeDialog()):
@@ -494,8 +494,8 @@ def _close_view_pm():
 
 
 def _add_commands():
-    ""
-
+    """FreeWorks' names of the tools, without loading TechDraw's GUI at start-up (drawings.load_icons loads it
+    1.5 s later): each asks for its FreeCAD command when it runs, and the tab leaves out what is missing."""
     have = set(Gui.listCommands())
     for key, label, native, tip in KEYS:
         if OWN + key not in have:
@@ -535,7 +535,7 @@ def install():
             return tuple(tabs)
         spec = layout()
         if spec:
-            tabs.append((TAB, spec))
+            tabs.append((TAB, spec))    # after the SolidWorks drawing tabs, so theirs keep their places
         return tuple(tabs)
 
     drawing_tabs._fw_tdx = True

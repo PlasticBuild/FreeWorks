@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' File menu commands that FreeCAD has no match for: Page Setup, Print Preview, Print
+(SolidWorks' own Print box), Print3D, Pack and Go, Send To, Find References, Open Drawing and\nBrowse Recent Folders.
 
-
-
-
-
-
-
-
-
-
+Print draws the active view on the printer as SolidWorks prints a part: the model, scaled to fit
+the page inside the margins, in the orientation set in Page Setup. FreeCAD's own Print box is Qt's,
+and stock FreeCAD on Windows ships without Qt's printer plugin: Qt then says "Cannot be used on
+non-native printers" and no box opens (run27). So the printers come from Windows itself
+(winspool, read with ctypes) and the page is drawn through GDI; with Qt's plugin present the
+same box prints through Qt instead. "Save as PDF" is always in the list and needs no printer. "Microsoft Print to PDF" and "Print to file" write the file
+named in a Save box, as SolidWorks does.
+"""
 
 _FW_SEEN = set()
 
@@ -139,7 +139,7 @@ def _is_drawing(doc=None):
 
 
 class PageSetupDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Page Setup: Resolution and scale, Paper, Orientation, Drawing color."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -147,7 +147,7 @@ class PageSetupDialog(QtWidgets.QDialog):
         self.setWindowTitle("Page Setup")
         s = page_settings(own_margins=True)
         lay = QtWidgets.QVBoxLayout(self)
-
+        # SolidWorks: the settings used are the system's (Tools > Options > Document Properties) or this
         # document's own; the document's are kept in the document
         self.use_system = QtWidgets.QRadioButton("Use system settings")
         self.use_system.setObjectName("SWStyle_PageSetupSystem")
@@ -201,11 +201,11 @@ class PageSetupDialog(QtWidgets.QDialog):
             self.colours.append(b)
         lay.addWidget(colour)
 
-
+        # fh229: SolidWorks' Page Setup has no margins; they are in Print > Margins... (MarginsDialog)
         self.margin_values = list(s["margins"])
 
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
-                                        | QtWidgets.QDialogButtonBox.Help)
+                                        | QtWidgets.QDialogButtonBox.Help)       # filemenu-1119: SW's Help
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         bb.helpRequested.connect(self._help)
@@ -244,7 +244,7 @@ class PageSetupDialog(QtWidgets.QDialog):
 
 
 class MarginsDialog(QtWidgets.QDialog):
-    ""
+    """fh229: SolidWorks' Margins box (Print > Margins...): Use printer's margins, or Top, Bottom, Left, Right."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -341,7 +341,7 @@ def _win_printers():
         return [], ""
 
 
-SAVE_PDF = "Save as PDF"
+SAVE_PDF = "Save as PDF"     # FreeWorks' own entry: writes the page with Qt, needs no printer
 
 
 def printers():
@@ -394,14 +394,14 @@ def print_pdf(target):
 
 # ------------------------------------------------------------------ the page picture
 def view_image(width, height):
-    ""
+    """The active 3D view drawn at width x height pixels (white background, as SolidWorks prints)."""
     view = Gui.ActiveDocument.ActiveView
     fd, path = tempfile.mkstemp(suffix=".png")
     os.close(fd)
     try:
         from . import printextras
         background = "Current" if printextras.print_background() else "White"
-
+        # fh202: the SolidWorks scene behind the model (scenebg) is a part of the scene, so "White" left it in:
         # the page printed the dark scene. Without Print background it is taken out while the picture is made
         taken = [] if background == "Current" else _take_scene(view)
         try:
@@ -572,8 +572,8 @@ def print_gdi(name, copies, to_file):
 
 
 class PrintDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Print box: Document Printer (Name, Status, Where), Print range, copies,
+    Print to file, Page Setup..."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -594,7 +594,7 @@ class PrintDialog(QtWidgets.QDialog):
                                               "Save as PDF writes a PDF file")
         self.status.setWordWrap(True)
         bl.addWidget(self.status)
-
+        # SolidWorks' buttons beside the printer: Properties..., Page Setup..., Header/Footer..., Margins...
         from . import printextras
         buttons = QtWidgets.QHBoxLayout()
         for text, name, slot in (("Properties...", "SWStyle_PrintProperties", self._properties),
@@ -633,7 +633,7 @@ class PrintDialog(QtWidgets.QDialog):
         self.sheets.setObjectName("SWStyle_PrintSheetList")
         self.sheets.setPlaceholderText("1,3,5-7")
         # filemenu-1119: typing sheet numbers picks Sheets: (no greyed field); a part or an assembly has no
-
+        # sheets, so its Print range is just All, as in SolidWorks
         self.sheets.textEdited.connect(lambda _t: self.range_sheets.setChecked(True))
         drawing = _is_drawing()
         for w in (self.range_current, self.range_sheets, self.sheets):
@@ -672,7 +672,7 @@ class PrintDialog(QtWidgets.QDialog):
         lay.addWidget(bb)
 
     def sheet_range(self):
-        ""
+        """'all', 'current' or the sheet numbers typed (SolidWorks' Sheets: 1,3,5-7)."""
         if self.range_current.isChecked():
             return "current"
         if self.range_sheets.isChecked():
@@ -737,19 +737,19 @@ PAPER_IN = {"Letter": (8.5, 11.0), "Legal": (8.5, 14.0), "Tabloid": (11.0, 17.0)
 
 
 class PrintPreviewDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Print Preview: the page as it will print, with Print..., Page Setup... and Close.
+    FreeCAD's Print Preview is Qt's and needs the printer plugin stock FreeCAD lacks."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
         self.setObjectName("SWStyle_PrintPreview")
         self.setWindowTitle("Print Preview")
         self.resize(900, 760)
-
+        # PP-1 (look audit BB31): SolidWorks' Print Preview fills the window with the page fitted
         self.setWindowState(self.windowState() | Qt.WindowMaximized)
         lay = QtWidgets.QVBoxLayout(self)
         bar = QtWidgets.QHBoxLayout()
-        self.zoom = 1.0
+        self.zoom = 1.0         # filemenu-1119: SolidWorks' Zoom In / Zoom Out and Help on the preview bar
         for text, slot in (("Print...", self._print), ("Page Setup...", self._setup), ("Zoom In", self.zoom_in),
                            ("Zoom Out", self.zoom_out), ("Close", self.reject), ("Help", self._help)):
             b = QtWidgets.QPushButton(text)
@@ -831,10 +831,10 @@ def _drawing_page():
 
 
 class DrawingPreviewDialog(QtWidgets.QDialog):
-    ""
-
-
-
+    """fh235 (look audit BB32 PR-1): a drawing's Print Preview in the same SolidWorks window as a part's: Print...,
+    Page Setup..., Next Page / Prev Page / Two Page (several sheets), Zoom In, Zoom Out, Close, Help. The sheets are
+    drawn by the drawing printer (drawprint.print_pages, each sheet with its own Page Setup). FreeCAD's own Qt preview
+    (fit width, zoom combo, view modes) is not shown any more."""
 
     def __init__(self, doc, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -955,8 +955,8 @@ def references(doc=None):
 
 
 def derived_files(docs):
-    ""
-
+    """fh228: [(document, file)] the part files that docs' Insert Part, Mirror Part and Derive Part
+    features read (SolidWorks' Find References lists a derived part's parent part)."""
     out = []
     try:
         from . import insertpart
@@ -995,7 +995,7 @@ def _stored_links(doc):
 
 
 class FindReferencesDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Find References: every file the document uses, with its folder; Copy Files..."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -1003,32 +1003,65 @@ class FindReferencesDialog(QtWidgets.QDialog):
         self.setWindowTitle("Find References")
         self.resize(640, 300)
         lay = QtWidgets.QVBoxLayout(self)
+        # fh270 (SW read 1127b F198): Include broken references (ticked) and Nested view / Flat view above the list;
+        # Print..., Copy List, Copy Files..., Close, Help under it
+        top = QtWidgets.QHBoxLayout()
+        top.addStretch(1)
+        self.broken = QtWidgets.QCheckBox("Include broken references", self)
+        self.broken.setObjectName("SWStyle_FindReferencesBroken")
+        self.broken.setChecked(True)
+        self.nested = QtWidgets.QRadioButton("Nested view", self)
+        self.nested.setObjectName("SWStyle_FindReferencesNested")
+        self.flat_view = QtWidgets.QRadioButton("Flat view", self)
+        self.flat_view.setObjectName("SWStyle_FindReferencesFlat")
+        self.nested.setChecked(True)
+        views = QtWidgets.QButtonGroup(self)
+        for w in (self.broken, self.nested, self.flat_view):
+            top.addSpacing(12)
+            top.addWidget(w)
+        views.addButton(self.nested)
+        views.addButton(self.flat_view)
+        lay.addLayout(top)
         self.table = QtWidgets.QTreeWidget()
+        self.table.setObjectName("SWStyle_FindReferencesTable")
         self.table.setHeaderLabels(["Name", "In Folder"])
         self.table.setRootIsDecorated(False)
         self.table.resizeColumnToContents(0)
         lay.addWidget(self.table)
-        self.broken = QtWidgets.QCheckBox("Include broken references", self)
-        self.broken.setObjectName("SWStyle_FindReferencesBroken")
         self.broken.toggled.connect(lambda _on: self.fill())
-
-        self.nested = QtWidgets.QCheckBox("Show nested view", self)
-        self.nested.setObjectName("SWStyle_FindReferencesNested")
         self.nested.toggled.connect(lambda _on: self.fill())
         row = QtWidgets.QHBoxLayout()
-        row.addWidget(self.nested)
-        row.addWidget(self.broken)
         row.addStretch(1)
+        for text, name, slot in (("Print...", "SWStyle_FindReferencesPrint", self.print_list),
+                                 ("Copy List", "SWStyle_FindReferencesCopyList", self.copy_list),
+                                 ("Copy Files...", "SWStyle_FindReferencesCopyFiles", self.copy_files),
+                                 ("Close", "SWStyle_FindReferencesClose", self.reject),
+                                 ("Help", "SWStyle_FindReferencesHelp", self._help)):
+            b = QtWidgets.QPushButton(text, self)
+            b.setObjectName(name)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _=False, f=slot: f())
+            row.addWidget(b)
+            if text == "Print...":
+                self.print_button = b
         lay.addLayout(row)
-        bb = QtWidgets.QDialogButtonBox()
-        copy = bb.addButton("Copy Files...", QtWidgets.QDialogButtonBox.ActionRole)
-        copy.clicked.connect(self.copy_files)
-        self.print_button = bb.addButton("Print...", QtWidgets.QDialogButtonBox.ActionRole)
-        self.print_button.clicked.connect(self.print_list)
-        bb.addButton(QtWidgets.QDialogButtonBox.Close).clicked.connect(self.reject)
-        bb.addButton(QtWidgets.QDialogButtonBox.Help).clicked.connect(self._help)
-        lay.addWidget(bb)
         self.fill()
+
+    def list_text(self):
+        """The list as text: one file a line, Name and In Folder split by a tab, nested rows indented."""
+        lines = []
+        it = QtWidgets.QTreeWidgetItemIterator(self.table)
+        while it.value():
+            row, depth, up = it.value(), 0, it.value().parent()
+            while up is not None:
+                depth, up = depth + 1, up.parent()
+            lines.append("%s%s\t%s" % ("    " * depth, row.text(0), row.text(1)))
+            it += 1
+        return "\n".join(lines)
+
+    def copy_list(self):
+        """Copy List: the list on the clipboard, to paste in a mail or a spreadsheet."""
+        QtWidgets.QApplication.clipboard().setText(self.list_text())
 
     def _help(self):
         try:
@@ -1040,13 +1073,13 @@ class FindReferencesDialog(QtWidgets.QDialog):
             _fw_log("filecmds.py:findref_help", _fw_err)
 
     def broken_references(self):
-        ""
+        """Links whose document is not loaded (SolidWorks' broken references): [(object, file)]."""
         out = []
         doc = App.ActiveDocument
         if doc is None:
             return out
         try:
-
+            # open127: the part file each broken component wants, where it was looked for (SolidWorks lists the
             # file, not the component); FreeCAD's App::Link has no LinkedFile, so the rows said "not found".
             # refs129 (Reviewer): the folder from the stored path ("../parts/Bolt.FCStd"), not the assembly's
             from . import asmrefopts
@@ -1130,8 +1163,8 @@ class FindReferencesDialog(QtWidgets.QDialog):
             (document.print_ if hasattr(document, "print_") else document.print)(printer)
 
     def copy_files(self):
-        ""
-
+        """Copy Files...: every listed file into one folder; the copied documents use the copies (SolidWorks finds
+        them beside the copied assembly; FreeCAD's links keep their stored paths, so they are written again)."""
         docs = references()
         changed = [d for d in docs if d.FileName and _modified(d)]
         if changed:
@@ -1197,7 +1230,7 @@ def _modified(doc):
 
 
 def _broken_red():
-    ""
+    """Find References' broken rows: SolidWorks' red on Light, a light red on Dark and AMOLED (readable)."""
     try:
         from . import style
         if style.dark():
@@ -1212,9 +1245,9 @@ def _is_drawing_doc(doc):
 
 
 def pack_parents(docs):
-    ""
-
-
+    """Nested view: each document under the closest document in the list that uses it (an assembly's
+    parts under it, a sub-assembly's parts under the sub-assembly). Drawings stay at the top, as
+    SolidWorks lists them beside the model. {document name: parent document name}"""
     docs = [d for d in docs if d is not None]
     uses = {}
     for d in docs:
@@ -1231,7 +1264,7 @@ def pack_parents(docs):
 
 
 def _pack_file_info(doc, path):
-    ""
+    """Pack and Go's Size, Type and Date Modified for one file, as SolidWorks lists them."""
     size = when = ""
     try:
         if path and os.path.isfile(path):
@@ -1261,6 +1294,17 @@ def _pack_file_info(doc, path):
     return [size, kind, when]
 
 
+class _ZipPath:
+    """fh270: Pack and Go's zip file is the one path box with Save as zip file ticked (SolidWorks 2024)."""
+
+    def __init__(self, edit):
+        self.edit = edit
+
+    def text(self):
+        t = self.edit.text().rstrip("\\/")
+        return t if t.lower().endswith(".zip") else t + ".zip"
+
+
 class _NeitherTicked:
     """fh198: Pack and Go keeps the full folder paths when neither Flatten box is ticked."""
 
@@ -1277,8 +1321,8 @@ class _NeitherTicked:
 
 
 class PackAndGoDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Pack and Go: the files with their Save To Name and Save To Folder, Save to folder
+    or Save to Zip file, Flatten to single folder, Add prefix / Add suffix, Save."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -1287,37 +1331,46 @@ class PackAndGoDialog(QtWidgets.QDialog):
         self.resize(980, 620)           # filehandling88: room for the file list (it showed two rows)
         self.docs = references()
         lay = QtWidgets.QVBoxLayout(self)
-
-        # Include suppressed components, Include custom / default decals, appearances and scenes
+        # fh270: SolidWorks 2024's Pack and Go as read (SW read 1127b F198): the line on top, the Include boxes in two
+        # columns, File Locations... and Nested / Flat view over the list, the counts and Select / Replace... under it,
+        # Save to This PC with Save as zip file, Add prefix / suffix and Email after packaging beside the three Flatten
+        # choices. Left out: Include default decals, appearances and scenes (FreeCAD has no default library to pack)
+        # and Save to previous version (a SolidWorks file version); Include suppressed components only for an assembly
+        # (SolidWorks greys it for a part or a drawing)
+        lead = QtWidgets.QLabel("Select files to be saved to the specified Pack and Go folder.", self)
+        lead.setObjectName("SWStyle_PackLead")
+        lay.addWidget(lead)
         inc = QtWidgets.QGridLayout()
         self.include = {}
-        for i, (key, text, on) in enumerate((("drawings", "Include drawings", False),
-                                             ("simulation", "Include simulation results", False),
-                                             ("toolbox", "Include Toolbox components", True),
-                                             ("suppressed", "Include suppressed components", True),
-                                             ("custom_decals", "Include custom decals, appearances and scenes", True))):
-            # exportopts-1119: no "Include default decals": FreeCAD has no default decal library to pack
+        assembly = any(o.TypeId == "Assembly::AssemblyObject" for d in self.docs for o in d.Objects)
+        for key, text, on, at in (("drawings", "Include drawings", False, (0, 0)),
+                                  ("simulation", "Include simulation results", False, (0, 1)),
+                                  ("toolbox", "Include Toolbox components", True, (1, 0)),
+                                  ("custom_decals", "Include custom decals, appearances and scenes", True, (1, 1)),
+                                  ("suppressed", "Include suppressed components", True, (2, 0))):
             c = QtWidgets.QCheckBox(text)
             c.setObjectName("SWStyle_PackInclude_" + key)
             c.setChecked(on)
             c.toggled.connect(self._fill)
-            inc.addWidget(c, i // 2, i % 2)
+            if key == "suppressed" and not assembly:
+                c.setVisible(False)
+            inc.addWidget(c, *at)
             self.include[key] = c
         lay.addLayout(inc)
-        self.table = QtWidgets.QTreeWidget()
-        self.table.setObjectName("SWStyle_PackTable")
-
-        self.table.setHeaderLabels(["Name", "In Folder", "Save To Name", "Save To Folder", "Size", "Type",
-                                    "Date Modified"])
-        self.table.setRootIsDecorated(False)
-        self.table.setEditTriggers(QtWidgets.QTreeWidget.DoubleClicked | QtWidgets.QTreeWidget.EditKeyPressed)
-        self.table.itemChanged.connect(self._renamed)
-        self.renames = {}       # source path -> Save To Name typed
-        self.excluded = set()
-        self.table.setMinimumHeight(200)
-        lay.addWidget(self.table, 1)
-        tools = QtWidgets.QHBoxLayout()
-
+        where = QtWidgets.QHBoxLayout()
+        where.addStretch(1)
+        locations = QtWidgets.QPushButton("File Locations...", self)
+        locations.setObjectName("SWStyle_PackFileLocations")
+        locations.setFlat(True)
+        locations.setCursor(Qt.PointingHandCursor)
+        locations.setStyleSheet("QPushButton { color: palette(link); border: none; padding: 2px 4px; }"
+                                " QPushButton:hover { text-decoration: underline; }")
+        locations.setToolTip("Where FreeCAD looks for the files a document references")
+        locations.clicked.connect(self._file_locations)
+        where.addWidget(locations)
+        lay.addLayout(where)
+        views_row = QtWidgets.QHBoxLayout()
+        views_row.addStretch(1)
         self.nested = QtWidgets.QRadioButton("Nested view")
         self.nested.setObjectName("SWStyle_PackNested")
         self.flat_view = QtWidgets.QRadioButton("Flat view")
@@ -1326,67 +1379,154 @@ class PackAndGoDialog(QtWidgets.QDialog):
         views = QtWidgets.QButtonGroup(self)
         for b in (self.nested, self.flat_view):
             views.addButton(b)
-            tools.addWidget(b)
-        self.nested.toggled.connect(self._fill)
+            views_row.addSpacing(12)
+            views_row.addWidget(b)
+        lay.addLayout(views_row)
+        self.table = QtWidgets.QTreeWidget()
+        self.table.setObjectName("SWStyle_PackTable")
+        # SolidWorks 2024's columns (New Filename, then Size, Type and Date Modified after Save To Folder)
+        self.table.setHeaderLabels(["Name", "In Folder", "New Filename", "Save To Folder", "Size", "Type",
+                                    "Date Modified"])
+        self.table.setRootIsDecorated(False)
+        self.table.setEditTriggers(QtWidgets.QTreeWidget.DoubleClicked | QtWidgets.QTreeWidget.EditKeyPressed)
+        self.table.itemChanged.connect(self._renamed)
+        self.renames = {}       # source path -> New Filename typed
+        self.excluded = set()   # exportopts-1119: rows unticked in the list (SolidWorks' check box per file)
+        self.table.setMinimumHeight(200)
+        lay.addWidget(self.table, 1)
+        tools = QtWidgets.QHBoxLayout()
+        self.counts = {}
+        for kind, spec in (("Assembly", ("ASSEMBLY_TAB", "Geoassembly")), ("Part", ("PART_TAB", "PartDesign_Body")),
+                           ("Drawing", ("", "TechDraw_PageDefault")), ("Other", None)):
+            pic = QtWidgets.QLabel(self)
+            try:
+                if spec:
+                    from . import newdoc
+                    icon = newdoc._icon(*spec)
+                else:
+                    icon = self.style().standardIcon(QtWidgets.QStyle.SP_FileIcon)
+                pic.setPixmap(icon.pixmap(16, 16))
+            except Exception as _fw_err:
+                _fw_log("filecmds.py:pack-count-icon", _fw_err)
+            pic.setToolTip({"Other": "Other files"}.get(kind, kind + "s"))
+            num = QtWidgets.QLabel("0", self)
+            num.setObjectName("SWStyle_PackCount_" + kind)
+            tools.addWidget(pic)
+            tools.addWidget(num)
+            tools.addSpacing(36)
+            self.counts[kind] = num
+        self.total = QtWidgets.QLabel("Total: 0", self)
+        self.total.setObjectName("SWStyle_PackTotal")
+        tools.addWidget(self.total)
+        tools.addStretch(1)
         replace = QtWidgets.QPushButton("Select / Replace...")
         replace.setObjectName("SWStyle_PackReplace")
         replace.clicked.connect(self._replace)
         tools.addWidget(replace)
-        tools.addStretch(1)
         lay.addLayout(tools)
 
-        dest = QtWidgets.QGroupBox()
-        dl = QtWidgets.QGridLayout(dest)
-        self.as_folder = QtWidgets.QRadioButton("Save to folder:")
-        self.as_zip = QtWidgets.QRadioButton("Save to Zip file:")
+        dest = QtWidgets.QGridLayout()
+        self.as_folder = QtWidgets.QRadioButton("Save to This PC")
+        self.as_folder.setObjectName("SWStyle_PackToPC")
         self.as_folder.setChecked(True)
         first = self.docs[0].FileName if self.docs else ""
         start = os.path.dirname(first) if first else os.path.expanduser("~")
         stem = os.path.splitext(os.path.basename(first))[0] if first else _doc_title()
         self.folder = QtWidgets.QLineEdit(os.path.join(start, stem + " Pack and Go"))
-        self.zip = QtWidgets.QLineEdit(os.path.join(start, stem + ".zip"))
-        for row, (radio, edit) in enumerate(((self.as_folder, self.folder), (self.as_zip, self.zip))):
-            browse = QtWidgets.QPushButton("Browse...")
-            browse.clicked.connect(lambda _=False, e=edit, z=(radio is self.as_zip): self._browse(e, z))
-            dl.addWidget(radio, row, 0)
-            dl.addWidget(edit, row, 1)
-            dl.addWidget(browse, row, 2)
-
-        self.minimal = QtWidgets.QCheckBox("Flatten to simplest folder structure")
-        self.minimal.setObjectName("SWStyle_PackMinimal")
-        self.flatten = QtWidgets.QCheckBox("Flatten to single folder")
-        self.flatten.setObjectName("SWStyle_PackFlatten")
-        self.flatten.setChecked(True)
-        self.keep_paths = _NeitherTicked(self.minimal, self.flatten)
-        for one, other in ((self.minimal, self.flatten), (self.flatten, self.minimal)):
-            one.toggled.connect(lambda on, o=other: on and o.setChecked(False))
-        dl.addWidget(self.minimal, 2, 0, 1, 2)
-        dl.addWidget(self.flatten, 3, 0, 1, 2)
-        self.email = QtWidgets.QCheckBox("E-mail after packaging")
-        self.email.setObjectName("SWStyle_PackEmail")
-        dl.addWidget(self.email, 6, 0, 1, 3)
+        self.folder.setObjectName("SWStyle_PackPath")
+        self.zip = _ZipPath(self.folder)
+        browse = QtWidgets.QPushButton("Browse...")
+        browse.setObjectName("SWStyle_PackBrowse")
+        browse.clicked.connect(lambda _=False: self._browse(self.folder, self.as_zip.isChecked()))
+        dest.addWidget(self.as_folder, 0, 0)
+        dest.addWidget(self.folder, 0, 1, 1, 2)
+        dest.addWidget(browse, 0, 3)
+        self.as_zip = QtWidgets.QCheckBox("Save as zip file")
+        self.as_zip.setObjectName("SWStyle_PackZip")
+        self.as_zip.toggled.connect(self._zip_toggled)
+        dest.addWidget(self.as_zip, 1, 0, 1, 2)
         self.prefix_on, self.prefix = QtWidgets.QCheckBox("Add prefix:"), QtWidgets.QLineEdit()
         self.suffix_on, self.suffix = QtWidgets.QCheckBox("Add suffix:"), QtWidgets.QLineEdit()
-        dl.addWidget(self.prefix_on, 4, 0)
-        dl.addWidget(self.prefix, 4, 1)
-        dl.addWidget(self.suffix_on, 5, 0)
-        dl.addWidget(self.suffix, 5, 1)
-        lay.addWidget(dest)
+        self.prefix.setObjectName("SWStyle_PackPrefix")
+        self.suffix.setObjectName("SWStyle_PackSuffix")
+        dest.addWidget(self.prefix_on, 2, 0)
+        dest.addWidget(self.prefix, 2, 1)
+        dest.addWidget(self.suffix_on, 3, 0)
+        dest.addWidget(self.suffix, 3, 1)
+        self.email = QtWidgets.QCheckBox("Email after packaging")
+        self.email.setObjectName("SWStyle_PackEmail")
+        dest.addWidget(self.email, 4, 0, 1, 2)
+        # fh198 -> fh270: SolidWorks 2024's three choices (Flatten to single folder is the default)
+        self.flatten = QtWidgets.QRadioButton("Flatten to single folder")
+        self.flatten.setObjectName("SWStyle_PackFlatten")
+        self.minimal = QtWidgets.QRadioButton("Flatten to minimal folders")
+        self.minimal.setObjectName("SWStyle_PackMinimal")
+        self.keep_paths = QtWidgets.QRadioButton("Keep full folder structure")
+        self.keep_paths.setObjectName("SWStyle_PackKeepPaths")
+        self.flatten.setChecked(True)
+        flat_group = QtWidgets.QButtonGroup(self)
+        for row, b in enumerate((self.flatten, self.minimal, self.keep_paths), 2):
+            flat_group.addButton(b)
+            dest.addWidget(b, row, 2, 1, 2)
+        dest.setColumnStretch(1, 1)
+        dest.setColumnStretch(2, 1)
+        lay.addLayout(dest)
         for w in (self.folder, self.prefix, self.suffix):
             w.textChanged.connect(self._fill)
-        for w in (self.prefix_on, self.suffix_on, self.flatten, self.minimal, self.as_folder, self.as_zip):
+        for w in (self.prefix_on, self.suffix_on, self.flatten, self.minimal, self.keep_paths, self.as_zip):
             w.toggled.connect(self._fill)
 
-        bb = QtWidgets.QDialogButtonBox()
-        self.save = bb.addButton("Save", QtWidgets.QDialogButtonBox.AcceptRole)
-        bb.addButton(QtWidgets.QDialogButtonBox.Cancel)
-        bb.addButton(QtWidgets.QDialogButtonBox.Help)
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        bb.helpRequested.connect(self._help)
-        lay.addWidget(bb)
+        foot = QtWidgets.QHBoxLayout()
+        foot.addStretch(1)
+        self.save = QtWidgets.QPushButton("Save", self)
+        self.save.setObjectName("SWStyle_PackSave")
+        self.save.setDefault(True)
+        self.save.clicked.connect(self.accept)
+        cancel = QtWidgets.QPushButton("Cancel", self)
+        cancel.setObjectName("SWStyle_PackCancel")
+        cancel.clicked.connect(self.reject)
+        helpb = QtWidgets.QPushButton("Help", self)
+        helpb.setObjectName("SWStyle_PackHelp")
+        helpb.setAutoDefault(False)
+        helpb.clicked.connect(lambda _=False: self._help())
+        for b in (self.save, cancel, helpb):
+            foot.addWidget(b)
+        lay.addLayout(foot)
         self._filling = False
         self._fill()
+
+    def _zip_toggled(self, on):
+        """Save as zip file: the path becomes the zip file's (the folder's name + .zip), and back."""
+        text = self.folder.text().rstrip("\\/")
+        if on and not text.lower().endswith(".zip"):
+            self.folder.setText(text + ".zip")
+        elif not on and text.lower().endswith(".zip"):
+            self.folder.setText(text[:-4])
+
+    def _file_locations(self):
+        """File Locations...: System Options > File Locations, where the folders FreeCAD looks in are set."""
+        try:
+            from . import options
+            options.show(0, "File Locations")
+        except Exception as _fw_err:
+            _fw_log("filecmds.py:pack-file-locations", _fw_err)
+
+    def _count(self, rows):
+        n = {"Assembly": 0, "Part": 0, "Drawing": 0, "Other": 0}
+        for d, src, _name, _folder in rows:
+            if d is not None:
+                try:
+                    from . import saveas
+                    kind = saveas.kind_of(d)
+                except Exception:
+                    kind = "Part"
+            else:
+                kind = "Drawing" if str(src).lower().endswith(".fcstd") else "Other"
+            n[kind if kind in n else "Other"] += 1
+        for kind, label in getattr(self, "counts", {}).items():
+            label.setText(str(n[kind]))
+        if getattr(self, "total", None) is not None:
+            self.total.setText("Total: %d" % len(rows))
 
     def _help(self):
         try:
@@ -1509,8 +1649,8 @@ class PackAndGoDialog(QtWidgets.QDialog):
         return base
 
     def clashes(self, plan=None):
-        ""
-
+        """pg95: Save To paths two files would share ({path: [source files]}), as flattening two parts
+        of one name from different folders does; SolidWorks will not pack until one is renamed."""
         seen = {}
         for d, src, name, folder in (self.packed() if plan is None else plan):
             seen.setdefault(os.path.normcase(os.path.normpath(os.path.join(folder, name))), []).append(
@@ -1521,6 +1661,7 @@ class PackAndGoDialog(QtWidgets.QDialog):
         self._filling = True
         self.table.clear()
         rows = self.plan()
+        self._count(rows)
         clash = self.clashes([r for r in rows if (r[1] or (r[0].Label if r[0] is not None else ""))
                               not in getattr(self, "excluded", set())])
         nested = getattr(self, "nested", None) is not None and self.nested.isChecked()
@@ -1563,7 +1704,7 @@ class PackAndGoDialog(QtWidgets.QDialog):
         if clash:
             names = sorted({os.path.basename(k) for k in clash})
             QtWidgets.QMessageBox.warning(self, "Pack and Go", "More than one file would be saved as %s. Change the "
-                                          "Save To Name of one of them, or pick Flatten to simplest folder structure."
+                                          "New Filename of one of them, or pick Flatten to minimal folders."
                                           % ", ".join(names))
             return
         try:
@@ -1571,6 +1712,7 @@ class PackAndGoDialog(QtWidgets.QDialog):
             if self.as_zip.isChecked():
                 work = tempfile.mkdtemp(prefix="freeworks-packandgo-")
                 written = self._write(plan, work)
+                os.makedirs(os.path.dirname(os.path.abspath(self.zip.text())), exist_ok=True)   # fh270: as for a folder
                 with zipfile.ZipFile(self.zip.text(), "w", zipfile.ZIP_DEFLATED) as z:
                     for path in written:
                         z.write(path, os.path.relpath(path, work))
@@ -1588,7 +1730,7 @@ class PackAndGoDialog(QtWidgets.QDialog):
     def _write(self, plan, work):
         written = []
         base = self.folder.text()
-
+        # PG-1 (look audit BB31): SolidWorks shows a progress bar while it packs
         bar = QtWidgets.QProgressDialog("Pack and Go", None, 0, len(plan) + 1, self)
         bar.setObjectName("SWStyle_PackAndGoProgress")
         bar.setWindowTitle("Pack and Go")
@@ -1721,9 +1863,9 @@ def strip_results(path):
 
 
 def send_to():
-    ""
-
-
+    """SolidWorks' File > Send To: a new mail message in the default mail program with the part
+    attached (Simple MAPI, as Explorer's Send to > Mail recipient). Unsaved changes are sent as a
+    copy saved for the mail."""
     doc = App.ActiveDocument
     if doc is None:
         return False
@@ -1788,9 +1930,9 @@ def send_file(path):
 
 # ------------------------------------------------------------------ Open Drawing, Browse Recent Folders
 def drawing_of(doc=None):
-    ""
-
-
+    """The drawing of a part or assembly, as SolidWorks' File > Open Drawing finds it: an open
+    document whose drawing views show this document, else the file saved next to it under its name
+    (Make Drawing from Part saves "<name> Drawing.FCStd")."""
     doc = doc or App.ActiveDocument
     if doc is None:
         return None, ""
@@ -1813,9 +1955,9 @@ def drawing_of(doc=None):
 
 
 def drawings_of(docs):
-    ""
-
-
+    """pg95: every drawing of the documents, as SolidWorks' Pack and Go Include drawings finds them: the
+    open drawings showing any of them, and the drawing files in their folders that reference any of
+    them (not only "<name> Drawing.FCStd"). [(open drawing document or None, file)]"""
     docs = [d for d in docs if d is not None]
     out, seen = [], set()
 
@@ -1905,8 +2047,8 @@ def recent_folders():
 
 
 def browse_recent_folders(pos=None):
-    ""
-
+    """SolidWorks' Browse Recent Folders: the recent folders at the pointer; a click opens the Open
+    box in that folder."""
     menu = QtWidgets.QMenu(Gui.getMainWindow())
     menu.setObjectName("SWRecentFolders")
     menu.setAttribute(Qt.WA_DeleteOnClose, True)
@@ -1941,7 +2083,7 @@ class _Cmd:
         if self.PIXMAP:
             res["Pixmap"] = self.PIXMAP
         if getattr(self, "FOR_EDIT", False):
-            res["CmdType"] = "ForEdit"
+            res["CmdType"] = "ForEdit"      # extapps77: on while a sketch is open, as SolidWorks
         return res
 
     def IsActive(self):
@@ -1963,7 +2105,7 @@ class BrowseRecentFoldersCommand(_Cmd):
     MENU, TIP = "Browse Recent Folders...", "The folders of the recent documents at the pointer"
 
     def Activated(self):
-
+        # SolidWorks: the Recent panel on its Folders tab (recentdocs.py, with pins); the plain list at
         # the pointer stays as the fallback
         try:
             from . import recentdocs
@@ -2025,7 +2167,7 @@ class Print3DCommand(_Cmd):
 
     def Activated(self):
         try:
-            from . import print3d
+            from . import print3d       # SolidWorks' Print3D PropertyManager (slicer85)
             print3d.show()
             return
         except Exception as _fw_err:
@@ -2054,7 +2196,7 @@ class SendToCommand(_Cmd):
 READ_ONLY = "SWReadOnly"
 
 
-_READ_ONLY_DOCS = set()
+_READ_ONLY_DOCS = set()      # open110: read-only is for this session (SolidWorks), never saved into the file
 _RO_WATCH = []
 
 
@@ -2075,15 +2217,15 @@ def is_read_only(doc):
 
 
 def read_only_message(doc):
-    ""
+    """What SolidWorks says when a read-only document is saved."""
     name = os.path.basename(doc.FileName) if doc.FileName else doc.Label
     return "%s was opened read-only and cannot be saved over. Use File > Save As to save it under a new name." % name
 
 
 def set_read_only(doc, on):
-    ""
-
-
+    """SolidWorks' read-only document: nothing in it can be changed (every property read-only), and Save does not
+    write over its file. open110: kept for the session only (it used to go into the file's Meta, so a Save made the
+    file read-only for good); a flag an older save left in a file is cleared."""
     if not _RO_WATCH:
         _RO_WATCH.append(_ReadOnlyWatch())
         App.addDocumentObserver(_RO_WATCH[0])
@@ -2156,8 +2298,8 @@ def reload_document(doc):
 
 
 class ReloadDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' File > Reload: the open document and the documents it references, each with
+    Reload and Read-only ticks and its status; Show all open documents lists the rest too."""
 
     def __init__(self, doc=None, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -2284,7 +2426,7 @@ COMMANDS = (
 
 
 def _take_ctrl_p():
-    ""
+    """Ctrl+P is SolidWorks' Print: ours, not FreeCAD's Qt box that cannot open here."""
     try:
         native = Gui.Command.get("Std_Print")
         if native is not None and native.getShortcut() == "Ctrl+P":

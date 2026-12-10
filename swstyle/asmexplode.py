@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Exploded View for assemblies.
 
+The Explode PropertyManager: Explode Step Type (Regular or Radial), Explode Steps (Explode Step1
+with its components under it), Settings (the components of the step, the explode direction along
+an assembly axis with Reverse, the distance, Apply and Done) and Options. The picked components
+get SolidWorks' drag handle (FreeCAD's assembly dragger): dragging one of its arrows moves them
+along it, and the release adds the step, with the arrow's axis and the dragged distance. Each step is stored as
+FreeCAD's own exploded-view step (CommandCreateView.ExplodedViewStep under an Exploded View in the
+assembly's view group), so FreeCAD's Assembly workbench reads the same steps.
 
+Each step can also turn its components (Rotation axis, Rotation angle, about each component's
+origin or about their common centre), space them out along the drag (Auto-space components after
+drag, with the spacing slider), and a Radial step pushes them out from an axis. The drag handle's
+rotation rings (Show rotation rings) turn them as the arrows move them. Right-click a step in
+Explode Steps: Edit Step, Delete Step. These are kept on the step (FwStep); FreeCAD's own
+workbench still reads the move.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The assembly stays exploded after OK, as in SolidWorks; Explode / Collapse switches between the
+exploded and the mated positions. The mated positions are kept on the exploded view
+(FwBaseNames, FwBasePlacements), so a file saved exploded collapses after reopening too.
+"""
 
 _FW_SEEN = set()
 
@@ -35,7 +35,7 @@ def _fw_log(site, err):
 
 import FreeCAD as App
 import FreeCADGui as Gui
-from PySide import QtCore, QtWidgets
+from PySide import QtCore, QtGui, QtWidgets
 
 from . import asmcore as ac
 from . import paths
@@ -51,6 +51,9 @@ SUBPARTS_PARAM = "ExplodeSubassemblyParts"
 ROT_ORIGIN_PARAM = "ExplodeRotateOrigin"
 ORDER_PARAM = "ExplodeSpaceOrder"
 BBOX_PARAM = "ExplodeRadialBBoxCenter"
+ROLLBACK_PARAM = "ExplodeStepRollback"     # SolidWorks 2019+: roll back and suppress explode steps (off by default)
+SUPPRESS_PROP = "FwSuppressed"              # on a step: suppressed (left out of the explode)
+ROLL_PROP = "FwRollback"                    # on a view: how many steps sit above the rollback bar (-1: all)
 ORDERS = (("center", "Bounding box center"), ("back", "Bounding box back"), ("front", "Bounding box front"))
 
 
@@ -92,7 +95,7 @@ def new_view(asm):
     group = _ua().getViewGroup(asm)
     try:
         if App.GuiUp and group.ViewObject is not None:
-            group.ViewObject.ShowInTree = False
+            group.ViewObject.ShowInTree = False     # SolidWorks: exploded views in the ConfigurationManager only
     except Exception as _fw_err:
         _fw_log("asmexplode.py:95", _fw_err)
     n = len(views(asm)) + 1
@@ -201,6 +204,50 @@ def steps(view):
     return list(view.Group)
 
 
+def rollback_on():
+    """Roll Back / Suppress in the Explode Steps right-click (Mod/FreeWorks ExplodeStepRollback)."""
+    return paths.params().GetBool(ROLLBACK_PARAM, False)
+
+
+def is_suppressed(step):
+    return bool(getattr(step, SUPPRESS_PROP, False))
+
+
+def set_suppressed(step, on):
+    """SolidWorks' Suppress / Unsuppress of an explode step: a suppressed step stays in the list
+    (greyed) but its components do not move."""
+    if not hasattr(step, SUPPRESS_PROP):
+        step.addProperty("App::PropertyBool", SUPPRESS_PROP, "FreeCAD", "The explode step is suppressed")
+        step.setEditorMode(SUPPRESS_PROP, 2)
+    setattr(step, SUPPRESS_PROP, bool(on))
+
+
+def rollback(view):
+    """How many steps sit above the rollback bar (all of them when the view is not rolled back)."""
+    n = len(view.Group)
+    r = getattr(view, ROLL_PROP, -1)
+    return n if r is None or r < 0 or r > n else int(r)
+
+
+def set_rollback(view, n):
+    """Moves the rollback bar to after the n'th step (n = the step count, or None: the end)."""
+    if not hasattr(view, ROLL_PROP):
+        view.addProperty("App::PropertyInteger", ROLL_PROP, "FreeCAD", "Explode steps above the rollback bar")
+        view.setEditorMode(ROLL_PROP, 2)
+        setattr(view, ROLL_PROP, -1)
+    total = len(view.Group)
+    setattr(view, ROLL_PROP, -1 if n is None or n >= total else max(0, int(n)))
+
+
+def is_rolled_back(view):
+    return rollback(view) < len(view.Group)
+
+
+def active_steps(view):
+    """The steps the explode applies: those above the rollback bar that are not suppressed."""
+    return [s for s in list(view.Group)[:rollback(view)] if not is_suppressed(s)]
+
+
 def step_components(asm, step):
     out = []
     root, subs = step.References if step.References else (None, [])
@@ -267,7 +314,7 @@ def _sub_map(sub):
 
 
 def _step_values(step):
-    ""
+    """A step's settings: FreeWorks' own, else read off FreeCAD's move."""
     data = step_data(step)
     if data:
         return data
@@ -302,7 +349,10 @@ def reuse_subassembly(asm, view, sub):
 
 
 def _relabel(view):
-    for i, step in enumerate(view.Group):
+    group = list(view.Group)
+    for step in group:      # first out of the way, so FreeCAD's unique labels never add "001"
+        step.Label = "FwExplodeStepTmp_" + step.Name
+    for i, step in enumerate(group):
         step.Label = "Explode Step%d" % (i + 1)
 
 
@@ -315,6 +365,9 @@ def step_data(step):
 
 
 def remove_step(asm, view, step):
+    old = list(view.Group)
+    if is_rolled_back(view) and step in old and old.index(step) < rollback(view):
+        set_rollback(view, rollback(view) - 1)
     group = [s for s in view.Group if s is not step]
     view.Group = group
     asm.Document.removeObject(step.Name)
@@ -334,8 +387,8 @@ def _centre(comps):
 
 
 def _order_key(comp, d, order):
-    ""
-
+    """Where a component sits along d: its bounding box centre, back (the side the drag leaves)
+    or front (the side the drag goes to), SolidWorks' three Auto-space orders."""
     if order == "center":
         return d.dot(gcentre(comp))
     box = gbox(comp)
@@ -359,7 +412,7 @@ def spaced(comps, direction, distance, spacing, order="center"):
 
 
 def _apply_own(asm, step, data):
-    ""
+    """A FreeWorks step: each component's own move and turn."""
     comps = step_components(asm, step)
     direction = App.Vector(*data["direction"])
     if direction.Length > 1e-12:
@@ -389,9 +442,9 @@ def _apply_own(asm, step, data):
 
 
 def apply_steps(asm, view):
-    ""
+    """Every step in order: FreeWorks' own, else FreeCAD's."""
     com, size = _ua().getComAndSize(asm)
-    for step in view.Group:
+    for step in active_steps(view):
         data = step_data(step)
         if data:
             _apply_own(asm, step, data)
@@ -431,7 +484,7 @@ def explode(asm, view):
         App.Console.PrintWarning("FreeCAD: explode: %s\n" % error)
     view.FwExploded = True
     # no recompute: the assembly would solve its mates again and pull the components back
-
+    # (SolidWorks' exploded view leaves the mates alone until Collapse)
     for obj in [asm] + comps:
         obj.purgeTouched()
     _keep(asm, view, comps)
@@ -443,10 +496,10 @@ _watcher = None
 
 
 def _keep(asm, view, comps):
-    ""
-
-
-
+    """SolidWorks keeps an exploded view exploded through a rebuild (Ctrl+B) until Collapse. Before
+    a recompute the components go back to their mated positions, so the mates solve from there
+    (from the exploded positions FreeCAD pulls back only some of them); after it the steps apply
+    again from the mated positions as solved now."""
     global _watcher
     EXPLODED[(asm.Document.Name, view.Name)] = False
     if _watcher is None:
@@ -505,8 +558,8 @@ class _Rebuild:
             EXPLODED.pop(key, None)
 
     def slotStartSaveDocument(self, doc, filename):
-        ""
-
+        """The file keeps the mated positions (an exploded view is a look, as in SolidWorks); the
+        view stays exploded in the file and on screen after the save."""
         try:
             for view in _views_of(doc):
                 SAVING[(doc.Name, view.Name)] = {}
@@ -565,7 +618,7 @@ def _reopened(doc):
 
 
 def install():
-    ""
+    """Exploded views kept through rebuilds, saves and reopening (SolidWorks)."""
     global _watcher
     if _watcher is None:
         _watcher = _Rebuild()
@@ -629,7 +682,7 @@ class ExplodePanel:
             se, lay = asmpm._box("Add a Step")
             self.list = QtWidgets.QListWidget()
             self.list.setObjectName("FW_ExplodeComponents")
-            self.list.setProperty("swpickbox", True)
+            self.list.setProperty("swpickbox", True)     # a selection box: its SolidWorks colour strip (every-PM pass)
             self.list.setToolTip("Explode Step Components")
             self.list.setStyleSheet(asmpm.PICK_STYLE.replace("#cfe6fb", "#fbd6ec").replace("#3399ff", "#e0569f"))
             self.list.setFixedHeight(asmpm._rows(self.list, 3))
@@ -645,7 +698,7 @@ class ExplodePanel:
             self.reverse = QtWidgets.QToolButton()
             self.reverse.setObjectName("FW_ExplodeReverse")
             from . import pmvalues
-            self.reverse.setIcon(pmvalues.reverse_icon())
+            self.reverse.setIcon(pmvalues.reverse_icon())      # SolidWorks' Reverse Direction picture, drawn without the icon pack
             self.reverse.setToolTip("Reverse direction")
             self.reverse.setCheckable(True)
             row.addWidget(self.reverse)
@@ -686,7 +739,7 @@ class ExplodePanel:
             self.origin = asmpm._check("Rotate about each component origin", ROT_ORIGIN_PARAM, True)
             self.origin.setObjectName("FW_ExplodeRotateOrigin")
             lay.addWidget(self.origin)
-
+            # SolidWorks' Radial step: Explode from bounding box center (off: out from the axis)
             self.bbox = asmpm._check("Explode from bounding box center", BBOX_PARAM, False)
             self.bbox.setObjectName("FW_ExplodeBBoxCenter")
             lay.addWidget(self.bbox)
@@ -753,6 +806,12 @@ class ExplodePanel:
             lay.addWidget(self.reuse, 0, Qt.AlignLeft)
             self.form = [kind, st, se, op]
             self._fill()
+            try:        # explstepedit-050: drag steps to reorder, Delete a component from a step (off by default)
+                from . import explstepedit
+                if explstepedit.enabled():
+                    explstepedit.attach(self)
+            except Exception as _fw_err:
+                _fw_log("asmexplode.py:stepedit", _fw_err)
             self._handle_on()
             self._rings(self.rings.isChecked())
             QtCore.QTimer.singleShot(0, self._preselected)
@@ -766,8 +825,8 @@ class ExplodePanel:
 
     # ------------------------------------------------------------ picks
     def picked(self):
-        ""
-
+        """The picked components: with "Select the subassembly parts", the part inside a
+        subassembly; without it, the whole subassembly (as SolidWorks picks)."""
         out = []
         comps = ac.components(self.asm)
         subs_on = self.subparts.isChecked()
@@ -973,6 +1032,10 @@ class ExplodePanel:
         if self.autospace.isChecked() and not radial:
             comps, dists = spaced(comps, self.direction(), self.distance.value(), self.spacing.value(), self.order())
         index = None
+        bar = rollback(self.view) if is_rolled_back(self.view) else None
+        if bar is not None:
+            index = bar                 # SolidWorks: a new step goes in at the rollback bar
+        editing = self.editing_step is not None
         if self.editing_step is not None:
             index = list(self.view.Group).index(self.editing_step) if self.editing_step in self.view.Group else None
             remove_step(self.asm, self.view, self.editing_step)
@@ -982,6 +1045,8 @@ class ExplodePanel:
                         axis=self.rotation_axis(), angle=0.0 if radial else self.angle.value(),
                         origin=self.origin.isChecked(), distances=dists, index=index,
                         bbox=radial and self.bbox.isChecked())
+        if bar is not None:
+            set_rollback(self.view, bar if editing else bar + 1)
         explode(self.asm, self.view)
         self._fill()
         self._done()
@@ -1012,9 +1077,8 @@ class ExplodePanel:
             item = item.parent()
         if item is None:
             return None
-        i = self.tree.indexOfTopLevelItem(item)
-        group = steps(self.view)
-        return group[i] if 0 <= i < len(group) else None
+        name = item.data(0, Qt.UserRole)
+        return next((s for s in steps(self.view) if s.Name == name), None) if name else None
 
     def _step_menu(self, pos):
         step = self._step_at(self.tree.itemAt(pos))
@@ -1024,6 +1088,25 @@ class ExplodePanel:
         menu.setObjectName("FW_ExplodeStepMenu")
         menu.addAction("Edit Step", lambda: self.edit_step(step))
         menu.addAction("Delete Step", lambda: self.delete_step(step))
+        if rollback_on():
+            group = steps(self.view)
+            i = group.index(step)
+            menu.addSeparator()
+            a = menu.addAction("Unsuppress" if is_suppressed(step) else "Suppress",
+                               lambda: self.suppress_step(step, not is_suppressed(step)))
+            a.setObjectName("FW_ExplodeSuppress")
+            a = menu.addAction("Roll Back", lambda: self.roll_to(i))
+            a.setObjectName("FW_ExplodeRollBack")
+            a.setEnabled(i < rollback(self.view))
+            a = menu.addAction("Roll to Previous", lambda: self.roll_to(rollback(self.view) - 1))
+            a.setObjectName("FW_ExplodeRollPrevious")
+            a.setEnabled(rollback(self.view) > 0)
+            a = menu.addAction("Roll Forward", lambda: self.roll_to(rollback(self.view) + 1))
+            a.setObjectName("FW_ExplodeRollForward")
+            a.setEnabled(is_rolled_back(self.view))
+            a = menu.addAction("Roll to End", lambda: self.roll_to(None))
+            a.setObjectName("FW_ExplodeRollEnd")
+            a.setEnabled(is_rolled_back(self.view))
         self.step_menu = menu
         menu.popup(self.tree.viewport().mapToGlobal(pos))
 
@@ -1051,6 +1134,21 @@ class ExplodePanel:
         for comp in step_components(self.asm, step):
             self._add(comp)
 
+    def suppress_step(self, step, on):
+        """Suppress / Unsuppress: the step stays in the list, its components stay put."""
+        collapse(self.asm, self.view)
+        set_suppressed(step, on)
+        explode(self.asm, self.view)
+        self._fill()
+
+    def roll_to(self, n):
+        """The rollback bar after the n'th step: the steps below it are greyed and not applied, so
+        the explode can be looked at step by step; a new step goes in at the bar."""
+        collapse(self.asm, self.view)
+        set_rollback(self.view, None if n is None else max(0, n))
+        explode(self.asm, self.view)
+        self._fill()
+
     def delete_step(self, step):
         collapse(self.asm, self.view)
         if step is self.editing_step:
@@ -1061,7 +1159,7 @@ class ExplodePanel:
         self._fill()
 
     def _step_button(self):
-        ""
+        """SolidWorks: Add Step, or Apply while a step is being edited."""
         try:
             self.apply.setText("Apply" if self.editing_step is not None else "Add Step")
         except Exception as _fw_err:
@@ -1077,12 +1175,31 @@ class ExplodePanel:
 
     def _fill(self):
         self.tree.clear()
-        for step in steps(self.view):
+        bar = rollback(self.view) if is_rolled_back(self.view) else None
+        grey = QtGui.QBrush(QtGui.QColor(150, 150, 150))
+        for i, step in enumerate(steps(self.view)):
+            if i == bar:
+                self._bar_item()
             item = QtWidgets.QTreeWidgetItem([step.Label])
+            item.setData(0, Qt.UserRole, step.Name)
             for comp in step_components(self.asm, step):
                 QtWidgets.QTreeWidgetItem(item, [comp.Label])
             self.tree.addTopLevelItem(item)
+            if is_suppressed(step) or (bar is not None and i >= bar):
+                for it in [item] + [item.child(k) for k in range(item.childCount())]:
+                    it.setForeground(0, grey)
+                font = item.font(0)
+                font.setItalic(bar is not None and i >= bar)
+                item.setFont(0, font)
             item.setExpanded(True)
+
+    def _bar_item(self):
+        """SolidWorks' rollback bar between the steps (a line, not a step)."""
+        bar = QtWidgets.QTreeWidgetItem(["─" * 6 + " Rollback " + "─" * 6])
+        bar.setFlags(Qt.NoItemFlags)
+        bar.setForeground(0, QtGui.QBrush(QtGui.QColor(0, 90, 200)))
+        bar.setToolTip(0, "Explode steps below the bar are rolled back")
+        self.tree.addTopLevelItem(bar)
 
     def _finish(self):
         Gui.Selection.removeObserver(self)
@@ -1145,7 +1262,7 @@ class ExplodedViewCommand:
             return
         from . import asmui
         asmui.activate(asm)
-
+        # SolidWorks: with the assembly exploded the command edits that exploded view (its steps in
         # the PropertyManager), it does not start an empty second one
         panel = ExplodePanel(asm, exploded_view(asm))
         asmpm._track(panel)
@@ -1160,7 +1277,7 @@ class ExplodedViewCommand:
 
 
 class ExplodeCollapseCommand:
-    ""
+    """Explode / Collapse (SolidWorks: right-click the exploded view in the ConfigurationManager)."""
 
     def GetResources(self):
         return {"MenuText": "Explode / Collapse", "Pixmap": "Assembly_ExplodedView",
@@ -1201,8 +1318,8 @@ def view_of_step(obj):
 
 
 def edit_step(step):
-    ""
-
+    """SolidWorks' right-click on an Explode Step > Edit Step: the Explode PropertyManager opens on
+    the view with that step's components and values in Settings (Apply puts it back changed)."""
     view = view_of_step(step)
     if view is None or not edit_view(view):
         return False

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Mate Controller: positions of an assembly's distance and angle mates.
 
-
-
-
-
-
-
+The Mate Controller PropertyManager: Mates (Collect all supported mates, or pick them), Mate
+Positions (Add Position keeps the mates' values now as Position1, Position2...; Update Position;
+Delete Position; picking a position moves the assembly there), the slider moving through the
+positions in between (the values go from one position to the next), Calculate animation and
+Animate (plays the positions in order) and Save Animation (one picture per frame, in a folder).
+OK keeps MateController in the tree (FreeWorks: its mates and positions); double-click edits it."""
 
 _FW_SEEN = set()
 
@@ -31,7 +31,7 @@ from PySide import QtCore, QtWidgets
 from . import asmcore as ac
 from . import selguard
 
-KINDS = ("Distance", "Angle", "Width", "Slot", "Path Mate", "Distance Range", "Angle Range")
+KINDS = ("Distance", "Angle", "Width", "Slot", "Path Mate", "Distance Range", "Angle Range")   # SolidWorks' supported mates
 TYPE_PROP = "FwMateController"
 
 
@@ -40,9 +40,9 @@ def _kind(j):
 
 
 def _drivable(j):
-    ""
-
-
+    """SolidWorks' Mate Controller takes Distance, Angle, Limit Distance/Angle, Width
+    (Dimension/Percent), Slot (Distance/Percent Along Slot) and Path Mate (Distance/Percent
+    Along Path)."""
     k = _kind(j)
     try:
         if k == "Width":
@@ -293,7 +293,7 @@ class MateControllerPanel:
         self.values.setObjectName("FW_MCValues")
         self.values.setWordWrap(True)
         vlay.addWidget(self.values)
-
+        # SolidWorks: each mate's value in its own box; typing one moves the assembly
         self.value_rows = QtWidgets.QWidget()
         self.value_rows.setObjectName("FW_MCValueRows")
         self.value_form = QtWidgets.QFormLayout(self.value_rows)

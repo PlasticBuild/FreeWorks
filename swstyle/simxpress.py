@@ -1,34 +1,34 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' SimulationXpress, one for one, on FreeCAD's FEM (Gmsh mesh, CalculiX solver).
 
+It runs in its own Task Pane tab (added at the bottom of the tabs while it is open, as in
+SolidWorks), with the steps as tabs along the top and the study tree at the bottom:
 
+- Welcome: Options (System of units SI / English (IPS) / Metric (G), Results location, Show
+  annotation for maximum and minimum in the result plots), Next.
+- Fixtures: Add a fixture (Fixture PropertyManager: the faces held); the fixtures in the study tree,
+  right-click Edit / Delete.
+- Loads: Add a force (Force PropertyManager: faces, Normal or Selected direction, units, value,
+  Reverse direction, Per item / Total), Add a pressure (Pressure PropertyManager).
+- Material: the part's material with its elastic modulus and yield strength; Change material opens
+  the Material dialog.
+- Run: Run Simulation; Change settings shows the mesh density slider (Coarse ... Fine).
+- Results: after the run the stress plot shows deformed and animated and asks "Does the part deform
+  as expected?" (Yes, continue / No, return to fixtures). Then: Show von Mises stress, Show
+  displacement, Show deformation, Show where factor of safety (FOS) is below N (red below, blue
+  above), Play / Stop animation, Generate report (HTML with the plots), Generate 3D results file
+  (VTK), Done viewing results.
+- Optimize: Yes / No; one dimension of the part varied between Min and Max, a constraint (Factor of
+  safety, Max von Mises stress, Max displacement), the goal Minimize mass; Run steps through the
+  values and shows Initial / Optimal; Use optimal value changes the part.
 
+The study (fixtures, loads, material, mesh, solver, results) is a FEM analysis kept in the part and
+hidden from the FeatureManager tree, so the next session starts where this one stopped. Plots colour
+the result mesh (blue lowest to red highest) with a legend, a title block and Max / Min marks.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeWorks' asmmotion Gui observer (slotChangedObject) breaks every FEM mesh view provider while it is
+registered ("Cannot add static property"); fem_safe() takes it off while FEM objects are made.
+"""
 
 _FW_SEEN = set()
 
@@ -202,7 +202,7 @@ def _keep(o, **values):
 
 
 def _outward_push(ld, obj, face):
-    ""
+    """Normal loads push on the face (into the part), as SolidWorks' do."""
     try:
         f = obj.Shape.getElement(face)
         u, v = f.Surface.parameter(f.CenterOfMass)
@@ -315,8 +315,8 @@ def material_values(doc):
 
 # --------------------------------------------------------------------------- mesh and run
 def high_quality(mesh):
-    ""
-
+    """SolidWorks' high-quality mesh: second-order elements that follow curved faces, repaired where the curve would
+    turn one inside out. FreeCAD 1.1 starts a Gmsh mesh at first order, which reads bending far too stiff."""
     for name, value in (("ElementOrder", "2nd"), ("HighOrderOptimize", "Optimization")):
         try:
             if value in mesh.getEnumerationsOfProperty(name):
@@ -407,7 +407,7 @@ def solver_stopped(fea, code):
 
 
 def mesh_size(shape, density=None):
-    ""
+    """Element size: SolidWorks' slider, 0 Coarse ... 10 Fine (5 the default)."""
     d = params().GetInt("MeshDensity", 5) if density is None else density
     return max(shape.BoundBox.DiagonalLength / (8.0 + 3.0 * max(0, min(10, d))), 0.2)
 
@@ -637,7 +637,7 @@ def report(doc, folder=None, images=None):
             ld.append((o.Label, "Pressure", "%g %s" % (getattr(o, "FwValue", 0.0), getattr(o, "FwUnit", "MPa")), faces(o)))
     fos = s.get("min_fos")
     parts = ["<!doctype html><html><head><meta charset='utf-8'><title>%s</title>" % esc(base + " - " + STUDY_LABEL),
-             "<style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222}"
+             "<style>body{font-family:Segoe UI, .AppleSystemUIFont, Arial, sans-serif;margin:24px;color:#222}"
              "table{border-collapse:collapse;margin:6px 0 18px}td,th{border:1px solid #bbb;padding:4px 10px;"
              "text-align:left}th{background:#e8eef6}h1{color:#1f4e8c}img{max-width:720px;border:1px solid #ccc}"
              "</style></head><body>",
@@ -1139,7 +1139,7 @@ if Gui is not None:
                     out.append(last)
         return out
 
-
+    # SolidWorks shows the fixture or load on the model while its PM is open: picking a face covers it with green
     # fixture arrows (Fixture PM) or purple load arrows (Force/Torque, Pressure PMs) at once, before OK.
     PREVIEW_KIND = {"SWSimFixFaces": "fixture", "SWXpressFixtureFaces": "fixture", "SWSimForceFaces": "load",
                     "SWSimPressureFaces": "load", "SWXpressForceFaces": "load", "SWXpressPressureFaces": "load",
@@ -2259,7 +2259,7 @@ if Gui is not None:
     def open_xpress():
         """Tools > Xpress Products > SimulationXpress / Evaluate > SimulationXpress Analysis Wizard."""
         if _in_assembly():
-
+            # SolidWorks: SimulationXpress analyzes parts only; in an assembly it says so
             QtWidgets.QMessageBox.information(
                 Gui.getMainWindow(), TITLE,
                 "SimulationXpress analyzes single-body parts. Open the part you want to analyze "
@@ -2268,7 +2268,7 @@ if Gui is not None:
         from . import taskpane
         index = _add_tab()
         page = taskpane.open_tab(index)
-        if page is None:
+        if page is None:      # no FreeWorks shell: a dock beside the view
             dock = _state.get("dock")
             if dock is None or not alive_(dock):
                 dock = QtWidgets.QDockWidget(TITLE, Gui.getMainWindow())

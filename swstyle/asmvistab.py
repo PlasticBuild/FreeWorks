@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Assembly Visualization as a tab of the left pane (beside the FeatureManager,
+ConfigurationManager... tabs), not a window: the list (File Name, Quantity, the property) with
+SolidWorks' colour slider beside it. Dragging the slider's middle marker moves where the colours
+turn from blue to red. The tab stays until Close, and the components get their colours back then.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+As SolidWorks' list:
+- Click a property's column header: sort by it (again: the other way). The colours follow the
+  column it is sorted by (a text column such as Material keeps the last number column's colours).
+- Right-click the header: Add Column > (Mass, Volume, Density, Surface Area, Material, Bodies,
+  Faces, Triangles, Rebuild Time), Delete Column, Flat View / Nested View (subassemblies as rows
+  with their parts under them, their values the sum of their parts').
+- Add Column > More...: any custom property of the parts (File Properties), sorted as numbers
+  when its values are numbers ("12.5 kg") and coloured by them, else alphabetically.
+- Each row shows its colour beside its file name, as the components are coloured.
+- Save As...: the list as it is sorted, to a .csv (opens in Excel) or .txt file.
+- Right-click the colour bar: Reset (the middle marker back to the middle)."""
 
 _FW_SEEN = set()
 
@@ -36,6 +36,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import asmevaluate as ae
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 Qt = QtCore.Qt
 PAGE = "AssemblyVisualization"
@@ -71,8 +72,21 @@ def remap(t, mid):
 PROPS = tuple(ae.PROPERTIES) + ("Density", "Material")
 TEXT_PROPS = ("Material",)
 SUMS = ("Mass", "Volume", "Surface Area", "Bodies", "Faces", "Triangles", "Rebuild Time")
-UNITS = {"Mass": " g", "Volume": " mm^3", "Surface Area": " mm^2", "Rebuild Time": " s", "Density": " kg/m^3"}
+UNITS = {"Mass": " g", "Volume": " mm^3", "Surface Area": " mm^2", "Rebuild Time": " s", "Density": " kg/m^3",
+         "Open Time": " s"}
+OWN = ("Open Time",)        # a subassembly row shows its own file's value (SolidWorks' SW-Open Time), not its parts' sum
 PARAM = "User parameter:BaseApp/Preferences/Mod/FreeWorks/AssemblyVisualization"
+# avrowmenu-050: right-click a row = the component's own FeatureManager menu (Open Part, Hide, Isolate,
+# Suppress, Set to Lightweight...), its instances picked first, as SolidWorks' list does. Off by default:
+# Mod/FreeWorks bool "VisualizationRowMenu".
+ROW_MENU = "VisualizationRowMenu"
+
+
+def row_menu_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(ROW_MENU, False)
+    except Exception:
+        return False
 
 
 def is_custom(prop):
@@ -145,8 +159,21 @@ def _key_of(comp, asm):
     return doc.Label if doc is not None and doc is not asm.Document else target.Label
 
 
+def shown(comp):
+    vo = getattr(comp, "ViewObject", None)
+    return vo is not None and bool(vo.Visibility)
+
+
+def all_comps(row):
+    """The components of a row and of every row under it (nested view)."""
+    out = list(row["comps"])
+    for k in row["kids"]:
+        out += [c for c in all_comps(k) if c not in out]
+    return out
+
+
 def grouped(asm, comps, props):
-    ""
+    """[{name, qty, vals, comps}] one row per part file, as SolidWorks groups the list."""
     rows = {}
     for c in comps:
         k = _key_of(c, asm)
@@ -173,7 +200,12 @@ def nested(asm, props, comps=None):
         kids = nested(asm, props, ac.sub_components(s))
         r = {"name": ac.part_name(s), "qty": 1, "vals": {}, "comps": [s], "kids": kids}
         for p in props:
-            if p in SUMS:
+            if p in OWN:
+                try:
+                    r["vals"][p] = prop_value(s, p)
+                except Exception:
+                    r["vals"][p] = 0.0
+            elif p in SUMS:
                 r["vals"][p] = sum(float(k["vals"].get(p) or 0) * k["qty"] for k in kids)
             elif p in TEXT_PROPS:
                 r["vals"][p] = ""
@@ -220,6 +252,8 @@ class VisualizationTab(ae.VisualizationWindow):
         self.sort_prop, self.descending = self.props[0], True
         self.colour_prop = self.props[0] if self.props[0] not in TEXT_PROPS and not is_custom(self.props[0]) else "Mass"
         self.nested = prm.GetBool("Nested", False)
+        self.show_eye = prm.GetBool("VisibilityColumn", False)     # off until picked in the header menu
+        self._filling = False
         self.prop.hide()
         for i in range(self.options.count()):
             w = self.options.itemAt(i).widget()
@@ -232,6 +266,7 @@ class VisualizationTab(ae.VisualizationWindow):
         head.customContextMenuRequested.connect(self._header_menu)
         self.table.itemSelectionChanged.disconnect()
         self.table.itemSelectionChanged.connect(self._picked_item)
+        self.table.itemChanged.connect(self._eye_changed)
         self.setWindowFlags(Qt.Widget)
         self.setObjectName("SWAssemblyVisualizationTab")
         self.slider = QtWidgets.QSlider(Qt.Vertical)
@@ -241,7 +276,7 @@ class VisualizationTab(ae.VisualizationWindow):
         self.slider.setToolTip("Drag to move where the colors change")
         self.bar = ColourBar(self.slider)
         self.slider.valueChanged.connect(lambda *_: (self.bar.update(), self._paint()))
-
+        # the list with the colour bar and slider at its right, as SolidWorks shows them
         row = QtWidgets.QHBoxLayout()
         self.layout_.removeWidget(self.table)
         row.addWidget(self.table, 1)
@@ -260,6 +295,10 @@ class VisualizationTab(ae.VisualizationWindow):
         self.leaf_items = []
         self.bar.setContextMenuPolicy(Qt.CustomContextMenu)
         self.bar.customContextMenuRequested.connect(self._bar_menu)
+        self.row_comps = {}
+        if row_menu_on():
+            self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+            self.table.customContextMenuRequested.connect(self._row_menu)
 
     # ---------------------------------------------------------------- the list
     def compute(self):
@@ -284,10 +323,16 @@ class VisualizationTab(ae.VisualizationWindow):
                     grouped(asm, ae._comps(asm, subassemblies=False), props + [self.colour_prop])
                 self._last_rows = rows
         self._sort(rows)
-        self.table.clear()
-        self.items_by_row = {}
-        self.rows = []
-        self._fill(None, rows)
+        self._filling = True
+        try:
+            self.table.clear()
+            self.items_by_row = {}
+            self.comps_by_item = {}
+            self.row_comps = {}
+            self.rows = []
+            self._fill(None, rows)
+        finally:
+            self._filling = False
         if self.nested:
             self.table.expandAll()
         for i in range(self.table.columnCount()):
@@ -343,12 +388,58 @@ class VisualizationTab(ae.VisualizationWindow):
             cells = [r["name"], str(r["qty"])] + [_text(p, r["vals"].get(p)) for p in self.props]
             it = QtWidgets.QTreeWidgetItem(cells)
             it.setData(0, Qt.UserRole, ae._pick(r["comps"]))
+            if hasattr(self, "row_comps"):
+                self.row_comps[id(it)] = all_comps(r)
             self.items_by_row[id(r)] = it
+            if self.show_eye:
+                comps = all_comps(r)
+                self.comps_by_item[id(it)] = comps
+                it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+                it.setCheckState(0, Qt.Checked if any(shown(c) for c in comps) else Qt.Unchecked)
+                it.setToolTip(0, "Clear the box to hide these components, tick it to show them")
             if parent is None:
                 self.table.addTopLevelItem(it)
             else:
                 parent.addChild(it)
             self._fill(it, r["kids"])
+
+    def _eye_changed(self, item, col):
+        """The visibility box of a row: hides or shows every component of the row (and of the parts under
+        it in the nested view) in one undo step, as Hide / Show Components."""
+        if self._filling or col != 0 or not self.show_eye:
+            return
+        comps = self.comps_by_item.get(id(item)) or []
+        on = item.checkState(0) == Qt.Checked
+        todo = [c for c in comps if c.ViewObject is not None and shown(c) != on]
+        if not todo:
+            return
+        doc = todo[0].Document
+        doc.openTransaction("Show Components" if on else "Hide Components")
+        try:
+            for c in todo:
+                c.ViewObject.Visibility = on
+        finally:
+            doc.commitTransaction()
+        self._filling = True
+        try:
+            self._sync_eyes()
+        finally:
+            self._filling = False
+
+    def _sync_eyes(self):
+        """Every row's box again from its components (a part row and its subassembly row share some)."""
+        stack = [self.table.topLevelItem(i) for i in range(self.table.topLevelItemCount())]
+        while stack:
+            it = stack.pop()
+            comps = self.comps_by_item.get(id(it))
+            if comps:
+                it.setCheckState(0, Qt.Checked if any(shown(c) for c in comps) else Qt.Unchecked)
+            stack.extend(it.child(i) for i in range(it.childCount()))
+
+    def set_eye(self, on):
+        self.show_eye = bool(on)
+        App.ParamGet(PARAM).SetBool("VisibilityColumn", self.show_eye)
+        self.refresh()
 
     def _picked_item(self):
         items = self.table.selectedItems()
@@ -428,6 +519,12 @@ class VisualizationTab(ae.VisualizationWindow):
         nest.setCheckable(True)
         nest.setChecked(self.nested)
         nest.triggered.connect(lambda *_: self.set_nested(True))
+        m.addSeparator()
+        eye = m.addAction("Show Visibility Boxes")
+        eye.setObjectName("FW_VisEye")
+        eye.setCheckable(True)
+        eye.setChecked(self.show_eye)
+        eye.triggered.connect(lambda on=False: self.set_eye(on))
         return m
 
     def custom_choices(self):
@@ -483,6 +580,26 @@ class VisualizationTab(ae.VisualizationWindow):
         col = self.table.header().logicalIndexAt(pos)
         self.header_menu(col).exec_(self.table.header().mapToGlobal(pos))
 
+    def row_menu(self, item, global_pos=None):
+        """The row's components picked (as a click picks them) and the first one's FeatureManager menu."""
+        comps = [c for c in self.row_comps.get(id(item), []) if c is not None]
+        if not comps:
+            return None
+        if item not in self.table.selectedItems():
+            self.table.clearSelection()
+            item.setSelected(True)          # picks the row's components in the view (_picked_item)
+        from . import asmviewmenu
+        pos = global_pos if global_pos is not None else QtGui.QCursor.pos()
+        return asmviewmenu.show_tree_menu(comps[0], pos)
+
+    def _row_menu(self, pos):
+        item = self.table.itemAt(pos)
+        if item is not None:
+            try:
+                self.row_menu(item, self.table.viewport().mapToGlobal(pos))
+            except Exception as _fw_err:
+                _fw_log("asmvistab.py:rowmenu", _fw_err)
+
     def _bar_menu(self, pos):
         m = QtWidgets.QMenu(self)
         a = m.addAction("Reset")
@@ -518,10 +635,10 @@ class VisualizationTab(ae.VisualizationWindow):
                     continue
                 try:
                     if c not in self.saved:
-                        self.saved[c] = (vo.OverrideMaterial, vo.ShapeMaterial)
+                        self.saved[c] = (vo.OverrideMaterial, linkmat.get(vo))
                     mat = App.Material()
                     mat.DiffuseColor = colour + (0.0,)
-                    vo.ShapeMaterial = mat
+                    linkmat.put(vo, mat)
                     vo.OverrideMaterial = True
                 except Exception as _fw_err:
                     _fw_log("asmvistab.py:525", _fw_err)

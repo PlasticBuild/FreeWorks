@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Level of detail while the view moves, as SolidWorks' System Options > Performance > Level of detail.
 
+SolidWorks keeps a turning, panning or zooming assembly quick by leaving out the detail of components that are
+small on screen while the view moves, and draws everything again the moment it stops. The slider sets how
+small: Off draws every component as it is, More (slower) leaves out only specks, Less (faster) leaves out
+anything under a fingertip. Here a component that small is not drawn while the view moves; its bounding box
+is drawn in its place as a thin grey outline, so the assembly keeps its shape on screen.
 
+The skip is two callback nodes around the component's own ModeSwitch (the switch FreeCAD's link draws its
+part through): the first turns the switch off while that component is traversed, the second puts it back.
+They go in when the view starts to move and come out when it stops, so a still view is drawn as before and
+nothing in the documents changes.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+View > Display > Optimize Zoom/Pan/Rotate (assemblies) is the same switch from the menu: checked while the slider
+is on, unchecking it sets the slider to Off, and checking it again brings back the stop it had (More (slower)
+when it never had one).
+"""
 
 _FW_SEEN = set()
 
@@ -297,18 +297,32 @@ def _event(obj, event):
             _state["pressed"] = True
         elif t == QE.MouseMove:
             # the middle button turns and pans the view (a left drag picks with a box or drags a component)
-            if _state["pressed"] and not _state["moving"] and event.buttons() & QtCore.Qt.MiddleButton:
+            if _state["pressed"] and not _state["moving"] and event.buttons() & _turn_buttons():
                 start()
         elif t == QE.MouseButtonRelease:
             _state["pressed"] = False
             if _state["moving"]:
                 _later_stop(STOP_MS)
-        elif t == QE.Wheel:
+        elif t in (QE.Wheel, QE.NativeGesture):     # a trackpad's scroll, pinch or rotate too
             start()
             _later_stop(400)
     except Exception as _fw_err:
         _fw_log("dynlod.py:event", _fw_err)
     return False
+
+
+def _turn_buttons():
+    """The buttons that turn or pan the view: the middle one, and the right one where a right drag turns
+    (middlemouse.RightTurn)."""
+    from PySide import QtCore
+    buttons = QtCore.Qt.MiddleButton
+    try:
+        from . import middlemouse
+        if middlemouse.right_enabled():
+            buttons = buttons | QtCore.Qt.RightButton
+    except Exception as _fw_err:
+        _fw_log("dynlod.py:buttons", _fw_err)
+    return buttons
 
 
 OPTIMIZE_COMMAND = "SWStyle_OptimizeZoomPanRotate"
@@ -367,4 +381,5 @@ def install():
         Gui.addCommand(OPTIMIZE_COMMAND, _Optimize())
     from . import events
     events.register("dynamic-level-of-detail", (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseMove,
-                                                QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.Wheel), _event)
+                                                QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.Wheel,
+                                                QtCore.QEvent.NativeGesture), _event)

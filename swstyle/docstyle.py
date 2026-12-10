@@ -110,13 +110,13 @@ def _units_decimals(doc=None):
 
 
 def part_style(doc):
-    ""
-
+    """The part's dimension style as a dict (for drawings and the part itself). Primary precision, until it is
+    set, is the Units page's length decimals (SolidWorks keeps the two the same)."""
     precision = _decimals(_v(doc, "Dimensions", "Primary precision", ".12")) \
         if _is_set(doc, "Dimensions", "Primary precision") else _units_decimals(doc)
     return {"precision": precision,
             "dual": bool(_v(doc, "Dimensions", "Dual dimensions display", False)),
-
+            # until the Dimensions page sets its own: the Units page's Dual Dimension Length decimals (SolidWorks)
             "dual_precision": _decimals(_v(doc, "Dimensions", "Dual precision", ".123"), 3)
             if _is_set(doc, "Dimensions", "Dual precision") else _dual_decimals(doc),
             "dual_units": bool(_v(doc, "Dimensions", "Show units for dual display", False)),
@@ -133,7 +133,7 @@ ROUNDING = ("Round half away from zero", "Round half towards zero", "Round half 
 
 
 def rounding(doc):
-    ""
+    """Document Properties > Units > Decimal rounding (SolidWorks' four methods)."""
     try:
         from . import optionspages
         how = optionspages.doc_value(doc, "Units", "Decimal rounding", ROUNDING[0])
@@ -143,8 +143,8 @@ def rounding(doc):
 
 
 def rounded(value, decimals, how=ROUNDING[0]):
-    ""
-
+    """value to decimals places the SolidWorks way: 2.345 -> 2.35 (away from zero), 2.34 (towards zero),
+    2.34 (to even), 2.34 (truncate)."""
     import decimal
     mode = {ROUNDING[0]: decimal.ROUND_HALF_UP, ROUNDING[1]: decimal.ROUND_HALF_DOWN,
             ROUNDING[2]: decimal.ROUND_HALF_EVEN, ROUNDING[3]: decimal.ROUND_DOWN}.get(how, decimal.ROUND_HALF_UP)
@@ -180,8 +180,8 @@ def upper(text, exclusions=()):
 
 
 def dim_text(doc, value, kind="Distance", prefix=""):
-    ""
-
+    """value: mm (or degrees for an angle). SolidWorks' dimension text for this part, in its length unit (inches
+    in an IPS part); the dual value is in the other one (millimetres for inches and feet, else inches)."""
     st = part_style(doc)
     page = _sub(kind)
     dec = st["precision"]
@@ -189,7 +189,7 @@ def dim_text(doc, value, kind="Distance", prefix=""):
         dec = _decimals(_v(doc, page, "Primary precision", "0" if kind == "Angle" else ".12"))
     how = rounding(doc)
     symbol, size = _length(doc) if kind != "Angle" else ("", 1.0)
-
+    # Trailing zeroes Smart: SolidWorks trims them on whole metric values only (1.000 in stays 1.000)
     trailing = "Show" if st["trailing"] == "Smart" and symbol in ("in", "ft") else st["trailing"]
     main = number(value / size, dec, st["leading"], trailing, how)
     if kind != "Angle" and fractional(doc):
@@ -201,7 +201,7 @@ def dim_text(doc, value, kind="Distance", prefix=""):
         if st["dual"]:
             dual_symbol, dual_size = dual_unit(doc)
             if st["dual_precision"] == 0 and dual_symbol in ("in", "ft"):
-
+                # Units > Dual Dimension Length, Decimals None: fractions of its Fractions column (SolidWorks)
                 dual = fraction(value / INCH, doc, row="Dual dimension", feet=dual_symbol == "ft")
                 dual = "[%s]" % (dual if st["dual_units"] else dual.rstrip('"'))
             else:

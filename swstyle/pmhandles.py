@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' on-screen handles for the feature PropertyManagers, besides the Extrude arrows
+(extrudepm) and the Fillet / Chamfer callouts (filletpm).
 
+While a page is open its value has a drag handle in the graphics area, an arrow like the Extrude
+one: grey, orange under the pointer, the value beside the head and a ruler while dragging; dragging
+writes the page's field, so the page stays in charge of the feature and the Undo step. Escape during
+a drag puts the old value back.
 
+- Revolve / Revolved Cut: the angle, an arrow at the profile pointing the way it turns (Direction 2
+  has its own, the other way).
+- Shell: the thickness, on the first face to remove (or the top of the part), pointing inward
+  (outward with Shell outward).
+- Draft: the angle, on the first face to draft.
+- Rib: the thickness, on the rib's line, across it.
+- Linear Pattern: the spacing of each direction, at the last instance; Circular Pattern: the angle,
+  at the last instance round the axis.
+- Hole Wizard (editing a hole): the depth of a blind hole, down the hole.
+- Loft: the connectors, green lines between the profiles' start points, as SolidWorks draws them;
+  an end drags to another vertex of its profile and the profile's wire is rotated to start there.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+install(view) is idempotent; propertymanager runs it on every refresh of the panel.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -59,8 +59,8 @@ def _alive(w):
 
 
 def _edited():
-    ""
-
+    """The feature whose page is open: FreeCAD's edit object, else (a dress-up started from
+    FreeWorks' flow, which opens the page without setEdit) the active body's tip."""
     try:
         gdoc = Gui.ActiveDocument
         edit = gdoc.getInEdit() if gdoc is not None else None
@@ -144,10 +144,11 @@ def _normal(face):
 def revolve(view, feature, side):
     if feature.TypeId not in ("PartDesign::Revolution", "PartDesign::Groove"):
         return None
+    from . import revside          # FreeCAD 26.3: two sides are SideType, not Type "TwoAngles"
     kind = str(getattr(feature, "Type", "Angle"))
-    if kind not in ("Angle", "TwoAngles", "0"):
-        return None
-    if side == 2 and kind != "TwoAngles":
+    if side == 1 and kind != "0" and not revside.angle_used(feature):
+        return None   # 26.3: side 2 can be an Angle while side 1 is Up To Face (Type2 is its own)
+    if side == 2 and not revside.angle2_used(feature):
         return None
     spin = _spin(view, "revolveAngle" if side == 1 else "revolveAngle2")
     if spin is None:
@@ -173,7 +174,7 @@ def revolve(view, feature, side):
 
 
 def _dressup(kind):
-    ""
+    """FreeWorks' Shell / Draft page (filletpm) when it is the one open, else None."""
     try:
         from . import filletpm
         panel = filletpm.current()
@@ -596,7 +597,7 @@ def rotate_wire_start(sketch, point):
     construction = [sketch.getConstruction(i) for i in range(n)]
     doc = sketch.Document
     # inside an open PropertyManager the change rides in the page's own step: Cancel takes it back and
-
+    # OK leaves one Undo step for the feature, as SolidWorks (it opened a "Loft connector" step of its own)
     try:
         own = not App.getActiveTransaction()
     except Exception:
@@ -923,6 +924,11 @@ class HandleSet(QtCore.QObject):
             PMHandle(view, "pattern-dir2", lambda v, f: pattern(v, "dir2")),
             PMHandle(view, "hole", hole),
         ]
+        try:
+            from . import lofthandles      # lofthandles-050: Loft tangent length handles (switch)
+            self.handles += lofthandles.handles(view)
+        except Exception as _fw_err:
+            _fw_log("pmhandles.py:lofthandles", _fw_err)
         self.connectors = Connectors()
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.poll)

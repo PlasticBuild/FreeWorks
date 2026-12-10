@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" stroke-linejoin="round" stroke-linecap="round"><defs>
+<linearGradient id="sf" x1="14%" y1="0%" x2="63%" y2="100%"><stop offset="0" stop-color="#a9cfea" /><stop offset="0.43" stop-color="#3fd7d2" /><stop offset="1" stop-color="#8cb1ca" /></linearGradient>
+<linearGradient id="sf2" x1="14%" y1="0%" x2="63%" y2="100%"><stop offset="0" stop-color="#eacf99" /><stop offset="0.43" stop-color="#d28a37" /><stop offset="1" stop-color="#cea55b" /></linearGradient>
+<linearGradient id="sol" x1="14%" y1="0%" x2="63%" y2="100%"><stop offset="0" stop-color="#dae0e3" /><stop offset="0.43" stop-color="#d9e8e8" /><stop offset="1" stop-color="#9fabb4" /></linearGradient>
+<linearGradient id="cyl" x1="0%" y1="0%" x2="74%" y2="100%"><stop offset="0" stop-color="#9fabb4" /><stop offset="0.45" stop-color="#eaeeee" /><stop offset="1" stop-color="#8e9ca6" /></linearGradient>
+<linearGradient id="fold" x1="14%" y1="0%" x2="63%" y2="100%"><stop offset="0" stop-color="#f1ce6b" /><stop offset="0.43" stop-color="#cc822c" /><stop offset="1" stop-color="#d8a229" /></linearGradient>
+</defs><g transform="translate(0.0654 -1.7664) scale(0.99556)"><path stroke="#344453" stroke-width="1.218" stroke-linejoin="round" fill="url(#sf)" d="M3 24 C8 12 14 26 20 12 C23 6 27 9 29 6 L29 16 C26 19 23 16 20 22 C14 34 8 20 3 30 Z" /><path fill="none" stroke="#ce8613" stroke-width="1.771" stroke-linecap="round" stroke-linejoin="round" d="M9 18 L17 16 L19 22 L11 24 Z" /></g></svg>

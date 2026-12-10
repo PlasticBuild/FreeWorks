@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Toolbox and Smart Fasteners, built in Python.
 
+Toolbox: the Design Library's "Toolbox" folder holds standard fasteners (ISO: socket head cap
+screws, hex bolts, hex nuts, plain washers, dowel pins). Dragging one onto a hole of a component in
+an assembly sizes it from the hole (its thread size, or the clearance or tap drill it matches),
+picks the length from the hole, mates it Concentric to the hole and Coincident to the face it
+sits on, and opens the fastener's PropertyManager (Size, Length) to change it. Each size is made
+once as a part file in the library's toolbox folder and reused.
 
+Smart Fasteners (Assembly tab): finds the Hole Wizard holes (PartDesign Hole) of the components
+picked, or of all of them with Populate All, and puts a fastener in each: holes lined up through
+several components get one fastener through all of them. Its PM lists the fasteners by group
+(size and type) and has SolidWorks' Series Components options: the fastener type, a top stack
+(a washer under the head) and a bottom stack (a washer and a nut on through holes), and Auto size
+to fit the length.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The dimensions are the published ISO tables (ISO 4762, 4017, 4032, 7089, 2338, ISO 273 clearance
+holes, coarse-thread tap drills); the shapes are simple solids (no modelled thread, as SolidWorks'
+default Toolbox display).
+"""
 
 _FW_SEEN = set()
 
@@ -47,7 +47,7 @@ except Exception:   # pragma: no cover
 
 URL = "toolbox://"
 STANDARD = "ISO"
-STANDARDS = ("ANSI Inch", "ANSI Metric", "DIN", "ISO")
+STANDARDS = ("ANSI Inch", "ANSI Metric", "DIN", "ISO")   # SolidWorks' Toolbox lists its standards A to Z
 METRIC = ("ANSI Metric", "DIN", "ISO")     # the metric tables serve all three, with their own designations
 _CUR = {"std": None}                       # the standard being made (a drop, a change)
 IN = 25.4
@@ -296,7 +296,7 @@ def _fav_param():
 
 
 def favorites():
-    ""
+    """The fasteners added to Favorites (urls), as SolidWorks' Toolbox Favorites folder lists them."""
     got = _fav_param().GetString("Favorites", "")
     return [u for u in got.split(";") if u and type_of(u)]
 
@@ -317,8 +317,8 @@ def show_favorites():
 
 
 def folders():
-    ""
-
+    """The Toolbox tree under the Design Library: [(path, label)] in SolidWorks' order; the
+    Favorites folder first (Options > Hole Wizard/Toolbox > Display Toolbox Favorites folder)."""
     out = [(FAVORITES, "Favorites")] if show_favorites() else []
     for std in STANDARDS:
         out.append((URL + std, std))
@@ -896,7 +896,7 @@ def hole_hosts(comp, face_name):
         return asm_hole_feature(comp, face_name)        # extapps105: a hole an assembly feature made
     face = global_shape(comp).getElement(face_name)
     c, a, r = _axis_frame(face)
-    patterned = []
+    patterned = []          # Hole Wizard holes copied by a pattern or mirror (SolidWorks fills those too)
     for o in body.Group:
         if o.TypeId in ("PartDesign::LinearPattern", "PartDesign::PolarPattern", "PartDesign::Mirrored",
                         "PartDesign::MultiTransform") and not getattr(o, "Suppressed", False):
@@ -1162,8 +1162,8 @@ def _moved(comp, pose, tol=1e-4):
 
 
 def _insert_part(asm, path, placement):
-    ""
-
+    """_insert_part0, with the assembly's window kept in front: opening the fastener's part file
+    must not leave a nut or a screw as the active document (SolidWorks keeps the assembly)."""
     keep = App.ActiveDocument
     try:
         return _insert_part0(asm, path, placement)
@@ -1230,7 +1230,7 @@ def auto_length_for(hole, kind, size, head_shift=0.0, under=0.0, nut=False):
         # blind (tapped) hole: as long as fits; through with no nut: grip plus a thread's worth
         if hole.get("exit") is None:
             return length_for(need, shorter=True, std=std)
-
+        # SW Smart Fasteners: the grip plus a thread engagement (1.5 d) into what is below
         return length_for(need + 1.5 * (pin_d(size) if kind in PINS else SIZES[size][0]), std=std)
     return length_for(need + SIZES[size][1] * 2, std=std)
 
@@ -1316,8 +1316,8 @@ def autosize(asm, comp):
 
 def put_in(asm, hole, kind="socket-head-cap-screw", size=None, length=None, top_stack=None,
            bottom_stack=(), auto_length=True, mates=True):
-    ""
-
+    """A fastener in a hole stack, SolidWorks' way: an optional washer under the head, the screw,
+    and on through holes the bottom stack (washer, nut). Returns [components]."""
     size = size or hole["size"]
     if kind in EXTRA_TABLES and size not in sizes(standard_of(kind, size), kind):
         kind = "socket-head-cap-screw"        # extapps99: no pan, cheese, low or flat head screw of this size (M12 and up): a socket head
@@ -1406,8 +1406,8 @@ def drop(url, asm, pick, point=None):
 
 
 def drop_free(url, asm, point=None):
-    ""
-
+    """A Toolbox item dropped in empty space (no hole under it): SolidWorks puts it there at its
+    default size, unmated, and opens its PropertyManager to size it."""
     kind = type_of(url)
     if kind is None:
         return None
@@ -1595,6 +1595,13 @@ def change(asm, comp, size=None, length=None, kind=None):
     src, _ = designlib._source(path)
     _front_doc(keep_doc if keep_doc is not None else asm.Document)       # extapps141: the assembly stays the active document
     target = asmcore.part_object(src) or next((o for o in src.Objects if hasattr(o, PROP)), None)
+    if target is not None and hasattr(target, PROP) and src.Label != target.Label:
+        # as _insert_part0: the file's name has underscores; the component keeps the readable name
+        # ("ISO 4762 Socket Head Cap Screw M10 x 20<1>"), as SolidWorks does
+        try:
+            src.Label = target.Label
+        except Exception as _fw_err:
+            _fw_log("toolbox.py:change_label", _fw_err)
     keep = App.Placement(comp.Placement)
     comp.LinkedObject = target
     comp.Placement = keep
@@ -1603,9 +1610,84 @@ def change(asm, comp, size=None, length=None, kind=None):
     return comp
 
 
-def create_part(url, size, length=None):
-    ""
+# --------------------------------------------------------------------------- Smart Fasteners follow their holes
+FOLLOW_PARAM = "SmartFastenerFollowHole"    # off by default; asmlight's startup observer calls follow_holes
+_FOLLOWING = []
 
+
+def follow_on():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(FOLLOW_PARAM, False)
+
+
+def _uses(asm, doc):
+    """True when the assembly is in doc or one of its components' parts is."""
+    if asm.Document is doc:
+        return True
+    for c in _components(asm):
+        try:
+            if c.getLinkedObject(True).Document is doc:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def stale_fasteners(asm):
+    """[(component, size, length)] the Smart Fasteners of the assembly whose hole now wants another
+    size or length than they have (Autosize to mated geometry read again)."""
+    out = []
+    for c in _components(asm):
+        if not getattr(c, "FwFastenerGroup", "") or not is_fastener(c):
+            continue
+        res = autosize(asm, c)
+        if not res:
+            continue
+        _kind, size, length = info(c)
+        want_size, want_len = res
+        if str(want_size) != str(size) or (want_len is not None and length is not None and abs(want_len - length) > 1e-6):
+            out.append((c, want_size, want_len))
+    return out
+
+
+def follow_holes(doc):
+    """SolidWorks: a Smart Fastener changes with its Hole Wizard hole. After doc rebuilds, each
+    assembly that uses it has its Smart Fasteners sized again from the holes they are mated to
+    (one Undo step per assembly). Returns the components changed."""
+    if _FOLLOWING or doc is None or getattr(doc, "Restoring", False):
+        return []
+    changed = []
+    _FOLLOWING.append(True)
+    try:
+        for d in list(App.listDocuments().values()):
+            for asm in [o for o in d.Objects if o.TypeId == "Assembly::AssemblyObject"]:
+                if not _uses(asm, doc):
+                    continue
+                todo = stale_fasteners(asm)
+                if not todo:
+                    continue
+                own = not d.HasPendingTransaction
+                if own:
+                    d.openTransaction("Update Smart Fasteners")
+                try:
+                    for c, size, length in todo:
+                        try:
+                            change(asm, c, size, length)
+                            changed.append(c)
+                        except Exception as error:
+                            App.Console.PrintWarning("FreeCAD: %s keeps its size: %s\n" % (c.Label, error))
+                finally:
+                    if own:
+                        d.commitTransaction()
+                App.Console.PrintMessage("FreeCAD: %d Smart Fastener%s sized again to %s holes\n" % (
+                    len(todo), "" if len(todo) == 1 else "s", asm.Label))
+    finally:
+        _FOLLOWING.pop()
+    return changed
+
+
+def create_part(url, size, length=None):
+    """SolidWorks' Toolbox right-click > Create Part...: the fastener at that size as a new part document (the library file stays
+    as it is). Returns the document."""
     kind = type_of(url)
     std = std_of_url(url)
     if kind is None:
@@ -1714,8 +1796,8 @@ if Gui is not None:
             return it.data(0, Qt.UserRole) if it is not None else None
 
     class _PM:
-        ""
-
+        """A PropertyManager in the task pane (SolidWorks' PMs are panes, not windows): OK and
+        Cancel are the PM's check and X."""
 
         def isVisible(self):
             try:
@@ -1831,7 +1913,7 @@ if Gui is not None:
                     from . import safe_later as _sl; _sl.later(400, lambda: asmpm.fold(self.numbers), self, "numbers")
             except Exception as _fw_err:
                 _fw_log("toolbox.py:fold", _fw_err)
-
+            # extapps104: Part Numbers as SolidWorks lists them (the part's number, or "Part Number Unassigned", with Add, Edit, Delete)
             pbox, pl = asmpm._box("Part Numbers")
             pbox.setObjectName("SWToolboxPartNumbers")
             self.number = QtWidgets.QLineEdit(self.part.Label)        # the number in hand (not shown: the list below shows it)
@@ -2079,11 +2161,11 @@ if Gui is not None:
             return self._close()
 
     class SmartFastenersPanel(_PM):
-        ""
-
-
-
-
+        """SolidWorks' Smart Fasteners PM: Selection (Add, Populate All), Results (the fasteners by
+        group; right-click a group: Change fastener type, Revert to default), Series Components
+        (the picked group's fastener, Auto size to mated geometry, Top Stack and Bottom Stack
+        lists) and Properties (the group's Size and Length). A change to a group puts its
+        fasteners in again with the new settings, mates and all."""
         GATE_OK = False     # its Size list is empty until a Results group is picked: OK stays on
 
         def __init__(self, asm, comps=None, parent=None):
@@ -2258,7 +2340,7 @@ if Gui is not None:
             groups = {}
             try:
                 holes = all_holes(self.asm, comps)
-                if not holes:
+                if not holes:       # extapps105: as SolidWorks, a message and the PM closes
                     doc.abortTransaction()
                     doc = None
                     _smart_notice(NO_HOLES)
@@ -2412,8 +2494,8 @@ if Gui is not None:
             return None
 
         def _props_shown(self, on):
-            ""
-
+            """Properties shows once a fastener group is picked in Results (SolidWorks greys it:
+            FreeWorks has no greyed controls)."""
             try:
                 box = self.pbox
                 while box is not None and not box.inherits("Gui::TaskView::TaskBox"):
@@ -2543,7 +2625,7 @@ if Gui is not None:
                    "or click Cancel to terminate the operation.")
 
     def _smart_notice(text):
-        ""
+        """SolidWorks' message box with an OK (tests replace this one)."""
         box = QtWidgets.QMessageBox(Gui.getMainWindow())
         box.setWindowTitle("Smart Fasteners")
         box.setIcon(QtWidgets.QMessageBox.Information)
@@ -2552,8 +2634,8 @@ if Gui is not None:
         box.exec()
 
     def smart_calc_dialog(parent=None):
-        ""
-
+        """The box SolidWorks shows before Smart Fasteners: the calculation may take time, with
+        Don't show again, OK and Cancel."""
         box = QtWidgets.QMessageBox(parent or Gui.getMainWindow())
         box.setObjectName("SWSmartFastenersCalc")
         box.setWindowTitle("Smart Fasteners")

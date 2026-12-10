@@ -1,19 +1,19 @@
-""
+"""Updates of Orca Slicer and Bambu Studio, from their release pages on GitHub.
 
+The 3D Slicer tab's Updates button looks at each slicer's latest release, tells which is newer than
+the installed program, and on Update downloads the official Windows release (checked against the
+checksum GitHub publishes with it), unpacks it under the add-on's own folder (slicer-apps), and points
+the add-on at that copy. The program installed in Program Files is not touched; Roll Back points the
+add-on at the copy it used before.
 
+The fast engine (orcaengine / bambuengine) is built from one release's source. While the installed
+program is another version than the engine's, slicing goes through the program (same result as its own
+window) until the engine is rebuilt for the new version.
 
-
-
-
-
-
-
-
-
-
-
-
-
+Network use: one request per slicer to api.github.com when the Updates box opens or once a day when a
+slicer panel opens (Mod/SolidWorksStyle/Slicer CheckUpdates false turns the daily look off); nothing
+is sent but the request itself. SWSTYLE_RELEASE_API (a format string with %s for owner/repo) points
+the look at another server, for tests."""
 
 _FW_SEEN = set()
 
@@ -171,7 +171,7 @@ def _help_version(slicer, exe):
 
 # ---------------------------------------------------------------------- the release page
 def _network_off():
-    ""
+    """fu101: FREEWORKS_NO_NET=1 (test runs): no release page and no download is asked (as extupdate)."""
     return os.environ.get("FREEWORKS_NO_NET", "") not in ("", "0")
 
 
@@ -288,7 +288,7 @@ def status(key):
             # never downloaded is on offer in the box but does not count
             "update": bool(latest_v and have and newer(latest_v, have)),
             "source": s.exe_source(),
-
+            # FreeWorks without a copy of its own: the newest release is offered as a download, whatever is installed
             "available": bool(latest_v and (not have or newer(latest_v, have)
                                             or (not own and os.environ.get("SWSTYLE_NO_SLICER") != "1"))),
             "checked": params().GetFloat(key + "Checked", 0.0), "exe": s.exe(),

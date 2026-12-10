@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' sheet metal Cut list: a sheet metal part's "Cut list(N)" folder holds one "Sheet<N>" item
+per sheet metal body, with SolidWorks' sheet metal cut list properties, read from the flat pattern:
+Bounding Box Length, Bounding Box Width, Sheet Metal Thickness, Bend Radius, Bends, Cutting Length-Outer,
+Cutting Length-Inner, Cut Outs, Surface Treatment, Bend Allowance, Material and Mass.
 
-
-
-
-
-
-
-
+The list updates when the part is flattened, from Update on the folder's shortcut menu, and when Cut-List
+Properties opens (double-click the folder or the item). Surface Treatment is typed in by the user and
+kept. Weldment cut lists stay in wecutlist.
+"""
 
 _FW_SEEN = set()
 
@@ -28,12 +28,42 @@ from PySide import QtWidgets
 FOLDER = "Cut list"
 ITEM = "Sheet"
 GROUP = "Cut List"
-DENSITY = 1e-6
+DENSITY = 1e-6          # kg/mm^3 (1000 kg/m^3), SolidWorks' mass with no material
 PROPS = ("Bounding Box Length", "Bounding Box Width", "Sheet Metal Thickness", "Bend Radius", "Bends",
          "Cutting Length-Outer", "Cutting Length-Inner", "Cut Outs", "Surface Treatment", "Bend Allowance",
          "Material", "Mass")
 # property name on the item for each
 NAMES = {p: p.replace(" ", "").replace("-", "") for p in PROPS}
+
+
+def _more():
+    """cutlistprops-050 (cutlistmore, off by default): Bounding Box Area, Bounding Box Area-Blank,
+    Description and Quantity, or None while off."""
+    try:
+        from . import cutlistmore
+        return cutlistmore if cutlistmore.enabled() else None
+    except ImportError:
+        return None
+
+
+def shown_props():
+    """The properties Cut-List Properties lists: SolidWorks' order, with cutlistmore's while it is on."""
+    more = _more()
+    return list(PROPS) + (more.sheet_props() if more is not None else [])
+
+
+def prop_name(p):
+    """The item's property for a SolidWorks property name."""
+    if p in NAMES:
+        return NAMES[p]
+    more = _more()
+    return more.sheet_prop_name(p) if more is not None else None
+
+
+def typed(p):
+    """Typed in by the user (kept when the list updates)."""
+    more = _more()
+    return p == "Surface Treatment" or (more is not None and p in more.sheet_typed())
 
 
 def _kind(obj):
@@ -179,7 +209,7 @@ def _density(body):
 
 
 def values(body):
-    ""
+    """SolidWorks' sheet metal cut list properties of a sheet metal body, from its flat pattern."""
     from . import smflatten, smgauge, smunfold
     root = smflatten.root(body)
     fp = _flat(body)
@@ -205,13 +235,18 @@ def values(body):
     except Exception:
         bends = 0
     mat = smgauge.material_of(root)
-    return {
+    out = {
         "Bounding Box Length": round(lengths[0], 4), "Bounding Box Width": round(lengths[-1] if len(lengths) > 1 else 0, 4),
         "Sheet Metal Thickness": t, "Bend Radius": float(getattr(root, "Radius", 0) or 0), "Bends": bends,
         "Cutting Length-Outer": round(outer, 4), "Cutting Length-Inner": round(inner, 4), "Cut Outs": cutouts,
         "Bend Allowance": _allowance(root), "Material": mat,
         "Mass": round(tip.Shape.Volume * _density(body), 6),
     }
+    more = _more()
+    if more is not None:
+        out.update(more.sheet_extras(out["Bounding Box Length"], out["Bounding Box Width"],
+                                     faces[0].Area if faces else 0.0))
+    return out
 
 
 def sheet_bodies(doc):
@@ -239,9 +274,14 @@ def update(doc, compute=True):
     items = items[:len(bodies)]
     for n, (item, body) in enumerate(zip(items, bodies), 1):
         item.Body = body
+        more = _more()
+        if more is not None:
+            more.ensure_sheet_item(item)        # an item from before the switch, or from an older file
         vals = (values(body) if compute else None) or {}
         for p, v in vals.items():
-            setattr(item, NAMES[p], v)
+            name = prop_name(p)
+            if name is not None:
+                setattr(item, name, v)
         item.Label = "%s<%d>" % (ITEM, n)
         item.purgeTouched()
     box.Items = items
@@ -303,15 +343,16 @@ class PropertiesDialog(QtWidgets.QDialog):
 
     def _fill(self, *args):
         item = self.item()
-        self.table.setRowCount(len(PROPS))
-        for r, p in enumerate(PROPS):
-            v = getattr(item, NAMES[p], "") if item is not None else ""
+        props = shown_props()
+        self.table.setRowCount(len(props))
+        for r, p in enumerate(props):
+            v = getattr(item, prop_name(p) or "", "") if item is not None else ""
             if isinstance(v, float):
                 v = "%g" % v
             name = QtWidgets.QTableWidgetItem(p)
             name.setFlags(name.flags() & ~QtCore_editable())
             val = QtWidgets.QTableWidgetItem(str(v))
-            if p != "Surface Treatment":
+            if not typed(p):
                 val.setFlags(val.flags() & ~QtCore_editable())
             self.table.setItem(r, 0, name)
             self.table.setItem(r, 1, val)
@@ -320,9 +361,11 @@ class PropertiesDialog(QtWidgets.QDialog):
     def _save(self):
         item = self.item()
         if item is not None:
-            r = PROPS.index("Surface Treatment")
-            cell = self.table.item(r, 1)
-            item.SurfaceTreatment = cell.text() if cell is not None else ""
+            props = shown_props()
+            for p in props:
+                if typed(p) and hasattr(item, prop_name(p)):
+                    cell = self.table.item(props.index(p), 1)
+                    setattr(item, prop_name(p), cell.text() if cell is not None else "")
 
     def _update(self):
         self._save()

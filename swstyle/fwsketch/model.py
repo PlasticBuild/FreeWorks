@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""The 3D model's edges and vertices as snap targets, as SolidWorks offers the part's own edges
+while sketching on it. Edges and vertices of a shape become sketch geometry for the inference
+engine: those in the sketch plane as they are, the others projected onto the plane along the
+sketch normal. A snap to one of them is kept by an external reference (sketch.addExternal), which
+the relation added on the click then uses. Same rules as the FreeWorks C++ (SnapModelGeometry).
+"""
 
 import math
 
@@ -100,6 +100,9 @@ def _append_points(g, points):
         points.append(g.Center)
     elif type(g) is Part.Circle:
         points.append(g.Center)
+    elif type(g) in (Part.ArcOfEllipse, Part.BSplineCurve):
+        points.append(_flat(g.StartPoint))
+        points.append(_flat(g.EndPoint))
 
 
 def _distance_to(g, p):
@@ -117,6 +120,11 @@ def _distance_to(g, p):
         return d if d >= 0.0 else math.inf
     if type(g) is Part.Circle:
         return abs((p - g.Center).Length - g.Radius)
+    if type(g) in (Part.Ellipse, Part.ArcOfEllipse, Part.BSplineCurve):
+        try:
+            return (g.value(g.parameter(p)) - p).Length
+        except Exception:
+            return math.inf
     return math.inf
 
 
@@ -136,7 +144,78 @@ def same_geometry(a, b):
         sb, eb = I.arc_ends_ccw(b)
         return _same(a.Center, b.Center) and abs(a.Radius - b.Radius) <= CONFUSION and \
             _same(V(sa[0], sa[1], 0), V(sb[0], sb[1], 0)) and _same(V(ea[0], ea[1], 0), V(eb[0], eb[1], 0))
+    if type(a) in (Part.Ellipse, Part.ArcOfEllipse, Part.BSplineCurve):
+        try:
+            return all(_same(a.value(a.FirstParameter + (a.LastParameter - a.FirstParameter) * k / 4.0),
+                             b.value(b.FirstParameter + (b.LastParameter - b.FirstParameter) * k / 4.0))
+                       for k in range(5))
+        except Exception:
+            return False
     return False
+
+
+CURVES_OPTION = "FwSnapModelCurves"
+SNAP_GROUP = "User parameter:BaseApp/Preferences/Mod/Sketcher/Snap"
+
+
+def model_curves_on():
+    """Option (off by default): model edges that are ellipses, elliptical arcs or splines lying in
+    the sketch plane, or in a plane parallel to it, are snap targets too (SolidWorks infers every
+    model edge). Off: only lines, circles and arcs, as before."""
+    try:
+        return App.ParamGet(SNAP_GROUP).GetBool(CURVES_OPTION, False)
+    except Exception:
+        return False
+
+
+def _curve_candidate(edge, name, local, to_sketch, tolerance, vertex_name, first, last):
+    """(element, samples, first, last) for an ellipse or spline edge flat in a plane parallel to the
+    sketch, its geometry in sketch coordinates at z = 0; None otherwise."""
+    curve = edge.Curve
+    if not isinstance(curve, (Part.Ellipse, Part.BSplineCurve, Part.BezierCurve)):
+        return None
+    u0, u1 = edge.FirstParameter, edge.LastParameter
+    samples = [local(edge.valueAt(u0 + (u1 - u0) * k / 16.0)) for k in range(17)]
+    z = samples[0].z
+    if any(abs(p.z - z) > tolerance for p in samples):
+        return None             # not flat in a plane parallel to the sketch
+    projected = abs(z) > tolerance
+    closed = edge.isClosed()
+    start, end = _flat(samples[0]), _flat(samples[-1])
+    sv = ev = ""
+    if not closed and first is not None and last is not None:
+        near_start = (_flat(local(first.Point)) - start).Length <= (_flat(local(last.Point)) - start).Length
+        sv = vertex_name(first if near_start else last)
+        ev = vertex_name(last if near_start else first)
+    e = edge.copy()
+    e.transformShape(to_sketch.toMatrix())
+    e.translate(V(0, 0, -z))
+    c = e.Curve
+    a, b = e.FirstParameter, e.LastParameter
+    if isinstance(c, Part.Ellipse):
+        centre = _flat(c.Center)
+        major = V(c.XAxis.x, c.XAxis.y, 0)
+        if major.Length <= CONFUSION:
+            return None
+        major.normalize()
+        minor = V(0, 0, 1).cross(major)
+        ell = Part.Ellipse(centre + major * c.MajorRadius, centre + minor * c.MinorRadius, centre)
+        if closed:
+            return ModelElement(name, ell, "", "", projected), samples, first, last
+        if c.Axis.z < 0.0:      # the sketch's arcs run counter-clockwise about +z
+            start, end = end, start
+            sv, ev = ev, sv
+        p0, p1 = ell.parameter(start), ell.parameter(end)
+        while p1 <= p0:
+            p1 += TWO_PI
+        return ModelElement(name, Part.ArcOfEllipse(ell, p0, p1), sv, ev, projected), samples, first, last
+    if isinstance(c, Part.BezierCurve):
+        c = c.toBSpline(a, b)
+    else:
+        c = c.copy()
+        if not closed and (abs(a - c.FirstParameter) > 1e-12 or abs(b - c.LastParameter) > 1e-12):
+            c.segment(a, b)
+    return ModelElement(name, c, sv, ev, projected), samples, first, last
 
 
 def _make_arc(center, radius, a0, a1):
@@ -222,6 +301,8 @@ def model_elements(shape, placement):
                 sv = vertex_name(first if first_at_start else last)
                 ev = vertex_name(last if first_at_start else first)
             return ModelElement(name, geo, sv, ev, projected), samples, first, last
+        if model_curves_on():
+            return _curve_candidate(edge, name, local, to_sketch, tolerance, vertex_name, first, last)
         return None
 
     vertex_on_edge = set()
@@ -253,7 +334,7 @@ def model_elements(shape, placement):
         if not occluders.hides_any(c[1]) and not repeats(c[0].geometry):
             accept(c)
 
-
+    # SolidWorks infers the silhouette edges too: the outline of a cylinder lying along the
     # sketch plane, of a sphere (fix58). FreeCAD has no element for them: a point placed there
     # is related through a hidden Silhouette Edge object (silhouette.py, snap.py; fix226).
     for sil, samples in _silhouettes(shape, local, rot, tolerance):

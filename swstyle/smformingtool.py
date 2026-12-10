@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Forming Tool (Sheet Metal tab), and the Form Tool Feature it is applied with.
 
-
-
-
-
-
-
-
-
-
-
-
+In SolidWorks a forming tool is a part: Forming Tool marks its Stopping Face (cyan) and its Faces to Remove
+(red) and sets its Insertion Point, and the tool is then dragged from the Design Library onto a sheet metal
+face, which opens the Form Tool Feature PropertyManager (placement face, rotation angle, Flip Tool, and the
+positions). FreeCAD has no Design Library, so the one Forming Tool button does both:
+- on a solid that is not sheet metal it makes the part a forming tool (the Forming Tool PropertyManager);
+- on a sheet metal part it applies a forming tool from the open documents (the Form Tool Feature
+  PropertyManager).
+Forming: the sheet is cut by the tool's punch (the part of the tool beyond its stopping face) and wrapped
+round it in the sheet's thickness; the faces to remove are left open (a louver, a lance). Flip Tool presses
+from the sheet's other side. A part with no solid gets a message, as in SolidWorks, and no PropertyManager.
+"""
 
 _FW_SEEN = set()
 
@@ -37,7 +37,7 @@ APPLY_TITLE = "Form Tool Feature"
 GROUP = "Forming Tool"
 ICON = "SheetMetal_Forming"
 V = App.Vector
-STOP_COLOUR = (0.0, 1.0, 1.0)
+STOP_COLOUR = (0.0, 1.0, 1.0)        # SolidWorks shows the stopping face cyan
 REMOVE_COLOUR = (1.0, 0.0, 0.0)      # and the faces to remove red
 DEFINE_MESSAGE = "Select the stopping face, then the faces to remove (optional)."
 APPLY_MESSAGE = "Select the face to place the forming tool on."
@@ -208,7 +208,7 @@ class SWFormingTool:
 
 
 def _colour(obj, shape):
-    ""
+    """Stopping face cyan, faces to remove red, as SolidWorks shows a forming tool."""
     try:
         vo = obj.ViewObject
         if vo is None:
@@ -244,8 +244,8 @@ def is_forming_tool(obj):
 
 
 def tools(doc=None):
-    ""
-
+    """The forming tools of the open documents (or of doc); with no doc, also FreeWorks' own library
+    (louver, lance, dimple, rib: SolidWorks' Design Library forming tools; commands pkg191)."""
     docs = [doc] if doc is not None else list(App.listDocuments().values())
     found = [o for d in docs for o in d.Objects if is_forming_tool(o) and "Invalid" not in o.State]
     if doc is None:
@@ -356,8 +356,8 @@ def linked(obj):
 
 
 def sync(obj):
-    ""
-
+    """Copies the forming tool in again when its document is open (as SolidWorks follows the tool's file);
+    without it the copy kept with the part is used."""
     tool = tool_of(obj)
     if tool is None or "Invalid" in tool.State:
         return
@@ -891,7 +891,7 @@ def start():
     if body is None:
         return
     if not _has_solid(body):
-
+        # as SolidWorks: a message, and no PropertyManager
         from PySide import QtWidgets
         QtWidgets.QMessageBox.warning(Gui.getMainWindow(), TITLE, NO_SOLID)
         return

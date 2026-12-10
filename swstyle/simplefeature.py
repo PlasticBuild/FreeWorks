@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Shared machinery for the SolidWorks features made in Python (Scale, Dome, Cut with Surface...).
 
-
-
-
-
-
+A feature is described once by a Spec: its properties (each with a field in the
+PropertyManager), its selection boxes and a function that makes the new solid from the part
+so far. This module makes the PartDesign feature, its tree entry, the PropertyManager with
+live preview, Undo, and the command.
+"""
 
 _FW_SEEN = set()
 
@@ -28,7 +28,7 @@ from . import naming, pmboxes
 
 
 def _error_css():
-    ""
+    """SolidWorks' red error line, readable on the dark look too (propertymanager.error_css)."""
     try:
         from . import propertymanager
         return propertymanager.error_css()
@@ -85,9 +85,9 @@ def _keycode(event):
 
 
 class PointGrid(QtWidgets.QTableWidget):
-    ""
-
-
+    """pkg465: SolidWorks' Table Driven Pattern point table: Point | X | Y. Point 0 (the reference) is
+    filled in and read-only; type in the empty last row to add a point; Delete removes the selected
+    points. Reads and writes the feature's "X Y per line" text."""
     textChanged = QtCore.Signal()
 
     def __init__(self, text, columns):
@@ -178,8 +178,8 @@ class PointGrid(QtWidgets.QTableWidget):
 
 
 def _face_maker(holder, element, own):
-    ""
-
+    """pkg464: SolidWorks: a face clicked for Features to Pattern / Mirror is the feature that made it (the
+    seed boss), not the last feature whose shape shows it (a pattern made after the boss)."""
     try:
         from . import contextbar
         maker = contextbar.owner_feature(holder, element)
@@ -192,23 +192,23 @@ def _face_maker(holder, element, own):
 
 
 class Field:
-    ""
+    """One property and its PropertyManager field.
 
-
-
-
-
-
-
-
+    kind: "length", "distance", "float", "angle", "bool", "enum", "icons", "pick", "vector".
+    "icons" is an enum shown as SolidWorks' row of icon buttons (icons = {value: icon family}).
+    "radio" is an enum shown as SolidWorks' column of option buttons under its heading (Type of Split).
+    "button" is a push button with no property: action(obj) runs when it is clicked (Draft Analysis).
+    For "pick", what = element prefixes accepted ("Face", "Edge", "Vertex") or "Object"
+    (a whole solid/surface object picked in the tree or the view); many = more than one.
+    """
 
     def __init__(self, name, kind, label, default=None, tip="", values=None, what=("Face",), many=False,
                  low=None, high=None, shown=None, box=None, optional=False, icons=None, action=None, legacy=None,
                  flip=False, group=False):
-
+        # flip: a "bool" shown as SolidWorks' Reverse Direction button beside the field before it
         self.flip = flip
         # group: loose edges that chain into one curve show as one SelectionManager row,
-
+        # "Open Group<1>" / "Closed Group<1>" (a sweep's path, guide curves), as SolidWorks lists them
         self.group = group
         self.name, self.kind, self.label, self.default, self.tip = name, kind, label, default, tip
         # the value a property added to a feature from an older file starts at (None: the default),
@@ -278,9 +278,9 @@ def elements(obj, field):
 
 
 def put_value(obj, name, value):
-    ""
-
-
+    """Sets a value from the page. A value that differs per configuration (its property follows the
+    configuration table) is set in the configuration shown, as SolidWorks does for a configured
+    dimension; set on the property, the table would put the old value straight back."""
     try:
         from . import configs, configmanager as cm
         if any(p == name for p, _e in obj.ExpressionEngine) and configs.configured(obj, name):
@@ -295,9 +295,9 @@ def put_value(obj, name, value):
 
 
 def _element(source, shape, sub):
-    ""
-
-
+    """shape's sub-element. A pick FreeCAD lost track of after the tree changed (a reorder put a
+    feature under the one picked) comes back as "?Face2": its own name, by number, is used then,
+    as SolidWorks keeps a pick when the tree is reordered."""
     try:
         return shape.getElement(sub)
     except Exception:
@@ -418,7 +418,7 @@ class Feature:
                 _fw_log("simplefeature.py:242", _fw_err)
         if result.isNull() or (not _valid(result) and _base_valid(base)):
             # a part that came in already broken (FreeCAD's Shell leaves some so) is not this
-
+            # feature's error: SolidWorks flags only the feature that fails
             raise RuntimeError("%s could not be made with these settings" % spec.title)
         solids = result.Solids
         store(obj, solids[0] if len(solids) == 1 else (Part.makeCompound(solids) if solids else result), tool)
@@ -544,8 +544,8 @@ def _under_preview(obj, element):
 
 
 def _accepts(field, element, holder=None):
-    ""
-
+    """Whole objects ("" in field.what) or elements whose name starts with one of field.what.
+    SolidWorks: an axis counts as an edge pick and a plane as a face pick (Pattern Axis = an axis)."""
     if element == "":
         if holder is not None and "Edge" in field.what and getattr(holder, "TypeId", "") in _LINES:
             return True
@@ -630,7 +630,7 @@ def base_element(obj, element):
 
 
 class _IconRow(QtWidgets.QWidget):
-    ""
+    """SolidWorks' row of icon buttons for one choice (Wrap Type: Emboss, Deboss, Scribe)."""
     changed = QtCore.Signal()
 
     def __init__(self, field, value):
@@ -669,9 +669,12 @@ class _IconRow(QtWidgets.QWidget):
         lay.addStretch(1)
 
     def value(self):
-        for name, b in self.buttons.items():
-            if b.isChecked():
-                return name
+        try:
+            for name, b in self.buttons.items():
+                if b.isChecked():
+                    return name
+        except RuntimeError:
+            pass        # latepick050: the page closed and Qt deleted its buttons
         return next(iter(self.buttons), "")
 
     def set(self, value):
@@ -683,7 +686,7 @@ class _IconRow(QtWidgets.QWidget):
 
 
 class _RadioColumn(_IconRow):
-    ""
+    """SolidWorks' option buttons for one choice, one under the other (Split Line's Type of Split)."""
 
     def __init__(self, field, value):
         QtWidgets.QWidget.__init__(self)
@@ -714,8 +717,8 @@ def _key(obj):
 
 
 def why_failed(obj):
-    ""
-
+    """The words of the failed build (FreeCAD's status of a Python feature is just "Error"), as
+    SolidWorks says on the page why the feature cannot be made."""
     text = ""
     try:
         text = obj.getStatusString()
@@ -802,7 +805,7 @@ class Panel:
         # heading sat far below the box title with an empty gap (Wrap's Pull Direction)
         order[-1].setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
         if self.spec.command == "SWStyle_ExtendSurface":
-            for box in order:
+            for box in order:       # SolidWorks packs its three groups (Edges/Faces to Extend got the spare room)
                 box.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
         # a group the page starts with that is not a field (the Fillet Type tiles of the fillet kinds)
         self.head = None
@@ -814,6 +817,16 @@ class Panel:
                 _fw_log("simplefeature.py:head_box", _fw_err)
             if self.head is not None:
                 order.insert(0, self.head)
+        # a group the page ends with that is not a field (surfacescope-050: Feature Scope of the surface cuts)
+        maker = getattr(self.spec, "tail_box", None)
+        if maker is not None:
+            try:
+                tail = maker(obj)
+            except Exception as _fw_err:
+                tail = None
+                _fw_log("simplefeature.py:tail_box", _fw_err)
+            if tail is not None:
+                order.append(tail)
         order[0].setProperty("swstyle_pm_title", getattr(self.spec, "pm_title", None) or self.spec.title)
         order[0].setProperty("swstyle_pm_icon", self.spec.icon)
         self.form = order if len(order) > 1 else order[0]
@@ -821,7 +834,7 @@ class Panel:
         first = self.spec.first_pick or next((f.name for f in self.spec.fields if f.kind == "pick"), None)
         if first is not None and getattr(obj, first):
             # filled from what was picked before the command: the next empty box takes the clicks,
-
+            # as in SolidWorks
             first = next((f.name for f in self.spec.fields if f.kind == "pick" and not getattr(obj, f.name)
                           and _on(f, obj)), first)
         if first is not None and not _on([f for f in self.spec.fields if f.name == first][0], obj):
@@ -864,7 +877,7 @@ class Panel:
             heading = QtWidgets.QLabel(field.label)
             form.addRow(heading)
             if field.box and field.label == field.box:
-                heading.hide()
+                heading.hide()          # the group's own title already names the box (SolidWorks)
             form.addRow(widget)
             self.lists[field.name] = widget
             self.__dict__.setdefault("headings", {})[field.name] = heading
@@ -892,7 +905,7 @@ class Panel:
             form.addRow(heading)
             heading.setVisible(bool(field.label))       # radios that are their group's whole content
             if field.box and field.label == field.box:
-                heading.hide()
+                heading.hide()          # the group's own title already names the options (SolidWorks)
             widget = _RadioColumn(field, str(value))
             widget.changed.connect(self._changed)
             form.addRow(widget)
@@ -915,7 +928,7 @@ class Panel:
             widget.valueChanged.connect(self._changed)
             form.addRow(field.label, widget)
         elif field.kind == "skip":
-
+            # SolidWorks' Instances to Skip: a box listing the skipped instances; while it is active a
             # pink dot marks every instance in the graphics area and a click on one skips it (or brings
             # it back). The feature keeps the list as text, "(2,1) (5,1)"
             widget = QtWidgets.QListWidget()
@@ -930,7 +943,7 @@ class Panel:
             form.addRow(widget)
             self.lists[field.name] = widget
         elif field.kind == "text" and getattr(field, "grid", None):
-
+            # pkg465: SolidWorks' point table (Table Driven Pattern): Point | X | Y, point 0 filled in
             widget = PointGrid(str(value), list(field.grid))
             widget.setToolTip(field.tip or field.label)
             widget.textChanged.connect(self._text_later)
@@ -940,8 +953,10 @@ class Panel:
             widget.setMaximumHeight(110)
             widget.setToolTip(field.tip or field.label)
             widget.textChanged.connect(self._text_later)
-            form.addRow(QtWidgets.QLabel(field.label))
+            heading = QtWidgets.QLabel(field.label)
+            form.addRow(heading)
             form.addRow(widget)
+            self.__dict__.setdefault("headings", {})[field.name] = heading     # hidden with its box
         elif field.kind == "vector":
             widget = []
             for axis in "xyz":
@@ -962,8 +977,8 @@ class Panel:
         self.widgets[field.name] = widget
 
     def _beside_last(self, form, field):
-        ""
-
+        """Puts SolidWorks' Reverse Direction button to the left of the last row's value box
+        (Dome: beside Distance). False when the last row has no value box."""
         try:
             from . import pmvalues
             row = form.rowCount() - 1
@@ -1111,7 +1126,7 @@ class Panel:
         return best[0]
 
     def remove_item(self, name, row):
-        ""
+        """Delete in a pick box: the item at row goes (SolidWorks)."""
         field = [f for f in self.spec.fields if f.name == name][0]
         if field.kind == "skip":
             from . import patterns
@@ -1191,6 +1206,11 @@ class Panel:
         if name not in App.listDocuments():
             self._drop_observer()
             return None
+        if getattr(self, "_fw_closed", False) or not _widgets_alive(self):
+            # latepick050: the page closed (by its own OK/Cancel, or another command closed the task panel and Qt
+            # deleted its boxes): a pick queued before that, and every later pick, must not reach it
+            self._drop_observer()
+            return None
         return name
 
     def addSelection(self, doc, name, sub, point):
@@ -1209,7 +1229,7 @@ class Panel:
                         return
                     Gui.Selection.clearSelection()
                     if not self._skip_hit(name, sub, at):
-                        return      # a click on another body or feature skips nothing (Codex review b9)
+                        return      # a click on another body or feature skips nothing (review b9)
                     key = self._skip_near(at)
                     if key is not None:
                         self._skip_toggle(key)
@@ -1298,12 +1318,12 @@ class Panel:
         Gui.Selection.clearSelection()
         if (field.name in getattr(self.spec, "whole_surfaces", ()) and element.startswith("Face")
                 and "" in field.what and _surface_only(holder)):
-            element = ""
+            element = ""        # SolidWorks: a click on a surface body takes the whole surface (Thicken)
         if field.what in WHOLE:
             if field.what == "Feature" and field.name == "Features" and element.startswith(("Face", "Edge")):
                 holder = _face_maker(holder, element, self.obj)     # pkg464
             if not _kind_ok(field, holder):
-                return
+                return      # a box for one kind of object (Wrap's Source Sketch) takes nothing else (SolidWorks)
             if field.what == "Object" and holder.TypeId.startswith("PartDesign::") and holder.TypeId != "PartDesign::Body":
                 holder = holder.getParentGeoFeatureGroup() or holder
             current = getattr(self.obj, field.name)
@@ -1337,7 +1357,7 @@ class Panel:
         self._changed()
 
     def _advance(self, field):
-        ""
+        """SolidWorks: a box that takes one item hands the clicks on to the next empty box."""
         picks = [f for f in self.spec.fields if f.kind == "pick" and _on(f, self.obj)]
         if field not in picks:
             return
@@ -1406,6 +1426,8 @@ class Panel:
         self._fw_change_due = False
         if self.busy:
             return
+        if getattr(self, "_fw_closed", False) or not _widgets_alive(self):
+            return      # latepick050: a pick or box signal after the page closed (its boxes are gone)
         obj = self.obj
         for field in self.spec.fields:
             widget = self.widgets[field.name]
@@ -1485,6 +1507,12 @@ class Panel:
         self.error.setVisible(bad)
         if getattr(self, "_dots", None) is not None:
             self._skip_dots()
+        hook = getattr(self.spec, "after_show", None)
+        if hook is not None:
+            try:
+                hook(self)
+            except Exception as _fw_err:
+                _fw_log("simplefeature.py:after_show", _fw_err)
 
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
@@ -1525,6 +1553,12 @@ class Panel:
         except Exception as _fw_err:
             _fw_log("simplefeature.py:968", _fw_err)
         self._preview(self._shown_after())
+        hook = getattr(self.spec, "after_close", None)
+        if hook is not None:
+            try:
+                hook(self)
+            except Exception as _fw_err:
+                _fw_log("simplefeature.py:after_close", _fw_err)
         Gui.ActiveDocument.resetEdit()
         Gui.Control.closeDialog()
         try:
@@ -1541,7 +1575,7 @@ class Panel:
             _fw_pmv.hide_lists()
         except Exception as _fw_err:
             App.Console.PrintLog("FreeCAD: value list: %r\n" % (_fw_err,))
-
+        # a number still being typed when the check is clicked counts, as in SolidWorks (the fields take
         # their value when the typing ends, and a click on OK does not end it)
         for w in list(self.widgets.values()):
             for x in (w if isinstance(w, list) else [w]):
@@ -1568,7 +1602,7 @@ class Panel:
                                else ("Pick: %s" % ", ".join(missing)) if missing else need)
             self.error.setVisible(True)
             try:
-
+                # the message sits at the foot of the page: scroll it into view, as SolidWorks shows
                 # why OK was refused where it can be read
                 w = self.error.parentWidget()
                 while w is not None and not isinstance(w, QtWidgets.QScrollArea):
@@ -1598,7 +1632,7 @@ class Panel:
             body = None
         elif made and adopted is None and doc.getObject(name) is not None:
             # pkg441: the page's own step was closed on the way (Wrap, Flex, Split, Intersect, Scale), so
-
+            # Cancel took the feature out as a second "Delete" step and Ctrl+Z brought it back. SolidWorks:
             # Cancel leaves nothing to undo, so the page's own step is undone instead
             try:
                 names = list(doc.UndoNames)
@@ -1606,7 +1640,7 @@ class Panel:
                     doc.undo()
             except Exception as _fw_err:
                 _fw_log("simplefeature.py:cancel-undo", _fw_err)
-
+        # SolidWorks: Cancel on a new feature leaves nothing. A pick or a page step can close the
         # opening transaction early (Full Round Fillet: Esc kept the feature), so a feature this page
         # made and the abort did not take out is taken out here
         drop_made(doc, name)
@@ -1621,9 +1655,9 @@ _adopted = {}        # {(doc, feature): body} a body made for a first feature on
 
 
 def _undo_adopt(doc, body, name):
-    ""
-
-
+    """SolidWorks: Cancel leaves nothing. The body adopt() made around the plain solid for this feature goes
+    again by undoing its own "Body" step (the solid's visibility, placement and links as they were, no new
+    undo step), when the body holds nothing else; else it is taken out by hand."""
     try:
         from . import teardown
         if not teardown.doc_alive(doc):
@@ -1691,18 +1725,18 @@ def has_solid(body):
 
 
 def ready(spec, doc):
-    ""
-
+    """The command is live the SolidWorks way: a body to put it in, with a solid when the
+    feature works on one (greyed in an empty part instead of warning after the click)."""
     body = body_of(doc)
     if body is None:
-        from . import solidbody
+        from . import solidbody          # a Part or imported solid is the body, the SolidWorks way
         return solidbody.loose_solid(doc) is not None or (_starts_body(spec) and _loose_surface(doc)) \
             or spec.command in STARTS_EMPTY
     return not spec.needs_body or has_solid(body)
 
 
 STARTS_BODY = {"SWStyle_Thicken"}
-
+# SolidWorks' Insert > Part works in an empty part too (the usual start of a derived part): it makes the
 # part's first body instead of being greyed
 STARTS_EMPTY = {"SWStyle_InsertPart"}
 
@@ -1850,7 +1884,7 @@ def _preselected(spec):
     seed = next((f for f in spec.fields if f.name == "Features" and f.kind == "pick" and f.name != first), None)
     surface = next((f for f in spec.fields if f.name == "Replacement" and f.kind == "pick" and f.name != first), None)
     surfaces = []
-    seeds = []
+    seeds = []      # pkg122: a feature picked whole in the tree goes to Features to Pattern (SolidWorks)
     for sel in Gui.Selection.getSelectionEx("", 0):
         doc = sel.Object.Document
         for sub in sel.SubElementNames or [""]:
@@ -1878,7 +1912,7 @@ def _preselected(spec):
                 if holder.TypeId == "PartDesign::Body":
                     holder = holder.Tip
                 if surface is not None and element.startswith("Face") and _surface_body(holder):
-
+                    # Replace Face: a face of a surface body is the replacement, not a target (SolidWorks)
                     surfaces.append((holder, element))
                     continue
                 out.append((holder, element))
@@ -1919,9 +1953,9 @@ class _Defaults:
 
 
 def _route_rest(spec, first, result):
-    ""
-
-
+    """SolidWorks fills every box from what was picked before the command (Split Line: the sketch and the
+    faces to split). Faces, edges and vertices that the first box did not take go to the next shown box
+    that takes that kind of element (commands pkg193)."""
     if first.what not in WHOLE:
         return
     stub = _Defaults(spec)

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Point inference for sketch snapping: the best point near the pointer.
 
-
-
-
-
+An existing vertex, the midpoint of a line or arc, a quadrant of a circle or arc, or the crossing
+of two curves. Pure 2D geometry in sketch coordinates with no view access, so the tests can drive
+it directly. Same rules as the FreeWorks Sketcher C++ (SnapInference) it replaces.
+"""
 
 _FW_SEEN = set()
 
@@ -284,8 +284,8 @@ def closest_point(geo_id, geometry, p):
 
 
 def _projected(g, p):
-    ""
-
+    """The point of any other curve (ellipse, elliptical arc, spline, parabola, hyperbola) nearest
+    to p: SolidWorks snaps to these and puts the point on them as it does on lines and arcs."""
     if _is(g, Part.Point):
         return None
     try:
@@ -399,7 +399,7 @@ def virtual_points(entry, filt=None):
             if not any(dist(q, m) <= tol for q in quadrants):
                 points.append(Candidate(MIDPOINT, m, geo_id))
     elif filt.quadrants and _is(entry[1], Part.Ellipse):
-
+        # an ellipse's major and minor axis ends: SolidWorks shows them as points to snap to
         g = entry[1]
         c, u = xy(g.Center), xy(g.XAxis)
         n = length(u)
@@ -547,7 +547,7 @@ def find_point_candidate(entries, query):
                     consider(Candidate(INTERSECTION, p, near[i][0], NONE, near[j][0]))
     b, v = best[0], vertex[0]
     if b.valid() and b.kind != VERTEX and v.valid() and dist(v.position, b.position) <= query.radius:
-
+        # SolidWorks: where an end point's marker overlaps a midpoint, quadrant or intersection
         # (a short entity, or the view zoomed out on small geometry) the end point is taken
         return v
     return b

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Planar Surface (Surface-Plane): a flat face bounded by a closed sketch or by closed edges.
 
-
-
-
-
+FreeCAD's Part_MakeFace takes whole objects only. SolidWorks' Planar Surface takes the edges of
+other surfaces and sketch segments together, such as a car body's open end closed by a floor line.
+This feature joins the picked edges into closed loops and fills them with one flat face. Loops
+inside the outer loop become holes."""
 
 _FW_SEEN = set()
 
@@ -190,8 +190,8 @@ def make(doc, links):
 
 
 def _absorb(obj):
-    ""
-
+    """SolidWorks: the sketch a Planar Surface is made from is absorbed and hidden, so later picks
+    on the surface's edges land on the surface, not on the sketch under it."""
     if not App.GuiUp or obj.Shape.isNull() or not obj.Shape.Faces:
         return
     for o, subs in obj.Bounding or []:
@@ -225,8 +225,8 @@ def picked_links():
 
 
 def whole_sketches(links):
-    ""
-
+    """pkg470: SolidWorks takes the sketch when one of its segments is clicked for Bounding Entities: picked
+    sketch segments that do not close a loop on their own stand for their whole (closed) sketch."""
     out = {}
     for o, subs in links.items():
         edges = [s for s in subs if s.startswith("Edge")]
@@ -254,7 +254,7 @@ def from_selection():
     doc.openTransaction(TITLE)
     obj = make(doc, [(o, subs) for o, subs in links.items()])
     if "Invalid" in obj.State or obj.Shape.isNull():
-
+        # SolidWorks keeps the PropertyManager open with its message: the picks go back in the box
         text = obj.getStatusString()
         doc.abortTransaction()
         Gui.Selection.clearSelection()
@@ -266,8 +266,8 @@ def from_selection():
 
 
 def open_page():
-    ""
-
+    """The command with edges or a sketch picked first: SolidWorks opens the Planar Surface page with
+    them in Bounding Entities and waits for OK (PM thread, pmrp7)."""
     import FreeCADGui as Gui
     links = picked_links()
     Gui.Selection.clearSelection()
@@ -300,7 +300,7 @@ def _ask_again(links, text):
 
 
 def _view_keys():
-    ""
+    """Nothing to type on this page: the keyboard goes to the 3D view, so Enter is OK (SolidWorks)."""
     try:
         from PySide import QtWidgets
         from .pmtakeover import view_widget

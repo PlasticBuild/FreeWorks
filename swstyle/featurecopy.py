@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' feature copy in a part.
 
-
-
-
-
-
-
-
-
-
-
+- Ctrl+C with a sketched feature picked (Boss/Cut-Extrude, Revolve, Cut-Revolve, Hole), then a
+  planar face picked and Ctrl+V: a copy of the feature, with its own copy of the sketch, goes on
+  that face, centred where the face was clicked. Edit > Paste does the same.
+- Ctrl-drag the feature from the FeatureManager tree into the view and drop it on a planar face:
+  the same copy, centred at the drop point.
+The copy keeps the feature's sizes and end condition; the sketch keeps its own dimensions and
+relations, and the relations to edges of the old face are dropped (SolidWorks' Copy
+Confirmation: Delete). Anything else (sketches, drawings, assemblies, text fields) keeps
+FreeCAD's own Copy and Paste.
+"""
 
 _FW_SEEN = set()
 
@@ -277,7 +277,7 @@ def _handler(obj, event):
             if not copyable_selection():
                 return False
             if t == QtCore.QEvent.ShortcutOverride:
-                event.accept()
+                event.accept()         # SolidWorks' feature copy, not FreeCAD's object export box
                 return True
             copy()
             _tell("Copied %s: pick a flat face and press Ctrl+V." % ", ".join(f.Label for f in clip_features()))
@@ -295,7 +295,7 @@ def _handler(obj, event):
         names = _tree_names(event.mimeData())
         if not names:
             return False
-        ctrl = bool(event.modifiers() & Qt.ControlModifier)
+        ctrl = bool(event.modifiers() & Qt.ControlModifier)       # SolidWorks copies on a Ctrl-drag only
         doc = App.ActiveDocument
         feats = [o for o in (doc.getObject(n) for n in names) if _feature(o)] if doc is not None else []
         if not ctrl or not feats:
@@ -327,3 +327,13 @@ def install():
                 w.setAcceptDrops(True)
     except Exception as _fw_err:
         _fw_log("featurecopy.py:328", _fw_err)
+
+
+def arm():
+    """featurecopy-050: fmtree's drag hook (fmtree.Model.mimeData calls featurecopy.arm()). The Ctrl+drag copy
+    and Shift+drag move onto a face or edge are in treedrag.py; with its switch on it takes the drop first."""
+    try:
+        from . import treedrag
+        treedrag.arm()
+    except Exception as _fw_err:
+        _fw_log("featurecopy.py:arm", _fw_err)

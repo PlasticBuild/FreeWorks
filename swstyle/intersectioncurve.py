@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-""
+"""SolidWorks' Intersection Curve in a 2D sketch (fix58).
 
-
-
-
-
-
+Tools > Sketch Tools > Intersection Curve with a sketch open: the PropertyManager waits for
+planes, faces, surfaces or bodies (tool first, or picked before: taken at once) and sketches
+where each crosses the sketch plane. FreeCAD 1.1 keeps such curves as defining intersection
+external geometry (Sketcher_Intersection), which follows the model; a second pick takes one out.
+"""
 
 _FW_SEEN = set()
 
@@ -29,6 +29,71 @@ from . import contextbar, convertentities as CE, sketchtoolpm
 TITLE = "Intersection Curve"
 COMMAND = "SWStyle_IntersectionCurve2D"
 MESSAGE = "Select planes, faces, surfaces or bodies to sketch where they cross the sketch plane."
+NO_SKETCH_OPTION = "FwIntersectionCurve3D"       # FreeWorks parameter, off by default
+
+
+def no_sketch_on():
+    """Intersection Curve with no sketch open (SOLIDWORKS): a 3D sketch opens with the Intersection
+    Curve tool and the picked faces, planes, surfaces or bodies. Off: only inside a sketch, as before."""
+    try:
+        from . import paths
+        return paths.params().GetBool(NO_SKETCH_OPTION, False)
+    except Exception:
+        return False
+
+
+def _no_sketch_ready():
+    """No sketch is open (2D or 3D) and a part's model view is showing."""
+    if not no_sketch_on() or App.ActiveDocument is None:
+        return False
+    try:
+        from . import sketch3d
+        return sketch3d.editing() is None and sketch3d._model_view()
+    except Exception:
+        return False
+
+
+def picks_3d(picks):
+    """(object, element) picks as the 3D sketch tool keeps them: (name, Face#) or (name, "-") for a
+    whole plane, surface or body."""
+    out = []
+    for obj, sub in picks:
+        owner, leaf = obj, sub
+        if sub and "." in sub:
+            owner = _sub_owner(obj, sub) or obj
+            leaf = sub.split(".")[-1]
+        if leaf and not leaf.startswith("Face"):
+            continue
+        key = (owner.Name, leaf or "-")
+        if key not in out:
+            out.append(key)
+    return out
+
+
+def open_3d_intersection(picks=None):
+    """No sketch open: a new 3D sketch with the Intersection Curve tool running, holding picks (or
+    what was selected). OK (Enter) puts the curves in; the 3D sketch stays open, as in SOLIDWORKS."""
+    from . import sketch3d
+    if picks is None:
+        picks = []
+        for sel in Gui.Selection.getSelectionEx("", 0):
+            picks += [(sel.Object, n) for n in sel.SubElementNames] or [(sel.Object, "")]
+    keys = picks_3d(picks)
+    obj = sketch3d.new_sketch()
+    if obj is None or sketch3d.session() is None:
+        return None
+    tool = sketch3d.start_tool("intersection")
+    if tool is None:
+        return None
+    for k in keys:
+        if k not in tool.picks:
+            try:
+                tool.take(k)
+            except Exception as _fw_err:
+                _fw_log("intersectioncurve.py:3dtake", _fw_err)
+                if k not in tool.picks:
+                    tool.picks.append(k)
+    return tool
 
 
 def intersect(sketch, obj, sub):
@@ -65,8 +130,8 @@ def _is_plane(obj):
 
 
 def _plane_section(sketch, plane):
-    ""
-
+    """A plane picked: the one line where it crosses the sketch plane (SolidWorks); a parallel
+    plane (the sketch's own included) gives nothing. The line spans the model around it."""
     import Part
     try:
         pl = sketch.getGlobalPlacement()
@@ -182,7 +247,7 @@ class IntersectionPage(sketchtoolpm.ToolPage):
         if sub.startswith("Vertex"):
             return                      # a point does not cross the plane in a curve
         if sub.startswith("Edge"):
-            sub = ""
+            sub = ""                    # an edge picks its body, as SolidWorks does
         if (obj, sub) in self.picks:
             self.picks.remove((obj, sub))
         else:
@@ -252,11 +317,13 @@ class IntersectionCommand:
                 "CmdType": "ForEdit"}
 
     def IsActive(self):
-        return contextbar.sketch_in_edit() is not None
+        return contextbar.sketch_in_edit() is not None or _no_sketch_ready()
 
     def Activated(self):
         sketch = contextbar.sketch_in_edit()
         if sketch is None:
+            if _no_sketch_ready():
+                open_3d_intersection()
             return
         picks = _picks_before(sketch)
         if picks:
@@ -275,7 +342,7 @@ class IntersectionCommand:
                 Gui.Selection.clearSelection()
                 sketchtoolpm._refresh(sketch)
                 return
-
+            # Nothing was sketched: leave no undo step and keep Redo (SW).
             try:
                 doc.abortTransaction()
                 if App.getActiveTransaction():

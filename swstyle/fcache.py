@@ -1,10 +1,10 @@
-""
+"""Remembers a slow FreeWorks feature's result for inputs it has already built.
 
-
-
-
-
-
+A full rebuild (Ctrl+Q) recomputes every feature, even when nothing before it changed. Split Line,
+Rib and Dome spend seconds in the OCC booleans for the same answer. Each result is kept here, in
+memory only, keyed on a fingerprint of the part before the feature and of every input property
+(linked objects by their shapes and placements). Any change to those gives a new key, so the feature
+builds again."""
 
 _FW_SEEN = set()
 
@@ -83,7 +83,7 @@ def key(obj, base, skip=()):
     return h.hexdigest()
 
 
-
+# Forced Rebuild (Ctrl+Q) builds every feature from scratch, as SolidWorks does: keys.rebuild sets
 # this for its recompute (results are still stored, so the next Ctrl+B can use them)
 BYPASS = [False]
 

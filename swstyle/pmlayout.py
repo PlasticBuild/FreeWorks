@@ -1,20 +1,20 @@
-""
+"""SolidWorks PropertyManager layout (pkg90): the page reads like the SolidWorks one.
 
+Checked against the SolidWorks 2024 study shots (solidworks-study/shots/10*, 47*, 50*, 52*, 53*)
+and the tutorial frames (Linear/Circular Pattern, Mirror, Revolve, Plane, Section View):
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Fields SolidWorks labels with a glyph (depth D1, angle, spacing, instance count, planes to
+  create, thickness) get that glyph in the icon column at the left; the words move to the tool
+  tip. A selection box labelled above ("Features to Pattern:") gets the glyph beside it instead.
+- Group fold defaults as SolidWorks: Circular Direction 2, Bodies, Instances to Skip / Vary and
+  Bodies to Mirror start collapsed; the rest open (Linear Direction 2 is open, no check: 2024).
+- A check box in the group header where SolidWorks has one (Direction 2 of Circular Pattern,
+  Features and Faces / Bodies as a pair).
+- Section titles that are check boxes (Direction 2, Thin Feature) get the fold chevron at the
+  right; Selected Contours is a bold title with the chevron, not a framed button.
+- The End Condition list fills the row after the Reverse button; the Revolve page keeps
+  Merge result inside Direction 1 under the angle.
+"""
 
 _FW_SEEN = set()
 
@@ -71,7 +71,7 @@ LABELS = {
     "D": "distance", "A": "angle", "D1": "depth1", "D2": "depth2", "R": "radius",
 }
 BUTTONS = {"Draft": "draft"}
-
+# selection boxes SolidWorks shows with a glyph at the left (object name -> glyph)
 BOXES = {
     "SWStyle_AxisOfRevolution": "axis", "SWStyle_DirectionOfExtrusion": "direction",
     "SWMirrorPlane": "plane", "SWMirrorPlane2": "plane", "SWMirrorFeatures": "features",
@@ -88,11 +88,11 @@ BOXES = {
     "SWStyle_Boundary": "edges", "SWStyle_Curves": "guide", "SWStyle_Points": "axis", "SWStyle_UntrimFace": "faces",
     "SWStyle_TrimTool": "faces", "SWStyle_TrimPieces": "faces",
 }
-
+# QSint groups that start folded, as SolidWorks shows them (page title, group title)
 CLOSED = {
     ("Linear Pattern", "Bodies"), ("Linear Pattern", "Instances to Skip"),
     ("Linear Pattern", "Instances to Vary"),
-
+    # features-464: Linear Pattern's Direction 2 starts OPEN with no tick in its title (owner's SolidWorks 2024
     # read 16, pm-heights-1120/linearpattern-top.jpg: Symmetric, the box, Spacing and instances, 1 instance,
     # Pattern seed only); Circular Pattern's Direction 2 is the one with a tick that starts folded
     # look audit AA1: the surface Extrude / Revolve fold Direction 2 and Selected Contours, as Boss-Extrude
@@ -101,9 +101,9 @@ CLOSED = {
     ("Circular Pattern", "Direction 2"), ("Circular Pattern", "Bodies"), ("Circular Pattern", "Instances to Skip"),
     ("Circular Pattern", "Instances to Vary"),
     ("Mirror", "Bodies to Mirror"),
-
+    # 1366x768 look check (features-416): SolidWorks starts these folded, so Boundary fits the pane
     # without a scroll; a ticked Thin Feature opens the group again. Mirror's Secondary Mirror
-
+    # Face/Plane and Faces to Mirror start OPEN (owner's SolidWorks 2024 read 16, mirror.jpg; features-464)
     ("Boundary Boss/Base", "Thin Feature"), ("Boundary Boss/Base", "Curvature Display"),
     ("Boundary Cut", "Thin Feature"), ("Boundary Cut", "Curvature Display"),
     ("Sweep", "Guide Curves"), ("Loft", "Guide Curves"),
@@ -132,7 +132,7 @@ HEADER_CHECKS = {
     ("Circular Pattern", "Bodies"): ("pair", "bodies"),
     ("Linear Pattern", "Instances to Vary"): ("inner", "SWPatternInstancesToVary"),
     ("Circular Pattern", "Instances to Vary"): ("inner", "SWPatternInstancesToVary"),
-
+    # Section View: Section 2 / Section 3 are ticked in their header, as SolidWorks (not a second row)
     ("Section View", "Section 2"): ("inner", "SWSection2On"),
     ("Section View", "Section 3"): ("inner", "SWSection3On"),
     ("Section View", "Section by Body"): ("inner", "SWSectionByBodyOn"),
@@ -142,16 +142,16 @@ HEADER_CHECKS = {
     ("Base Flange", "Auto Relief"): ("inner", "SWSMUseRelief"),
     # Simulation Mesh: Mesh Parameters is ticked in its header (unticked: the density slider's Standard size)
     ("Mesh", "Mesh Parameters"): ("inner", "SWSimMeshUseParams"),
-
+    # Interference Detection: Excluded Components is ticked in its header, as SolidWorks (not a second row inside)
     ("Interference Detection", "Excluded Components"): ("inner", "FW_InterferenceUseExcluded"),
 }
-
+# a group whose title is its own check box on every page that has it (SolidWorks 2024 read, part 8): the
 # flange pages' Custom Bend Allowance / Custom Relief Type, End Cap's Corner Treatment
 HEADER_CHECKS_ANY = {
     "Custom Bend Allowance": ("inner", "SWSMCustomAllowance"),
     "Custom Relief Type": ("inner", "SWSMCustomRelief"),
     "Corner Treatment": ("inner", "SWWECapCorner"),
-
+    # Fillet: Partial Edge Parameters is ticked in its title and starts open, unticked (SolidWorks 2024
     # read 16, fillet-manual-dark.jpg; features-464)
     "Partial Edge Parameters": ("inner", "SWFilletPartialOn"),
     # Simulation plot PMs (Stress, Displacement, Strain...): Deformed shape is ticked in its title
@@ -299,7 +299,7 @@ def _draw(name, p):
 
 
 def pixmap(name):
-    ""
+    """The 18 px glyph SolidWorks shows at the left of a field, drawn on first use."""
     key = (name, _theme_key())
     pm = _pix.get(key)
     if pm is None:
@@ -379,7 +379,7 @@ def _chevron(parent):
 
 
 def set_chevron(button, open_):
-    ""
+    """SolidWorks' thin chevron on a fold button: up while the group is open, down when folded."""
     button.setArrowType(Qt.NoArrow)
     button.setIcon(icon("chevron_up" if open_ else "chevron_down"))
     button.setIconSize(QtCore.QSize(SIZE, SIZE))
@@ -387,7 +387,7 @@ def set_chevron(button, open_):
 
 
 def _chevron_beside(widget, is_open, on_click):
-    ""
+    """SolidWorks' fold chevron at the right of a section title (a check box or a button)."""
     if widget.property(CHEVRON):
         return widget.property(CHEVRON)
     lay = _holder(widget)
@@ -421,7 +421,7 @@ def _chevron_beside(widget, is_open, on_click):
 
 # ---------------------------------------------------------------- icons
 def _box_icons(view):
-    ""
+    """The glyph SolidWorks draws at the left of a selection box."""
     for box in view.findChildren(QtWidgets.QWidget):
         glyph = BOXES.get(box.objectName())
         if not glyph or box.property(DONE) or not isinstance(box, (QtWidgets.QAbstractItemView, QtWidgets.QLineEdit)):
@@ -463,7 +463,7 @@ def _box_icons(view):
         elif isinstance(lay, QtWidgets.QBoxLayout):
             i = lay.indexOf(box)
             if i > 0 and isinstance(pmfields.sub_widget(lay, i - 1), QtWidgets.QAbstractButton):
-                label.deleteLater()
+                label.deleteLater()     # a Reverse button already heads the row (SolidWorks too)
                 continue
             lay.insertWidget(i, label, 0, Qt.AlignTop)
         elif isinstance(lay, QtWidgets.QFormLayout):
@@ -503,9 +503,14 @@ def _label_icons(view):
                 done = new
                 label.setProperty(DONE, new)
                 label.setToolTip(new)
+            glyph = LABELS.get(done) if isinstance(done, str) else None
+            if glyph is None:
+                # a done mark this table has no glyph for (the Mate PM's "Distance"): the label stays as it
+                # is; a KeyError here left the whole PM undressed
+                continue
             label.setText("")
-            label.setPixmap(pixmap(LABELS[done]))
-            label.setProperty(GLYPH, LABELS[done])
+            label.setPixmap(pixmap(glyph))
+            label.setProperty(GLYPH, glyph)
             continue
         if done or label.pixmap() is not None and not label.pixmap().isNull():
             continue
@@ -521,7 +526,7 @@ def _label_icons(view):
         label.setFixedWidth(SIZE + 6)
         label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         if isinstance(lay, QtWidgets.QBoxLayout) and lay.direction() in (QtWidgets.QBoxLayout.TopToBottom, QtWidgets.QBoxLayout.BottomToTop):
-
+            # the label sat above a selection box: the glyph goes beside the box, SolidWorks' icon column
             i = lay.indexOf(label)
             nxt = pmfields.sub_widget(lay, i + 1)
             if isinstance(nxt, (QtWidgets.QAbstractItemView, QtWidgets.QLineEdit)):
@@ -550,8 +555,8 @@ def _label_icons(view):
 
 # ---------------------------------------------------------------- folds
 def _seed_folds(view, title):
-    ""
-
+    """SolidWorks' fold defaults go into the page memory once; a group the memory saw before the
+    seed (the very first page) is folded here."""
     global _seeded
     from . import propertymanager
     if not _seeded:
@@ -592,7 +597,7 @@ def _header_check(group, name):
     lay = header.layout()
     title = pmfields.sub_widget(lay, 0)
     lay.insertWidget(0, cb)
-    lay.setSpacing(2)
+    lay.setSpacing(2)           # SolidWorks: the title sits just after the check box (2024 shots)
     if title is not None:
         title.setSizePolicy(QtWidgets.QSizePolicy.Preferred, title.sizePolicy().verticalPolicy())
         lay.insertStretch(2, 1)
@@ -649,7 +654,7 @@ def _header_checks(view, title):
                 mine = pair.get(arg)
                 other = pair.get("bodies" if arg == "features" else "features")
                 if not on:
-
+                    # one of the two is always on, as SolidWorks
                     if other is None or not _alive(other[0]) or not other[0].isChecked():
                         mine[0].blockSignals(True)
                         mine[0].setChecked(True)
@@ -696,12 +701,12 @@ def _section_chevrons(view):
 
 
 def _end_condition_row(view):
-    ""
+    """The End Condition list fills the row after the Reverse button, as SolidWorks."""
     box = view.findChild(QtWidgets.QLineEdit, "SWStyle_DirectionOfExtrusion")
     if box is not None and box.placeholderText():
-        box.setPlaceholderText("")
+        box.setPlaceholderText("")          # SolidWorks' box is empty until a pick
     if box is not None and box.minimumHeight() < 54:
-        box.setFixedHeight(54)
+        box.setFixedHeight(54)              # SolidWorks draws it as a list two rows tall, text at the top
         box.setAlignment(Qt.AlignLeft | Qt.AlignTop)
     end = view.findChild(QtWidgets.QComboBox, "SWStyle_EndCondition")
     if end is None or end.property(DONE):
@@ -717,8 +722,8 @@ def _end_condition_row(view):
 
 
 def _revolve_merge(view, title):
-    ""
-
+    """Revolve: Merge result sits in Direction 1 under the angle (SolidWorks), not between
+    Direction 2 and Thin Feature."""
     if title not in ("Revolve", "Cut-Revolve", "Revolved Cut"):
         return
     merge = view.findChild(QtWidgets.QCheckBox, "SWStyle_MergeResult")
@@ -744,7 +749,7 @@ def _revolve_merge(view, title):
 
 
 # ---------------------------------------------------------------- sweep / loft groups
-GROUP_BOXES = {
+GROUP_BOXES = {         # FreeWorks' extra boxes (loftsweep.py): SolidWorks group look and names
     "SWStyle_StartEndTangency": "Start and End Tangency", "SWStyle_StartEndConstraints": "Start/End Constraints",
     "SWStyle_GuideCurves": "Guide Curves", "SWStyle_CenterlineParameters": "Centerline Parameters",
     "SWStyle_ThinFeature": "Thin Feature", "SWStyle_FeatureScope": "Feature Scope",
@@ -752,7 +757,7 @@ GROUP_BOXES = {
 }
 GROUP_CLOSED = {"SWStyle_StartEndTangency", "SWStyle_StartEndConstraints", "SWStyle_GuideCurves",
                 "SWStyle_CenterlineParameters", "SWStyle_FeatureScope", "SWStyle_CurvatureDisplay"}
-
+# Loft's Sketch Tools (Drag Sketch) starts open: owner's SolidWorks 2024 read 16, loft.jpg (features-464)
 THIN_CHECKS = {"SWStyle_ThinFeature": ("SWStyle_SweepThin", "SWStyle_LoftThin")}
 
 
@@ -763,8 +768,8 @@ FOLDED_HEIGHT = 30
 
 
 class _GroupFold(QtCore.QObject):
-    ""
-
+    """A QGroupBox drawn as a SolidWorks group: bold title on a rule, chevron at the right, folded
+    rows hidden. A Thin Feature box is a check box group (the check box sits in the title)."""
 
     def __init__(self, box, closed, key=None):
         super().__init__(box)
@@ -863,7 +868,7 @@ def _group_boxes(view, title):
             if inner is not None:
                 break
         if inner is not None:
-
+            # SolidWorks: the check box is the group title
             box.setCheckable(True)
             box.setChecked(inner.isChecked())
             inner.hide()
@@ -876,8 +881,8 @@ def _group_boxes(view, title):
 
 
 def _loft_order(view, title):
-    ""
-
+    """Loft: Profiles | Start/End Constraints | Guide Curves | Centerline Parameters | Options
+    (Close loft, Ruled surface, Merge result) | Thin Feature, as SolidWorks."""
     if title not in ("Loft", "Cut-Loft"):
         return
     head = view.findChild(QtWidgets.QLabel, "SWStyle_LoftOptionsTitle")
@@ -911,7 +916,7 @@ def _loft_order(view, title):
     if line is not None:
         items.append(("layout", line))
     # look audit Z7: Merge tangent faces, Show preview and Micro tolerance are Options too (they sat under
-
+    # the Profiles box), in SolidWorks' order around Close loft and Merge result
     extra = {n: view.findChild(QtWidgets.QCheckBox, "SWStyle_Loft" + n) for n in ("MergeTangent", "ShowPreview", "MicroTolerance")}
     for w in (extra["MergeTangent"], closed, ruled, extra["ShowPreview"], merge, extra["MicroTolerance"]):
         if w is not None:
@@ -1092,8 +1097,8 @@ def _order_arrows(view):
 
 
 def _sweep_order(view, title):
-    ""
-
+    """Sweep: Profile and Path | Guide Curves | Options | Start and End Tangency | Thin Feature,
+    with Merge result among the Options (SolidWorks)."""
     if title not in ("Sweep", "Cut-Sweep"):
         return
     guides = options = None
@@ -1155,7 +1160,7 @@ def _sweep_order(view, title):
                 last = flay.itemAt(n - 1) if n else None
                 flay.insertWidget(n - 1 if last is not None and last.spacerItem() is not None else n, cb)
             cb.show()
-
+    # Start and End Tangency, Thin Feature and Feature Scope follow the Options (SolidWorks' order)
     if form is not None and form.layout() is not None:
         for name in ("SWStyle_StartEndTangency", "SWStyle_ThinFeature", "SWStyle_FeatureScope", "SWStyle_CurvatureDisplay"):
             box = view.findChild(QtWidgets.QGroupBox, name)
@@ -1205,7 +1210,7 @@ def _is_title(w):
 
 
 def _field_column(container):
-    ""
+    """The x where the box's fields start when a glyph stands at their left (SolidWorks' field column)."""
     xs = []
     lefts = []
     for w in container.children():
@@ -1224,9 +1229,9 @@ def _field_column(container):
 
 
 def _check_column(view):
-    ""
-
-
+    """SolidWorks lines a box's own check boxes and option buttons up with its fields, to the right
+    of the glyph column (Flip side to cut, Spacing and instances, Merge result); only the box
+    titles stay at the left edge."""
     seen = {}
     for w in view.findChildren(QtWidgets.QAbstractButton):
         if not isinstance(w, (QtWidgets.QCheckBox, QtWidgets.QRadioButton)) or not w.isVisible():
@@ -1256,8 +1261,8 @@ def _inside_header(w):
 
 
 def _align_titles(view):
-    ""
-
+    """A box's title starts where its rows start, as SolidWorks: the panel's own boxes and the
+    boxes drawn inside a page (Direction 1, Thin Feature) then share one left edge."""
     for content in view.findChildren(QtWidgets.QFrame):
         if content.property("class") != "content" or not content.isVisible():
             continue
@@ -1320,8 +1325,8 @@ TOP_CHEVRON = "SWStyle_TopChevron"
 
 
 def _no_tab_on_folds(view):
-    ""
-
+    """SolidWorks' Tab goes from field to field: a group's fold button (its title chevron) is
+    no tab stop, so Tab no longer jumps up the page to a group title. A click still folds it."""
     changed = False
     for b in view.findChildren(QtWidgets.QToolButton):
         name = b.objectName()
@@ -1341,9 +1346,9 @@ def _no_tab_on_folds(view):
 
 
 def _top_chevrons(view):
-    ""
-
-
+    """The panel's own boxes fold with FreeCAD's header arrow, drawn from its scheme (a double arrow
+    on the dark look): it is swapped for SolidWorks' thin chevron, the same one the page boxes show.
+    A click on the chevron folds the box as a click on its title does."""
     for header in view.findChildren(QtWidgets.QFrame):
         if header.property("class") != "header" or not header.isVisible():
             continue
@@ -1389,9 +1394,9 @@ _UNIT_TEXT = __import__("re").compile(r"^(\s*[-+]?[0-9][0-9.,'eE+-]*) ((?:mm|cm|
 
 
 def _close_unit(edit):
-    ""
-
-
+    """SolidWorks writes a value with its unit: 10.00mm, 45.00°. FreeCAD's quantity fields put a space
+    between; it goes on display only (the field reads the text the same with or without it). The text
+    is set with the field's signals held, so the value, the preview and the undo list see nothing."""
     if not _alive(edit) or edit.property("swtyping"):
         return
     text = edit.text()
@@ -1449,7 +1454,16 @@ def install(view):
     _sweep_order(view, title)
     for step in (_align_titles, _check_column, _top_chevrons, _unit_gaps):
         try:
-            step(view)
+            try:
+                step(view)
+            except (AttributeError, TypeError) as stale:
+                # a stale PySide layout-item wrapper came up ("'QSpacerItem' object has no attribute
+                # 'contentsMargins'"): drop the stale wrappers and run the step once more (each is idempotent)
+                if not any(w in str(stale) for w in ("LayoutItem", "WidgetItem", "SpacerItem")):
+                    raise
+                from . import pmfields
+                pmfields.purge_stale(view, deep=True)
+                step(view)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: PM layout %s: %r\n" % (step.__name__, error))
     for step in (_no_tab_on_folds,):
@@ -1457,9 +1471,18 @@ def install(view):
             step(view)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: PM layout %s: %r\n" % (step.__name__, error))
-    try:
+    try:        # SolidWorks: a page starts with the values used last time (pmlast)
         from . import pmlast
-        pmlast.remember(view, title)
+        try:
+            pmlast.remember(view, title)
+        except (AttributeError, TypeError) as stale:
+            # deadfix050f: a stale layout-item wrapper among the button box's buttons
+            # ("buttonRole(QSpacerItem)"): drop them and hook the OK once more
+            if not any(w in str(stale) for w in ("LayoutItem", "WidgetItem", "SpacerItem")):
+                raise
+            from . import pmfields
+            pmfields.purge_stale(view, deep=True)
+            pmlast.remember(view, title)
         pmlast.restore(view, title)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: PM last values: %r\n" % (error,))

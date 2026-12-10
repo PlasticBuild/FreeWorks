@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:ns1="http://www.w3.org/1999/xlink" xmlns:ns3="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" width="64px" height="64px" id="svg6248" version="1.1">
+  <defs id="defs6250">
+    <linearGradient id="linearGradient3253">
+      <stop style="stop-color:#70c6ec;stop-opacity:1;" offset="0" id="stop3255" />
+      <stop style="stop-color:#1999c4;stop-opacity:1;" offset="1" id="stop3257" />
+    </linearGradient>
+    <linearGradient id="linearGradient6816">
+      <stop style="stop-color:#1c2b36;stop-opacity:1;" offset="0" id="stop6818" />
+      <stop style="stop-color:#1c2b36;stop-opacity:0;" offset="1" id="stop6820" />
+    </linearGradient>
+    <linearGradient id="linearGradient6781">
+      <stop style="stop-color:#f5f7f5;stop-opacity:1;" offset="0" id="stop6783" />
+      <stop style="stop-color:#458cb9;stop-opacity:0;" offset="1" id="stop6785" />
+    </linearGradient>
+    <radialGradient ns1:href="#linearGradient6816" id="radialGradient6822" cx="33.369828" cy="51.929391" fx="33.369828" fy="51.929391" r="25.198714" gradientTransform="matrix(1.1581633,0,0,0.6558985,-7.29237,16.126077)" gradientUnits="userSpaceOnUse" />
+    <radialGradient ns1:href="#linearGradient3253" id="radialGradient3259" cx="18.417862" cy="17.013988" fx="18.417862" fy="17.013988" r="27.986705" gradientTransform="matrix(0.9724373,-0.105657,5.0523169e-2,0.4650009,-0.3519546,9.5854384)" gradientUnits="userSpaceOnUse" />
+    <radialGradient ns1:href="#linearGradient3253" id="radialGradient3270" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.9724373,-0.105657,0.05052317,0.4650009,-0.3519546,9.5854384)" cx="18.417862" cy="17.013988" fx="18.417862" fy="17.013988" r="27.986705" />
+  </defs>
+  <metadata id="metadata6253">
+    <rdf:RDF>
+      <ns3:Work rdf:about="">
+        <dc:format>image/svg+xml</dc:format>
+        <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage" />
+        <dc:title />
+      </ns3:Work>
+    </rdf:RDF>
+  </metadata>
+  <g id="layer1">
+    <g id="g3913-7" transform="matrix(-1,0,0,0.99363058,4,0.0382165)" />
+    <g id="g3913" transform="translate(60,0)" />
+    <path style="fill:#47bad9;stroke:#167189;stroke-width:6;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1" d="M 32,59 5,47.307692 5,16.692308 32,28.384615 z" id="path3003" />
+    <path style="fill:#47bad9;stroke:#167189;stroke-width:6;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1" d="M 32,59 59,47.307692 59,16.692308 32,28.384615 z" id="path3003-5" />
+    <path style="fill:#47bad9;stroke:#167189;stroke-width:6;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1" d="M 59,16.692308 32,28.384615 5,16.692308 32,5 z" id="path3003-2-2" />
+    <path style="fill:none;stroke:#2bb6db;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none" d="M 32,59 5,47.307692 5,16.692308 32,28.384615 z" id="path3003-3" />
+    <path style="fill:none;stroke:#2bb6db;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none" d="M 32,59 59,47.307692 59,16.692308 32,28.384615 z" id="path3003-5-6" />
+    <path style="fill:none;stroke:#47bad9;stroke-width:2;stroke-linecap:butt;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none" d="M 59,16.692308 32,28.384615 5,16.692308 32,5 z" id="path3003-2" />
+  </g>
+</svg>

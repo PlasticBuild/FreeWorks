@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Trim/Extend (Weldments tab), on the FrameForge add-on.
 
+Corner Type End Trim trims (and extends) structural member bodies to a face or plane, or to other
+member bodies (Simple cut: to the face the member meets; Coped cut: to the member's shape). End
+Miter, End Butt1 and End Butt2 join one body to one other body: both are extended to the corner and
+mitered, or one runs through and the other butts against it.
 
-
-
-
-
-
-
-
-
-
+The feature is Trim/Extend1 in the tree. Its trims are FrameForge trimmed profiles on the member
+bodies; a cut at a plane uses a hidden Trim Plane object that follows its face, plane or members.
+Bodies are referred to as "<structural member name>:<index>", so editing a Structural Member keeps
+its trims (every Structural Member and Trim/Extend is rebuilt in tree order).
+"""
 
 _FW_SEEN = set()
 
@@ -314,7 +314,7 @@ def plane_of(tp):
         if n.Length < 1e-9:
             return None
         if getattr(tp, "UseThrough", False):
-            p = App.Vector(tp.Through)
+            p = App.Vector(tp.Through)          # SolidWorks 2025: a complex corner's miter through a picked point
         return p, n.normalize()
     if kind == "endface":
         f, u = end_face(tp.Body, tp.End)
@@ -505,7 +505,7 @@ def apply(doc, tip, add, created, corner, trimmed, boundary, extend_trimmed=True
             end = (ends or {}).get(ref)
             return _near_end(p0, p1, other.Shape.BoundBox.Center) if end is None else end
         for ref in trimmed:
-
+            # SolidWorks: a member ends at the boundary bodies it runs into. A boundary body it only reaches
             # through a face's extended plane counts only when nothing at that end is really met (else a
             # crossmember between two posts was cut by the mitred ends of the top and bottom rails:
             # 230..570 instead of 20..780, and a diagonal brace cut at mid-length)
@@ -755,7 +755,7 @@ class Panel:
             b.setAutoRaise(True)
             b.setChecked(text == obj.CornerType)
             from . import pmpics
-            pmpics.picture(b, "corner", text)
+            pmpics.picture(b, "corner", text)      # SolidWorks shows the four corner types as pictures (T5)
             self.corners.addButton(b, i)
             row.addWidget(b)
         row.addStretch(1)
@@ -822,7 +822,7 @@ class Panel:
         self.gap_size.setValue(float(obj.TrimGap))
         self.gap_size.setVisible(bool(obj.WeldGap))
         f.addRow(self.gap_size)
-
+        # SolidWorks' Preview: on, every change trims the members at once; off, the trim is made at OK
         self.preview = QtWidgets.QCheckBox("Preview")
         self.preview.setObjectName("SWWETrimPreview")
         self.preview.setChecked(App.ParamGet(PREVIEW_PARAM).GetBool("TrimExtendPreview", True))
@@ -995,7 +995,7 @@ class Panel:
             if self.corner() != "End Trim":
                 self.trimmed = []
             self.trimmed.append(ref)
-
+            # SolidWorks: End Trim's Bodies to be trimmed box keeps taking bodies until the Trimming boundary
             # box is clicked; End Miter / End Butt take one body, then go on to the boundary
             if self.corner() != "End Trim":
                 self.set_active("boundary")
@@ -1095,8 +1095,8 @@ def _has_members():
 
 
 def weldment_ready():
-    ""
-
+    """a42: Trim/Extend, End Cap and Gusset stay live in a weldment part with no members yet (as SW
+    leaves them on the Weldments tab); clicking one then says what to do first instead of a grey button."""
     if _has_members():
         return True
     doc = App.ActiveDocument
@@ -1115,7 +1115,7 @@ def need_members(title):
     try:
         Gui.getMainWindow().statusBar().showMessage(text, 8000)
         # features-420 (look audit AO7): the page opens with the yellow Message saying what is needed,
-
+        # as SolidWorks' pages do, instead of a modal box a tester must click away
         if not Gui.Control.activeDialog():
             Gui.Control.showDialog(_NeedMembersPage(title))
     except Exception:

@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Style Spline on stock FreeCAD, as SolidWorks sketches one: a single-span Bezier curve shaped
+by its control polygon.
 
-
-
-
-
-
-
-
-
-
-
-
+- Click the control vertices one after the other: the curve starts at the first and ends at the
+  last, the vertices between pull it (the preview and the control polygon follow the pointer).
+- Double-click, Esc or a right click ends it (three vertices at least); it ends by itself at
+  the eighth (degree 7, SolidWorks' highest). A click back on the first vertex is not a close:
+  style splines are open.
+- The ends snap and get their relations as any end point; the vertices between are free.
+- One undo step "Add sketch style spline"; the tool stays for the next one.
+- Afterwards the control polygon shows on the picked style spline (splinehandles.py) and each
+  vertex can be dragged. A style spline is a FreeWorks spline without spline points
+  (splineedit.is_style)."""
 
 _FW_SEEN = set()
 
@@ -38,7 +38,7 @@ from .toolbase import SketchTool, edited_sketch
 MAX_VERTICES = 8              # a Bezier style spline: degree 7 at most
 DOUBLE_CLICK_PIXELS = 4.0
 TOOL_PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchTools"
-
+# SolidWorks' Style Spline PropertyManager, Spline Type
 SPLINE_TYPES = ("Bezier", "B-Spline: Degree 3", "B-Spline: Degree 5", "B-Spline: Degree 7")
 
 
@@ -64,8 +64,8 @@ def bezier(poles):
 
 
 def bspline(poles, degree):
-    ""
-
+    """A clamped B-spline of that degree (at most len(poles) - 1) on these control vertices,
+    uniform spans: SolidWorks' B-Spline style spline."""
     n = len(poles)
     d = max(1, min(degree, n - 1))
     spans = n - d
@@ -92,7 +92,7 @@ def reshaped(curve, poles):
 
 
 class StyleSplineTool(SketchTool):
-
+    # SolidWorks: a right-click while sketching opens the tool menu (swstyle.rcmenus); it does not end
     # the spline, Esc does (keeping the points). Without rcmenus the old right-click ends it.
     WANTS_CONTEXT_MENU = True
 

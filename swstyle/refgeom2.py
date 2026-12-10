@@ -1,28 +1,28 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Coordinate System, Point, Helix/Spiral, Projected Curve and Bounding Box
+PropertyManagers (Insert > Reference Geometry and Insert > Curve).
 
+Each opens with what was picked first, shows its result at once and keeps it with the check (one
+Undo); the cross or Esc takes it back. The datums are FreeCAD's (PartDesign::Point and
+PartDesign::CoordinateSystem in the active body, the body-less ones in an assembly) attached to
+the picks with FreeCAD's own attachment modes, so they follow the model:
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Coordinate System
+    Origin (a vertex, point or sketch point), X, Y and Z axis (an edge, axis or vertex), each with
+    Reverse; Define position with numeric values (X, Y, Z) and Define rotation with numeric values
+    (about X, Y, Z).
+Point
+    Arc Center, Center of Face, Intersection, Projection, On Point, and Along curve distance or
+    multiple reference point (Distance, Percentage or Evenly Distribute, with the number of points).
+Helix/Spiral
+    Defined by Pitch and Revolution, Height and Revolution, Height and Pitch, or Spiral; Constant
+    or Variable pitch (the region table: Pitch, Revolution, Diameter); Reverse direction, Start
+    angle, Clockwise or Counterclockwise; Taper Helix (angle, Taper outward). On a sketch circle.
+Projected Curve
+    Sketch on faces (Reverse projection, Bi-directional) or Sketch on sketch.
+Bounding Box
+    Best Fit or Custom Plane; Rectangular or Cylindrical; Include hidden bodies; Include surfaces; Show preview.
+"""
 
 _FW_SEEN = set()
 
@@ -157,12 +157,12 @@ def _curve_feature(obj):
         return False
 
 
-
+# promptink-fix01: what the Message box says before anything is picked or typed: black, as SolidWorks' prompts
 PROMPTS = ("Select ", "Type ")
 
 
 class PickBox(QtWidgets.QListWidget):
-    ""
+    """A SolidWorks selection box: blue while it takes the picks; a second pick takes one out."""
 
     def __init__(self, panel, name, kinds, many=False, height=26):
         super().__init__()
@@ -183,11 +183,11 @@ class PickBox(QtWidgets.QListWidget):
     def take(self, obj, sub):
         kind = element_kind(obj, sub)
         if kind not in self.kinds and "sketch" in self.kinds and sub and _is_sketch(obj):
-
+            # SolidWorks: a click on a sketch's line or point picks the sketch for a sketch box
             # (fix155: a preselected or clicked sketch entity left "Select a sketch to project.")
             kind, sub = "sketch", ""
         elif sub and "curve" in self.kinds and "sketch" in self.kinds and _curve_feature(obj):
-
+            # SolidWorks: a helix, projected or composite curve is one entity: a click on any of its
             # edges takes the whole curve (fix155: Composite Curve took one turn of a helix)
             kind, sub = "curve", ""
         if kind not in self.kinds:
@@ -207,7 +207,7 @@ class PickBox(QtWidgets.QListWidget):
     def show_items(self):
         self.clear()
         try:
-            from . import refplanelook
+            from . import refplanelook          # SolidWorks' names: Vertex<1>, Edge<1>, Point1@Sketch1
             texts = refplanelook.sw_labels(list(self.items))
         except Exception as _fw_err:
             _fw_log("refgeom2.py:sw_labels", _fw_err)
@@ -362,9 +362,9 @@ class PM:
         QtCore.QTimer.singleShot(0, lambda: self._picked(obj, sub))
 
     def _vertex_near(self, obj, sub, pnt, pixels=6):
-        ""
-
-
+        """A click a few pixels from an edge's end, where the open boxes take only points: the vertex. SolidWorks'
+        point boxes filter to points, so a click at a corner picks the corner; FreeCAD gives the edge there
+        (features-424: Curve Through Reference Points dropped two of three corner clicks)."""
         try:
             if not (sub and sub.startswith("Edge") and pnt is not None):
                 return sub
@@ -401,8 +401,8 @@ class PM:
         self.update()
 
     def _take(self, obj, sub):
-        ""
-
+        """The active box takes the pick, else the first shown box that takes it; a box that takes
+        one pick hands on to the next empty box, as SolidWorks moves down the PropertyManager."""
         if isinstance(self, (CoordinateSystemPM, PointPM)):
             obj, sub = refplane.datum_ref(obj, sub, getattr(self, "body", None))     # datums: picks in another frame
         shown = [b for b in self.boxes if not b.isHidden()]
@@ -436,7 +436,7 @@ class PM:
             self.ok = True
         except Exception as error:
             self.message.setText(str(error))
-
+            # promptblack-1121: a "Select ..." prompt is black in SolidWorks' yellow Message box; red is for errors
             # promptink-fix01: "Type two or more points ..." (Curve Through XYZ Points, nothing given yet) is a prompt too
             ink = "#000000" if str(error).startswith(PROMPTS) else "#c00000"
             self.message.setStyleSheet("QLabel { color: %s; border: none; background: transparent; }" % ink)
@@ -444,7 +444,7 @@ class PM:
         finally:
             self.busy = False
         try:
-            from . import refplanelook
+            from . import refplanelook          # SolidWorks' green Message bar once fully defined
             done = self.ok and self.message.text() == "Fully defined"
             refplanelook.paint_label(self.message, done)
             refplanelook.paint_later(self.message, lambda: self.ok and self.message.text() == "Fully defined")
@@ -504,7 +504,7 @@ def _region_text(column, v):
 
 
 def _region_value(column, text):
-    ""
+    """A Variable pitch table cell back in mm (a unit typed after the number is taken, as in SolidWorks)."""
     if column == 1:
         return float(text)
     from . import curves
@@ -528,8 +528,8 @@ def _spin(value, low, high, suffix="", decimals=3, name=None):
 
 
 def _unit_len(spin, lo, hi, doc=None, unit=True):
-    ""
-
+    """A length spin box in the part's unit (Document Properties > Units), as SolidWorks shows it; lo and hi in
+    mm, evaluate.mm_of(spin) reads it back in mm. unit=False makes it a plain percentage (Point along a curve)."""
     from . import evaluate
     old = float(spin.property("swmm") or 1.0)
     sym, k = evaluate.doc_unit(doc) if unit else ("%", 1.0)
@@ -551,8 +551,8 @@ def _unit_len(spin, lo, hi, doc=None, unit=True):
 
 
 class _WrapLabel(QtWidgets.QLabel):
-    ""
-
+    """The text of a check box that wraps onto a second line at the standard pane width, as
+    SolidWorks' PropertyManager does; a click on it ticks the box."""
 
     def __init__(self, text, box):
         super().__init__(text)
@@ -609,8 +609,8 @@ REVERSE_ABOUT = {"X": V(0, 0, 1), "Y": V(0, 0, 1), "Z": V(1, 0, 0)}
 
 
 def default_origin(doc, body=None):
-    ""
-
+    """SolidWorks: a coordinate system with no origin picked sits at the part's (or assembly's) origin; FreeCAD's
+    origin point of the body, else of the active part or assembly, else of the document's one assembly or part."""
     holders = [body] if body is not None else []
     try:
         holders.append(Gui.ActiveDocument.ActiveView.getActiveObject("part"))
@@ -627,8 +627,8 @@ def default_origin(doc, body=None):
 
 
 def _axis_dir(origin, pick):
-    ""
-
+    """rgdeep: the direction an axis pick gives: an edge or axis its direction, a point the way from the origin
+    to it, a plane or flat face its normal (SolidWorks takes all three)."""
     kind = element_kind(*pick)
     if kind == "plane":
         return refplane._plane_of(*pick)[1] if pick[1] else \
@@ -685,7 +685,7 @@ def cs_recipe(origin, axes, reverse=(), position=None, rotation=None):
         mode = O_MODES[pair]
         support += [axes[pair[0]], axes[pair[1]]]
     elif len(picked) == 1 and origin is not None:
-
+        # one axis: SolidWorks keeps the others as square to it as it can
         mode = {"X": "OXY", "Y": "OYX", "Z": "OZX"}[picked[0]]
         support.append(axes[picked[0]])
     elif origin is not None:
@@ -756,7 +756,7 @@ class CoordinateSystemPM(PM):
         rot = tuple(s.value() for s in self.rot) if self.numeric_rot.isChecked() else None
         origin = self.origin.first()
         if origin is None and any(axes.values()):
-            origin = default_origin(self.doc, self.body)
+            origin = default_origin(self.doc, self.body)       # SolidWorks: axes picked, no origin: the model's origin
         return cs_recipe(origin, axes, rev, pos, rot)
 
     def build(self):
@@ -860,8 +860,8 @@ def _follow_cs(cs):
 
 
 def _follow_along(pt):
-    ""
-
+    """A point placed a distance along a curve stays that distance along it when the curve's length changes
+    (FreeCAD keeps the point at its fraction of the curve; SolidWorks keeps the distance)."""
     d = float(getattr(pt, "FwAlongDistance", -1.0))
     if d < 0 or pt.MapMode != "OnEdge" or not pt.AttachmentSupport:
         return False
@@ -880,10 +880,10 @@ VERTEX_KEEP = "FwVertexEdges"
 
 
 def keep_vertex_edges(datum):
-    ""
-
-
-
+    """rgvertex-01: the edges that meet at each model vertex a point or coordinate system sits on, kept by their
+    FreeCAD element-map names. FreeCAD 1.1 can lose a pad's corner vertex when the pad's length changes
+    ("?Vertex4": the coordinate system went Invalid and stayed behind); SolidWorks' follows the corner. follow()
+    finds the corner again where the kept edges that still exist meet."""
     import json
     try:
         keep = []
@@ -1184,7 +1184,7 @@ class PointPM(PM):
         for key, text, _kinds in POINT_TYPES:
             b = QtWidgets.QToolButton(box)
             b.setObjectName("SWPoint" + key)
-
+            # the long one on two lines, as it wraps in SolidWorks' pane: on one line it made the
             # whole PropertyManager pane 54 px wider than every other page
             b.setText(text.replace(" or multiple", " or\nmultiple"))
             b.setToolTip(text)
@@ -1215,7 +1215,7 @@ class PointPM(PM):
         self.count_label = _row(lay, "Number of points", self.count)
         self.value.valueChanged.connect(self.changed)
         self.count.valueChanged.connect(self.changed)
-
+        # SolidWorks 2026: a point placed by its X, Y, Z from the part's origin, with no geometry to pick
         self.numeric_pos = _wrap_check(lay, "Define position with numeric values", "SWPointNumericPosition")
         self.pos = [_unit_len(_spin(0.0, -1e7, 1e7, " mm", name="SWPointPos" + a), -1e7, 1e7, doc) for a in AXES]
         self.pos_labels = [_row(lay, a, w) for a, w in zip(AXES, self.pos)]
@@ -1226,7 +1226,7 @@ class PointPM(PM):
 
     def _take(self, obj, sub):
         ok = super()._take(obj, sub)
-        self.way = None
+        self.way = None             # SolidWorks picks the way again from the selections
         return ok
 
     def set_way(self, key):
@@ -1364,9 +1364,9 @@ def helix_points(radius, revs, pitch, start=0.0, clockwise=False, reverse=False,
 
 def exact_helix(radius, revs, pitch, start=0.0, clockwise=False, reverse=False, taper=0.0, outward=False,
                 frame=None):
-    ""
-
-
+    """A constant-pitch helix as OpenCascade makes it (a line on the cylinder or cone, exact, as
+    SolidWorks' helix is), in the same frame and turning the same way as helix_points; None when it
+    cannot be made."""
     import Part
     if revs <= 0 or pitch <= 0 or radius <= 0:
         return None
@@ -1485,7 +1485,7 @@ def make_helix(sketch, **values):
         from .curves import _CurveView
         _CurveView(obj.ViewObject)
     from . import naming
-    obj.Label = naming.next_label(doc, "Helix/Spiral")
+    obj.Label = naming.next_label(doc, "Helix/Spiral")      # SolidWorks: Helix/Spiral1, Helix/Spiral2
     obj.Sketch = sketch
     for k, v in values.items():
         setattr(obj, k, v)
@@ -1531,7 +1531,7 @@ class HelixPM(PM):
         self.pitch_label = _row(lay, "Pitch", self.pitch)
         from . import evaluate
         for w in (self.height, self.pitch):
-            evaluate.unit_spin(w)
+            evaluate.unit_spin(w)           # Height and Pitch in the part's units (SolidWorks); kept in mm
         self.revs = _spin(4.0, 0.01, 1e5, "", 3, name="SWHelixRevolutions")
         self.revs_label = _row(lay, "Revolutions", self.revs)
         self.reverse = QtWidgets.QCheckBox("Reverse direction")
@@ -1620,7 +1620,7 @@ class HelixPM(PM):
         spiral = by == "Spiral"
         variable = self.variable.isChecked() and not spiral
         self.table.setVisible(variable)
-
+        # SolidWorks shows the two values the Defined By takes
         show = {"Pitch and Revolution": ("pitch", "revs"), "Height and Revolution": ("height", "revs"),
                 "Height and Pitch": ("height", "pitch"), "Spiral": ("pitch", "revs")}[by]
         for key, w, l in (("height", self.height, self.height_label), ("pitch", self.pitch, self.pitch_label),
@@ -1635,7 +1635,7 @@ class HelixPM(PM):
         self.taper_label.setVisible(self.taper.isChecked() and not spiral)
         self.outward.setVisible(self.taper.isChecked() and not spiral)
         if variable and self._sketch() is not None:
-
+            # a new table starts from the circle's size, as SolidWorks fills its first rows
             try:
                 from . import evaluate
                 _c, r = _circle_of(self._sketch())
@@ -1680,7 +1680,7 @@ class HelixPM(PM):
         sk = self._sketch()
         if sk is not None and App.GuiUp:
             try:
-                sk.ViewObject.Visibility = False
+                sk.ViewObject.Visibility = False      # SolidWorks absorbs the sketch into the curve
             except Exception as _fw_err:
                 _fw_log("refgeom2.py:1254", _fw_err)
 
@@ -1693,10 +1693,50 @@ def _sketch_dir(sk):
     return sk.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
 
 
-def project_on_faces(sketch, faces, reverse=False, both=False):
-    """The sketch's curves projected onto the faces along the sketch's normal."""
+PROJECTION_DIRECTION_OPTION = "FwProjectedCurveDirection"
+
+
+def projection_direction_on():
+    """Projected Curve > Sketch on faces > Projection direction (SolidWorks 2019 and later: a line, edge,
+    plane or planar face sets the direction instead of the sketch normal). Off by default: FreeWorks
+    parameter FwProjectedCurveDirection."""
+    try:
+        from . import paths
+        return paths.params().GetBool(PROJECTION_DIRECTION_OPTION, False)
+    except Exception:
+        return False
+
+
+def direction_of(obj, sub):
+    """The unit direction a pick gives: along a straight edge or axis, or normal to a plane or flat face."""
+    try:
+        s = refplane.shape_of(obj, sub)
+    except Exception:
+        s = None
+    if s is None or s.isNull():
+        return None
+    try:
+        if s.ShapeType == "Edge" and type(s.Curve).__name__ in ("Line", "LineSegment"):
+            d = s.Vertexes[-1].Point - s.Vertexes[0].Point if len(s.Vertexes) > 1 else s.Curve.Direction
+        elif s.ShapeType == "Face" and type(s.Surface).__name__ == "Plane":
+            u0, u1, v0, v1 = s.ParameterRange
+            d = s.normalAt((u0 + u1) / 2, (v0 + v1) / 2)
+        else:
+            return None
+    except Exception:
+        return None
+    if d.Length < 1e-12:
+        return None
+    return d.normalize()
+
+
+def project_on_faces(sketch, faces, reverse=False, both=False, direction=None):
+    """The sketch's curves projected onto the faces along the sketch's normal, or along direction
+    (Projection direction) when one is given."""
     pl = sketch.getGlobalPlacement()
-    d = _sketch_dir(sketch)
+    d = V(direction) if direction is not None else _sketch_dir(sketch)
+    if direction is not None and d.Length > 1e-12:
+        d.normalize()
     if reverse:
         d = d * -1
     out = []
@@ -1743,6 +1783,16 @@ class ProjectedCurve:
         add("App::PropertyLinkSubListGlobal", "Faces", "Projected Curve", "Projection faces")
         add("App::PropertyBool", "Reverse", "Projected Curve", "Reverse projection")
         add("App::PropertyBool", "BiDirectional", "Projected Curve", "Bi-directional")
+        self.ensure(obj)
+
+    @staticmethod
+    def ensure(obj):
+        if "Direction" not in obj.PropertiesList:
+            obj.addProperty("App::PropertyLinkSubListGlobal", "Direction", "Projected Curve",
+                            "Projection direction: a line, edge, plane or planar face (empty: the sketch normal)")
+
+    def onDocumentRestored(self, obj):
+        self.ensure(obj)
 
     def dumps(self):
         return None
@@ -1764,7 +1814,11 @@ class ProjectedCurve:
                         faces.append(src.Shape.getElement(s))
                     except Exception as _fw_err:
                         _fw_log("refgeom2.py:1335", _fw_err)
-            edges = project_on_faces(obj.Sketch, faces, obj.Reverse, obj.BiDirectional)
+            direction = None
+            for src, subs in (getattr(obj, "Direction", None) or []):
+                for s in (subs or [""]):
+                    direction = direction or direction_of(src, s)
+            edges = project_on_faces(obj.Sketch, faces, obj.Reverse, obj.BiDirectional, direction)
         obj.Shape = Part.Compound(edges) if edges else Part.Shape()
 
 
@@ -1775,7 +1829,7 @@ def make_projected_curve(doc, kind, sketch, faces=(), sketch2=None, reverse=Fals
         from .curves import _CurveView
         _CurveView(obj.ViewObject)
     from . import naming
-    obj.Label = naming.next_label(doc, "Curve")
+    obj.Label = naming.next_label(doc, "Curve")             # SolidWorks: Curve1, Curve2
     obj.ProjectionType = kind
     obj.Sketch, obj.Sketch2 = sketch, sketch2
     obj.Faces = [(o, [s]) for o, s in faces]
@@ -1823,6 +1877,12 @@ class ProjectedCurvePM(PM):
         self.both = QtWidgets.QCheckBox("Bi-directional")
         self.both.setObjectName("SWProjectedBiDirectional")
         lay.addWidget(self.both)
+        self.direction_label = QtWidgets.QLabel("Projection direction")
+        lay.addWidget(self.direction_label)
+        self.direction = self.pick_box("SWProjectedDirection", ("line", "plane"))
+        self.direction.setToolTip("A line, edge, plane or planar face: the sketch is projected along it "
+                                  "(empty: normal to the sketch)")
+        lay.addWidget(self.direction)
         self.reverse.toggled.connect(self.changed)
         self.both.toggled.connect(self.changed)
         sketches = [p for p in picks if element_kind(*p) == "sketch"]
@@ -1833,10 +1893,13 @@ class ProjectedCurvePM(PM):
                 self.sketch.items = [(obj.Sketch, "")]
                 self.sketch.show_items()
             if obj.Sketch2 is not None:
-                self.sketch.items = self.sketch.items[:1] + [(obj.Sketch2, "")]
+                self.sketch.items = self.sketch.items[:1] + [(obj.Sketch2, "")]    # one box holds both (SolidWorks)
                 self.sketch.show_items()
             self.faces.items = [(o, s) for o, subs in obj.Faces for s in subs]
             self.faces.show_items()
+            self.direction.items = [(o, s) for o, subs in (getattr(obj, "Direction", None) or [])
+                                    for s in (subs or [""])][:1]
+            self.direction.show_items()
             self.reverse.setChecked(bool(obj.Reverse))
             self.both.setChecked(bool(obj.BiDirectional))
         else:
@@ -1847,11 +1910,14 @@ class ProjectedCurvePM(PM):
         return next(t for t, r in self.types.items() if r.isChecked())
 
     def layout_rows(self):
-        ""
-
+        """SolidWorks: Sketch on faces has Sketch to Project and Projection Faces; Sketch on sketch has
+        one box, Sketches to Project, that takes the two sketches."""
         on_faces = self.kind() == "Sketch on faces"
         for w in (self.faces_label, self.faces, self.reverse, self.both):
             w.setVisible(on_faces)
+        show_dir = on_faces and (projection_direction_on() or bool(self.direction.items))
+        self.direction_label.setVisible(show_dir)
+        self.direction.setVisible(show_dir)
         self.sketch2_label.setVisible(False)
         self.sketch2.setVisible(False)
         if self.sketch2.items:          # an older page's second box: its sketch goes in the one box
@@ -1887,6 +1953,11 @@ class ProjectedCurvePM(PM):
         o.Sketch2 = self._second()[0] if kind == "Sketch on sketch" and self._second() else None
         o.Faces = [(ob, [s]) for ob, s in self.faces.items if s]
         o.Reverse, o.BiDirectional = self.reverse.isChecked(), self.both.isChecked()
+        ProjectedCurve.ensure(o)
+        dir_pick = self.direction.first() if kind == "Sketch on faces" and not self.direction.isHidden() else None
+        if dir_pick is not None and direction_of(*dir_pick) is None:
+            raise RuntimeError("Pick a straight line or edge, a plane or a flat face for the projection direction.")
+        o.Direction = [(dir_pick[0], [dir_pick[1]])] if dir_pick is not None else []
         self.doc.recompute()
         if o.Shape.isNull() or not o.Shape.Edges:
             raise RuntimeError("The sketch does not fall on the faces. Try Reverse projection or Bi-directional."
@@ -1915,7 +1986,7 @@ class BoundingBoxPM(PM):
             self.obj = curves.new_bounding_box(doc)
         self.made = [self.obj]
         curves.ensure_box_props(self.obj)
-
+        # SolidWorks' order: Type of Bounding Box, Reference Face/Plane, Options
         tbox, tlay = self.group("Type of Bounding Box", "SWBoxType")
         self.rect = QtWidgets.QRadioButton("Rectangular")
         self.rect.setObjectName("SWBoxRectangular")
@@ -1933,7 +2004,7 @@ class BoundingBoxPM(PM):
         lay.addWidget(self.custom)
         self.plane = self.pick_box("SWBoxPlane", ("plane",))
         lay.addWidget(self.plane)
-
+        # SolidWorks 2026: the box's directions from a coordinate system's axes, and Fix directions
         self.by_csys = QtWidgets.QRadioButton("Coordinate System")
         self.by_csys.setObjectName("SWBoxCoordinateSystem")
         lay.addWidget(self.by_csys)
@@ -2020,9 +2091,9 @@ class BoundingBoxPM(PM):
 
 
 def add_box_properties(doc):
-    ""
-
-
+    """SolidWorks: the Bounding Box adds Total Bounding Box Length, Width, Thickness and Volume to
+    each configuration's own properties (File > Properties > Configuration Specific), linked to the
+    box so they follow it. Rows already there are left as they are."""
     from . import customprops, fileprops
     for config in fileprops.configurations(doc):
         rows = list(fileprops.read_config(doc, config))

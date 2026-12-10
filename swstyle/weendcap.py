@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' End Cap (Weldments tab): plates that close the open ends of structural members.
 
+Pick the end faces of members. Thickness direction Outward puts the cap on the end; Inward puts it
+inside the member's length and shortens the member by the thickness; Internal puts it inside the
+tube, set in from the end by the inset distance. The cap is smaller than the end by the offset
+(Use thickness ratio: the ratio times the member's wall thickness). Corner Treatment chamfers or
+rounds the cap's sharp corners.
 
-
-
-
-
-
-
-
-
+End cap1 in the tree is one feature holding a cap for every picked end. It follows the members
+when they change; with Inward its shortened members take the bodies' names, as Trim/Extend's do.
+"""
 
 _FW_SEEN = set()
 
@@ -353,7 +353,7 @@ class Panel:
             b.setAutoRaise(True)
             b.setChecked(text == obj.Direction)
             from . import pmpics
-            pmpics.picture(b, "cap", text)
+            pmpics.picture(b, "cap", text)         # SolidWorks shows the three directions as pictures (T5)
             self.directions.addButton(b, i)
             row.addWidget(b)
         row.addStretch(1)
@@ -367,7 +367,7 @@ class Panel:
 
         offset = _box("Offset")
         f = offset.layout()
-
+        # SolidWorks 2024: two choices, Thickness Ratio or Offset Value, each with its value
         self.use_ratio = QtWidgets.QRadioButton("Thickness Ratio")
         self.use_ratio.setObjectName("SWWECapUseRatio")
         self.use_value = QtWidgets.QRadioButton("Offset Value")

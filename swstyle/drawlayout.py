@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""SolidWorks drawing commands from the Drawing, Annotation and Sheet Format tabs that the other drawing modules
+do not have yet: Update View, Replace Model (PM), Format Painter (PM), Title Block Fields (while the sheet
+format is being edited)."""
 
 _FW_SEEN = set()
 
@@ -172,7 +172,7 @@ class FormatPainterPanel(D._Panel):
         box, lay = D._group("Destination", self.form)
         self.dst_list = QtWidgets.QListWidget(box)
         self.dst_list.setObjectName("SWPainterTargets")
-        self.dst_list.setProperty("swpickbox", True)
+        self.dst_list.setProperty("swpickbox", True)     # a selection box: its SolidWorks colour strip (every-PM pass)
         self.dst_list.setMaximumHeight(90)
         lay.addWidget(self.dst_list)
         self.lay.addWidget(box)
@@ -261,7 +261,7 @@ class TitleBlockDialog(QtWidgets.QDialog):
             row.addWidget(b)
         row.addStretch(1)
         lay.addLayout(row)
-
+        # SolidWorks' title block hotspot: the area a click on the sheet opens the fill-in from
         box = QtWidgets.QGroupBox("Hotspot", self)
         box.setToolTip("The title block area a click on the sheet opens, in sheet mm")
         hl = QtWidgets.QHBoxLayout(box)
@@ -325,7 +325,7 @@ class TitleBlockDialog(QtWidgets.QDialog):
             _fw_log("drawlayout.py:322", _fw_err)
         seen = set()
         names = [n for n in names if not (n in seen or seen.add(n))]
-        try:
+        try:                                   # SolidWorks' system properties (and the sheet's, on the drawing)
             from . import drawannot as _DA
             extra = list(_DA.SYSTEM_PROPS) + ([] if model else list(_DA.SHEET_PROPS))
         except Exception:
@@ -432,9 +432,9 @@ def _set_field_shown(page, shown):
 
 
 def resolve_fields(page, texts):
-    ""
-
-
+    """The linked fields' values. A softly linked field whose property is empty keeps its own text; one that
+    showed a model's value goes back to its own text once no model gives one (the views deleted: SolidWorks'
+    $PRPSHEET fields go blank, so a drawing saved as a template does not carry the old part's title)."""
     from . import drawannot as DA
     out = dict(texts)
     soft = set(soft_fields(page))
@@ -450,7 +450,7 @@ def resolve_fields(page, texts):
                     shown.pop(k, None)
                 elif "$PRP" in str(out[k]):
                     # usage run 11-27: Title Block Fields' OK wrote the link itself as the field's own text, so the
-
+                    # sheet and its PDF read $PRP:"DrawnBy"; SolidWorks shows a link to an empty property blank
                     out[k] = ""
                 continue
             if k in soft:
@@ -512,7 +512,7 @@ class _Command:
             return False
         if self.name == "FreeWorks_DrawTitleBlockFields":
             return editing_format(page)
-        if self.name == "FreeWorks_DrawReplaceModel":
+        if self.name == "FreeWorks_DrawReplaceModel":       # SW: live with views on the sheet; the PM picks them
             return bool(picked_views()) or bool(D.views_of(page))
         if self.name == "FreeWorks_DrawUpdateView":
             return bool(D.views_of(page))

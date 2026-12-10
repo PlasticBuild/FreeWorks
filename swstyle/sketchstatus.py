@@ -1,11 +1,11 @@
-""
+"""The sketches' definition state in the feature tree, the SolidWorks way: "(-) Sketch1" while a
+sketch is under defined, "(+) Sketch1" when it is over defined, "(?) Sketch1" when it could not
+be solved, the plain name once it is fully defined. FreeCAD's tree shows none of this.
 
-
-
-
-
-
-
+The tree is FreeCAD's QTreeWidget: a row's text is set with Qt.DisplayRole, which FreeCAD's items
+take as text only (a Qt.EditRole value renames the object; the rename editor is given the plain
+name when it opens). FreeCAD writes the plain label again whenever the Label property changes,
+so a row is set again from the model's dataChanged signal."""
 
 _FW_SEEN = set()
 
@@ -51,7 +51,7 @@ def label_of(text):
 
 
 def mark(sketch):
-    ""
+    """SolidWorks' mark for the sketch's state, "" when it is fully defined."""
     return MARKS.get(chrome.sketch_state(sketch), "")
 
 

@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Modify Configurations in an assembly.
 
+- Component right-click > Configure Component: a row per assembly configuration, columns
+  Suppress and Configuration (the part's configuration that component uses) and Hide.
+- Mate right-click > Configure Feature (and Configure Dimension on a Distance or Angle mate):
+  Suppress and the mate's value per configuration.
+- ConfigurationManager right-click (the assembly, Tables) > Configuration Table: every component
+  and every mate in one table, suppress / configuration / hide / value per configuration.
 
-
-
-
-
-
-
-
-
-
-
-
+The last row "<Creates a new configuration.>": double-click it and type a name. OK writes the
+values in the configuration table (configs: Comp_<name>, CompCfg_<name>, Hide_<name>,
+MateSup_<name>, MateVal_<name>) and shows the active configuration again with them; Show
+Configuration applies them from then on.
+"""
 
 _FW_SEEN = set()
 
@@ -41,6 +41,101 @@ MATE_SUP = "MateSup_"
 MATE_VAL = "MateVal_"
 EXCLUDE = "Excl_"           # Component Properties > Exclude from bill of materials, per configuration
 FLEX = "Flex_"              # Component Properties > Solve as Flexible, per configuration
+FIXED = "Fixed_"            # SolidWorks' $FIXED@component<n>: Fix / Float per configuration
+FIXED_PARAM = "DesignTableFixed"        # $FIXED@ in design tables (off by default)
+
+
+def fixed_on():
+    try:
+        from . import paths
+        return paths.params().GetBool(FIXED_PARAM, False)
+    except Exception:
+        return False
+
+
+DISPSTATE = "DispState_"    # SolidWorks' $DISPLAYSTATE@component<n>: the part's display state per configuration
+DISPSTATE_PARAM = "DesignTableDisplayState"     # off by default
+NEVER_EXPAND = "FreeWorks:CfgNeverExpand:"      # SolidWorks' $NEVER_EXPAND_IN_BOM, per configuration (doc.Meta)
+NEVER_EXPAND_PARAM = "DesignTableNeverExpand"   # off by default
+
+
+def _param_on(name):
+    try:
+        from . import paths
+        return paths.params().GetBool(name, False)
+    except Exception:
+        return False
+
+
+def dispstate_on():
+    return _param_on(DISPSTATE_PARAM)
+
+
+def never_expand_on():
+    return _param_on(NEVER_EXPAND_PARAM)
+
+
+def display_state(comp):
+    """The component's referenced display state (Component Properties), else its part's active one."""
+    from . import asmmenu
+    v = getattr(comp, asmmenu.REFDISPLAY_PROP, "") or ""
+    if v:
+        return v
+    try:
+        from . import displaystates
+        pdoc = asmmenu.part_document(comp)
+        return (displaystates.active(pdoc) if pdoc is not None else None) or ""
+    except Exception:
+        return ""
+
+
+def set_display_state(comp, name):
+    """Referenced display state = name when the part has it; True when it changed."""
+    from . import asmmenu, displaystates
+    pdoc = asmmenu.part_document(comp)
+    if pdoc is None or not name or name not in (displaystates.names(pdoc) or []):
+        return False
+    changed = display_state(comp) != name
+    asmmenu._text_prop(comp, asmmenu.REFDISPLAY_PROP, "Referenced display state")
+    setattr(comp, asmmenu.REFDISPLAY_PROP, name)
+    try:
+        if displaystates.active(pdoc) != name:
+            displaystates.activate(pdoc, name)
+            changed = True
+    except Exception as _fw_err:
+        _fw_log("asmconfigure.py:dispstate", _fw_err)
+    return changed
+
+
+def never_expand(doc, config):
+    """$NEVER_EXPAND_IN_BOM: Yes = a bill of materials shows this configuration as one item
+    (its components not listed) where it is used as a subassembly."""
+    try:
+        return (doc.Meta.get(NEVER_EXPAND + config, "0") or "0") == "1"
+    except Exception:
+        return False
+
+
+def set_never_expand(doc, config, on):
+    meta = dict(doc.Meta)
+    meta[NEVER_EXPAND + config] = "1" if on else "0"
+    doc.Meta = meta
+
+
+def is_fixed(comp):
+    asm = _asm_of(comp)
+    try:
+        return asm is not None and comp in ac.grounded(asm)
+    except Exception:
+        return False
+
+
+def set_fixed(asm, comp, on):
+    """Fix (on) or Float the component; True when it changed."""
+    if (comp in ac.grounded(asm)) == bool(on):
+        return False
+    (ac.fix if on else ac.float_)(asm, comp)
+    return True
 
 
 def _alias(prefix, obj):
@@ -81,7 +176,8 @@ def columns(items):
     return out
 
 
-PREFIX = {"suppress": configs.COMP, "config": CFG, "hide": HIDE, "msup": MATE_SUP, "mval": MATE_VAL}
+PREFIX = {"suppress": configs.COMP, "config": CFG, "hide": HIDE, "msup": MATE_SUP, "mval": MATE_VAL, "fixed": FIXED,
+          "dispstate": DISPSTATE}
 
 
 def now_value(obj, kind):
@@ -95,6 +191,10 @@ def now_value(obj, kind):
         return "0" if asmmenu.shown(obj) else "1"
     if kind == "msup":
         return "1" if asmmenu.suppressed(obj) else "0"
+    if kind == "fixed":
+        return "1" if is_fixed(obj) else "0"
+    if kind == "dispstate":
+        return display_state(obj)
     return str(_mate_value(obj))
 
 
@@ -133,6 +233,21 @@ def apply(doc):
             if asminsert.is_excluded(comp) != want:
                 asminsert.set_excluded(comp, want)
                 n += 1
+        v = configs.cell_value(t, _alias(FIXED, comp)) if fixed_on() else None
+        if v is not None:
+            try:
+                if set_fixed(asm, comp, v.strip() in ("1", "1.0")):
+                    n += 1
+                    solve = True
+            except Exception as _fw_err:
+                _fw_log("asmconfigure.py:fixed", _fw_err)
+        v = configs.cell_value(t, _alias(DISPSTATE, comp)) if dispstate_on() else None
+        if v:
+            try:
+                if set_display_state(comp, v.strip()):
+                    n += 1
+            except Exception as _fw_err:
+                _fw_log("asmconfigure.py:dispstate-apply", _fw_err)
         v = configs.cell_value(t, _alias(FLEX, comp))
         if v is not None and ac.is_subassembly(comp):
             want = v.strip() in ("1", "1.0")
@@ -166,10 +281,10 @@ def apply(doc):
 
 
 def set_specific(comp, kind, value, scope="this"):
-    ""
-
-
-
+    """SolidWorks' Component Properties > Configuration specific properties (Referenced
+    configuration, Exclude from bill of materials, Solve as) in This / All / the named
+    configurations. kind: "config", "exclude" or "flex". With no configuration table the
+    component just changes. Returns True when it changed now."""
     from . import asminsert, asmcfginst
     doc = comp.Document
     t = cm.table(doc)
@@ -214,7 +329,7 @@ def apply_hide(doc):
 
 
 class ModifyConfigurations(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Modify Configurations for components and mates."""
 
     def __init__(self, asm, items, parent=None, first_suppress_only=False):
         super().__init__(parent or Gui.getMainWindow())
@@ -232,7 +347,7 @@ class ModifyConfigurations(QtWidgets.QDialog):
             self._add_row(name)
         self._new_row()
         self.grid.verticalHeader().sectionDoubleClicked.connect(self._name_row)
-
+        # SolidWorks 2026: a component's table opens with only its Suppress column; the others come from the
         # column header's right-click, and a double-click on a component in the graphics area adds it
         self.first_suppress_only = first_suppress_only
         if first_suppress_only:
@@ -250,7 +365,7 @@ class ModifyConfigurations(QtWidgets.QDialog):
         lay.addWidget(bb)
         self.resize(min(1200, 160 + 120 * max(1, len(self.cols))), 240)
 
-
+    # ----------------------------------------------------------- SolidWorks 2026 columns
     def shown_headers(self):
         """[(object label, header)] of the columns shown."""
         return [(o.Label, h) for c, (o, _k, h) in enumerate(self.cols) if not self.grid.isColumnHidden(c)]
@@ -443,7 +558,7 @@ class ModifyConfigurations(QtWidgets.QDialog):
             for c, (obj, kind, _h) in enumerate(self.cols):
                 alias = _alias(PREFIX[kind], obj)
                 if self.grid.isColumnHidden(c) and configs.column_of(t, alias) is None:
-                    continue
+                    continue            # a parameter not shown is not configured (SolidWorks 2026)
                 configs.ensure_column(t, alias, now_value(obj, kind))
                 for r, name in enumerate(self.names):
                     configs.set_cell(t, alias, self.value(r, c), [name])

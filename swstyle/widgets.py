@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Command bindings and the painted SolidWorks-style buttons.
 
-
-
-
+Sizes are logical pixels measured from a SolidWorks 2024 window at 200 %:
+icons 20, rows 23, caption baselines 35/50, flyout arrows 5 x 2.5.
+"""
 
 _FW_SEEN = set()
 
@@ -17,13 +17,16 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
+
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
+from .i18n import command_label, tr
 from . import catalog, checkstate, featureflow, icons, style
 
-
+# cmtabs-1120: a small flyout button shows the item last picked from it, as SolidWorks does
 FLYOUT_LAST = "User parameter:BaseApp/Preferences/Mod/FreeWorks/FlyoutLast"
 
 
@@ -48,13 +51,45 @@ ui_scale = style.ui_scale
 
 
 def scaled(value, k=None):
-    ""
+    """A SolidWorks pixel size in pixels here (see ui_scale)."""
     return int(round(value * (ui_scale() if k is None else k)))
 
 
+# The add-on's point sizes were chosen on Windows, where a point is 96/72 px. macOS draws a point as
+# one logical px, so the same 9 pt comes out a quarter smaller there: pt() gives the Windows size back.
+POINT_SCALE = 96.0 / 72.0 if sys.platform == "darwin" else 1.0
+_FAMILY = []
+
+
+# The ribbon on macOS: labels at the size of a Mac toolbar's (11 px) and more room around each button; the
+# Windows sizes (12 px labels, 6 px) crowded the ribbon in San Francisco, a wider face than Segoe UI
+RIBBON_POINTS = 8.25 if sys.platform == "darwin" else 9.0
+RIBBON_PAD_LARGE = 22 if sys.platform == "darwin" else 6
+RIBBON_PAD_STACK = 14 if sys.platform == "darwin" else 0
+FRAME_RADIUS = 6 if sys.platform == "darwin" else 0     # hover / pressed marks of command buttons
+
+
+def pt(points):
+    """A point size chosen on Windows, for this platform."""
+    return points * POINT_SCALE
+
+
+def ui_family():
+    """Segoe UI on Windows; the system's interface font elsewhere (San Francisco on macOS)."""
+    if not _FAMILY:
+        family = "Segoe UI"
+        if sys.platform != "win32":
+            try:
+                family = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.GeneralFont).family()
+            except Exception as _fw_err:
+                _fw_log("widgets.py:ui_family", _fw_err)
+        _FAMILY.append(family)
+    return _FAMILY[0]
+
+
 def ui_font(bold=False, points=9.0):
-    font = QtGui.QFont("Segoe UI")
-    font.setPointSizeF(points)
+    font = QtGui.QFont(ui_family())
+    font.setPointSizeF(pt(points))
     font.setBold(bold)
     return font
 
@@ -79,11 +114,11 @@ def alive(obj):
 
 
 def release_python_hooks():
-    ""
-
-
-
-
+    """Run when FreeCAD's event loop ends (QApplication.aboutToQuit), before FreeCAD shuts Python
+    down. Qt keeps sending events to the add-on's application-wide event filters and firing its
+    timers while it tears the window down after that, and a Python object called once Python has
+    stopped is an access violation in shiboken6 (Ati's PC: 17 crashes at close, offset 0x6c3c).
+    Takes every FreeWorks event filter off the application and stops every FreeWorks timer."""
     import gc
     app = QtWidgets.QApplication.instance()
     if app is None:
@@ -107,8 +142,8 @@ def release_python_hooks():
 
 
 def popup_menu(menu, pos, on_hide=None):
-    ""
-
+    """Shows menu at pos without holding the event loop, as SolidWorks' flyouts don't (an exec()
+    menu kept FreeCAD from closing its window while it was open); the menu goes after it hides."""
     def hidden():
         if on_hide is not None:
             on_hide()
@@ -119,10 +154,10 @@ def popup_menu(menu, pos, on_hide=None):
 
 
 class FlyoutMenu(QtWidgets.QMenu):
-    ""
-
-
-
+    """A CommandManager flyout drawn as SolidWorks draws it, whatever Qt style is in use: each row
+    the 20 px icon 4 px in, the name from 32 px, rows 24 px, a wide right margin (SolidWorks 2024
+    rectangle flyout, E1 video 9:40). Qt styles put a check column before the icon, so the names
+    stood far right of their icons on some systems."""
 
     ICON, LEFT, TEXT_X, ROW, RIGHT = 20, 4, 32, 24, 56
 
@@ -204,7 +239,7 @@ def draw_arrow_right(painter, cx, cy, color, width=5.0):
 
 
 def draw_arrow(painter, cx, cy, color, width=5.0):
-    ""
+    """Solid down-pointing flyout triangle, 5 x 2.5 logical like SolidWorks."""
     half = width / 2.0
     path = QtGui.QPainterPath()
     path.moveTo(cx - half, cy - half / 2.0)
@@ -246,7 +281,7 @@ def _offers(key, native, takes=False):
         return False
 
 
-
+# cmgrey-1121: SolidWorks 2026 greys these in a part until they have something to act on (2026 beginner videos,
 # empty Part2 and Part9 with no sketch open). solidfirst-1126: NO DEAD CONTROLS overrides that. In an empty part
 # every one of them opens its own page (the cuts, Hole, Fillet... open their flow, or solidfirstlive's "a solid
 # comes first" page; the sketch tools start a sketch first), on the ribbon and on the S-key bar alike, so only
@@ -294,7 +329,7 @@ def _part_state():
 
 
 def sw_greyed(key):
-    ""
+    """cmgrey-1121: True when SolidWorks would show this CommandManager button grey right now."""
     if not any(key in group for group in (NEEDS_SOLID, NEEDS_PROFILE, NEEDS_PROFILES, NEEDS_OPEN_SKETCH,
                                           NEEDS_SOLID_IN_SKETCH, NOT_IN_2D_SKETCH)):
         return False
@@ -316,7 +351,7 @@ def sw_greyed(key):
         return featureflow.editing_sketch() is not None
     if key in NEEDS_SOLID:
         if key == "Fillet" and not solid:
-
+            # SolidWorks rounds the edges of a surface body on the same Fillet page (features-436/440): live
             # while the part has a surface body, as the click then opens that page (sfvar440 on the PC)
             try:
                 from . import solidfirstlive
@@ -439,9 +474,9 @@ class Binding(QtCore.QObject):
             enabled = enabled or featureflow.enabled(self.native) or _offers(self.cmd.key, self.native)
             # addon toggles (View Planes...) have no QAction until a FreeCAD menu holds them
             checked = checkstate.checked(self.native)
-
+        # pmlive-1120: SolidWorks keeps the CommandManager live while a PropertyManager is open; a click on
         # another command closes the open page and starts it. A command that refuses only because a page is
-
+        # open (FreeWorks' own commands check for an open dialog) keeps the state it had without one.
         pm = _pm_open()
         self._pm_override = False
         if not pm:
@@ -467,7 +502,7 @@ class Binding(QtCore.QObject):
             self.changed.emit()
 
     def _style_key(self):
-        ""
+        """SolidWorks' heads-up Display Style button shows the style the view is drawn in."""
         for key in STYLE_BUTTONS[self.cmd.key]:
             try:
                 b = self.shell.binding(key)
@@ -500,9 +535,8 @@ class Binding(QtCore.QObject):
                 return self.shell.binding(shown).icon()
             except Exception as _fw_err:
                 _fw_log("widgets.py:332", _fw_err)
-        if icons.stock():
-            # stockicons-1127: FreeCAD's own picture of the command first (its action, else its Pixmap)
-            icon = self.action.icon() if self.action is not None and alive(self.action) else QtGui.QIcon()
+        if icons.native_style():
+            icon = icons.command_icon(self.cmd, self.action if alive(self.action) else None)
             if not icons.paints(icon) and self.info and self.info.get("pixmap"):
                 try:
                     icon = Gui.getIcon(self.info["pixmap"])
@@ -512,7 +546,7 @@ class Binding(QtCore.QObject):
                 return icon
         icon = icons.family(self.cmd.icon) if self.cmd.icon else QtGui.QIcon()
         if not icons.paints(icon):
-
+            # a SolidWorks-style picture before FreeCAD's own: the pack's FW_<key>, then the drawn set
             # (resources/icons-drawn, drawnicons-1119)
             for own in (icons.family("FW_" + self.cmd.key), icons.drawn(self.cmd.key)):
                 if icons.paints(own):
@@ -527,7 +561,7 @@ class Binding(QtCore.QObject):
             except Exception as _fw_err:
                 _fw_log("widgets.py:341", _fw_err)
         if not icons.paints(icon):
-
+            # FreeWorks' own drawing for a command the pack has no picture for (pkg168: png/FW_<key>)
             own = icons.family("FW_" + self.cmd.key)
             if icons.paints(own):
                 icon = own
@@ -545,20 +579,20 @@ class Binding(QtCore.QObject):
             if not customizedlg.option("ShowTooltips"):
                 return ""
             if customizedlg.option("TooltipStyle") == 2:
-                return cmd.label
+                return command_label(cmd)
         except Exception as _fw_err:
             _fw_log("widgets.py:363", _fw_err)
-        parts = ["<b>%s</b>%s" % (cmd.label, self._key_text())]
+        parts = ["<b>%s</b>%s" % (command_label(cmd), self._key_text())]
         if cmd.tip:
-            parts.append(cmd.tip)
+            parts.append(tr(cmd.tip))
         menu = self.info.get("menuText") if self.info else None
         if self.native and menu:
-            pass
+            pass    # look-audit tipnofc-1120: SolidWorks' tooltips do not name the FreeCAD command (the SolidWorks way wins)
         elif not self.implemented:
             parts.append("<span style='color:%s'>Not available in FreeCAD yet.</span>" % T.hex("text_dim"))
         text = "<br>".join(parts)
         try:
-
+            # Large tooltips with images (SolidWorks' default): the command's picture beside the text;
             # "without images" keeps the text alone
             from . import customizedlg
             if customizedlg.option("TooltipStyle") == 0:
@@ -571,7 +605,7 @@ class Binding(QtCore.QObject):
         return text
 
     def _key_text(self):
-        ""
+        """SolidWorks shows a command's key after its name in the tooltip: " (Ctrl+B)"."""
         try:
             key = Gui.Command.get(self.native).getShortcut() if self.native else ""
         except Exception:
@@ -599,12 +633,12 @@ class Binding(QtCore.QObject):
         if not self._enabled:
             return
         if getattr(self, "_sw_grey", False) and sw_greyed(self.cmd.key):
-            sw_grey_tell(self.cmd.key)
+            sw_grey_tell(self.cmd.key)        # greycm-1126: the command never runs where SolidWorks greys it
             QtCore.QTimer.singleShot(0, self.update_state)
             return
         if getattr(self, "_pm_override", False):
             # refnest: Plane, Axis, Point, Coordinate System run over an open feature page and go back to it
-
+            # (SolidWorks); a reference page already over it goes first
             try:
                 from . import refnest
                 if refnest.busy():
@@ -683,8 +717,8 @@ def _tip_style():
 
 
 def tip_picture(key):
-    ""
-
+    """The picture for a command's large tooltip: resources/tips/<key>.png, FreeWorks' own drawing (rcmenus pkg194),
+    or None where there is none."""
     try:
         from . import paths
         path = paths.ADDON_DIR / "swstyle" / "resources" / "tips" / ("%s.png" % key)
@@ -694,8 +728,8 @@ def tip_picture(key):
 
 
 def _tip_card(html, key):
-    ""
-
+    """SolidWorks' large tooltip with an image: the bold name (and key) on top, the picture under it, the
+    description under the picture, one card about 280 px wide. None when the command has no picture."""
     path = tip_picture(key)
     if not path:
         return None
@@ -709,8 +743,8 @@ _HOVER = {"text": None}
 
 
 def _hover_status(button, on):
-    ""
-
+    """SolidWorks writes the hovered button's one-line description in the status bar (Engine Cover
+    2026: Normal To). It only covers an empty bar or another button's line, and goes on leave."""
     try:
         mw = button.window()
         bar = mw.statusBar() if hasattr(mw, "statusBar") else None
@@ -760,8 +794,8 @@ def _tip_picture(key, icon):
 class CommandButton(QtWidgets.QWidget):
     """Painted button. kind: large | stack | grid | qat | hud | menu-only."""
 
-    ICON = 20
-
+    ICON = 20       # SolidWorks pixels; self.icon is the size here
+    # bigicons-1127: a large CommandManager button (icon above its text) draws its icon bigger, like SolidWorks;
     # at 20 px the icons on the big Sketch / Features buttons read as text-only buttons in the dark theme
     LARGE_ICON = 26
 
@@ -772,7 +806,7 @@ class CommandButton(QtWidgets.QWidget):
                    "Sketch3D", "Sketch3DOnPlane",   # nodead-1126: they cannot start inside a 2D sketch: off, not grey
                    "Sketch3DPlane"}   # nodead-1126: the Sketch tab's Plane cell is a 3D sketch tool too
 
-
+    # how much a button shows; the CommandManager steps down as its window narrows, like SolidWorks.
     # COMPACT (cmgr-1119): Use Large Buttons with Text off, every CommandManager button a small icon in one row
     FULL, NO_TEXT, COMPACT = 0, 1, 2
 
@@ -782,7 +816,7 @@ class CommandButton(QtWidgets.QWidget):
         self.kind = kind
         self.flyout_keys = tuple(flyout or ())
         if kind == "grid" and self.flyout_keys and self.flyout_keys[0] == key:
-            key = last_flyout_pick(key, self.flyout_keys)
+            key = last_flyout_pick(key, self.flyout_keys)   # cmtabs-1120: the last item picked, like SolidWorks
         self.binding = shell.binding(key)
         self.binding.changed.connect(self.update)
         if key in self.IDLE_HIDDEN:
@@ -792,17 +826,17 @@ class CommandButton(QtWidgets.QWidget):
         self._menu_open = False
         self.setMouseTracking(True)
         self.setAttribute(Qt.WA_Hover, True)
-        self.setFont(ui_font())
+        self.setFont(ui_font(points=RIBBON_POINTS if kind in ("large", "stack", "grid") else 9.0))
         self.setToolTip(self.binding.tooltip())
         self.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
-        self._lines = self.binding.cmd.caption.split("\n") if kind == "large" else [self.binding.cmd.label]
+        self._lines = command_label(self.binding.cmd, large=kind == "large").split("\n")
         self.k = ui_scale()
         self.icon = scaled(self.ICON, self.k)
         self.large_icon = scaled(self.LARGE_ICON, self.k)     # bigicons-1127
         self.show_mode = self.FULL
 
     def s(self, value):
-        ""
+        """A SolidWorks pixel size in this button's pixels."""
         return value * self.k
 
     def idle(self):
@@ -852,13 +886,13 @@ class CommandButton(QtWidgets.QWidget):
             if not self.shows_text():
                 return size(self.large_icon + s(10), s(70))
             text = max([fm.horizontalAdvance(line) for line in self._lines] + [self.large_icon + s(4)])
-            return QtCore.QSize(int(text + s(6) + 0.999), int(round(s(70))))
+            return QtCore.QSize(int(text + s(RIBBON_PAD_LARGE) + 0.999), int(round(s(70))))
         if self.kind == "stack":
             if not self.shows_text():
                 return size(s(2) + self.icon + (s(13) if self.has_arrow() else s(2)), s(23))
             text = fm.horizontalAdvance(self._lines[0])
             arrow = s(14) if self.has_arrow() else s(4)
-            return size(s(2) + self.icon + s(4) + text + arrow, s(23))
+            return size(s(2) + self.icon + s(4) + text + arrow + s(RIBBON_PAD_STACK), s(23))
         if self.kind == "grid":
             return size(s(33) if self.has_arrow() else s(24), s(23))
         if self.kind == "qat":
@@ -910,8 +944,8 @@ class CommandButton(QtWidgets.QWidget):
         if event.type() == QtCore.QEvent.ToolTip:
             tip = self.binding.tooltip()
             if "<br>" in tip and _tip_style() == 0:
-
-
+                # Large tooltips with images: SolidWorks' card (name, a picture of what the command makes, then
+                # the help) where FreeWorks has drawn one; else the command's picture at the left
                 # look-audit tipcard-1120: tooltip() already set the picture beside the text, so the card is built from the
                 # text alone (cutting the picture's table at <br> broke the card's layout) and no second picture
                 import re as _re
@@ -952,8 +986,8 @@ class CommandButton(QtWidgets.QWidget):
             self.show_flyout()
 
     def _eye(self):
-        ""
-
+        """The heads-up Hide/Show Items eye: SolidWorks 2024 (live read 11-20) shows or hides all types on a
+        click on the eye itself; only its arrow opens the palette."""
         return self.kind == "hud" and self.binding.cmd.key == "HideShowItems"
 
     def mouseReleaseEvent(self, event):
@@ -1003,7 +1037,9 @@ class CommandButton(QtWidgets.QWidget):
             if self.has_arrow() and self.shape() != "large":
                 a = QtCore.QRectF(self.arrow_rect())
                 painter.setPen(hairline_pen(T.hover_line))
-                painter.drawLine(QtCore.QPointF(a.left() + 0.5, r.top()), QtCore.QPointF(a.left() + 0.5, r.bottom()))
+                inset = 4 if FRAME_RADIUS else 0        # the rule between the button and its arrow, inside the round mark
+                painter.drawLine(QtCore.QPointF(a.left() + 0.5, r.top() + inset),
+                                 QtCore.QPointF(a.left() + 0.5, r.bottom() - inset))
         mode = QtGui.QIcon.Normal if enabled else QtGui.QIcon.Disabled
         icon = self.binding.icon()
         painter.setFont(self.font())
@@ -1054,9 +1090,16 @@ class CommandButton(QtWidgets.QWidget):
     @staticmethod
     def _frame(painter, rect, fill, line):
         painter.save()
-        painter.setPen(hairline_pen(line))
-        painter.setBrush(fill)
-        painter.drawRect(rect)
+        if FRAME_RADIUS:
+            # macOS: hover and pressed marks rounded, as the ribbon's islands and a Mac toolbar's buttons are
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), FRAME_RADIUS, FRAME_RADIUS)
+        else:
+            painter.setPen(hairline_pen(line))
+            painter.setBrush(fill)
+            painter.drawRect(rect)
         painter.restore()
 
 
@@ -1093,10 +1136,20 @@ class FlatButton(QtWidgets.QAbstractButton):
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
+        fill = None
         if self.isDown() and self.down_fill is not None:
-            painter.fillRect(self.rect(), colour(self.down_fill))
+            fill = colour(self.down_fill)
         elif self.underMouse() and self.isEnabled() and self.hover_fill is not None:
-            painter.fillRect(self.rect(), colour(self.hover_fill))
+            fill = colour(self.hover_fill)
+        if fill is not None and FRAME_RADIUS:
+            painter.save()
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1), FRAME_RADIUS, FRAME_RADIUS)
+            painter.restore()
+        elif fill is not None:
+            painter.fillRect(self.rect(), fill)
         icon = self.hover_icon if (self.hover_icon is not None and self.underMouse()) else self._icon
         s = self._icon_size
         rect = QtCore.QRect((self.width() - s) // 2, (self.height() - s) // 2, s, s)
@@ -1104,7 +1157,7 @@ class FlatButton(QtWidgets.QAbstractButton):
             style.paint_icon(painter, icon, rect, Qt.AlignCenter,
                        QtGui.QIcon.Normal if self.isEnabled() else QtGui.QIcon.Disabled)
         elif self._glyph:
-
+            # glyphs are drawn in SolidWorks pixels around the button's centre
             c = QtCore.QRectF(rect).center()
             painter.translate(c)
             painter.scale(self.k, self.k)
@@ -1166,7 +1219,7 @@ def glyph_triangle_right(painter, rect, widget):
 
 
 def glyph_ellipsis(painter, rect, widget):
-    ""
+    """The '..' SolidWorks puts where the quick access row is cut off."""
     painter.save()
     painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
     painter.setPen(Qt.NoPen)
@@ -1250,7 +1303,11 @@ class Separator(QtWidgets.QWidget):
         self.color = color      # a token name or "#rrggbb"
         self.setFixedSize(3, height)
 
+    blank = False       # no line drawn: the gap alone parts the groups (the ribbon on macOS)
+
     def paintEvent(self, event):
+        if self.blank:
+            return
         painter = QtGui.QPainter(self)
         dpr = self.devicePixelRatioF()
         painter.scale(1.0 / dpr, 1.0 / dpr)

@@ -1,12 +1,12 @@
-""
+"""Insert > Reference Geometry > Live Section Plane, the SolidWorks way.
 
+SolidWorks keeps a Live Section Plane as a reference feature in the FeatureManager tree. Its
+PropertyManager takes a plane or a planar face. While the feature is shown, the model is cut at the
+plane, and dragging its arrow or ring moves the cut live. Hiding the feature takes the cut away, and
+the plane's position is saved with the part.
 
-
-
-
-
-
-
+Here the feature is a Part::FeaturePython (a square sheet the size of the model) whose Placement is
+the plane. Its cut reuses Section View's clip plane and handles (sectionview.Section)."""
 
 _FW_SEEN = set()
 
@@ -97,7 +97,7 @@ def _active_view(doc=None):
 
 
 def show_cut(obj, on=True):
-    ""
+    """Turns the cut at the feature on or off (SolidWorks: showing or hiding the Live Section Plane)."""
     from . import sectionview
     key = (obj.Document.Name, obj.Name)
     cut = _CUTS.pop(key, None)
@@ -288,7 +288,7 @@ class Panel:
                     break
             if self.pick:
                 break
-        if self.pick is None:
+        if self.pick is None:          # SolidWorks starts on the Front Plane
             from . import sectionview
             self.pick = ("Front Plane", None, "", sectionview._standard_placement("Front"))
             self.list.addItem("Front Plane")
@@ -358,9 +358,9 @@ def make(doc, placement, reference=""):
     return obj
 
 
-
+# hidelive-1126: View > Hide / Show > Live Section Planes (SolidWorks): every Live Section Plane (and so its cut) hidden or
 # shown at once. A plane hidden by this toggle is marked FwHiddenByView, so turning it on again shows only those and planes
-
+# hidden by hand stay hidden. Kept in Mod/FreeWorks ViewLiveSectionPlanes; applied to parts as they open.
 VIEW_KEY = "ViewLiveSectionPlanes"
 VIEW_COMMAND = "SWStyle_ViewLiveSectionPlanes"
 

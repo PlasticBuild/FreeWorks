@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Trim Entities on stock FreeCAD (DrawSketchHandlerTrimming with package 31's two right-click
+options from SolidWorks' Trim menu, Mod/Sketcher/General, read live):
 
+- TrimKeepAsConstruction, "Keep trimmed entities as construction geometry": the piece the trim takes
+  away comes back as construction geometry (lines, circles, arcs), in the same undo step.
+- TrimIgnoreConstruction, "Ignore trimming of construction geometry": construction curves get no
+  trim markers and are not trimmed.
+- Package 38 (SolidWorks recording a5defa94): trimming a segment that carries a midpoint or an
+  equal length relation asks "Trim Entities" Yes/No first, as the trim deletes the relation.
 
-
-
-
-
-
-
-
-
-
-
-
+The pointer picks through FreeCAD's preselection, as the C++ does; the two trim markers sit at the
+nearest cut points on either side of the pointer along the curve (its ends when there is none);
+the click runs SketchObject.trim inside one "Trim edge" step; the tool stays on until Esc or a
+right click, as FreeCAD's."""
 
 _FW_SEEN = set()
 
@@ -47,6 +47,26 @@ KEEPABLE = ("Part::GeomLineSegment", "Part::GeomArcOfCircle", "Part::GeomCircle"
 
 def keep_as_construction():
     return param_bool(GENERAL_GROUP, "TrimKeepAsConstruction", False)
+
+
+def shift_extends():
+    """Power trim with Shift held extends the entities the stroke crosses (SOLIDWORKS "Extending with
+    Power Trim"). Off by default: User parameter .../Sketcher/General, FwPowerTrimShiftExtend."""
+    return param_bool(GENERAL_GROUP, "FwPowerTrimShiftExtend", False)
+
+
+def closest_drag_extends():
+    """Trim to closest: pressing on a line or arc and dragging past its end extends it to the
+    closest entity it meets (SOLIDWORKS Trim to closest drag), in place of a Power trim stroke.
+    Off by default: User parameter .../Sketcher/General, FwTrimClosestDragExtends."""
+    return param_bool(GENERAL_GROUP, "FwTrimClosestDragExtends", False)
+
+
+def shift_held():
+    try:
+        return bool(QtWidgets.QApplication.keyboardModifiers() & QtCore.Qt.ShiftModifier)
+    except Exception:
+        return False
 
 
 def ignore_construction():
@@ -293,9 +313,9 @@ RELATION_LOSS_TEXT = ("The sketch segment being trimmed has a midpoint or equal 
 
 
 def loses_relation(sketch, geo):
-    ""
-
-
+    """A midpoint (Symmetric about its own ends) or Equal relation on a line segment goes with the
+    trim. SolidWorks asks only for a sketch segment (a line): an arc or circle trims without the box
+    (tester, Beginners 1)."""
     try:
         if sketch.Geometry[geo].TypeId != "Part::GeomLineSegment":
             return False
@@ -310,7 +330,7 @@ def loses_relation(sketch, geo):
 
 
 def confirm_relation_loss(parent=None):
-    ""
+    """SolidWorks' "Trim Entities" question; True to go on (package 38)."""
     box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, "Trim Entities", RELATION_LOSS_TEXT,
                                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, parent or Gui.getMainWindow())
     box.setObjectName("TrimDeletesRelation")
@@ -338,6 +358,15 @@ def _page_mode():
         return None
 
 
+def _closest_drag():
+    """True when a drag is Trim to closest's extend (the page is in Trim to closest, option on)."""
+    page = PAGE
+    try:
+        return page is not None and page.mode() == "Trim to closest" and closest_drag_extends()
+    except Exception:
+        return False
+
+
 class TrimTool(SketchTool):
     def __init__(self, gdoc, sketch):
         super().__init__(gdoc, sketch)
@@ -356,8 +385,10 @@ class TrimTool(SketchTool):
         super().reset()
         self.hover = None
         self.last_trim = None
-        self.trail = []
+        self.trail = []          # Power trim: the path of the held pointer (SolidWorks draws it grey)
         self.power_trims = []    # (geo, point) trimmed along the path, for tests
+        self.power_extends = []  # (geo, target, point) extended along the path with Shift, for tests
+        self.extended = set()    # entities (Tag) extended in the stroke being drawn
 
     def _filter(self, obj, event):
         # the mouse moves pass through, so FreeCAD preselects the curve under the pointer (the
@@ -372,8 +403,12 @@ class TrimTool(SketchTool):
 
     def on_move(self, p, px):
         d = self.snap(p, px, allow_point=False, allow_edge=False, allow_angle=False, allow_grid=False)
+        if self._press is not None and self._dragged and _closest_drag():
+            self.hover = None
+            self.preview([], construction=self._closest_preview(d.position))
+            return []
         if self._press is not None and self._dragged and _page_mode() is None:
-
+            # SolidWorks' Power trim: hold the button and drag across the entities to trim them
             self._power_trim(d.position)
             self.hover = None
             self.preview([], construction=[list(self.trail)] if len(self.trail) > 1 else [])
@@ -389,8 +424,8 @@ class TrimTool(SketchTool):
         return []
 
     def _power_trim(self, pos):
-        ""
-
+        """Trims each entity the path from the last pointer position to pos crosses, at the crossing,
+        nearest first (each its own Trim edge step, as SolidWorks trims them while the pointer goes)."""
         if not self.trail:
             self.trail = [pos]
             return
@@ -403,6 +438,7 @@ class TrimTool(SketchTool):
             start = (start[0] + back[0] * reach, start[1] + back[1] * reach)
         self.trail.append(pos)
         sk = self.sketch
+        extending = shift_extends() and shift_held()
         for _ in range(16):
             if length(sub(pos, start)) < EPS:
                 return
@@ -410,6 +446,8 @@ class TrimTool(SketchTool):
             best = None
             for geo, g in enumerate(sk.Geometry):
                 if not trimmable(sk, geo):
+                    continue
+                if extending and (g.TypeId not in KEEPABLE[:2] or g.Tag in self.extended):
                     continue
                 try:
                     hits = path.intersect(g)
@@ -424,14 +462,67 @@ class TrimTool(SketchTool):
                 return
             _, geo, q = best
             self.hover = geo
-            self._trim(geo, q, ask=False)
-            self.power_trims.append((geo, q))
+            if extending:
+                self._extend(geo, q)
+            else:
+                self._trim(geo, q, ask=False)
+                self.power_trims.append((geo, q))
             # go on from just past the crossing
             step = unit_from(start, pos)
             start = (q[0] + step[0] * 1e-4, q[1] + step[1] * 1e-4)
 
-    def _left_press(self, event):
+    def _closest_preview(self, pos):
+        """Trim to closest drag: the extension the release will make, shown from the pressed entity's
+        end nearest the pointer (as Extend Entities shows it)."""
+        from . import extend as E
+        geo = getattr(self, "_press_pick", (None, None))[0]
+        sk = self.sketch
+        if geo is None or not (0 <= geo < len(sk.Geometry)) or sk.Geometry[geo].TypeId not in KEEPABLE[:2]:
+            return []
+        try:
+            ext = E.extension(sk, geo, pos)
+            return [E._preview_points(sk, geo, ext)] if ext is not None else []
+        except Exception as _fw_err:
+            _fw_log("fwsketch/trim.py:closest-preview", _fw_err)
+            return []
 
+    def _closest_extend(self, geo, pos):
+        """Trim to closest drag released: geo grows at its end nearest pos to the closest entity."""
+        from . import extend as E
+        sk = self.sketch
+        if not (0 <= geo < len(sk.Geometry)) or sk.Geometry[geo].TypeId not in KEEPABLE[:2]:
+            return
+        if E.extension(sk, geo, pos) is None:
+            return              # nothing ahead of that end: no empty undo step
+        try:
+            done = self.transaction("Extend edge", lambda: E.extend_end(sk, geo, pos))
+        except Exception as e:
+            App.Console.PrintError("FreeCAD Extend: %s\n" % e)
+            return
+        if done is not None:
+            self.power_extends.append((geo, done[0], done[1]))
+
+    def _extend(self, geo, q):
+        """Shift + Power trim: the crossed line or arc grows at its end nearest the crossing."""
+        from . import extend as E
+        sk = self.sketch
+        self.extended.add(sk.Geometry[geo].Tag)
+        try:
+            Gui.Selection.rmPreselect()
+        except Exception as _fw_err:
+            _fw_log("fwsketch/trim.py:extend-presel", _fw_err)
+        if E.extension(sk, geo, q) is None:
+            return              # nothing ahead of that end: no empty undo step
+        try:
+            done = self.transaction("Extend edge", lambda: E.extend_end(sk, geo, q))
+        except Exception as e:
+            App.Console.PrintError("FreeCAD Extend: %s\n" % e)
+            return
+        if done is not None:
+            self.power_extends.append((geo, done[0], done[1]))
+
+    def _left_press(self, event):
+        # SolidWorks: the press only starts the gesture. A release without a drag trims the piece
         # that was under the pointer; a drag is Power trim from the press point on, so a stroke
         # that starts on (or right before) a curve trims it too (tester, Beginners 1: two strokes
         # across a fillet arc did nothing, the press had trimmed or asked first)
@@ -441,6 +532,7 @@ class TrimTool(SketchTool):
         d = self.decision
         self._press_pick = (self.hover, d.position if d is not None else None)
         self.trail = [d.position] if d is not None else []
+        self.extended = set()
 
     def _left_release(self):
         press, self._press = self._press, None
@@ -449,7 +541,11 @@ class TrimTool(SketchTool):
         if press is None or TB._active is not self:
             return
         page = _page_mode()
-        if page is not None:
+        if dragged and pick[0] is not None and _closest_drag():
+            d = self.decision
+            if d is not None:
+                self._closest_extend(pick[0], d.position)
+        elif page is not None:
             if not dragged and pick[0] is not None and pick[1] is not None and pick[0] < len(self.sketch.Geometry):
                 try:
                     page.own_pick(pick[0], pick[1])
@@ -481,9 +577,11 @@ class TrimTool(SketchTool):
             # other geometry already on the same curve stays out of the reckoning
             others = {curve_key(g) for i, g in enumerate(sk.Geometry) if i != geo and same_curve(before, g)}
             touching = _tangent_ends(sk, geo)
+            from .. import trimmodes as TM
+            on_line = TM.others_on_line(sk, geo)
             sk.trim(geo, V(pointer))
             # a midpoint or other relation the trim could not carry over can be left malformed
-
+            # (tester EX505: "Remove the following malformed constraint: 13"): SolidWorks deletes the
             # relation with the trim, as its question says
             try:
                 sk.solve()
@@ -497,6 +595,7 @@ class TrimTool(SketchTool):
                     _fw_log("fwsketch/trim.py:495", _fw_err)
             _keep_tangent(sk, touching, before)
             coradial(sk, before, geo, others)
+            TM.keep_collinear(sk, before, on_line)     # line pieces stay Collinear (FwTrimKeepCollinear)
             drop_redundant(sk)
             added = []
             if keep and before.TypeId in KEEPABLE:
@@ -537,10 +636,10 @@ def _tangent_ends(sk, geo):
 
 
 def _keep_tangent(sk, touching, before):
-    ""
-
-
-
+    """SolidWorks keeps an entity tangent at its end to what is left of a trimmed curve. FreeCAD's
+    trim can turn such an end into a plain Coincident with a new piece's end (the line can then
+    swing), or drop it when a circle becomes an arc. A Coincident becomes an end to end Tangent
+    again; a dropped one is put back end to edge on the piece the end lies on."""
     if not touching:
         return
     try:
@@ -582,9 +681,9 @@ SIZED = ("Radius", "Diameter", "Equal")
 
 
 def coradial(sk, before, geo, others):
-    ""
-
-
+    """A circle or arc trimmed into pieces: SolidWorks keeps them Coradial (same centre, same
+    radius), so the one radius dimension still sizes them all. FreeCAD's trim joins the centres
+    only; an Equal from the trimmed piece to each new one adds the same radius (fix226)."""
     if before.TypeId not in ROUND:
         return []
     try:
@@ -617,9 +716,9 @@ def coradial(sk, before, geo, others):
 
 
 def drop_redundant(sk, limit=8):
-    ""
-
-
+    """fix272: FreeCAD's trim adds an end relation (or carries one) that other relations already hold:
+    the sketch turned Invalid ("redundant constraints") and the feature kept the old shape. SolidWorks
+    never leaves a trimmed sketch broken: the relation the solver names redundant goes, one at a time."""
     try:
         for _ in range(limit):
             sk.solve()

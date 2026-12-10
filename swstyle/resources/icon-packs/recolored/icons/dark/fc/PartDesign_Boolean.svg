@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:ns1="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:ns2="http://www.inkscape.org/namespaces/inkscape" xmlns:ns3="http://www.w3.org/1999/xlink" xmlns:ns5="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" width="64px" height="64px" id="svg2568" ns1:version="0.32" ns2:version="0.48.5 r10040" ns1:docname="PartDesign_Boolean.svg" ns2:output_extension="org.inkscape.output.svg.inkscape" version="1.1">
+  <defs id="defs2570">
+    <linearGradient id="linearGradient3864">
+      <stop id="stop3866" offset="0" style="stop-color:#8cc9f0;stop-opacity:1;" />
+      <stop id="stop3868" offset="1" style="stop-color:#3693e5;stop-opacity:1;" />
+    </linearGradient>
+    <radialGradient ns2:collect="always" ns3:href="#linearGradient3864" id="radialGradient3552" gradientUnits="userSpaceOnUse" cx="48.645836" cy="25.149042" fx="48.645836" fy="25.149042" r="19.571428" />
+    <linearGradient id="linearGradient3593">
+      <stop style="stop-color:#b3d9f2;stop-opacity:1;" offset="0" id="stop3595" />
+      <stop style="stop-color:#8eb2d2;stop-opacity:1;" offset="1" id="stop3597" />
+    </linearGradient>
+    <radialGradient ns2:collect="always" ns3:href="#linearGradient3593" id="radialGradient3599" gradientUnits="userSpaceOnUse" cx="51.637894" cy="24.962704" fx="51.637894" fy="24.962704" r="19.571428" />
+    <ns2:perspective ns1:type="inkscape:persp3d" ns2:vp_x="0 : 32 : 1" ns2:vp_y="0 : 1000 : 0" ns2:vp_z="64 : 32 : 1" ns2:persp3d-origin="32 : 21.333333 : 1" id="perspective2576" />
+    <radialGradient r="19.571428" fy="26.281744" fx="46.534134" cy="26.281744" cx="46.534134" gradientUnits="userSpaceOnUse" id="radialGradient3090" ns3:href="#linearGradient3143" ns2:collect="always" gradientTransform="matrix(1.1486088,1.8477617,-3.056673,1.900094,73.257745,-112.1016)" />
+    <linearGradient id="linearGradient3143">
+      <stop style="stop-color:#95bcd5;stop-opacity:1" offset="0" id="stop3145" />
+      <stop style="stop-color:#70a5ca;stop-opacity:1" offset="1" id="stop3147" />
+    </linearGradient>
+    <radialGradient r="19.571428" fy="25.149042" fx="48.645836" cy="25.149042" cx="48.645836" gradientTransform="matrix(0.63294029,0.93089132,-0.82695376,0.56227002,38.653022,-34.275496)" gradientUnits="userSpaceOnUse" id="radialGradient3165" ns3:href="#linearGradient3143-7" ns2:collect="always" />
+    <linearGradient id="linearGradient3143-7">
+      <stop style="stop-color:#95bcd5;stop-opacity:1" offset="0" id="stop3145-0" />
+      <stop style="stop-color:#569bcd;stop-opacity:1" offset="1" id="stop3147-9" />
+    </linearGradient>
+  </defs>
+  <ns1:namedview id="base" pagecolor="#ffffff" bordercolor="#666666" borderopacity="1.0" ns2:pageopacity="0.0" ns2:pageshadow="2" ns2:zoom="5.3702827" ns2:cx="43.105374" ns2:cy="25.372242" ns2:current-layer="layer1" showgrid="true" ns2:document-units="px" ns2:grid-bbox="true" ns2:window-width="1600" ns2:window-height="873" ns2:window-x="0" ns2:window-y="27" ns2:window-maximized="1">
+    <ns2:grid type="xygrid" id="grid2996" empspacing="2" visible="true" enabled="true" snapvisiblegridlinesonly="true" />
+  </ns1:namedview>
+  <metadata id="metadata2573">
+    <rdf:RDF>
+      <ns5:Work rdf:about="">
+        <dc:format>image/svg+xml</dc:format>
+        <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage" />
+        <dc:creator>
+          <ns5:Agent>
+            <dc:title>[jrheinlaender]</dc:title>
+          </ns5:Agent>
+        </dc:creator>
+        <dc:title>PartDesign_Boolean</dc:title>
+        <dc:date>2013-05-22</dc:date>
+        <dc:relation>https://www.freecad.org/wiki/index.php?title=Artwork</dc:relation>
+        <dc:publisher>
+          <ns5:Agent>
+            <dc:title>FreeCAD</dc:title>
+          </ns5:Agent>
+        </dc:publisher>
+        <dc:identifier>FreeCAD/src/Mod/PartDesign/Gui/Resources/icons/PartDesign_Boolean.svg</dc:identifier>
+        <dc:rights>
+          <ns5:Agent>
+            <dc:title>FreeCAD LGPL2+</dc:title>
+          </ns5:Agent>
+        </dc:rights>
+        <ns5:license>https://www.gnu.org/copyleft/lesser.html</ns5:license>
+        <dc:contributor>
+          <ns5:Agent>
+            <dc:title>[agryson] Alexander Gryson</dc:title>
+          </ns5:Agent>
+        </dc:contributor>
+      </ns5:Work>
+    </rdf:RDF>
+  </metadata>
+  <g id="layer1" ns2:label="Layer 1" ns2:groupmode="layer">
+    <g id="g3560" transform="matrix(0.91273618,0,0,0.90349515,105.85374,2.800363)">
+      <path transform="matrix(1.1209541,0,0,1.1324194,-131.80057,-13.471699)" d="m 71.785715,34.571426 c 0,10.256717 -8.314712,18.571429 -18.571428,18.571429 -10.256717,0 -18.571428,-8.314712 -18.571428,-18.571429 0,-10.256716 8.314711,-18.571428 18.571428,-18.571428 10.256716,0 18.571428,8.314712 18.571428,18.571428 z" ns1:ry="18.571428" ns1:rx="18.571428" ns1:cy="34.571426" ns1:cx="53.214287" id="path3550-3" style="fill:url(#radialGradient3090);fill-opacity:1;fill-rule:evenodd;stroke:#427fa9;stroke-width:1.95265329;stroke-linecap:butt;stroke-linejoin:miter;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" ns1:type="arc" />
+      <path transform="matrix(1.0029659,0,0,1.0132241,-125.52192,-9.3509494)" d="m 71.785715,34.571426 c 0,10.256717 -8.314712,18.571429 -18.571428,18.571429 -10.256717,0 -18.571428,-8.314712 -18.571428,-18.571429 0,-10.256716 8.314711,-18.571428 18.571428,-18.571428 10.256716,0 18.571428,8.314712 18.571428,18.571428 z" ns1:ry="18.571428" ns1:rx="18.571428" ns1:cy="34.571426" ns1:cx="53.214287" id="path3550-3-1" style="fill:none;stroke:#95bcd5;stroke-width:2.18236232;stroke-linecap:butt;stroke-linejoin:miter;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" ns1:type="arc" />
+      <path transform="matrix(1.1209541,0,0,1.1324194,-151.52151,2.0236756)" d="m 71.785715,34.571426 c 0,10.256717 -8.314712,18.571429 -18.571428,18.571429 -10.256717,0 -18.571428,-8.314712 -18.571428,-18.571429 0,-10.256716 8.314711,-18.571428 18.571428,-18.571428 10.256716,0 18.571428,8.314712 18.571428,18.571428 z" ns1:ry="18.571428" ns1:rx="18.571428" ns1:cy="34.571426" ns1:cx="53.214287" id="path3550-3-3" style="fill:url(#radialGradient3165);fill-opacity:1;fill-rule:evenodd;stroke:#427fa9;stroke-width:1.95265329;stroke-linecap:butt;stroke-linejoin:miter;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" ns1:type="arc" />
+      <path transform="matrix(1.0029659,0,0,1.0132241,-145.24287,6.1444238)" d="m 71.785715,34.571426 c 0,10.256717 -8.314712,18.571429 -18.571428,18.571429 -10.256717,0 -18.571428,-8.314712 -18.571428,-18.571429 0,-10.256716 8.314711,-18.571428 18.571428,-18.571428 10.256716,0 18.571428,8.314712 18.571428,18.571428 z" ns1:ry="18.571428" ns1:rx="18.571428" ns1:cy="34.571426" ns1:cx="53.214287" id="path3550-3-1-6" style="fill:none;stroke:#95bcd5;stroke-width:2.18236232;stroke-linecap:butt;stroke-linejoin:miter;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;stroke-dashoffset:0;marker:none;visibility:visible;display:inline;overflow:visible;enable-background:accumulate" ns1:type="arc" />
+    </g>
+  </g>
+</svg>

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks lets you hide a face for a moment to pick what lies behind it, while a command's
+PropertyManager is open: point at the face and press Alt, and the face disappears and can no longer be
+picked. Shift+Alt+click picks a face hidden this way all the same; holding Ctrl+Shift+Alt shows the hidden
+faces see-through. Esc, or the PropertyManager closing, brings them all back. FreeCAD has nothing like it.
 
-
-
-
-
-
-
+The face is made fully transparent through its object's per-face appearance (the old appearance comes back
+afterwards and the document is not marked changed). Clicks that land on a hidden face go on to the first
+face behind it that is not hidden. Sketch edit keeps Alt for its own use, so this is off there."""
 
 _FW_SEEN = set()
 
@@ -124,6 +124,47 @@ def hide(doc, name, sub):
     except Exception as _fw_err:
         _fw_log("altface.py:124", _fw_err)
     return True
+
+
+def unhide(doc, name, sub):
+    """Brings one hidden face back. True when it was hidden."""
+    e = _hidden.get((doc, name))
+    leaf = (sub or "").split(".")[-1]
+    if not e or not (leaf.startswith("Face") and leaf[4:].isdigit()) or int(leaf[4:]) - 1 not in e["faces"]:
+        return False
+    e["faces"].discard(int(leaf[4:]) - 1)
+    _apply(doc, name)
+    if not e["faces"]:
+        _hidden.pop((doc, name), None)
+    if not _hidden:
+        _state["seen"] = False
+    return True
+
+
+SHOW_PARAM = "ShiftAltShowsFace"
+
+
+def shift_alt_shows():
+    """Shift+Alt shows the hidden face under the pointer again (SOLIDWORKS); off until turned on
+    (Mod/FreeWorks ShiftAltShowsFace). Off, Shift+Alt+click picks the hidden face as before."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(SHOW_PARAM, False)
+    except Exception:
+        return False
+
+
+def _hidden_at_pointer(widget):
+    """(doc, object, "FaceN") of the hidden face nearest the eye under the pointer, or None."""
+    if widget is None:
+        return None
+    pos = _cursor(widget)
+    if not widget.rect().contains(pos):
+        return None
+    for info in picks(widget, pos):
+        doc, obj, comp = info.get("Document"), info.get("Object"), info.get("Component") or ""
+        if is_hidden(doc, obj, comp):
+            return doc, obj, comp.split(".")[-1]
+    return None
 
 
 def show_all():
@@ -287,6 +328,14 @@ def _on_event(obj, event):
             return True                          # this Esc only brings the faces back (the next one cancels)
         if _hidden:
             _set_seen((_effective(event) & three) == three)
+        if t == QE.KeyPress and _hidden and not event.isAutoRepeat() and shift_alt_shows() and active() \
+                and event.key() in (Qt.Key_Alt, Qt.Key_Shift) \
+                and (_effective(event) & three) == (Qt.ShiftModifier | Qt.AltModifier):
+            face = _hidden_at_pointer(obj if _is_viewport(obj) else _viewport_now())
+            if face is not None and unhide(*face):
+                if event.key() == Qt.Key_Alt:
+                    _state["swallow"] = True
+                return True                      # Shift+Alt: the hidden face under the pointer shows again
         if t == QE.KeyPress and event.key() == Qt.Key_Alt and not event.isAutoRepeat() \
                 and mods in (Qt.AltModifier, Qt.NoModifier) and active():
             face = _face_at_pointer(obj if _is_viewport(obj) else _viewport_now())

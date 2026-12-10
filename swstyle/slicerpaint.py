@@ -1,9 +1,9 @@
-""
-
-
-
-
-
+"""Support, seam and colour painting on the plate, as the slicers' plate toolbar has them (Support Painting, Seam
+Painting, Color Painting). Two tools, as the slicers' Tool type: Circle, a round brush (a click or a drag paints
+where it touches, any part of a face), and Fill, a whole CAD face as a SolidWorks face pick. The paint goes to the
+slicer in a 3MF of the plate as the slicers' own paint_supports / paint_seam / paint_color triangle data: a brush
+stroke splits the triangles it crosses the way the slicers' own painting does (their TriangleSelector code), so the
+mesh stays as it is. A plate with paint is sliced by the slicer's program."""
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
@@ -566,7 +566,7 @@ def undecorate(item):
     for i in reversed(range(item.switch.getNumChildren())):
         n = item.switch.getChild(i)
         if n.getName().getString() in ("SWStyle_SlicerPaint", "SWStyle_SlicerOverhang"):
-            item.switch.removeChild(i)
+            from . import scenedetach; scenedetach.detach_later(item.switch, n)   # issue #17: not mid-traversal
 
 
 HIGHLIGHT = {"angle": None}     # Highlight overhang areas (support painting): the threshold angle, None = off
@@ -867,7 +867,7 @@ class Painter:
         if self.clip is not None and root is not None:
             i = root.findChild(self.clip)
             if i >= 0:
-                root.removeChild(i)
+                from . import scenedetach; scenedetach.detach_later(root, self.clip)   # issue #17: not mid-traversal
         self.clip = None
 
     def dab(self, item, point, value, radius=None, opts=None):

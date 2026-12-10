@@ -1,33 +1,33 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Material dialog (Edit Material), one for one.
 
+Left: the material libraries (FreeWorks Materials, from FreeCAD's material library and the
+common names, read only; Custom Materials, the user's own, editable), with a search box and a
+right-click menu as SolidWorks has it: Edit, Rename, Delete / Add to Favorites, Move Up, Move Down /
+Cut, Copy, Paste / New Library, New Category, New Material / Open Library, Open and Merge / Sort by
+Library, Sort by Category, Sort by Material. New Library and Open Library add the user's own library
+files (.fwmat) beside Custom Materials.
+Right: SolidWorks' tabs:
 
+- Properties: Model Type, Units (SI / English (IPS) / Metric (MKS)), Category, Name, Default failure
+  criterion, Description, Source, Sustainability, and the property table (Elastic Modulus,
+  Poisson's Ratio, Shear Modulus, Mass Density, Tensile, Compressive and Yield Strength, Thermal
+  Expansion Coefficient, Thermal Conductivity, Specific Heat, Material Damping Ratio) in the units
+  picked. A library material's values are read only, as in SolidWorks: Copy and Paste it into
+  Custom Materials to change them.
+- Tables & Curves: a curve type and its points (custom materials).
+- Appearance: Use material color, with the material's colour (from the library's appearance).
+- CrossHatch: the hatch pattern, angle and scale section views use for this material.
+- Custom: name / value rows kept with the material.
+- Application Data: free text kept with the material.
+- Favorites: the materials listed first on the Material row's right-click menu (Add, Remove,
+  Move up, Move down).
+- Sheet Metal: the gauge table this material uses.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Apply gives the part the material (density for Mass Properties, the colour when Use material
+color is on, the hatch and the rest kept on the Material row); Save writes Custom Materials;
+Config... opens the material library folder setting; Close closes.
+"""
 
 _FW_SEEN = set()
 
@@ -62,7 +62,7 @@ CUSTOM = "Custom Materials"
 ROLE = QtCore.Qt.UserRole
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Materials"
 
-
+# SolidWorks' property rows: (label, FreeCAD key, kind)
 PROPERTIES = [
     ("Elastic Modulus", "YoungsModulus", "stress"),
     ("Poisson's Ratio", "PoissonRatio", "ratio"),
@@ -236,9 +236,9 @@ def save_custom(data):
 
 
 # --------------------------------------------------------------------------- user libraries
-
+# SolidWorks keeps Custom Materials and any number of the user's own libraries (New Library, Open
 # Library); each is a file of {category: {material: entry}}, in the order the user put them (Move Up,
-
+# Move Down). FreeWorks Materials (FreeCAD's library and the common names) stays read only.
 LIBRARY_EXT = ".fwmat"
 
 
@@ -322,8 +322,8 @@ def merge(into, other):
 
 
 def favorites():
-    ""
-
+    """The materials the Favorites tab lists, in order: the same list the Material row's right-click
+    menu shows (fmmenu.material_favorites). Until the tab is changed, SolidWorks' ten."""
     p = App.ParamGet(PARAMS)
     text = p.GetString("Favorites", "")
     if not text and not p.GetBool("FavoritesSet", False):
@@ -361,7 +361,7 @@ def _library_entry(folder, name, density, uuid):
     entry = {"name": name, "category": folder, "values": {"Density": float(density)}, "uuid": uuid, "library": True}
     if not uuid:
         # the common names (material.COMMON) carry only a density here: show the full property table the study
-
+        # solves with (simmaterial's values), as SolidWorks lists every property of its library materials
         try:
             from . import simmaterial
             v = dict(simmaterial._table(name))
@@ -452,8 +452,8 @@ def part_data(doc):
 
 # --------------------------------------------------------------------------- the dialog
 def give_body(body, entry):
-    ""
-
+    """Apply on a body (SolidWorks: Solid Bodies > the body > Material > Edit Material): that body weighs
+    with this material; the others keep the part's."""
     from . import massprops
     density = float(entry.get("values", {}).get("Density") or material.DEFAULT_DENSITY)
     massprops.set_body_material(body, entry["name"], density)
@@ -493,7 +493,7 @@ class MaterialDialog(QtWidgets.QDialog):
         self.tree.setObjectName("SWMaterialTree")
         self.tree.setHeaderHidden(True)
         self.tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
-
+        # SolidWorks' material tree shows whole names ("Plain Carbon Steel", not "Plain Car..."): the column takes
         # its names' width and the tree scrolls sideways when they are wider than the pane
         self.tree.setTextElideMode(QtCore.Qt.ElideNone)
         self.tree.header().setStretchLastSection(False)
@@ -503,7 +503,7 @@ class MaterialDialog(QtWidgets.QDialog):
         split.addLayout(left, 2)
         self.tabs = QtWidgets.QTabWidget(self)
         self.tabs.setObjectName("SWMaterialTabs")
-        self.tabs.tabBar().setUsesScrollButtons(False)
+        self.tabs.tabBar().setUsesScrollButtons(False)     # every tab in sight, as SolidWorks (no scroll arrows)
         self.tabs.tabBar().setExpanding(False)
         split.addWidget(self.tabs, 5)
         outer.addLayout(split, 1)
@@ -598,7 +598,7 @@ class MaterialDialog(QtWidgets.QDialog):
         self.curve.setObjectName("SWMaterialCurve")
         self.curve.setHorizontalHeaderLabels(list(CURVE_AXES[CURVES[0]][:2]))
         self.curve.horizontalHeader().setStretchLastSection(True)
-
+        # SolidWorks: the points table with the curve drawn under it, redrawn as the points are typed
         self.graph = CurveGraph(page)
         split = QtWidgets.QSplitter(QtCore.Qt.Vertical, page)
         split.setObjectName("SWMaterialCurveSplit")
@@ -983,7 +983,7 @@ class MaterialDialog(QtWidgets.QDialog):
     def _help(self):
         QtWidgets.QMessageBox.information(self, TITLE, HELP)
 
-
+    # --- right-click (SolidWorks' material tree menu: Edit, Rename, Delete / Add to Favorites, Move Up,
     # Move Down / Cut, Copy, Paste / New Library, New Category, New Material / Open Library, Open and
     # Merge / Sort by Library, Sort by Category, Sort by Material)
     def _save(self, lib):
@@ -1074,7 +1074,7 @@ class MaterialDialog(QtWidgets.QDialog):
         if parent is None:
             index = self.tree.indexOfTopLevelItem(item)
             if index <= 0 and step < 0 or item.text(0) in (LIBRARY, CUSTOM):
-                return None
+                return None         # FreeWorks Materials and Custom Materials stay first
             other = self.tree.topLevelItem(index + step)
             return other if other is not None and other.text(0) not in (LIBRARY, CUSTOM) else None
         index = parent.indexOfChild(item)
@@ -1083,8 +1083,8 @@ class MaterialDialog(QtWidgets.QDialog):
         return None
 
     def edit_material(self, item):
-        ""
-
+        """Edit: the material's properties ready to change; a library material is copied into Custom
+        Materials first, as SolidWorks asks."""
         kind, lib, cat, name = self._where(item)
         if lib == LIBRARY:
             self.copy_material(item)
@@ -1262,7 +1262,7 @@ class MaterialDialog(QtWidgets.QDialog):
             data = self.libs[lib]
             self.libs[lib] = {(name if k == cat else k): v for k, v in data.items()}
         elif kind == "library":
-
+            # the library's name is its file's name, as in SolidWorks: saved under the new name
             old_path = self.paths[lib]
             new_path = os.path.join(os.path.dirname(old_path), name + os.path.splitext(old_path)[1])
             if os.path.exists(new_path):

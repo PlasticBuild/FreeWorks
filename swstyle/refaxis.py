@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Axis PropertyManager (Insert > Reference Geometry > Axis).
 
+One Selections list and SolidWorks' five ways to define an axis; the way is
+picked from the selections, as SolidWorks does, or by its button. The axis
+shows at once; the check keeps it (one Undo), the cross or Esc takes it back.
+The axis is FreeCAD's datum line (PartDesign::Line) in the active body:
 
+    One Line/Edge/Axis          -> FreeCAD's two-point line on the edge
+    Two Planes                  -> the planes' intersection line
+    Two Points/Vertices         -> the two-point line
+    Cylindrical/Conical Face    -> the axis of a circular edge of the face
+    Point and Face/Plane        -> the face normal through the point
 
-
-
-
-
-
-
-
-
-
-
-
+Every axis follows the model.
+"""
 
 _FW_SEEN = set()
 
@@ -35,8 +35,8 @@ from . import refplane
 
 TITLE = "Axis"
 
-
-ICONS = {
+# SolidWorks' buttons: key -> (label, the kinds it takes, FreeCAD mode)
+ICONS = {          # pack families beside each type, as SolidWorks shows an icon by every option
     "Line": "SKETCH_LINE", "Planes": "VIEW_PRIMARY_PLANES", "Points": "QS_POINT",
     "Cylinder": "FREESHAPE_CYLINDER", "PointFace": "REFGEO_POINT"}
 def _type_icon(key):
@@ -62,7 +62,7 @@ class AxisError(Exception):
 
 
 def guess(kinds):
-    ""
+    """The way SolidWorks picks for these selections, else None."""
     k = sorted(kinds)
     if k == ["line"]:
         return "Line"
@@ -145,7 +145,7 @@ def place(line, support, mode):
 
 
 class _Escape(QtCore.QObject):
-    ""
+    """Esc in the graphics area is the cross, as in SolidWorks."""
 
     def __init__(self, panel):
         super().__init__()
@@ -172,7 +172,7 @@ def current():
 
 
 class AxisPanel:
-    ""
+    """The task dialog, dressed as SolidWorks' Axis PropertyManager."""
 
     def __init__(self, doc, body, picks=()):
         global _current
@@ -193,7 +193,7 @@ class AxisPanel:
         self.list.setFixedHeight(64)
         lay.addWidget(self.list)
         try:
-
+            # SolidWorks: Delete, and the right-click Delete and Clear Selections, take picks out of the box
             from . import pmboxes
             pmboxes.bind(self.list, self.remove_pick, self.clear_picks)
         except Exception as _fw_err:
@@ -265,7 +265,7 @@ class AxisPanel:
             return
         for i, p in enumerate(self.picks):
             if p[0] == obj and p[1] == sub:
-                del self.picks[i]
+                del self.picks[i]           # a second pick takes it out, as in SolidWorks
                 return
         self.picks.append((obj, sub, kind))
         if len(self.picks) > 2:
@@ -316,20 +316,20 @@ class AxisPanel:
             self.doc.recompute()
             text = str(error) if self.picks else ""
             self.message.setText(text)
-
+            # no empty pink box under the type buttons when nothing is picked yet (SolidWorks shows none)
             self.message.setStyleSheet(refplane._error_css() if text else "")
             self.message.setVisible(bool(text))
             self.ok = False
         self.list.clear()
         try:
-            from . import refplanelook
+            from . import refplanelook          # SolidWorks' names: Edge<1>, Face<1>, Line1@Sketch1
             texts = refplanelook.sw_labels([(obj, sub) for obj, sub, kind in self.picks])
         except Exception as _fw_err:
             _fw_log("refaxis.py:sw_labels", _fw_err)
             texts = ["%s@%s" % (sub, obj.Label) if sub else obj.Label for obj, sub, kind in self.picks]
         for text in texts:
             self.list.addItem(text)
-        refplane._mark(self.list, True, need=not self.picks)
+        refplane._mark(self.list, True, need=not self.picks)   # SolidWorks: the box takes the picks
         for key, b in self.buttons.items():
             b.setChecked(key == way)
 
@@ -378,7 +378,7 @@ class AxisCommand:
     def Activated(self):
         doc = App.ActiveDocument
         body = refplane.body_of(doc)
-
+        # no body: the axis goes in the document (Part::DatumLine), as SolidWorks adds one to any part
         picks = refplane._picks_before(doc)[:2]
         QtCore.QTimer.singleShot(0, lambda: Gui.Control.showDialog(AxisPanel(doc, body, picks)))
 

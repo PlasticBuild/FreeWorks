@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Save As and Open boxes: the "Save as type" list for a part, an assembly or a
+drawing, in SolidWorks' order, and Open's file types.
 
-
-
-
-
-
-
-
+Each type in the lists is written (or read) by a real FreeCAD exporter (importer): STEP AP203 and
+AP214, IGES, VRML, STL, 3MF, AMF, the picture types, and for a drawing DXF, DWG (when FreeCAD has
+a DWG converter) and PDF. SolidWorks' types FreeCAD cannot write (Parasolid, ACIS, eDrawings and
+the like) are left out rather than listed and failing. STL has SolidWorks' Options... (binary or
+ASCII, resolution Coarse, Fine or Custom with its deviation and angle).
+"""
 
 _FW_SEEN = set()
 
@@ -29,11 +29,13 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
+from swfiles import native_supporting
 from . import paths
+from .i18n import tr
 
 Qt = QtCore.Qt
 
-
+# label, patterns, writer. The FreeCAD document type is first, as SolidWorks' own type is.
 PART_TYPES = (
     ("FreeCAD Part (*.FCStd)", ("FCStd",), "native"),
     ("SOLIDWORKS Part (*.sldprt)", ("sldprt",), "cad"),     # fh248: the product name only as the format's name
@@ -41,14 +43,14 @@ PART_TYPES = (
     ("STEP AP203 (*.step;*.stp)", ("step", "stp"), "step203"),
     ("STEP AP214 (*.step;*.stp)", ("step", "stp"), "step214"),
     ("STEP AP242 (*.step;*.stp)", ("step", "stp"), "step242"),
-
+    # fh196: SolidWorks' part Save as type order: STEP, IFC, VRML, STL, 3MF, AMF, then Dxf, PDF and the pictures
     ("IFC 4 (*.ifc)", ("ifc",), "ifc"),
     ("VRML (*.wrl)", ("wrl",), "vrml"),
     ("STL (*.stl)", ("stl",), "stl"),
     ("3D Manufacturing Format (*.3mf)", ("3mf",), "3mf"),
     ("Additive Manufacturing File (*.amf)", ("amf",), "mesh"),
     ("Dxf (*.dxf)", ("dxf",), "partdxf"),
-    ("Dwg (*.dwg)", ("dwg",), "partdwg"),
+    ("Dwg (*.dwg)", ("dwg",), "partdwg"),       # fh265: SolidWorks lists Dwg after Dxf for a part too
     ("Adobe Portable Document Format (*.pdf)", ("pdf",), "partpdf"),
     ("JPEG (*.jpg)", ("jpg", "jpeg"), "image"),
     ("Portable Network Graphics (*.png)", ("png",), "image"),
@@ -57,29 +59,38 @@ PART_TYPES = (
     ("glTF (*.glb;*.gltf)", ("glb", "gltf"), "gltf"),
     ("Rhino (*.3dm)", ("3dm",), "cad"),
 )
+PART_TEMPLATE_TYPE = ("SOLIDWORKS Part Template (*.prtdot)", ("prtdot",), "cad")
 ASSEMBLY_TYPES = (("FreeCAD Assembly (*.FCStd)", ("FCStd",), "native"),
-                  ("SOLIDWORKS Assembly (*.sldasm)", ("sldasm",), "cad")) + PART_TYPES[1:]    # fh248
+                  ("SOLIDWORKS Assembly (*.sldasm)", ("sldasm",), "cad"),
+                  ("SOLIDWORKS Assembly Template (*.asmdot)", ("asmdot",), "cad")) + PART_TYPES[1:]    # fh248
 DRAWING_TYPES = (
     ("FreeCAD Drawing (*.FCStd)", ("FCStd",), "native"),
+    ("SOLIDWORKS Drawing (*.slddrw)", ("slddrw",), "cad"),
+    ("SOLIDWORKS Drawing Template (*.drwdot)", ("drwdot",), "cad"),
     ("Dxf (*.dxf)", ("dxf",), "dxf"),
     ("Dwg (*.dwg)", ("dwg",), "dwg"),
     ("Adobe Portable Document Format (*.pdf)", ("pdf",), "pdf"),
-
+    # SolidWorks' drawing Save As also offers the sheet as a picture (drawexport.write_image)
     ("JPEG (*.jpg)", ("jpg", "jpeg"), "drawimage"),
     ("Portable Network Graphics (*.png)", ("png",), "drawimage"),
     ("Tif (*.tif)", ("tif", "tiff"), "drawimage"),
     ("Scalable Vector Graphics (*.svg)", ("svg",), "svg"),
 )
 
-
+# SolidWorks' Open: All Files, its own types, then the others; each opened by FreeCAD's reader
 OPEN_TYPES = (
     ("FreeCAD Files (*.FCStd)", ("FCStd",)),
-
+    # fh248: the format's own name (Ati: "SOLIDWORKS" only for file formats); "Part (*.sldprt)" next to
     # "FreeCAD Part" read as the same kind of file
-    ("SOLIDWORKS Files (*.sldprt;*.sldasm)", ("sldprt", "sldasm")),
+    ("SOLIDWORKS Files (*.sldprt;*.sldasm;*.slddrw)", ("sldprt", "sldasm", "slddrw")),
     ("SOLIDWORKS Part (*.sldprt)", ("sldprt",)),
+    ("SOLIDWORKS Part Template (*.prtdot)", ("prtdot",)),
     ("SOLIDWORKS Assembly (*.sldasm)", ("sldasm",)),
-
+    ("SOLIDWORKS Assembly Template (*.asmdot)", ("asmdot",)),
+    ("SOLIDWORKS Drawing (*.slddrw)", ("slddrw",)),
+    ("SOLIDWORKS Drawing Template (*.drwdot)", ("drwdot",)),
+    *((f"{label} (*.{extension})", (extension,)) for extension, label in native_supporting.FORMATS.items()),
+    # fh196: SolidWorks' Open order: its own types, Dxf and Dwg, Parasolid, IGES, STEP, IFC, ACIS, VRML, STL, 3MF,
     # then the other CAD programs' types and the mesh files
     ("Dxf (*.dxf)", ("dxf",)),
     ("Dwg (*.dwg)", ("dwg",)),
@@ -104,7 +115,7 @@ STL_BINARY = "STLBinary"
 STL_RESOLUTION = "STLResolution"      # Coarse, Fine, Custom
 STL_DEVIATION = "STLDeviation"        # mm
 STL_ANGLE = "STLAngle"                # degrees
-STL_UNIT = "STLUnit"
+STL_UNIT = "STLUnit"                  # SolidWorks' Unit: the units the file's numbers are in
 STL_INFO = "STLShowInfo"              # Show STL info before file saving
 STL_PREVIEW = "STLPreview"            # Preview before saving file
 STL_KEEP_SPACE = "STLKeepSpace"       # Do not translate STL output data to positive space
@@ -113,7 +124,7 @@ STL_UNITS = (("Millimeters", 1.0), ("Centimeters", 0.1), ("Meters", 0.001), ("In
              ("Microns", 1000.0))
 RESOLUTIONS = {"Coarse": (0.5, 30.0), "Fine": (0.05, 10.0)}
 
-
+# export87: SolidWorks' Export options for VRML, PDF and the picture types (System Options > Export, and
 # Save As > Options...). Each is read by its writer below.
 VRML_UNIT = "VRMLUnit"                # Output units
 VRML_SINGLE = "VRMLSingleFile"        # Save all components of an assembly in one file
@@ -158,7 +169,7 @@ def _have_ifc():
 
 
 def _have_swfiles():
-    ""
+    """The SolidWorks-files part of FreeWorks (swfiles) is installed."""
     try:
         import importlib.util
         return importlib.util.find_spec("swfiles") is not None
@@ -175,13 +186,13 @@ def _have_cadmpeg():
 
 
 def _can_write(ext):
-    ""
+    """SolidWorks files are written by SolidWorks itself, Rhino files by cadmpeg."""
     if not _have_swfiles():
         return False
-    if ext in ("sldprt", "sldasm"):
+    if ext in ("sldprt", "sldasm", "slddrw", "prtdot", "asmdot", "drwdot"):
         try:
-            from swfiles import swapp
-            return swapp.solidworks_installed()
+            from swfiles import native_export, swapp
+            return native_export.available(ext) or (ext in ("sldprt", "sldasm") and swapp.solidworks_installed())
         except Exception as _fw_err:
             _fw_log("saveas.py:156", _fw_err)
             return False
@@ -189,7 +200,7 @@ def _can_write(ext):
 
 
 # opened by swfiles without anything else; the other CAD types go through cadmpeg
-SW_OWN = {"sldprt", "sldasm", "x_t", "x_b"}
+SW_OWN = {"sldprt", "sldasm", "slddrw", "prtdot", "asmdot", "drwdot", "x_t", "x_b", *native_supporting.FORMATS}
 CADMPEG = {"sat", "sab", "ipt", "iam", "catpart", "f3d", "3dm", "pvz"}
 
 
@@ -198,14 +209,27 @@ def kind_of(doc):
     if doc is None:
         return "Part"
     types = {o.TypeId for o in doc.Objects}
-    if "TechDraw::DrawPage" in types and not types & {"PartDesign::Body", "Assembly::AssemblyObject"}:
+    if "TechDraw::DrawPage" in types and (
+        doc.Meta.get("FreeWorksSourceKind") == "slddrw"
+        or _native_front_drawing(doc)
+        or not types & {"PartDesign::Body", "Assembly::AssemblyObject"}
+    ):
         return "Drawing"
     if "Assembly::AssemblyObject" in types:
         return "Assembly"
     return "Part"
 
 
+def _native_front_drawing(doc):
+    from swfiles import native_front_drawing, native_front_right_drawing, native_front_top_drawing
+    from swfiles import native_patterned_drawing_authoring
 
+    return any(layout.matches_authoring(doc)
+               for layout in (native_front_drawing, native_front_right_drawing, native_front_top_drawing,
+                              native_patterned_drawing_authoring))
+
+
+# SolidWorks' template types, right under the document's own type in Save as type. A template is a
 # FreeCAD document saved into the templates folder (newdoc.templates_folder, File > New > Advanced).
 TEMPLATE_TYPES = {"Part": ("Part Templates (*.FCStd)", ("FCStd",), "parttemplate"),
                   "Assembly": ("Assembly Templates (*.FCStd)", ("FCStd",), "asmtemplate"),
@@ -224,7 +248,7 @@ def templates_dir():
 
 
 def save_template(doc, path):
-    ""
+    """Save As a template (SolidWorks): the document becomes the template file, so a later New starts from it."""
     if not path.lower().endswith(".fcstd"):
         path += ".FCStd"
     doc.saveAs(path)
@@ -238,9 +262,11 @@ def save_template(doc, path):
 def save_types(doc):
     kind = kind_of(doc)
     types = {"Part": PART_TYPES, "Assembly": ASSEMBLY_TYPES, "Drawing": DRAWING_TYPES}[kind]
+    if kind == "Part":
+        types = (*types[:2], PART_TEMPLATE_TYPE, *types[2:])
     out = []
     for t in types:
-
+        # fh265: Dwg is always listed, as SolidWorks lists it; without a DWG converter Save says what to do first
         if t[2] == "ifc" and not _have_ifc():
             continue
         if t[2] in ("step203", "step242") and not _have_ap203():
@@ -251,6 +277,18 @@ def save_types(doc):
     t = TEMPLATE_TYPES.get(kind)
     if t is not None and t not in out:
         out.insert(1, t)
+    if kind == "Assembly":
+        try:        # asmaspart-050: Save As > FreeCAD Part, the Save Assembly as Part PropertyManager (off by default)
+            from . import asmaspart
+            if asmaspart.enabled():
+                out.insert(1, asmaspart.TYPE)
+        except Exception as _fw_err:
+            _fw_log("saveas.py:aspart", _fw_err)
+    from swfiles import native_supporting
+    extension = native_supporting.save_type(doc)
+    if extension:
+        label = native_supporting.FORMATS[extension]
+        out.insert(2, (f"{label} (*.{extension})", (extension,), "cad"))
     return tuple(out)
 
 
@@ -285,10 +323,10 @@ def export_option(text, default):
 
 
 def _solids(doc, writer=None):
-    ""
-
-
-
+    """What a part export writes: the bodies (the assembly), else the visible top shapes. SolidWorks'
+    Export options add the 3D Curve features and the sketches when ticked. "Flatten assembly
+    hierarchy" sits under IGES assembly structure in SolidWorks and is for IGES only: a STEP export
+    keeps the assembly's structure."""
     tops = [o for o in doc.Objects if o.TypeId == "Assembly::AssemblyObject"]
     if tops:
         out = tops[:1]
@@ -389,7 +427,7 @@ def _flatten_placed(doc, asm):
         if linked is not None:
             try:
                 if getattr(o, "ViewObject", None) is not None and not o.ViewObject.Visibility:
-                    return
+                    return              # a hidden component: not in the export (as SolidWorks)
             except Exception as _fw_err:
                 _fw_log("saveas.py:flat-vis", _fw_err)
             target = linked[0] if isinstance(linked, tuple) else linked
@@ -452,8 +490,8 @@ def _drop_flat(doc):
 
 
 def _split_periodic(objs, doc):
-    ""
-
+    """Split periodic faces: a copy of each shape with its periodic faces cut at the half-period
+    (SolidWorks writes such faces in two halves). Returns temporary objects to export, cleaned up by the caller."""
     import Part
     temps = []
     for o in objs:
@@ -569,8 +607,8 @@ def _step(objs, path, scheme):
 
 
 def _part_dxf(doc, objs, path):
-    ""
-
+    """SolidWorks' part Save As DXF: the picked flat face's outline, else the part seen from
+    the Top (its visible edges), flat at true size."""
     import Part
     shape = None
     for sel in Gui.Selection.getSelectionEx(doc.Name):
@@ -608,8 +646,8 @@ def _part_dxf(doc, objs, path):
 
 
 def _part_dxf_options(path, size=1.0):
-    ""
-
+    """fh201: Export Options > DXF/DWG on a part's DXF written here: Version (FreeCAD's writer gives R14 whatever
+    was picked, SolidWorks' default is 2000-2002), Splines as polylines and End points merge."""
     try:
         from . import drawdxf, drawexport
         o = drawexport.options()
@@ -644,10 +682,10 @@ def _set_insunits(path, units):
 
 
 def _part_dxf_panel(doc, path, dwg=False):
-    ""
-
-
-
+    """dxf90: SolidWorks' part Save As > Dxf opens the DXF / DWG Output PropertyManager (faces, annotation
+    views, a sheet metal part's flat pattern) instead of writing a file straight away.
+    fh265: Dwg the same; the Cleanup window's Save writes DXF files to a temporary folder, then each one is
+    turned into a DWG next to path by FreeCAD's DWG converter."""
     objs = _solids(doc, "partdxf")
     if not objs:
         return False
@@ -780,8 +818,8 @@ OCC_UNITS = {"in": b"INCH", "ft": b"FT", "cm": b"CM", "m": b"M"}
 
 
 def export_unit(doc):
-    ""
-
+    """(OpenCASCADE unit name, size in mm) of the document's length unit, None in millimetres:
+    SolidWorks writes STEP and IGES in the part's or assembly's own units (an IPS part in inches)."""
     try:
         from . import unitspage
         sym, size = unitspage.length_unit(doc)
@@ -823,8 +861,8 @@ class _UnitLinkProxy:
 
 
 def _part_product_name(doc, objs):
-    ""
-
+    """units105: SolidWorks names a part's STEP product after the part's file (Bracket), not its body: the name a
+    single-body part's STEP carries. None for an assembly or a part written as several bodies."""
     if len(objs) != 1 or any(o.TypeId == "Assembly::AssemblyObject" for o in doc.Objects):
         return None
     name = os.path.splitext(os.path.basename(getattr(doc, "FileName", "") or ""))[0] or doc.Label
@@ -832,9 +870,9 @@ def _part_product_name(doc, objs):
 
 
 def _name_products(doc):
-    ""
-
-
+    """imp144: SolidWorks names an assembly's STEP products after the parts (Plate, Pin), FreeCAD after the
+    bodies the components link to (Body, Body). Each such body is labelled with its part's name for the
+    export; [(body, old label)] to put back after (_unname_products)."""
     done = []
     try:
         from . import asmcore as ac
@@ -906,8 +944,8 @@ def coordinate_systems(doc):
 
 
 def output_cs(doc):
-    ""
-
+    """fh237: SolidWorks' Output coordinate system: the placement that takes model coordinates into the
+    coordinate system picked; None for -- default -- (or when this document has no such coordinate system)."""
     label = paths.params().GetString(OUTPUT_CS, "")
     if not label or doc is None:
         return None
@@ -981,8 +1019,8 @@ def _curves_object(doc, objs):
 
 
 def _keep_placement(fn):
-    ""
-
+    """fh237: SolidWorks writes a part where it sits in the model. FreeCAD's STEP/IGES writer drops the placement
+    of a single object unless its Keep placement setting is on, so it is on for this export and put back after."""
     g = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Import")
     had = "ExportKeepPlacement" in (g.GetBools() or [])
     old = g.GetBool("ExportKeepPlacement", False)
@@ -997,8 +1035,8 @@ def _keep_placement(fn):
 
 
 def _solid_export(doc, objs, path, writer):
-    ""
-
+    """STEP/IGES with SolidWorks' Export options: split periodic faces, trim accuracy, and an assembly
+    saved as one file or one file per component."""
     temps = _split_periodic(objs, doc) if export_option("Split periodic faces", True) else []
     swap = dict((o.Name, t) for o, t in temps)
     objs = [swap.get(o.Name, o) for o in objs]
@@ -1009,7 +1047,7 @@ def _solid_export(doc, objs, path, writer):
             stem, ext = os.path.splitext(path)
             groups = [("%s-%s%s" % (stem, _comp_file(o), ext), [o]) for o in objs]
 
-        unit = export_unit(doc)
+        unit = export_unit(doc)     # units105: SolidWorks writes STEP and IGES in the document's units
         named = _part_product_name(doc, objs)
         renamed = _name_products(doc) if writer in STEP_WRITERS else []
         cs = output_cs(doc)     # fh237: Output coordinate system
@@ -1070,8 +1108,8 @@ def iges_surfaces():
 
 
 def _bspline_edges(objs, cs=None):
-    ""
-
+    """fh236: the bodies' edges as B-spline curves (IGES type 126, as SolidWorks' B-Splines (type 126)).
+    fh237: in the output coordinate system cs when one is picked."""
     edges = []
     for o in objs:
         shape = getattr(o, "Shape", None)
@@ -1128,8 +1166,8 @@ def _stl_mesh(objs, dev, ang):
 
 
 def _stl_info(doc, groups, binary):
-    ""
-
+    """SolidWorks' STL info box (Show STL info before file saving), with the triangles shown in the
+    view first when Preview before saving file is on. True: save."""
     flags = stl_flags()
     shown = []
     try:
@@ -1164,9 +1202,9 @@ def _stl_info(doc, groups, binary):
 
 
 def _stl(objs, path, doc=None):
-    ""
-
-
+    """STL with SolidWorks' Export Options: Binary/ASCII, resolution, Unit, moved to positive space
+    unless 'Do not translate...' is on, one file per component of an assembly unless 'Save all
+    components... in a single file' is on, and the STL info box before saving when asked."""
     binary, _res, dev, ang = stl_settings()
     flags = stl_flags()
     scale = dict(STL_UNITS).get(flags["unit"], 1.0)
@@ -1215,8 +1253,8 @@ def _colour_of(o):
 
 
 def _3mf(doc, objs, path):
-    ""
-
+    """SolidWorks' 3MF with its Export Options: the unit, the resolution (STL's), and the part's
+    material name and appearance colour as the 3MF base material of each body."""
     import zipfile
     import MeshPart
     from xml.sax.saxutils import quoteattr
@@ -1281,8 +1319,8 @@ def _is_asm(doc):
 
 
 def _per_component(doc, objs, path, single):
-    ""
-
+    """[(path, objects)]: one file, or (an assembly, 'Save all components ... in one file' off) one file per
+    component named file-component.ext, as SolidWorks writes them."""
     if single or len(objs) < 2 or not _is_asm(doc):
         return [(path, objs)]
     stem, ext = os.path.splitext(path)
@@ -1290,7 +1328,7 @@ def _per_component(doc, objs, path, single):
 
 
 def _mesh_file(objs, path):
-    ""
+    """AMF and OBJ: triangles at the STL/3MF/AMF resolution (SolidWorks' one Resolution for its mesh types)."""
     _binary, _res, dev, ang = stl_settings()
     mesh = _stl_mesh(objs, dev, ang)
     try:
@@ -1309,8 +1347,8 @@ def _mesh_file(objs, path):
 
 
 def _vrml(doc, objs, path):
-    ""
-
+    """VRML with SolidWorks' options: Output units (the numbers are in that unit) and, for an assembly, one
+    file or one file per component."""
     import tempfile
     p = paths.params()
     unit = p.GetString(VRML_UNIT, "Millimeters")
@@ -1345,8 +1383,8 @@ def image_settings():
 
 
 def image_size(doc=None):
-    ""
-
+    """The picture's size in pixels: the graphics area's own (Screen capture) or the paper at the DPI (Print
+    capture), as SolidWorks' TIF/JPG/PNG options."""
     st = image_settings()
     if st["output"] == "Print capture":
         w, h = paper_mm(st["paper"])
@@ -1356,7 +1394,7 @@ def image_size(doc=None):
         view = Gui.getDocument((doc or App.ActiveDocument).Name).ActiveView
         size = view.getSize()
         # open126: a document whose window is behind another one has a 400 x 300 view; the graphics area is
-
+        # the size of the window in front (SolidWorks' windows are all maximized)
         front = Gui.ActiveDocument
         if doc is not None and front is not None and front.Document is not doc and hasattr(front.ActiveView, "getSize"):
             size = front.ActiveView.getSize()
@@ -1377,8 +1415,8 @@ def _toned(image, kind):
 
 
 def _image(doc, path):
-    ""
-
+    """TIF, JPG or PNG with SolidWorks' options: Image type (RGB, Grayscale, Black and White) and Output (Screen
+    capture at the graphics area's size, or Print capture: the paper at the DPI)."""
     from PySide import QtGui
     st = image_settings()
     w, h = image_size(doc)
@@ -1407,9 +1445,9 @@ def _image(doc, path):
 
 
 def _part_pdf(doc, path):
-    ""
-
-
+    """Save As PDF for a part or an assembly. SolidWorks writes a 3D PDF there; FreeCAD has no 3D
+    PDF (PRC/U3D) writer, so the page holds the model as the view shows it, with its name and
+    date, on an A4 landscape sheet. A rough match beats a missing type."""
     import tempfile, time
     from PySide import QtGui
     view = Gui.getDocument(doc.Name).ActiveView
@@ -1453,10 +1491,13 @@ def _part_pdf(doc, path):
     return path
 
 
-def write(doc, path, writer):
+def write(doc, path, writer, *, part_save_year=None):
     """Writes doc to path with writer; the document itself only for 'native'."""
     if writer in TEMPLATE_WRITERS:
         return save_template(doc, path)
+    if writer == "asmpart":
+        from . import asmaspart
+        return asmaspart.write(doc, path)
     if writer == "native":
         doc.saveAs(path)
         try:
@@ -1465,6 +1506,8 @@ def write(doc, path, writer):
         except Exception as _fw_err:
             _fw_log("saveas.py:736", _fw_err)
         return
+    if not App.GuiUp:
+        return _write_export(doc, path, writer, part_save_year=part_save_year)
     # x123: an export is a copy: it left the part (or an assembly using it) marked changed, so closing asked to save
     clean = []
     try:
@@ -1476,7 +1519,7 @@ def write(doc, path, writer):
     for n in clean:
         _CLEAN_LATER[n] = _CLEAN_LATER.get(n, 0) + 1
     try:
-        return _write_export(doc, path, writer)
+        return _write_export(doc, path, writer, part_save_year=part_save_year)
     finally:
         _keep_clean(clean, False)
         # open126: an assembly linking the exported part hears of the part's temporary objects a moment later
@@ -1500,7 +1543,29 @@ def _keep_clean(clean, late):
             _fw_log("saveas.py:export-clean2", _fw_err)
 
 
-def _write_export(doc, path, writer):
+def _write_export(doc, path, writer, *, part_save_year=None):
+    if writer == "cad":
+        extension = os.path.splitext(path)[1].lower()
+        if extension == ".sldprt":
+            from swfiles import native_export, save
+            if part_save_year is not None or native_export.available("sldprt"):
+                # unchanged original, else the measured standalone layouts, else SOLIDWORKS, else plain words
+                return save.save_part_document(doc, path, part_year=part_save_year)
+        if extension[1:] in native_supporting.FORMATS:
+            from swfiles import save
+            return save.export_supporting(doc, path)
+        if extension == ".sldasm":
+            from swfiles.native_grid_assembly import MARKER as GRID_MATES
+            from swfiles.native_linear_assembly import MARKER as LINEAR_PATTERN
+            from swfiles.native_named_assembly import MARKER as NAMED_ASSEMBLY
+            from swfiles.native_ujoint_bundle import MARKER as NATIVE_UJOINT
+
+            if any(doc.Meta.get(marker) for marker in (GRID_MATES, LINEAR_PATTERN, NAMED_ASSEMBLY, NATIVE_UJOINT)):
+                from swfiles import save
+                return save.export_native_trial(doc, path)
+        if extension in (".slddrw", ".asmdot", ".drwdot"):
+            from swfiles import save
+            return save.export_native_trial(doc, path)
     if writer in ("dxf", "dwg", "pdf", "svg", "drawimage"):
         pages = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
         if not pages:
@@ -1572,12 +1637,12 @@ def _write_objs(doc, objs, path, writer):
         import importers.exportIFC as exportIFC
         exportIFC.export(objs, path)
     elif writer == "cad":
-
+        # SolidWorks part / assembly through Ati's SolidWorks, Rhino through cadmpeg (swfiles)
         from swfiles import save
         ext = os.path.splitext(path)[1].lower()
-        if ext == ".sldprt":
+        if ext in (".sldprt", ".prtdot"):
             save.export_part(objs, path)
-        elif ext == ".sldasm":
+        elif ext in (".sldasm", ".asmdot"):
             save.export_assembly(objs, path)
         else:
             from swfiles import cadconv
@@ -1593,8 +1658,8 @@ def _kb(size):
 
 
 class StlOptions(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Export Options for STL: output as Binary or ASCII, Resolution Coarse, Fine or
+    Custom, with the deviation and angle tolerance."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -1642,7 +1707,7 @@ class StlOptions(QtWidgets.QDialog):
         self.ang.setSuffix(" deg")
         self.ang.setValue(ang)
         rl.addWidget(self.ang, 2, 1)
-
+        # export87: SolidWorks' Custom sliders (coarse at the left, fine at the right) beside the values
         self.dev_slider = QtWidgets.QSlider(Qt.Horizontal)
         self.dev_slider.setObjectName("FW_StlDeviationSlider")
         self.dev_slider.setRange(0, 100)
@@ -1832,8 +1897,8 @@ class StlOptions(QtWidgets.QDialog):
 
 
 class TmfOptions(StlOptions):
-    ""
-
+    """SolidWorks' Export Options for 3MF: Unit, Resolution (shared with STL), Include materials and
+    Include appearances."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1875,14 +1940,14 @@ class TmfOptions(StlOptions):
 
 DRAWING_WRITERS = ("pdf", "dxf", "dwg", "svg")
 
-
-
+# exportopts-1119: SolidWorks' Export Options box (Save As > Options...): File Format, then that format's rows
+# export87: SolidWorks 2024's File Format list, the formats FreeCAD writes (no ACIS, Parasolid, eDrawings, HCG)
 FORMATS = (("IGES 5.3", ("iges",)), ("STEP", ("step203", "step214", "step242")), ("VRML", ("vrml",)),
            ("STL/3MF/AMF", ("stl", "3mf", "mesh")), ("PDF", ("partpdf",)), ("TIF/JPG/PNG", ("image", "drawimage")),
            ("DXF/DWG", ("partdxf", "partdwg")))
 FORMAT_ALIASES = {"IGES": "IGES 5.3", "STL": "STL/3MF/AMF", "3MF": "STL/3MF/AMF", "AMF": "STL/3MF/AMF"}
 STEP_SCHEMES = (("AP203", "step203"), ("AP214", "step214"), ("AP242", "step242"))
-
+# stepopts94: SolidWorks' Export > STEP "Output as" is FreeCAD's own STEP scheme setting (Preferences >
 # Import-Export > STEP), so File > Export follows it too; set now as well, FreeCAD reads it only at start
 STEP_SCHEME_KEYS = ("User parameter:BaseApp/Preferences/Mod/Import/hSTEP", "User parameter:BaseApp/Preferences/Mod/Import",
                     "User parameter:BaseApp/Preferences/Mod/Part/STEP")
@@ -1931,10 +1996,10 @@ def _store_export(text, value):
 
 
 class ExportOptions(QtWidgets.QDialog):
-    ""
-
-
-
+    """SolidWorks' Export Options: File Format at the top and the rows of that format. IGES: Output as
+    (solid, surfaces or wireframe) and the assembly rows; STEP: Output as AP203 / AP214 / AP242 and Export
+    face/edge properties; both: 3D curves, sketch entities, trim curve accuracy, split periodic faces;
+    STL and 3MF: their own rows. The rows are the ones System Options > Export keeps."""
 
     def __init__(self, fmt="STEP", writer=None, parent=None, schemes=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -1973,7 +2038,7 @@ class ExportOptions(QtWidgets.QDialog):
         lay.addWidget(buttons)
 
     def _mesh_pane(self):
-        ""
+        """SolidWorks' STL/3MF/AMF: STL's rows (resolution shared by all three) and the 3MF rows."""
         pane = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(pane)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -2064,7 +2129,7 @@ class ExportOptions(QtWidgets.QDialog):
     def _iges(self):
         pane = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(pane)
-
+        # fh253: SolidWorks' Output as: two check boxes, each with its entity type, as System Options > Export
         # shows them (fh236). The box had one list with "Wireframe (type 110)", so solids and curves could not
         # be written together from Save As > Options, and the two places disagreed
         box = QtWidgets.QGroupBox("IGES solid/surface features")
@@ -2102,9 +2167,9 @@ class ExportOptions(QtWidgets.QDialog):
         return pane
 
     def _cs_row(self, layout, fmt):
-        ""
-
-
+        """fh253: SolidWorks' Output coordinate system, the last row of IGES, STEP and STL/3MF (System Options >
+        Export has it since fh237; Save As > Options left it out). -- default -- and the document's own
+        coordinate systems; the one picked is the same kept setting."""
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Output coordinate system:"))
         combo = QtWidgets.QComboBox()
@@ -2171,7 +2236,7 @@ class ExportOptions(QtWidgets.QDialog):
             App.ParamGet("User parameter:BaseApp/Preferences/Mod/Part/IGES").SetInt("BrepMode",
                                                                                    int(self.iges_out.currentData()))
         elif fmt == "STEP" and self.schemes:
-            set_step_scheme(self.scheme())
+            set_step_scheme(self.scheme())       # stepopts94: the STEP type picked is kept, as SolidWorks
         elif fmt == "STL/3MF/AMF":
             self.stl.accept()
             p = paths.params()
@@ -2195,8 +2260,8 @@ def _has_drawexport():
 
 
 class _FileTypes(QtWidgets.QFileIconProvider):
-    ""
-
+    """The Type column of Open and Save As: a FreeCAD file says what it is (Part / Assembly / Drawing Document),
+    as SolidWorks' does, not "Zip archive"."""
     NAMES = {"part": "FreeCAD Part Document", "assembly": "FreeCAD Assembly Document",
              "drawing": "FreeCAD Drawing Document"}
 
@@ -2219,9 +2284,9 @@ def _file_types(box):
 
 
 def last_folder():
-    ""
-
-
+    """open128: where Open and a first Save As start, as SolidWorks: the folder last opened from or saved to
+    (FreeCAD's own FileOpenSavePath), else Documents, else the home folder. It started in the program's
+    folder (Open) or the home folder (Save As) every time FreeCAD started."""
     try:
         p = App.ParamGet("User parameter:BaseApp/Preferences/General").GetString("FileOpenSavePath", "")
         if p and os.path.isdir(p):
@@ -2241,26 +2306,101 @@ def remember_folder(path):
         _fw_log("saveas.py:remember-folder", _fw_err)
 
 
+def _edit_part_save_year(parent):
+    dialog = QtWidgets.QDialog(parent)
+    dialog.setObjectName("FW_SolidWorksPartSaveOptions")
+    dialog.setWindowTitle(tr("SOLIDWORKS Part Options"))
+    form = QtWidgets.QFormLayout(dialog)
+    years = QtWidgets.QComboBox(dialog)
+    years.setObjectName("FW_SolidWorksPartSaveYear")
+    for text, choice in parent.part_save_year_choices:
+        years.addItem(text, choice)
+    years.setCurrentIndex(years.findData(parent.part_save_year))
+    form.addRow(tr("Save version:"), years)
+    buttons = QtWidgets.QDialogButtonBox(
+        QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, dialog)
+    buttons.button(QtWidgets.QDialogButtonBox.Ok).setText(tr("OK"))
+    buttons.button(QtWidgets.QDialogButtonBox.Cancel).setText(tr("Cancel"))
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    form.addRow(buttons)
+    if dialog.exec():
+        parent.part_save_year = years.currentData()
+    dialog.deleteLater()
+
+
+# SolidWorks' "Show PDF after saving" in the Save As box, shown while the type is PDF: ticked, the PDF written opens in
+# the system's PDF viewer (the tick is remembered). Off (as shipped): no such box, as before.
+SHOW_PDF_AFTER = False
+SHOW_PDF_PARAM = "SaveAsShowPdf"
+PDF_WRITERS = ("pdf", "partpdf")        # a drawing's PDF, a part's or assembly's 3D PDF
+
+
+def _fw_params():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks")
+
+
+def show_pdf_shown(writer):
+    """Whether the Show PDF after saving box shows for this Save As type."""
+    return bool(SHOW_PDF_AFTER) and writer in PDF_WRITERS
+
+
+def show_pdf(path, opener=None):
+    """The PDF written, opened in the system's PDF viewer. True when it was handed to the viewer."""
+    if not path or not os.path.exists(path):
+        return False
+    if opener is None:
+        from PySide import QtGui
+        opener = QtGui.QDesktopServices.openUrl
+    try:
+        return bool(opener(QtCore.QUrl.fromLocalFile(path)))
+    except Exception as _fw_err:
+        _fw_log("saveas.py:show pdf", _fw_err)
+        return False
+
+
 def save_dialog(doc):
-    ""
-    box = QtWidgets.QFileDialog(Gui.getMainWindow(), "Save As")
+    # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
+    """Show the Save As types and options for the current document."""
+    from swfiles import native_export, part_save_version
+
+    box = QtWidgets.QFileDialog(Gui.getMainWindow(), tr("Save As"))
     box.setObjectName("FW_SaveAs")
     box.setOption(QtWidgets.QFileDialog.DontUseNativeDialog, True)
     _file_types(box)
     box.setAcceptMode(QtWidgets.QFileDialog.AcceptSave)
-    box.setLabelText(QtWidgets.QFileDialog.FileType, "Save as type:")
-    types = save_types(doc)
+    box.setLabelText(QtWidgets.QFileDialog.FileType, tr("Save as type:"))
+    box.setLabelText(QtWidgets.QFileDialog.FileName, tr("File name:"))
+    box.setLabelText(QtWidgets.QFileDialog.Accept, tr("Save"))
+    box.setLabelText(QtWidgets.QFileDialog.Reject, tr("Cancel"))
+    # Keep all Qt glob patterns and writer keys intact. Unattended callers of
+    # save_types() and save_as(path, label) still use their original English IDs.
+    types = []
+    for label, extensions, writer in save_types(doc):
+        name, sep, pattern = label.partition(" (")
+        types.append((tr(name) + sep + pattern, extensions, writer))
     box.setNameFilters([t[0] for t in types])
     start = doc.FileName or os.path.join(last_folder(), doc.Label + ".FCStd")
     box.setDirectory(os.path.dirname(start))
     box.selectFile(os.path.splitext(os.path.basename(start))[0])
-    options = QtWidgets.QPushButton("Options...")
+    options = QtWidgets.QPushButton(tr("Options..."))
     options.setObjectName("FW_SaveAsOptions")
-    current = {"writer": "native"}
+    part_options = native_export.available("sldprt")
+    box.part_save_year = None
+    if part_options:
+        box.part_save_year_choices = part_save_version.choices_for(doc, translate=tr)
+        preferred = part_save_version.default_choice()
+        box.part_save_year = preferred if any(
+            choice == preferred for _, choice in box.part_save_year_choices) else "source"
+    current = {"writer": "native", "extension": "fcstd"}
 
     def show_options():
-        ""
-
+        # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
+        """SolidWorks' Options...: the Export Options of the type picked (STL its own box, a drawing
+        type its sheet options, every other type the Export page of System Options)."""
+        if part_options and current["extension"] == "sldprt":
+            _edit_part_save_year(box)
+            return
         if current["writer"] in DRAWING_WRITERS:
             try:
                 from . import drawexport
@@ -2270,7 +2410,7 @@ def save_dialog(doc):
                 App.Console.PrintLog("FreeCAD: drawing export options: %s\n" % error)
         fmt = format_of(current["writer"])
         if fmt is not None:
-
+            # exportopts-1119: one Export Options box with File Format, as SolidWorks' Save As > Options...
             have = [t[2] for t in types]
             dlg = ExportOptions(fmt, current["writer"], box, schemes=[w for w in have if w.startswith("step")])
             if dlg.exec() and dlg.format.currentText() == "STEP" and current["writer"] != dlg.scheme():
@@ -2288,40 +2428,40 @@ def save_dialog(doc):
         except Exception as error:
             App.Console.PrintLog("FreeCAD: export options: %s\n" % error)
             StlOptions(box).exec()
-
+    # SolidWorks' Description row under the file name
     box.description = QtWidgets.QLineEdit(box)
     box.description.setObjectName("FW_SaveAsDescription")
-    box.description.setPlaceholderText("Add a description")
+    box.description.setPlaceholderText(tr("Add a description"))
     try:
         box.description.setText(doc.Comment or "")
     except Exception as _fw_err:
         _fw_log("saveas.py:1001", _fw_err)
     options.clicked.connect(show_options)
     lay = box.layout()
-
+    # SolidWorks' Save As rows under the type: Save as copy and continue / open, Include all referenced
     # components with Add prefix / Add suffix, and Advanced (the referenced files one by one)
     extras = QtWidgets.QWidget(box)
     el = QtWidgets.QGridLayout(extras)
     el.setContentsMargins(0, 0, 0, 0)
     box.save_mode = QtWidgets.QButtonGroup(extras)
-    box.save_plain = QtWidgets.QRadioButton("Save as", extras)
+    box.save_plain = QtWidgets.QRadioButton(tr("Save as"), extras)
     box.save_plain.setObjectName("FW_SaveAsPlain")
     box.save_plain.setChecked(True)
-    box.save_continue = QtWidgets.QRadioButton("Save as copy and continue", extras)
+    box.save_continue = QtWidgets.QRadioButton(tr("Save as copy and continue"), extras)
     box.save_continue.setObjectName("FW_SaveAsCopyContinue")
-    box.save_open = QtWidgets.QRadioButton("Save as copy and open", extras)
+    box.save_open = QtWidgets.QRadioButton(tr("Save as copy and open"), extras)
     box.save_open.setObjectName("FW_SaveAsCopyOpen")
     for i, b in enumerate((box.save_plain, box.save_continue, box.save_open)):
         box.save_mode.addButton(b, i)
-        el.addWidget(b, i, 0)
-    box.include_refs = QtWidgets.QCheckBox("Include all referenced components", extras)
+        el.addWidget(b, i, 0)       # saveascol-1121: SolidWorks stacks the three under each other at the left
+    box.include_refs = QtWidgets.QCheckBox(tr("Include all referenced components"), extras)
     box.include_refs.setObjectName("FW_SaveAsIncludeRefs")
     el.addWidget(box.include_refs, 0, 1, 1, 2)
-
-    box.add_prefix = QtWidgets.QRadioButton("Add prefix", extras)
+    # extapps90: SolidWorks' pair of radios, Add prefix / Add suffix, sharing the one text field
+    box.add_prefix = QtWidgets.QRadioButton(tr("Add prefix"), extras)
     box.add_prefix.setObjectName("FW_SaveAsAddPrefix")
     box.add_prefix.setChecked(True)
-    box.add_suffix = QtWidgets.QRadioButton("Add suffix", extras)
+    box.add_suffix = QtWidgets.QRadioButton(tr("Add suffix"), extras)
     box.add_suffix.setObjectName("FW_SaveAsAddSuffix")
     box.affix = QtWidgets.QLineEdit(extras)
     box.affix.setObjectName("FW_SaveAsAffix")
@@ -2331,10 +2471,10 @@ def save_dialog(doc):
     el.addWidget(box.add_prefix, 1, 1)
     el.addWidget(box.add_suffix, 2, 1)
     el.addWidget(box.affix, 1, 2)
-    advanced = QtWidgets.QPushButton("Advanced", extras)
+    advanced = QtWidgets.QPushButton(tr("Advanced"), extras)
     advanced.setObjectName("FW_SaveAsAdvanced")
-
-    advanced.clicked.connect(lambda: AdvancedSaveDialog(doc, box).exec() and box.reject())
+    # SolidWorks: Advanced saves the files from its own box, and the Save As box goes with it
+    advanced.clicked.connect(lambda: advanced_dialog(doc, box).exec() and box.reject())
     el.addWidget(advanced, 0, 3)
 
     def refs_toggled(on):
@@ -2343,8 +2483,8 @@ def save_dialog(doc):
             w.setVisible(bool(on))          # shown with Include all referenced components (no greyed boxes)
     box.include_refs.toggled.connect(refs_toggled)
     refs_toggled(False)
-
-    box.hide_folders = QtWidgets.QPushButton("\u25b4 Hide Folders", extras)
+    # extapps90: SolidWorks' "Hide Folders" (bottom left) folds the folder list away; the button then reads Browse Folders
+    box.hide_folders = QtWidgets.QPushButton("\u25b4 " + tr("Hide Folders"), extras)
     box.hide_folders.setObjectName("FW_SaveAsHideFolders")
     box.hide_folders.setFlat(True)
 
@@ -2353,12 +2493,17 @@ def save_dialog(doc):
         show = side is not None and not side.isVisible()
         if side is not None:
             side.setVisible(show)
-        box.hide_folders.setText("\u25b4 Hide Folders" if show else "\u25be Browse Folders")
+        box.hide_folders.setText("\u25b4 " + tr("Hide Folders") if show else "\u25be " + tr("Browse Folders"))
     box.hide_folders.clicked.connect(lambda checked=False: toggle_folders())
-
+    # saveascol-1121: a small text button at the bottom left, as SolidWorks' (it was a bar across half the box)
     box.hide_folders.setSizePolicy(QtWidgets.QSizePolicy.Maximum, QtWidgets.QSizePolicy.Fixed)
     el.addWidget(box.hide_folders, 3, 0, Qt.AlignLeft)
     el.setColumnStretch(4, 1)
+    box.show_pdf = QtWidgets.QCheckBox(tr("Show PDF after saving"), extras)
+    box.show_pdf.setObjectName("FW_SaveAsShowPdf")
+    box.show_pdf.setChecked(_fw_params().GetBool(SHOW_PDF_PARAM, False) if SHOW_PDF_AFTER else False)
+    box.show_pdf.setVisible(False)          # shown only while the type is PDF (SHOW_PDF_AFTER)
+    el.addWidget(box.show_pdf, 3, 1, 1, 2)
     try:        # Include all referenced components and Advanced only mean something when the document links to others
         linked = bool(referenced_documents(doc))
     except Exception:
@@ -2367,21 +2512,28 @@ def save_dialog(doc):
     advanced.setVisible(linked)
     if isinstance(lay, QtWidgets.QGridLayout):
         r = lay.rowCount()
-        lay.addWidget(QtWidgets.QLabel("Description:", box), r, 0)
+        lay.addWidget(QtWidgets.QLabel(tr("Description:"), box), r, 0)
         lay.addWidget(box.description, r, 1)
         lay.addWidget(options, r, 2)
         lay.addWidget(extras, lay.rowCount(), 0, 1, lay.columnCount())
 
     def chosen(label):
-        writer = next((t[2] for t in types if t[0] == label), "native")
+        _, (ext, *_), writer = next((t for t in types if t[0] == label), types[0])
         current["writer"] = writer
-        options.setEnabled(writer in OPTION_WRITERS)
+        current["extension"] = ext
+        options.setEnabled(writer in OPTION_WRITERS or (part_options and ext == "sldprt"))
         options.setVisible(options.isEnabled())     # Options... only for a type that has options (exportopts-1119)
+        box.show_pdf.setVisible(show_pdf_shown(writer))
         if writer in TEMPLATE_WRITERS:
-            box.setDirectory(templates_dir())
-        ext = next((t[1][0] for t in types if t[0] == label), "FCStd")
+            box.setDirectory(templates_dir())   # SolidWorks goes to the templates folder for a template type
         box.setDefaultSuffix(ext)
-    box.filterSelected.connect(chosen)
+    # The non-native dialog's selection also changes from the keyboard and
+    # selectNameFilter(). Qt does not emit filterSelected for all those paths.
+    type_combo = box.findChild(QtWidgets.QComboBox, "fileTypeCombo")
+    if type_combo is not None:
+        type_combo.currentTextChanged.connect(chosen)
+    else:
+        box.filterSelected.connect(chosen)
     chosen(types[0][0])
     _save_size(box)             # lookaudit-1120 AB1
     return box, types
@@ -2417,16 +2569,22 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None):
     if doc is None:
         return None
     interactive = path is None
+    open_pdf = False
+    part_save_year = None
     if path is None:
         box, types = save_dialog(doc)
         if not box.exec():
             return None
         path = box.selectedFiles()[0]
         label = box.selectedNameFilter()
+        part_save_year = getattr(box, "part_save_year", None)
         mode = ("save", "copy", "copy_open")[box.save_mode.checkedId()]
+        if SHOW_PDF_AFTER and not box.show_pdf.isHidden():
+            open_pdf = box.show_pdf.isChecked()
+            _fw_params().SetBool(SHOW_PDF_PARAM, open_pdf)
         try:
             if box.description.text() != (doc.Comment or ""):
-                doc.Comment = box.description.text()
+                doc.Comment = box.description.text()        # SolidWorks' Description, kept with the file
         except Exception as _fw_err:
             _fw_log("saveas.py:1083", _fw_err)
         if box.include_refs.isChecked():
@@ -2439,7 +2597,7 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None):
         path += "." + entry[1][0]
     other = _open_elsewhere(doc, path)
     if other is not None:
-
+        # save115: SolidWorks will not save over a file that is open: it wrote over the open document's file
         msg = ("%s is open in FreeCAD (%s). Close it first, or save under a different name."
                % (os.path.basename(path), other.Label))
         App.Console.PrintWarning("FreeCAD: Save As: %s\n" % msg)
@@ -2449,7 +2607,7 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None):
             _fw_log("saveas.py:open-elsewhere", _fw_err)
         return None
     if entry[2] in ("dwg", "partdwg") and not _have_dwg():
-
+        # fh265: Dwg is listed as SolidWorks lists it; without a converter, what to do first (or Dxf instead)
         if not interactive:
             App.Console.PrintWarning("FreeCAD: Save As: %s not saved: no DWG converter is installed\n" % path)
             return None
@@ -2457,12 +2615,20 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None):
         if path is None:
             return None
         entry = next((t for t in types if t[1][0] == "dxf"), entry)
+    if entry[2] == "asmpart":
+        # asmaspart-050: the Save Assembly as Part PropertyManager writes the part on OK; the assembly stays as it is
+        from . import asmaspart
+        asmaspart.write(doc, path)
+        remember_folder(path)
+        return path
     old_file = doc.FileName
     try:
         if mode in ("copy", "copy_open") and (entry[2] == "native" or entry[2] in TEMPLATE_WRITERS):
             doc.saveCopy(path)          # fh212: a template saved as a copy left the document on the template file
         elif entry[2] in ("partdxf", "partdwg") and interactive and _part_dxf_panel(doc, path, entry[2] == "partdwg"):
             return path         # dxf90: written by the DXF / DWG Output PropertyManager's Cleanup > Save
+        elif entry[1] == ("sldprt",) and part_save_year is not None:
+            write(doc, path, entry[2], part_save_year=part_save_year)
         else:
             write(doc, path, entry[2])
             # er102: a writer that fails without saying so (PDF into a folder that cannot be made) is caught here
@@ -2476,20 +2642,32 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None):
                 if mode == "save":
                     doc = _reopen(doc, path) or doc
         if mode == "save" and entry[2] == "native":
-            try:
+            try:            # open110: SolidWorks: Save As of a read-only document makes the new file, writable
                 from . import filecmds
                 if filecmds.is_read_only(doc):
                     filecmds.set_read_only(doc, False)
             except Exception as _fw_err:
                 _fw_log("saveas.py:save_as read-only", _fw_err)
         remember_folder(path)
+        if open_pdf and entry[2] in PDF_WRITERS:
+            show_pdf(path)              # Show PDF after saving
         if mode == "copy_open":
             if entry[2] == "native" or entry[2] in TEMPLATE_WRITERS:
                 App.openDocument(path)
             else:
-                _open_export(path)
+                _open_export(path)      # sv107: an exported copy opens as SolidWorks opens it (imported)
     except Exception as error:
-
+        try:
+            from swfiles.save import NotWritable
+        except Exception as _fw_err:
+            NotWritable = None
+            _fw_log("saveas.py:not-writable import", _fw_err)
+        if NotWritable is not None and isinstance(error, NotWritable):
+            # sldprt-050: a part SOLIDWORKS' format can't take here: plain words and what can be done instead
+            from swfiles import save_guard
+            written = save_guard.show_choices(doc, path, error)
+            return path if written == path else None
+        # er102: SolidWorks' plain words first (folder, permission, file open elsewhere), the details after
         if str(error) == "nothing to export":
             # open128: an empty new part exported said to check the folder and other programs
             QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", (
@@ -2522,7 +2700,7 @@ def _open_export(path):
     importlib.import_module(mods[0]).open(path)     # the importer's open: a new document named after the file
     new = [App.getDocument(n) for n in App.listDocuments() if n not in before]
     if new and not new[0].FileName:
-        try:
+        try:        # named after the file, as SolidWorks shows an opened STEP (FreeCAD's importer says Unnamed)
             new[0].Label = os.path.splitext(os.path.basename(path))[0]
         except Exception as _fw_err:
             _fw_log("saveas.py:_open_export", _fw_err)
@@ -2546,8 +2724,8 @@ def _written(path):
 
 
 def _add_recent(path):
-    ""
-
+    """startup-1120 N8: SolidWorks lists a document under Recent Documents as soon as it is saved
+    (FreeCAD files only; an export is not a document)."""
     try:
         from . import cleanopen
         cleanopen.recent_add(os.path.abspath(path))
@@ -2556,9 +2734,9 @@ def _add_recent(path):
 
 
 def referenced_documents(doc):
-    ""
-
-
+    """The open documents this one links to (an assembly's parts), nearest first, and the ones
+    those link to (a part made in context links to the part it was made on), as SolidWorks lists
+    every referenced document."""
     out = []
     for obj in doc.Objects:
         try:
@@ -2578,9 +2756,9 @@ def referenced_documents(doc):
 
 
 def _relink_copies(written):
-    ""
-
-
+    """written: [(document, its file before, the copy written)]. Each copy's links to another
+    document that was copied point at that copy (relative), as SolidWorks' Save As with references
+    makes the new assembly use the new parts. The original files are not changed."""
     try:
         from . import asmpackgo
     except Exception:
@@ -2610,7 +2788,7 @@ def _reopen(doc, path):
 
 
 def _replace_ok(target):
-    ""
+    """fh232: SolidWorks asks before a referenced file's copy replaces a file already in the folder."""
     try:
         answer = QtWidgets.QMessageBox.question(
             Gui.getMainWindow(), "Save As",
@@ -2642,8 +2820,8 @@ def save_referenced(doc, folder, prefix="", suffix=""):
 
 
 class AdvancedSaveDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Save As > Advanced (Save As with References): the document and every referenced
+    document in a table, each with a tick and its new name and folder; Save writes the ticked ones."""
 
     def __init__(self, doc, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -2705,11 +2883,266 @@ class AdvancedSaveDialog(QtWidgets.QDialog):
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: %s not saved: %s\n" % (d.Label, error))
         # the new files use each other (the assembly its renamed parts, a part made in context the
-        # renamed part it references), and the document goes on from its new file
-        _relink_copies(copies)
+        # renamed part it references), and the document goes on from its new file; an unticked
+        # document stays the one they use (its link was left pointing beside the new file)
+        _relink_kept(copies, [d.FileName for d in self.docs[1:] if d.FileName and d not in [c[0] for c in copies]])
         if main is not None and len(copies) > 1:
             self.doc = _reopen(self.doc, main) or self.doc
         super().accept()
+
+
+REFS_TABLE_PARAM = "SaveAsRefsTable"     # SolidWorks' full Save As with References table (off by default)
+
+
+def refs_table_on():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(REFS_TABLE_PARAM, False)
+
+
+def advanced_dialog(doc, parent=None):
+    """Save As > Advanced: SolidWorks' full table (Mod/FreeWorks SaveAsRefsTable), else the short one."""
+    return (RefsSaveDialog if refs_table_on() else AdvancedSaveDialog)(doc, parent)
+
+
+class RefsSaveDialog(QtWidgets.QDialog):
+    """SolidWorks' Save As with References in full: each document (the one saved first, then every
+    referenced one) with its Name and In Folder, and the Save As Name and Save As Folder it gets;
+    Add prefix / Add suffix, Select / Replace... and Browse... (the picked rows, else all) change
+    them. A row left at its own name and folder is not copied: the saved files keep using it, as in
+    SolidWorks. Two rows going to the same file stop the save."""
+
+    NAME, FOLDER, NEW_NAME, NEW_FOLDER, KIND = range(5)
+
+    def __init__(self, doc, parent=None):
+        super().__init__(parent or Gui.getMainWindow())
+        self.doc = doc
+        self.setObjectName("FW_SaveAsRefs")
+        self.setWindowTitle("Save As with References")
+        self.resize(860, 420)
+        self.docs = [doc] + referenced_documents(doc)
+        self.edited = set()         # rows whose Save As Name was typed (the prefix and suffix leave them)
+        self.written = []
+        lay = QtWidgets.QVBoxLayout(self)
+        self.table = QtWidgets.QTableWidget(0, 5, self)
+        self.table.setObjectName("FW_SaveAsRefsTable")
+        self.table.setHorizontalHeaderLabels(["Name", "In Folder", "Save As Name", "Save As Folder", "Type"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self._filling = True
+        for d in self.docs:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            base, folder = self.original(d)
+            name = QtWidgets.QTableWidgetItem(base)
+            name.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            name.setCheckState(Qt.Checked)
+            self.table.setItem(r, self.NAME, name)
+            for col, text, editable in ((self.FOLDER, folder, False), (self.NEW_NAME, base, True),
+                                        (self.NEW_FOLDER, folder, True), (self.KIND, _kind_of(d), False)):
+                it = QtWidgets.QTableWidgetItem(text)
+                if not editable:
+                    it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.table.setItem(r, col, it)
+        self._filling = False
+        self.table.itemChanged.connect(self._changed)
+        self.table.resizeColumnsToContents()
+        lay.addWidget(self.table, 1)
+
+        row = QtWidgets.QHBoxLayout()
+        self.prefix_on, self.prefix = QtWidgets.QCheckBox("Add prefix:", self), QtWidgets.QLineEdit(self)
+        self.suffix_on, self.suffix = QtWidgets.QCheckBox("Add suffix:", self), QtWidgets.QLineEdit(self)
+        for box, edit, key in ((self.prefix_on, self.prefix, "Prefix"), (self.suffix_on, self.suffix, "Suffix")):
+            box.setObjectName("FW_SaveAsRefs" + key + "On")
+            edit.setObjectName("FW_SaveAsRefs" + key)
+            edit.setMaximumWidth(120)
+            box.toggled.connect(self._affix)
+            edit.textChanged.connect(self._affix)
+            row.addWidget(box)
+            row.addWidget(edit)
+        replace = QtWidgets.QPushButton("Select / Replace...", self)
+        replace.setObjectName("FW_SaveAsRefsReplace")
+        replace.clicked.connect(self._ask_replace)
+        row.addWidget(replace)
+        browse = QtWidgets.QPushButton("Browse...", self)
+        browse.setObjectName("FW_SaveAsRefsBrowse")
+        browse.setToolTip("Save As Folder of the selected rows (all rows when none is selected)")
+        browse.clicked.connect(self._ask_folder)
+        row.addWidget(browse)
+        row.addStretch(1)
+        lay.addLayout(row)
+        bottom = QtWidgets.QHBoxLayout()
+        self.summary = QtWidgets.QLabel(self)
+        self.summary.setObjectName("FW_SaveAsRefsSummary")
+        bottom.addWidget(self.summary, 1)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel, self)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        bottom.addWidget(buttons)
+        lay.addLayout(bottom)
+        self._count()
+
+    # ------------------------------------------------------------ the rows
+    @staticmethod
+    def original(d):
+        if d.FileName:
+            return os.path.splitext(os.path.basename(d.FileName))[0], os.path.dirname(d.FileName)
+        return d.Label, os.path.expanduser("~")
+
+    def target(self, r):
+        return os.path.join(self.table.item(r, self.NEW_FOLDER).text(),
+                            self.table.item(r, self.NEW_NAME).text() + ".FCStd")
+
+    def ticked(self, r):
+        return self.table.item(r, self.NAME).checkState() == Qt.Checked
+
+    def unchanged(self, r):
+        d = self.docs[r]
+        return bool(d.FileName) and os.path.normcase(os.path.normpath(d.FileName)) == \
+            os.path.normcase(os.path.normpath(self.target(r)))
+
+    def _rows(self):
+        picked = sorted({i.row() for i in self.table.selectedItems()})
+        return picked or list(range(self.table.rowCount()))
+
+    def _set(self, r, col, text):
+        self._filling = True
+        try:
+            self.table.item(r, col).setText(text)
+        finally:
+            self._filling = False
+
+    def _changed(self, item):
+        if self._filling:
+            return
+        if item.column() == self.NEW_NAME:
+            self.edited.add(item.row())
+        self._count()
+
+    def _affix(self, *args):
+        """Add prefix / Add suffix: on every Save As Name not typed by hand."""
+        pre = self.prefix.text() if self.prefix_on.isChecked() else ""
+        suf = self.suffix.text() if self.suffix_on.isChecked() else ""
+        for r, d in enumerate(self.docs):
+            if r not in self.edited:
+                self._set(r, self.NEW_NAME, pre + self.original(d)[0] + suf)
+        self._count()
+
+    def replace(self, find, new):
+        """Select / Replace: find in the Save As Names of the ticked rows; returns the rows changed."""
+        out = []
+        if not find:
+            return out
+        for r in range(self.table.rowCount()):
+            text = self.table.item(r, self.NEW_NAME).text()
+            if self.ticked(r) and find in text:
+                self._set(r, self.NEW_NAME, text.replace(find, new))
+                self.edited.add(r)
+                out.append(r)
+        self._count()
+        return out
+
+    def _ask_replace(self):
+        find, ok = QtWidgets.QInputDialog.getText(self, "Select / Replace", "Find in Save As Name:")
+        if not ok or not find:
+            return
+        new, ok = QtWidgets.QInputDialog.getText(self, "Select / Replace", "Replace with:")
+        if ok:
+            self.replace(find, new)
+
+    def set_folder(self, path, rows=None):
+        for r in (self._rows() if rows is None else rows):
+            self._set(r, self.NEW_FOLDER, path)
+        self._count()
+
+    def _ask_folder(self):
+        r = self._rows()[0]
+        path = QtWidgets.QFileDialog.getExistingDirectory(self, "Save As Folder", self.table.item(r, self.NEW_FOLDER).text())
+        if path:
+            self.set_folder(path)
+
+    def clashes(self):
+        """Save As files two ticked rows would both write."""
+        seen, out = {}, []
+        for r in range(self.table.rowCount()):
+            if not self.ticked(r):
+                continue
+            key = os.path.normcase(os.path.normpath(self.target(r)))
+            if key in seen:
+                out.append(self.target(r))
+            seen[key] = r
+        return out
+
+    def _count(self):
+        n = sum(1 for r in range(self.table.rowCount()) if self.ticked(r) and (r == 0 or not self.unchanged(r)))
+        try:
+            self.summary.setText("%d file%s will be saved." % (n, "" if n == 1 else "s"))
+        except Exception as _fw_err:
+            _fw_log("saveas.py:refs_count", _fw_err)
+
+    # ------------------------------------------------------------ Save
+    def accept(self):
+        clash = self.clashes()
+        if clash:
+            QtWidgets.QMessageBox.warning(self, "Save As with References",
+                                          "Two files would be saved as %s.\nGive them different names or folders." % clash[0])
+            return False
+        copies, main = [], None
+        for r, d in enumerate(self.docs):
+            if not self.ticked(r) or (r > 0 and self.unchanged(r)):
+                continue        # left as it is: the saved files keep using it
+            target = self.target(r)
+            if r > 0 and os.path.exists(target) and not _replace_ok(target):
+                continue
+            before = d.FileName
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                if d is self.doc:
+                    d.saveAs(target)
+                    main = target
+                else:
+                    d.saveCopy(target)
+                self.written.append(target)
+                copies.append((d, before, target))
+            except Exception as error:
+                App.Console.PrintWarning("FreeCAD: %s not saved: %s\n" % (d.Label, error))
+        kept = [d.FileName for r, d in enumerate(self.docs)
+                if r > 0 and d.FileName and d not in [c[0] for c in copies]]
+        _relink_kept(copies, kept)
+        if main is not None and (len(copies) > 1 or kept):
+            self.doc = _reopen(self.doc, main) or self.doc
+        super().accept()
+        return True
+
+
+def _relink_kept(copies, kept):
+    """As _relink_copies, and the copies' links to a document that was not copied (left as it is,
+    or unticked) point at that original from the copy's folder, as SolidWorks' saved assembly keeps
+    using it. Only the copies are written; the originals are not changed."""
+    try:
+        from . import asmpackgo
+    except Exception:
+        return
+    mapping = {os.path.normpath(old): os.path.normpath(new) for _d, old, new in copies if old}
+    for path in kept:
+        mapping.setdefault(os.path.normpath(path), os.path.normpath(path))
+    if not mapping:
+        return
+    for _d, old, new in copies:
+        for src in (os.path.dirname(new), os.path.dirname(old) if old else None):
+            if src:
+                m = dict(mapping)
+                m["__src_dir__"] = src
+                try:
+                    asmpackgo.relink(new, m)
+                except Exception as error:
+                    App.Console.PrintWarning("FreeCAD: %s keeps its old links: %s\n" % (os.path.basename(new), error))
+
+
+def _kind_of(d):
+    if any(o.TypeId == "Assembly::AssemblyObject" for o in d.Objects):
+        return "Assembly"
+    if any(o.TypeId.startswith("TechDraw::DrawPage") for o in d.Objects):
+        return "Drawing"
+    return "Part"
 
 
 def _screen_scale():
@@ -2806,8 +3239,8 @@ def _version_copy(backup):
 
 
 class PreviousVersionsDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Show previous versions: the earlier saves of the picked file, newest first; Open opens the
+    one picked (read-only)."""
 
     def __init__(self, path, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -2858,12 +3291,12 @@ def open_dialog():
     box.setLabelText(QtWidgets.QFileDialog.FileType, "File type:")
     types = open_types()
     every = sorted({e for _l, exts in types for e in exts})
-
+    # fh196: SolidWorks lists All Files last, and its Open starts on its own files (SOLIDWORKS Files), here FreeCAD
     # Files; the type picked last is kept after that (open124)
     filters = [t[0] for t in types] + ["All readable files (%s)" % " ".join("*." + e for e in every), "All Files (*.*)"]
     box.setNameFilters(filters)
     box.selectNameFilter(next((f for f in filters if f.startswith("FreeCAD Files")), filters[0]))
-
+    # open124: SolidWorks keeps the file type picked last (the folder is kept already)
     try:
         last = paths.params().GetString(OPEN_FILTER, "")
         if last in filters:
@@ -2873,22 +3306,22 @@ def open_dialog():
         _fw_log("saveas.py:open-filter", _fw_err)
     mode = QtWidgets.QComboBox(box)
     mode.setObjectName("FW_OpenMode")
-    mode.addItems(MODES[""])
+    mode.addItems(MODES[""])        # SolidWorks' Mode: the picked file's kind fills it (_open_file_picked)
     mode.setToolTip("Mode")
-
+    # SolidWorks' Open boxes under Mode: Use Speedpak (an assembly) and Do not load hidden components
     box.speedpak = QtWidgets.QCheckBox("Use Speedpak", box)
     box.speedpak.setObjectName("FW_OpenSpeedpak")
     box.speedpak.setToolTip("Sub-assemblies as graphics only: their parts cannot be picked or edited")
     box.skip_hidden = QtWidgets.QCheckBox("Do not load hidden components", box)
     box.skip_hidden.setObjectName("FW_OpenSkipHidden")
     box.skip_hidden.setToolTip("Components hidden when the assembly was saved stay unloaded (suppressed)")
-
+    # SolidWorks' preview pane: the file's saved model (drag turns it), else its thumbnail
     box.preview = OpenPreview(box)
     box.preview.setObjectName("FW_OpenPreview")
     box.preview.setFixedSize(160, 160)
     box.preview.setAlignment(Qt.AlignCenter)
     box.preview.setFrameShape(QtWidgets.QFrame.StyledPanel)
-
+    # SolidWorks' other Open rows: Configurations, Display States, References..., and the Quick Filter
     box.configurations = QtWidgets.QComboBox(box)
     box.configurations.setObjectName("FW_OpenConfigurations")
     box.configurations.addItem("Default")
@@ -2909,7 +3342,7 @@ def open_dialog():
         b.setText(text)
         b.setCheckable(True)
         b.setAutoRaise(True)
-
+        # SolidWorks' Quick Filter: picture buttons, the name in the tooltip
         b.setIcon(_quick_icon(kind))
         b.setIconSize(QtCore.QSize(20, 20))
         b.setToolButtonStyle(Qt.ToolButtonIconOnly)
@@ -2937,7 +3370,7 @@ def open_dialog():
         lay.addWidget(filters, row + 3, 0, 1, lay.columnCount())
         lay.addWidget(box.preview, 1, lay.columnCount(), 1, 1, Qt.AlignTop)
     box.currentChanged.connect(lambda path: _open_file_picked(box, path))
-
+    # opendlg92: SolidWorks' Options... button beside the file type, for a file type with import options: it opens
     # System Options > Import at that type's File Format (shown only for those types, never greyed)
     box.import_options = QtWidgets.QPushButton("Options...", box)
     box.import_options.setObjectName("FW_OpenImportOptions")
@@ -2964,11 +3397,11 @@ def open_dialog():
     box.skip_hidden.setVisible(False)
     for w in (box.configurations, box.display_states, refs) + box._fw_row_labels:
         w.setVisible(False)                        # open110: until a part or assembly is picked
-
+    # SolidWorks' Open button arrow: Open / Open Read-only / Show previous versions
     box.read_only = False
     buttons = box.findChild(QtWidgets.QDialogButtonBox)
     if buttons is not None:
-
+        # startdlg-1120 Y2: one split button as SolidWorks: the arrow sits inside Open at its right end (the
         # button box stands vertical here, so a button of its own landed above Open)
         ok_button = buttons.button(QtWidgets.QDialogButtonBox.Open)
         arrow = QtWidgets.QToolButton(ok_button if ok_button is not None else box)
@@ -2986,7 +3419,7 @@ def open_dialog():
         menu.addAction("Open Read-only", lambda: go(True)).setObjectName("FW_OpenReadOnly")
 
         def previous_versions():
-
+            # extapps90: SolidWorks' Show previous versions: the document's earlier saves (FreeCAD's backups)
             files = box.selectedFiles()
             path = files[0] if files else ""
             dlg = PreviousVersionsDialog(path, box)
@@ -3051,7 +3484,7 @@ def _follow_import_options(box):
 
 
 def open_import_options(fmt, parent=None, run=True):
-    ""
+    """System Options > Import, at File Format fmt (as SolidWorks' Open > Options...). Returns the dialog."""
     from . import options as optionsdlg
     od = optionsdlg.OptionsDialog(tab=0)
     od.select("Import")
@@ -3166,10 +3599,10 @@ def detailing_by_default():
         return False
 
 
-
+# SolidWorks' Mode list by the picked file's kind
 MODES = {"": ["Resolved"], "part": ["Quick View", "Resolved"],
          "assembly": ["Quick View", "Resolved", "Lightweight", "Large Design Review"],
-         "drawing": ["Resolved", "Detailing"]}
+         "drawing": ["Detailing", "Lightweight", "Resolved"]}   # fh270: SW read 1127b F-OPEN (Resolved picked)
 OPEN_MODE = "SWOpenMode"            # doc.Meta: Lightweight / Large Design Review (chrome shows it)
 
 
@@ -3186,8 +3619,8 @@ def _preview_base():
 
 
 class OpenPreview((_preview_base() or QtWidgets.QLabel)):
-    ""
-
+    """The Open box's preview pane: a part saved with its tessellation shows as a live model (drag to
+    turn, double-click resets), as SolidWorks' preview; any other file shows its thumbnail."""
 
     def __init__(self, parent=None):
         if _preview_base() is not None:
@@ -3276,6 +3709,24 @@ def _open_file_picked(box, path):
             info = fcstdinfo.info(path)
         except Exception:
             info = None
+    if path and path.lower().endswith(".sldprt"):
+        try:
+            from swfiles.native_named_configuration_records import part_configuration_choices
+            names, saved = part_configuration_choices(path)
+            if names:
+                info = {"kind": "part", "configurations": names, "saved_configuration": saved}
+        except (OSError, ValueError) as error:
+            _fw_log("saveas.py:part_configurations", error)
+    if path and path.lower().endswith(".sldasm"):
+        try:
+            from pathlib import Path
+            from swfiles.native_named_assembly import configuration_choices
+
+            names, saved = configuration_choices(Path(path))
+            if names:
+                info = {"kind": "assembly", "configurations": names, "saved_configuration": saved}
+        except (KeyError, OSError, ValueError) as error:
+            _fw_log("saveas.py:assembly_configurations", error)
     kind = (info or {}).get("kind", "")
     want = MODES.get(kind, MODES[""])
     have = [box.mode.itemText(i) for i in range(box.mode.count())]
@@ -3288,7 +3739,7 @@ def _open_file_picked(box, path):
         elif "Resolved" in want:
             box.mode.setCurrentText("Resolved")     # extapps90: Quick View is listed first, Resolved is the default
         if kind == "drawing" and detailing_by_default():
-            box.mode.setCurrentText("Detailing")
+            box.mode.setCurrentText("Detailing")      # SolidWorks 2024: drawings open in Detailing mode
     box.speedpak.setEnabled(kind == "assembly")
     box.skip_hidden.setEnabled(kind == "assembly")
     box.speedpak.setVisible(kind == "assembly")       # shown only where they apply (no greyed boxes)
@@ -3317,9 +3768,11 @@ def _open_file_picked(box, path):
         except Exception as _fw_err:
             _fw_log("saveas.py:1419", _fw_err)
     box.configurations.addItems(info["configurations"] if info else ["Default"])
+    if info and info.get("saved_configuration"):
+        box.configurations.setCurrentText(info["saved_configuration"])
     box._fw_info = info
     _fill_display_states(box)
-
+    # open110: SolidWorks shows Configuration and Display State for a part or assembly picked, and References...
     # for a document that references other files; nothing picked, a drawing or another file type: not shown
     model = kind in ("part", "assembly")
     for w in (box.configurations, box.display_states) + tuple(getattr(box, "_fw_row_labels", ())):
@@ -3330,8 +3783,8 @@ def _open_file_picked(box, path):
 
 
 def _fill_display_states(box):
-    ""
-
+    """open110: the picked document's display states, those of the configuration chosen when they are linked
+    to configurations (SolidWorks lists the states of the configuration in the Configuration box)."""
     info = getattr(box, "_fw_info", None) or {}
     states = list(info.get("display_states") or [])
     cfg_of = info.get("display_state_configs") or {}
@@ -3383,8 +3836,8 @@ def _quick_filter(box):
 
 
 class ReferencesDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Open > References...: the files the picked document references, each with a
+    Browse... to point it elsewhere; the new paths are used when the file opens."""
     redirects = {}      # original path -> new path, read by open_file
 
     def __init__(self, path, parent=None):
@@ -3529,17 +3982,17 @@ def _tell_missing_parts(path):
 def open_file(path, mode="Resolved", speedpak=False, skip_hidden=False, configuration=None, display_state=None,
               read_only=False):
     if mode == "Quick View":
-        mode, read_only = "Resolved", True
+        mode, read_only = "Resolved", True      # extapps90: SolidWorks' Quick View: the model to look at, not to change
     picked = _PENDING.pop(os.path.normcase(os.path.abspath(path)), None)
     if picked is not None:
         configuration = configuration or picked[0]
         display_state = display_state or picked[1]
         read_only = read_only or picked[2]
     if _native(path):
-        _same_name_open(path)
+        _same_name_open(path)       # fh162: SolidWorks opens one document of a name at a time
     if _native(path) and os.path.isfile(path) and _read_only_on_disk(path):
         read_only = True        # refs129: a file read-only on disk opens read-only (Save says so, Save As works)
-    doc = _open_file(path, mode, speedpak, skip_hidden)
+    doc = _open_file(path, mode, speedpak, skip_hidden, configuration=configuration)
     if doc is not None and _native(path):
         _open_choices(doc, configuration, display_state, read_only)
         _tell_missing_parts(path)
@@ -3547,7 +4000,7 @@ def open_file(path, mode="Resolved", speedpak=False, skip_hidden=False, configur
     if doc is not None:
         try:
             from . import cleanopen
-            cleanopen.recent_add(os.path.abspath(path))
+            cleanopen.recent_add(os.path.abspath(path))     # SolidWorks lists every file opened in Recent Documents
             remember_folder(path)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: recent documents: %s\n" % error)
@@ -3573,8 +4026,8 @@ def _up_to_date(doc):
 
 
 def _same_name_open(path):
-    ""
-
+    """fh162: SolidWorks does not open a document while another of the same name is open (FreeCAD opened both,
+    and links by name then went to either). Raised as the reason it was not opened."""
     me = os.path.normcase(os.path.abspath(path))
     name = os.path.basename(path).lower()
     for d in App.listDocuments().values():
@@ -3602,8 +4055,8 @@ def newer_version(path):
 
 
 def _opened_newer(doc, path):
-    ""
-
+    """fh162: SolidWorks does not open a file from a newer version. FreeCAD opened it with no word, and Save then
+    wrote it back without what this version could not read: it now opens read-only and says so."""
     newer = newer_version(path)
     if not newer:
         return
@@ -3655,8 +4108,8 @@ def drawing_models(path):
 
 
 def _missing_models(doc, path):
-    ""
-
+    """refs129: a drawing whose model was moved or renamed opened with empty views and no word; SolidWorks
+    says the model was not found and lets you browse to it. Browse puts the views back on the file picked."""
     if not any(o.TypeId.startswith("TechDraw::") for o in doc.Objects):
         return None
     base = os.path.dirname(path)
@@ -3671,7 +4124,7 @@ def _missing_models(doc, path):
                 lost.setdefault(full, []).append((v, name))
     if not lost or not App.GuiUp:
         return lost or None
-
+    # asked once the drawing is up (as SolidWorks), after the open has settled (it clears "changed")
     QtCore.QTimer.singleShot(1200, lambda n=doc.Name, l=lost: _ask_missing_models(n, l))
     return lost
 
@@ -3742,7 +4195,7 @@ def _open_choices(doc, configuration, display_state, read_only):
             App.Console.PrintLog("FreeCAD: open read-only: %s\n" % error)
 
 
-def _open_file(path, mode="Resolved", speedpak=False, skip_hidden=False):
+def _open_file(path, mode="Resolved", speedpak=False, skip_hidden=False, *, configuration=None):
     """Opens path the way FreeCAD's Open does for its type (a document, or an import into a new one).
     mode Detailing opens a drawing without updating its views from the models (drawdocprops.open_detailing);
     Lightweight opens an assembly without recomputing it; Large Design Review also makes it read-only.
@@ -3777,11 +4230,13 @@ def _open_file(path, mode="Resolved", speedpak=False, skip_hidden=False):
         _apply_redirects(doc, path, before)
         if mode in ("Lightweight", "Large Design Review") or speedpak or skip_hidden:
             _open_as(doc, mode, speedpak, skip_hidden)
+        else:
+            _clear_open_mode(doc)
         return doc
     import importlib
     ext = os.path.splitext(path)[1][1:]
     if ext.lower() in ("dxf", "dwg") and App.GuiUp and DXF_WIZARD:
-
+        # fh254: SolidWorks' DXF/DWG Import wizard (drawing, or a part's 2D sketch / 3D curves; layers, units,
         # position on origin) in place of FreeCAD's DXF Import box; Cancel opens nothing
         from . import dxfimport
         return dxfimport.open_wizard(path)
@@ -3792,7 +4247,7 @@ def _open_file(path, mode="Resolved", speedpak=False, skip_hidden=False):
         # ImportGui can leave an IGES file's document empty; Part reads the shape then
         mods = list(mods) + ["Part"]
     if ext.lower() in MESH_READ and "Mesh" in mods:
-
+        # fh186: an OBJ opens as a mesh body, as in SolidWorks, and is read in Options' mesh unit: where BIM's OBJ
         # reader was listed first (PC test: Block.obj came in 25.4 times too small) Mesh now reads it
         mods = ["Mesh"] + [m for m in mods if m != "Mesh"]
     error = None
@@ -3800,7 +4255,11 @@ def _open_file(path, mode="Resolved", speedpak=False, skip_hidden=False):
         before = set(App.listDocuments())
         got = error_here = None
         try:
-            got = importlib.import_module(name).open(path)
+            opener = importlib.import_module(name).open
+            if name == "importFreeWorksCAD" and ext.lower() in ("sldprt", "sldasm"):
+                got = opener(path, configuration=configuration)
+            else:
+                got = opener(path)
         except Exception as e:
             error = error_here = e
         if name == "importDXF" and _dxf_box_glitch(error_here) and not (set(App.listDocuments()) - before):
@@ -3841,7 +4300,8 @@ def _open_file(path, mode="Resolved", speedpak=False, skip_hidden=False):
                     doc.recompute()
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: the STEP assembly is shown as it was read (%s)\n" % error)
-        Gui.SendMsgToActiveView("ViewFit")
+        if App.GuiUp:
+            Gui.SendMsgToActiveView("ViewFit")
         return doc
     raise RuntimeError(str(error or "nothing was read from the file"))
 
@@ -3855,8 +4315,8 @@ def _dxf_box_glitch(error):
 
 
 def _close_import_step(title):
-    ""
-
+    """fh167: FreeCAD's DXF reader leaves its "DXF Post-processing" undo step open after the file opened, so the
+    first change made to the new part went into it. SolidWorks opens an imported file with no undo step."""
     try:
         active = App.getActiveTransaction()
         if active and active[0] == title:
@@ -3949,9 +4409,9 @@ def file_length_unit(path):
 
 
 def _file_units(doc, path):
-    ""
-
-
+    """The opened file's unit becomes the document's (SolidWorks' File specified unit): an inch STEP opens
+    as an IPS document, a millimetre one as MMGS. fh236: Document template specified unit keeps the units the
+    document got as a new document (the shapes stay their size)."""
     try:
         from . import optionspages
         if optionspages.import_unit() != "File specified unit":
@@ -4025,11 +4485,11 @@ def _copy_look(src, dst):
 
 
 def as_assembly(doc):
-    ""
-
-
-
-
+    """imp144: an imported STEP assembly (FreeCAD reads it as groups of shapes) made SolidWorks' way: an assembly of
+    its parts, each part (a Body, its shape the Imported1 feature) once however many times it is used, a component
+    per instance where it sat (Plate<1>, Pin<1>, Pin<2>), a sub-assembly for each sub-assembly. The parts are kept in
+    the assembly (virtual components); Save Part (in External File) gives a part its own file. False when the file
+    holds a single part."""
     roots = _step_roots(doc)
     if len(roots) != 1:
         return False
@@ -4051,7 +4511,7 @@ def as_assembly(doc):
         shape = src.Shape.copy()
         shape.Placement = App.Placement()
         feat.Shape = shape
-        feat.Label = "Imported%d" % (len(parts) + 1)
+        feat.Label = "Imported%d" % (len(parts) + 1)     # SolidWorks' Imported1 (one document: Imported2...)
         body = doc.addObject("PartDesign::Body", "Body")
         body.BaseFeature = feat
         body.Label = "%s^%s" % (name, doc.Label)
@@ -4119,7 +4579,7 @@ def _links(doc):
 
 
 def _open_as(doc, mode, speedpak, skip_hidden):
-    ""
+    """SolidWorks' Open modes on an opened assembly (rough matches on FreeCAD's documents)."""
     meta = dict(doc.Meta or {})
     if mode in ("Lightweight", "Large Design Review"):
         meta[OPEN_MODE] = mode
@@ -4147,7 +4607,7 @@ def _open_as(doc, mode, speedpak, skip_hidden):
         meta["SWOpenSpeedpak"] = ",".join(names)
     doc.Meta = meta
     if mode == "Large Design Review":
-
+        # view only: no edit of anything, no recompute (SolidWorks' LDR)
         for o in doc.Objects:
             for prop in o.PropertiesList:
                 try:
@@ -4160,6 +4620,22 @@ def _open_as(doc, mode, speedpak, skip_hidden):
                 o.purgeTouched()
         except Exception as _fw_err:
             _fw_log("saveas.py:1671", _fw_err)
+
+
+def _clear_open_mode(doc):
+    """fh270: the mode a document was last opened in is kept in its Meta, so it was saved with it: opened again
+    Resolved it still said Lightweight. Taken out, without marking the document changed."""
+    try:
+        meta = dict(doc.Meta or {})
+        if OPEN_MODE not in meta:
+            return
+        meta.pop(OPEN_MODE, None)
+        doc.Meta = meta
+        if App.GuiUp:
+            import FreeCADGui
+            FreeCADGui.getDocument(doc.Name).Modified = False
+    except Exception as _fw_err:
+        _fw_log("saveas.py:clear-open-mode", _fw_err)
 
 
 def open_mode(doc=None):
@@ -4218,8 +4694,8 @@ def _open_error_text(error):
 
 
 def _tell_not_opened(failed):
-    ""
-
+    """save114: SolidWorks says when a file cannot be opened (before, only the Report view did, so a tester saw
+    nothing happen)."""
     seen = set()
     failed = [(p, why) for p, why in failed
               if os.path.normcase(os.path.abspath(p)) not in seen and not seen.add(os.path.normcase(os.path.abspath(p)))]
@@ -4234,7 +4710,7 @@ class SaveAsCommand:
     def GetResources(self):
         return {"MenuText": "Save As...", "Pixmap": "document-save-as",
                 "ToolTip": "Saves a copy under another name or file type.",
-                "CmdType": "ForEdit"}
+                "CmdType": "ForEdit"}       # extapps77: also while a sketch is open, as SolidWorks
 
     def Activated(self):
         QtCore.QTimer.singleShot(0, save_as)
@@ -4255,7 +4731,7 @@ class OpenCommand:
         return True
 
 
-
+# ---------------------------------------------------------------- SolidWorks 2026 smart save prompts
 # Changes that only change how an assembly looks (hide / show, appearances, colours, transparency, display mode,
 # reference geometry shown or not) do not mark the top assembly as changed, so closing it asks nothing. They are
 # still written by the next Save. A real change (a mate, a component moved, a feature) marks it as before.
@@ -4263,7 +4739,7 @@ COSMETIC = {"Visibility", "ShapeAppearance", "ShapeColor", "DiffuseColor", "Tran
             "PointColor", "LineWidth", "PointSize", "DisplayMode", "DrawStyle", "SelectionStyle", "ShowInTree",
             "OverrideMaterial", "ColoredParts", "OnTopWhenSelected", "ShapeMaterial", "MaterialList",
             "OverrideMaterialList", "OverrideColorList", "ColoredElements", "LinkVisibility", "VisibilityList"}
-SMART_SAVE = "SmartSavePrompts"
+SMART_SAVE = "SmartSavePrompts"         # param, default on (SolidWorks 2026)
 
 
 _ASM = {}       # document name: holds an assembly (cached: read on every property change)
@@ -4507,17 +4983,17 @@ def _module_loads(module):
 
 
 def _opened_damaged(doc):
-    ""
-
-
-
+    """SolidWorks refuses a corrupt file and says so. FreeCAD opened a .FCStd whose Document.xml was missing or
+    cut off as an empty or partial part with only a Report view line, and Save then wrote that over the whole
+    file. Such a document now says it is damaged and is read-only: Save, Save All and the close prompt do not
+    write over it; Save As keeps what was read. The file itself is not touched."""
     path = _READ_FROM.pop(doc.Name, "") or getattr(doc, "FileName", "") or ""
     if not path.lower().endswith(".fcstd") or not os.path.isfile(path):
         return
     expected, why = damage(path)
     read = len(doc.Objects)
     # fh186: a part a drawing or assembly needs is loaded only in part (FreeCAD's partial loading: only the
-
+    # objects it links to), so fewer items than the file has is not damage; SolidWorks opens it quietly
     partial = bool(getattr(doc, "Partial", False))
     if not why and (read >= expected or partial):
         _opened_newer(doc, path)
@@ -4599,11 +5075,11 @@ def _assembly_active():
 
 
 class _DropOpens(QtCore.QObject):
-    ""
-
-
-
-
+    """SolidWorks opens a file dropped on its window as a document of its own (a STEP, IGES or STL is imported
+    into a new part named after the file). FreeCAD's own drop showed its STEP Import Settings box, read an
+    IGES into nothing and opened an STL as "Unnamed", none of them the way File > Open does (units, a STEP
+    assembly as an assembly). Dropped files now go through File > Open. Over an open assembly the drop is left
+    to the assembly (components are dropped into it)."""
 
     def eventFilter(self, obj, event):
         try:
@@ -4616,7 +5092,7 @@ class _DropOpens(QtCore.QObject):
             if not paths_:
                 return False
             if _assembly_active() and all(os.path.splitext(p)[1][1:].lower() in DROP_COMPONENTS for p in paths_):
-
+                # fh223: SolidWorks inserts a part or assembly dragged from Explorer into an assembly window
                 # as a component where it is dropped; FreeCAD opened it as a document of its own (and put a
                 # dropped mesh into the assembly as a loose object: a mesh still opens as its own document)
                 event.setDropAction(QtCore.Qt.CopyAction)
@@ -4639,8 +5115,8 @@ DROP_COMPONENTS = {"fcstd", "step", "stp", "igs", "iges", "brep", "brp"}
 
 
 def _drop_components(paths_, widget, pos):
-    ""
-
+    """Each dropped file a component of the active assembly, at the point under the drop (the next ones
+    beside it, as several files dragged together in SolidWorks)."""
     from . import designlib
     doc = App.ActiveDocument
     point = None

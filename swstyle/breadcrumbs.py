@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' selection breadcrumbs.
 
+Pick a face, edge, corner, feature, sketch or plane, in the 3D view or in the tree, and a row of
+small buttons appears at the top left of the 3D view: the part, its body, the feature that made
+the picked element and the element itself, the picked one in blue; the feature's sketch hangs
+under its button in a second row. A click on a button picks that item instead and brings up its
+pop-up toolbar; the pointer over a button lights the item up in the 3D view; D moves the row to
+the pointer and back. A right-click on a button opens that item's own menu: the part, body, feature
+and sketch get their tree menus, a face, edge or vertex the menu a right-click on it in the
+graphics area gives. Inside a sketch the row is the sketch, the picked line or point and its
+relations, each with its sketch menu. The row goes away with the pick, while several things are
+picked and while a PropertyManager is open. FreeCAD has nothing like it.
 
-
-
-
-
-
-
-
-
-
-
-
-
+The row is a child of the main window, not of the 3D view, like the flyout feature tree.
+"""
 
 _FW_SEEN = set()
 
@@ -46,7 +46,7 @@ CHEVRON = 9                  # the separator between buttons
 ELBOW = 14                   # the hook before the sketch row
 BOX = 2                      # the box's edge around the buttons
 T = style.T                  # the theme's colours, read when painting
-PICKED = QtGui.QColor(47, 128, 237, 72)
+PICKED = QtGui.QColor(47, 128, 237, 72)      # the picked item's button: SolidWorks' selection blue, light
 HOVER = QtGui.QColor(47, 128, 237, 36)
 GLYPH = QtGui.QColor(47, 128, 237)
 GLYPH_FILL = QtGui.QColor(111, 168, 240, 150)
@@ -175,7 +175,7 @@ def chain():
         kind = "feature"
     doc = top
     row = [Item("part", doc, "", part_icon(doc), "", doc.Label)]
-
+    # SolidWorks' assembly breadcrumbs: assembly > sub-assembly > component > its mates > body > feature > element
     for comp in components:
         row.append(Item("component", comp, "", obj_icon(comp), _label(comp), _label(comp)))
     if kind == "component":
@@ -240,7 +240,7 @@ def _with_mates(row, mates):
 
 
 def component_mates(comp):
-    ""
+    """The mates of an assembly component (SolidWorks lists them in the component's breadcrumb)."""
     try:
         from . import asmmenu
         comp = comp.Document.getObject(comp.Name) or comp     # the document's own object (a pick path gives a copy)
@@ -263,7 +263,7 @@ def mates_item(comp):
     return Item("mates", comp, "", icon, "Mates (%d)" % len(mates), tip)
 
 
-
+# SolidWorks' sketch breadcrumbs: in a sketch, one picked entity shows the sketch and the entity,
 # with the entity's relations in a row under it (a click picks the relation, a right-click
 # offers Delete)
 REL_ICONS = {"Coincident": "Constraint_PointOnPoint", "Horizontal": "Constraint_Horizontal",
@@ -433,7 +433,7 @@ class Crumb(QtWidgets.QAbstractButton):
     """One button: the item's icon, its name when it has one, blue when it is the picked item."""
 
     hovered = QtCore.Signal(object, bool)
-    menu = QtCore.Signal(object, object)
+    menu = QtCore.Signal(object, object)       # item, global position: SolidWorks' right-click on a crumb
 
     def mousePressEvent(self, event):
         if event.button() == Qt.RightButton:

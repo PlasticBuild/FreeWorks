@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Belt/Chain sketch entity: a belt wrapped round circles (pulleys or sprockets).
 
-
-
-
-
-
-
-
-
-
+Pick the circles or arcs in the order the belt runs round them. The belt goes round each one on
+the outside of the loop; Flip belt side puts it on the other side of the picked member (a belt
+that crosses over, or an idler pressed in from outside). The belt is plain sketch geometry: a
+line between each pair of members and an arc round each member, held by relations (each arc
+concentric with its member and as big, each line tangent to the arcs at its ends), so it
+follows when the pulleys move or change size. The page shows the belt length; the check keeps
+the belt, one "Belt/Chain" Undo step, as a block named Belt1, Belt2, ... (as SolidWorks): one
+block of its entities that keeps no hidden relations, so it still follows the pulleys.
+"""
 
 _FW_SEEN = set()
 
@@ -76,11 +76,11 @@ def plan(members):
 
 
 def make(sketch, picks, sides, thickness=0.0, engage=True):
-    ""
-
-
-
-
+    """Adds the belt round the sketch's circles picks (geometry indices, in order); sides {geo:
+    -1} flips members. thickness > 0 (SolidWorks' Use belt thickness) runs the belt that far off
+    each member, held at its radius plus the thickness; engage False (Engage belt cleared) leaves
+    the belt loose of the members: drawn round them but tied by nothing, so it does not hold them.
+    Returns (first new geometry, the belt's length)."""
     import Part
     import Sketcher
     C = Sketcher.Constraint
@@ -128,9 +128,9 @@ def belt_length(sketch, first, count):
 
 
 def drive_length(sketch, picks, first, target, steps=12):
-    ""
-
-
+    """SolidWorks' Driving belt length: moves the last member (along the line from the one before
+    it) until the belt made at first is target long. Returns the length reached, or None when the
+    member does not move (its relations hold it)."""
     if len(picks) < 2:
         return None
     n = len(picks)
@@ -176,8 +176,8 @@ def drive_length(sketch, picks, first, target, steps=12):
 
 
 def belt_part(sketch, first, count):
-    ""
-
+    """SolidWorks' Create belt part: a new Body named Belt with a sketch holding a copy of the belt
+    (its lines and arcs) where it lies. Returns the body."""
     doc = sketch.Document
     body = doc.addObject("PartDesign::Body", "Belt")
     body.Label = "Belt"
@@ -380,7 +380,7 @@ def _page_class():
 
         def finish(self):
             if self.first is not None:
-
+                # SolidWorks' belt is a block (Belt1) in the sketch; it still follows the pulleys
                 try:
                     from . import blocks
                     n = 2 * len(self.picks)

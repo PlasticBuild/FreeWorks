@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Welcome dialog (Ctrl+F2, the Home button of the quick access row, and at start-up):
 
-
-
-
-
-
-
-
+- Home: New (Part, Assembly, Drawing, Advanced...), Open (Open..., Recent Documents with their
+  thumbnails), Recent Folders, Resources (What's New, Documentation, Forum, User Groups, Get Support,
+  Sample Models);
+- Recent: Documents (thumbnails, a double-click opens one; Browse..., Clear) and Folders (Clear);
+- Learn: Tutorials, Sample Models, Online training, Videos;
+- Alerts: Technical Alerts and News (helpmenu's feed; Options > General turns it off).
+"Do not show at startup" at the bottom (the Welcome param, default shown)."""
 
 _FW_SEEN = set()
 
@@ -27,7 +27,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
-from . import icons, paths
+from . import icons, optionslanguage, paths
+from .i18n import tr
 
 Qt = QtCore.Qt
 PARAM = "WelcomeAtStartup"
@@ -77,9 +78,9 @@ START_HIDDEN = "StartPageHiddenByWelcome"    # startup-1120 N2
 
 
 def sync_start_page():
-    ""
-
-
+    """startup-1120 N2: SolidWorks opens on an empty grey window under its Welcome. While the Welcome shows at
+    start-up, FreeCAD's Start page is kept from opening (Mod/Start ShowOnStartup off); turning the Welcome off
+    gives the Start page its old setting back. Help > Start Page always opens it."""
     try:
         start = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Start")
         hidden = paths.params().GetBool(START_HIDDEN, False)
@@ -171,7 +172,7 @@ def open_file(path):
     taskpane.open_file(path)
 
 
-
+# ---------------------------------------------------------------- Document Groups (SolidWorks 2025)
 GROUPS = "WelcomeDocumentGroups"       # JSON {name: [paths]}, in the order they were made
 
 
@@ -321,7 +322,7 @@ def _draw_pin(p, x, y, size):
 
 def _button(text, icon=None, run=None, name=""):
     b = QtWidgets.QToolButton()
-    b.setText(text)
+    b.setText(tr(text))
     b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
     b.setAutoRaise(True)
     b.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
@@ -336,7 +337,7 @@ def _button(text, icon=None, run=None, name=""):
 
 
 def _tile(b):
-    ""
+    """SolidWorks' New and Open tiles: a large picture with the name under it."""
     b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
     b.setIconSize(QtCore.QSize(48, 48))
     b.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
@@ -382,6 +383,16 @@ def _link(text, target, run_target, art=None):
     return b
 
 
+def _quick_keep(grid, path):
+    """recentfilter-050: True when the document shows under the grid's quick filter (no filter: always)."""
+    try:
+        from . import recentfilter
+        return recentfilter.keep_on(grid, path)
+    except Exception as _fw_err:
+        _fw_log("welcome.py:quick-keep", _fw_err)
+        return True
+
+
 class DocumentGrid(QtWidgets.QListWidget):
     """Recent Documents as thumbnails; a double-click opens one."""
 
@@ -408,6 +419,8 @@ class DocumentGrid(QtWidgets.QListWidget):
         self.clear()
         pins = pinned_files()
         for f in pins + [f for f in recent_files() if f not in pins]:
+            if not _quick_keep(self, f):
+                continue        # recentfilter-050: a kind the quick filter leaves out
             item = QtWidgets.QListWidgetItem(QtGui.QIcon(_thumb(f, f in pins)), os.path.basename(f))
             item.setToolTip(f if os.path.isfile(f) else f + "\n(not found)")
             item.setData(Qt.UserRole, f)
@@ -451,15 +464,27 @@ class DocumentGrid(QtWidgets.QListWidget):
     def open_item(self, item):
         path = item.data(Qt.UserRole)
         if path:
-            top = self.window()
-            open_file(path)
-            if isinstance(top, WelcomeDialog):
-                top.accept()
+            _open_later(path, self.window())
+
+
+def _open_later(path, box=None):
+    """Opens the file once the click that asked for it is over, then closes the Welcome dialog.
+
+    Opening inside the list's double-click handler crashed FreeCAD (macOS, an assembly): the load processes
+    events, the Welcome closes itself when a document appears (WA_DeleteOnClose), and Qt went back into the
+    deleted list's mouseDoubleClickEvent."""
+    def run():
+        from .widgets import alive
+        open_file(path)
+        if isinstance(box, WelcomeDialog) and alive(box) and box.isVisible():
+            box.accept()
+    QtCore.QTimer.singleShot(0, run)
 
 
 def _heading(text, parent):
+    # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
     ""
-    label = QtWidgets.QLabel(text, parent)
+    label = QtWidgets.QLabel(tr(text), parent)
     font = label.font()
     font.setBold(True)
     label.setFont(font)
@@ -472,7 +497,7 @@ class _LinkLabel(QtWidgets.QLabel):
 
     def __init__(self, href, label, parent=None):
         super().__init__(parent)
-        self._href, self._label = href, label
+        self._href, self._label = href, tr(label)
         self._set_link_text()
 
     def _set_link_text(self):
@@ -546,7 +571,7 @@ class _EmptyList(QtWidgets.QListWidget):
 
 
 def _paint_empty(view):
-    text = getattr(view, "empty_text", "")
+    text = tr(getattr(view, "empty_text", ""))
     if not text or view.count():
         return
     painter = QtGui.QPainter(view.viewport())
@@ -555,7 +580,7 @@ def _paint_empty(view):
     painter.end()
 
 
-
+# The tip strip along the bottom of Home (SolidWorks shows one tip at a time, < > to page)
 TIPS = (
     "Arrow keys turn the model. Ctrl + Arrow keys pan it. Alt + Arrow keys turn it about the line of sight.",
     "Press Space for the Orientation box and the View Selector. Ctrl+Space shows the View Selector alone.",
@@ -588,7 +613,7 @@ class TipStrip(QtWidgets.QFrame):
             b.setObjectName(name)
             b.setArrowType(arrow)
             b.setAutoRaise(True)
-            b.setToolTip("Previous tip" if step < 0 else "Next tip")
+            b.setToolTip(tr("Previous tip") if step < 0 else tr("Next tip"))
             b.clicked.connect(lambda checked=False, k=step: self.turn(k))
             row.addWidget(b)
         self.index = 0
@@ -596,13 +621,15 @@ class TipStrip(QtWidgets.QFrame):
 
     def turn(self, step):
         self.index = (self.index + step) % len(TIPS)
-        self.text.setText(TIPS[self.index])
+        self.text.setText(tr(TIPS[self.index]))
 
     def paintEvent(self, event):
         # welcomedark-1120 (AC1): the strip's band in the current theme's AlternateBase, read at every paint
-        p = QtGui.QPainter(self)
-        p.fillRect(self.rect(), self.palette().color(QtGui.QPalette.AlternateBase))
-        p.end()
+        from . import macwelcome
+        if not macwelcome.paint_island(self):      # macOS: a rounded island, as the other sections
+            p = QtGui.QPainter(self)
+            p.fillRect(self.rect(), self.palette().color(QtGui.QPalette.AlternateBase))
+            p.end()
         super().paintEvent(event)
 
 
@@ -623,7 +650,7 @@ def _bulb(size):
 
 
 def _learn_art(target):
-    ""
+    """Our drawn 40 px picture per Learn tile (no SolidWorks artwork)."""
     scale = _scale()
     pix = QtGui.QPixmap(int(round(40 * scale)), int(round(40 * scale)))
     pix.setDevicePixelRatio(scale)
@@ -691,7 +718,7 @@ def _troubleshooting_html():
 
 
 def alerts_html(news):
-    ""
+    """The Alerts tab as SolidWorks lays it out: Critical, Troubleshooting, then Technical Alerts."""
     if not news:
         news = ("<h3>Technical Alerts and News</h3>"
                 "<p><i>Technical Alerts and News are turned off in Options &gt; General.</i></p>")
@@ -705,35 +732,37 @@ class WelcomeDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())
         self.setObjectName("SWWelcome")
-        self.setWindowTitle("Welcome - FreeCAD")
+        self.setWindowTitle(tr("Welcome - FreeCAD"))
         self.resize(760, 520)
         lay = QtWidgets.QVBoxLayout(self)
         self.tabs = QtWidgets.QTabWidget(self)
         self.tabs.setObjectName("SWWelcomeTabs")
-        self.tabs.addTab(_scrolled(self._home()), "Home")
-        self.tabs.addTab(self._recent(), "Recent")
-        self.tabs.addTab(self._learn(), "Learn")
-        self.tabs.addTab(self._alerts(), "Alerts")
+        self.tabs.addTab(_scrolled(self._home()), tr("Home"))
+        self.tabs.addTab(self._recent(), tr("Recent"))
+        self.tabs.addTab(self._learn(), tr("Learn"))
+        self.tabs.addTab(self._alerts(), tr("Alerts"))
         lay.addWidget(self.tabs, 1)
         bottom = QtWidgets.QHBoxLayout()
-        setup = QtWidgets.QPushButton("Setup...", self)
+        setup = QtWidgets.QPushButton(tr("Setup..."), self)
         setup.setObjectName("SWWelcomeSetupButton")
-        setup.setToolTip("Theme, language, units and mouse navigation (FreeCAD's first-start settings).")
+        setup.setToolTip(tr("Theme, language, units and mouse navigation (FreeCAD's first-start settings)."))
         setup.clicked.connect(self.show_setup)
         bottom.addWidget(setup)
-        self.no_startup = QtWidgets.QCheckBox("Do not show at startup", self)
+        self.no_startup = QtWidgets.QCheckBox(tr("Do not show at startup"), self)
         self.no_startup.setObjectName("SWWelcomeNoStartup")
         self.no_startup.setChecked(not at_startup())
         self.no_startup.toggled.connect(lambda on: set_at_startup(not on))
         bottom.addWidget(self.no_startup)
         bottom.addStretch(1)
-        close = QtWidgets.QPushButton("Close", self)
+        close = QtWidgets.QPushButton(tr("Close"), self)
         close.setObjectName("SWWelcomeClose")
         close.clicked.connect(self.accept)
         bottom.addWidget(close)
         from . import startswitch      # startswitch-1127: the switch to the Start page, bottom right
         bottom.addWidget(startswitch.welcome_button(self))
         lay.addLayout(bottom)
+        from . import macwelcome       # macOS: title bar, tab capsule and islands as the main window's
+        macwelcome.dress(self)
 
     # ---- Home
     def _home(self):
@@ -744,7 +773,7 @@ class WelcomeDialog(QtWidgets.QDialog):
         self.setup_box = self._setup(w)
         outer.addWidget(self.setup_box)
         self.setup_box.setVisible(not paths.params().GetBool(SETUP_DONE, True))     # shown after a first start
-
+        # SolidWorks' Home: one New row (the three kinds, Advanced..., then Open past a divider),
         # Recent Documents across, Recent Folders and Resources side by side, a tip strip below
         outer.addWidget(_heading("New", w))
         row = QtWidgets.QHBoxLayout()
@@ -759,7 +788,7 @@ class WelcomeDialog(QtWidgets.QDialog):
             except Exception as _fw_err:
                 _fw_log("welcome.py:300", _fw_err)
             row.addWidget(b)
-        advanced = QtWidgets.QPushButton("Advanced...", w)
+        advanced = QtWidgets.QPushButton(tr("Advanced..."), w)
         advanced.setObjectName("SWWelcomeAdvanced")
         advanced.setMinimumWidth(120)
         advanced.clicked.connect(lambda checked=False: self._advanced())
@@ -768,7 +797,7 @@ class WelcomeDialog(QtWidgets.QDialog):
         row.addWidget(_divider(w, vertical=True))
         row.addSpacing(16)
         opn = _tile(_button("Open", "STANDARD_OPEN", self._open, "SWWelcomeOpen"))
-        opn.setToolTip("Open a document (Ctrl+O).")
+        opn.setToolTip(tr("Open a document (Ctrl+O)."))
         row.addWidget(opn)
         row.addStretch(1)
         outer.addLayout(row)
@@ -803,13 +832,14 @@ class WelcomeDialog(QtWidgets.QDialog):
         split.addLayout(right, 1)
         outer.addLayout(split, 2)
 
-        groups = QtWidgets.QGroupBox("Document Groups", w)
+        groups = QtWidgets.QGroupBox(tr("Document Groups"), w)
         groups.setObjectName("SWWelcomeDocumentGroups")
         gl = QtWidgets.QVBoxLayout(groups)
         self.home_groups = QtWidgets.QListWidget(groups)
         self.home_groups.setObjectName("SWWelcomeDocumentGroupList")
         self.home_groups.setMaximumHeight(90)
-        self.home_groups.itemDoubleClicked.connect(lambda item: self._open_group(item.data(Qt.UserRole)))
+        self.home_groups.itemDoubleClicked.connect(      # after the click: see _open_later
+            lambda item, n=None: QtCore.QTimer.singleShot(0, lambda n=item.data(Qt.UserRole): self._open_group(n)))
         gl.addWidget(self.home_groups)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(_button("Create Document Group...", None, self._create_group, "SWWelcomeCreateDocumentGroup"))
@@ -825,15 +855,15 @@ class WelcomeDialog(QtWidgets.QDialog):
 
     # ---- first-start setup (FreeCAD's first-start panel, in the one Welcome)
     def _setup(self, parent):
-        box = QtWidgets.QGroupBox("Set Up FreeCAD", parent)
+        box = QtWidgets.QGroupBox(tr("Set Up FreeCAD"), parent)
         box.setObjectName("SWWelcomeSetup")
         form = QtWidgets.QGridLayout(box)
-        form.addWidget(QtWidgets.QLabel("Theme:"), 0, 0)
+        form.addWidget(QtWidgets.QLabel(tr("Theme") + ":"), 0, 0)
         self.theme = QtWidgets.QComboBox(box)
         self.theme.setObjectName("SWWelcomeTheme")
         from . import style
         for name in style.THEMES:
-            self.theme.addItem("FreeCAD " + name, name)
+            self.theme.addItem("FreeCAD " + tr(name), name)
         i = self.theme.findData(style.theme_name())
         self.theme.setCurrentIndex(max(i, 0))
         self.theme.activated.connect(lambda *_: self._apply_theme())
@@ -841,35 +871,29 @@ class WelcomeDialog(QtWidgets.QDialog):
         # language
         self.language = QtWidgets.QComboBox(box)
         self.language.setObjectName("SWWelcomeLanguage")
+        optionslanguage.configure_combo(self.language)
         try:
-            locales = Gui.supportedLocales()
-            current = Gui.getLocale()
-            for name, code in sorted(locales.items()):
+            for name, code in optionslanguage.choices():
                 self.language.addItem(name, code)
-            i = self.language.findData(current)
-            if i < 0:
-                i = self.language.findText(current)
-            if i < 0:       # no language chosen yet (locale "C"): FreeCAD runs in English
-                i = self.language.findData("en")
-            self.language.setCurrentIndex(max(i, 0))
+            self.language.setCurrentIndex(self.language.findData(optionslanguage.selection()))
             self.language.activated.connect(lambda *_: self._apply_language())
-            form.addWidget(QtWidgets.QLabel("Language:"), 1, 0)
+            form.addWidget(QtWidgets.QLabel(tr("Language") + ":"), 1, 0)
             form.addWidget(self.language, 1, 1)
         except Exception:
             self.language.hide()
-
+        # units and dimension standard, as SolidWorks asks the first time it starts
         self.units = QtWidgets.QComboBox(box)
         self.units.setObjectName("SWWelcomeUnits")
         try:
             names = _unit_schemas()
             now = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("UserSchema", 0)
             for text, index in _sw_unit_systems(names):
-                self.units.addItem(text, index)
+                self.units.addItem(tr(text), index)
             if self.units.findData(now) < 0 and 0 <= now < len(names):
                 self.units.addItem(names[now], now)          # a FreeCAD-only system someone picked before
             self.units.setCurrentIndex(max(self.units.findData(now), 0))
             self.units.activated.connect(lambda *_: self._apply_units())
-            form.addWidget(QtWidgets.QLabel("Units:"), 2, 0)
+            form.addWidget(QtWidgets.QLabel(tr("Units") + ":"), 2, 0)
             form.addWidget(self.units, 2, 1)
         except Exception:
             self.units.hide()
@@ -881,7 +905,7 @@ class WelcomeDialog(QtWidgets.QDialog):
                 self.standard.addItem(name, name)
             self.standard.setCurrentIndex(max(self.standard.findData(options._read_standard()), 0))
             self.standard.activated.connect(lambda *_: self._apply_standard())
-            form.addWidget(QtWidgets.QLabel("Dimension standard:"), 3, 0)
+            form.addWidget(QtWidgets.QLabel(tr("Dimension standard") + ":"), 3, 0)
             form.addWidget(self.standard, 3, 1)
         except Exception:
             self.standard.hide()
@@ -889,13 +913,13 @@ class WelcomeDialog(QtWidgets.QDialog):
         self.navigation = QtWidgets.QComboBox(box)
         self.navigation.setObjectName("SWWelcomeNavigation")
         for name, cls in NAVIGATION:
-            self.navigation.addItem(name, cls)
+            self.navigation.addItem(tr(name), cls)
         now = App.ParamGet(VIEW_PARAMS).GetString("NavigationStyle", NAVIGATION[0][1])
         self.navigation.setCurrentIndex(max(self.navigation.findData(now), 0))
         self.navigation.activated.connect(lambda *_: self._apply_navigation())
-        form.addWidget(QtWidgets.QLabel("Mouse navigation:"), 4, 0)
+        form.addWidget(QtWidgets.QLabel(tr("Mouse navigation") + ":"), 4, 0)
         form.addWidget(self.navigation, 4, 1)
-        done = QtWidgets.QPushButton("Done", box)
+        done = QtWidgets.QPushButton(tr("Done"), box)
         done.setObjectName("SWWelcomeSetupDone")
         done.clicked.connect(self._setup_done)
         form.addWidget(done, 4, 2)
@@ -938,7 +962,7 @@ class WelcomeDialog(QtWidgets.QDialog):
             return 0
 
     def _grow_to_home(self):
-        ""
+        """welcomefit-1121: SolidWorks' Welcome opens with all of Home in view (tips at the bottom, no scroll bar)."""
         height = self._home_height()
         try:    # welcomecap-1121: at most 85 % of the screen (the first-start settings then scroll a little)
             room = (self.screen() or QtGui.QGuiApplication.primaryScreen()).availableGeometry().height()
@@ -955,7 +979,7 @@ class WelcomeDialog(QtWidgets.QDialog):
     def _apply_language(self):
         code = self.language.currentData()
         try:
-            Gui.setLocale(code)
+            optionslanguage.select(code)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: language not changed: %s\n" % error)
 
@@ -1047,7 +1071,7 @@ class WelcomeDialog(QtWidgets.QDialog):
     def _advanced(self):
         from . import newdoc
         self.accept()
-        paths.params().SetString(newdoc.VIEW, "advanced")
+        paths.params().SetString(newdoc.VIEW, "advanced")      # SolidWorks' Advanced: the templates view
         newdoc.ask()
 
     def _open(self, folder=None):
@@ -1091,15 +1115,20 @@ class WelcomeDialog(QtWidgets.QDialog):
         w = QtWidgets.QWidget()
         w.setObjectName("SWWelcomeRecent")
         lay = QtWidgets.QVBoxLayout(w)
-        lay.addWidget(QtWidgets.QLabel("<b>Documents</b>"))
+        lay.addWidget(QtWidgets.QLabel("<b>%s</b>" % tr("Documents")))
         self.recent_docs = DocumentGrid(w, "SWWelcomeRecentDocuments")
+        try:        # recentfilter-050: SolidWorks 2019's quick filter, Parts / Assemblies / Drawings (switch)
+            from . import recentfilter
+            recentfilter.add_row(lay, self.recent_docs, self.recent_docs.fill, "SWWelcomeRecent")
+        except Exception as _fw_err:
+            _fw_log("welcome.py:recentfilter", _fw_err)
         lay.addWidget(self.recent_docs, 2)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(_button("Browse...", "STANDARD_OPEN", self._open, "SWWelcomeBrowse"))
         row.addWidget(_button("Clear", None, self._clear_docs, "SWWelcomeClearDocuments"))
         row.addStretch(1)
         lay.addLayout(row)
-        lay.addWidget(QtWidgets.QLabel("<b>Folders</b>"))
+        lay.addWidget(QtWidgets.QLabel("<b>%s</b>" % tr("Folders")))
         self.recent_folders = QtWidgets.QListWidget(w)
         self.recent_folders.setObjectName("SWWelcomeRecentFolders")
         self.recent_folders.itemDoubleClicked.connect(lambda item: self._open(item.text()))
@@ -1133,7 +1162,7 @@ class WelcomeDialog(QtWidgets.QDialog):
         w.setObjectName("SWWelcomeLearn")
         lay = QtWidgets.QHBoxLayout(w)
         col = QtWidgets.QVBoxLayout()
-        grid = QtWidgets.QGridLayout()
+        grid = QtWidgets.QGridLayout()                 # SolidWorks' Learn: picture tiles, two to a row
         for n, (text, target, tip) in enumerate(LEARN):
             b = _link(text, target, self._resource, _learn_art(target))
             b.setDescription(tip)
@@ -1143,11 +1172,11 @@ class WelcomeDialog(QtWidgets.QDialog):
         col.addLayout(grid)
         col.addStretch(1)
         lay.addLayout(col)
-        box = QtWidgets.QGroupBox("Sample Models", w)
+        box = QtWidgets.QGroupBox(tr("Sample Models"), w)
         bl = QtWidgets.QVBoxLayout(box)
         self.samples = QtWidgets.QListWidget(box)
         self.samples.setObjectName("SWWelcomeSamples")
-        self.samples.itemDoubleClicked.connect(lambda item: (open_file(item.data(Qt.UserRole)), self.accept()))
+        self.samples.itemDoubleClicked.connect(lambda item: _open_later(item.data(Qt.UserRole), self))
         folder = samples_dir()
         if folder:
             for name in sorted(os.listdir(folder)):
@@ -1156,7 +1185,7 @@ class WelcomeDialog(QtWidgets.QDialog):
                     item.setData(Qt.UserRole, os.path.join(folder, name))
                     self.samples.addItem(item)
         bl.addWidget(self.samples)
-        bl.addWidget(QtWidgets.QLabel("Double-click a model to open it."))
+        bl.addWidget(QtWidgets.QLabel(tr("Double-click a model to open it.")))
         lay.addWidget(box, 1)
         return w
 
@@ -1189,8 +1218,8 @@ class WelcomeDialog(QtWidgets.QDialog):
 
 
 class _CloseOnDocument:
-    ""
-
+    """SolidWorks closes its Welcome dialog as soon as a document opens, by any route (New, Open,
+    a recent file, a drop): a document observer closes ours on the first document created or opened."""
 
     def __init__(self):
         self.on = False
@@ -1238,7 +1267,11 @@ def show(tab=0):
     box.tabs.setCurrentIndex(tab)
     box.show()
     if fresh:
+        from . import macwelcome
+        macwelcome.title_bar(box)
+    if fresh:
         box._grow_to_home()         # welcomefit-1121 (then _fit_screen keeps it on the screen)
+        _centre(box)
     _fit_screen(box)
     box.raise_()
     box.activateWindow()
@@ -1260,6 +1293,23 @@ def _scrolled(page):
         lay.setContentsMargins(m.left(), m.top(), max(m.right(), 10), m.bottom())
     area.setWidget(page)
     return area
+
+
+def _centre(box):
+    """A new dialog opens over the middle of the main window, or of the screen when the window is not shown
+    (it has no parent: the system put it at the screen's top-left corner on macOS)."""
+    try:
+        mw = Gui.getMainWindow()
+        if mw is not None and mw.isVisible() and not mw.isMinimized():
+            centre = mw.frameGeometry().center()
+        else:
+            screen = box.screen() or QtGui.QGuiApplication.primaryScreen()
+            centre = screen.availableGeometry().center()
+        frame = box.frameGeometry()
+        frame.moveCenter(centre)
+        box.move(frame.topLeft())
+    except Exception as _fw_err:
+        _fw_log("welcome.py:centre", _fw_err)
 
 
 def _fit_screen(box):
@@ -1290,7 +1340,7 @@ def _unit_schemas():
 
 
 def _sw_unit_systems(names):
-    ""
+    """[(SolidWorks' unit system text, FreeCAD schema index)] in SolidWorks' order (MKS, CGS, MMGS, IPS)."""
     from .chrome import UnitsButton
     out = []
     for _label, text, wanted in UnitsButton.SYSTEMS:
@@ -1321,10 +1371,10 @@ def stock_first_start():
 
 
 def merge_first_start():
-    ""
-
-
-
+    """SolidWorks shows one welcome: FreeCAD's first-start panel is closed with its own Done (so FreeCAD
+    keeps its settings as they stand and shows the normal Start page), and the same settings show at
+    the top of the Welcome dialog's Home tab instead. FreeCAD's "Open first start setup" on the Start
+    page still opens its own panel."""
     button = stock_first_start()
     if button is None:
         return False
@@ -1347,7 +1397,7 @@ def merge_first_start():
 
 
 def show_at_startup():
-    ""
+    """Shown once when the program starts with no document, as SolidWorks does."""
     from . import startswitch      # startswitch-1127: the Start page picked last: no Welcome
     if startswitch.screen() == "start":
         hidden = paths.params().GetBool(START_HIDDEN, False)
@@ -1382,8 +1432,8 @@ def _close_start_if_welcome():
 
 
 def close_start_page():
-    ""
-
+    """SolidWorks opens its Welcome over an empty window: FreeCAD's Start page tab, opened at start-up,
+    is closed when the Welcome shows. It stays one click away under Help > Start Page (Start_Start)."""
     mw = Gui.getMainWindow()
     area = mw.findChild(QtWidgets.QMdiArea) if mw else None
     if area is None:

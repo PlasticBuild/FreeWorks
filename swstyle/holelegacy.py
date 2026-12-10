@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Legacy Hole (the Hole Wizard's ninth type, SolidWorks' old Simple Hole dialog):
+Simple, Tapered, Counterbored, Countersunk or Counterdrilled, each sized by hand with no
+standard behind it.
 
-
-
-
-
-
-
+A feature of our own: at each point of the position sketch, the hole's section (a drill with
+its 118° point when Blind, or Through All) with a counterbore, a countersink, or a
+counterbore with a countersink under it (Counterdrilled) on top, cut down into the part.
+"""
 import math
 
 import FreeCAD as App
@@ -118,9 +118,9 @@ SIMPLE = "SWStyle_SimpleHole"
 
 
 def simple_hole():
-    ""
-
-
+    """SolidWorks' Insert > Features > Simple Hole: a plain round hole on a flat face. Here the Hole
+    Specification opens on Legacy Hole, type Simple (diameter and end condition), on the face
+    picked first or waiting for one."""
     import FreeCADGui as Gui
     from . import holespec, holewizard, sketchstart
     if App.ActiveDocument is None or Gui.Control.activeDialog():

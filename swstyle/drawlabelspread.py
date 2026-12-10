@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-
+# FreeWorks drawings: dimension text spreading (written by Kimi from the Drawings spec, kimi-chunk1, reviewed).
 """Deterministic placement of drawing dimension text boxes."""
 
 

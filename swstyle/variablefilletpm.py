@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Variable Size Fillet PropertyManager.
 
+SolidWorks: Fillet > Variable Size. Items To Fillet takes the edges; Variable Radius Parameters
+lists the edge's vertices (V1, V2) and its control points (P1, P2 ...) between them. Click a row
+(or several) and type its radius R; a control point also has its place P along the edge (%).
+A control point with no radius is "Unassigned" and follows its neighbours. Set Unassigned gives
+the R value to every unassigned row, Set All to every row. Number of instances is how many
+control points there are. Smooth transition blends the radius between the rows, Straight
+transition changes it in a straight line. Each row has a callout on the model with its R (and P),
+which can be typed there too.
 
-
-
-
-
-
-
-
-
-
-
-
+The feature is directfeatures.VARIABLE_FILLET; this page writes its StartRadius, EndRadius,
+ControlPoints, PointRadii (0 = unassigned), PointPositions and Transition.
+"""
 
 _FW_SEEN = set()
 
@@ -200,7 +200,7 @@ class Panel(sf.Panel):
         if self.points.count():
             self.points.item(0).setSelected(True)
 
-
+    # ---- Items To Fillet as the Constant Size page has it (SolidWorks: the same box on every
     # Fillet Type): the edge box with no heading of its own, Show selection toolbar, Full / Partial
     # / No preview. The settings are the Constant Size page's (FilletSelectionToolbar, FilletPreview).
     def _items_extras(self):
@@ -314,7 +314,7 @@ class Panel(sf.Panel):
             self.strip.close_strip()
 
     def _strip_after(self):
-        ""
+        """The selection toolbar next to a newly picked edge (SolidWorks), else away."""
         before = getattr(self, "_edge_subs", [])
         now = self._base_subs()
         self._edge_subs = now
@@ -356,7 +356,7 @@ class Panel(sf.Panel):
         keep = [i.row() for i in self.points.selectedIndexes()]
         self.points.blockSignals(True)
         self.points.clear()
-
+        # SolidWorks lists the vertices and control points of the picked edge: none before one is picked
         self._listed = self._edge() is not None
         for name, r, p in (self.rows if self._listed else []):
             text = "%s   R %s" % (name, (_fmt(r) + " mm") if r else "Unassigned")

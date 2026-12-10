@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""One document observer for the property changes FreeWorks' observers ask for.
 
-
-
-
-
-
-
-
-
-
-
+FreeWorks registers ~100 document observers; 38 of them have slotChangedObject, so every property change of every object (a 301-part
+assembly makes ~70k while it opens) is a call from C++ into 38 Python handlers, nearly all of which return at once. This module replaces
+those 38 registrations by one: App.addDocumentObserver is wrapped, and an observer whose slotChangedObject begins with a plain
+guard on the property name,
+    if prop != "Label": return            if prop not in (A, B) or self.busy: return            if prop in X and ...: <body>  (nothing else)
+is registered without slotChangedObject (its other slots stay as they were) and its slotChangedObject is called by the hub only for the
+properties it names. The guard is the first thing the handler does and has no side effect, so skipping the call changes nothing it would have done.
+A handler that does not begin that way is left exactly as it was. Handlers run in the order they were registered; one that raises is
+reported (as FreeCAD would) and the others still run.
+Switch: Mod/FreeWorks ObserverHub (default on; read when FreeWorks starts)."""
 import ast
 import inspect
 import textwrap

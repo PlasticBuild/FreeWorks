@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: a part's configurations in its drawing views, as SolidWorks.
 
+- Model View and the Drawing View PM: Reference Configuration lists the part's configurations (its
+  ConfigurationManager / design table), the active one first picked. Drawing View Properties has SolidWorks'
+  Configuration information: "Use model's "in-use" or last saved configuration" / "Use named configuration".
+- A view of another configuration than the part's active one draws a copy of the part as that configuration shows
+  it (a "configuration shape", FwPartConfigShape, kept hidden in the drawing). It is read by showing that
+  configuration in the part for a moment, then the active one again, and read again when the part rebuilds.
+  The part window keeps showing its own configuration.
+- The drawing code that asks a view for its model (drawviews.source_shapes) gets the part's bodies back for such a
+  view, so BOMs, Model Items, balloons, the View Palette and Open Part work as on any part view.
 
-
-
-
-
-
-
-
-
-
-
-
+(Assemblies have the same through the assemblies thread's asmdrawing view models; this file only acts on parts.)
+"""
 
 _FW_SEEN = set()
 
@@ -183,7 +183,7 @@ def view_configuration(v):
 
 
 def _children(v):
-    ""
+    """The projected / section / detail views made from v (they follow its configuration, as SolidWorks)."""
     try:
         from . import drawselect as DS
     except Exception:
@@ -349,7 +349,7 @@ def _patch_view_pm():
         linked = DS.parent_of(v) is not None or v.TypeId in (
             "TechDraw::DrawViewSection", "TechDraw::DrawViewDetail", "TechDraw::DrawComplexSection")
         if linked:
-
+            # SolidWorks: "Default <Link to parent>" picked; another configuration can still be picked for this
             # view (and the views made from it). Never greyed: a greyed combo is hidden here, which left the
             # group empty (usage run 11-27).
             self.config.setItemText(self.config.currentIndex(), self.config.currentText() + " <Link to parent>")

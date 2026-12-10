@@ -1,9 +1,9 @@
-""
+"""Who made each feature and when, for Feature Properties (SolidWorks shows the feature's own
+Created by / Date created / Last modified, not the document's).
 
-
-
-
-
+Kept in the document's Meta (saved with the file), so no property is added to FreeCAD's features:
+FwFeat:<Name> = "<created ISO>|<modified ISO>|<author>". A feature without an entry (made before
+FreeWorks, or in stock FreeCAD) shows the document's dates."""
 
 _FW_SEEN = set()
 

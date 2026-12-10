@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The FreeCAD User Guide: Help > User Guide, and F1 for the page that fits
+what you are doing.
 
+The guide is plain HTML in resources/guide (made from the Markdown pages by tools/build_guide.py), so it
+works with no network. It opens in a small guide window (a QTextBrowser: contents on the left, Back,
+Forward, Open in Browser), or in the system browser when the "GuideInBrowser" preference is on.
 
+F1 picks the page from the state of the window, most specific first:
 
+    Options or Customize box open      08 Options (Customize section for Customize)
+    a sketch in edit                    03 Sketching
+    a drawing in front                  06 Drawings
+    an assembly in front                05 Assemblies
+    the Slicer tab's panel open         07 Slicer
+    any other feature panel open        04 Features
+    a part open                         04 Features
+    no document                         01 Getting started
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD's own F1 (Std_OnlineHelp, its online wiki) is still in Help > FreeCAD and keeps working there;
+keys.py gives F1 to FreeWorks_ContextHelp while the look is on and puts FreeCAD's key back when it is off.
+"""
 import os
 import re
 

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Simulation's Contact Sets PM on FreeCAD FEM (CalculiX), and Edit Definition from the tree.
 
-
-
-
-
-
-
-
-
-
+- Contact Sets (Simulation tab > Connections Advisor > Contact Set, and Bonded): Type Contact (the faces press on
+  each other but do not pass through or stick; optional Friction with its coefficient), Bonded (glued) or Free (the
+  faces do not interact: the parts are meshed apart and nothing joins them there, which in an assembly study overrides
+  the Global and Component Interactions on those faces); Set 1 and Set 2 faces. FreeCAD connects one face pair per object, so each face of Set 1 is paired with the Set 2 faces it
+  touches, and the set keeps its name (Contact Set-1) with its pairs under it. SolidWorks' Allow Penetration, Shrink
+  Fit and Virtual Wall have no CalculiX equivalent here, so they are left out (they would be dead).
+- Edit Definition from the tree: double-clicking (or Edit) a fixture, load or contact set made by the SolidWorks PMs
+  opens that PM, filled in, instead of FreeCAD's own panel.
+"""
 
 _FW_SEEN = set()
 
@@ -46,8 +46,8 @@ def _faces(obj, names):
 
 
 def pairs(obj, set1, set2, gap=None):
-    ""
-
+    """(Set 1 face, Set 2 face) that touch, or are less than gap (mm) apart (SolidWorks' Gap range to consider
+    contact)."""
     out = []
     reach = max(TOUCH, float(gap or 0.0))
     for n1, f1 in _faces(obj, set1):
@@ -78,7 +78,7 @@ def _shared_area(f1, f2, reach):
 
 
 def gap_mm(obj, percent):
-    ""
+    """SolidWorks gives the gap range as a percent of the model's size (its bounding box diagonal)."""
     return float(percent) / 100.0 * obj.Shape.BoundBox.DiagonalLength
 
 
@@ -294,10 +294,10 @@ def _apart(a):
 # =========================================================================== GUI
 if Gui is not None:
     class ContactPM(simpms._PM):
-        ""
-
-
-
+        """SolidWorks 2024's Local Interactions PM: Interaction (Manually select / Automatically find local
+        interactions), Type (Contact, Bonded, Free; Set 1, swap, Set 2), Properties (Gap range to consider contact,
+        Coefficient of friction). Shrink Fit, Virtual Wall, Self-Contact, Stabilize and Contact offset have no
+        CalculiX equivalent here, so they are not offered (they would be dead)."""
         PM = "Local Interactions"
 
         def __init__(self, doc, kind="Contact", edit=None):
@@ -392,7 +392,7 @@ if Gui is not None:
 
         @staticmethod
         def _default_gap(kind):
-
+            # SolidWorks: 10% to consider contact, 0.01% for bonding
             return 0.01 if kind == "Bonded" else 10.0
 
         def _gap(self):
@@ -434,7 +434,7 @@ if Gui is not None:
         def _enable(self):
             kind = self.kind.currentText()
             c = kind == "Contact"
-
+            # SolidWorks: Properties for Contact (gap, friction) and Bonded (gap); hidden, not greyed
             simpms._box_visible(self.opt, kind != "Free")
             self.gap_label.setText("Gap range for bonding:" if kind == "Bonded" else "Gap range to consider contact:")
             self.friction.setVisible(c)
@@ -463,7 +463,7 @@ if Gui is not None:
         return getattr(o, SET, None) is not None or bool(simpms.kept(o)) and o.TypeId.startswith("Fem::Constraint")
 
     class EditHook:
-        ""
+        """Edit (double-click) of an object made by a SolidWorks PM: FreeCAD's panel closes, the PM opens."""
 
         def slotInEdit(self, vp):
             try:

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A web page inside a FreeWorks tab without QtWebEngine: Microsoft Edge (or Chrome) in app mode, its window taken
+into the tab. Windows only; anywhere else, or when no Edge/Chrome is found, available() is False and the caller opens
+the system browser instead.
 
-
-
-
-
-
-
-
+The browser is started alone (its own profile folder, so it never joins the user's open browser), shown off-screen for
+a moment, found by its window class and by not having existed before, stripped of its title bar and made the child of a
+Qt window container. Closing the tab ends that browser process; the profile folder keeps the page's own saved state
+(ScanRuler's recovery copy, for one).
+"""
 
 _FW_SEEN = set()
 

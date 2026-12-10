@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""SolidWorks' Line Format toolbar: Line Color, Line Thickness and Line Style (lineformat.py has
+the commands). Off by default, as in SolidWorks; View > Toolbars > Line Format shows it and the
+setting is kept. Line Thickness and Line Style drop their list from the button."""
 
 _FW_SEEN = set()
 
@@ -85,7 +85,7 @@ class LineFormatToolbar(QtWidgets.QToolBar):
         if menu_of is None:
             button.clicked.connect(lambda checked=False, n=name: Gui.runCommand(n, 0))
         else:
-
+            # the list drops from the button, as SolidWorks' does
             holder = QtWidgets.QMenu(button)
             button.setMenu(holder)
             button.setPopupMode(QtWidgets.QToolButton.InstantPopup)

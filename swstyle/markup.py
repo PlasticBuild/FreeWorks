@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Markup (Evaluate > Markup): freehand marks and notes drawn over the model in the
+current view, kept in the part with that view.
 
+Markup opens a page: with Draw on, a left drag draws a stroke over the model; with Note on, a
+click puts the note text there. Undo Last takes the last mark back. The check keeps them as a
+Markup object (the strokes, its notes as text labels, and the view they were drawn in), one
+"Markup" Undo step; the cross throws them away. Go to Markup View (with a markup picked) turns
+the view back to the one it was drawn in.
 
-
-
-
-
-
-
-
-
-
-
+The markups sit in a Markups folder near the top of the FeatureManager tree (made with the first
+one). View > Hide/Show > Markups (and Show Markups on the folder's right-click) shows or hides them
+all.
+"""
 
 _FW_SEEN = set()
 
@@ -133,7 +133,7 @@ def is_folder(obj):
 
 
 def markups_folder(doc):
-    ""
+    """SolidWorks' Markups folder in the FeatureManager tree (made with the first markup)."""
     found = next((o for o in doc.Objects if is_folder(o)), None)
     if found is None:
         found = doc.addObject("App::DocumentObjectGroupPython", "Markups")

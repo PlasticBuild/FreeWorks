@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""The FeatureManager's top row in SolidWorks' weight: SolidWorks writes the part's name ("Part1") in the
+same plain type as the rows under it (Ati's SolidWorks 2026 recording); FreeCAD writes the active
+document's row in bold. Only the document rows change: the active Body stays bold, as FreeCAD shows it."""
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 

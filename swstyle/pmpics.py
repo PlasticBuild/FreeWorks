@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Picture buttons for PropertyManager choices (PM thread, look audit T5/O5).
 
-
-
-
-
-
-
+Where SolidWorks shows a row of small pictures (Trim/Extend corner types, End Cap thickness direction, Gusset
+profile / thickness / location, Edge Flange length and position), the PM shows the same row: checkable tool
+buttons, picture only, the choice's name in the tooltip (and in text(), which the PM's code reads). Every picture
+is drawn here in code, original simple line art in the hem pictures' style: grey for what is already there, blue
+for what the feature makes, red for a dimension, pink for a boundary.
+"""
 
 from PySide import QtCore, QtGui, QtWidgets
 
@@ -236,7 +236,7 @@ def icon(group, kind, size=SIZE):
 
 
 def picture(button, group, kind, size=SIZE):
-    ""
+    """Turn a checkable tool button into SolidWorks' picture button: picture only, the name in its tooltip."""
     button.setText(kind)
     button.setToolTip(kind)
     button.setIcon(icon(group, kind, size))

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' tree hover: pointing at a hidden plane or sketch in the FeatureManager tree
+outlines it in the 3D view.
 
-
-
-
-
-
-
-
-
+SolidWorks draws the item under the pointer in the tree in its hover orange, also when the
+item is hidden: a reference plane appears as an orange rectangle around the part while the
+pointer is on its row (1000-hour recording 8919b948). FreeCAD's preselection does nothing for
+an object that is not shown, so this module draws hidden planes, sketches and other reference
+geometry itself while their row is hovered. Shown objects keep FreeCAD's own preselection.
+Mod/FreeWorks TreeHoverOutline false switches it off.
+"""
 
 _FW_SEEN = set()
 
@@ -77,9 +77,9 @@ def _solid_feature(obj):
 
 
 def feature_faces(obj):
-    ""
-
-
+    """The faces of the shown model that a solid feature made (SolidWorks' Dynamic Highlight of a
+    feature's tree row): the feature's faces that its base did not have, as they are in the body's
+    current shape. Body-local shapes."""
     body = obj.getParentGeoFeatureGroup()
     tip = getattr(body, "Shape", None)
     if tip is None or tip.isNull() or len(tip.Faces) > MAX_FACES or len(obj.Shape.Faces) > MAX_FACES:
@@ -130,7 +130,7 @@ def _feature_lines(obj):
 
 
 def _origin_lines(origin):
-    ""
+    """The origin's three planes and three axes, as SolidWorks shows them for the Origin row."""
     from . import planes
     lines = []
     size = 10.0
@@ -209,14 +209,14 @@ def outline(obj):
 
 
 def hover(obj):
-    ""
+    """Draw `obj` as SolidWorks does for the hovered tree row, or take the drawing away (None)."""
     name = (obj.Document.Name, obj.Name) if obj is not None else None
     if name == _drawn["name"]:
         return
     clear()
     if obj is None or not enabled():
         return
-
+    # look-audit MF-3 (BB25): SolidWorks lights a solid feature's faces from its row, and the Origin's
     # planes and axes from the Origin row; FreeCAD's preselection of a feature under its body draws nothing
     lines, deep = [], False
     try:

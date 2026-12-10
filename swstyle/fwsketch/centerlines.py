@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks: a closed sketch keeps showing its centerlines (thin dash-dot) and they can be picked,
+for a Concentric or Coincident mate in an assembly, a reference for a feature, and so on. FreeCAD
+leaves construction geometry out of the sketch's shape, so each sketch with centerlines gets a
+small companion object, "<sketch> Centerlines", whose edges are those lines. It follows the sketch
+(a link, so it recomputes with it), is shown when the sketch is shown, and hidden while the sketch
+is being edited.
 
-
-
-
-
-
-
-
-
-
+    ensure(sketch)   the companion (made when the sketch has a centerline), else None
+    of(sketch)       the existing companion, else None
+    start() / stop() the watcher that calls ensure() when a sketch leaves edit
+"""
 
 _FW_SEEN = set()
 

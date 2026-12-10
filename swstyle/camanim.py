@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' view transitions: the turn and the zoom go together, in about half a second.
 
+Measured on Ati's own SolidWorks (Desktop 2026.10.25 recording, 60 frames a second, 0:38.6): a
+sketch opened on a face turns Normal To and zooms to it in one move of 31 frames (0.52 s), easing in
+and out. FreeCAD turns first (0.25 s) and then jumps to the fitted zoom, and its Zoom to Fit (F) is
+a jump; SolidWorks animates F too. animate_to() moves the camera's turn, place and zoom together
+from where it is to where FreeCAD would put it (the end is worked out by letting FreeCAD set it and
+reading the camera back, so the result is exactly FreeCAD's), over DURATION_MS with a smooth start
+and stop. A new move or a mouse turn takes over from where the view is.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Used by the standard views (namedviews.go_standard: Ctrl+1..8, the Orientation box, the View
+Selector, the heads-up flyout), by Zoom to Fit (keys.SWStyle_ZoomFit: F, the View menu, the
+catalog's button), by Normal To and its second press (keys.NormalToCommand, keys.flip_view), by
+Zoom to Selection (rcmenus.zoom_to_selection) and by Previous View (shell.previous_view).
+Off when FreeCAD's "Enable animation" (UseNavigationAnimations) is off. Options > View > Transitions >
+View transition (Off, Slow ... Fast) sets both: Fast is the measured 0.52 s (SolidWorks 2024 read on
+Ati's PC, 11-20: the slider sits at Fast there), Medium and Slow take longer, Off jumps.
+"""
 
 _FW_SEEN = set()
 
@@ -39,7 +39,7 @@ import FreeCADGui as Gui
 from PySide import QtCore
 
 VIEW = "User parameter:BaseApp/Preferences/View"
-DURATION_MS = 520
+DURATION_MS = 520      # SolidWorks at Fast (measured), the slider's default
 SLOWER_MS = {2: 850, 1: 1250}       # the slider's Medium and Slow stops
 
 

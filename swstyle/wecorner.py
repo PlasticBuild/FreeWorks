@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Corner Management, the corners of a Structure System.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+As in SolidWorks, leaving the Structure System mode adds Corner Management1 to the tree. It finds where the
+system's members meet and treats each corner:
+- Simple: two members ending at one point; Miter trim (default), Planar trim or Body trim, with a trimming
+  order (which member runs through);
+- Two Member: one member ending on the side of another; Planar trim (to the face it meets first) or Body trim
+  (cut to the other member's shape);
+- Complex: three or more members at one point; a trimming order: each member that ends there is trimmed by
+  the members before it.
+Double-click edits it: tabs Simple / Two Member / Complex, the corners of that kind, and the picked corner's
+treatment. Corners are known by their members, so a treatment holds when the members move. A planar trim
+is Full contact (flush with the other member's face, the default) or First contact (square to the member
+where it first touches); each corner can have a Gap. Apply to similar corners (SolidWorks 2025) gives the picked
+corner's treatment to the corners of the same kind, profiles and angles.
+SolidWorks 2024: Open corner (a Simple corner where neither member runs through: each stops at the other's
+face, room for a corner connector); Automatic / Manual mode with a Base plane (Automatic: the members that
+cross the base plane run through, the ones lying along it are trimmed, at every corner); Reset All Corners.
+"""
 
 _FW_SEEN = set()
 
@@ -50,7 +50,7 @@ TRIMS = ("Miter trim", "Planar trim", "Body trim", "Open corner")
 DEFAULT = {"Simple": "Miter trim", "Two Member": "Planar trim", "Complex": "Planar trim"}
 CONTACTS = ("First contact", "Full contact")
 TOL = 1e-4
-
+# SolidWorks 2026: the corner nodes in the graphics area and on the tabs, coloured by corner kind
 NODE_COLORS = {"Simple": "#2fa84f", "Two Member": "#2f7de1", "Complex": "#e8862a"}
 NODE_PICK_PX = 14
 
@@ -126,7 +126,7 @@ class CornerNodes:
                 self.cb = None
 
     def callout_lines(self, c):
-        ""
+        """SolidWorks 2025: the picked corner's callout in the graphics area: trim type, weld gap, trim order."""
         t = treatment(self.panel.obj, c)
         lines = [t["trim"]]
         if t["gap"] > 0:
@@ -189,7 +189,7 @@ class CornerNodes:
     def hide_nodes(self):
         if self.root is not None and self.view is not None:
             try:
-                self.view.getSceneGraph().removeChild(self.root)
+                from . import scenedetach; scenedetach.detach_later(self.view.getSceneGraph(), self.root)
             except Exception as _fw_err:
                 _fw_log("wecorner.py:192", _fw_err)
         self.root = None
@@ -211,9 +211,9 @@ def orders_of(c):
 
 
 class OrderPicker(QtWidgets.QFrame):
-    ""
-
-
+    """SolidWorks 2026: picking a complex corner's node opens the trim-order picker: the order as symbols
+    (each member a letter, trimmed by the ones before it), arrows to go through the orders with a live
+    preview, the green check to keep it, the cross to go back to the order it had."""
 
     def __init__(self, panel, c):
         super().__init__(Gui.getMainWindow(), QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint)
@@ -359,8 +359,8 @@ def _profile(doc, ref):
 
 
 def signature(system, corner):
-    ""
-
+    """What makes two corners alike (SolidWorks 2025 Apply to similar corners): the same kind, the same
+    member profiles in the same roles, and the same angles between the members."""
     doc = system.Document
     lines = dict(_members(system))
     dirs = []
@@ -428,8 +428,8 @@ def treatment(cm, corner):
 
 
 def can_miter(corner, order):
-    ""
-
+    """Simple corners miter; a Complex corner (SolidWorks 2025) miters its first two members in the trimming
+    order when both end there, and the others are trimmed to them."""
     if corner["kind"] == "Simple":
         return True
     return corner["kind"] == "Complex" and len(order) >= 2 and all(r in corner["ends"] for r in order[:2])
@@ -598,8 +598,8 @@ def build(cm):
 
 
 def ensure(system):
-    ""
-
+    """The system's Corner Management, made when the system has members (SolidWorks adds it on leaving the
+    Structure System)."""
     cm = of_system(system)
     if cm is not None or not system.Primaries:
         return cm
@@ -984,7 +984,7 @@ class Panel:
         self._apply()
         self._show()
 
-
+    # ------------------------------------------------------------- SolidWorks 2024 mode, base plane, reset
     def _show_base(self):
         self.base.clear()
         ref = _load(self.obj.BasePlane or "", None)

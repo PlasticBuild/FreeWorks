@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Edit Scene PropertyManager (DisplayManager > Scene > Edit Scene..., View > Lights
+and Cameras > Edit Scene..., the Apply Scene flyout's Edit Scene...).
 
+Background: Use Environment (the scene's own sky-to-ground colours), None (plain white), Color
+(one colour), Gradient (top and bottom colours) or Image (a picture file; FreeCAD draws backgrounds
+as colours only, so its top and bottom halves give the gradient). Environment: the scene list.
+With RealView Graphics the studio the faces reflect always turns with the model, so a reflection
+stays put on the part as the view turns. SolidWorks has no switch for it (read 9, 11-20), so there is
+no box: the add-on's old Lock environment to model setting is turned back on at start.
+Basic and Advanced tabs, as in SolidWorks. Basic:
+Floor: Floor reflections (the model's faces mirrored in the floor, fading out below it; each scene keeps
+its own choice, and the Reflective Floor scenes start with it on), Floor shadows (the same switch
+as View Settings > Shadows In Shaded Mode), Align floor with (Bottom View Plane = just under the
+model, or the XY, YZ or ZX plane), Flip floor direction and Floor offset.
+Advanced: Floor Size/Rotation (Fixed aspect ratio, Automatically resize floor based on model size,
+Width, Depth, Floor rotation: a floor of its own size cuts the floor shadow and reflection at its edges)
+and Environment Rotation (turns the studio RealView Graphics reflects about the floor's up direction).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+OK keeps the scene, Cancel puts back the one there was. The choices are kept in
+Mod/FreeWorks/Scene and are put on each view again after FreeCAD starts.
+"""
 
 _FW_SEEN = set()
 
@@ -45,7 +45,7 @@ BACKGROUNDS = ("Use Environment", "None", "Color", "Gradient", "Image")
 FLOORS = ("Bottom View Plane", "XY Plane", "YZ Plane", "ZX Plane")
 NORMALS = {"Bottom View Plane": (0, 0, 1), "XY Plane": (0, 0, 1), "YZ Plane": (1, 0, 0), "ZX Plane": (0, 1, 0)}
 REFLECTION_FADE = 0.7          # transparency of the mirrored model (the blend switch; the shader sets the real alpha)
-REFLECTION_STRENGTH = 0.5
+REFLECTION_STRENGTH = 0.5     # how much of the model the floor shows where it touches it (SolidWorks: a soft mirror)
 REFLECTION_DEPTH = 0.75        # the reflection is gone this far below the floor, in parts of the model's height
 # the scenes whose floor reflects the model (style.SCENES names); their own Floor reflections choice
 # is kept apart from the other scenes' one
@@ -104,7 +104,7 @@ def settings():
             "image": p.GetString("Image", ""),
             "stretch": p.GetBool("StretchImage", True), "keep": p.GetBool("KeepBackground", False),
             "reflections": scene_reflections(),
-            "lock": True,
+            "lock": True,           # always, as SolidWorks (no box: read 9)
             "align": p.GetString("Align", "Bottom View Plane"),
             "flip": p.GetBool("Flip", False), "offset": p.GetFloat("Offset", 0.0),
             "autosize": p.GetBool("AutoFloorSize", True), "aspect": p.GetBool("FixedAspect", False),
@@ -311,7 +311,7 @@ def mirror_matrix(n, d):
 _reflections = {}      # id(view) -> _Reflection
 
 # The reflection's shader: the mirrored faces lit per pixel by FreeCAD's own lights, fading out with
-
+# the depth below the floor and cut off above it, as SolidWorks' floor reflection.
 _REFLECT_VERT = """
 uniform vec4 floor;          // the floor in model space: unit normal, distance from the origin
 uniform mat4 view;           // the camera's matrix where the reflection starts (no model matrix yet)
@@ -759,9 +759,9 @@ def apply(values=None):
 
 
 def scene_changed(scene=None):
-    ""
-
-
+    """A scene picked (Apply Scene, the Task Pane, Edit Scene): its floor reflects the model or not,
+    as that scene keeps it. Its background replaces the one there was, unless Keep background is on
+    (SolidWorks' Edit Scene > Background > Keep background)."""
     try:
         if _active_view() is not None:
             set_reflections(scene_reflections(scene))
@@ -788,8 +788,8 @@ def background_image():
 
 
 def offset_to_geometry(doc, values=None):
-    ""
-
+    """The Floor offset that puts the floor on the model (SolidWorks' Offset to Geometry): it touches the
+    lowest point of the model along the floor's up direction. None without a model."""
     values = dict(values or settings())
     box = model_box(doc) if doc is not None else None
     if box is None:
@@ -828,9 +828,9 @@ def load_scene(path):
 
 
 def environment_folder():
-    ""
-
-
+    """pkg174: SolidWorks' Edit Scene > Environment is a scene file path with Browse.... Our scenes are built in, so each
+    has a small scene file here (the scene's name only: picking one changes the environment, nothing else); Browse...
+    opens this folder, so every scene of the old list is one double-click away."""
     import json
     import os
     from . import style
@@ -897,13 +897,13 @@ class EditScenePanel:
         w.setWindowTitle("Edit Scene")
         outer = QtWidgets.QVBoxLayout(w)
         outer.setContentsMargins(0, 0, 0, 0)
-        self.tabs = QtWidgets.QTabWidget()
+        self.tabs = QtWidgets.QTabWidget()          # SolidWorks' Basic and Advanced tabs
         self.tabs.setObjectName("SWSceneTabs")
         outer.addWidget(self.tabs)
         basic = QtWidgets.QWidget()
         self.tabs.addTab(basic, "Basic")
         lay = QtWidgets.QVBoxLayout(basic)
-
+        # SolidWorks 2024 (read 9): a yellow message at the top of Basic while Floor shadows are off
         self.message = QtWidgets.QGroupBox("Message")
         self.message.setObjectName("SWSceneMessage")
         ml = QtWidgets.QVBoxLayout(self.message)
@@ -923,7 +923,7 @@ class EditScenePanel:
         self.scene.setCurrentIndex(max(0, self.scene.findData(style.shown_scene())))
         self.scene.currentIndexChanged.connect(self._scene)
         el.addWidget(self.scene)
-
+        # pkg174: SolidWorks 2024 (read 9): Environment is a file path and Browse...; the scene list stays reachable
         # through Browse...'s folder (environment_folder), and the Task Pane's Scenes as before
         self.scene.hide()
         env_row = QtWidgets.QHBoxLayout()
@@ -976,7 +976,7 @@ class EditScenePanel:
         self.keep.toggled.connect(self.changed)
         bl.addRow(self.keep)
         lay.addWidget(bg)
-        lay.addWidget(env)
+        lay.addWidget(env)          # SolidWorks' Basic tab: Background, then Environment, then Floor
 
         fl = QtWidgets.QGroupBox("Floor")
         ff = QtWidgets.QFormLayout(fl)
@@ -1020,7 +1020,7 @@ class EditScenePanel:
         self._shown()
 
     def _advanced(self, v):
-        ""
+        """SolidWorks' Advanced tab: Floor Size/Rotation, then Environment Rotation."""
         adv = QtWidgets.QWidget()
         self.tabs.addTab(adv, "Advanced")
         lay = QtWidgets.QVBoxLayout(adv)
@@ -1031,7 +1031,7 @@ class EditScenePanel:
         self.aspect.setChecked(v["aspect"])
         self.aspect.toggled.connect(self._aspect_toggled)
         fl.addRow(self.aspect)
-        self.autosize = QtWidgets.QCheckBox("Autosize floor")
+        self.autosize = QtWidgets.QCheckBox("Autosize floor")     # SolidWorks 2024's words (read 9, 11-20)
         self.autosize.setObjectName("SWSceneAutoSize")
         self.autosize.setChecked(v["autosize"])
         self.autosize.toggled.connect(self._autosize_toggled)
@@ -1042,11 +1042,11 @@ class EditScenePanel:
         self.ratio = depth / width if width > 0 and depth > 0 else 1.0
         self.width = self._length("SWSceneWidth", width)
         self.depth = self._length("SWSceneDepth", depth)
-
+        # a size typed in is the floor's own size (SolidWorks clears the automatic resize the same way)
         self.width.valueChanged.connect(lambda value: self._size_typed(self.width, value))
         self.depth.valueChanged.connect(lambda value: self._size_typed(self.depth, value))
         fl.addRow("Width", self.width)
-
+        # pkg173: SolidWorks writes the word "Depth" here; the PM layout's dimension pictures (pmlayout.LABELS:
         # Depth -> D1) are for feature depths, so this label keeps its word
         fl.addRow(_WordLabel("Depth"), self.depth)
         self.ratio_label = QtWidgets.QLabel()
@@ -1072,7 +1072,7 @@ class EditScenePanel:
         self.env_turn.setRange(0.0, 360.0)
         self.env_turn.setDecimals(2)
         self.env_turn.setSuffix(" deg")
-        self.env_turn.setSingleStep(3.6)
+        self.env_turn.setSingleStep(3.6)        # SolidWorks: 3.6 degrees a wheel notch
         self.env_turn.setValue(v["env_turn"] % 360.0)
         self.env_slider.setValue(int(round(v["env_turn"])) % 361)
         self.env_slider.valueChanged.connect(lambda value: self.env_turn.setValue(float(value)))
@@ -1354,7 +1354,7 @@ COMMAND = "SWStyle_EditScene"
 def register():
     if COMMAND not in Gui.listCommands():
         Gui.addCommand(COMMAND, _Command())
-    try:
+    try:        # the reflections stay with the model, as in SolidWorks (no box to turn it off any more)
         params().SetBool("LockEnvironment", True)
     except Exception as _fw_err:
         _fw_log("scenepm.py:lockon", _fw_err)

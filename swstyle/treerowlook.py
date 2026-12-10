@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' FeatureManager row look (tree-1119, Look audit rows 8 and 11; SW shots/14).
 
-
-
-
-
+- A picked row is a light blue fill under its icon and name only, not across the whole pane, and has no
+  focus frame (Windows draws a dark frame around the current row).
+- Everything else is drawn as before (the other delegates build on this one: asmui._NameDelegate).
+"""
 try:
     from PySide import QtCore, QtGui, QtWidgets
 except ImportError:      # pragma: no cover
     QtWidgets = None
 
-TAIL = 4
+TAIL = 4      # px of fill after the name, as in SolidWorks
 
 
 class RowDelegate(QtWidgets.QStyledItemDelegate if QtWidgets is not None else object):

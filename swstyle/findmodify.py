@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Find/Modify (the Utilities' Find/Modify Features): find the sizes in the part by
+kind and value, then change them all at once.
 
-
-
-
-
-
-
-
+Find looks through the features' sizes and angles (an extrude's depth, a fillet's radius, a
+pattern's spacing) and the sketches' driving dimensions, of the chosen kind of feature, whose
+value lies between From and To. Each match is listed with a tick box. Modify then sets every
+ticked one to a value, adds a value to it, or multiplies it by a factor: one "Find/Modify" Undo
+step, and the part rebuilds. Sizes held by an expression are listed but left alone.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets

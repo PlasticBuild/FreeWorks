@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' New Motion Study: a Motion Study pane under the graphics area (SolidWorks'
+MotionManager) with the study type (Animation), Calculate, Play from Start, Play, Stop, the
+playback speed and mode, Motor, the study's duration and frames per second, the motors of the
+study and the timeline.
 
+Motor (SolidWorks' Motor PM): Rotary Motor or Linear Motor (Actuator), the Motor Location (a round
+face or an edge of a component), the motion (Constant Speed, Distance, Oscillating, and Segments, Data Points or Expression in the
+Function Builder) and Reverse
+Direction. A motor turns or slides the component on its mate (Concentric, Hinge or a locked
+Concentric): FreeCAD's simulation moves joints.
 
-
-
-
-
-
-
-
-
-
-
+Each study is a FreeCAD Simulation (Assembly workbench) named "Motion Study1", "Motion Study2"...;
+its motors are FreeCAD Motions named RotaryMotor1, LinearMotor1..."""
 
 _FW_SEEN = set()
 
@@ -48,7 +48,7 @@ ROTARY_JOINTS = ("Revolute", "Cylindrical")
 LINEAR_JOINTS = ("Slider", "Cylindrical")
 SPEEDS = ("0.1x", "0.25x", "0.5x", "1x", "2x", "5x", "10x")
 MODES = ("Playback Mode: Normal", "Playback Mode: Loop", "Playback Mode: Reciprocate")
-DURATION = 5.0
+DURATION = 5.0          # SolidWorks' new study: 5 seconds
 FPS = 25
 PANE = {"dock": None}
 
@@ -76,7 +76,7 @@ def new_study(asm):
     group = UtilsAssembly.getSimulationGroup(asm)
     if App.GuiUp and group.ViewObject is not None:
         try:
-            group.ViewObject.ShowInTree = False
+            group.ViewObject.ShowInTree = False     # SolidWorks keeps motion studies in their tabs
         except Exception as _fw_err:
             _fw_log("asmmotion.py:80", _fw_err)
     sim = group.newObject("App::FeaturePython", "MotionStudy")
@@ -136,8 +136,8 @@ def motor_values(motor):
 
 
 def joint_for(asm, comp, rotary, relative=None):
-    ""
-
+    """The mate a motor on comp drives: one that lets it turn (rotary) or slide (linear). With
+    SolidWorks' Component to move relative to, the mate between comp and that component."""
     kinds = ROTARY_JOINTS if rotary else LINEAR_JOINTS
     for j in ac.joint_group(asm).Group:
         if getattr(j, "JointType", None) not in kinds or getattr(j, "Suppressed", False):
@@ -176,7 +176,7 @@ def formula(values, duration, fps=25):
         start, span = _window(values, duration)
         if start <= 1e-12 and abs(span - duration) < 1e-9:
             return "%.12g*time" % (sign * total / max(duration, 1e-9))
-
+        # SolidWorks' Start Time and Duration: still before, the displacement over the duration, held
         # after: (|t-s| - |t-s-d|)/2 + d/2, written with FreeCAD's (x^2)^0.5
         a, b = "(time-%.12g)" % start, "(time-%.12g)" % (start + span)
         k = sign * total / max(span, 1e-9)
@@ -220,7 +220,7 @@ def add_motor(asm, sim, values, motor=None):
         return None
     values = dict(values)
     values.pop("axis_flip", None)
-    if values.get("direction"):
+    if values.get("direction"):     # SolidWorks' Motor Direction: the motor turns (or pushes) along it
         try:
             values["axis_flip"] = joint_axis(comp, joint).dot(App.Vector(*values["direction"])) < 0
         except Exception as _fw_err:
@@ -255,9 +255,9 @@ def remove_motor(sim, motor):
 
 
 def calculate(asm, sim, duration=None, fps=None):
-    ""
-
-
+    """Calculate: the study's frames (FreeCAD's kinematic simulation). Returns the frame count.
+    FreeCAD's simulation knows no Cam mate: each frame's followers are put back on their cams
+    after it (asmcam.follow_frames), as SolidWorks' study moves them."""
     n = _calculate(asm, sim, duration, fps)
     if n:
         try:
@@ -285,7 +285,7 @@ def _calculate(asm, sim, duration=None, fps=None):
         return None             # Basic Motion and Motion Analysis: physics()
     if not motors(sim):
         return 0
-
+    # SolidWorks' motor turns (or moves) its component relative to the ground: the component on
     # the other side of the mate it drives is held still while the frames are made, unless another
     # motor moves it (FreeCAD drives the mate, which would share the turn between the two)
     moved = set()
@@ -353,10 +353,10 @@ def _motor_at(values, t, duration):
 
 
 def _stepped(asm, sim, hold, key, n):
-    ""
-
-
-
+    """FreeCAD's simulation stopped short (a free spin, such as a wrist pin turning half a turn on
+    its axis, stops it): the frames made the way a drag makes them instead, the motor's component
+    turned (or moved) to each frame's time and the mates solved with it held, as SolidWorks'
+    kinematic study does. Returns the frame count (n when this cannot be done)."""
     duration = float(sim.bTimeEnd)
     fps = int(sim.jFramesPerSecond)
     want = int(round(duration * fps)) + 1
@@ -514,12 +514,12 @@ class _MotorList(QtWidgets.QListWidget):
             menu.addAction("Edit Feature", lambda: self._pane._edit_motor(item))
             menu.addAction("Delete", self._pane.delete_current)
             menu.addSeparator()
-        from . import asmmotionint
+        from . import asmmotionint    # the study's assembly: SolidWorks' Check Interference
         menu.addAction("Check Interference...", lambda: asmmotionint.open_panel(self._pane))
         menu.popup(self.mapToGlobal(pos))
 
 
-_TOOL_ICONS = {
+_TOOL_ICONS = {     # SolidWorks' MotionManager toolbar: icon buttons, the name as the tooltip
     "FW_MotionCalculate": ("MOTION_CALCULATE", QtWidgets.QStyle.SP_BrowserReload),
     "FW_MotionPlayStart": ("MOTION_PLAY_FROM_START", QtWidgets.QStyle.SP_MediaSkipBackward),
     "FW_MotionPlay": ("MOTION_PLAY", QtWidgets.QStyle.SP_MediaPlay),
@@ -599,7 +599,7 @@ class MotionPane(QtWidgets.QWidget):
         self.autokey.setObjectName("FW_MotionAutokey")
         self.autokey.setText("Autokey")
         self.autokey.setCheckable(True)
-        self.autokey.setChecked(True)
+        self.autokey.setChecked(True)           # SolidWorks starts with Autokey on
         row.addWidget(self.autokey)
         b = QtWidgets.QToolButton()
         b.setObjectName("FW_MotionAddKey")
@@ -631,14 +631,14 @@ class MotionPane(QtWidgets.QWidget):
             b.clicked.connect(lambda _c=False, k=cls: asmloads.open_panel(k, self.asm, self.sim))
             row.addWidget(b)
             self.load_btns.append(b)
-        row.addWidget(self.gravity_btn)
+        row.addWidget(self.gravity_btn)         # SolidWorks 2024: Motor, Spring, Damper, Force, Contact, Gravity,
         self.results_btn = QtWidgets.QToolButton()  # then Results and Plots and Motion Study Properties
         self.results_btn.setObjectName("FW_MotionResults")
         self.results_btn.setText("Results and Plots")
         self.results_btn.clicked.connect(self.open_results)
         row.addWidget(self.results_btn)
         row.addWidget(props)
-        self.collapse_btn = QtWidgets.QToolButton()
+        self.collapse_btn = QtWidgets.QToolButton()     # SolidWorks' last MotionManager button
         self.collapse_btn.setObjectName("FW_MotionCollapse")
         self.collapse_btn.setText("Collapse MotionManager")
         self.collapse_btn.setCheckable(True)
@@ -665,7 +665,7 @@ class MotionPane(QtWidgets.QWidget):
         self.list.setFixedWidth(220)
         self.list.itemDoubleClicked.connect(self._edit_motor)
         body.addWidget(self.list)
-
+        # SolidWorks has no motor list beside the timeline: motors are rows of the MotionManager tree
         # (the timeline's left column, where double-click edits and Delete removes them)
         self.list.hide()
         right = QtWidgets.QVBoxLayout()
@@ -819,7 +819,7 @@ class MotionPane(QtWidgets.QWidget):
             try:
                 self.cam_watch.stop()
                 if PANE["dock"] is not None and PANE["dock"].widget() is self:
-                    PANE["dock"].hide()
+                    PANE["dock"].hide()             # SolidWorks closes the MotionManager with its study
             except Exception as _fw_err:
                 _fw_log("asmmotion.py:745", _fw_err)
             return
@@ -897,7 +897,7 @@ class MotionPane(QtWidgets.QWidget):
         return self.save_dialog
 
     def _kind_changed(self, text):
-        ""
+        """SolidWorks: Gravity in Basic Motion and Motion Analysis, Results and Plots in Motion Analysis."""
         _study_props(self.sim)
         if getattr(self.sim, KIND_PROP) != text:
             setattr(self.sim, KIND_PROP, text)
@@ -906,7 +906,7 @@ class MotionPane(QtWidgets.QWidget):
         # a button the study type cannot use is not shown (it comes back with the type): no greyed tools
         self.gravity_btn.setVisible(text != STUDY_TYPES[0])
         for b in getattr(self, "load_btns", ()):
-
+            # SolidWorks: Basic Motion has Motor, Spring, Contact and Gravity; Damper and Force are
             # Motion Analysis only
             only_analysis = b.objectName() in ("FW_MotionDamper", "FW_MotionForce")
             b.setVisible(text == STUDY_TYPES[2] if only_analysis else text != STUDY_TYPES[0])
@@ -915,8 +915,8 @@ class MotionPane(QtWidgets.QWidget):
         self.results_btn.setVisible(text == STUDY_TYPES[2])
 
     def open_results(self):
-        ""
-
+        """SolidWorks' Results and Plots: the Results PropertyManager; OK draws the plot in a window
+        of its own (Plot1, Plot2...)."""
         if self.own is None and not self.calculate():
             return None
         if Gui.Control.activeDialog():
@@ -993,8 +993,8 @@ class MotionPane(QtWidgets.QWidget):
             asmloads.edit(self.asm, self.sim, ls[row - len(ms)]["name"])
 
     def _iconify(self):
-        ""
-
+        """Icon buttons as SolidWorks' MotionManager toolbar: the pack's icon (else Qt's own media
+        icon), the name in the tooltip; a button with no icon keeps its text."""
         try:
             from . import icons
         except Exception:
@@ -1085,13 +1085,13 @@ class MotionPane(QtWidgets.QWidget):
             return 0
         self.status.setText("")
         if fc_before and self._shown_now():
-
+            # SolidWorks calculates from time 0: back to the last calculation's start, unless a component
             # was moved since (that is the new start)
             try:
                 self.asm.updateForFrame(0)
             except Exception as _fw_err:
                 _fw_log("asmmotion.py:975", _fw_err)
-            for c in ac.components(self.asm):
+            for c in ac.components(self.asm):      # the study's time 0, as SolidWorks
                 if c.Name in self.start and c.Placement != self.start[c.Name]:
                     c.Placement = self.start[c.Name]
         self.frames = calculate(self.asm, self.sim, self.duration.value(), self.fps.value())
@@ -1103,9 +1103,9 @@ class MotionPane(QtWidgets.QWidget):
         return self.frames
 
     def _with_keys(self, tl):
-        ""
-
-
+        """SolidWorks plays a study's motors and its key points together: the motor frames, with
+        each component that has keys of its own (moved at a time, the Animation Wizard) where its
+        keys put it. The result is shown as a key-point animation."""
         doc = self.asm.Document
         d = tl.live_data(self.sim)
         keyed = [n for n, rows in d.get("comps", {}).items()
@@ -1275,8 +1275,8 @@ MotionPane.show_frame = _quiet(MotionPane.show_frame)
 
 
 def close_pane_of(doc=None, obj=None):
-    ""
-
+    """The study shown in the MotionManager (or its assembly's document) is being deleted:
+    the pane goes with it, as SolidWorks closes the MotionManager of a deleted study."""
     dock = PANE["dock"]
     p = dock.widget() if dock is not None else None
     if p is None:
@@ -1417,7 +1417,7 @@ def show_pane(asm, sim):
     if dock is None:
         dock = QtWidgets.QDockWidget(mw)
         dock.setObjectName("FW_MotionManager")
-
+        # SolidWorks' MotionManager has no caption row: the study's name is on its tab under the view
         dock.setTitleBarWidget(QtWidgets.QWidget(dock))
         mw.addDockWidget(QtCore.Qt.BottomDockWidgetArea, dock)
         PANE["dock"] = dock
@@ -1439,7 +1439,7 @@ def pane():
 
 # ---------------------------------------------------------------- the Motor PM
 class _BoxFocus(QtCore.QObject):
-    ""
+    """A click in a Motor PM box makes it the one the next pick fills (SolidWorks' pink box)."""
 
     def __init__(self, panel):
         super().__init__()
@@ -1456,7 +1456,7 @@ class _BoxFocus(QtCore.QObject):
 
 
 class MotionGraph(QtWidgets.QWidget):
-    ""
+    """SolidWorks' small graph of the motor's motion over the study (displacement against time)."""
 
     def __init__(self, panel):
         super().__init__()
@@ -1519,7 +1519,7 @@ class MotorPanel:
         self.type.setObjectName("FW_MotorType")
         self.type.addItems(list(TYPES))
         tlay.addWidget(self.type)
-        from . import asmlook
+        from . import asmlook     # SolidWorks: Rotary Motor / Linear Motor (Actuator) as buttons
         self.type_buttons = asmlook.type_buttons(self.type, tlay, {"Linear Motor (Actuator)": "Linear Motor"})
         cbox, clay = asmpm._box("Component/Direction")
         clay.addWidget(QtWidgets.QLabel("Motor Location:"))
@@ -1528,7 +1528,7 @@ class MotorPanel:
         self.where.setReadOnly(True)
         self.where.setStyleSheet(asmpm.PICK_STYLE.replace("QListWidget", "QLineEdit"))
         clay.addWidget(self.where)
-
+        # SolidWorks' Motor Direction: a second box, a flat face, a straight edge or a round face's axis
         clay.addWidget(QtWidgets.QLabel("Motor Direction:"))
         self.dir_edit = QtWidgets.QLineEdit()
         self.dir_edit.setObjectName("FW_MotorDirection")
@@ -1541,7 +1541,7 @@ class MotorPanel:
         self._focus = _BoxFocus(self)
         self.where.installEventFilter(self._focus)
         self.dir_edit.installEventFilter(self._focus)
-
+        # SolidWorks: Reverse Direction is the arrow button left of the Motor Direction box
         self.reverse = asmpm.reverse_button("FW_MotorReverse")
         clay.removeWidget(self.dir_edit)
         drow = QtWidgets.QHBoxLayout()
@@ -1549,7 +1549,7 @@ class MotorPanel:
         drow.addWidget(self.reverse)
         drow.addWidget(self.dir_edit, 1)
         clay.addLayout(drow)
-
+        # SolidWorks' third box: Component to move relative to (empty: the motor turns it against the
         # mate it has; a component: the mate between the two)
         clay.addWidget(QtWidgets.QLabel("Component to move relative to:"))
         self.rel_edit = QtWidgets.QLineEdit()
@@ -1578,7 +1578,7 @@ class MotorPanel:
         self.freq_label = QtWidgets.QLabel("Frequency:")
         form.addRow(self.value_label, self.value)
         form.addRow(self.freq_label, self.freq)
-
+        # SolidWorks 2024: Distance has Start Time and Duration, Oscillating a Phase Shift
         self.start = QtWidgets.QDoubleSpinBox()
         self.start.setObjectName("FW_MotorStart")
         self.start.setRange(0.0, 1.0e5)
@@ -1600,12 +1600,12 @@ class MotorPanel:
         form.addRow(self.span_label, self.span)
         form.addRow(self.phase_label, self.phase)
         mlay.addLayout(form)
-
+        # SolidWorks draws the motion over time under the Motion box
         self.graph = MotionGraph(self)
         mlay.addWidget(self.graph)
         for w in (self.value, self.freq, self.start, self.span, self.phase):
             w.valueChanged.connect(lambda *_: self.graph.update())
-
+        # Segments, Data Points, Expression: the function (SolidWorks shows its name and graph; Edit opens
         # the Function Builder again)
         self.func = None
         self.func_text = QtWidgets.QLabel("")
@@ -1700,7 +1700,7 @@ class MotorPanel:
             return 5.0
 
     def _motion_picked(self, i):
-        ""
+        """Picking Segments, Data Points or Expression opens the Function Builder, as in SolidWorks."""
         if self.motion.itemText(i) in FUNCTION_MOTIONS:
             from . import safe_later as _sl; _sl.later(0, self.edit_function, self, "motion")
 
@@ -1859,7 +1859,7 @@ RESULTS = []
 
 
 class GravityPanel:
-    ""
+    """SolidWorks' Gravity PM: Direction (X, Y or Z, Reverse Direction) and the gravity value."""
 
     def __init__(self, asm, sim):
         from . import asmpm
@@ -1873,7 +1873,7 @@ class GravityPanel:
             row.addWidget(r)
             self.axes[name] = r
         lay.addLayout(row)
-
+        # SolidWorks' Direction Reference: a flat face (its normal) or a straight edge sets the direction
         self.ref_dir = None
         self.ref = QtWidgets.QLineEdit()
         self.ref.setObjectName("FW_GravityReference")
@@ -1886,7 +1886,7 @@ class GravityPanel:
             r.clicked.connect(lambda *_a: self._clear_ref())
         self.reverse = QtWidgets.QCheckBox("Reverse Direction")
         from . import pmvalues
-        self.reverse.setIcon(pmvalues.reverse_icon())
+        self.reverse.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.reverse.setObjectName("FW_GravityReverse")
         lay.addWidget(self.reverse)
         form = QtWidgets.QFormLayout()
@@ -1899,7 +1899,7 @@ class GravityPanel:
         lay.addLayout(form)
         self.form = [box]
         g = gravity(sim)
-        if g is None:
+        if g is None:       # SolidWorks' default: -Y, 9806.65
             self.axes["Y"].setChecked(True)
             self.value.setValue(9806.65)
         else:
@@ -2033,13 +2033,13 @@ class _Chart(QtWidgets.QWidget):
         p.end()
 
 
-PLOTS = []
+PLOTS = []      # the plot windows open (SolidWorks numbers them Plot1, Plot2...)
 
 
 class ResultsPanel:
-    ""
-
-
+    """SolidWorks' Results PropertyManager (Motion Analysis): Results (category, sub-category, the
+    component picked in the graphics area or the list) and Plot Results (against Time). OK opens
+    the plot in a window of its own."""
 
     def __init__(self, pane):
         from . import asmpm
@@ -2162,15 +2162,15 @@ def _series(pane, name, text):
 
 
 class ResultsDialog(QtWidgets.QDialog):
-    ""
-
+    """The plot window SolidWorks opens from the Results PM: a component's displacement, velocity
+    or acceleration against time."""
 
     def __init__(self, pane, name, text, number=1):
         super().__init__(Gui.getMainWindow())
         self.pane, self.name, self.number = pane, name, number
         self.setObjectName("FW_ResultsDialog")
         lay = QtWidgets.QVBoxLayout(self)
-        self.sub = QtWidgets.QComboBox()
+        self.sub = QtWidgets.QComboBox()        # the plotted quantity, changed in place (SolidWorks: Edit Feature)
         self.sub.setObjectName("FW_ResultsSub")
         results = pane.own[1] if pane.own else {}
         turn = results.get(name, {}).get("kind", "turn") == "turn"

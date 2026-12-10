@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks does not rebuild the features under the rollback bar.
 
+Roll back above an early feature and change its sketch: SolidWorks rebuilds down to the bar and
+leaves the features under it as they are until the bar moves down. FreeCAD rebuilds the whole body
+on the next recompute, features past the Tip included, and a fillet under the bar can fail for a
+moment ("Invalid edge link", "missing element reference", a red mark in the tree) until the
+rebuild repair (rebuildretry, refrepair) finds its edges again.
 
-
-
-
-
-
-
-
-
-
-
+While a body is rolled back, the features past its Tip are frozen just for the recompute (FreeCAD's
+own freeze, so the recompute skips them), then thawed and marked touched: they rebuild when the bar
+moves down (Roll to End / Roll to Previous rebuild the body), as in SolidWorks. Features the user
+froze with the Freeze bar are never touched here.
+"""
 
 _FW_SEEN = set()
 

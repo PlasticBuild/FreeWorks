@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A solid made outside Part Design (a Part Box, an imported STEP) counts as the part's body.
 
-
-
-
-
+SolidWorks has one kind of solid body: every feature works on an imported or primitive
+solid as on an extruded one. FreeCAD's Part Design features need a PartDesign Body, so a
+part with no Body and one loose solid gets one on the first feature, with the solid as its
+base feature (FreeCAD's own Body-from-solid; Undo takes it back)."""
 
 _FW_SEEN = set()
 

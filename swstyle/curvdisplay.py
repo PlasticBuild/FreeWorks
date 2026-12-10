@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""SolidWorks' Curvature Display group (Swept, Lofted and Boundary Surface, Freeform): Mesh preview
+with its density, Zebra stripes, and Curvature combs with direction, scale and density. Drawn in the
+3D view on the feature's own faces while its PropertyManager is open; nothing is saved.
+"""
 
 _FW_SEEN = set()
 
@@ -151,7 +151,7 @@ class CurvatureDisplay(QtWidgets.QGroupBox):
         row.addWidget(self.dir1)
         row.addWidget(self.dir2)
         lay.addLayout(row)
-
+        # Scale and Density one under the other (SolidWorks' slider rows), so the pane stays 300 px
         row = QtWidgets.QGridLayout()
         row.setVerticalSpacing(2)
         self.scale_label = QtWidgets.QLabel("Scale:")

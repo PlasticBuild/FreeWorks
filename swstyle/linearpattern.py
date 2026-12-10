@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Linear Sketch Pattern PropertyManager.
 
+Direction 1 and Direction 2 each have Reverse direction, Spacing, Number of instances (the original
+counts as one) and Angle; "Dimension X spacing" / "Dimension Y spacing" put a length on the first
+spacing, "Fix X-axis direction" holds Direction 1 at its angle and "Dimension angle between axes"
+holds Direction 2 to it. Instances to Skip: activate the box and click the instances in the view
+(each click toggles one; the original cannot be skipped). The copies follow every change; the
+check keeps them (one Undo), the cross takes them back.
 
-
-
-
-
-
-
-
-
-
-
-
-
+As in SolidWorks the pattern is tied together (tester SK9-07: the ribbon opened stock Translate):
+construction lines run from instance to instance, all Equal and Parallel along a direction, so an
+edit of the one spacing dimension moves every instance; each copy is Equal (and a line Parallel)
+to its original, and the relations among the picked entities are copied too. A skipped site keeps
+a construction point so the rows stay tied.
+"""
 
 _FW_SEEN = set()
 
@@ -32,7 +32,7 @@ import math
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from . import unitbox
+from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 from .sketchpattern import _COPYABLE, _search, anchor, drop_redundant
@@ -231,7 +231,7 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
         self.skip_active = False
         self._filling = True
         g = self.group("Direction 1")
-        self.dir_active = None
+        self.dir_active = None      # 1 / 2 while that direction's box takes a line (SolidWorks' box)
         self.dir1 = self._dir_box(g, "X-axis", "Direction 1: click here, then a line or edge to run along")
         self.rev1 = QtWidgets.QCheckBox("Reverse direction", g.body)
         self.s1 = self._number(g, p.GetFloat("Spacing1", 10.0), " mm", 0.0, 1e6, "Spacing")
@@ -242,7 +242,7 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
         self.count1.setChecked(p.GetBool("DisplayCount1", True))
         self.a1 = self._number(g, p.GetFloat("Angle1", 0.0), "°", -360.0, 360.0, "Angle")
         self.fix_x = QtWidgets.QCheckBox("Fix X-axis direction", g.body)
-        self.fix_x.setChecked(p.GetBool("FixX", True))
+        self.fix_x.setChecked(p.GetBool("FixX", True))     # fix306: SolidWorks holds Direction 1 (coordinator call, SK-PAT)
         self._rows(g, self.rev1, ("Spacing:", self.s1), self.dim_x, ("Instances:", self.n1), self.count1,
                    ("Angle:", self.a1), self.fix_x)
         g = self.group("Direction 2")
@@ -263,7 +263,7 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
         self.callout.setObjectName("SWToolInfo")
         g.content.addWidget(self.callout)
         self.view_callouts = []
-        try:
+        try:                # SolidWorks' callouts in the view, one per direction: Spacing / Instances, click to type
             from . import filletpm
             view = filletpm._view_widget()
             if view is not None:
@@ -346,8 +346,8 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
             box.style().polish(box)
 
     def _direction_picked(self, item):
-        ""
-
+        """A line, an axis or a part edge sets the active direction's angle (SolidWorks: the
+        pattern runs along it; Reverse direction flips it)."""
         import math
         g = item.geo
         if g == -1:
@@ -446,8 +446,8 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
         return False
 
     def _skip_box(self, on):
-        ""
-
+        """SolidWorks' active selection box: while Instances to Skip is active, a click on an
+        instance in the view skips it (or brings it back)."""
         self.skip_active = bool(on)
         for box, active in ((self.skip_list, self.skip_active), (self.list, not self.skip_active)):
             box.setProperty("swActive", active)
@@ -557,7 +557,7 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
         self._show_view_callouts()
 
     def _show_view_callouts(self):
-        ""
+        """Each direction's callout sits at its last instance (SolidWorks' Spacing / Instances boxes)."""
         base = None
         if self.entities:
             try:

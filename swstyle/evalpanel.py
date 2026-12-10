@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Evaluate PropertyManagers in the task pane (PM thread, pkg105).
 
+Interference Detection, Draft Analysis, Undercut Analysis, Deviation Analysis, Thickness Analysis,
+Parting Line Analysis, Zebra Stripes and Symmetry Check used to open as separate windows
+(evaluate.ReportWindow dialogs with SolidWorks' controls, evalpm.py). SolidWorks runs them as
+PropertyManagers: this module hosts each tool's controls in a task panel laid out in SolidWorks'
+groups, with selection boxes for the picks (direction of pull, edges, plane, bodies). The windows
+still do the computing: each panel owns a hidden window and moves its controls into the groups.
 
-
-
-
-
-
-
-
-
+OK keeps the analysis shown (SolidWorks keeps the colours until the tool is run again); the
+command run again while an analysis is shown clears it. Cancel restores the part."""
 
 _FW_SEEN = set()
 
@@ -78,7 +78,7 @@ def _hide_all(layout):
 
 
 class _Box(QtWidgets.QListWidget):
-    ""
+    """A SolidWorks selection box: clicking it makes it the box the next pick goes to."""
 
     def __init__(self, panel, key, name, tip, height=26):
         super().__init__()
@@ -105,12 +105,12 @@ class _Observer:
 
     def addSelection(self, doc, obj, sub, pnt):
         if getattr(self.panel.win, "row_picking", False):
-            return
+            return          # the results table selecting its row's items (SolidWorks: shown, not added to a box)
         QtCore.QTimer.singleShot(0, self.panel.picked)
 
 
 class EvalPanel:
-    ""
+    """A task panel with SolidWorks' groups for one Evaluate tool, over the tool's window."""
     NAME = ""                   # command name
     TITLE = ""
     ICON = ""
@@ -147,7 +147,7 @@ class EvalPanel:
         return b
 
     def results(self, *extra):
-        ""
+        """SolidWorks' results group: the window's table, its summary, Copy (and Save Report)."""
         win = self.win
         items = []
         if win.table is not None:
@@ -168,7 +168,7 @@ class EvalPanel:
 
     # ---------------------------------------------------------------- picks
     def seed_from_selection(self):
-        ""
+        """A pick made before the command (SolidWorks: pre-selection fills the first box)."""
         for sel in Gui.Selection.getSelectionEx():
             subs = [s for s in sel.SubElementNames if s] or [""]
             for sub in subs:
@@ -275,7 +275,7 @@ class EvalPanel:
         self.win.refresh()
 
     def keep(self):
-        ""
+        """OK: the analysis stays shown (as SolidWorks), until the command runs again."""
         _kept[self.NAME] = self.win
 
     # ---------------------------------------------------------------- dialog
@@ -375,7 +375,7 @@ class DraftPanel(_PullPanel):
         self.triad.setToolTip("Shows the direction of pull as an arrow on the part")
         self.triad.toggled.connect(self._triad)
         self.arrow = evaluate.Overlay()
-
+        # SolidWorks' Draft Analysis updates as the direction, angle and colour settings change: no Calculate
         # button and no results list, the face counts sit beside the colours (Color Settings)
         win.recalc.hide()
         win.reverse.toggled.connect(lambda _on: self._triad(self.triad.isChecked()))
@@ -396,7 +396,17 @@ class DraftPanel(_PullPanel):
 
     def _triad(self, on):
         self.arrow.clear()
+        handle, self._handle = getattr(self, "_handle", None), None
+        if handle is not None:
+            handle.remove()
         if not on:
+            return
+        try:
+            from . import drafttriad        # drafttriad-050: a rotate handle that turns the direction of pull
+            self._handle = drafttriad.show(self)
+        except ImportError:
+            self._handle = None
+        if self._handle is not None:
             return
         try:
             import Part
@@ -420,11 +430,11 @@ class DraftPanel(_PullPanel):
             App.Console.PrintLog("Draft Analysis triad: %s\n" % error)
 
     def reject(self):
-        self.arrow.clear()
+        self._triad(False)
         return super().reject()
 
     def accept(self):
-        self.arrow.clear()
+        self._triad(False)
         return super().accept()
 
 
@@ -544,7 +554,7 @@ class ThicknessPanel(EvalPanel):
         win.discrete.setObjectName(PREFIX + "ThicknessDiscrete")
         win.ncolours.setObjectName(PREFIX + "ThicknessColors")
         colours = _group("Color Settings", win.full, [win.continuous, win.discrete], win.ncolours)
-
+        # SolidWorks shows Thick region limit only with Show thick regions (it does nothing for thin regions)
         self.limit_label = [l for l in params.findChildren(QtWidgets.QLabel) if l.text() == "Thick region limit:"][0]
         win.thick.toggled.connect(self._limit_shown)
         self._limit_shown(win.thick.isChecked())
@@ -565,8 +575,8 @@ class ThicknessPanel(EvalPanel):
 
 # ---------------------------------------------------------------------------- Geometry Analysis
 class GeometryPanel(EvalPanel):
-    ""
-
+    """SolidWorks' Geometry Analysis PropertyManager: Analysis Parameters (the checks and their limits,
+    Calculate) and Analysis Results (the problems found, Save Report, Reset)."""
     NAME = "SWStyle_GeometryAnalysis"
     TITLE = "Geometry Analysis"
     ICON = "TOOLS_GEOM_ANALYSIS"
@@ -613,7 +623,7 @@ class DeviationPanel(EvalPanel):
         _hide_all(win.layout_)
         win.samples.setObjectName(PREFIX + "DeviationSamples")
         win.recalc.setObjectName(PREFIX + "DeviationCheck")
-
+        # SolidWorks: Analysis Parameters (the edges, Number of sample points, Check), then Analysis Results
         self.boxes_group = _group("Analysis Parameters", "Edges for analysis:", self.box("edges"),
                                   ["Number of sample points:", win.samples], [win.recalc, None])
         self.maximum = QtWidgets.QLabel("Maximum deviation: -")
@@ -626,7 +636,7 @@ class DeviationPanel(EvalPanel):
     HINT = "Select edges between faces, then click Check."
 
     def _hint(self):
-        ""
+        """The window's hint names its Recalculate button; on the page the button is Check (SolidWorks)."""
         try:
             if not self.win.picks:
                 self.win.summary.setText(self.HINT)
@@ -838,7 +848,7 @@ class InterferencePanel(EvalPanel):
             if not ignored and not common.isNull() and common.Volume > 1e-9:
                 win.overlay.add(common)
             doc = a[1].Document.Name
-
+            # in the part's units, as the column header says (SolidWorks)
             volume = evaluate._f(evaluate.in_doc(common.Volume, 3), 4 if evaluate.doc_unit()[1] > 1 else 2) \
                 if not common.isNull() else "0.00"
             name = "Interference%d: %s, %s" % (k + 1, a[0], b[0])
@@ -951,7 +961,7 @@ class ZebraPanel(EvalPanel):
 
     def accept(self):
         self.win.apply()
-        self.keep()
+        self.keep()         # the stripes stay on; the command run again turns them off (SolidWorks' toggle)
         self._close()
         return True
 
@@ -1059,6 +1069,13 @@ def open_panel(name):
             App.addDocumentObserver(evaluate2._ZebraRedraw())
             evaluate2._ZebraRedraw.added = True
     win = factory()
+    try:
+        # deadfix050f: a dead layout item's wrapper at the address of one of the new window's widgets is
+        # handed back by itemAt().widget() ("addWidget(QWidgetItem)" built no Zebra Stripes page)
+        from . import pmfields
+        pmfields.purge_layout_items()
+    except Exception as _fw_err:
+        _fw_log("evalpanel.py:purge", _fw_err)
     panel = cls(win)
     _open[0] = panel
     Gui.Control.showDialog(panel)

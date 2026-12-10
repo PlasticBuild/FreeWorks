@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Two outside apps as CommandManager tabs, the way SolidWorks add-ins bring theirs: ScanRuler and Diotopo.
 
+ScanRuler (CNC Kitchen, AGPL-3.0, github.com/CNCKitchen/ScanRuler): scan inspection in a browser page. It is not
+shipped and not changed: the tab opens the author's own hosted copy (scanruler.com) in a FreeCAD tab, sends the
+selected part to it as a mesh, and brings its exports (STEP, STL, ...) back into FreeCAD. Its releases carry notes only,
+so "update" means: the tab checks the releases page and tells you when a new version is out (the hosted copy is
+already that version).
 
+Diotopo (github.com/Diotopo/diotopo, topology optimisation, no licence file in the repo): nothing of it is shipped.
+It is an optional download, not part of the release: Tools > Add-Ins > Download Diotopo fetches the author's
+repository to this computer, and its tab (browser version, run from a local page in a FreeCAD tab) appears when done. The updater keeps it current from the releases page (or the newest commit when the author
+makes no releases).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Both tabs, and the automatic check, can be switched off in Tools > Add-Ins (and from the Tabs right-click menu).
+Network: only api.github.com, codeload.github.com, the release download hosts and scanruler.com; nothing of the
+user's data leaves the computer except what they load into ScanRuler themselves.
+"""
 
 _FW_SEEN = set()
 
@@ -461,7 +461,7 @@ def _style():
 
 
 class AppPanel(QtWidgets.QWidget):
-    ""
+    """The app in a FreeCAD tab: a slim SolidWorks-style bar (back, forward, reload, update note) over the page."""
 
     def __init__(self, app):
         super().__init__()
@@ -664,8 +664,8 @@ def _dxf_restore(saved):
 
 
 def to_sketch(path):
-    ""
-
+    """extapps100: a 2D sheet ScanRuler exported (DXF or SVG, true scale in millimetres) becomes a Sketch in the active document, one undo
+    step (SolidWorks' Insert DXF as a sketch). The sheet is read in a scratch document, so no layers or loose draft objects reach yours."""
     import importlib
     ext = os.path.splitext(path)[1].lower()
     label = _safe_name(os.path.splitext(os.path.basename(path))[0])
@@ -781,7 +781,7 @@ def _latest_download(since):
 
 
 def _show_url(app, url):
-    ""
+    """The page in a FreeWorks tab through Edge's app window when this machine has one, else the system browser."""
     from . import edgehost
     reason = edgehost.why_not()
     if reason:
@@ -847,8 +847,8 @@ def _recent_results(limit=6):
 
 
 class HubPanel(QtWidgets.QTextBrowser):
-    ""
-
+    """Local HTML in a FreeWorks tab: the app's home, its version, what to press, and what it saved for FreeCAD.
+    Qt's own HTML view cannot run these apps (no scripts), so the page itself opens in the system browser from here."""
 
     def __init__(self, app, url):
         super().__init__()
@@ -925,7 +925,7 @@ class HubPanel(QtWidgets.QTextBrowser):
                          (' &nbsp;<a href="fw:sketch?%s">as a sketch</a>' % _quote(p)) if os.path.splitext(p)[1].lower() in (".dxf", ".svg") else "")
                          for p in _recent_results()) or "<li>Nothing saved lately. Save or export in the page and it shows here.</li>"
         self.setHtml("""<style>
-body{background:%s;color:%s;font-family:Segoe UI,sans-serif}
+body{background:%s;color:%s;font-family:Segoe UI, .AppleSystemUIFont, Arial, sans-serif}
 h2{margin:0 0 4px 0} .pm{border:1px solid %s;padding:8px;margin:8px 0}
 .t{background:%s;color:#fff;padding:3px 8px;font-weight:bold} a.b{text-decoration:none;color:%s}
 </style><body><h2>%s</h2><p>%s</p>

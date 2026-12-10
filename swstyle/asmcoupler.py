@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Linear/Linear Coupler, in Python: one component's travel along a direction (a
+straight edge, a round face's axis or a flat face's normal) moves another along its own, at the
+Ratio (first : second), the other way with Reverse. Each travel is measured against its
+Reference component (the assembly when none is picked).
 
-
-
-
-
-
+FreeCAD has no such joint: after each solve and while a component is dragged, the one that
+moved drives the other along its direction."""
 import FreeCAD as App
 
 from . import asmcore as ac

@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' SketchXpert for an over-defined sketch.
 
+Message says what is wrong. Diagnose looks for ways out: each solution is one
+relation or dimension (or, when no single one does, a pair) whose deletion
+leaves the sketch solvable and not over-defined. The arrows step through the
+solutions, the items of the one shown are picked in the sketch (so they show,
+and the clashing ones stay red), and Accept deletes them. Manual Repair lists
+every relation and dimension in the clash, to delete by hand. The check closes
+and keeps what was done, the cross takes it back.
 
+"Always open this dialog when sketch error occurs" opens it by itself when an
+edit over-defines the sketch, as in SolidWorks.
 
-
-
-
-
-
-
-
-
-
-
-
-
+Solutions are tried by switching a constraint off (FreeCAD's inactive
+constraint), solving, and switching it back on, so nothing is renumbered.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -66,10 +66,10 @@ LOCAL_MOST = 24
 
 
 def problems(sketch, most=400, memo=None):
-    ""
-
-
-
+    """Every relation and dimension in the clash, as SolidWorks lists them: the ones FreeCAD names,
+    and each other one whose removal alone would fix the sketch. In a larger sketch only the ones
+    on the same geometry as those named are tried: each try solves the whole sketch (in a
+    500-line sketch every constraint tried took minutes; fix232)."""
     named = flagged(sketch)
     if not named:
         return []
@@ -98,12 +98,12 @@ def problems(sketch, most=400, memo=None):
         pool = _near(sketch, named)[:LOCAL_MOST]
     for i in pool:
         if deadline is not None and time.monotonic() > deadline:
-            break
+            break       # a large sketch: what was found in the time SolidWorks takes
         if i not in found and cons[i].IsActive and _without(sketch, (i,), memo):
             found.add(i)
     if found == set(named):
         # three or more fixing one freedom (Horizontal, a 0 vertical distance, a 0 angle): no
-
+        # single deletion fixes it and FreeCAD names only one. SolidWorks lists them all: the
         # constraints on the same geometry that, in pairs, clear it (fix159)
         local = [i for i in _near(sketch, named) if i not in found and cons[i].IsActive][:PAIR_POOL]
         pool = sorted(set(local) | set(named))
@@ -239,7 +239,7 @@ def diagnose(sketch, most=12):
 
 
 def names(sketch):
-    ""
+    """{index: SolidWorks-style name} for every constraint."""
     out = {}
     try:
         for indices, name in relationspm.existing_relations(sketch, [], everything=True, merged=True):

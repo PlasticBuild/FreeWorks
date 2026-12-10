@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Reference Geometry while a feature's PropertyManager is open, as in SolidWorks.
 
+SolidWorks lets Plane, Axis, Point and Coordinate System run while a feature's page is open (a plane
+for Up To Surface, an axis for a pattern): their page shows over the feature's, OK or Cancel goes
+back to the feature's page with everything typed and picked there still in it, and the new plane is
+listed before the feature.
 
+FreeCAD has one task dialog. So the feature's page stays open underneath, untouched, and the
+reference page is shown over it (its own green check and red cross). The reference page's own
+transaction calls are left out: a step opened inside the feature's would commit the half-made
+feature (its Cancel would then keep it). The new plane goes into the feature's step instead, and
+if the feature is cancelled the plane is made again on its own (one Undo step), as SolidWorks
+keeps it. A Cancel of the reference page removes what it made.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Only feature pages that take no picks of their own while nothing is pressed are nested (Extrude,
+Cut, Revolve, patterns, Mirror): a page with a pick mode on, or another kind of page, still closes
+first as before (pmlive-1120), so no feature's input can change under the reference page.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -121,6 +121,16 @@ def _task_view():
     return None
 
 
+def _shown_page(view):
+    """taskpagesscope050: on FreeCAD 26.3 the task view is a stack of pages, one per document; search only
+    the page on show (propertymanager._scope, taskpages263050-r2). The view itself on 1.1.4, or before that lands."""
+    try:
+        from .propertymanager import _scope
+        return _scope(view)
+    except Exception:
+        return view
+
+
 def _feature():
     try:
         edit = Gui.ActiveDocument.getInEdit() if Gui.ActiveDocument is not None else None
@@ -143,7 +153,7 @@ def _pick_mode_on(view):
 
 # the add-on's own feature pages that take picks straight from the graphics area (Fillet, Chamfer, Shell): while
 # the reference page is over one, its selection observer is held, so a face picked for the plane is not added
-
+# to the fillet's items (SolidWorks: the picks go to the page on top)
 PAGES = ("DressUpPanel",)
 _observers = []     # (observer, extra args) of the selection observers the add-on registers, in order
 # Sweep and Loft (FreeCAD's pages with the add-on's pick boxes): their pick modes are let go while the reference
@@ -205,7 +215,7 @@ def can_nest(native):
     if feat is None or feat.TypeId not in SAFE:
         return False
     view = _task_view()
-    return view is not None and not _pick_mode_on(view)
+    return view is not None and not _pick_mode_on(_shown_page(view))
 
 
 def nest(native):
@@ -237,7 +247,7 @@ def _panel(native, doc, body):
 
 
 def _frame(widget):
-    ""
+    """A form part in a SolidWorks group: its window title as the group's title (Message has none)."""
     title = widget.windowTitle()
     box = QtWidgets.QGroupBox(title if title and title != "Message" else "")
     box.setObjectName("SWNestGroup")
@@ -520,7 +530,7 @@ def _remove(o):
 
 
 def _before_feature(made, feature):
-    ""
+    """SolidWorks lists the new plane above the feature it was made for."""
     if feature is None:
         return
     body = next((p for p in feature.InList if p.isDerivedFrom("PartDesign::Body")), None)
@@ -552,8 +562,8 @@ def _recipe(o):
 
 
 def _watch(doc, feature, made):
-    ""
-
+    """The feature's page closes: when it was cancelled the new objects went with its step; they are
+    made again on their own (SolidWorks keeps a plane made during a cancelled feature)."""
     if not made:
         return
     recipes = [_recipe(o) for o in made]

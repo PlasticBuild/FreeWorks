@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Assembly Feature > Linear Pattern, Circular Pattern, Mirror, Table Driven
+Pattern and Sketch Driven Pattern: copies of assembly cuts and holes, made in the assembly only
+(the part files stay as they are), cutting every component the copies reach.
 
-
-
-
-
-
+A pattern is an assembly feature (asmfeature.Feature) whose cut is the copies of its Features to
+Pattern: LPattern1, CirPattern1, Mirror1, TPattern1, SketchPattern1 in the tree, after the features
+they copy. The seed stays as it is; editing the seed moves its copies."""
 
 _FW_SEEN = set()
 
@@ -137,7 +137,7 @@ def copies(feat, asm, solid, reference=None):
 
 
 def reference_point(feat, asm):
-    ""
+    """Sketch / Table Driven: the seed's centroid (SolidWorks' default reference point)."""
     pts = []
     for f in feat.Sources:
         s = seed_solid(f, asm)
@@ -248,8 +248,8 @@ def _pick_text(root, sub):
 
 # ---------------------------------------------------------------- PropertyManager
 class PatternPanel(af._FeaturePanel):
-    ""
-
+    """One PM per pattern kind, as SolidWorks: the kind's direction / axis / plane / table /
+    sketch box, then Features to Pattern."""
 
     def __init__(self, asm, kind, feat=None, seeds=()):
         from . import asmpm
@@ -279,9 +279,9 @@ class PatternPanel(af._FeaturePanel):
             lay.addWidget(self.dir1_box)
             self.rev1 = QtWidgets.QCheckBox("Reverse Direction")
             from . import pmvalues
-            self.rev1.setIcon(pmvalues.reverse_icon())
+            self.rev1.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
             from . import pmvalues
-            self.rev1.setIcon(pmvalues.reverse_icon())
+            self.rev1.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
             self.rev1.setObjectName("FW_AsmPatRev1")
             lay.addWidget(self.rev1)
             form = QtWidgets.QFormLayout()
@@ -299,7 +299,7 @@ class PatternPanel(af._FeaturePanel):
             lay2.addWidget(self.dir2_box)
             self.rev2 = QtWidgets.QCheckBox("Reverse Direction")
             from . import pmvalues
-            self.rev2.setIcon(pmvalues.reverse_icon())
+            self.rev2.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
             self.rev2.setObjectName("FW_AsmPatRev2")
             lay2.addWidget(self.rev2)
             form2 = QtWidgets.QFormLayout()
@@ -320,9 +320,9 @@ class PatternPanel(af._FeaturePanel):
             lay.addWidget(self.axis_box)
             self.rev1 = QtWidgets.QCheckBox("Reverse Direction")
             from . import pmvalues
-            self.rev1.setIcon(pmvalues.reverse_icon())
+            self.rev1.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
             from . import pmvalues
-            self.rev1.setIcon(pmvalues.reverse_icon())
+            self.rev1.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
             self.rev1.setObjectName("FW_AsmPatRev1")
             lay.addWidget(self.rev1)
             form = QtWidgets.QFormLayout()
@@ -520,7 +520,7 @@ class PatternPanel(af._FeaturePanel):
 
 
 class _Focus(QtCore.QObject):
-    ""
+    """A click in a pick box makes it the one the next pick goes to (SolidWorks' pink box)."""
 
     def __init__(self, panel):
         super().__init__()
@@ -574,7 +574,7 @@ class _PatternCommand:
 
     def IsActive(self):
         asm = ac.assembly_of(App.ActiveDocument) if App.ActiveDocument is not None else None
-
+        # SolidWorks keeps these live with no assembly feature yet: the PM opens and asks for one
         return asm is not None
 
 

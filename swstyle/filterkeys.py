@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Keys SolidWorks lists in Customize > Keyboard that work through FreeWorks' key filters, not through a
+Qt shortcut (filterkeys-1126): Enter (Repeat Last Command, OK in a PropertyManager), Tab / Shift+Tab /
+Ctrl+Shift+Tab over the graphics area (hide or show what the pointer is over, show everything hidden), D
+(breadcrumbs and confirmation corner to the pointer) and A (the sketch line tool's line/arc switch).
 
-
-
-
-
-
-
-
+Each is a real command with a key that Customize > Keyboard shows and can change. The key is never put on a
+QAction (Tab and Enter would stop moving between boxes and pressing buttons everywhere); the filters ask
+logical() instead, which turns the key the user gave a command into the key the filter knows, and the
+command's old default key into nothing once it has been given away."""
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -23,7 +23,7 @@ def _fw_log(site, err):
         pass
 
 
-
+# (command, SolidWorks' Keyboard category, label as SolidWorks lists it, default key)
 COMMANDS = (
     ("SWStyle_RepeatLastCommand", "Edit", "Repeat Last Command", "Return"),
     ("SWStyle_HideHovered", "Others", "Hide the Hovered-over Component/Bodies", "Tab"),
@@ -41,7 +41,7 @@ def _store():
 
 
 def key(name):
-    ""
+    """The command's key now: what Customize > Keyboard gave it ("" = none), else SolidWorks' default."""
     try:
         g = _store()
         if ("Key." + name) in g.GetStrings():
@@ -96,7 +96,7 @@ def logical(key_code, mods):
 
 
 def shown(name):
-    ""
+    """The key as Customize > Keyboard and the menus write it (SolidWorks: Enter)."""
     text = QtGui.QKeySequence(key(name)).toString(QtGui.QKeySequence.NativeText)
     return "Enter" if text == "Return" else text
 

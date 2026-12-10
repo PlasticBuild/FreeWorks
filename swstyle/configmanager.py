@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' ConfigurationManager: the left pane's third tab, on FreeCAD's configuration tables.
 
+A FreeCAD configuration table is what SolidWorks calls a design table: a spreadsheet whose column A
+holds the configuration names (rows 2 and down), whose row 1 holds the parameters the model uses
+(their aliases), and whose enumeration property (Configuration) picks the row that row 1 shows:
 
+    sheet.setExpression(".Configuration.Enum", "cells[<<A2:A4>>]")
+    sheet.setExpression(".cells.Bind.B1.C1", "tuple(.cells; <<B>> + str(hiddenref(Configuration) + 2); ...)")
 
+The tab lists them as SolidWorks does:
 
+    Part1 Configuration(s)  (Default)
+        Tables
+            Design Table
+        Default [ Part1 ]      (the active one, bold)
+        Long
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Double-click shows a configuration; right-click: Show Configuration, Add Configuration...,
+Edit Table..., Delete (not the active one). With no table, the part row's menu has Insert Design Table.
+"""
 
 _FW_SEEN = set()
 
@@ -166,9 +166,9 @@ def _settle(sheet):
 
 
 def insert_table(doc, name="Default", design=False):
-    ""
-
-
+    """A configuration table with one configuration. design: SolidWorks' Insert Design Table, shown under
+    Tables; else the table only holds the configurations (Add Configuration, Configure Feature...) and,
+    as SolidWorks has no design table then, no Tables row shows until a design table is inserted."""
     doc.openTransaction("Insert Design Table")
     try:
         sheet = doc.addObject("Spreadsheet::Sheet", "DesignTable")
@@ -198,7 +198,7 @@ def insert_table(doc, name="Default", design=False):
 
 
 def show(t, name):
-    ""
+    """SolidWorks' Show Configuration."""
     try:
         from . import dtoptions
         dtoptions.reload_link(t.sheet)          # Link to file: the file changed since it was read
@@ -221,18 +221,23 @@ def show(t, name):
         doc.commitTransaction()
     show_colour(doc, name)
     refresh_all()
+    try:
+        from . import dimxpertcfg            # dimxpertcfg-050: the configuration's own DimXpert scheme
+        dimxpertcfg.after_show(doc)
+    except Exception as _fw_err:
+        _fw_log("configmanager.py:show-dimxpert", _fw_err)
     return True
 
 
 def _suppress_first(t, name):
-    ""
+    """Suppress and unsuppress what the configuration says first, then change its values.
 
-
-
-
-
-
-
+    FreeCAD loses a face name when one rebuild both suppresses or unsuppresses a feature and
+    changes a dimension: a plane on that face fails ("subshape not found"). In SolidWorks the
+    configuration simply shows. So the features to suppress are suppressed first, in a rebuild of
+    their own, then the values change, and the features to unsuppress come back last (their
+    table expression is held meanwhile, and show() puts it back). Returns (feature, expression)
+    for each one held."""
     from . import configs
     sheet = t.sheet.Name
     held, first = [], False
@@ -262,8 +267,8 @@ OUTSIDE = "FreeWorks:CfgOutsideDesignTable"
 
 
 def outside_table(doc):
-    ""
-
+    """Configurations added while the design table's Options > New configurations was off: the part
+    has them, the design table does not list them (SolidWorks)."""
     text = dict(doc.Meta or {}).get(OUTSIDE, "")
     return [n for n in text.split("\n") if n]
 
@@ -279,9 +284,9 @@ def set_outside_table(doc, name, on):
 
 
 def add(t, name, from_table=False):
-    ""
-
-
+    """SolidWorks' Add Configuration: a new row with the values shown now, made the active one. With
+    the design table's Options > New configurations off the configuration is still made; only the
+    design table leaves it out (from_table: a row of the design table itself)."""
     name = (name or "").strip()
     if not name or name in t.names():
         return False
@@ -324,8 +329,8 @@ def display_mark(doc, name):
 
 
 def set_display_mark(doc, name, on):
-    ""
-
+    """SolidWorks' Display Data Mark: the configuration keeps its display data in the file (here the
+    preview picture and box/volume, saved by save_display_data)."""
     meta = dict(doc.Meta)
     if on:
         meta[DISPLAY_MARK + name] = "1"
@@ -337,8 +342,8 @@ def set_display_mark(doc, name, on):
 
 
 def _purge(doc, active):
-    ""
-
+    """System Options > Performance > Purge cached configuration data: on save, the display data
+    kept for the configurations not shown is dropped (smaller file, as in SolidWorks)."""
     try:
         from . import optionspages
         if not optionspages.stored("Performance", "Purge cached configuration data", False):
@@ -410,8 +415,8 @@ def can_delete(t, name):
 
 
 class ConfigConfirmDelete(QtWidgets.QDialog):
-    ""
-
+    """Asked before any configuration goes (SolidWorks asks Yes/No, from memory), laid out like our
+    Confirm Delete box: the item, then the derived configurations that go with it."""
 
     def __init__(self, name, kids, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -456,7 +461,7 @@ def confirm_delete(name, kids):
 
 
 def delete(t, name, ask=True):
-    ""
+    """SolidWorks' Delete: asks Yes/No first; a parent goes with its derived configurations."""
     if not can_delete(t, name):
         return False
     doc = t.sheet.Document
@@ -521,8 +526,8 @@ def _delete_one(t, name):
 
 
 def edit_table(t, new_window=False):
-    ""
-
+    """Edit Table: the table opens in its own window in SolidWorks' layout (dtedit); FreeCAD's sheet
+    stays a double-click on it in the tree."""
     try:
         from . import dtedit
         return dtedit.open_editor(t.sheet.Document, new_window) is not None
@@ -546,10 +551,10 @@ def part_name(doc):
 
 # --------------------------------------------------------------------------- Add Configuration PM
 class AddPanel:
-    ""
-
-
-
+    """SolidWorks' Add Configuration PropertyManager: Configuration Properties (name,
+    Description, Use in bill of materials), Bill of Materials Options (part number: Document Name,
+    Configuration Name, User Specified Name) and Advanced Options (Suppress new features and
+    mates). Configuration Properties (editing one) is the same page."""
 
     title = "Add Configuration"
 
@@ -614,7 +619,7 @@ class AddPanel:
         self.bom.setObjectName("SWConfigBomMode")
         for m in configs.BOM_MODES:
             if derived or m != configs.PARENT_MODE:
-
+                # SolidWorks' wording "User Specified Name"; the stored mode stays "User Specified"
                 self.bom.addItem("User Specified Name" if m == "User Specified" else m, m)
         self.bom.setCurrentIndex(max(0, self.bom.findData(p["bom"])))
         gb.addWidget(self.bom)
@@ -627,7 +632,7 @@ class AddPanel:
         lay.addWidget(bom)
         adv = QtWidgets.QGroupBox("Advanced Options")
         ga = QtWidgets.QVBoxLayout(adv)
-
+        # a part's page says "Suppress features" (SolidWorks 2024); asmnewcfg gives the assembly wording
         self.suppress_new = QtWidgets.QCheckBox("Suppress features")
         self.suppress_new.setObjectName("SWConfigSuppressNew")
         self.suppress_new.setToolTip("Features added while another configuration is shown are suppressed in this one")
@@ -648,7 +653,7 @@ class AddPanel:
         row.addWidget(self.colour)
         row.addStretch(1)
         ga.addLayout(row)
-
+        # SolidWorks' Advanced Options > Add Rebuild/Save Mark (new: the Document Properties default)
         self.rebuild_mark = QtWidgets.QCheckBox("Add Rebuild/Save Mark")
         self.rebuild_mark.setObjectName("SWConfigRebuildMark")
         self.rebuild_mark.setToolTip("The configuration is rebuilt and its data saved when the part is saved")
@@ -664,7 +669,7 @@ class AddPanel:
         ga.addWidget(self.rebuild_mark)
         lay.addWidget(adv)
         if name:
-
+            # SolidWorks' Custom Properties... button: the configuration's own properties
             props = QtWidgets.QPushButton("Custom Properties...")
             props.setObjectName("SWConfigCustomProperties")
             props.clicked.connect(lambda: self._custom_properties())
@@ -731,7 +736,7 @@ class AddPanel:
             if self.parent:
                 ok = add_derived(t, self.parent, name)
             elif getattr(self, "rename_default", False) and name and name != "Default":
-                configs.rename(t, "Default", name)
+                configs.rename(t, "Default", name)      # SolidWorks: renaming Default there renames it
                 t = table(self.doc)
                 ok = t is not None and name in t.names()
             else:
@@ -890,8 +895,8 @@ def children_of(doc, name):
 
 
 def add_derived(t, parent, name):
-    ""
-
+    """SolidWorks' Add Derived Configuration: a configuration under parent, starting with its values;
+    it shows under its parent and follows the parent's later changes where it was not changed itself."""
     doc = t.sheet.Document
     if parent not in t.names():
         return False
@@ -924,7 +929,7 @@ def ask_derived(doc, parent):
     t = table(doc)
     if t is None:
         return False
-
+    # SolidWorks opens the Add Configuration PropertyManager, the new one coming under parent
     panel = AddPanel(doc, parent=parent)
     QtCore.QTimer.singleShot(0, lambda: Gui.Control.showDialog(panel))
     return panel
@@ -953,10 +958,10 @@ def marked(doc):
 
 
 def rebuild_marked(doc):
-    ""
-
-
-
+    """SolidWorks' Rebuild/Save Mark: on save, every marked configuration is rebuilt too, not only
+    the active one. FreeCAD keeps one shape in the file (the active configuration's), so each marked
+    one is shown, rebuilt and checked, then the active one comes back; the part stays as saved.
+    Returns {configuration: (ok, [failed feature labels])}."""
     import time
     t = table(doc)
     names = [n for n in marked(doc) if t is not None and n != t.active()]
@@ -1004,6 +1009,77 @@ def published(doc):
     return out
 
 
+RULES = "FreeWorks:CfgPublisherRules"
+
+
+def rules(doc):
+    """The Configuration Publisher's rules: [{"if": alias, "is": value, "then": alias, "allow": [values]}]
+    (SOLIDWORKS's Rules: when a parameter has a value, another may only take some of its values)."""
+    import json
+    try:
+        out = json.loads(dict(doc.Meta or {}).get(RULES, "") or "[]")
+    except ValueError:
+        return []
+    return [r for r in out if isinstance(r, dict) and r.get("if") and r.get("then") and isinstance(r.get("allow"), list)]
+
+
+def set_rules(doc, items):
+    import json
+    meta = dict(doc.Meta)
+    if items:
+        meta[RULES] = json.dumps(list(items), sort_keys=True)
+    else:
+        meta.pop(RULES, None)
+    doc.Meta = meta
+
+
+def allowed(doc_rules, wanted):
+    """{alias: [values]} the rules allow now, for wanted {alias: value}; an alias no rule limits is left out."""
+    out = {}
+    for r in doc_rules:
+        if r["if"] in wanted and _same(wanted[r["if"]], r["is"]):
+            now = [v for v in r["allow"] if r["then"] not in out or any(_same(v, x) for x in out[r["then"]])]
+            out[r["then"]] = now
+    return out
+
+
+def apply_rules(doc_rules, inputs, reads):
+    """Greys out the List values the rules don't allow; a list on a greyed value moves to its first allowed one.
+    True when a value was moved."""
+    if not doc_rules:
+        return False
+    moved = False
+    for _round in range(len(doc_rules) + 1):         # a moved value can bring another rule in
+        wanted = {a: read() for a, read in reads.items()}
+        ok = allowed(doc_rules, wanted)
+        again = False
+        for alias, w in inputs.items():
+            raw = getattr(w, "_fw_raw", None)
+            if raw is None or not isinstance(w, QtWidgets.QComboBox):
+                continue
+            model = w.model()
+            limit = ok.get(alias)
+            first = None
+            for i in range(w.count()):
+                v = raw.get(w.itemText(i), w.itemText(i))
+                on = limit is None or any(_same(v, x) for x in limit)
+                it = model.item(i) if hasattr(model, "item") else None
+                if it is not None:
+                    it.setEnabled(on)
+                if on and first is None:
+                    first = i
+            cur = w.currentIndex()
+            it = model.item(cur) if hasattr(model, "item") and cur >= 0 else None
+            if it is not None and not it.isEnabled() and first is not None:
+                w.blockSignals(True)
+                w.setCurrentIndex(first)
+                w.blockSignals(False)
+                moved = again = True
+        if not again:
+            break
+    return moved
+
+
 def set_published(doc, items):
     meta = dict(doc.Meta)
     meta[PUBLISHED] = ";".join("%s:%s" % (a, c) for a, c in items)
@@ -1042,9 +1118,9 @@ def pick_configuration(t, wanted):
 
 
 def parameter_info(doc, sheet, alias):
-    ""
-
-
+    """(header, unit size, state) of a table column as the Configuration Publisher shows it: its SolidWorks
+    header (D1@Sketch1, $STATE@Fillet1), the part's length unit in mm for a length (else None), True for a
+    feature's state."""
     try:
         from . import cmflows
         h = cmflows.header_of(doc, sheet, alias) or alias
@@ -1066,7 +1142,7 @@ def _shown(text, k):
 
 
 def controls_for(state):
-    ""
+    """The controls a published parameter can take (SolidWorks: a feature's state is a check box)."""
     return ["Checkbox", "List"] if state else ["List", "Number"]
 
 
@@ -1114,6 +1190,7 @@ def publisher_control(doc, t, alias, kind, values, current, changed=None):
     except ValueError:
         items = sorted(raw, key=str)
     w.addItems(items)
+    w._fw_raw = raw         # shown text -> the table's value (apply_rules)
     if current is not None:
         w.setCurrentText(_shown(current, k))
     if changed:
@@ -1122,8 +1199,8 @@ def publisher_control(doc, t, alias, kind, values, current, changed=None):
 
 
 class PublisherDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Configuration Publisher: the parameters to publish (left), their controls and a
+    preview (right); Apply in the preview shows the configuration those values pick."""
 
     def __init__(self, doc, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -1153,6 +1230,27 @@ class PublisherDialog(QtWidgets.QDialog):
         self.result.setObjectName("SWPublisherResult")
         row.addWidget(self.result, 1)
         right.addLayout(row)
+        # Rules (SOLIDWORKS): none until one is added; with none the publisher works as before
+        rbox = QtWidgets.QGroupBox("Rules")
+        rbox.setObjectName("SWPublisherRules")
+        rlay = QtWidgets.QVBoxLayout(rbox)
+        self.rule_list = QtWidgets.QListWidget()
+        self.rule_list.setObjectName("SWPublisherRuleList")
+        self.rule_list.setFixedHeight(70)
+        rlay.addWidget(self.rule_list)
+        rrow = QtWidgets.QHBoxLayout()
+        self.add_rule_btn = QtWidgets.QPushButton("Add Rule...")
+        self.add_rule_btn.setObjectName("SWPublisherAddRule")
+        self.add_rule_btn.clicked.connect(lambda *_: self.add_rule())
+        self.del_rule_btn = QtWidgets.QPushButton("Delete Rule")
+        self.del_rule_btn.setObjectName("SWPublisherDeleteRule")
+        self.del_rule_btn.clicked.connect(lambda *_: self.delete_rule())
+        rrow.addWidget(self.add_rule_btn)
+        rrow.addWidget(self.del_rule_btn)
+        rrow.addStretch(1)
+        rlay.addLayout(rrow)
+        right.addWidget(rbox)
+        self.rules = rules(doc)
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -1162,7 +1260,7 @@ class PublisherDialog(QtWidgets.QDialog):
         self.controls = {}
         for _c, alias, values in (parameters(self.t) if self.t else []):
             header, _k, state = parameter_info(doc, self.t.sheet, alias)
-            item = QtWidgets.QTreeWidgetItem([header, ""])
+            item = QtWidgets.QTreeWidgetItem([header, ""])      # SolidWorks names it by its header (D1@Sketch1)
             item.setData(0, QtCore.Qt.UserRole, alias)
             item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
             item.setCheckState(0, QtCore.Qt.Checked if alias in chosen else QtCore.Qt.Unchecked)
@@ -1175,6 +1273,94 @@ class PublisherDialog(QtWidgets.QDialog):
             kind.currentTextChanged.connect(lambda *_a: self.build())
         self.list.itemChanged.connect(lambda *_a: self.build())
         self.build()
+        self._list_rules()
+
+    def _header(self, alias):
+        return parameter_info(self.doc, self.t.sheet, alias)[0] if self.t else alias
+
+    def _list_rules(self):
+        self.rule_list.clear()
+        for r in self.rules:
+            self.rule_list.addItem("If %s = %s, %s only: %s" % (self._header(r["if"]), r["is"], self._header(r["then"]),
+                                                               ", ".join(str(v) for v in r["allow"])))
+        self.del_rule_btn.setEnabled(bool(self.rules))
+
+    def delete_rule(self):
+        row = self.rule_list.currentRow()
+        if 0 <= row < len(self.rules):
+            del self.rules[row]
+        elif self.rules:
+            self.rules.pop()
+        self._list_rules()
+        self._rules_now()
+
+    def add_rule(self):
+        """If <parameter> is <value>, <another parameter> may only take the ticked values."""
+        if not self.t:
+            return None
+        params = [(a, v) for _c, a, v in parameters(self.t)]
+        if len(params) < 2:
+            self.result.setText("A rule needs two parameters in the table.")
+            return None
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Add Rule")
+        dlg.setObjectName("SWPublisherRuleDialog")
+        form = QtWidgets.QFormLayout(dlg)
+        if_p, if_v, then_p = QtWidgets.QComboBox(), QtWidgets.QComboBox(), QtWidgets.QComboBox()
+        allow = QtWidgets.QListWidget()
+        for name, w in (("SWRuleIf", if_p), ("SWRuleIs", if_v), ("SWRuleThen", then_p), ("SWRuleAllow", allow)):
+            w.setObjectName(name)
+        for a, _v in params:
+            if_p.addItem(self._header(a), a)
+            then_p.addItem(self._header(a), a)
+        then_p.setCurrentIndex(1)
+        vals = dict(params)
+
+        def uniq(alias):
+            out = []
+            for v in vals.get(alias, {}).values():
+                if not any(_same(v, x) for x in out):
+                    out.append(v)
+            return out
+
+        def fill_if():
+            if_v.clear()
+            if_v.addItems([str(v) for v in uniq(if_p.currentData())])
+
+        def fill_then():
+            allow.clear()
+            for v in uniq(then_p.currentData()):
+                it = QtWidgets.QListWidgetItem(str(v))
+                it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
+                it.setCheckState(QtCore.Qt.Checked)
+                allow.addItem(it)
+        if_p.currentIndexChanged.connect(lambda *_: fill_if())
+        then_p.currentIndexChanged.connect(lambda *_: fill_then())
+        fill_if()
+        fill_then()
+        form.addRow("If:", if_p)
+        form.addRow("is:", if_v)
+        form.addRow("then:", then_p)
+        form.addRow("can only be:", allow)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if not dlg.exec_():
+            return None
+        rule = {"if": if_p.currentData(), "is": if_v.currentText(), "then": then_p.currentData(),
+                "allow": [allow.item(i).text() for i in range(allow.count())
+                          if allow.item(i).checkState() == QtCore.Qt.Checked]}
+        if rule["if"] == rule["then"] or not rule["allow"]:
+            self.result.setText("A rule limits another parameter to at least one value.")
+            return None
+        self.rules.append(rule)
+        self._list_rules()
+        self._rules_now()
+        return rule
+
+    def _rules_now(self):
+        apply_rules(self.rules, getattr(self, "inputs", {}), getattr(self, "reads", {}))
 
     def chosen(self):
         return [(a, k.currentText()) for a, (item, k, _v) in self.controls.items()
@@ -1187,10 +1373,13 @@ class PublisherDialog(QtWidgets.QDialog):
         for alias, kind in self.chosen():
             values = self.controls[alias][2]
             current = values.get(self.t.active()) if self.t else None
-            label, w, read = publisher_control(self.doc, self.t, alias, kind, values, current)
+            label, w, read = publisher_control(self.doc, self.t, alias, kind, values, current,
+                                               lambda: self._rules_now())
             w.setObjectName("SWPublisherPreview_%s" % alias)
             self.inputs[alias], self.reads[alias] = w, read
             self.preview.addRow(label, w)
+        if hasattr(self, "rules"):
+            self._rules_now()
 
     def apply(self):
         if self.t is None:
@@ -1204,6 +1393,8 @@ class PublisherDialog(QtWidgets.QDialog):
 
     def accept(self):
         set_published(self.doc, self.chosen())
+        if self.rules or rules(self.doc):
+            set_rules(self.doc, self.rules)
         super().accept()
 
 
@@ -1233,11 +1424,11 @@ TREE_ICONS = {"config": "CONFIGURATION_TAB", "table": "TABLES_DESIGN_TABLE"}
 
 
 def _tree_icon(kind, active=True):
-    ""
-
+    """The ConfigurationManager's row icons: the Tables folder, the design table and a configuration (greyed when it
+    is not the active one, as SolidWorks draws it)."""
     try:
         if kind == "folder":
-            icon = QtGui.QIcon(":/icons/folder.svg")
+            icon = QtGui.QIcon(":/icons/folder.svg")         # FreeCAD's own folder, the yellow folder SolidWorks shows
         else:
             icon = icons.family(TREE_ICONS[kind])
         if icon.isNull() or active:
@@ -1263,13 +1454,13 @@ class Page(QtWidgets.QWidget):
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._menu_at)
         self.tree.itemDoubleClicked.connect(lambda item, col: self.activate(item))
-
+        # SolidWorks: a configuration is renamed in the tree (click it again, slowly, or F2); Delete, Ctrl+C and
         # Ctrl+V on the picked configuration delete, copy and paste it
         self.tree.setEditTriggers(QtWidgets.QAbstractItemView.SelectedClicked | QtWidgets.QAbstractItemView.EditKeyPressed)
         self.tree.setItemDelegate(_RenameDelegate(self))
         self.tree.installEventFilter(self)
         try:
-            from . import displaystates
+            from . import displaystates         # SolidWorks' lower pane: Display States (linked)
             self.display_states = displaystates.attach(self, lay, self.tree)
         except Exception as _fw_err:
             _fw_log("configmanager.py:displaystates", _fw_err)
@@ -1349,7 +1540,7 @@ class Page(QtWidgets.QWidget):
                         item.setToolTip(0, (item.toolTip(0) + "\n" if item.toolTip(0) else "") + "Comment: " + note)
                 except Exception as _fw_err:
                     _fw_log("configmanager.py:1047", _fw_err)
-
+                # SolidWorks: every configuration has its icon, in colour for the active one and greyed for the
                 # others; the names stay plain text (a grey name read as a disabled row)
                 item.setIcon(0, _tree_icon("config", name == active))
                 if name == active:
@@ -1412,7 +1603,7 @@ class Page(QtWidgets.QWidget):
             out.append(("Remove Display Data Mark" if dmark else "Add Display Data Mark",
                         lambda: set_display_mark(doc, name, not dmark), True))
             from . import cmflows
-
+            # no design table inserted (or it was deleted): SolidWorks has no Edit Table here
             out.append(("Edit Table...", lambda: edit_table(t), not cmflows.table_deleted(doc)))
             out.append(("Delete", lambda: delete(t, name), can_delete(t, name)))
             out.append(("Add Comment...", lambda: ask_comment(doc, name), True))
@@ -1425,7 +1616,7 @@ class Page(QtWidgets.QWidget):
             else:
                 out.append(("Edit Table...", lambda: edit_table(t), True))
             if d[0] == "default":
-
+                # SolidWorks: Properties... on the one configuration a new part or assembly has
                 out.append(("Properties...", lambda: default_properties(doc), True))
         elif d[0] in ("table", "tables") and t is not None:
             out.append(("Edit Table...", lambda: edit_table(t), True))
@@ -1441,7 +1632,7 @@ class Page(QtWidgets.QWidget):
         return d[1] if d[0] == "config" else None
 
     def rename(self, old, new):
-        ""
+        """The name typed over a configuration in the tree (SolidWorks' slow click or F2)."""
         new = (new or "").strip()
         doc = App.ActiveDocument
         t = table(doc) if doc is not None else None

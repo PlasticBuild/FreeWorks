@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sheet Metal Gusset (Sheet Metal tab).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Presses a stiffening rib across a bend, as in SolidWorks: the rib stands on the inside of the bend and
+leaves a groove on the outside, and the sheet keeps its thickness through it (the indent thickness).
+- Position: the supporting faces either side of the bend (blue), a reference line (pink, the bend by
+  default), a reference point (purple, the middle of the line by default) and an offset from it.
+- Profile: Indent depth (how far the rib's face stands off the inside of the bend) or Profile dimensions
+  (its lengths along each flange, or one length and its angle), Flip dimension sides, and the rounded or
+  flat gusset.
+- Dimensions: indent width, indent thickness, and for the flat gusset its side face draft and inner and
+  outer corner fillets, each switched on or off by its own toggle.
+- Preview: Partial (no draft or fillets) or Full.
+- Flat Pattern Visibility: the gusset is left out of the flat pattern, as in SolidWorks, which can show its
+  profile and centre there.
+"""
 
 _FW_SEEN = set()
 
@@ -470,8 +470,8 @@ def is_gusset(obj):
 
 
 def without_gussets(body, shape):
-    ""
-
+    """shape (the part's last feature) with its gussets taken out again, for the flat pattern: as in
+    SolidWorks the flat pattern leaves sheet metal gussets out."""
     from .smnormalcut import baked
     out = shape
     for o in body.Group:
@@ -648,7 +648,7 @@ class Panel:
         self.offset_reverse.setObjectName("SWSMGussetOffsetReverse")
         self.offset_reverse.setCheckable(True)
         self.offset_reverse.setChecked(bool(obj.OffsetReverse))
-        try:
+        try:     # pkg439: SolidWorks' Reverse Direction picture, not a text arrow
             from . import pmvalues
             self.offset_reverse.setIcon(pmvalues.reverse_icon())
         except Exception:
@@ -697,7 +697,7 @@ class Panel:
         row = QtWidgets.QHBoxLayout()
         self.rounded = QtWidgets.QToolButton()
         self.rounded.setObjectName("SWSMGussetRounded")
-        self.rounded.setCheckable(True)
+        self.rounded.setCheckable(True)      # pkg439: picture buttons, as SolidWorks
         from . import pmpics
         pmpics.picture(self.rounded, "gusset", "Rounded gusset")
         self.rounded.setAutoRaise(True)
@@ -729,7 +729,7 @@ class Panel:
         self.toggles = []
         for spin, (prop, _tip), text in zip((self.draft, self.inner, self.outer), TOGGLES,
                                             ("Side face draft", "Inner corner fillet", "Outer corner fillet")):
-
+            # as in SolidWorks each one is switched on or off by its own toggle, its value beside it
             box = QtWidgets.QCheckBox(text)
             box.setObjectName("SWSMGusset" + prop)
             box.setChecked(bool(getattr(obj, prop)))
@@ -1020,7 +1020,7 @@ def _sheet_body():
     try:
         if Gui.Control.activeDialog():
             return None
-        body = smflatten._body()
+        body = smflatten._body()  # no active body: the part's sheet metal body, as the other sheet metal tools (SolidWorks has one part)
     except Exception as _fw_err:
         _fw_log("smgusset.py:982", _fw_err)
         return None

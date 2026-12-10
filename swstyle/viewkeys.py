@@ -1,29 +1,29 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' view keys and Enter in the 3D view, and the views Previous View goes back through.
 
+With the 3D view in focus (it takes the keys when the pointer moves over it,
+as SolidWorks' graphics area does) the arrow keys turn the model 15 degrees the way the
+arrow points, Shift and an arrow turn it 90 degrees, Alt with Left or Right
+rolls it 15 degrees in the screen (Left clockwise, as in SolidWorks), and Ctrl
+with an arrow moves it (FreeCAD's own arrow-key pan). The model turns about
+its middle, as in SolidWorks. Esc clears the selection when nothing is being
+edited. Enter repeats the last command, as in SolidWorks, or presses OK while
+a feature is being edited; inside a sketch it repeats the last command when no
+sketch tool is running. A double-click with the middle button zooms to fit.
+The mouse wheel zooms the SolidWorks way (wheelzoom.py), the middle button turns,
+rolls and picks what to turn about the SolidWorks way (middlemouse.py), and the
+arrow keys' turn is the one set in Options > Display > View.
 
+FreeCAD's arrow keys pan, Shift with Left or Right rolls 90 degrees, Ctrl with
+an arrow floats a panel over the 3D view, and Esc does not clear the selection.
+keys.py takes FreeCAD's keys off those combinations while the style is on and
+gives SolidWorks' Z, Shift+Z and Ctrl+Shift+Z to Zoom Out, Zoom In and Previous
+View.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+ViewHistory keeps the last views of each document for Previous View. A view
+counts once it has stayed put for a moment, whether a key, a command or the
+mouse made it.
+"""
 
 _FW_SEEN = set()
 
@@ -50,16 +50,16 @@ from .widgets import alive
 
 Qt = QtCore.Qt
 
-STEP = 15.0
+STEP = 15.0          # degrees per arrow key, SolidWorks' default (Options > Display > View sets it)
 TURN = 90.0          # with Shift
 BURST = 0.6          # s: keys closer together than this make one view change
 ARROWS = (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down)
 MODS = Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier
-HISTORY = 11
+HISTORY = 11         # the view and the 10 before it, as SolidWorks' Previous View
 SETTLE = 0.6         # s a view must stay put to count as a view
 ENTER = (Qt.Key_Return, Qt.Key_Enter)
 # fckeys-1126: FreeCAD's number keys for the standard views (0 Isometric, 1 Front, 2 Top, 3 Right, 4 Rear,
-
+# 5 Bottom, 6 Left) and Ctrl++ / Ctrl+- zoom; SolidWorks 2024 has no key on them. Through the SolidWorks
 # view commands, so Update Standard Views holds for them too
 DIGIT_VIEWS = {Qt.Key_0: "SWStyle_StandardIsometric", Qt.Key_1: "SWStyle_StandardFront", Qt.Key_2: "SWStyle_StandardTop",
                Qt.Key_3: "SWStyle_StandardRight", Qt.Key_4: "SWStyle_StandardBack", Qt.Key_5: "SWStyle_StandardBottom",
@@ -194,8 +194,8 @@ def turn_rotation(rotation, key, angle, roll=False):
 
 
 def model_centre(camera):
-    ""
-
+    """The middle of the solids shown, which SolidWorks turns the view about; without a solid,
+    the middle of whatever is shown, and without that the middle of the screen."""
     box = middlemouse.model_box()
     if box is not None:
         return box.Center
@@ -204,7 +204,7 @@ def model_centre(camera):
 
 # --------------------------------------------------------------------------- view history
 class ViewHistory:
-    ""
+    """The last views of each document, newest last, for SolidWorks' Previous View."""
 
     def __init__(self):
         self.docs = {}       # document key -> {"views": [Camera], "seen": Camera, "since": time}
@@ -258,7 +258,7 @@ class ViewHistory:
             return None
         back = views[-1]
         if back.kind != current.kind:
-
+            # Perspective was toggled since: SolidWorks goes back to the earlier place and direction,
             # and the projection stays as it is now (it turned Perspective off, and stayed put)
             # (looking at the same point from the current distance: a perspective camera at an
             # orthographic one's place stood too close)
@@ -293,8 +293,8 @@ def _entries_by_text(name):
 
 
 class LastCommand(QtCore.QObject):
-    ""
-
+    """The last FreeCAD command run, for Enter (SolidWorks' Repeat Last Command): whatever ran it,
+    a ribbon button, a menu, a key, the pop-up toolbar, the shortcut bar or a gesture."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -397,6 +397,7 @@ class ViewKeys(QtCore.QObject):
         self.last = LastCommand(self)
         self.wheel = wheelzoom.WheelZoom()
         self.middle = middlemouse.MiddleMouse(self)
+        self.right = middlemouse.RightTurn(self)     # right drag turns (RightButtonTurn)
         self.mdi = self.mw.findChild(QtWidgets.QMdiArea)
         if self.mdi is not None:
             self.mdi.subWindowActivated.connect(self.attach)
@@ -412,7 +413,7 @@ class ViewKeys(QtCore.QObject):
         widgets = [view]
         if hasattr(view, "viewport") and view.viewport() is not None:
             widgets.append(view.viewport())
-
+        # a drawing sheet: Enter repeats the last command, as SolidWorks (drawkeys has the sheet's Esc);
         # only its keys are watched there, the sheet keeps its own wheel and mouse
         sheets = getattr(self, "_sheet_keys", None)
         if sheets is None:
@@ -433,6 +434,7 @@ class ViewKeys(QtCore.QObject):
     def remove(self):
         self.last.unhook()
         self.middle.remove()
+        self.right.remove()
         for widget in self._watched:
             if alive(widget):
                 widget.removeEventFilter(self)
@@ -513,8 +515,8 @@ class ViewKeys(QtCore.QObject):
         return trail is not None and alive(trail) and not trail.isHidden()
 
     def _may_clear(self):
-        ""
-
+        """Esc clears the selection unless a dialog or a picking tool has a use for it. In a sketch
+        with no sketch tool running, SolidWorks' Esc clears the picks too (the sketch stays open)."""
         if contextbar.tool_running(self.shell):
             return False
         if contextbar.sketch_in_edit() is not None:
@@ -523,8 +525,8 @@ class ViewKeys(QtCore.QObject):
             try:
                 from . import sketchtoolpm
                 if sketchtoolpm.current() is not None:
-
-
+                    # fix295: one of FreeWorks' sketch tool pages is up (Equation Driven Curve with a line
+                    # picked): Esc closes it at once, as SolidWorks; the first Esc only cleared the picks
                     return False
             except Exception as _fw_err:
                 _fw_log("viewkeys.py:sketch page", _fw_err)
@@ -544,15 +546,19 @@ class ViewKeys(QtCore.QObject):
             return self._sheet_key(event) if t in (QtCore.QEvent.ShortcutOverride, QtCore.QEvent.KeyPress) else False
         if t == QtCore.QEvent.Wheel:
             return self.shell.enabled and self.wheel.filter(obj, event, _view())
-        if t in middlemouse.MOUSE:
-            return self.shell.enabled and self.middle.filter(obj, event, _view())
+        if t in middlemouse.MOUSE or t == QtCore.QEvent.ContextMenu:
+            if not self.shell.enabled:
+                return False
+            if self.right.filter(obj, event, _view()):
+                return True
+            return t != QtCore.QEvent.ContextMenu and self.middle.filter(obj, event, _view())
         if t == QtCore.QEvent.Enter and self.shell.enabled:
             self._take_focus(obj)
             return False
         if t == QtCore.QEvent.MouseButtonDblClick:
             if event.button() == Qt.MiddleButton and not (event.modifiers() & MODS) and self.shell.enabled \
                     and _view() is not None:
-
+                # SolidWorks: a double-click with the middle button zooms to fit
                 self.middle.double_clicked()
                 Gui.SendMsgToActiveView("ViewFit")
                 self.fits += 1
@@ -599,7 +605,7 @@ class ViewKeys(QtCore.QObject):
         return True
 
     def _sheet_key(self, event):
-        ""
+        """A key on a drawing sheet: Enter repeats the last command (SolidWorks' Repeat Last Command)."""
         if not self.shell.enabled or _view() is not None:
             return False
         action = self._action(event)
@@ -612,9 +618,9 @@ class ViewKeys(QtCore.QObject):
         return True
 
     def _take_focus(self, obj):
-        ""
-
-
+        """SolidWorks: the graphics area takes the keys once the pointer is over it, so the
+        arrow keys turn the model and S, Space, Enter work after a click in the tree or the
+        CommandManager. Never from a box being typed in."""
         focus = QtWidgets.QApplication.focusWidget()
         if focus is not None and focus.isVisible() and (isinstance(focus, TYPING) or (
                 isinstance(focus, QtWidgets.QComboBox) and focus.isEditable())):

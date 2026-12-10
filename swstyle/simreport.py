@@ -1,21 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A Simulation study's Report, the SolidWorks way: Report Options, then a published report under the study's
+Report folder.
 
+SolidWorks' Simulation > Report opens Report Options: the report sections (each ticked or not; Description,
+Assumptions and Conclusion take your text), the header information (Designer, Company, URL, Address, Phone, Fax,
+Logo), the report path and document name ("<part>-<study>-1"), Show report on publish; Publish writes the report
+and adds it under the study tree's Report folder (double-click opens it again). The report has a cover with the
+header, then each section: the model (picture, bodies, volume, mass), the study properties, units, materials,
+fixtures and loads (with their pictures), contacts, the mesh, and the results: each plot with its min and max and
+where they are, and its picture.
 
-
-
-
-
-
-
-
-
-
-
-
+Connector Definitions lists a study's bolts, pins, springs and bearings (definitions; no connector forces).
+Left out (each would be an empty section here): Sensor Details, Resultant Forces and Beams. Publish as Word is left out: the report is HTML (Word opens it).
+"""
 
 _FW_SEEN = set()
 
+
+
+def _initial_t(o):
+    """An Initial Temperature's value (FreeCAD 26.3: InitialTemperature; 1.1: initialTemperature)."""
+    return o.InitialTemperature if "InitialTemperature" in o.PropertiesList else o.initialTemperature
 
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
@@ -34,6 +39,14 @@ import tempfile
 import time
 
 import FreeCAD as App
+
+
+def _nonlinear_text(solver):
+    """The solver's large-displacement switch as the report keeps it ("nonlinear"/"linear"; 26.3 stores a bool)."""
+    v = getattr(solver, "GeometricalNonlinearity", "")
+    if isinstance(v, bool):
+        return "nonlinear" if v else "linear"
+    return v
 
 try:
     import FreeCADGui as Gui
@@ -57,7 +70,7 @@ def _param():
 
 
 def options(a):
-    ""
+    """The study's report options (kept on the study), with the header kept per user as SolidWorks does."""
     o = {"sections": {s: True for s in SECTIONS}, "texts": {}, "path": "", "name": "", "show": True}
     try:
         o.update(json.loads(getattr(a, OPTIONS, "") or "{}"))
@@ -88,7 +101,7 @@ def save_options(a, o):
 
 
 def default_folder(doc):
-    ""
+    """Beside the saved part (SolidWorks: the model's folder), else the user's Documents folder."""
     if doc.FileName:
         return os.path.dirname(doc.FileName)
     docs = os.path.join(os.path.expanduser("~"), "Documents")
@@ -100,7 +113,7 @@ def reports(a):
 
 
 def next_name(a):
-    ""
+    """SolidWorks' document name: <part>-<study>-<n>."""
     base = "%s-%s-" % (a.Document.Label or a.Document.Name, a.Label)
     used = {os.path.splitext(os.path.basename(r))[0] for r in reports(a)}
     n = 1
@@ -247,8 +260,8 @@ def _value(o):
         if t == "Fem::ConstraintInitialTemperature":
             if k.get("static"):                # a static study's Temperature: the load and its zero-strain reference
                 return "%.6g K (reference at zero strain %.6g K)" % (o.FinalTemperature.getValueAs("K").Value,
-                                                                     o.initialTemperature.getValueAs("K").Value)
-            return "%.6g K" % o.initialTemperature.getValueAs("K").Value
+                                                                     _initial_t(o).getValueAs("K").Value)
+            return "%.6g K" % _initial_t(o).getValueAs("K").Value
         if t == "Fem::ConstraintTemperature":
             return "%.6g K" % o.Temperature.getValueAs("K").Value
         if t == "Fem::ConstraintHeatflux":
@@ -258,7 +271,8 @@ def _value(o):
                     o.FilmCoef.getValueAs("W/m^2/K").Value, o.AmbientTemp.getValueAs("K").Value)
             if kind == "Radiation":
                 return "Emissivity %.3g, ambient temperature %.6g K" % (float(o.Emissivity), o.AmbientTemp.getValueAs("K").Value)
-            return "%.6g W/m^2" % o.DFlux.getValueAs("W/m^2").Value
+            flux = o.DistributedHeatFlux if "DistributedHeatFlux" in o.PropertiesList else o.DFlux     # 26.3 name
+            return "%.6g W/m^2" % flux.getValueAs("W/m^2").Value
         if "TotalPower" in o.PropertiesList:
             return "%.6g W" % o.TotalPower.getValueAs("W").Value
     except Exception as _fw_err:
@@ -267,7 +281,7 @@ def _value(o):
 
 
 def _material_study(a):
-    ""
+    """A fatigue study has no material of its own: its events' static study has it (as SolidWorks reports it)."""
     try:
         from . import simtypes
         from . import simpressure
@@ -286,7 +300,7 @@ def _material_study(a):
 
 
 def _connectors(a):
-    ""
+    """The study's connectors (Bolt, Pin, Spring, Bearing, Rigid) with SolidWorks' Connector Details rows."""
     try:
         from . import asmsim
     except ImportError:
@@ -325,7 +339,7 @@ def _connectors(a):
             rows.append(("Suppressed", "Yes"))
         forces = []
         fv = asmsim.forces_of(o) if hasattr(asmsim, "forces_of") else {}
-        if fv:
+        if fv:                                   # SolidWorks' Connector Forces, after a run
             n = lambda r, s=1.0: ["%.4g" % (x * s) for x in r]
             forces = [["Axial Force (N)"] + n(fv["axial"]), ["Shear Force (N)"] + n(fv["shear"]),
                       ["Bending moment (N.m)"] + n(fv["bending"], 1e-3), ["Torque (N.m)"] + n(fv["torque"], 1e-3)]
@@ -337,8 +351,8 @@ AMP_TYPE = {"AMPRES": "Resultant Amplitude", "AMPX": "X Amplitude", "AMPY": "Y A
 
 
 def _amp_type(a, p):
-    ""
-
+    """SolidWorks' report Type of a mode shape plot: "AMPRES: Resultant Amplitude Plot for Mode Shape: 1(Value = 211.48 Hz)"
+    in a Frequency study, "(Load Factor = 21.65)" in a Buckling study; None for the other plots."""
     if p.get("quantity") != "Amplitude":
         return None
     try:
@@ -412,7 +426,7 @@ def gather(a):
             mesh = {"name": m.Label, "mesher": "Gmsh" if "Gmsh" in (getattr(getattr(m, "Proxy", None), "Type", "") or "") else "Netgen",
                     "size": getattr(m, "CharacteristicLengthMax", ""), "min": getattr(m, "CharacteristicLengthMin", ""),
                     "order": getattr(m, "ElementOrder", ""), "nodes": fm.NodeCount, "elements": fm.VolumeCount or fm.FaceCount}
-            try:
+            try:                         # SolidWorks' report lists the Mesh Details rows (mesher, sizes, quality ...)
                 from . import simmeshinfo
                 mesh["rows"] = [(k, v) for k, v in simmeshinfo.details(m, a) if k != "Study name"]
             except Exception as _fw_err:
@@ -426,7 +440,7 @@ def gather(a):
             solver = o
     out["solver"] = {"name": "CalculiX" if solver is not None and "Ccx" in (getattr(getattr(solver, "Proxy", None), "Type", "") or "Ccx")
                      else getattr(solver, "Label", ""), "type": getattr(solver, "AnalysisType", ""),
-                     "nonlinear": getattr(solver, "GeometricalNonlinearity", "")} if solver is not None else None
+                     "nonlinear": _nonlinear_text(solver)} if solver is not None else None
     results = []
     try:
         if simplots.result(a) is not None:
@@ -485,10 +499,10 @@ def gather(a):
             dv["solution"] = simtypes.solution_time(a, shape)
             out["drop"] = dv
         if out["kind"] == "frequency" and results:
-            out["modes"] = simtypes.frequencies(a)
+            out["modes"] = simtypes.frequencies(a)          # SolidWorks' Mode List
             out["participation"] = simtypes.mass_participation(a)    # and Mass Participation (Normalized)
         if out["kind"] == "buckling" and results:
-            out["factors"] = [(n, v) for n, _r, v in simtypes.modes(a)]
+            out["factors"] = [(n, v) for n, _r, v in simtypes.modes(a)]      # SolidWorks' Mode List: Load Factor
     except Exception as _fw_err:
         _fw_log("simreport.py:types", _fw_err)
     return out
@@ -513,7 +527,7 @@ def _shot(path, overlays=False):
 
 
 def _fem_display(doc):
-    ""
+    """The objects SolidWorks does not draw on the model: the mesh, raw results and result pipelines."""
     out = []
     for o in doc.Objects:
         try:
@@ -526,8 +540,8 @@ def _fem_display(doc):
 
 
 def hide_fem_display(doc):
-    ""
-
+    """After a run: the mesh, the raw result and FreeCAD's own pipeline (and its colour bar) are taken off the
+    model, as SolidWorks shows the model and the plot only."""
     hidden = []
     for o in _fem_display(doc):
         if o.ViewObject.Visibility:
@@ -547,7 +561,7 @@ def pictures(a, folder, stem, with_results=True):
         simplots.clear()
     except Exception as _fw_err:
         _fw_log("simreport.py:clear", _fw_err)
-    hidden = hide_fem_display(a.Document)
+    hidden = hide_fem_display(a.Document)          # the model with its fixtures and loads, as SolidWorks' picture
     out["model"] = _shot(os.path.join(folder, stem + "-model.png"))
     for o in hidden:
         o.ViewObject.Visibility = True
@@ -570,7 +584,7 @@ def pictures(a, folder, stem, with_results=True):
 
 
 # --------------------------------------------------------------------------- the HTML
-CSS = ("body{font-family:Segoe UI,Arial,sans-serif;margin:32px;color:#222}h1{font-size:26px;margin:0}"
+CSS = ("body{font-family:Segoe UI, .AppleSystemUIFont, Arial, sans-serif;margin:32px;color:#222}h1{font-size:26px;margin:0}"
        "h2{font-size:18px;border-bottom:2px solid #c00;padding-bottom:3px;margin-top:28px}"
        "table{border-collapse:collapse;margin:8px 0}td,th{border:1px solid #bbb;padding:4px 8px;text-align:left;"
        "vertical-align:top}th{background:#eee}.cover td{border:none;padding:2px 12px 2px 0}img{max-width:100%}"
@@ -596,7 +610,7 @@ def _n(v, unit=""):
 
 
 def _len(q, ips):
-    ""
+    """A mesh size as SolidWorks shows it: mm, or in an inch part inches."""
     try:
         v = q.getValueAs("mm").Value if hasattr(q, "getValueAs") else App.Units.Quantity(str(q)).getValueAs("mm").Value
         return "%.4g in" % (v / 25.4) if ips else "%.4g mm" % v
@@ -608,7 +622,7 @@ IPS_CARD = {"E": "psi", "yield": "psi", "density": "lb/in^3", "k": "Btu/(in.s.F)
 
 
 def _ips(text, key):
-    ""
+    """A material card value in SolidWorks' English (IPS) unit (210000 MPa -> 3.046e+07 psi)."""
     unit = IPS_CARD.get(key)
     if not unit or not text:
         return text
@@ -681,7 +695,7 @@ def build_html(a, data, o, pics):
             elif data.get("kind") == "buckling":
                 rows.append(("Number of buckling modes", props.get("count", "")))
                 rows.append(("Soft Spring", "On" if props.get("soft") else "Off"))
-            elif data.get("kind") == "nonlinear":
+            elif data.get("kind") == "nonlinear":    # SolidWorks' Nonlinear - Static options
                 rows.append(("Solution type", "Static, end time %.4g s, time increment %.4g s" % (
                     float(props.get("end", 1.0)), float(props.get("increment", 0.05)))))
                 rows.append(("Large displacement", "On" if props.get("large", True) else "Off"))
@@ -689,7 +703,7 @@ def build_html(a, data, o, pics):
                 if props.get("model") == "Plasticity - von Mises":
                     rows.append(("Tangent modulus", "%.6g MPa" % float(props.get("tangent", 0.0))))
                     rows.append(("Hardening", props.get("hardening", "")))
-            elif data.get("kind") == "topology":
+            elif data.get("kind") == "topology":     # SolidWorks' Topology Study: Goals and Constraints, Manufacturing Controls
                 tv = data.get("topology") or {}
                 rows.append(("Goal", tv.get("goal", "")))
                 if tv.get("goal") == "Minimize Mass with Displacement constraint":
@@ -729,18 +743,18 @@ def build_html(a, data, o, pics):
                     rows.append(("Variation with time", ", ".join("(%g s, %g)" % (t, f) for t, f in dv.get("curve", []))))
                 if dv.get("steps"):
                     rows.append(("Largest response", dv.get("peak", "")))
-            elif data.get("kind") == "pressure":
+            elif data.get("kind") == "pressure":     # SolidWorks' Pressure Vessel Design: its Setup
                 pv = data.get("pressure") or {}
                 rows.append(("Combination", pv.get("method", "")))
                 for name, f in pv.get("studies", []):
                     rows.append(("Study %s" % name, "Factor %g" % f))
-            elif data.get("kind") == "fatigue":
+            elif data.get("kind") == "fatigue":      # SolidWorks' fatigue study properties
                 rows.append(("Loading", "Constant amplitude"))
                 rows.append(("Compute alternating stress using", props.get("alternating", "")))
                 rows.append(("Mean stress correction", props.get("mean", "None")))
                 rows.append(("Fatigue strength reduction factor (Kf)", "%.4g" % props.get("kf", 1.0)))
                 rows.append(("Infinite life", "%.6g cycles" % props.get("infinite", 1e6)))
-            elif data.get("kind") == "drop":
+            elif data.get("kind") == "drop":         # SolidWorks' drop test: its Setup and Result Options
                 dv = data.get("drop") or {}
                 if dv.get("type") == "Velocity at impact":
                     rows.append(("Velocity at impact", "%.6g m/s" % (float(dv.get("velocity", 0)) / 1000.0)))
@@ -779,7 +793,7 @@ def build_html(a, data, o, pics):
                 _fw_log("simreport.py:remark", _fw_err)
             parts.append(_t(rows))
         elif s == "Units":
-            if ips:
+            if ips:                                  # SolidWorks' English (IPS) units in an inch part
                 parts.append(_t([("Unit system", "English (IPS)"), ("Length/Displacement", "in"), ("Temperature", "Fahrenheit"),
                                  ("Angular velocity", "Rad/sec"), ("Pressure/Stress", "psi")]))
             else:
@@ -806,7 +820,7 @@ def build_html(a, data, o, pics):
                 if sn.get("points"):
                     parts.append("<h3>S-N Curve (%s)</h3>" % e(sn.get("source", "")) + _t(
                         [("%.6g" % n, "%.6g MPa" % st) for n, st in sn["points"]], ("Cycles", "Alternating stress")))
-            if data["fixtures"]:
+            if data["fixtures"]:              # SolidWorks lists only what the study has
                 parts.append("<h3>Fixtures</h3>" + _t([(f["name"], f["type"], f["entities"], f["value"]) for f in data["fixtures"]],
                                                        ("Fixture name", "Type", "Entities", "Details")))
             if data["loads"]:
@@ -839,7 +853,7 @@ def build_html(a, data, o, pics):
                                  (("Compliance (first pass, last pass)", "%.4g N.mm, %.4g N.mm" % (tv["first"], tv["last"]))
                                   if tv.get("goal", "Best Stiffness to Weight ratio") == "Best Stiffness to Weight ratio" else
                                   ("Max displacement (first pass, last pass)", "%.4g mm, %.4g mm" % (tv["first"], tv["last"])))]))
-
+            # SolidWorks' table per plot: Name | Type | Min | Max ("2.760e+05N/m^2 / Node: 325"), then the plot picture
             for r in data["results"]:
                 unit = r["head"][r["head"].rfind("(") + 1:-1] if r["head"].endswith(")") and "(" in r["head"] else ""
                 words = r["title"][r["title"].find("(-") + 2:r["title"].rfind("-)")] if "(-" in r["title"] else r["head"]
@@ -924,7 +938,7 @@ def open_report(path):
 # =========================================================================== GUI
 if Gui is not None:
     class OptionsDialog(QtWidgets.QDialog):
-        ""
+        """SolidWorks' Report Options: sections, section text, header information, path and name, Publish."""
 
         def __init__(self, a, parent=None):
             super().__init__(parent or Gui.getMainWindow())
@@ -1060,6 +1074,24 @@ if Gui is not None:
             self.want = o
             self.accept()
 
+    def publish_blocked():
+        """Report publishing waits on FreeCAD 26.3 (it stopped responding there): True on 26.3 or later."""
+        try:
+            v = App.Version()
+            major, minor = int(v[0]), int(v[1])
+        except Exception as _fw_err:
+            _fw_log("simreport.py:version", _fw_err)
+            return False
+        return (major, minor) >= (26, 3)
+
+    def publish_from_tree(a):
+        """The report row's Publish: as publish(a), or the plain message where publishing waits (26.3)."""
+        if publish_blocked():
+            QtWidgets.QMessageBox.information(Gui.getMainWindow(), "Report",
+                                              "Report publishing is not available on FreeCAD 26.3 yet.")
+            return None
+        return publish(a)
+
     def open_options(a=None):
         from . import simtree
         a = a or simtree._ctx_study()
@@ -1069,6 +1101,11 @@ if Gui is not None:
         dlg = OptionsDialog(a)
         dlg.exec_()
         o = getattr(dlg, "want", None)
+        if o is not None and publish_blocked():
+            QtWidgets.QMessageBox.information(Gui.getMainWindow(), "Report",
+                                              "Report publishing is not available on FreeCAD 26.3 yet. The report "
+                                              "options are kept.")
+            return dlg
         if o is not None and not PUBLISHING:
             PUBLISHING.append(1)
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)

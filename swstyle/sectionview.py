@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Section View for FreeCAD's 3D view.
 
+The heads-up Section View button opens a Section View PropertyManager the way
+SolidWorks does:
 
+- Section Options: offset perpendicular to the reference plane or to the
+  rotated (selected) plane, Show section cap, Keep cap color.
+- Section 1: Front / Top / Right Plane buttons, or a planar face or plane
+  picked in the view or the tree (also picked before the command starts),
+  Reverse Section Direction, Offset Distance, X Rotation, Y Rotation and the
+  section colour (Edit Color).
+- While the panel is open the model is cut live, the section plane shows as a
+  translucent blue sheet with a solid blue outline, an arrow to drag the offset
+  and two orange arcs to drag the rotations.
+- OK keeps the section on (the button stays pressed); a second click on the
+  button shows the whole model again. Cancel puts the view back.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The cut is display only (no feature in the tree), like SolidWorks'
+graphics-only section: a clip plane in the view's scene, plus caps built from
+Part's slice of the shown solids so the cut faces look solid.
+"""
 
 _FW_SEEN = set()
 
@@ -51,14 +51,14 @@ COMMAND = "SWStyle_SectionView"
 TITLE = "Section View"
 ICON = "I3DVIEW_SECT_VIEW"
 NODE_NAME = "SWSectionView"
-SECTION_BLUE = (0.0, 0.0, 1.0)
+SECTION_BLUE = (0.0, 0.0, 1.0)          # SolidWorks' default section colour (Edit Color swatch)
 PLANE_FILL = (0.45, 0.45, 1.0)          # the translucent sheet while the panel is open
 PLANE_LINE = (0.1, 0.1, 0.85)
 HANDLE_ORANGE = (1.0, 0.55, 0.0)
 HANDLE_ARROW = (0.0, 0.65, 0.95)
 HANDLE_ACTIVE = (1.0, 0.85, 0.2)
 
-
+# FreeCAD's origin planes under SolidWorks' names (naming.py): XZ = Front, XY = Top, YZ = Right.
 STANDARD = {
     "Front": ("XZ_Plane", App.Rotation(App.Vector(1, 0, 0), 90)),
     "Top": ("XY_Plane", App.Rotation()),
@@ -69,7 +69,7 @@ STANDARD = {
 # ---- the section's geometry --------------------------------------------------------
 
 class Settings:
-    ""
+    """What the PropertyManager edits; kept between uses like SolidWorks does."""
 
     def __init__(self):
         self.ref = ("std", "Front")       # ("std", name) | ("plane", doc, obj) | ("face", doc, obj, sub)
@@ -86,7 +86,7 @@ class Settings:
         # sectionmore.py: Section Method, Graphics-only, cosmetic threads, Selected Bodies (Section 2
         # and 3 are made the first time they are needed)
         self.method = "planar"
-        self.graphics_only = False
+        self.graphics_only = False        # SolidWorks 2024 starts with Graphics-only section off
         self.cosmetic = True
         self.zones = []
         self.by_body = False              # Section by Body (its header check box)
@@ -189,10 +189,10 @@ def frame(settings):
 # ---- what gets cut ---------------------------------------------------------------
 
 def _shown_solids(doc, components=True, surfaces=False):
-    ""
-
-
-
+    """(global shape, colour) for every solid the view shows (bodies, Part features, links). In an
+    assembly each component is one (sectionmore.shown_with_names), cut and coloured as itself.
+    surfaces: surface bodies too (faces, no solid; not sketches): the section's cut model draws them
+    cut, as SolidWorks does, where they were clipped away with nothing in their place."""
     out = []
     if doc is None:
         return out
@@ -558,7 +558,7 @@ class Section:
             faces = cap_faces(shape, normal, distance)
             if not faces:
                 continue
-
+            # SolidWorks 2024: the cap is the part's own colour, also while the PropertyManager is
             # open; Keep cap color gives it the section colour (Edit Color)
             use = self.settings.color if self.settings.keep_cap_color else color
             node = _base_color(use)
@@ -633,7 +633,7 @@ class Section:
         lines = _base_color(PLANE_LINE)
         lines.addChild(pick)
         dashed = coin.SoDrawStyle()
-        dashed.linePattern = 0xFFFF
+        dashed.linePattern = 0xFFFF       # SolidWorks 2024 (live read 11-20): a solid blue outline
         dashed.lineWidth = 1.5
         lines.addChild(dashed)
         self.outline_coords = coin.SoCoordinate3()
@@ -672,7 +672,7 @@ class Section:
         handle_group.addChild(arrow_sep)
         self.discs = {}
         # Each disc turns about its local Z; its arc lies in its local XY on the +Y side. Local Y is the
-
+        # plane normal, so both arcs stand up on the side that is cut away, as SolidWorks draws them.
         # X Rotation: local (X, Y, Z) -> plane (Y, normal, X). Y Rotation: -> plane (X, normal, -Y).
         frames = (("rx", App.Rotation(App.Matrix(0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1))),
                   ("ry", App.Rotation(App.Vector(1, 0, 0), 90)))
@@ -836,7 +836,7 @@ def _ink():
 
 
 def _painted(kind, color=QtGui.QColor("#1f5fbf")):
-    ""
+    """Small drawn icons for the panel (no SolidWorks artwork needed)."""
     ink = _ink()
     from . import hidpi as _hidpi   # hidpi-1119: drawn at the screen's scale
     pixmap = _hidpi.canvas(32, 32)
@@ -906,7 +906,7 @@ def _swatch(color):
 
 
 class SectionPanel:
-    ""
+    """FreeCAD task dialog laid out as SolidWorks' Section View PropertyManager."""
 
     def __init__(self, controller, settings):
         self.controller = controller
@@ -1019,7 +1019,7 @@ class SectionPanel:
         box.setKeyboardTracking(False)      # the section moves once a typed value is finished
         try:
             from . import optionsextras
-            optionsextras.apply_step(box)
+            optionsextras.apply_step(box)   # SolidWorks' spin box increments (Options), from the start
         except Exception as _fw_err:
             _fw_log("sectionview.py:933", _fw_err)
         box.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
@@ -1411,8 +1411,8 @@ def _not_ready():
 
 
 def menu_items(have):
-    ""
-
+    """View menu entry (SolidWorks: View > Display > Section View), next to FreeCAD's Clipping View.
+    The menu gives the command its button state: FreeCAD makes a command's QAction only there."""
     if COMMAND not in have:
         return []
     return [{"insert": COMMAND, "menuItem": "Std_ToggleClipPlane"}]

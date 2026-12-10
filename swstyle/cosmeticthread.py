@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Cosmetic Thread: a thread shown on a round shaft or hole without modelling it.
 
+Pick the circular edge where the thread starts. The thread runs along the cylinder from there:
+Blind to a depth, Up to Next (to the end of that cylindrical face) or Through (along every
+face of the same cylinder). Standard and Size come from ANSI Inch (UNC and UNF), ANSI Metric
+and ISO (coarse and fine); the size nearest the edge is chosen when the edge is picked, as
+SolidWorks does. With Standard None the diameter is typed.
 
-
-
-
-
-
-
-
-
-
-
-
-
+The part is not changed. The thread is drawn over it: a circle at the thread's other diameter
+(the minor diameter on a shaft, the major diameter in a hole) at each end, and, with Shaded
+cosmetic threads on, the thread's shaded picture on the face (light crests, dark roots, one
+pitch per turn, as SolidWorks shows it). Document Properties > Detailing's
+Display filter rows are the parameters Mod/FreeWorks/CosmeticThreads Display (default on) and
+Shaded (default off).
+"""
 
 _FW_SEEN = set()
 
@@ -387,6 +387,41 @@ SPEC = sf.Spec(
 
 
 # --------------------------------------------------------------------------- drawing it
+def _hole_of(obj):
+    """The Hole a Cosmetic Thread sits on (its edge's feature, or down the body to the first Hole), or None."""
+    try:
+        edge = getattr(obj, "Edge", None)
+        src = edge[0] if isinstance(edge, (tuple, list)) and edge else None
+        if getattr(src, "TypeId", "") == "PartDesign::Hole":
+            return src
+        seen, cur = set(), getattr(obj, "BaseFeature", None)
+        while cur is not None and cur.Name not in seen:
+            seen.add(cur.Name)
+            if cur.TypeId == "PartDesign::Hole":
+                return cur
+            if getattr(cur, "SWStyleKind", "") != "CosmeticThread":
+                return None
+            cur = getattr(cur, "BaseFeature", None)
+    except Exception as _fw_err:
+        _fw_log("cosmeticthread.py:hole of", _fw_err)
+    return None
+
+
+def native_texture(obj):
+    """FreeCAD 26.3 draws its own thread picture on the Hole under this Cosmetic Thread (Hole CosmeticThread on,
+    the thread not modelled). Display only: nothing in the file changes (old files have it on by default).
+    Switch Mod/FreeWorks HoleThreadTextureGuard (default on)."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("HoleThreadTextureGuard", True):
+            return False
+    except Exception:
+        return False
+    hole = _hole_of(obj)
+    if hole is None or "CosmeticThread" not in hole.PropertiesList:
+        return False
+    return bool(hole.CosmeticThread and hole.Threaded and not hole.ModelThread)
+
+
 class _Overlay:
     """Draws every cosmetic thread of the active document over the model."""
     timer = None
@@ -437,7 +472,8 @@ class _Overlay:
                 if show and cls._shown(o):
                     body = o.getParentGeoFeatureGroup()
                     items.append((o.Name, o.ThreadInfo, str(body.getGlobalPlacement())))
-            signature = (id(view), shaded, tuple(items))
+            natives = tuple(native_texture(doc.Document.getObject(n)) for n, _t, _p in items) if shaded else ()
+            signature = (id(view), shaded, tuple(items), natives)
             if signature == cls.signature:
                 return
             cls.signature = signature
@@ -470,8 +506,10 @@ class _Overlay:
             taper = info.get("taper", 0.0)        # a tapered pipe thread narrows (or widens) along its length
             rings = [(0.0, other), (length, max(other + taper * length, 0.01))]
             band = None
-            if shaded:
-
+            if shaded and native_texture(obj):
+                pass            # 26.3: FreeCAD's own thread picture is on this hole already: not drawn twice
+            elif shaded:
+                # SolidWorks' shaded cosmetic thread: the thread's picture on the face, just off it
                 # on the air side, its helix one pitch per turn
                 lift = (radius + 0.5 * taper * length) * (0.996 if info["internal"] else 1.004)
                 try:
@@ -565,3 +603,11 @@ def register():
         _Overlay.start()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: cosmetic threads are not drawn: %s\n" % error)
+
+
+try:    # SolidWorks: the thread's callout shows in the model while annotations are shown (cthreadcallout, off by default)
+    from . import cthreadcallout as _fw_callout
+    import sys as _fw_sys
+    _fw_callout.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("cosmeticthread.py:callout install", _fw_err)

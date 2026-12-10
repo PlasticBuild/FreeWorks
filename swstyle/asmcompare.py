@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Tools > Compare > BOM... for assemblies.
 
-
-
-
-
-
-
+The Compare window (compare.py) gains a BOM tab: the bill of materials of the reference and of
+the modified assembly (top-level components by part, with their quantities, envelopes and
+components excluded from the BOM left out), each row marked Same, Changed (quantity), Only in
+reference or Only in modified. Tools > Compare > Documents... / Features... / Geometry... / BOM...
+open the window on that tab.
+"""
 
 _FW_SEEN = set()
 
@@ -44,7 +44,7 @@ def _name(comp):
 
 
 def bom(doc):
-    ""
+    """{part name: quantity} of the assembly in doc (top-level only, as SolidWorks' default)."""
     from . import asminsert
     asm = ac.assembly_of(doc)
     out = {}

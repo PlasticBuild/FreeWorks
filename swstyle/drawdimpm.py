@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Dimension PropertyManager on a drawing: a click on a dimension on the sheet opens it, with the
+Value, Leaders and Other tabs. Changes show on the sheet as you make them; OK keeps them, Cancel takes them back.
 
-
-
-
-
-
-
-
-
-
-
-
+Value: Style, Tolerance/Precision (None, Basic, Bilateral, Limit, Symmetric, MIN, MAX, Fit, Fit with
+tolerance, Fit (tolerance only) with the ISO 286 hole and shaft classes; maximum and minimum variation; unit and
+tolerance precision), Primary Value (Override value), Dimension Text (the text around <DIM>, the symbol buttons,
+Add Parentheses, Center dimension, Inspection dimension), Dual Dimension.
+Leaders: Witness/Leader Display (arrows outside, inside or smart; the arrow style; Radius or Diameter on a
+circle), line thickness, extension line gap.
+Other: Override Units, Text Fonts (Use document font, Font..., font height), Options (Read only), Layer.
+Rough matches: the dual value, a value in override units and the fit limits are worked out when the PM, Update
+View or Rebuild writes them (refresh_dimensions), not at every model change; the inspection frame is an oval
+drawn around the text that follows it on refresh."""
 
 _FW_SEEN = set()
 
@@ -70,7 +70,7 @@ CLASSES = {"User Defined": None,
            "Transitional": ("H7/k6", "H7/n6"),
            "Press": ("H7/p6", "H7/r6", "H7/s6")}
 PRECISIONS = ("None", ".1", ".12", ".123", ".1234", ".12345", ".123456", ".1234567", ".12345678")
-DOC_SUFFIX = " (Document)"
+DOC_SUFFIX = " (Document)"        # SolidWorks: the precision list's last item(s) follow Document Properties
 SAME_AS_NOMINAL = "Same as nominal"
 SYMBOLS = (("⌀", "Diameter"), ("°", "Degree"), ("±", "Plus/Minus"), ("□", "Square"),
            ("⌴", "Counterbore"), ("⌵", "Countersink"), ("↧", "Depth"), ("℄", "Centerline"))
@@ -116,7 +116,7 @@ def fit_deviations(size, fit):
     return up / 1000.0, dn / 1000.0
 
 
-FIT_DISPLAYS = ("Linear", "Stacked", "Stacked without line")
+FIT_DISPLAYS = ("Linear", "Stacked", "Stacked without line")     # SolidWorks' fit display buttons
 FIT_STACKED = ("Stacked", "Stacked without line")
 
 
@@ -128,8 +128,8 @@ def _digits(text):
     text = str(text or "")
     if text.endswith(DOC_SUFFIX):
         text = text[:-len(DOC_SUFFIX)]
-    if text == "None" or not text.startswith("."):
-        return 0 if text == "None" else 2
+    if text in ("None", "0") or not text.startswith("."):
+        return 0 if text in ("None", "0") else 2      # "0": Document Properties' whole-number precision
     return len(text) - 1
 
 
@@ -150,7 +150,7 @@ def doc_precision(doc, which="unit"):
 
 
 def doc_tol_nominal(doc):
-    ""
+    """SolidWorks' document tolerance precision is "Same as nominal" unless Document Properties give a number."""
     try:
         from . import drawdocprops
         v = str(drawdocprops.row(doc, "Dimensions", "Tolerance precision", SAME_AS_NOMINAL) or SAME_AS_NOMINAL)
@@ -280,7 +280,7 @@ def arc_radii(dim):
 
 
 def arc_value(dim, conds):
-    ""
+    """The distance with SolidWorks' arc conditions: Min takes the radius off, Max adds it (model mm)."""
     v = value_of(dim)
     try:
         subs = list(dim.References2D[0][1])
@@ -344,9 +344,9 @@ def _fmt(v, n):
 
 
 def trailing_zeroes(dim, what="dimensions"):
-    ""
-
-
+    """Document Properties > Dimensions > Zeroes > Trailing zeroes (dimensions or tolerances): Smart (as
+    SolidWorks: whole metric values lose their zeroes, 120 but 12.50; inch values keep them), Show (120.00),
+    Remove (12.5) or Standard (as Smart)."""
     try:
         from . import drawdocprops as DD
         mode = str(DD.row(dim.Document, "Dimensions", "Trailing zeroes, " + what, "Smart"))
@@ -412,7 +412,7 @@ def leading_zero(dim):
         mode = DD.row(doc, "Dimensions", "Leading zeroes", "Standard")
         if mode == "Standard":
             # inch drawings drop it (ANSI) unless Fractional display > Include leading zero for values less
-
+            # than 1" is ticked (FreeWorks shows inch values as decimals)
             inch = DD.prop(doc, "units") == "in"
             keep = DD.row(doc, "Dimensions", "Include leading zero for values less than 1\"", False)
             mode = "Remove" if inch and not keep else "Show"
@@ -469,7 +469,7 @@ def apply(dim, tol="None", plus=0.0, minus=0.0, precision=".12", tol_precision="
     elif nolead and abs(v) < 1.0:
         token = _nolead(_ztext(_fmt(_doc_len(dim, v), n), tz))     # TechDraw's own format always shows the 0
         frozen = True
-    lines = (text or DIM).split("\n")
+    lines = (text or DIM).split("\n")       # SolidWorks' Dimension Text: lines above and below the value line
     k = next((i for i, ln in enumerate(lines) if DIM in ln), None)
     above, below = (lines[:k], lines[k + 1:]) if k is not None else ([], [])
     body = lines[k] if k is not None else (text or DIM)
@@ -483,7 +483,7 @@ def apply(dim, tol="None", plus=0.0, minus=0.0, precision=".12", tol_precision="
         devs = fit_deviations(v, hole_fit) if hole_fit else fit_deviations(v, shaft_fit) if shaft_fit else None
         if tol in ("Fit", "Fit with tolerance") and fit:
             if hole_fit and shaft_fit and fit_display in FIT_STACKED:
-
+                # SolidWorks' stacked fit display: the hole class over the shaft class (with or without a line)
                 mark = "".join(ch + "\u0332" for ch in hole_fit) if fit_display == "Stacked" else hole_fit
                 below = [" " * (len(body.replace(DIM, "00.00")) + 1) + shaft_fit] + below
                 body += " " + mark
@@ -513,7 +513,7 @@ def apply(dim, tol="None", plus=0.0, minus=0.0, precision=".12", tol_precision="
     if tol != "Limit":
         _numeric_tolerances(dim, m)
     if tol == "Limit":
-
+        # the two limits stacked where the tolerance goes; no nominal value (as SolidWorks)
         lv = float(override) if override not in (None, "") and _number(override) else _doc_len(dim, v)
         dim.Arbitrary = True
         dim.FormatSpec = body.replace(DIM, "")
@@ -658,6 +658,11 @@ def refresh_dimensions(doc):
             n += 1
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: dimension refresh: %s\n" % error)
+    try:            # Arc Condition Min / Max follow the model too (drawarcdims, off by default)
+        from . import drawarcdims
+        n += drawarcdims.refresh(doc)
+    except Exception as _fw_err:
+        _fw_log("drawdimpm.py:arc refresh", _fw_err)
     return n
 
 
@@ -710,7 +715,7 @@ PARAM = "User parameter:BaseApp/Preferences/Mod/FreeWorks/DimensionPM"
 DIM_ITEM = 65575          # TechDraw's QGIViewDimension item type
 ARROW_ITEM = 65545        # its QGIArrow children (placed at the arrow tips)
 LINES_ITEM = 65553        # its dimension and extension lines
-DOT = 1.8
+DOT = 1.8                 # mm: how near a click must be to an arrow tip (SolidWorks' arrow dot)
 
 
 def _dim_item(dim):
@@ -887,7 +892,7 @@ class DimensionPanel:
     def __init__(self, dim, others=()):
         self.view = dim                # D.VIEW_PM's PMs name what they edit .view
         self.dim = dim
-
+        # several dimensions picked (a box round them): SolidWorks' one PM for all of them; each change goes to
         # every picked dimension, and the Primary Value (one dimension's own) is greyed
         self.others = [o for o in others if o is not dim and is_dimension(o)]
         self.made_all = [dim] + self.others
@@ -923,7 +928,7 @@ class DimensionPanel:
                 if g.title() == "Primary Value":
                     g.setVisible(False)          # several dimensions: no one value to show (never greyed)
         try:
-            last = App.ParamGet(PARAM).GetInt("LastTab", 0)
+            last = App.ParamGet(PARAM).GetInt("LastTab", 0)      # SolidWorks opens the tab used last
             self.tabs.setCurrentIndex(max(0, min(last, self.tabs.count() - 1)))
         except Exception as _fw_err:
             _fw_log("drawdimpm.py:762", _fw_err)
@@ -954,7 +959,7 @@ class DimensionPanel:
         prec = (getattr(dim, "SWPrecision", "") or "").split("|")
         o = options_of(dim)
         on_doc = not o or getattr(dim, "SWDocDefaults", "") == "1"      # the dimension follows the document
-
+        # SolidWorks: None, .1 ... .12345678, then the document's precision, "(Document)", last; the tolerance
         # list ends in its Document item ("Same as nominal (Document)" by default) and Same as nominal
         self.precision = QtWidgets.QComboBox(box)
         self.precision.setObjectName("SWDimPrecision")
@@ -1007,7 +1012,7 @@ class DimensionPanel:
                                       ("Shaft Fit:", self.shaft_fit))):
             fg.addWidget(QtWidgets.QLabel(lab, self.fit_box), n, 0)
             fg.addWidget(w, n, 1)
-
+        # SolidWorks: with a hole and a shaft fit, Linear display / Stacked with line / Stacked without line
         row = QtWidgets.QHBoxLayout()
         self.fit_display = QtWidgets.QButtonGroup(self.fit_box)
         self.fit_display.setExclusive(True)
@@ -1072,7 +1077,7 @@ class DimensionPanel:
             b.setObjectName("SWDimSymbol" + tip.replace("/", ""))
             b.setText(sym)
             b.setToolTip(tip)
-            b.setFixedWidth(24)
+            b.setFixedWidth(24)             # SolidWorks' small symbol buttons: the eight fit the 300 px pane
             b.clicked.connect(lambda *_, s=sym: self.insert(s))
             row.addWidget(b)
         row.addStretch(1)
@@ -1285,7 +1290,7 @@ class DimensionPanel:
         if dim.Type in ("Radius", "Diameter") or linear:
             row = QtWidgets.QHBoxLayout()
             self.round = QtWidgets.QButtonGroup(box)
-            for name in ("Radius", "Diameter", "Linear"):
+            for name in ("Radius", "Diameter", "Linear"):       # SolidWorks: Display As Radius / Diameter / Linear
                 b = QtWidgets.QToolButton(box)
                 b.setObjectName("SWDim" + name)
                 b.setText(name)
@@ -1305,6 +1310,7 @@ class DimensionPanel:
         self.thickness.setCurrentText(getattr(dim, "SWLineThickness", "") or "Use document")
         self.thickness.currentTextChanged.connect(self.rethick)
         lay.addWidget(self.thickness)
+        self.line_style_combo(box, lay, "DIM")
         self.lay.addWidget(box)
         if dim.Type in ("Diameter", "Radius", "Angle", "Angle3Pt"):
             self.text_position_group(dim)
@@ -1348,6 +1354,7 @@ class DimensionPanel:
         lay.addLayout(row)
         self.doc_gap.toggled.connect(self.redocgap)
         DL.sets(self.doc_gap, False, self.gap, self.beyond)      # a gap typed is the dimension's own
+        self.line_style_combo(box, lay, "EXT")
         self.lay.addWidget(box)
 
     def break_group(self, box, lay):
@@ -1533,6 +1540,27 @@ class DimensionPanel:
         self.dim.Type = kind
         self.dim.FormatSpec = fs
 
+    def line_style_combo(self, box, lay, which):
+        """Leaders tab: the line style of the dimension line ("DIM") or the extension lines ("EXT"), shown only
+        while drawdimlines.DIM_LINE_STYLES is on (SolidWorks' Leader/Dimension and Extension Line Style)."""
+        from . import drawdimlines as L
+        if not L.DIM_LINE_STYLES:
+            return None
+        prop = L.DIM_STYLE if which == "DIM" else L.EXT_STYLE
+        c = QtWidgets.QComboBox(box)
+        c.setObjectName("SWDimLineStyle" if which == "DIM" else "SWExtLineStyle")
+        c.setToolTip("Line style")
+        c.addItems(L.LINE_STYLES)
+        c.setCurrentText(L.line_style(self.dim, prop))
+
+        def go(text):
+            self.change(lambda: L.set_line_style(self.dim, prop, text))
+            QtCore.QTimer.singleShot(200, L.apply_all)
+        c.currentTextChanged.connect(go)
+        lay.addWidget(c)
+        setattr(self, "dim_line_style" if which == "DIM" else "ext_line_style", c)
+        return c
+
     def rethick(self, text):
         def go():
             _sprop(self.dim, "SWLineThickness", text, "leader line thickness")
@@ -1581,7 +1609,7 @@ class DimensionPanel:
         self.units.currentTextChanged.connect(self.revalue)
         lay.addWidget(self.own_units)
         lay.addWidget(self.units)
-        at = self.lay.indexOf(fonts_box)
+        at = self.lay.indexOf(fonts_box)        # SolidWorks' Other tab: Override Units, Text Fonts, Options, Layer
         self.lay.insertWidget(at if at >= 0 else self.lay.count(), box)
         box, lay = D._group("Options", self.form)
         self.read_only = QtWidgets.QCheckBox("Read only", box)
@@ -1701,3 +1729,27 @@ def open_for(dim, others=()):
     Gui.Control.showDialog(panel)
     D.VIEW_PM[:] = [panel]
     return panel
+
+
+try:    # SolidWorks: an arc condition Min / Max puts the extension line on that side of the circle (drawarcext, off by default)
+    import sys as _fw_sys
+    from . import drawarcext as _fw_arcext
+    _fw_arcext.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawdimpm.py:arcext install", _fw_err)
+
+
+try:    # SolidWorks: Primary Value of a model dimension changes the model (drawdimprimary, off by default)
+    import sys as _fw_sys
+    from . import drawdimprimary as _fw_primary
+    _fw_primary.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawdimpm.py:primary install", _fw_err)
+
+
+try:    # SolidWorks: bend length, Foreshortened and second outside arrow on radius/diameter (drawradleader, off by default)
+    import sys as _fw_sys
+    from . import drawradleader as _fw_radleader
+    _fw_radleader.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("drawdimpm.py:radleader install", _fw_err)

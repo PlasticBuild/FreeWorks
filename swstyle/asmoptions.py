@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""System Options > Assemblies, the settings that change how assemblies behave.
 
+Defaults are the ones read on Ati's PC (SolidWorks 2024, 2026-10-31): Move components by dragging
+on, Optimize component placement when adding mates on, Allow creation of misaligned mates on,
+Change mate alignments on edit: Always.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Move components by dragging: a drag on an under defined component in the graphics area moves it
+  within its mates (FreeCAD's active assembly, its EnableMovement). Off: the drag does nothing.
+- Optimize component placement when adding mates: of the two alignments a new mate can take, the
+  one that moves the components least is kept. Off: the mate keeps the alignment of the picks.
+- Allow creation of misaligned mates: a Concentric mate that over defines the assembly only because
+  its axis is a little off another Concentric's (two holes not quite on the pin's spacing) is made
+  as a misaligned mate: the axes stay parallel and the offset is shown. Off: over defining error.
+- Change mate alignments on edit: when an edited mate solves only the other way round, Always
+  flips it, Never leaves the error, Prompt asks.
+"""
 
 _FW_SEEN = set()
 
@@ -37,10 +37,10 @@ OPTIMIZE_PLACEMENT = "AsmOptimizePlacement"
 MISALIGNED = "AsmAllowMisaligned"
 ALIGN_ON_EDIT = "AsmChangeAlignmentOnEdit"      # "Always", "Never" or "Prompt"
 ALIGN_CHOICES = ("Always", "Never", "Prompt")
-IN_CONTEXT = "AsmInContextTransparency"
+IN_CONTEXT = "AsmInContextTransparency"         # SolidWorks' Display option, three choices
 IN_CONTEXT_CHOICES = ("Opaque assembly", "Maintain assembly transparency", "Force assembly transparency")
 IN_CONTEXT_LEVEL = "AsmInContextLevel"          # % for Force assembly transparency
-SPEEDPAK_OPACITY = "AsmSpeedPakCircleOpacity"
+SPEEDPAK_OPACITY = "AsmSpeedPakCircleOpacity"   # SolidWorks 2025: the SpeedPak graphics circle's opacity, 10..100 %
 SAVE_EXTERNAL = "AsmSaveNewExternal"            # Save new components to external files
 UPDATE_GRAPHICS = "AsmUpdateGraphicsOnSave"     # Update model graphics when saving files
 LDR_UPDATE = "AsmLDRCheckUpdate"                # Automatically check and update all components in LDR
@@ -76,7 +76,7 @@ def align_on_edit():
 
 
 def _old(text, default):
-    ""
+    """A value set on this page before the row worked (FreeWorks kept it under its label)."""
     try:
         from . import optionspages
         return optionspages.stored("Assemblies", text, default)
@@ -162,8 +162,8 @@ def speedpak_opacity():
 
 
 def display_rows():
-    ""
-
+    """Options > Display: Assembly transparency for in context edit and its level, as SolidWorks
+    lists them on its Display page."""
     from .optionspages import Combo, NumberFn
     return [
         Combo(IN_CONTEXT, "Assembly transparency for in context edit", [(c, c) for c in IN_CONTEXT_CHOICES],
@@ -196,8 +196,8 @@ def install_display_rows():
 
 
 def page():
-    ""
-
+    """The Assemblies page for optionspages.system_pages, in SolidWorks 2024's order (read on
+    Ati's PC, 2026-11-05)."""
     from .optionspages import BoolFn, Combo
     bool_fn = lambda key, default: ((lambda: _p().GetBool(key, default)), (lambda v: _p().SetBool(key, bool(v))))
     return [
@@ -283,8 +283,8 @@ def _setting_base():
 
 
 class CheckNumber(_setting_base()):
-    ""
-
+    """A check box with a whole number after it (SolidWorks' threshold rows), over read() -> (on,
+    n) and write((on, n)). The number goes grey with the check off."""
 
     def __init__(self, key, text, read, write, tip=""):
         super().__init__("", key, None, text, tip)
@@ -328,8 +328,8 @@ class CheckNumber(_setting_base()):
 
 
 class ComboText(_setting_base()):
-    ""
-
+    """A label, a drop-down (when choices) and a text box (SolidWorks' Prefix / Suffix rows), over
+    read() -> (choice, text) and write((choice, text))."""
 
     def __init__(self, key, text, choices, read, write, tip=""):
         super().__init__("", key, None, text, tip)

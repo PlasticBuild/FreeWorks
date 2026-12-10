@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The Simulation tab follows the active study's type, as SolidWorks' CommandManager does.
 
+A button or flyout entry the study type cannot use is not shown (it was greyed: Ati's rule, greyed counts as dead):
 
+- Static and Nonlinear: External Loads (Force, Pressure, Gravity, Centrifugal Force, Bearing Load, Temperature); no heat loads.
+- Thermal: Thermal Loads (Temperature, Convection, Heat Flux, Heat Power, Radiation, Initial Temperature) in place of
+  External Loads; no Fixtures (a thermal study has none).
+- Frequency and Buckling: Fixtures and External Loads without the temperature and heat loads.
+- Drop Test: no Fixtures or External Loads (its Setup takes the drop); Fatigue: no Fixtures, loads, connections,
+  shells or mesh tools (its events reuse static studies), no nonlinear material or solver control.
+- A part study has no Component Interaction, Spring, Pin or Bolt connector (they join the parts of an assembly).
+- Delete Mesh shows once there is a mesh, Delete Results once there are results.
 
-
-
-
-
-
-
-
-
-
-
-
+The ribbon page's buttons and the flyout menus ask fits(key); the page is laid out again when the active study (or
+its type, or its mesh) changes. Without an active study everything shows as before."""
 
 _FW_SEEN = set()
 

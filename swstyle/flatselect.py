@@ -1,28 +1,28 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' picked-face fill: one flat blue, whatever the angle.
 
+FreeCAD adds its selection colour to the face's own lit colour, so a picked face got lighter or
+darker as the view turned (Ati, 11-09: "the orange/blue fill changes shade with the viewing angle,
+SolidWorks does not"). Here every picked face gets an unlit copy of its own triangles in
+SolidWorks' blue (#0093fd, Ati's SolidWorks: a picked face reads 0,147,253 all over), drawn at the
+face's depth so the model's lit fill behind it loses the depth test while its edges, drawn later
+at the same depth, still show. The triangles are the ones FreeCAD already made for the face (a
+coarse tessellate() returns the mesh in place), so the copy lies exactly on the face.
 
+A picked model edge is drawn the same way in the same blue, a little wider than the model's lines
+(FreeCAD lights it into a darker blue, 10,118,244), pulled a hair towards the viewer so it wins
+over the black model edge it lies on while edges behind the part stay hidden. A part or feature
+picked in the tree fills all its faces, as SolidWorks does. The fill sits just in front of the
+model's own faces (polygon offset 0.5 against their 1), so the model's edges stay drawn on it.
+The colours are SolidWorks' own settings, read from Ati's SolidWorks colour scheme (Blue Highlight):
+a picked face is Options > Colors > Selected Face, Shaded (#0080FF, Mod/FreeWorks SelectedFaceShaded),
+shown as SolidWorks shows it, lifted by its shading to 0,168,255 on screen (Ati's own SolidWorks 2026
+recording, video-study ati-desktop-1722 f003); a picked edge is Selected Item 1 (#53A9FF, View
+SelectionColor), drawn as set, like SolidWorks' lines.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Off in sketch edit (the sketcher draws its own selection) and above MAX_FACES picked faces.
+Param FlatSelection (default on).
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -47,9 +47,9 @@ from . import paths
 SETTING = "FlatSelection"
 COLOUR = (0.0, 168 / 255.0, 1.0)      # when the setting cannot be read
 VIEW = "User parameter:BaseApp/Preferences/View"
-FACE_SETTING = "SelectedFaceShaded"
+FACE_SETTING = "SelectedFaceShaded"   # Mod/FreeWorks: SolidWorks' Selected Face, Shaded
 FACE_DEFAULT = 0x0080FFFF
-SHADE_LIFT = 168 / 128.0
+SHADE_LIFT = 168 / 128.0              # SolidWorks shows its #0080FF picked face as 0,168,255
 FILL_OFFSET = 0.5       # the model's faces sit at polygon offset 1: the fill sits in between
 # (FreeCAD 1.1 draws the faces at factor 0.2, units 1: a fill at 0.5 / 0.5 sat BEHIND a face seen at a
 # slant and never showed; the fill now takes half the model's own offset, read from the scene)
@@ -71,7 +71,7 @@ def _rgb(packed):
 
 
 def selected_colour():
-    ""
+    """A picked face on screen: Selected Face, Shaded, lifted as SolidWorks' shading lifts it."""
     try:
         packed = paths.params().GetUnsigned(FACE_SETTING, FACE_DEFAULT)
         return tuple(min(1.0, c * SHADE_LIFT) for c in _rgb(packed))
@@ -171,7 +171,7 @@ def _picked_faces(edges=None):
                     continue
                 if leaf == "":
                     if _suppressed_pick(obj, sub):
-                        continue
+                        continue                # SolidWorks: a suppressed feature picked in the tree lights nothing
                     try:
                         whole = Part.getShape(obj, sub)
                     except Exception as _fw_err:

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert (and two File) menu entries that FreeCAD has no command for, as rough matches.
 
-
-
-
-
-
-
-
+Insert: Features > Imported..., FeatureWorks > Recognize Features... / Options..., Reference Geometry >
+Mate Reference..., Weldments > Fillet Bead..., Mesh > Decimate Mesh Body..., Exploded View... (a
+multibody part), Explode Line Sketch, Mirror Part..., Sketch From Drawing, DXF/DWG..., Design Study >
+Parameters..., Tables > Bill of Materials... / Excel Design Table / Title Block Table... / General
+Tolerance... (in a part), Object..., Hyperlink...
+File: Publish to 3D Viewer (a web page anyone opens in a browser), Share... (a copy to send).
+"""
 
 _FW_SEEN = set()
 
@@ -554,7 +554,7 @@ class FilletBead:
 
     @staticmethod
     def _more(obj):
-        ""
+        """SolidWorks' Tangent propagation and Other Side (added later: old files get them on open)."""
         add = obj.addProperty
         if "TangentPropagation" not in obj.PropertiesList:
             add("App::PropertyBool", "TangentPropagation", "Fillet Bead", "Add the faces tangent to the picked ones")
@@ -709,9 +709,9 @@ def _centre(o):
 
 
 def _explode_step(doc, step):
-    ""
-
-
+    """One step, SolidWorks' way: Regular (move along the direction, and turn by the rotation angle
+    about the rotation axis, through each body's own centre or the step's centre) or Radial (each body
+    moves out from the step's centre, square to the direction)."""
     bodies = [doc.getObject(n) for n in step["bodies"]]
     bodies = [o for o in bodies if o is not None]
     if not bodies:
@@ -778,19 +778,19 @@ MIRROR_TRANSFER = (("SolidBodies", "Solid bodies", True), ("SurfaceBodies", "Sur
 
 
 def mirror_part(source_doc, source, normal, base=V(0, 0, 0), name=None, transfer=None):
-    ""
-
-
+    """A new part: the mirror image of source (linked when the source is saved, else a copy).
+    transfer: SolidWorks' Transfer choices ({"SolidBodies": True, "Planes": False, ...}), carried by the
+    linked Insert Part."""
     new = App.newDocument(name or ("Mirror" + source_doc.Name))
     src = None
     if source_doc.FileName:
-
+        # linked as SolidWorks does: an Insert Part of the saved file (an App::Link to another document
         # needs the new part saved first), so later changes to the original come through on rebuild
         try:
             from . import insertpart, surfacefeatures
             src = surfacefeatures.make(insertpart.INSERT_PART, new, edit=False, File=source_doc.FileName,
                                        **dict(transfer or {}))
-
+            # fh210: SolidWorks names the inserted part "<part file name>->" (the source's body name was used)
             src.Label = (os.path.splitext(os.path.basename(source_doc.FileName))[0] or source.Label) + "->"
             if src.Shape.isNull():
                 raise RuntimeError("nothing read")
@@ -819,9 +819,9 @@ def mirror_part(source_doc, source, normal, base=V(0, 0, 0), name=None, transfer
 
 # --------------------------------------------------------------------- Derive Part
 def derive_part(source_doc=None, edit=True):
-    ""
-
-
+    """SolidWorks' File > Derive Part: a new part (the default part template, as File > New makes it) whose first
+    feature is this part, inserted and linked (Insert Part, "<part>->"); its PropertyManager opens for the Transfer
+    choices. The part must have a file to link to: an unsaved part is saved first (Save As). Returns (doc, feature)."""
     src = source_doc or _doc()
     if src is None:
         return None, None
@@ -950,7 +950,7 @@ def _import_2d(doc, path):
 
 
 def insert_dxf_drawing(doc, path, page=None):
-    ""
+    """On a drawing: the file's geometry as a view on the sheet (SolidWorks puts it on the sheet)."""
     made = _import_2d(doc, path)
     shapes = [o for o in made if getattr(o, "Shape", None) is not None and not o.Shape.isNull()]
     if not shapes:
@@ -1103,8 +1103,8 @@ BOM_TEMPLATES = ("bom-standard", "bom-material")
 
 
 def part_bom(doc, start=1, increment=1, template="bom-standard"):
-    ""
-
+    """The part's bodies as a BOM; template bom-material keeps the MATERIAL column, bom-standard
+    drops it (SolidWorks' two stock templates). Item numbers start / increment as the PM says."""
     s, _ = _sheet(doc, "BillOfMaterials", "Bill of Materials")
     material = template == "bom-material"
     rows = [["ITEM NO.", "PART NUMBER", "DESCRIPTION"] + (["MATERIAL"] if material else []) + ["QTY."]]
@@ -1163,7 +1163,7 @@ def excel_design_table(doc, mode="auto", path=None, pick=False):
     from . import editextras
     if mode == "file" and path:
         try:
-
+            # a SolidWorks-style table (configurations down column A, D1@Sketch1 / $STATE@... headers)
             # makes the configurations
             from . import cmflows, dtoptions
             rows = dtoptions._read(path)
@@ -1178,7 +1178,7 @@ def excel_design_table(doc, mode="auto", path=None, pick=False):
         if path.lower().endswith(".csv"):
             s.importFile(path, ",", '"', "\\")
         else:
-
+            # FreeWorks' own .xlsx reader: stock importXLSX stops on a blank text cell
             from . import dtoptions
             rows = dtoptions._read(path)
             if rows:
@@ -1194,12 +1194,12 @@ def excel_design_table(doc, mode="auto", path=None, pick=False):
             configs.table(doc)
             cmflows.restore_table(doc)
             if App.GuiUp and pick:
-                cmflows.ask_auto_create(doc)
+                cmflows.ask_auto_create(doc)        # SolidWorks' Dimensions box: what goes in the table
         except Exception as error:
             App.Console.PrintLog("FreeCAD: auto-create design table: %s\n" % error)
     if mode == "blank":
         try:
-
+            # SolidWorks' Blank: an empty table on the part's configurations, filled in its window
             from . import configs, cmflows
             configs.table(doc)
             cmflows.restore_table(doc)
@@ -1485,7 +1485,7 @@ if Gui is not None:
             self.lay.addRow(self.found_list)
             self.found = []
             self.finish()
-
+            # fh183: Interactive (SolidWorks): only the features of the faces you pick are recognized
             self.mode.currentTextChanged.connect(lambda _t: self.run())
             if bodies:
                 self.run()
@@ -1593,7 +1593,7 @@ if Gui is not None:
                 ref = [None, ""]
                 if i < len(picks):
                     ref[:] = [picks[i][0], picks[i][1]]
-                    ent.setText(pmboxes.sw_name("%s %s" % (picks[i][0].Label, picks[i][1].split(".")[-1])))
+                    ent.setText(pmboxes.sw_name("%s %s" % (picks[i][0].Label, picks[i][1].split(".")[-1])))      # pick-450: SolidWorks' Face<1>
                 self.slots.append((ent, kind, align, ref))
             self.finish()
             Gui.Selection.addObserver(self)
@@ -1602,7 +1602,7 @@ if Gui is not None:
             for ent, kind, align, ref in self.slots:
                 if ref[0] is None:
                     ref[:] = [App.getDocument(doc).getObject(name), sub]
-                    ent.setText(pmboxes.sw_name("%s %s" % (ref[0].Label, sub.split(".")[-1])))
+                    ent.setText(pmboxes.sw_name("%s %s" % (ref[0].Label, sub.split(".")[-1])))      # pick-450: SolidWorks' Face<1>
                     break
 
         def _done(self):
@@ -1625,7 +1625,7 @@ if Gui is not None:
 
     # ------------------------------------------------------------- Fillet Bead
     class _BoxClicks(QtCore.QObject):
-        ""
+        """A click in a selection box makes it the one picks go to, as in SolidWorks."""
 
         def __init__(self, pm):
             super().__init__()
@@ -1667,7 +1667,7 @@ if Gui is not None:
             self.set2.items = []
             self.lay.addRow(QtWidgets.QLabel("Face Set 2"))
             self.lay.addRow(self.set2)
-
+            # SolidWorks' Other Side box: a second bead across the joint, its own size
             self.other = QtWidgets.QCheckBox("Other Side")
             self.other.setObjectName("SWWEBeadOtherSide")
             self.lay.addRow(self.other)
@@ -1736,7 +1736,7 @@ if Gui is not None:
 
     # ------------------------------------------------------------- Decimate
     class PartBOMPM(_PM):
-        ""
+        """SolidWorks' Bill of Materials PM in a part: Table Template and Item Numbers."""
 
         def __init__(self):
             super().__init__("Bill of Materials", _drawn("TABLES_BOM"))
@@ -1762,7 +1762,7 @@ if Gui is not None:
             return True
 
     class GeneralTolerancePM(_PM):
-        ""
+        """SolidWorks' General Tolerance PM: the standard and the tolerance class."""
 
         def __init__(self):
             super().__init__("General Tolerance", _drawn("TABLES_GENERAL_TOLERANCE"))
@@ -1825,7 +1825,7 @@ if Gui is not None:
             self.distance.setValue(50.0)
             self.distance.setSuffix(" mm")
             self.lay.addRow("Explode distance", self.distance)
-
+            # SolidWorks: Explode Step Type (Regular / Radial) and the step's rotation
             self.kind = QtWidgets.QComboBox()
             self.kind.setObjectName("SWExplodeStepType")
             self.kind.addItems(["Regular step (translate and rotate)", "Radial step"])
@@ -1921,7 +1921,7 @@ if Gui is not None:
             if self.face is not None:
                 self.plane.insertItem(0, "Picked face")
                 self.plane.setCurrentIndex(0)
-
+            # fh210: SolidWorks mirrors about the plane picked before the command (a plane in the tree too)
             self.datum = _picked_plane() if self.face is None else None
             if self.datum is not None:
                 if self.plane.findText(self.datum[0]) >= 0:
@@ -1929,7 +1929,7 @@ if Gui is not None:
                 self.plane.insertItem(0, self.datum[0])
                 self.plane.setCurrentIndex(0)
             self.lay.addRow("Mirror plane", self.plane)
-
+            # SolidWorks' Transfer box: what the mirrored part carries over from the original
             group = QtWidgets.QGroupBox("Transfer")
             gl = QtWidgets.QVBoxLayout(group)
             self.transfer = {}
@@ -1940,7 +1940,7 @@ if Gui is not None:
                 gl.addWidget(cb)
                 self.transfer[key] = cb
             self.lay.addRow(group)
-
+            # fh210: SolidWorks' Link box: Break link to original part (unticked: the mirror follows the part)
             group = QtWidgets.QGroupBox("Link")
             gl = QtWidgets.QVBoxLayout(group)
             self.break_link = QtWidgets.QCheckBox("Break link to original part")
@@ -1963,7 +1963,7 @@ if Gui is not None:
             elif self.datum is not None and text == self.datum[0]:
                 normal, base = self.datum[1], self.datum[2]
             else:
-                normal = {"Right Plane": V(1, 0, 0), "Top Plane": V(0, 0, 1), "Front Plane": V(0, 1, 0)}[text]
+                normal = {"Right Plane": V(1, 0, 0), "Top Plane": V(0, 0, 1), "Front Plane": V(0, 1, 0)}[text]   # FreeWorks planes
                 base = V(0, 0, 0)
             transfer = {k: cb.isChecked() for k, cb in self.transfer.items()}
             if self.break_link.isChecked() and doc.FileName:
@@ -2083,7 +2083,7 @@ if Gui is not None:
             super().__init__("Excel Design Table", "TABLES_DESIGN_TABLE")
             self.group = QtWidgets.QButtonGroup(self.form)
             self.radios = {}
-
+            # SolidWorks titles this first box "Source" (then Edit Control and Options, from dtoptions)
             source = QtWidgets.QGroupBox("Source")
             source.setObjectName("SWDesignTableSource")
             inside = QtWidgets.QVBoxLayout(source)
@@ -2124,7 +2124,7 @@ if Gui is not None:
             from . import configmanager
             t = configmanager.table(_doc())
             if t is not None and t.sheet is s:
-
+                # SolidWorks opens the table to fill in: the design table window
                 QtCore.QTimer.singleShot(0, lambda: configmanager.edit_table(t))
             else:
                 QtCore.QTimer.singleShot(0, lambda: Gui.ActiveDocument.setEdit(s.Name))
@@ -2236,7 +2236,7 @@ if Gui is not None:
     def _explode_line():
         doc = _doc()
         try:        # pkg302 (Assemblies, patch-merge): in an exploded assembly the CommandManager's
-            from . import asmcore, asmexplines
+            from . import asmcore, asmexplines      # button opens SolidWorks' Route Line PM, as the Insert menu does
             asm = asmcore.assembly_of(doc)
             if asm is not None and asmexplines._ax().exploded_view(asm) is not None:
                 asmexplines.start(asm)
@@ -2273,7 +2273,7 @@ if Gui is not None:
             App.Console.PrintMessage("Markup File: %d markup(s) brought in\n" % len(made))
 
     def _decal():
-        from . import decalpm
+        from . import decalpm       # SolidWorks' Decals PropertyManager
         decalpm.command()
 
     def _hyperlink():
@@ -2318,7 +2318,7 @@ if Gui is not None:
 
     def _mate_reference():
         # the one Mate Reference PropertyManager (asmrefgeom): its references are the kind an
-
+        # assembly matches by name when the part is inserted, as SolidWorks does
         try:
             from . import asmrefgeom
             asmrefgeom.edit_mate_reference(doc=_doc())
@@ -2405,7 +2405,7 @@ def register():
     if Gui is None:
         return
     try:
-        from . import decalpm
+        from . import decalpm       # decals follow their face when the part changes (SolidWorks)
         decalpm.install()
     except Exception as error:
         App.Console.PrintLog("FreeCAD: decal follow not installed: %s\n" % error)

@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The fields of SolidWorks' Spline and Style Spline PropertyManagers, for FreeWorks' splines.
 
+Used by the pages of the running Spline and Style Spline tools (nativepms) and by the sketch
+entity page when a spline is picked with no tool running (relationspm), as in SolidWorks, where
+both show the same Options and Parameters:
 
+- Options: Show Curvature, Maintain Internal Continuity, Proportional (For construction is the
+  host's own box).
+- Parameters: Spline point (Control vertex on a style spline), X, Y, Tangent Weighting 1 and 2,
+  Tangent radial direction, Tangent Driving, Reset This Handle, Reset All Handles, Relax Spline.
 
-
-
-
-
-
-
-
-
-
-
-
+Every edit is one undo step. While a spline is being placed, Parameters follows the newest point
+read-only. The spline API is fwsketch.splineedit (spline-land02 to 04); calls it lacks hide their
+fields rather than show them dead.
+"""
 
 _FW_SEEN = set()
 
@@ -39,13 +39,23 @@ def _params():
     return App.ParamGet(PARAMS)
 
 
+def curvature_control_on():
+    """Spline Parameters: Radius of curvature at the spline point (SOLIDWORKS). Off by default:
+    User parameter .../Sketcher/General, FwSplineCurvatureControl."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(
+            "FwSplineCurvatureControl", False)
+    except Exception:
+        return False
+
+
 def _edit_api():
     from .fwsketch import splineedit
     return splineedit
 
 
 def is_fw_spline(sketch, geo):
-    ""
+    """A FreeWorks spline or style spline (the ones these fields can edit)."""
     try:
         return geo is not None and geo >= 0 and _edit_api().is_spline(sketch, geo)
     except Exception:
@@ -92,9 +102,9 @@ class SplineFields(QtCore.QObject):
         options.content.addWidget(self.curvature)
         self.continuity = QtWidgets.QCheckBox("Maintain Internal Continuity", body)
         self.continuity.setObjectName("SWSplineContinuity")
-        self.continuity.setChecked(True)
+        self.continuity.setChecked(True)        # SolidWorks: on for every new spline
         options.content.addWidget(self.continuity)
-
+        # SolidWorks has Proportional at the foot of Parameters, under Relax Spline
         self.proportional = QtWidgets.QCheckBox("Proportional", parameters.body)
         self.proportional.setObjectName("SWSplineProportional")
         self.proportional.setChecked(p.GetBool("SplineProportional", False))
@@ -135,6 +145,11 @@ class SplineFields(QtCore.QObject):
         self.weight1 = row("Tangent Weighting 1", number("SWSplineWeight1", 1, 10000, " %", 0))
         self.weight2 = row("Tangent Weighting 2", number("SWSplineWeight2", 1, 10000, " %", 0))
         self.angle = row("Tangent radial direction", number("SWSplineAngle", -360, 360, "°"))
+        self.radius = row("Radius of curvature", number("SWSplineRadiusOfCurvature", 0.0, 1e7, " mm", 3))
+        self.radius.setToolTip("Both sides of the spline point get this radius; its handle lengths change")
+        self.radius.setSpecialValueText("Straight")
+        self.radius.setVisible(False)
+        self.labels[self.radius].setVisible(False)
         self.driving = QtWidgets.QCheckBox("Tangent Driving", g.body)
         self.driving.setObjectName("SWSplineTangentDriving")
         g.content.addWidget(self.driving)
@@ -158,6 +173,7 @@ class SplineFields(QtCore.QObject):
         self.index.valueChanged.connect(lambda *a: self.fill())
         self.x.valueChanged.connect(self._point)
         self.y.valueChanged.connect(self._point)
+        self.radius.valueChanged.connect(self._curvature)
         for w in self.tangent_rows:
             w.valueChanged.connect(self._tangent)
         self.relax_button.clicked.connect(self._relax)
@@ -253,7 +269,7 @@ class SplineFields(QtCore.QObject):
             for w in (self.x, self.y):
                 w.setReadOnly(not editable)
             # no dead (greyed) controls: what cannot act yet is not shown. While the spline is
-
+            # placed there is no handle; Reset is there once a handle is driven, as SolidWorks
             # offers it only then
             has_handle = editable and tangent is not None
             if not self.style:
@@ -261,6 +277,17 @@ class SplineFields(QtCore.QObject):
                     w.setEnabled(True)
                     w.setVisible(has_handle)
                     self.labels[w].setVisible(has_handle)
+            show_radius = (has_handle and not self.style and curvature_control_on()
+                           and hasattr(_edit_api(), "set_curvature"))
+            if show_radius:
+                try:
+                    k_in, k_out = _edit_api().side_curvatures(self.sketch, self.geo, i)
+                    k = k_out if k_out is not None else k_in
+                    self.radius.setValue(1.0 / abs(k) if k and abs(k) > 1e-12 else 0.0)
+                except Exception:
+                    show_radius = False
+            self.radius.setVisible(show_radius)
+            self.labels[self.radius].setVisible(show_radius)
             driven = set(info.get("driven", ())) if editable else set()
             self.driving.setChecked(i in driven)
             self.driving.setEnabled(True)
@@ -344,6 +371,13 @@ class SplineFields(QtCore.QObject):
         else:
             self._edit("Spline handle", lambda: api.set_tangent(self.sketch, self.geo, i, angle, w1))
 
+    def _curvature(self, *args):
+        if self._busy() or self.style or self.radius.value() <= 0:
+            return
+        api = _edit_api()
+        i, r = self.index.value() - 1, self.radius.value()
+        self._edit("Spline curvature", lambda: api.set_curvature(self.sketch, self.geo, i, r))
+
     def _undrive(self, indexes, label):
         api = _edit_api()
         if self.geo is None or not hasattr(api, "undrive"):
@@ -355,7 +389,7 @@ class SplineFields(QtCore.QObject):
         self._edit(label, go)
 
     def _driving(self, on):
-
+        # SolidWorks: clearing Tangent Driving frees the handle; ticking it makes the handle's
         # present direction and weight drive the spline there
         if self._filling:
             return

@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' multi-pick with the mouse in the graphics area.
 
-
-
-
-
-
-
-
-
-
-
-
+- Shift+click adds to what is picked, as Ctrl+click does (SolidWorks takes both; the narrations of
+  the SW2026 videos use Shift: "hold Shift, select both circles, Equal"). FreeCAD took Shift+click on
+  a part as a plain click and dropped the rest of the pick. A Shift+click on the model is handed to
+  FreeCAD as a Ctrl+click; a Shift press on empty space is left alone (Shift+box adds there).
+- In a sketch, a plain click picks only the entity under the pointer (FreeCAD's Sketcher added it
+  to the pick every time; a page that gathers picks, such as Add Relations or Mirror Entities,
+  still adds them), and Ctrl+click or Shift+click on an entity that is picked already takes
+  it off (FreeCAD kept it).
+Left alone in a 3D sketch, while a sketch tool or dimension tool has its own cursor on the view, for drags (a press
+and release more than DRAG_PX apart) and with Alt. Mod/FreeWorks MultiPick false switches it off.
+"""
 
 _FW_SEEN = set()
 
@@ -105,8 +105,8 @@ def _in_3d_sketch():
 
 
 def _collecting(shell):
-    ""
-
+    """A page that gathers picks is open in the sketch (Add Relations, Mirror Entities, Offset...):
+    there a plain click adds, as in SolidWorks."""
     try:
         rel = getattr(shell, "relations_pm", None)
         if rel is not None and getattr(rel, "_add", None):

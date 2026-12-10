@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Linear Dynamic studies, as SolidWorks has them (New Study > Linear Dynamic: Modal Time History or Harmonic), on
+CalculiX's modal superposition.
 
-
-
-
-
-
-
-
-
-
-
+- The study holds the part, its material, Fixtures, External Loads and the mesh as a static study does.
+- Linear Dynamic Properties: the number of frequencies (the modes the response is built from), modal damping (a
+  ratio of critical damping for all modes) and, for Harmonic, the frequency range, the number of points and the
+  bias; for Modal Time History, the end time, the time increment and the load's variation with time (a curve of
+  time and factor).
+- Run solves the modes (*FREQUENCY) and then the response (*STEADY STATE DYNAMICS or *MODAL DYNAMIC). Each frequency
+  point (Harmonic: the amplitude of each component, with the sign of its real part) or each saved time step (Modal
+  Time History) becomes a plot step. Stress1, Displacement1 and Strain1 open at the step of the largest
+  displacement."""
 
 _FW_SEEN = set()
 
@@ -46,7 +46,7 @@ STEPS = "FwDynamicSteps"
 ANALYSES = ("Modal Time History", "Harmonic", "Random Vibration", "Response Spectrum Analysis")
 BASE = ("Random Vibration", "Response Spectrum Analysis")     # driven by a uniform base excitation, not the loads
 DIRECTIONS = ("X", "Y", "Z")
-COMBINATIONS = ("SRSS", "CQC", "Absolute Sum")
+COMBINATIONS = ("SRSS", "CQC", "Absolute Sum")                 # SolidWorks' Mode Combination Method
 G = 9806.65                                                    # 1 g in mm/s^2
 DEFAULTS = {"analysis": ANALYSES[1], "modes": 10, "damping": 2.0, "f_lo": 0.0, "f_hi": 1000.0, "points": 10,
             "bias": 3.0, "end": 0.1, "increment": 0.001, "curve": [[0.0, 1.0], [0.1, 1.0]], "saved": 50,
@@ -111,7 +111,7 @@ def new_study(doc, name, analysis_name=None, obj=None):
 
 
 def set_values(a, **kw):
-    ""
+    """Linear Dynamic Properties, checked as SolidWorks' PM checks them."""
     v = values(a)
     v.update(kw)
     if v["analysis"] not in ANALYSES:
@@ -289,7 +289,7 @@ def _imag(blocks, name):
 
 
 def _amplitude(re_, im):
-    ""
+    """A harmonic component's amplitude, with the sign of its real part (SolidWorks plots signed components)."""
     import math
     if im is None:
         return list(re_)
@@ -442,7 +442,7 @@ def participation(dat):
 
 
 def curve_at(points, f, loglog=True):
-    ""
+    """The curve's value at frequencies f (log-log between its points, as SolidWorks reads PSD curves; 0 outside)."""
     import numpy as np
     pts = np.array(points, dtype=float)
     f = np.asarray(f, dtype=float)

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2026's dismissed-messages icon on the status bar.
 
-
-
-
-
-
-
+When a message has been answered with "Don't show again", a small icon shows at the right of the
+status bar, left of 'Editing Part'. Hovering it gives how many messages are dismissed; a click opens
+Tools > Options > System Options > Messages/Errors/Warnings > Dismissed Messages, where they can be
+shown again. System Options > Messages/Errors/Warnings > Dismissed Messages > "Show dismissed messages
+icon in status bar" (on by default) turns the icon off.
+"""
 
 _FW_SEEN = set()
 

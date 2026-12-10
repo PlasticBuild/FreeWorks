@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""SolidWorks' Width mate tags: while the Mate PM fills Width selections and Tab selections, a small
+"Width Reference" tag sits on the groove's faces and a "Tab Reference" tag on the tab's, in the
+graphics area, following the view (rotate, zoom). They go when the PM closes or the lists clear."""
 
 _FW_SEEN = set()
 

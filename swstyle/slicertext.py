@@ -213,7 +213,7 @@ class TextTool:
         root = self.bed.root
         if self.node is not None and root is not None:
             try:
-                root.removeChild(self.node)
+                from . import scenedetach; scenedetach.detach_later(root, self.node)   # issue #17: not mid-traversal
             except Exception:
                 pass
         self.node = None

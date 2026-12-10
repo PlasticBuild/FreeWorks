@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:ns1="http://www.inkscape.org/namespaces/inkscape" xmlns:ns2="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:ns3="http://www.w3.org/1999/xlink" xmlns:ns5="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" width="64" height="64" viewBox="0 0 64 64" id="svg2" version="1.1" ns1:version="0.92.3 (2405546, 2018-03-11)" ns2:docname="Std_CoordinateSystem.svg">
+  <defs id="defs4">
+    <marker ns1:stockid="Arrow2Lend" orient="auto" refY="0" refX="0" id="marker4732" style="overflow:visible" ns1:isstock="true">
+      <path id="path4734" style="fill:#47ee47;fill-opacity:1;fill-rule:evenodd;stroke:#47ee4c;stroke-width:0.625;stroke-linejoin:round;stroke-opacity:1" d="M 8.7185878,4.0337352 -2.2072895,0.01601326 8.7185884,-4.0017078 c -1.7454984,2.3720609 -1.7354408,5.6174519 -6e-7,8.035443 z" transform="matrix(-1.1,0,0,-1.1,-1.1,0)" ns1:connector-curvature="0" />
+    </marker>
+    <marker ns1:stockid="Arrow2Lstart" orient="auto" refY="0" refX="0" id="Arrow2Lstart" style="overflow:visible" ns1:isstock="true">
+      <path id="path4174" style="fill:#202a33;fill-opacity:1;fill-rule:evenodd;stroke:#778a98;stroke-width:0.625;stroke-linejoin:round;stroke-opacity:1" d="M 8.7185878,4.0337352 -2.2072895,0.01601326 8.7185884,-4.0017078 c -1.7454984,2.3720609 -1.7354408,5.6174519 -6e-7,8.035443 z" transform="matrix(1.1,0,0,1.1,1.1,0)" ns1:connector-curvature="0" />
+    </marker>
+    <marker ns1:stockid="Arrow1Lstart" orient="auto" refY="0" refX="0" id="Arrow1Lstart" style="overflow:visible" ns1:isstock="true">
+      <path id="path4156" d="M 0,0 5,-5 -12.5,0 5,5 0,0 z" style="fill:#202a33;fill-opacity:1;fill-rule:evenodd;stroke:#778a98;stroke-width:1pt;stroke-opacity:1" transform="matrix(0.8,0,0,0.8,10,0)" ns1:connector-curvature="0" />
+    </marker>
+    <radialGradient ns1:collect="always" ns3:href="#linearGradient4067-6" id="radialGradient4081-3" cx="16.481266" cy="23.519165" fx="16.481266" fy="23.519165" r="6" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.63761699,0.70479955,-0.91978898,0.75319585,27.605199,-5.8113614)" />
+    <linearGradient id="linearGradient4067-6">
+      <stop style="stop-color:#788997;stop-opacity:1;" offset="0" id="stop4069-7" />
+      <stop style="stop-color:#3a4854;stop-opacity:1;" offset="1" id="stop4071-5" />
+    </linearGradient>
+  </defs>
+  <ns2:namedview id="base" pagecolor="#ffffff" bordercolor="#666666" borderopacity="1.0" ns1:pageopacity="0.0" ns1:pageshadow="2" ns1:zoom="3.77" ns1:cx="-68.196093" ns1:cy="70.847283" ns1:document-units="px" ns1:current-layer="layer1" showgrid="true" units="px" ns1:window-width="1853" ns1:window-height="1016" ns1:window-x="1433" ns1:window-y="27" ns1:window-maximized="1" ns1:snap-bbox="true">
+    <ns1:grid type="xygrid" id="grid3031" empspacing="2" visible="true" enabled="true" snapvisiblegridlinesonly="true" />
+  </ns2:namedview>
+  <metadata id="metadata7">
+    <rdf:RDF>
+      <ns5:Work rdf:about="">
+        <dc:format>image/svg+xml</dc:format>
+        <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage" />
+        <dc:title />
+      </ns5:Work>
+    </rdf:RDF>
+  </metadata>
+  <g ns1:label="Layer 1" ns1:groupmode="layer" id="layer1" transform="translate(0,-988.36216)">
+    <g id="g4036-9-5" transform="matrix(0.92040759,-0.64428531,1.0101525,0.70710678,-1.7070363,1006.0233)" style="fill:#93e345;stroke:#5fa618;stroke-width:1.75300193;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1">
+      <g id="g4033-8-3" transform="matrix(0.70857077,0.64561924,-0.7760537,0.70710678,30.848953,1.7173836)" style="fill:#93e345;stroke:#5fa618;stroke-width:1.75119007;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1">
+        <rect style="fill:#93e345;stroke:#5fa618;stroke-width:1.75119007;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1" id="rect3261-1-56" width="23" height="6" x="-25" y="-38" transform="scale(-1,-1)" />
+      </g>
+    </g>
+    <g id="g4036-9" transform="matrix(-0.64428531,-0.92040759,0.70710678,-1.0101525,13.661154,1054.0993)" style="fill:#70a4ca;stroke:#427ea9;stroke-width:1.75300193;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1">
+      <g id="g4033-8" transform="matrix(0.70857077,0.64561924,-0.7760537,0.70710678,30.848953,1.7173836)" style="fill:#70a4ca;stroke:#427ea9;stroke-width:1.75119007;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1">
+        <rect style="fill:#70a4ca;stroke:#427ea9;stroke-width:1.75119007;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1" id="rect3261-1" width="23" height="6" x="-25" y="-38" transform="scale(-1,-1)" />
+      </g>
+    </g>
+    <path style="fill:none;stroke:#95bbd5;stroke-width:2;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" d="m 28.999999,1020.3621 0,-27.99996" id="path4083-0" ns1:connector-curvature="0" ns2:nodetypes="cc" />
+    <path style="fill:none;stroke:#a0e161;stroke-width:2;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1;fill-opacity:1" d="m 32.03009,1021.3621 28,0" id="path4083-0-29" ns1:connector-curvature="0" ns2:nodetypes="cc" />
+    <g id="g4036-9-3" transform="matrix(0.89924477,-0.64428531,0.98692623,0.70710678,-5.6754163,1016.4337)" style="fill:#eb2c2c;stroke:#aa1010;stroke-width:1.77350962;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1">
+      <g id="g4033-8-5" transform="matrix(0.70857077,0.64561924,-0.7760537,0.70710678,30.848953,1.7173836)" style="fill:#eb2c2c;stroke:#aa1010;stroke-width:1.77167654;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1">
+        <rect style="fill:#eb2c2c;stroke:#aa1010;stroke-width:1.79764783;stroke-linecap:round;stroke-linejoin:round;stroke-miterlimit:4;stroke-opacity:1;stroke-dasharray:none;fill-opacity:1" id="rect3261-1-6" width="26.344721" height="5.3929434" x="12.011514" y="-22.444706" transform="matrix(-0.61733264,0.78670224,-0.61733264,-0.78670224,0,0)" />
+      </g>
+    </g>
+    <path style="fill:none;stroke:#eb5858;stroke-width:2;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1" d="M 9.1311957,1042.0679 28.433,1022.7771" id="path4083-0-2" ns1:connector-curvature="0" ns2:nodetypes="cc" />
+    <circle style="fill:url(#radialGradient4081-3);fill-opacity:1;fill-rule:nonzero;stroke:#778a98;stroke-width:2.00000095000000000" id="path11841-1" cx="19" cy="26" r="5" ns2:cx="19" ns2:cy="26" ns2:rx="5" ns2:ry="5" transform="translate(11.000001,996.36217)" />
+  </g>
+</svg>

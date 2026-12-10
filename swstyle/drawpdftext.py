@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: the sheet format's text as real text in a PDF (searchable, selectable, as SolidWorks').
 
-
-
-
+TechDraw draws the sheet format (its SVG) through Qt's SVG renderer, which writes its texts into a PDF as glyph
+outlines. While a PDF is written, the sheet format is drawn from a copy without its texts, and each text (the
+title block fields with their values) is written over it with QPainter.drawText, which a PDF keeps as text."""
 
 _FW_SEEN = set()
 

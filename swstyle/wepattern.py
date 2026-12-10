@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""Linear and Circular Pattern of bodies in a part without a Part Design body (a weldment's structure
+members, a multibody part), as SolidWorks 2025 patterns structure systems: Direction 1 (an edge or axis)
+with Spacing and Instances, or the Axis (a straight or round edge, an axis, a round face) with the Angle,
+Instances and Equal spacing; Bodies to Pattern. OK makes one copy per instance and body (a parametric
+copy that follows its source); a structure member's copies count in the cut list with it."""
 
 _FW_SEEN = set()
 

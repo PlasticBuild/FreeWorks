@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Tools > Find/Modify > Simplify... and Find and Replace Annotation...
 
+Simplify: the Simplification factor (0 to 1) against the model's size. Find Now lists what is
+smaller than that: in a part the fillets, chamfers and holes, in an assembly the components
+(by their size against the assembly's). Each found item has a tick box; Suppress suppresses the
+ticked ones in one Undo step (assembly components are suppressed as Suppress does, their mates
+with them).
 
-
-
-
-
-
-
-
-
+Find and Replace Annotation: Find what / Replace with, Match case. Find Next selects the next
+annotation (notes, text, labels) with the text; Replace changes the found one; Replace All all of them.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets

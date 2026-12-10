@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' live preview colours while a feature's PropertyManager is open.
 
+- A boss (Extrude, Revolve, Sweep, Loft, Hole Wizard's boss kinds...): the faces the feature adds
+  or changes are drawn in see-through yellow over the part, as SolidWorks' yellow preview.
+- A cut (Cut-Extrude, Revolved Cut, Swept Cut, Lofted Cut, Hole): the material the cut takes away
+  is drawn back in place as a see-through yellow volume, so the cut reads as SolidWorks' transparent
+  preview (the part is seen through it; FreeCAD has already taken the material out).
+- Detailed Preview (the eye) has its own drawing and options: this one stands down while it is on.
 
-
-
-
-
-
-
-
-
+install(view) is idempotent; propertymanager runs it on every refresh of the panel.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -163,8 +163,8 @@ class Preview(QtCore.QObject):
             self.overlay = None
 
     def _colour(self, kind):
-        ""
-
+        """optioncolors-1119: Options > Colors > Add Material (a boss) or Remove Material (a cut), else
+        Temporary Graphics Shaded, else SolidWorks' yellow."""
         try:
             from . import optionspages
             rgb = optionspages.kept_color("Add Material" if kind == "boss" else "Remove Material")

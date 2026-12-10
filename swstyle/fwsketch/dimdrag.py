@@ -1,14 +1,14 @@
-""
+"""Smart Dimension drags, SolidWorks' way (relations package 36, study 09), for fwsketch's tool.
 
+- With nothing picked yet, a press on an existing dimension (or relation glyph) and a drag moves
+  it, and the tool stays on. FreeCAD's own sketch view drags constraints when no C++ tool runs, so
+  the press, the moves and the release go to FreeCAD untouched: one "Drag Constraint" step.
+- A press on sketch geometry dragged to empty space makes no dimension: the tooltip "A dimension
+  could not be created from the selected items." by the pointer, and the tool and its picks stay.
 
-
-
-
-
-
-
-
-
+dimension.DimensionTool._filter calls filter(tool, obj, event) first; None means "carry on as
+before", True/False is the filter's answer.
+"""
 
 _FW_SEEN = set()
 
@@ -78,9 +78,14 @@ def _global(event):
         return event.globalPos()
 
 
+def _past_drag_threshold(start, event):
+    return (_global(event) - start).manhattanLength() >= QtWidgets.QApplication.startDragDistance()
+
+
 class _State:
     def __init__(self):
         self.native = False      # FreeCAD has the press: a constraint drag
+        self.native_start = None
         self.press = None        # (global point, preselection) of a press on geometry
         self.dragged = False
         self.tips = []           # tooltips shown, for tests
@@ -121,14 +126,18 @@ def filter(tool, obj, event):
             return False
         pre = _pre(tool.sketch)
         if pre is not None and pre[0] == "constraint" and _point_under(tool):
+            # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
             pre = None
-        if tool.empty() and pre is not None and pre[0] == "constraint":
+        if (tool.empty() and pre is not None and pre[0] == "constraint"
+                and 0 <= pre[1] < tool.sketch.ConstraintCount):
             s.native = True
+            s.native_start = _global(event)
+            s.dragged = False
             from . import trace
             trace.note("dimdrag native press %d" % pre[1])
             c = tool.sketch.Constraints[pre[1]]
             s.label = (pre[1], c.LabelDistance, c.LabelPosition)
-
+            # stock FreeCAD drags the label without an undo step: SolidWorks' move is one
             tool.sketch.Document.openTransaction(DRAG_STEP)
             return False                       # FreeCAD drags the dimension
         s.press = (_global(event), pre) if pre is not None and pre[0] == "geometry" else None
@@ -144,14 +153,16 @@ def filter(tool, obj, event):
         return None
     if t == QtCore.QEvent.MouseMove:
         if s.native:
+            if not s.dragged:
+                s.dragged = _past_drag_threshold(s.native_start, event)
             return False
         if s.press is not None and not s.dragged:
-            if (_global(event) - s.press[0]).manhattanLength() >= QtWidgets.QApplication.startDragDistance():
-                s.dragged = True
+            s.dragged = _past_drag_threshold(s.press[0], event)
         return None
     if t == QtCore.QEvent.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton:
         if s.native:
             if not s.ending:
+                s.dragged = s.dragged or _past_drag_threshold(s.native_start, event)
                 s.ending = True
                 QtCore.QTimer.singleShot(0, lambda: _after_native(tool))
             return False
@@ -161,7 +172,7 @@ def filter(tool, obj, event):
         drag_pick, s.drag_pick = getattr(s, "drag_pick", None), None
         if press is not None and s.dragged and drag_pick is not None and drag_pick[0] is not None \
                 and drag_pick[1] is not None:
-
+            # dragdim-1127 (GitHub #2): SolidWorks' click-drag: press on a line (or point, circle...), drag, release:
             # the dimension of what was pressed is placed where the button comes up, then the Modify box. Before,
             # the drag made no dimension, so the dimension seemed to vanish until the line was clicked again.
             s.dragged = False
@@ -207,12 +218,12 @@ def _drag_place(tool, pick, at, where):
         _fw_log("fwsketch/dimdrag.py:drag-place", _fw_err)
 
 
-CENTRE_SNAP_PX = 8.0
+CENTRE_SNAP_PX = 8.0     # SolidWorks: dimension text dropped this near the middle snaps to it
 
 
 def _centre_text(tool, index):
-    ""
-
+    """A length dimension's text dropped near the middle between its witness lines goes to the
+    middle (SolidWorks' text snap)."""
     sk = tool.sketch
     c = sk.Constraints[index]
     if c.Type not in ("Distance", "DistanceX", "DistanceY") or abs(c.LabelPosition) <= 1e-12:
@@ -232,34 +243,38 @@ def _after_native(tool):
     goes on with nothing picked."""
     s = state(tool)
     s.native = s.ending = False
+    s.native_start = None
+    dragged, s.dragged = s.dragged, False
     doc = tool.sketch.Document
     clicked = None
     try:
         index, distance, position = s.label
         c = tool.sketch.Constraints[index]
         moved = abs(c.LabelDistance - distance) > 1e-9 or abs(c.LabelPosition - position) > 1e-9
-        if moved:
+        if dragged and moved:
             _centre_text(tool, index)
             doc.commitTransaction()
         else:
             _drop_step(doc)
             from .modifybox import DIMENSIONAL
-            if c.Type in DIMENSIONAL:
+            if not dragged and c.Type in DIMENSIONAL:
                 clicked = index
     except Exception:
         _drop_step(doc)
     try:
         Gui.Selection.clearSelection()
+        if clicked is not None:
+            Gui.Selection.addSelection(tool.sketch, "Constraint%d" % (clicked + 1))
     except Exception as _fw_err:
         _fw_log("fwsketch/dimdrag.py:192", _fw_err)
     if clicked is not None:
-
+        # SolidWorks: with Smart Dimension on, a click (no drag) on a placed dimension opens its Modify
         # box and the tool stays on (user report via Ati 11-27: placed dimensions did not take clicks)
         sketch = tool.sketch
         s.clicked.append(clicked)
 
         def edit():
             from . import dimedit, toolbase as TB
-            if TB.active() is tool:
+            if TB.active() is tool and dimedit.edited_sketch()[1] == sketch:
                 dimedit.edit(sketch, clicked)
         QtCore.QTimer.singleShot(0, edit)

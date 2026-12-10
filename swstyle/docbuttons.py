@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The document window's own buttons at the top right of the graphics area, as SolidWorks 2024-2026 shows
+them on the strip the CommandManager tabs and the heads-up toolbar share (SolidWorks 2024 frame, and Ati's
+SolidWorks 2026 recording at 1920x1152: five grey glyphs about 26 px apart, the close cross about 13 px in
+from the view's right edge, on the heads-up toolbar's row):
 
+    Tile Left | Tile Right | minimize | restore | close      (Tile Top | Tile Bottom: displays one above the other)
 
-
-
-
-
-
-
-
-
-
+Every one works (no dead controls): the first two are SolidWorks' Tile buttons (doctile-1127: Tile Left / Right,
+or Tile Top / Bottom with displays one above the other; the document fills that half of the work area), minimize and restore act on the document window (the work area turns
+to separate windows, as Window > Cascade does), close closes the document (Ctrl+W). They show while the
+active document window fills the work area; a restored window has its own title bar buttons.
+Options: User Parameter:BaseApp/Preferences/Mod/SolidWorksStyle  DocumentWindowButtons (default True)."""
 
 _FW_SEEN = set()
 
@@ -35,7 +35,7 @@ from .widgets import FlatButton, alive, scaled, ui_scale
 Qt = QtCore.Qt
 T = style.T
 PARAM = "User parameter:BaseApp/Preferences/Mod/SolidWorksStyle"
-CELL = (26, 22)
+CELL = (26, 22)         # SolidWorks pixels: one button
 RIGHT = 6               # from the view's right edge to the close button's right side
 _state = {"bar": None}
 
@@ -103,18 +103,18 @@ def glyph_left_panel(painter, rect, widget):
     _panel(painter, rect, widget, True)
 
 
-
-
+# ---------------------------------------------------------------- doctile-1127: SolidWorks' Tile buttons
+# The two buttons left of a document window's Minimize are SolidWorks' Tile buttons (SolidWorks 2012 What's New,
 # "Tiling Windows in Displays": "Click ... Tile Left, Tile Right, Tile Top, or Tile Bottom in the document window's
 # title bar"; "You can tile a document window so it occupies half of one display, or all available space on one of
 # two displays"; displays one above the other give Tile Top and Tile Bottom, otherwise Tile Left and Tile Right).
-
+# Ati's SolidWorks 2024 (11-27, monitors one above the other): a window with an up arrow and one with a down arrow;
 # a click puts that document in the top (bottom) part of the graphics area, the other document goes in the rest,
 # and a click in either makes it the active document.
 
 def stacked():
-    ""
-
+    """True when another display sits above or below the one FreeCAD is on (SolidWorks then shows Tile Top /
+    Tile Bottom); False for one display or displays side by side (Tile Left / Tile Right)."""
     try:
         mw = Gui.getMainWindow()
         scr = mw.screen() if mw is not None and hasattr(mw, "screen") else QtGui.QGuiApplication.primaryScreen()
@@ -133,8 +133,8 @@ def stacked():
 
 
 def _tile_glyph(painter, rect, widget, first):
-    ""
-
+    """A window (title bar drawn thick) with a small solid arrow toward the side it tiles to: up / down when the
+    displays are one above the other, left / right otherwise (SolidWorks 2024)."""
     vertical = stacked()
     painter.save()
     painter.setRenderHint(QtGui.QPainter.Antialiasing, False)
@@ -256,7 +256,7 @@ def tile_second():
 
 
 class TitleTiles(QtWidgets.QWidget):
-    ""
+    """The two Tile buttons on a restored document window's own title bar, left of its Minimize (SolidWorks)."""
 
     def __init__(self, sub):
         super().__init__(sub)
@@ -445,7 +445,7 @@ def close_document():
 
 class DocButtons(QtWidgets.QWidget):
     ITEMS = (
-
+        # doctile-1127: SolidWorks' Tile Left / Right (Top / Bottom with displays one above the other)
         ("tile_first", "Tile Left", glyph_tile_first, tile_first),
         ("tile_second", "Tile Right", glyph_tile_second, tile_second),
         ("minimize", "Minimize", glyph_doc_minimize, minimize_document),
@@ -549,6 +549,9 @@ class _TitleStyle(QtWidgets.QProxyStyle):
     in the text colour, close turning red under the mouse."""
 
     def drawComplexControl(self, control, option, painter, widget=None):
+        # PySide can wrap Qt's optional widget argument as a layout item.
+        if widget is not None and not isinstance(widget, QtWidgets.QWidget):
+            widget = None
         if control != QtWidgets.QStyle.CC_TitleBar or not isinstance(option, QtWidgets.QStyleOptionTitleBar):
             return super().drawComplexControl(control, option, painter, widget)
         try:
@@ -558,6 +561,9 @@ class _TitleStyle(QtWidgets.QProxyStyle):
             super().drawComplexControl(control, option, painter, widget)
 
     def drawPrimitive(self, element, option, painter, widget=None):
+        # PySide can wrap Qt's optional widget argument as a layout item.
+        if widget is not None and not isinstance(widget, QtWidgets.QWidget):
+            widget = None
         if element == QtWidgets.QStyle.PE_FrameWindow:
             painter.save()
             painter.setPen(QtGui.QPen(T.line_mid, 1))
@@ -604,8 +610,14 @@ class _TitleStyle(QtWidgets.QProxyStyle):
         if widget is not None:
             p.setFont(widget.font())
         p.setPen(ink)
+        title = opt.text
+        try:
+            from . import swtitles      # sidebyside-050 r3: "Sketch4 of Part1 *", "Part1:2" (off by default)
+            title = swtitles.text(widget, title)
+        except Exception as _fw_err:
+            _fw_log("docbuttons.sw-title", _fw_err)
         p.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft,
-                   p.fontMetrics().elidedText(opt.text, Qt.ElideRight, text_rect.width()))
+                   p.fontMetrics().elidedText(title, Qt.ElideRight, text_rect.width()))
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         for sc, kind, r in buttons:
             hot = bool(hot_sc & _iv(sc)) and bool(ostate & (_iv(S.State_MouseOver) | _iv(S.State_Sunken)))
@@ -667,9 +679,9 @@ def _theme_titles():
 
 
 class PaneHandle(QtWidgets.QWidget):
-    ""
-
-
+    """panehandle-1121: the small tab with a dot on the left pane's right edge, half way down (SW 2024 and
+    2026 frames: about 8 x 38 px sticking out into the graphics area). A click hides the FeatureManager
+    tree area; with it hidden the tab sits at the graphics area's left edge and a click brings it back."""
     SIZE = (9, 38)
 
     def __init__(self, shell):

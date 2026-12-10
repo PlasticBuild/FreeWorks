@@ -1,7 +1,7 @@
-""
-
-
-
+"""SolidWorks' View > Toolbars: Enable CommandManager, SolidWorks' 46 toolbars (each a real toolbar
+made of this add-on's commands, docked or floating, remembered between sessions) and Customize...
+(menus-sldresu.txt lines 534-584). The tick on a toolbar shows or hides it, as in SolidWorks.
+Off with the SolidWorksMenus parameter (the menu is swmenus.py's)."""
 
 _FW_SEEN = set()
 
@@ -17,7 +17,7 @@ def _fw_log(site, err):
 
 import FreeCAD as App
 import FreeCADGui as Gui
-from PySide import QtCore, QtWidgets
+from PySide import QtCore, QtGui, QtWidgets
 
 from . import catalog, customizedlg
 from .widgets import CommandButton, alive
@@ -26,10 +26,10 @@ Qt = QtCore.Qt
 PARAM = "User parameter:BaseApp/Preferences/Mod/SolidWorksStyle/Toolbars"
 PREFIX = "SWToolbar_"
 # Toolbars another module builds (the tick here shows or hides that one instead of making a _Bar):
-
+# Layer = the drawings thread's SWLayerToolbar (drawpmparts.layer_bar, drawings-land36), off by default as in SolidWorks.
 FOREIGN = {"Layer": ("drawpmparts", "layer_bar")}
 
-
+# SolidWorks' order and names (View > Toolbars), each with this add-on's commands for it.
 # A name with no keys that exist is shown greyed, as a toolbar there is nothing to put on.
 TOOLBARS = (
     ("2D to 3D", ("2Dto3DFront", "2Dto3DTop", "2Dto3DRight", "2Dto3DBottom", "2Dto3DLeft", "2Dto3DBack",
@@ -37,7 +37,7 @@ TOOLBARS = (
     ("Align", ("DrawAlignHorizontalOrigin", "DrawAlignVerticalOrigin", "DrawAlignHorizontalCenter",
                "DrawAlignVerticalCenter", "DrawDefaultAlignment", "DrawBreakAlignment",
                "DrawDimAutoArrange", "DrawDimAlignCollinear", "DrawDimAlignParallel", "DrawDimSpaceEvenly",
-               "DrawDimBreakAlignment")),
+               "DrawDimBreakAlignment")),   # the dimension half of SolidWorks' Align toolbar (drawings-land45)
     ("Annotation", ("DrawNote", "DrawBalloon", "DrawAutoBalloon", "DrawStackedBalloon", "DrawMagneticLine",
                     "DrawSurfaceFinish", "DrawWeldSymbol", "DrawGeometricTolerance", "DrawDatumFeature",
                     "DrawDatumTarget", "DrawHoleCallout", "DrawCenterMark", "DrawCenterline", "DrawAreaHatch",
@@ -133,7 +133,7 @@ TOOLBARS = (
                    "WE_CutList", "Sketch3D")),
     ("Lifecycle and Collaboration", ("SaveCopy", "Export", "Import", "FileProperties", "AddComment")),
 )
-
+# Standard, View and View (Heads-Up) rows have their own homes in the FreeWorks chrome (the Quick
 # Access row and the Heads-Up row), so none starts shown; every row can be shown from the menu.
 
 
@@ -142,7 +142,7 @@ def _param():
 
 
 def doc_kind():
-    ""
+    """customtabs-1119: SolidWorks keeps the shown toolbars per document type (part, assembly, drawing)."""
     try:
         from . import asmui
         kind = getattr(asmui, "_showing", None) or "part"
@@ -180,7 +180,7 @@ _KIND = []
 
 
 def apply_kind(shell, force=False):
-    ""
+    """Shows the toolbars of the active document type and hides the others (SolidWorks), after a switch."""
     kind = doc_kind()
     if _KIND == [kind] and not force:
         return False
@@ -252,7 +252,7 @@ def find(name):
     return mw.findChild(QtWidgets.QToolBar, _object_name(name)) if mw is not None else None
 
 
-
+# cmmenu-1126: in SolidWorks' Toolbars lists (View > Toolbars, the CommandManager's right-click, Customize >
 # Toolbars) these two rows are the panes themselves, ticked while shown (read chrome.md A3, READ-LIST-1119)
 PANES = ("Task Pane", "MotionManager")
 
@@ -284,7 +284,7 @@ def is_shown(name):
 
 
 class _Bar(QtWidgets.QToolBar):
-    ""
+    """One SolidWorks toolbar: small icon buttons of this add-on's commands, dockable and floatable."""
 
     def __init__(self, shell, name, parent):
         super().__init__(name, parent)
@@ -319,7 +319,7 @@ class _Bar(QtWidgets.QToolBar):
     def _visible(self, on):
         _remember(self.name, bool(on))
 
-
+    # Customize > Commands: a button dragged from the box drops onto this toolbar (SolidWorks)
     def dragEnterEvent(self, e):
         if e.mimeData().hasFormat(customizedlg.MIME) and customizedlg.is_open():
             e.acceptProposedAction()
@@ -357,7 +357,7 @@ def rebuild(shell, name):
 
 
 def apply_icon_size():
-    ""
+    """Customize > Toolbars > Icon size: every SolidWorks toolbar's icons follow."""
     mw = Gui.getMainWindow()
     px = customizedlg.icon_px()
     for bar in mw.findChildren(QtWidgets.QToolBar) if mw is not None else ():
@@ -379,7 +379,7 @@ def apply_lock():
 
 
 def show(shell, name, on=True, remember=True):
-    ""
+    """Shows (or hides) SolidWorks' toolbar by name. Returns the toolbar, or None when nothing could be made."""
     mw = Gui.getMainWindow()
     bar = find(name)
     if not on:
@@ -414,7 +414,7 @@ def toggle(shell, name):
 
 
 def restore(shell):
-    ""
+    """The toolbars shown last session come back (SolidWorks remembers them per document type)."""
     for name in _shown_names():
         try:
             show(shell, name, True)
@@ -450,7 +450,7 @@ def toggle_command_manager(shell):
 
 
 def customize():
-    ""
+    """SolidWorks' Customize... box (customizedlg): toolbars, shortcut bars, commands, menus, keyboard, gestures."""
     try:
         customizedlg.show()
     except Exception as error:
@@ -461,20 +461,28 @@ def customize():
             _fw_log("swtoolbars.py:378", _fw_err)
 
 
+def _new_action(menu, text):
+    """menu.addAction(text), with the QAction made here: PySide can hand back a stale layout-item wrapper from
+    menu.addAction ("'QLayoutItem' object has no attribute 'setCheckable'"), and the rest of the menu was left out."""
+    action = (getattr(QtGui, "QAction", None) or QtWidgets.QAction)(text, menu)
+    menu.addAction(action)
+    return action
+
+
 def fill_menu(menu, shell):
-    ""
-    act = menu.addAction("Enable CommandManager")
+    """View > Toolbars as SolidWorks lists it: Enable CommandManager | the toolbars | Customize..."""
+    act = _new_action(menu, "Enable CommandManager")
     act.setCheckable(True)
     act.setChecked(command_manager_enabled(shell))
     act.triggered.connect(lambda checked=False: toggle_command_manager(shell))
     menu.addSeparator()
     for name, _ in TOOLBARS:
-        act = menu.addAction(name)
+        act = _new_action(menu, name)
         act.setCheckable(True)
         act.setChecked(listed_shown(name))           # cmmenu-1126
         act.setEnabled(bool(keys_of(name)) or name in PANES or (name in FOREIGN and find(name) is not None))
         act.triggered.connect(lambda checked=False, n=name: listed_show(shell, n, not listed_shown(n)))
     menu.addSeparator()
-    act = menu.addAction("Customize...")
+    act = _new_action(menu, "Customize...")
     act.triggered.connect(customize)
     return True

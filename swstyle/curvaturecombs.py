@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Surface Curvature Combs (right-click a face > Surface Curvature Combs): combs drawn
+along curves across a face, each tooth as long as the face bends there.
 
-
-
-
-
-
-
-
-
+Pick faces and run it: the page sets the Direction (curves running along the face's U or V
+direction, or both), the Number of curves, the Points per curve and the Scale (1 makes the
+longest tooth a quarter of the face's size). Each tooth stands out from the face along the
+curve's bend, away from its centre of bending; a line joins the teeth's tips, as SolidWorks
+draws it. Flat stretches have no teeth. OK keeps the combs shown, following the part when it
+changes; Hide Curvature Combs takes them all away. They are display only, never in the file.
+"""
 
 _FW_SEEN = set()
 
@@ -127,7 +127,7 @@ class _Shown:
         from pivy import coin
         for view, node in self.nodes:
             try:
-                view.getSceneGraph().removeChild(node)
+                from . import scenedetach; scenedetach.detach_later(view.getSceneGraph(), node)   # issue #17: not mid-traversal
             except Exception as _fw_err:
                 _fw_log("curvaturecombs.py:131", _fw_err)
         self.nodes = []

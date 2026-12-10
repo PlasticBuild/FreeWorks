@@ -54,10 +54,10 @@ def _shell():
 
 
 def after_click(fn):
-    ""
-
-
-
+    """fix287: run fn once no mouse button is held. A typed value is taken when its field loses focus,
+    which a click on another PM control does on its press; doing the page's work (undo, re-make, solve)
+    inside that press swallowed the click, so the control did not change (PC TC14: Offset Entities'
+    Reverse after a typed distance). SolidWorks takes both."""
     try:
         held = QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton
     except Exception:
@@ -89,9 +89,9 @@ _PENDING = set()
 
 
 def _focus_left_on_press():
-    ""
-
-
+    """fix287-v2: True only for a value taken because its field lost focus to the press of a click
+    elsewhere (a mouse button held and the focus no longer in a text field). A held spin arrow keeps
+    the focus in its own field, so its changes stay live, as in SolidWorks."""
     try:
         if QtWidgets.QApplication.mouseButtons() == QtCore.Qt.NoButton:
             return False
@@ -116,8 +116,8 @@ def _draw_cross(p):
     p.drawLine(QtCore.QPointF(12, 4), QtCore.QPointF(4, 12))
 
 
-
-
+# toolmsg-1121: a sketch tool page's Message group is SW's pale yellow box with black text, as on every other PM
+# (SW 2025 Dark: Insert Line "Message" in yellow, about 3 px in from the pane's sides)
 MESSAGE_QSS = ("QWidget#SWToolMessage { background: #fafd88; margin: 0px 3px 2px 3px; }"
                " QWidget#SWToolMessage QLabel { color: #000000; background: transparent; }")
 
@@ -264,7 +264,7 @@ class ToolPage(QtWidgets.QWidget):
         self.column.addStretch(1)
 
     # ------------------------------------------------------------------ build
-    OK_ONLY = False
+    OK_ONLY = False     # SolidWorks shows no red X on the drawing tools' pages (Line, Rectangle, Circle)
 
     def _build_header(self):
         header = QtWidgets.QWidget(self.body)
@@ -279,12 +279,13 @@ class ToolPage(QtWidgets.QWidget):
         pix = self.title_icon()
         if pix is not None and not pix.isNull():
             icon.setPixmap(pix.pixmap(16, 16))
-        self.title = QtWidgets.QLabel(self.TITLE, header)
+        from .i18n import tr
+        self.title = QtWidgets.QLabel(tr(self.TITLE), header)
         self.title.setObjectName("SWStyle_PMTitle")
         self.title.setWordWrap(True)
         top.addWidget(icon, 0, Qt.AlignTop)
         top.addWidget(self.title, 1)
-
+        # SolidWorks' "?" at the right of the title, on every PropertyManager (2024 Rectangle, Dimension)
         self.help = QtWidgets.QToolButton(header)
         self.help.setObjectName("SWToolHelp")
         self.help.setAutoRaise(True)
@@ -324,11 +325,15 @@ class ToolPage(QtWidgets.QWidget):
         outer.addLayout(row)
         self.column.addWidget(header)
         if self.OK_ONLY:
-            self.cancel.hide()
+            self.cancel.hide()      # SolidWorks' drawing tools show only the green check (Esc ends them)
 
     def show_help(self):
+        # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
         ""
-        title = self.title.text() or self.TITLE
+        from .i18n import tr
+        title = self.title.text()
+        if not title or title == tr(self.TITLE):
+            title = self.TITLE
         try:
             from . import pmhelp
             if title not in pmhelp.HELP and title in getattr(relationspm, "SKETCH_HELP", {}):
@@ -383,9 +388,9 @@ class ToolPage(QtWidgets.QWidget):
         self.note.setVisible(bool(text))
 
     def toggles(self, group, keys, icon, checked, per_row=5, rows=None, big=False):
-        ""
-
-
+        """SolidWorks' rows of picture buttons that stay pressed: {key: button}. rows gives the
+        number of buttons on each row (SolidWorks' Rectangle Type: 2 then 3); big gives SolidWorks'
+        large type buttons."""
         grid = QtWidgets.QGridLayout()
         grid.setSpacing(6 if big else 2)
         out = {}
@@ -425,7 +430,7 @@ class ToolPage(QtWidgets.QWidget):
                 self._deferred = _deferred_start(self.sketch)
             if self._deferred is not None:
                 # fix284 (item 8): with Redo waiting, any recorded change (even one aborted) wipes
-
+                # FreeCAD's Redo; SolidWorks' Esc leaves it. The preview works outside history and
                 # OK records the result as one step
                 self._open = True
                 return
@@ -474,8 +479,8 @@ class ToolPage(QtWidgets.QWidget):
             _refresh(self.sketch)
 
     def keyPressEvent(self, event):
-        ""
-
+        """Enter in a field of the page (Radius, Distance ...) is OK, as in a SolidWorks PropertyManager: the
+        field has taken its typed value on the same Return before the key reaches the page."""
         try:
             if event.key() in (Qt.Key_Return, Qt.Key_Enter) \
                     and not (event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier)):
@@ -530,8 +535,8 @@ class ToolPage(QtWidgets.QWidget):
         """The page goes away; subclasses drop their observers here."""
 
     def _deferred_commit(self):
-        ""
-
+        """fix284: the work done outside history is made again inside a history step (one step, as
+        before; this wipes Redo, as any new work does in SolidWorks)."""
         if not (self._open and self._deferred is not None):
             return
         content, _props = self._deferred
@@ -762,7 +767,7 @@ class _Host(QtCore.QObject):
             return True
         if t == QtCore.QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter) and self.page is not None \
                 and not (event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier)):
-
+            # pkg239: Enter in the graphics area is the page's OK, as in SolidWorks (Hole Wizard
             # Positions, Mirror / Offset Entities); a running sketch tool keeps its own Enter
             shell = _shell()
             if shell is not None and contextbar.tool_running(shell) and not getattr(self.page, "TOOL_IS_PAGE", False):
@@ -818,7 +823,7 @@ def item_of(sketch, sub):
 
 
 def point_name(sketch, geo, pos):
-    ""
+    """SolidWorks' name for a sketch point: Point1@Origin, the end of Line2 is Point3..."""
     if (geo, pos) == (-1, 1):
         return "Point1@Origin"
     names = relationspm._entity_names(sketch.Geometry)
@@ -828,7 +833,7 @@ def point_name(sketch, geo, pos):
 
 
 def _button_picture(title):
-    ""
+    """FreeWorks' own picture (pack FW_<key>, then the drawn set) of the catalog command named title, or None."""
     try:
         from . import catalog, icons
         for cmd in catalog.BY_KEY.values():

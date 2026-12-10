@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""SolidWorks' Quick Mates: with no command running, Ctrl-pick two faces, edges or points on two
+components of the active assembly and the context toolbar shows the mates that fit them
+(Coincident, Parallel, Perpendicular, Tangent, Concentric, Lock, Distance, Angle, in the mate
+pop-up's order). One click makes the mate at once, as the Mate PropertyManager would; Distance
+and Angle take the current distance or angle. Tools > Customize > Toolbars > Quick Mates off: no
+quick mates (the picks show nothing)."""
 
 _FW_SEEN = set()
 

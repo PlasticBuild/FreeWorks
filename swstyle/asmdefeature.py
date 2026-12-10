@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Defeature in an assembly: a light stand-in for the assembly to hand on.
 
+The PropertyManager has SolidWorks' two methods:
+- Remove details: Components (the ones to keep, all shown ones at first), then what to remove:
+  internal components (inside another one), holes (round holes up to a diameter) and fillets and
+  chamfers (rounds up to a radius, small bevels), each component simplified with OpenCASCADE's
+  defeaturing.
+- Silhouette: each component as a simple solid around it: a bounding box, or a cylinder for
+  round components (Polygon / Cylinder).
 
+OK makes a new part with one body per component, where the assembly shows it, as SolidWorks'
+Defeature saves its result as a part. The assembly and its parts are not changed.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Define Motion (SolidWorks' second page of Remove details): groups of components that move as
+one. Pick components in the Components list and click Add Group; each group becomes one body of
+the new part (Group1, Group2...), so it can still move in an assembly; Delete Group takes one
+out. Components in no group stay one body each."""
 
 _FW_SEEN = set()
 
@@ -205,7 +205,7 @@ def defeature(asm, comps=None, method="Remove details", remove_internal=True, ho
         body.Shape = out
         body.Label = comp.Label
         report[comp.Label] = n
-        if propagate:
+        if propagate:       # SolidWorks 2024: Propagate visual properties
             from . import asmdefrules
             asmdefrules.propagate_visuals(comp, body)
     import Part
@@ -234,7 +234,7 @@ def paths_params():
 
 
 class DefeaturePanel:
-    ""
+    """SolidWorks' assembly Defeature PM: Method, Components, Remove (details) or Silhouette."""
 
     def __init__(self, asm):
         from . import asmpm

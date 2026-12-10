@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Open Subassembly on a virtual subassembly ([Assem1^Top]): its own window, as SolidWorks opens it.
 
-
-
-
-
-
-
+FreeCAD has one window per file and the virtual subassembly lives in the top assembly's file, so
+the window is a temporary document that mirrors it: the same parts at the same places, the same
+mates. What is done there (a component moved, added or deleted, a mate added, changed or deleted)
+is written back to the virtual subassembly each time that window rebuilds, and the top assembly
+follows, as SolidWorks applies a virtual component's edits to the assembly that holds it. The
+window is not a file: closing it asks nothing (its work is already in the assembly; save that)."""
 
 _FW_SEEN = set()
 

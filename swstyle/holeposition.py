@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Hole Wizard Positions tab, kept in the pane while the hole points are placed.
 
-
-
-
-
-
-
-
-
+In SolidWorks the Hole Specification PropertyManager stays in the left pane on its Positions tab
+while the points go on the face: the Type / Positions tabs, a message, and the green check that
+makes the holes (no Exit Sketch). FreeCAD's hole needs a sketch of points, so holewizard.py opens
+one with the Point tool; this page rides along in the pane (sketchtoolpm's host):
+- OK (or the confirmation corner, or leaving the sketch) makes the holes from the Type tab's choices;
+- the red cross (or Esc once no tool runs) drops the points and the sketch, no hole;
+- the Type tab goes back to the Type page with the points kept; its Positions tab opens them again.
+"""
 
 _FW_SEEN = set()
 
@@ -38,7 +38,7 @@ class HolePositionPage(sketchtoolpm.ToolPage):
     ICON = "FEATURES_HOLE_WIZARD"
     PIXMAP = "PartDesign_Hole"
     TOOL_IS_PAGE = True     # pkg239: the Point tool runs for the whole tab; Enter is still the page's OK
-    HOSTS_TOOLS = ("FreeWorks_Point",)
+    HOSTS_TOOLS = ("FreeWorks_Point",)     # hwpos-01: FreeWorks' Point tool runs inside this page (nativepms fix301)
 
     def __init__(self, sketch, spec):
         self.spec = spec
@@ -51,7 +51,7 @@ class HolePositionPage(sketchtoolpm.ToolPage):
         self.watch.setInterval(300)
         self.watch.timeout.connect(self._count)
         self.watch.start()
-
+        # SolidWorks 2022: placing a slot, Tab turns it 90 degrees clockwise (each press)
         self._tab_filter = None
         if spec.get("kind") in SLOTS:
             self._tab_filter = _SlotTab(self)

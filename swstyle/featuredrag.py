@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' moving and copying features by dragging them in the graphics area (Instant3D).
 
+- Shift+drag a face of an extrude or cut: the feature moves with the pointer, its sketch sliding in
+  its own plane (one undo step, "Move Feature").
+- Ctrl+drag (or Alt+drag): a copy of the feature comes off it and follows the pointer: a new sketch
+  with the same geometry, moved in its plane, and a new feature with the same settings and picked
+  contours, at the end of the part (one undo step, "Copy Feature").
+- Escape during the drag puts everything back. A Ctrl+click or Shift+click without a drag still picks
+  as before (the drag starts once the pointer has moved).
 
-
-
-
-
-
-
-
-
-
-
+Works on PartDesign Pad, Pocket, Revolution and Groove made from a sketch. The face under the pointer
+names the feature: the newest one whose own tool shape (AddSubShape) holds the picked point.
+"""
 
 _FW_SEEN = set()
 
@@ -160,7 +160,7 @@ def _on_plane(widget, pos, placement):
 
 
 def copy_sketch(sketch, body):
-    new = body.newObject("Sketcher::SketchObject", "Sketch")
+    new = body.newObject("Sketcher::SketchObject", "Sketch")     # SW name (Sketch3) from naming
     for prop in ("AttachmentSupport", "MapMode", "MapReversed", "MapPathParameter", "AttachmentOffset"):
         try:
             setattr(new, prop, getattr(sketch, prop))

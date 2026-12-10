@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Hole Callout as SolidWorks shows it (the Drawings thread's drawannot.HoleCalloutPanel and
+drawdimpm.DimensionPanel, extended here; PM thread):
 
-
-
-
-
-
-
-
-
+- Once the callout is placed, the Dimension PM opens on it (SolidWorks' Hole Callout PM is its Dimension
+  PM): Value tab (Style, Tolerance/Precision with the whole tolerance list, Primary Value, Dimension Text,
+  Dual Dimension), Leaders tab and Other tab. The callout text stays as made and keeps following the hole.
+- The Dimension PM of a hole callout has SolidWorks' "Callout variables..." button under Dimension Text:
+  a variable put in the text (<HOLE-DEPTH>, <NUM_INST>...) is worked out now and again whenever the hole
+  changes.
+"""
 
 _FW_SEEN = set()
 

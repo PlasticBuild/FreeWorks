@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Weld Bead (Weldments tab): fillet welds where faces meet.
 
+Weld Geometry: pick the Weld From faces and the Weld To faces. The bead runs along every edge of
+one set that lies on the other, as a fillet of the bead size in the corner between them. Tangent
+propagation adds the faces tangent to the picked ones (all round a tube's rounded corners).
+Full length welds the whole edge; Intermittent welds Weld length every Pitch. New Weld Path adds
+another set of faces to the same feature.
 
+Bead type (SolidWorks 2025): Fillet Bead, or Groove Bead with its groove type (Square, Bevel, V, J, U,
+Flare-V, Flare-Bevel). A groove bead fills the groove between the Weld From face (the prepared edge, such as
+a chamfered member end) and the Weld To face, out to the edge of the Weld From face; where the faces make
+no open groove it falls back to a fillet of the bead size. The weld symbol follows the groove type.
 
+Weld Path (instead of Weld Geometry) welds picked edges: each edge where its body meets another body's face.
+Other Side adds the bead on the far side of the joint (the from-body's opposite face), with its own bead
+size; Staggered (with Other Side) places the other side's intermittent beads half a pitch on.
+Smart Weld Selection Tool: drag across the faces in the 3D view; the first body's faces go in Weld From,
+the others' in Weld To. Define Weld Symbol sets the weld symbol (arrow and other side, contour, field weld,
+all around, process); the bead shows it in the 3D view.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Weld Bead1 in the tree holds all its beads. It follows the members when they change: a member's
+face is kept as the member body and a point on the face.
+"""
 
 _FW_SEEN = set()
 
@@ -427,7 +427,7 @@ def path_shapes(doc, path, sources):
         welds = weld_edges(froms, tos)
         if not any(any(f.isSame(p) for p in picked["from"]) for _e, f, _g in welds):
             # None of the welds runs along a picked Weld From face: Tangent propagation carried the
-
+            # weld round to another side (a tube's corners are tangent). As in SolidWorks the bead
             # runs along the picked face's edge that meets the Weld To face across a gap smaller
             # than the bead (a member end under a tube's rounded corner).
             near = _near_welds(picked["from"], picked["to"], float(path.get("size", 3.0)))
@@ -517,8 +517,8 @@ def _contour(kind, x0, w, d):
 
 
 def _draw_symbol(sep, sym):
-    ""
-
+    """Add a SolidWorks style weld symbol to the Coin separator: the bead is at the origin, x is screen
+    right and y screen up, in pixels."""
     import math
     from pivy import coin
     kx, ky = 40.0, 40.0                     # the bend where the arrow meets the reference line
@@ -729,10 +729,10 @@ class ViewProviderWeldBead:
             self.label.whichChild = 0 if vobj.Visibility else -1
 
     def _show_symbol(self, obj):
-        ""
-
-
-
+        """The weld symbols, one per weld path, drawn as SolidWorks draws them: an arrow from the bead to a
+        reference line, the weld symbol on it (below for the arrow side, above for the other side) with the
+        size before it and the length-pitch after it, the all-around circle or field weld flag at the bend,
+        and the process in the tail. They face the screen and keep their size in pixels as the view zooms."""
         if getattr(self, "label", None) is None:
             return
         from pivy import coin
@@ -1013,7 +1013,7 @@ class Panel:
         self._show()
 
         self.new_path.clicked.connect(self._add_path)
-        pmboxes.bind(self.path_list, remove=self._drop_path)
+        pmboxes.bind(self.path_list, remove=self._drop_path)       # Delete takes a weld path out (SolidWorks)
         self.smart.toggled.connect(self._smart)
         self.symbol.clicked.connect(self.define_symbol)
         self.path_list.currentRowChanged.connect(self._path_picked)
@@ -1099,7 +1099,7 @@ class Panel:
         self._show()
 
     def _drop_path(self, row):
-        ""
+        """Delete on a weld path: it goes (one path always stays, as in SolidWorks)."""
         if len(self.paths) < 2 or not 0 <= row < len(self.paths):
             return
         del self.paths[row]
@@ -1322,8 +1322,8 @@ class Panel:
 
 
 class WeldSymbolDialog(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Weld Symbol dialog: arrow side and other side (symbol, size, length-pitch, contour), field
+    weld, weld all around, stagger and the process."""
 
     def __init__(self, sym, parent=None):
         super().__init__(parent)

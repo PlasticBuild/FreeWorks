@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Rib, which FreeCAD does not have.
 
+SolidWorks: sketch an open line across a corner of the part (on a plane through
+it), click Rib, set the thickness. The rib fills the space between the line and
+the part, as thick as asked, centred on the sketch plane ("Parallel to Sketch").
 
-
-
-
-
-
-
-
-
-
+Here the Rib is a PartDesign feature of its own (PartDesign::FeatureAdditivePython)
+that keeps its sketch, thickness and side, so editing the sketch or the
+thickness rebuilds it like any other feature. Click Rib with nothing selected
+and it asks for a plane, opens a sketch there with the Line tool, and makes the
+rib when the sketch is closed.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -35,7 +35,7 @@ from . import simplefeature as sf
 
 
 def _error_css():
-    ""
+    """SolidWorks' red error line, readable on the dark look too (propertymanager.error_css)."""
     try:
         from . import propertymanager
         return propertymanager.error_css()
@@ -46,6 +46,8 @@ COMMAND = "SWStyle_Rib"
 TYPE = "PartDesign::FeatureAdditivePython"
 SKETCH = "Sketcher::SketchObject"
 MESSAGE = "Select a plane or planar face on which to sketch the feature cross-section."
+FLIPPED_AWAY = ("The rib's material side points away from the part, so there is nothing to fill. "
+                "Clear Flip material side.")
 
 _watch = {"timer": None, "before": set(), "sketch": None, "ticks": 0}
 
@@ -69,21 +71,21 @@ def _slab(side, thickness, normal):
 def rib_solid(part, wire, normal, thickness, flip=False, side="Both", direction="Parallel",
               draft=0.0, outward=False, extension="Linear", reference="At sketch plane",
               reference_index=0, others=()):
-    ""
+    """The rib for an open wire in a plane with this normal, or None.
 
+    Parallel to Sketch (SolidWorks' default): the line's ends are carried on in their own
+    direction past the part; the pieces of the plane that the line and the part close off are
+    the rib's face, given its thickness across the plane (both sides, or one side). When the
+    line closes off pieces on both of its sides, flip picks the other side. A draft (straight
+    line only) makes the walls lean away from the line, thicker towards the part (thinner
+    with outward).
 
+    Normal to Sketch: a band as thick as asked along the line, pushed from the sketch plane
+    into the part until it meets it (flip pushes the other way).
 
-
-
-
-
-
-
-
-
-
-
-
+    Type (Parallel to Sketch): Linear carries the line's ends on straight along their tangents;
+    Natural carries an arc on round its own circle (a straight line goes on straight either way).
+    """
     stop = _stops(wire, others)
     if direction == "Normal":
         return _normal_rib(part, wire, normal, thickness, flip, side, extension, stop)
@@ -93,15 +95,21 @@ def rib_solid(part, wire, normal, thickness, flip=False, side="Both", direction=
     sides = {}
     for s_, face in pieces:
         sides.setdefault(s_, []).append(face)
-    order = sorted(sides, reverse=not flip)
-    faces = sides[order[0]]
+    # SolidWorks: the material side arrow starts on the side the line closes off against the part;
+    # Flip material side turns it to the other side, and when nothing closes that side off the rib
+    # fails instead of filling the first side anyway (the checkbox would do nothing)
+    natural = max(sides)
+    pick = -natural if flip else natural
+    if pick not in sides:
+        raise RuntimeError(FLIPPED_AWAY)
+    faces = sides[pick]
     shift = App.Vector(normal)
     shift.normalize()
     low, high = _slab(side, thickness, normal)
     rib = None
     for face in faces:
         if draft > 1e-9:
-            solid = _drafted(face, wire, shift, low, high, draft, outward, order[0],
+            solid = _drafted(face, wire, shift, low, high, draft, outward, pick,
                              part if reference == "At wall interface" else None, reference_index)
             if solid is None:
                 raise RuntimeError("A rib draft needs one straight rib line")
@@ -113,8 +121,8 @@ def rib_solid(part, wire, normal, thickness, flip=False, side="Both", direction=
 
 
 def _meet_part(rib, part, thickness):
-    ""
-
+    """The rib carried on into the part where its ends meet it: a flat end on a round wall
+    would leave air beside the sketch plane (SolidWorks runs the rib to the wall)."""
     if rib is None:
         return None
     out = rib
@@ -129,7 +137,7 @@ def _meet_part(rib, part, thickness):
                 n = n * -1
             prism = face.extrude(n * thickness)
             # only the air between this end and the wall: what lies in the wall or past it stays out (a
-
+            # flat floor or a thin wall would get a bump outside the part; SolidWorks stops the rib at it)
             for gap in prism.cut(part).Solids:
                 if gap.Volume > 1e-9 and gap.distToShape(face)[0] < 1e-6 and \
                         any(g.common(face).Area > 1e-9 for g in gap.Faces if g.Surface.TypeId == face.Surface.TypeId):
@@ -209,8 +217,8 @@ def _stops(wire, others):
 
 
 def _normal_rib(part, wire, normal, thickness, flip, side, extension="Linear", stop=(False, False)):
-    ""
-
+    """Normal to Sketch: the line's band pushed into the part. The line's ends are carried on to
+    the walls first (SolidWorks' Linear type); with nothing to meet there, the line as drawn."""
     n = App.Vector(normal)
     n.normalize()
     vertexes = wire.OrderedVertexes
@@ -230,23 +238,41 @@ def _normal_rib(part, wire, normal, thickness, flip, side, extension="Linear", s
     except Exception:
         long_wire = Part.Wire(head + list(edges) + tail)
     foot = _band(wire, thickness, side, across)
-    for line in (long_wire, wire):
+    if foot is None:
+        return None
+
+    def push(line, sign):
         band = _band(line, thickness, side, across)
-        if band is None or foot is None:
+        if band is None:
             return None
-        for sign in ((-1.0, 1.0) if not flip else (1.0, -1.0)):
-            prism = band.extrude(n * (sign * reach))
-            try:
-                rest = prism.cut(part)
-            except Exception:
+        prism = band.extrude(n * (sign * reach))
+        try:
+            rest = prism.cut(part)
+        except Exception:
+            return None
+        box = part.BoundBox
+        box.enlarge(1e-4)
+        keep = [sol for sol in rest.Solids
+                if box.isInside(sol.BoundBox) and sol.distToShape(foot)[0] < 1e-5
+                and sol.distToShape(part)[0] < 1e-5]
+        if not keep:
+            return None
+        return keep[0] if len(keep) == 1 else keep[0].fuse(keep[1:])
+
+    for line in (long_wire, wire):
+        for sign in (-1.0, 1.0):
+            got = push(line, sign)
+            if got is None:
                 continue
-            box = part.BoundBox
-            box.enlarge(1e-4)
-            keep = [sol for sol in rest.Solids
-                    if box.isInside(sol.BoundBox) and sol.distToShape(foot)[0] < 1e-5
-                    and sol.distToShape(part)[0] < 1e-5]
-            if keep:
-                return keep[0] if len(keep) == 1 else keep[0].fuse(keep[1:])
+            if not flip:
+                return got
+            # SolidWorks: the arrow starts pointing into the part; Flip points it the other way,
+            # and the rib fails when nothing is there to meet
+            for other in (long_wire, wire):
+                turned = push(other, -sign)
+                if turned is not None:
+                    return turned
+            raise RuntimeError(FLIPPED_AWAY)
     return None
 
 
@@ -344,8 +370,8 @@ def _tangent(edge, point):
 
 
 def _open_wires(sketch):
-    ""
-
+    """The sketch's open lines or chains of lines, each a rib wall (SolidWorks takes several
+    at once); [] for none."""
     try:
         edges = [e for e in sketch.Shape.Edges]
     except Exception:
@@ -372,9 +398,9 @@ def _open_wire(sketch):
 
 
 def _free_rib_line(sketch):
-    ""
-
-
+    """A sketch Rib may start on when picked: open lines only (one or several, as SolidWorks
+    allows), and not one another feature already uses (the rectangle a Shell's boss came
+    from gets the plane prompt instead: ChatGPT E13-12, E14-08)."""
     try:
         edges = sketch.Shape.Edges
         if not edges:
@@ -394,7 +420,7 @@ def _free_rib_line(sketch):
 
 # --------------------------------------------------------------------------- feature
 def ensure(obj):
-    ""
+    """SolidWorks' Rib parameters (also added to ribs saved before they existed)."""
     have = obj.PropertiesList
     if "ThicknessSide" not in have:
         obj.addProperty("App::PropertyEnumeration", "ThicknessSide", "Rib", "First side, both sides or second side")
@@ -526,7 +552,7 @@ class RibView:
 
 
 def _side_icon(kind):
-    ""
+    """Small drawn pictures for the side and direction buttons (no SolidWorks artwork)."""
     from PySide import QtGui
     from . import hidpi as _hidpi   # hidpi-1119: drawn at the screen's scale
     pm = _hidpi.canvas(22, 22)
@@ -568,10 +594,10 @@ def current():
 
 
 class RibPanel(QtCore.QObject):
-    ""
-
-
-
+    """The Rib PropertyManager (SolidWorks): Parameters - Thickness (first side / both sides /
+    second side) and the thickness, Extrusion direction (parallel / normal to sketch), Flip
+    material side, Draft On/Off + angle + Draft outward, Type Linear / Natural (parallel only);
+    Selected Contours - the rib sketch (click the box, then another sketch, to swap it)."""
 
     def __init__(self, obj, new):
         super().__init__()
@@ -581,7 +607,7 @@ class RibPanel(QtCore.QObject):
         self.new = new
         ensure(obj)
         if not new and not obj.Document.HasPendingTransaction:
-
+            # SolidWorks: an edit is one undo step, and Cancel puts the rib back as it was
             obj.Document.openTransaction("Edit Rib")
         self.form = QtWidgets.QWidget()
         self.form.setWindowTitle("Parameters")
@@ -729,8 +755,8 @@ class RibPanel(QtCore.QObject):
         from . import safe_later as _sl; _sl.later(0, self._fold_contours, self, "contours")
 
     def _fold_contours(self, tries=0):
-        ""
-
+        """Selected Contours starts folded, as SolidWorks (the sketch is already in it). The
+        box is folded once the task panel shows it."""
         try:
             if not self.contours.isVisible():
                 if tries < 20:
@@ -809,7 +835,7 @@ class RibPanel(QtCore.QObject):
         for b in self.references.values():      # the reference location shows with the draft
             b.setVisible(on)
         self.next_ref.setVisible(on)
-        normal = self.dirs["Normal"].isChecked()
+        normal = self.dirs["Normal"].isChecked()      # Type is a Normal to Sketch choice (SolidWorks)
         self.type_label.setVisible(normal)
         for b in self.types.values():
             b.setVisible(normal)
@@ -930,8 +956,8 @@ def run():
 
 
 def _take_rib_sketch(picker):
-    ""
-
+    """pkg467: SolidWorks: an existing open-line sketch clicked while Rib asks for a plane is the rib's sketch:
+    the Rib PM opens on it. The plane picker opened a new sketch on its plane instead."""
     own = picker.picked
 
     def picked():

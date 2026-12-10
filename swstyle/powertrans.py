@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Toolbox "Power Transmission" folder in the Design Library, built on FreeCAD's
+PartDesign Involute Gear, Sprocket and Shaft Wizard.
 
+Each standard of the Toolbox tree gets a Power Transmission folder with:
+- Gears: Spur Gear and Internal Gear (PartDesign InvoluteGear profile, padded to the face width);
+- Chain Sprockets: Sprocket (PartDesign Sprocket profile, the chain picked from its table);
+- Shafts: Shaft Wizard (FreeCAD's PartDesign Shaft Wizard).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Dragging a gear or sprocket into an assembly (or double-clicking it) opens its PropertyManager,
+as SolidWorks' Toolbox does: Module (Diametral Pitch for ANSI Inch), Number of Teeth, Pressure
+Angle, Face Width, Hub Style, Nominal Shaft Diameter and Keyway; a sprocket has its Chain instead
+of the module. OK makes the part (saved once per size in the library's toolbox folder, then
+reused) and puts it in the assembly where it was dropped; with a part document or none open the
+gear opens as its own part. The gear's teeth stay FreeCAD's parametric profile, so editing the
+profile later in the part changes the teeth.
+"""
 
 _FW_SEEN = set()
 
@@ -361,7 +361,7 @@ def drop(url, doc=None, point=None):
         return place(spec, doc, point)
     panel = Panel(spec, doc, point)
     if Gui.Control.activeDialog():
-        Gui.Control.closeDialog()
+        Gui.Control.closeDialog()       # SolidWorks: a drag from the library ends Begin Assembly
     Gui.Control.showDialog(panel)
     return panel
 
@@ -369,7 +369,7 @@ def drop(url, doc=None, point=None):
 # --------------------------------------------------------------------------- PropertyManager
 if Gui is not None:
     class Panel:
-        ""
+        """SolidWorks' Toolbox gear / sprocket PropertyManager (Configure Component)."""
 
         def __init__(self, spec, doc, point):
             self.spec, self.doc, self.point, self.made = dict(spec), doc, point, None

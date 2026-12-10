@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Documents saved before the add-on's name left the interface: their dynamic properties still sit in a
+property-editor group called "FreeWorks" (or "FreeWorks references"), a few bookkeeping properties carry
+the name in their own name, and a few tooltips mention it. When a document is activated this renames the
+group and the tooltip to FreeCAD and hides the properties whose name carries the add-on's name (they are
+bookkeeping, not settings). Nothing is saved or changed in the model; the document does not become
+"modified"; it runs a hundred objects at a time so a big assembly does not stall.
 
-
-
-
-
-
-
-
-
-
+New objects get the new group name from the code itself (extapps/55 rewrote the addProperty calls), so
+this is only for files made before. Needs PropertyContainer.setGroupOfProperty (FreeCAD 1.0 and later); where
+it is missing the groups stay as saved and the check reports it.
+"""
 import re
 
 import FreeCAD as App

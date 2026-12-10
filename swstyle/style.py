@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Colours, the style sheet and the FreeCAD preferences the style changes.
 
+Every preference written here is first copied to the addon's own parameter
+group, so turning the style off puts back exactly what was there before.
 
-
-
-
-
-
-
-
-
-
-
-
+Three looks (Tools > Options > Display > FreeWorks > Background, the
+addon's Theme setting): Light is SolidWorks 2024's default; Dark is SolidWorks'
+"Background: Dark" (dark grey panes, light text, the classic controls drawn
+dark); AMOLED is true black for OLED screens. Every colour the look paints
+comes from the current theme's tokens (T.pane, T.text, ...), read at paint
+time, so a change in Options takes effect at once: the palette, the style
+sheet, the viewport and the sketch colours follow (theme_changed is emitted for
+widgets that keep a style sheet of their own and for the other panels).
+"""
 
 _FW_SEEN = set()
 
@@ -26,6 +26,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import sys
 import json
 import os
 import string
@@ -42,7 +43,7 @@ SKETCHER_TOOLS = "User parameter:BaseApp/Preferences/Mod/Sketcher/Tools"
 MAINWINDOW = "User parameter:BaseApp/Preferences/MainWindow"
 GENERAL = "User parameter:BaseApp/Preferences/General"
 LIGHTS = "User parameter:BaseApp/Preferences/View/LightSources"
-
+# SolidWorks uses the classic Windows controls, which Qt's windowsvista style
 # draws through the Windows theme API. Qt's default windows11 style picks its
 # colours when it is created, so with Windows in dark mode its checkboxes and
 # spin arrows stay dark on the light panes. FreeCAD switches styles itself
@@ -52,7 +53,7 @@ NATIVE_STYLE = "windowsvista"
 # Dark" when Windows is in dark mode, and that theme's style sheet paints every
 # label white, so the look applies the light preference pack itself (its
 # colours for the tree, report view, spreadsheet, TechDraw and so on) and then
-
+# turns the style sheet off: SolidWorks draws plain Windows controls.
 LIGHT_PACK = "FreeCAD Light"
 _PACK_KINDS = {"FCBool": "Boolean", "FCInt": "Integer", "FCUInt": "Unsigned Long",
                "FCFloat": "Float", "FCText": "String"}
@@ -66,7 +67,7 @@ DOCKS = "User parameter:BaseApp/MainWindow/DockWindows"
 # right side defaults to "Tasks,".
 OVERLAYS = tuple(DOCKS + "/Overlay" + side for side in ("Left", "Right", "Top", "Bottom"))
 
-
+# SolidWorks 2024 default colours: under defined sketch geometry blue, fully
 # defined black, over defined red, driven dimensions grey, dynamic highlight
 # orange, selection blue. FreeCAD's defaults draw sketches white, which
 # disappears on the light viewport.
@@ -82,27 +83,27 @@ SKETCH_COLORS = (
     ("FullyConstraintConstructionElementColor", SW_BLACK),
     ("FullyConstraintInternalAlignmentColor", SW_BLACK),
     ("FullyConstraintConstructionPointColor", SW_BLACK),
-
+    # Automatic references (a point snapped onto a model edge) are hidden in SolidWorks: drawn in the
     # model edge colour (DefaultShapeLineColor, FreeCAD's 0x191919) they sit unseen on the edge.
     ("ExternalColor", 0x191919FF),
     ("ExternalDefiningColor", SW_BLACK),
-    ("InvalidSketchColor", 0xD7D700FF),
+    ("InvalidSketchColor", 0xD7D700FF),      # SolidWorks' invalid geometry yellow (215,215,0)
     ("ConstrainedDimColor", SW_BLACK),
     ("ExprBasedConstrDimColor", SW_BLACK),
     ("NonDrivingConstrDimColor", 0x808080FF),
     ("DeactivatedConstrDimColor", 0xA0A0A0FF),
-    ("ConstrainedIcoColor", 0x00CC33FF),
+    ("ConstrainedIcoColor", 0x00CC33FF),       # SolidWorks' relation-glyph green (relations 29)
     ("CursorTextColor", SW_BLACK),
     ("CursorCrosshairColor", SW_BLACK),
     ("SketchEdgeColor", 0x5A5A5AFF),
     ("SketchVertexColor", 0x5A5A5AFF),
-    ("HighlightColor", 0xFF8000FF),
-
+    ("HighlightColor", 0xFF8000FF),       # SolidWorks' Dynamic Highlight #FF8000 (Ati's colour scheme)
+    # the sketch curve or point under the pointer: SolidWorks' Dynamic Highlight orange, as the 3D
     # preselection above (FreeCAD's default is yellow; 16-min 2025 video 4:20, the hovered circle)
     ("PreselectColor", 0xFF8000FF),
-
+    # SolidWorks' Selected Item 1, #53A9FF (Ati's SolidWorks colour scheme, Blue Highlight): picked
     # edges and lines. FreeCAD adds it to a picked face's lit grey, so flatselect.py draws picked
-
+    # faces again in SolidWorks' Selected Face, Shaded and picked edges in this colour, unlit.
     ("SelectionColor", 0x53A9FFFF),
 )
 
@@ -114,17 +115,17 @@ DARK_SKETCH_COLORS = tuple((name, {
     0x808080FF: 0xA8A8A8FF, 0xA0A0A0FF: 0x8A8A8AFF, 0x00CC33FF: 0x00CC33FF, 0x5A5A5AFF: 0xC8C8C8FF,
 }.get(value, value)) for name, value in SKETCH_COLORS)
 
-
+# Snapping patch 07f draws the inference lines in SolidWorks' blue-violet (#695EE3, the C++
 # default, read live from these entries). Dark viewports get a lighter one. Light viewports get
 # the default WRITTEN, not the entry removed: the Sketcher reads every View colour with its
 # current value as the fallback (EditModeCoinManager::ParameterObserver::updateColor), so a
 # removed entry keeps the old colour until the next start (snapping thread, 21:37Z).
-
+# The dotted candidate lines (07f default: SolidWorks' pale yellow #E6EDA1) were lost on a face
 # seen square on (Ati, 2026-10-28). The amber that replaced it was lost in turn on the
 # near-white plate face in Dark (Ati's video 04:20Z): the guides are drawn mostly over the part,
 # whatever the viewport. So they are mid-tones that read on the light part face and on the dark
-
-
+# viewport both: a dark orange for the dotted candidates, like SolidWorks', and in Dark a violet
+# between the light one (lost on the face) and SolidWorks' own (lost on the dark gradient).
 DARK_ONLY_COLORS = (
     ("SnapGuideRelationColor", 0x7466F0FF),
     ("SnapGuideSnapColor", 0x7466F0FF),
@@ -139,11 +140,11 @@ LIGHT_ONLY_COLORS = (
 THEMES = ("Light", "Medium Light", "Medium", "Dark", "AMOLED")      # themes-medium-1120
 THEME_SETTING = "Theme"
 SCENE_SETTING = "Scene"          # a scene picked by hand: -1 = the theme's own viewport
-
+# (gradient?, top, middle, bottom) of each theme's viewport. Light: sampled from SolidWorks
 # 2024 (top #ebedf3, darkest band #dadee9 at mid height, white at the bottom).
 THEME_SCENES = {
     "Light": (True, 0xEBEDF3FF, 0xDADEE9FF, 0xFEFEFEFF),
-
+    # Ati 21:55Z: the 3D view must be dark in Dark (SolidWorks' own Background: Dark keeps the light
     # view, which stays available as the first hand-picked scene). A dark grey gradient, darkest at
     # mid height like the light one.
     "Dark": (True, 0x33363BFF, 0x26282CFF, 0x3C3F45FF),
@@ -160,29 +161,29 @@ THEME_QT_STYLES = {"Light": None, "Medium Light": None, "Medium": None, "Dark": 
 SETTINGS = (
     (VIEW, "Boolean", "RadialGradient", False),
     (VIEW, "Boolean", "ShowNaviCube", False),
-
+    # The addon draws SolidWorks' triad at the bottom left (chrome.ViewCorner).
     (VIEW, "Boolean", "CornerCoordSystem", False),
     (VIEW, "Boolean", "ShowAxisCross", False),
     (VIEW, "String", "NavigationStyle", "Gui::SolidWorksNavigationStyle"),
     (MAINWINDOW, "String", "StyleSheet", ""),
-
+    # SolidWorks' PropertyManager tab is empty when nothing is being edited; FreeCAD
     # shows its task watcher ("Start Part", "New Body") there. The ribbon has those.
     (GENERAL, "Boolean", "ShowTaskWatcher", False),
-
+    # SolidWorks' File menu lists up to 50 recent documents (Options > General); FreeCAD keeps 4.
     ("User parameter:BaseApp/Preferences/RecentFiles", "Integer", "RecentFiles", 50),
-    ("User parameter:BaseApp/Preferences/Document", "Integer", "MaxUndoSize", 50),
+    ("User parameter:BaseApp/Preferences/Document", "Integer", "MaxUndoSize", 50),   # SolidWorks' 50 undo steps
     (TREE, "Boolean", "VisibilityIcon", False),
-
+    # SolidWorks' FeatureManager rows are 22 px at 9 pt (E1 2024 frames): text height + 6
     (TREE, "Integer", "ItemSpacing", 6),
     (TREE, "Boolean", "CheckBoxesSelection", False),
-
+    # SolidWorks' drawing paper is white with black model lines (Drawing Basics frames: sheet
     # 255,255,255); FreeCAD's Light pack tints the page #f1f3f5 and draws lines #212529.
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Colors", "Unsigned Long", "PageColor", 0xFFFFFFFF),
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Colors", "Unsigned Long", "NormalColor", 0x000000FF),
-
+    # The rest of SolidWorks' drawing colours (Options > Colors, read on Ati's SolidWorks: Drawings Paper,
     # Drawings Background grey-blue, Visible and Hidden Model Edges black, dimension Text black, Dynamic
     # Highlight orange, Selected Item blue). FreeCAD's Light pack tinted them: views were filled #f1f3f5 over
-
+    # the white paper (SolidWorks' views are not filled), hidden lines, dimensions and centre marks #212529,
     # picked items green, the space around the sheet neutral #d3d3d3.
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Colors", "Unsigned Long", "FaceColor", 0xFFFFFFFF),
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Colors", "Boolean", "ClearFace", True),
@@ -195,18 +196,18 @@ SETTINGS = (
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Decorations", "Unsigned Long", "SectionColor", 0x000000FF),
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Decorations", "Unsigned Long", "VertexColor", 0x000000FF),
     ("User parameter:BaseApp/Preferences/Mod/TechDraw/Decorations", "Unsigned Long", "HighlightColor", 0x000000FF),
-
+    # SolidWorks has no input boxes floating by the cursor while sketching.
     (SKETCHER_TOOLS, "Integer", "OnViewParameterVisibility", 0),
-
+    # SolidWorks' sketch dimensions show the number only ("Ø19.71"): Options > Document Properties >
     # Dimensions "Show units of dimensions" is off by default (16-min 2025 video, Beginners-1)
     ("User parameter:BaseApp/Preferences/Mod/Sketcher", "Boolean", "HideUnits", True),
-
+    # SolidWorks' part look, matched in FreeCAD 1.1.4 to Ati's reference plate in
     # the isometric view (top face #a0a5bb, lower left #51545f, lower right #7c8092;
     # FreeCAD gives #9fa4ba, #535560, #7b7e8f): one key light from the upper right,
-
+    # an even light from the front, no back light, and SolidWorks' blue-grey for
     # parts made while the style is on. The lights follow the camera.
     (VIEW, "Unsigned Long", "DefaultShapeColor", 0x8F94AAFF),
-
+    # Matte, as SolidWorks' default plastic: FreeCAD's shine (specular 0.53 at 90 %) turned a
     # face seen square on (Top while sketching) pure white and drowned the sketch lines (Ati,
     # 2026-10-28). Less shine and less fill light: square on #afb4c8, the isometric top #9498ab.
     (VIEW, "Unsigned Long", "DefaultSpecularColor", 0x1A1A1AFF),
@@ -313,7 +314,7 @@ def theme_settings(name=None):
 
 # A dark 3D view (Dark's own scene, Ati 10-25): the plate's lower left face was #303136, lost in the
 # scene's #2e3135..#45484f. A soft light from the left lifts only the faces turned away from the key
-
+# light to SolidWorks' own #51545f (its isometric lower left face); the top, the lower right face and a
 # face seen square on keep their Light-theme colours, so sketch lines over them read the same.
 DARK_VIEW_LIGHTS = ((LIGHTS, "Boolean", "EnableBacklight", True),
                     (LIGHTS, "String", "BacklightDirection", "(0.85,0.3,-0.2)"),
@@ -567,6 +568,13 @@ def restore_settings():
             # Gui::Application" at every close. FreeCAD draws such a name with Qt's plain QCommonStyle anyway, so
             # the entry goes instead (FreeCAD's default style).
             exists = False
+        if path == MAINWINDOW and name == THEME_SETTING and not exists:
+            # A profile that never picked a FreeCAD theme (a fresh user.cfg, as a separate launcher makes)
+            # has no Theme entry. Removing the look's one at close left the next start with no theme file,
+            # so FreeCAD asked for "parameters/Classic.yaml", found none, and filled the notification area
+            # with "Requested non-existent style parameter token" before the look could set it again.
+            # The entry only names the theme's parameter file, so it stays.
+            continue
         try:
             if exists:
                 getattr(grp, _SET[kind])(name, old)
@@ -600,13 +608,13 @@ def restore_settings():
 
 
 # --------------------------------------------------------------------------- the themes
-
-
-
+# Every colour the look paints, by theme. Light is SolidWorks 2024 as sampled on Ati's PC; Dark
+# follows SolidWorks' "Background: Dark" (dark grey panes, lighter tabs, light text); AMOLED is
+# true black with just enough grey for edges. SolidWorks' blues (accent, the sketch blue, the
 # rollback bar) stay the same in every theme.
 TOKENS = {
     "Light": {
-
+        # SolidWorks 2024 Light (Ati's PC, shots 10/14/15 and the 2026-10-25 recording): the title
         # row is the CommandManager's own #f6f6f6 (it was #e6e6e6 here), the tab strip #d4d4d4, a
         # picked FeatureManager row #a6c8e2 (tree_selection)
         "pane": "#f7f7f7", "qat": "#f6f6f6", "tab": "#d4d4d4", "tab_hover": "#e2e2e2",
@@ -619,7 +627,7 @@ TOKENS = {
         "tab_underline": "#bcc4cc", "glyph": "#8a96a3", "field_line": "#b4b4b4",
         "field": "#ffffff", "field_text": "#000000", "tree_selection": "#a6c8e2",
     },
-
+    # SolidWorks 2024, Options > Colors > Background: Dark, sampled on Ati's PC 2026-10-25 by the
     # study thread (JPEG, +-3 per channel): chrome #494949 (title row, CommandManager, panes, status
     # bar), tab strip #333333 with the active tab #484848, separators #535253, pressed toggles dark
     # teal #3f5c62, text ~#f0f0f0. Its PropertyManager list boxes and edit fields stay white
@@ -649,7 +657,7 @@ TOKENS = {
 }
 
 
-
+# themes-medium-1120: SolidWorks' Background: Medium Light and Medium. Chrome, tab strip and menu colours are Interface's samples
 # (RESULTS part 7); the rest is derived from Light and is an estimate (marked "est").
 TOKENS["Medium Light"] = dict(TOKENS["Light"], **{
     "pane": "#d6dadd", "qat": "#d6dadd", "tab": "#eaedf1", "tab_hover": "#f2f4f7",              # chrome, tab strip: sampled
@@ -835,7 +843,7 @@ def fill(template, **extra):
 
 
 # Windows 10/11 light colours. With Windows in dark mode Qt hands FreeCAD a dark
-
+# palette, which left white tree text on the light SolidWorks panes.
 _LIGHT = {
     "Window": "#f0f0f0", "WindowText": "#000000", "Base": "#ffffff", "AlternateBase": "#f7f7f7",
     "ToolTipBase": "#ffffff", "ToolTipText": "#000000", "PlaceholderText": "#767676",
@@ -861,6 +869,36 @@ _DARK_DISABLED = {
     "WindowText": "#8c8c8c", "Text": "#8c8c8c", "ButtonText": "#8c8c8c",
     "Base": "#424242", "Highlight": "#4a4a4a", "HighlightedText": "#9a9a9a",
 }
+
+# macOS: Dark in the system's own dark-mode colours (AppKit's window, control and separator greys, the system
+# blue for the accent and selection) in place of the Windows greys, which look washed out beside other Mac apps
+if sys.platform == "darwin":
+    TOKENS["Dark"].update({
+        "pane": "#262626", "qat": "#262626", "tab": "#1e1e1e", "tab_hover": "#2e2e2e",
+        "line": "#111111", "line_light": "#3a3a3a", "line_mid": "#444444",
+        "text": "#e8e8e8", "text_dim": "#a6a6a6", "text_disabled": "#6e6e6e",
+        "arrow": "#d0d0d0", "arrow_dim": "#8e8e8e", "arrow_disabled": "#555555",
+        "base": "#1e1e1e", "hover": "#353535", "hover_line": "#4a4a4a", "down": "#22384f", "down_line": "#2f5f99",
+        "menu_hover": "#0a84ff", "selection": "#0058d0", "accent": "#0a84ff",
+        "arrow_bg": "#2e2e2e", "arrow_line": "#444444", "grip_line": "#5a5a5a", "grip_fill": "#3a3a3a",
+        "tab_underline": "#0a84ff", "glyph": "#9aa4ae", "field_line": "#3a3a3a",
+        "field": "#1e1e1e", "field_text": "#e8e8e8", "tree_selection": "#0058d0", "menu": "#2a2a2a",
+    })
+    _DARK.update({
+        "Window": "#262626", "WindowText": "#e8e8e8", "Base": "#1e1e1e", "AlternateBase": "#232323",
+        "ToolTipBase": "#2a2a2a", "ToolTipText": "#e8e8e8", "PlaceholderText": "#7a7a7a",
+        "Text": "#e8e8e8", "Button": "#333333", "ButtonText": "#e8e8e8",
+        "Light": "#3a3a3a", "Midlight": "#303030", "Mid": "#1a1a1a", "Dark": "#111111", "Shadow": "#000000",
+        "Highlight": "#0058d0", "HighlightedText": "#ffffff", "Link": "#409cff",
+    })
+    _DARK_DISABLED.update({"WindowText": "#6e6e6e", "Text": "#6e6e6e", "ButtonText": "#6e6e6e",
+                           "Base": "#222222", "Highlight": "#3a3a3a", "HighlightedText": "#8a8a8a"})
+    # Glass (macwindow.py): the panes let the blur behind the window through (#AARRGGBB)
+    _GLASS_PARAM = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks")
+    if _GLASS_PARAM.GetBool("Glass", False) and _GLASS_PARAM.GetBool("UnifiedTitleBar", True) and \
+            not _GLASS_PARAM.GetBool("Frameless", False):
+        TOKENS["Dark"].update({"pane": "#99262626", "qat": "#99262626", "tab": "#a61e1e1e"})
+        _DARK.update({"Window": "#99262626", "Base": "#801e1e1e", "AlternateBase": "#80232323"})
 _AMOLED = dict(_DARK, **{
     "Window": "#000000", "Base": "#000000", "AlternateBase": "#0e0e0e", "ToolTipBase": "#0a0a0a",
     "Button": "#161616", "Light": "#333333", "Midlight": "#242424", "Mid": "#161616", "Dark": "#0a0a0a",
@@ -1008,7 +1046,7 @@ def restore_palette():
 
 
 # The Apply Scene choices. The first three and the two dark ones keep their places (the setting is
-
+# an index); SolidWorks' names and order come from its Apply Scene list (1000-hour recording
 # 9dc0e21e: 3 Point Faded (Default), Plain White, Backdrop - Grey with Overhead Light, Soft
 # Spotlight, Rooftop, Courtyard Background, Urban 5 Background). FreeCAD draws backgrounds as
 # gradients only, so the photo scenes are their sky-to-ground colours.
@@ -1022,20 +1060,20 @@ SCENES = (
     ("Rooftop", (0x8FB3D9FF, 0xD3DDE7FF, 0xE6E2DAFF), True),
     ("Courtyard Background", (0xA9C4DDFF, 0xDCE1E4FF, 0xB8AF9CFF), True),
     ("Urban 5 Background", (0x9AA6B2FF, 0xC9CCCFFF, 0x8C8A86FF), True),
-
+    # SolidWorks 2026's Apply Scene list adds these (our own colours; new ones only go on the end,
     # because the picked scene is kept by its number)
     ("Retail Store", (0xF4F1ECFF, 0xE6E0D7FF, 0xCFC6BAFF), True),
     ("Villa Interior", (0xEDE5D8FF, 0xDACDB7FF, 0xB8A688FF), True),
     ("Warehouse", (0xC3C7CCFF, 0xA5AAB0FF, 0x80848AFF), True),
-    ("Factory Background", (0xAEB4BAFF, 0x8E949AFF, 0x5F6368FF), True),
+    ("Factory Background", (0xAEB4BAFF, 0x8E949AFF, 0x5F6368FF), True),      # SolidWorks 2024's name
     ("Modern Garage", (0xDADDE1FF, 0xBABFC5FF, 0x6E7379FF), True),
     ("Fall Street", (0xC9D6E3FF, 0xE3D2B8FF, 0xA7774AFF), True),
-
+    # SolidWorks 2024's Apply Scene favourites that were missing (E1 SolidWorks 2024 video 18:45; our own colours)
     ("Urban 5 Image 6", (0x8E9BAAFF, 0xB9BEC2FF, 0x5E5B57FF), True),
     ("Backdrop - Black with Fill Lights", (0x3A3A3CFF, 0x1C1C1EFF, 0x0E0E0FFF), True),
     ("Reflective Floor Black", (0x000000FF, 0x050505FF, 0x1A1A1AFF), True),
     ("Landscape 2 Image 4", (0x9DB9D6FF, 0xDCE3E6FF, 0x7D8A5CFF), True),
-
+    # SolidWorks 2024's Task Pane > Scenes > Basic Scenes (live read 11-20, item 8; our own colours)
     ("3 Point Beige", (0xF3EDE2FF, 0xE4D9C6FF, 0xFBF8F2FF), True),
     ("3 Point Blue", (0xDCE6F2FF, 0xB9CDE5FF, 0xF5F8FCFF), True),
     ("3 Point Green", (0xE2EEDFFF, 0xC6DDBFFF, 0xF6FAF4FF), True),
@@ -1047,17 +1085,17 @@ SCENES = (
     ("Soft Box", (0xEDEDEDFF, 0xD2D2D2FF, 0xB5B5B5FF), True),
 )
 RADIAL_SCENES = (5,)                 # drawn as a radial gradient: light in the middle, dark around
-
+# SolidWorks 2024's default Apply Scene favourites, in its order (live read on Ati's PC, 11-20): 3 Point
 # Faded, Plain White, Backdrop - Grey with Overhead Light, Soft Spotlight, Rooftop, Courtyard Background,
 # Urban 5 Background. (The E1 2024 video's list had 5 more: its author's own favourites.)
 SCENE_MENU = (0, 1, 2, 5, 6, 7, 8)
 SCENE_EXTRAS = (12, 15, 16, 17, 18, 9, 10, 11, 13, 14, 3, 4, 19, 20, 21, 22, 23, 24, 25, 26, 27)
-
+# the theme's own scene (-1) in Light, Medium and Dark is SolidWorks' default 3 Point Faded (scenebg draws it)
 DEFAULT_SCENE_THEMES = ("Light", "Medium Light", "Medium", "Dark")
 
 
 def scene_label(index):
-    ""
+    """The scene's name as SolidWorks shows it: the theme's own scene is 3 Point Faded where it draws that."""
     if 0 <= index < len(SCENES):
         return SCENES[index][0]
     try:
@@ -1087,7 +1125,7 @@ def apply_scene(index):
     out = set_theme(theme_name(), scene=int(index))
     if _pending_theme and _pending_theme == current_theme():
         # a sketch or feature is open: the window's restyle waits for it to close (set_theme), but the
-
+        # viewport's own colours are only settings, so the scene shows at once, as in SolidWorks
         try:
             own = {(u[0], u[2]) for u in user_settings()}
             for path, kind, name, value in scene_settings():
@@ -1104,10 +1142,10 @@ def apply_scene(index):
 
 
 def ui_scale():
-    ""
-
-
-
+    """Pixels per SolidWorks pixel. 1 when Qt scales the window for the screen, as FreeCAD does by
+    default: text and sizes grow together. When Qt does not scale (high-DPI scaling off on a
+    125 % or 200 % screen) Windows still draws 9 pt text 1.25 or 2 times as tall, so icons, rows
+    and bars must grow with it, or the text spills out of them."""
     app = QtWidgets.QApplication.instance()
     screen = app.primaryScreen() if app is not None else None
     if screen is None:
@@ -1247,7 +1285,7 @@ QDialog QRadioButton::indicator:disabled { background: ${hover}; border-color: $
 
 # Simulation 11-20: a table in a task pane PropertyManager kept the left pane's dark header row (the
 # "#SWLeftStack QHeaderView::section" rule is for the FeatureManager tree) over its white body in Dark.
-
+# SolidWorks' PM list boxes stay white in Dark (field token), so their header rows follow the field: light grey
 # with black text, like the Light look; on AMOLED (black fields) the dark tab colour. Every QTableView (QTableWidget
 # too): the PM sheet gives both the field colour (PM pkg376).
 PM_TABLE_QSS = """
@@ -1281,8 +1319,8 @@ def _dialog_qss():
 
 
 def qss():
-    ""
-
+    """The main window's style sheet for the current theme. The status bar is 22 px: Ati's SolidWorks 2026
+    recording has its 12 px text in a 21-22 px bar; at 16 px the text was cut off at the bottom."""
     sheet = fill(QSS_TEMPLATE, status_h="%dpx" % int(round(22 * ui_scale())))
     try:
         if dark():
@@ -1304,13 +1342,30 @@ def qss():
             sheet += "\n#SWLeftStack QTreeView, #SWLeftStack QTreeWidget { color: %s; }\n" % ink
     except Exception as _fw_err:
         _fw_log("style.py:tree-text", _fw_err)
+    try:
+        from . import macwindow         # glass: the side pane's lists let the pane's one tint show (theirs was black)
+        if macwindow.glass_wanted():
+            sheet += ("\n#SWLeftDock QAbstractScrollArea, #SWLeftDock QAbstractScrollArea > QWidget#qt_scrollarea_viewport"
+                      " { background: transparent; }\n")
+    except Exception as _fw_err:
+        _fw_log("style.py:glass-lists", _fw_err)
+    try:
+        from . import macwindow
+        sheet += macwindow.sidebar_qss()
+    except Exception as _fw_err:
+        _fw_log("style.py:glass-sidebar", _fw_err)
+    try:
+        from . import macmenus          # macOS: pop-up menus as AppKit draws them
+        sheet += macmenus.qss()
+    except Exception as _fw_err:
+        _fw_log("style.py:mac-menus", _fw_err)
     return sheet
 
 
 # --------------------------------------------------------------------------- icons on dark panes
-
+# SolidWorks' icons (and many of FreeCAD's) draw parts in black or near-black grey: corner marks,
 # arrows, outlines. On the Dark and AMOLED panes those parts vanish (Ati 23:12Z: "some buttons are
-
+# left black"). SolidWorks ships light variants for its dark background; here the dark neutral
 # pixels of an icon are turned light (lightness mirrored), coloured pixels stay as they are.
 _INK_CACHE = {}
 _INK_LIGHTNESS = 0.42      # neutral pixels darker than this are lifted
@@ -1342,7 +1397,7 @@ def readable_pixmap(icon, size, mode=QtGui.QIcon.Normal, state=QtGui.QIcon.Off, 
         return pixmap
     try:
         from . import icons as _icons       # darkpack-1127: the pack's dark artwork is drawn for dark panes already
-        if _icons.authored(icon):
+        if _icons.stock() or _icons.authored(icon):
             return pixmap
     except Exception as _fw_err:
         _fw_log("style.py:authored", _fw_err)
