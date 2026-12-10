@@ -225,8 +225,12 @@ if ($backup) {
     Move-Item -LiteralPath $Dest -Destination $backup
 }
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+# Files to copy: everything except a .git folder (a git clone), which is never copied.
+$gitDir = [System.IO.Path]::Combine($Source.TrimEnd('\', '/'), '.git') + [System.IO.Path]::DirectorySeparatorChar
 $total = 0
-foreach ($f in [System.IO.Directory]::EnumerateFiles($Source, '*', [System.IO.SearchOption]::AllDirectories)) { $total++ }
+foreach ($f in [System.IO.Directory]::EnumerateFiles($Source, '*', [System.IO.SearchOption]::AllDirectories)) {
+    if (-not $f.StartsWith($gitDir, [System.StringComparison]::OrdinalIgnoreCase)) { $total++ }
+}
 Write-Step "copying $total files into $Dest (this can take a few minutes)..."
 $robocopy = $null
 if ($env:OS -eq 'Windows_NT') { $robocopy = Get-Command 'robocopy.exe' -ErrorAction SilentlyContinue }
