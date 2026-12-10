@@ -130,13 +130,16 @@ if (-not $NoFreeCADQuery) {
 
 if ($Target) { $chosen = $Target; $why = '-Target' }
 elseif ($env:FREEWORKS_DIR) { $chosen = $env:FREEWORKS_DIR; $why = 'FREEWORKS_DIR' }
-elseif ($freecadUserDir) { $chosen = Join-Path $freecadUserDir 'Mod'; $why = 'FreeCAD user folder' }
+elseif ($freecadUserDir) { $chosen = [System.IO.Path]::Combine($freecadUserDir, 'Mod'); $why = 'FreeCAD user folder' }
 else { $chosen = Join-Path (Get-DefaultUserDir) 'Mod'; $why = 'default %APPDATA% folder' }
 
-$chosen = Resolve-FullPath $chosen
-if ((Split-Path -Leaf $chosen) -ieq 'FreeWorks') { $Dest = $chosen } else { $Dest = Join-Path $chosen 'FreeWorks' }
-$ModDir = Split-Path -Parent $Dest
-$UserDir = Split-Path -Parent $ModDir
+# From here on only [System.IO.Path] is used on the target: PowerShell's Join-Path and Split-Path fail with
+# "Cannot find drive" when the path names a drive that does not exist, before any useful message can be shown.
+$chosen = (Resolve-FullPath $chosen).TrimEnd('\', '/')
+if ([System.IO.Path]::GetFileName($chosen) -ieq 'FreeWorks') { $Dest = $chosen }
+else { $Dest = [System.IO.Path]::Combine($chosen, 'FreeWorks') }
+$ModDir = [System.IO.Path]::GetDirectoryName($Dest)
+$UserDir = [System.IO.Path]::GetDirectoryName($ModDir)
 
 # A drive or share that does not exist gives a clear message, never a half-made folder.
 $root = [System.IO.Path]::GetPathRoot($Dest)
@@ -152,7 +155,7 @@ if ((Resolve-FullPath $Source).TrimEnd('\', '/') -ieq $Dest.TrimEnd('\', '/')) {
 Write-Step "source  $Source"
 Write-Step "target  $Dest  (from $why)"
 if ($freecadUserDir) {
-    $freecadMod = Join-Path $freecadUserDir 'Mod'
+    $freecadMod = [System.IO.Path]::Combine($freecadUserDir, 'Mod')
     if ((Resolve-FullPath $freecadMod).TrimEnd('\', '/') -ine $ModDir.TrimEnd('\', '/')) {
         Write-Warning "FreeCAD loads add-ons from $freecadMod. The target above is elsewhere, so FreeCAD will not see it unless you point FreeCAD there yourself."
     }
@@ -166,7 +169,7 @@ if ($running -and -not $DryRun) {
 $backup = $null
 if (Test-Path -LiteralPath $Dest) {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $backup = Join-Path (Join-Path $UserDir 'FreeWorks-backups') "FreeWorks-$stamp"
+    $backup = [System.IO.Path]::Combine($UserDir, 'FreeWorks-backups', "FreeWorks-$stamp")
     Write-Step "an existing FreeWorks folder will be moved to $backup"
 }
 
@@ -176,7 +179,7 @@ if ($DryRun) {
 }
 
 if ($backup) {
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $backup) | Out-Null
+    New-Item -ItemType Directory -Force -Path ([System.IO.Path]::GetDirectoryName($backup)) | Out-Null
     Move-Item -LiteralPath $Dest -Destination $backup
 }
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
@@ -184,7 +187,7 @@ Get-ChildItem -LiteralPath $Source -Force | Where-Object { $_.Name -ne '.git' } 
     Copy-Item -LiteralPath $_.FullName -Destination $Dest -Recurse -Force
 }
 
-if (-not (Test-Path -LiteralPath (Join-Path $Dest 'InitGui.py'))) {
+if (-not (Test-Path -LiteralPath ([System.IO.Path]::Combine($Dest, 'InitGui.py')))) {
     throw "Copy finished but $Dest\InitGui.py is missing. Please report this."
 }
 Write-Step "installed. Start FreeCAD to use FreeWorks."
