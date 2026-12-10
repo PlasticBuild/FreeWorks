@@ -10,6 +10,21 @@ except Exception as _fw_err:
     import FreeCAD as _fw_app
     _fw_app.Console.PrintLog("FreeCAD: update step: %s\n" % _fw_err)
 
+# fc263-tokens: FreeCAD 26.3 reads its style tokens (colours, icon folder) from the "Theme" setting's .yaml
+# when its window code starts, which is after this file and before InitGui.py. A fresh profile has no Theme,
+# so the "Classic" theme with no .yaml is used and the overlay style sheet logs 9 "Requested non-existent style
+# parameter token" warnings at every start. Name FreeCAD's own pack that matches the add-on's theme instead.
+try:
+    import FreeCAD as _fw_app
+    _fw_mw = _fw_app.ParamGet("User parameter:BaseApp/Preferences/MainWindow")
+    if not _fw_mw.GetString("Theme", ""):
+        _fw_theme = _fw_app.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetString("Theme", "Dark")
+        _fw_mw.SetString("Theme", "FreeCAD Light" if _fw_theme in ("Light", "Medium Light", "Medium") else "FreeCAD Dark")
+    del _fw_mw
+except Exception as _fw_err:
+    import FreeCAD as _fw_app
+    _fw_app.Console.PrintLog("FreeCAD: style token theme: %s\n" % _fw_err)
+
 # --- FreeWorks: other CAD systems' files (swfiles) ---
 # regtypes98: each type only when its reader / writer is there (as Save As lists them, saveas.py), so
 # File > Import / Export has no entry that cannot work
