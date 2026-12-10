@@ -1,6 +1,6 @@
 # Install, update, or remove
 
-Use stock FreeCAD **26.3** for FreeWorks 0.5.0 (FreeCAD 1.1.4 for 0.4.1-alpha). Tested on Windows. macOS and Linux are untested.
+Use stock FreeCAD **26.3** for FreeWorks 0.5.x (FreeCAD 1.1.4 for 0.4.1-alpha). Tested on Windows. macOS and Linux are untested.
 
 ## Addon Manager
 
@@ -22,7 +22,7 @@ The **0.4.0-alpha** release includes an optional Windows installer. For **0.4.1-
 
 ## Install script (Windows)
 
-The zip includes `install-freeworks.ps1`. Close FreeCAD, unzip the release, open PowerShell in the unzipped `FreeWorks` folder and run:
+From FreeWorks 0.5.1 the zip includes `install-freeworks.ps1` (for 0.5.0 RC1, download it from the 0.5.0 RC1 release page and save it next to or inside the unzipped `FreeWorks` folder). Close FreeCAD, unzip the release, open PowerShell in the unzipped `FreeWorks` folder and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install-freeworks.ps1
