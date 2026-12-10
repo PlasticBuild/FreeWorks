@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2026 Relation Groups: with an entity picked, Ctrl-pick the icon of a group's relation
+and the entity joins that group (Parallel, Equal, Collinear; Coradial for arcs and circles). One
+Undo step. relationspm names group members FWGroup_<k>_<j> (FWGroup_C<k>_<j> for Coradial).
 
-
-
-
-
-
+    join(sketch, geo, constraint)   adds geo to the group of that constraint; True when done
+    start() / stop()                the selection watcher (fwsketch commands start it)
+"""
 
 _FW_SEEN = set()
 
@@ -68,7 +68,7 @@ def join(sketch, geo, constraint):
         adds = [Sketcher.Constraint("Parallel", geo, first)]
     elif kind == "Equal":
         adds = [Sketcher.Constraint("Equal", geo, first)]
-    elif kind == "Tangent":
+    elif kind == "Tangent":           # FreeCAD's line-to-line Tangent is SolidWorks' Collinear
         adds = [Sketcher.Constraint("Tangent", geo, first)]
     else:
         return False

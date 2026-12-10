@@ -1,82 +1,82 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+"""The 3D sketch's data and its solver, without FreeCAD's GUI (unit tests run it in FreeCADCmd).
+
+A 3D sketch keeps three string-free lists on its object: Points (3D vectors), Entities and
+Relations (one text line each, so they go through FreeCAD's undo and file format unchanged).
+
+Entities: "L f a b" a line from point a to point b, "S f a b c ..." a spline through its points,
+"P f a" a sketch point, "C f c a" a circle round centre c through rim point a, "A f c a b" an arc
+round c from a to b (counterclockwise about its ArcPlane normal), "Q f a b c" a sketch plane (SolidWorks'
+3D sketch Plane) through corner a with sides a b and a c; f is "c" for construction geometry, "-" otherwise.
+
+Relations (SolidWorks' 3D sketch relations), point indexes then values:
+  AlongX a b / AlongY a b / AlongZ a b   the two points (a line's ends) lie along the axis
+  Fix a x y z                            the point stays where it is
+  Coincident a b                         two points on one spot
+  OnLine p a b                           point p on the line through a and b
+  Midpoint p a b                         p in the middle of a b
+  Parallel a b c d / Perpendicular a b c d / Equal a b c d   two lines (a b) and (c d)
+  Distance a b d                         a dimension: the length between a and b is d
+  Angle a b c d deg                      a dimension: the angle between lines (a b) and (c d)
+  OnPlane p Object Element bx by bz nx ny nz   p on a plane of the model (a datum plane, Element "-",
+                                         or a flat face); the base point and normal are kept for a lost plane
+  OnSurface p Object FaceN               p on a curved face of the model (SolidWorks' On Surface)
+  OnEdge p Object EdgeN                  p on an edge of the model (Coincident)
+  AtRef p Object Element                 p on a corner of the model (follows it); Element
+                                         "Origin" is the origin point
+  Diameter c a d / Radius c a d          a dimension: a circle's diameter, an arc's radius
+  PlaneDistance p Object Element d s bx by bz nx ny nz   a dimension: p is d from a plane of the model,
+                                         on its side s (+1 / -1)
+  ArcPlane c a b nx ny nz                a circle's or arc's own geometry (not listed as a relation):
+                                         a and b on the circle round c in the plane of normal n
+  OnArc c a p nx ny nz                   p on the circle or arc round c through a (Coincident; Trim makes it)
+  SymPlane a b Object Element bx by bz nx ny nz   a and b symmetric about a plane of the model (Mirror)
+  OnSketchPlane p a b c                  p on the sketch plane through a, b and c (On Plane)
+  PlaneParallel a b Object Element bx by bz nx ny nz   a b square to the normal of a plane of the model
+                                         (a sketch plane Parallel to it; a line Parallel to the plane)
+  Tangent c r a b nx ny nz               the line (a b) tangent to the circle or arc round c through r (r an end
+                                         of the line: its radius there square to the line)
+  TangentArcs c1 a1 c2 a2 s              two circles or arcs tangent (s +1 outside each other, -1 inside)
+  Concentric a b                         two centres (or a point and a centre) on one spot
+  Coradial c1 a1 c2 a2                   one centre and one radius
+  Collinear a b c d                      the lines (a b) and (c d) on one line
+  ArcMidpoint p c a b nx ny nz           p in the middle of the arc round c from a to b
+  PlaneNormal a b Object Element bx by bz nx ny nz   the line (a b) normal to a plane of the model
+  ParallelYZ a b Object Element bx by bz nx ny nz xx xy xz / ParallelZX ... yx yy yz
+                                         the line parallel to the plane's YZ (ZX) plane: square to its X (Y)
+  PlaneH a b qa qb qc / PlaneV a b qa qb qc   Horizontal / Vertical on a sketch plane (along its first
+                                         side qa qb, or square to it in the plane)
+  AlongDirH a b ux uy uz / AlongDirV a b ux uy uz   Horizontal / Vertical on a slanted model plane
+  LineDistance p a b d                   a dimension: p is d from the line through a and b (two parallel lines:
+                                         a point of one and the other line)
+  PlaneAngle a b Object Element deg bx by bz nx ny nz   a dimension: the line (a b) at deg to a plane of the model
+  SplineTangent e n a b                  the spline ending at e (next through point n) leaves e along the
+                                         line (a b): Tangent; held by building the spline so (no equation)
+  SplineTangentArc e n c r nx ny nz      the same along the circle or arc round c through r
+  SplineTangentSpline e n q0 q1 ...      the same along the other spline (through q0 q1 ..., one of its
+                                         ends e) as it arrives at e
+  CurveLength p... q... nA cA cB nAx nAy nAz nBx nBy nBz   Equal Curve Length: entity A's points p (nA of
+                                         them) and B's q; c = 0 line, 1 arc, 2 spline, 3 circle
+  AxisDistance a b d s k                 a dimension Along X, Y or Z (axis k 0 1 2): b is d from a along it, on
+                                         side s (+1 / -1) (Smart Dimension, Tab while placing it)
+  SplineHandle p n dx dy dz w [w2]       a spline handle someone set: the spline through p (next to it n) passes
+                                         p along d (the way of the spline's points) with tangent weight w
+                                         leaving p, w2 arriving (Tangent Weighting 2; w when left out);
+                                         held by building the spline so (no equation, not listed)
+  SplineOnSurface e n Object FaceN       the spline from e (next n) lies on the model's face (Spline on Surface:
+                                         made in the face's parameters; no equation, not listed)
+  SplineProportional a b                 the spline from a to b keeps its shape when an end moves (Proportional;
+                                         no equation, not listed)
+  SplineStyle a b                        the spline from a to b is a Style Spline: its points are the control
+                                         vertices of one Bezier span (no equation, not listed)
+  SplineGeneric a b                      the spline from a to b is a generic spline (Convert to Generic Spline):
+                                         its points are the poles of a clamped uniform cubic B-spline (no
+                                         equation, not listed)
+  SplineLoose a b                        Maintain internal continuity off for the spline from a to b (on by
+                                         default: its free points' tangents solved for no break in curvature)
+
+The solver moves the points as little as it can (minimum-norm Gauss-Newton steps) until every
+relation holds, and says which points are fully defined (no free motion left)."""
 
 import math
 
@@ -95,7 +95,7 @@ np = _LazyNumpy()
 
 ALONG = ("AlongX", "AlongY", "AlongZ")
 TWO_LINE = ("Parallel", "Perpendicular", "Equal")
-
+# SolidWorks' names, as the PropertyManager lists them
 NAMES = {"AlongX": "Along X", "AlongY": "Along Y", "AlongZ": "Along Z", "Fix": "Fix",
          "Coincident": "Coincident", "OnLine": "Coincident", "Midpoint": "Midpoint",
          "Parallel": "Parallel", "Perpendicular": "Perpendicular", "Equal": "Equal",
@@ -108,7 +108,7 @@ NAMES = {"AlongX": "Along X", "AlongY": "Along Y", "AlongZ": "Along Z", "Fix": "
          "PlaneV": "Vertical", "AlongDirH": "Horizontal", "AlongDirV": "Vertical", "SplineTangent": "Tangent",
          "SplineTangentArc": "Tangent", "SplineTangentSpline": "Tangent", "CurveLength": "Equal Curve Length", "LineDistance": "Distance",
          "PlaneAngle": "Angle", "AxisDistance": "Distance", "SplineHandle": "Spline handle", "SplineProportional": "Proportional",
-         "SplineOnSurface": "Spline on Surface"}
+         "SplineOnSurface": "Spline on Surface", "OnSpline": "Coincident"}
 MODEL = ("AtRef", "OnPlane", "OnSurface", "OnEdge", "PlaneDistance", "SymPlane", "PlaneParallel", "PlaneNormal",
          "ParallelYZ", "ParallelZX", "PlaneAngle")   # relations to the model
 DIMENSIONS = ("Distance", "Angle", "Diameter", "Radius", "PlaneDistance", "LineDistance", "PlaneAngle",
@@ -205,6 +205,8 @@ class Relation:
                 return Relation(kind, [int(v) for v in rest[:4]])
             if kind == "SplineTangentSpline":
                 return Relation(kind, [int(v) for v in rest])
+            if kind == "OnSpline":
+                return Relation(kind, [int(v) for v in rest])
             if kind == "SplineTangentArc":
                 return Relation(kind, [int(v) for v in rest[:4]], [float(v) for v in rest[4:7]])
             if kind == "AxisDistance":
@@ -241,6 +243,24 @@ class Relation:
 # ------------------------------------------------------------------ residuals
 def _v(X, i):
     return X[3 * i:3 * i + 3]
+
+
+def _spline_gap(q, points, closed=False):
+    """q minus its closest point on the spline through points (the 3D sketch's plain spline); zeros when the
+    spline cannot be built."""
+    try:
+        import FreeCAD as App
+        import Part
+        vecs = [App.Vector(float(p[0]), float(p[1]), float(p[2])) for p in points]
+        if closed:
+            vecs = vecs[:-1]
+        c = Part.BSplineCurve()
+        c.interpolate(vecs, PeriodicFlag=bool(closed))
+        v = App.Vector(float(q[0]), float(q[1]), float(q[2]))
+        on = c.value(c.parameter(v))
+        return (float(q[0]) - on.x, float(q[1]) - on.y, float(q[2]) - on.z)
+    except Exception:
+        return (0.0, 0.0, 0.0)
 
 
 def _unit(v):
@@ -303,6 +323,9 @@ def residual(rel, X, ref_point=None):
     if k in ("Diameter", "Radius"):
         _, n = _unit(_v(X, p[1]) - _v(X, p[0]))
         return [(2.0 * n if k == "Diameter" else n) - rel.values[0]]
+    if k == "OnSpline":
+        # point p[0] on the (plain) spline through points p[1:] (FwSnap3DOnSpline)
+        return list(_spline_gap(_v(X, p[0]), [_v(X, i) for i in p[1:]], len(p) > 4 and p[1] == p[-1]))
     if k == "OnArc":
         c, a, q = _v(X, p[0]), _v(X, p[1]), _v(X, p[2])
         n = np.array(rel.values[:3], dtype=float)
@@ -588,8 +611,8 @@ def unflat(X):
 
 
 def relation_adds_freedom_loss(n, relations, new, X, refs=None):
-    ""
-
+    """'ok', 'redundant' (it holds already and takes no freedom: SolidWorks would over-define) or
+    'conflict' (the sketch cannot be solved with it)."""
     before = Solver(n, relations, refs).rank(X)
     s = Solver(n, list(relations) + [new], refs)
     Y, ok = s.solve(X)

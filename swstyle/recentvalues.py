@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' recently used values under a PropertyManager number field.
 
+Clear a number field in a SolidWorks PropertyManager (Extrude depth, Fillet radius, Revolve thin
+thickness...) and a list drops down under it with the values used there before ("10mm", "71mm",
+"72mm"...); typing narrows the list, and a click puts the value in the field (1000-hour
+recordings 8ee98491, 06e5b82d, 53c66ee6). The field's tooltip says "Enter a value or start with =
+to create an equation".
 
-
-
-
-
-
-
-
-
-
-
-
+Here every length or angle field of a FreeCAD task panel gets the same list. A value is
+remembered when it is typed into the field and confirmed (Enter or leaving the field), per field
+name, newest first, in Mod/FreeWorks/RecentValues. SolidWorks' Functions and File Properties
+entries under the list are not here (FreeCAD's "=" expression editor does that job).
+Mod/FreeWorks RecentValuesList false switches it off.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
@@ -38,7 +38,7 @@ def _store():
 
 
 def _compact(text):
-    ""
+    """'10 mm' -> '10mm', as SolidWorks writes the values in its list."""
     return " ".join(text.split()).replace(" ", "")
 
 

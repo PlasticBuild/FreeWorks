@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' undo inside a PropertyManager: Ctrl+Z while a page is open takes back the last pick
+or the last value typed on the page (not a document step, which SolidWorks blocks while a page is
+open); Ctrl+Y (or Ctrl+Shift+Z) puts it back. The Fillet / FilletXpert and Draft / DraftXpert pages
+show SolidWorks' Undo and Redo buttons in the header; every page answers the keys.
 
-
-
-
-
-
-
+The stack is per open page: value changes are seen through the page's fields (spin boxes, text,
+lists, check boxes), picks through the selection, and it empties when the page closes.
+"""
 
 _FW_SEEN = set()
 

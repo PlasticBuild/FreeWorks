@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks field layout on FreeCAD's feature panels.
 
+FreeCAD's own widgets stay and do the work; the ones laid out differently from SolidWorks are
+hidden and a SolidWorks-shaped control drives them:
 
+- Extrude / Cut: SolidWorks' End Condition list (Mid Plane, Through All - Both, Up To Vertex,
+  Offset From Surface are FreeCAD modes plus sides or an offset), and Direction 2 is a check box
+  under Direction 1 (FreeCAD: a separate One sided / Two sided / Symmetric "Mode" list).
+- Shell: SolidWorks' Parameters box: thickness first, the Faces to Remove list, "Shell outward"
+  (FreeCAD: "Make thickness inwards", the opposite way round) and "Show preview" (FreeCAD's
+  "Show final result" from its separate Preview box, which is hidden). FreeCAD's Mode, Join type
+  and Intersection have no SolidWorks counterpart; they are hidden while they hold the defaults
+  (Skin, Arc, off), which is what SolidWorks does.
 
-
-
-
-
-
-
-
-
-
-
-
-
+install(view) is idempotent; propertymanager calls it on every refresh of the panel.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -59,11 +59,16 @@ def _forget(item):
         _fw_log("pmfields.py:57", _fw_err)
 
 
-def purge_stale(root):
+def purge_stale(root, deep=False):
     """Drop stale layout-item wrappers that alias widgets under root: a QWidgetItem or QLayoutItem
     wrapper left alive after Qt deleted its item is handed back by findChildren for a new widget at
     the same address, and every dressing that reads it fails ('QLayoutItem' object has no attribute
-    'parentWidget'), leaving FreeCAD's bare page."""
+    'parentWidget'), leaving FreeCAD's bare page.
+    deep (after a dressing already failed on one): also drop every layout-item wrapper that Qt owns.
+    The stale one can come back from layout() or buttons() as well, where findChildren never sees it
+    (deadfix050f: a long session left Extrude, Plane and Linear Pattern pages undressed)."""
+    if deep:
+        purge_layout_items()
     for _ in range(3):
         try:
             found = root.findChildren(QtCore.QObject)
@@ -75,6 +80,33 @@ def purge_stale(root):
         for w in stale:
             _forget(w)
         del stale, found
+
+
+def purge_layout_items():
+    """Invalidate the Python wrappers of the layout items Qt owns (QWidgetItem, QSpacerItem, plain
+    QLayoutItem; never a QLayout). Qt deletes such an item without telling PySide, and the dead wrapper
+    is then handed back for whatever Qt object is made next at that address. Dropping a wrapper does not
+    touch its item: asking Qt again gives a fresh one. Returns how many were dropped."""
+    try:
+        try:
+            import shiboken6 as shiboken
+        except ImportError:
+            import shiboken2 as shiboken
+        every = shiboken.getAllValidWrappers()
+    except Exception as _fw_err:
+        _fw_log("pmfields.py:purge_layout_items", _fw_err)
+        return 0
+    dropped = 0
+    for w in every:
+        try:
+            if isinstance(w, QtWidgets.QLayoutItem) and not isinstance(w, QtCore.QObject) \
+                    and not shiboken.ownedByPython(w):
+                shiboken.invalidate(w)
+                dropped += 1
+        except Exception as _fw_err:
+            _fw_log("pmfields.py:purge_layout_items", _fw_err)
+    del every
+    return dropped
 
 
 def sub_layout(layout, i):
@@ -182,7 +214,7 @@ def _layout_holding(grid, widget):
     return None
 
 
-
+# SolidWorks' End Condition lists (video study pass 2): on a part, and for the first feature
 CUT_ITEMS = ["Blind", "Through All", "Through All - Both", "Up To Next", "Up To Vertex", "Up To Surface",
              "Offset From Surface", "Up To Body", MID_PLANE]
 BOSS_ITEMS = CUT_ITEMS
@@ -334,7 +366,7 @@ def reattach_sketch(sketch):
 # --------------------------------------------------------------------------- Up To Next
 # FreeCAD's "To first" aims one line from the profile's centre of mass: a ring round a hole (a pin
 # boss over its pin hole) aims down the empty hole and fails ("No faces found in this direction").
-
+# SolidWorks' Up To Next stops at the next face the profile meets. Such an extrude goes up to that
 # face (FreeCAD "Up to face"), marked SWUpToNext so the PM still shows Up To Next and the face is
 # found again whenever the part before it changes.
 UP_TO_NEXT = "SWUpToNext"
@@ -474,7 +506,7 @@ def _set_next(obj):
 
 
 def up_to_next(obj):
-    ""
+    """Make obj go Up To Next the SolidWorks way when FreeCAD's "To first" finds nothing. True when changed."""
     if not _hits(obj):
         return False
     _set_next(obj)
@@ -573,7 +605,7 @@ class ExtrudeFields(QtCore.QObject):
         self.obj = _edited()
         self.cut = self.obj is not None and "Pocket" in self.obj.TypeId
         self.first = self.obj is not None and getattr(self.obj, "BaseFeature", None) is None
-        self.choice = None
+        self.choice = None            # the SolidWorks item picked, where FreeCAD cannot tell them apart
         self.watching = False
         try:
             # the Face/Plane box takes faces: a click by a face's edge stays on the face
@@ -668,12 +700,12 @@ class ExtrudeFields(QtCore.QObject):
         self.second.blockSignals(True)
         self.second.setChecked(self.sides.currentIndex() == TWO)
         self.second.setEnabled(True)
-        self.second.setVisible(not symmetric)
+        self.second.setVisible(not symmetric)   # Mid Plane, Through All - Both: no Direction 2 (SolidWorks; not a grey box)
         self.second.blockSignals(False)
         show_offset = current == "Offset From Surface"
         row = getattr(self, "offset_row", None)
         if row is not None and row.holder is not None:
-            row.sync(show_offset)
+            row.sync(show_offset)                   # SolidWorks shows Offset Distance for that one only (EX6-V2)
         else:
             for widget in (self.offset, self.offset_label):
                 if widget is not None and _alive(widget):
@@ -827,7 +859,7 @@ class ExtrudeFields(QtCore.QObject):
         if not _alive(self.end):
             self._stop_watching()
             return
-
+        # a vertex, or an edge (SolidWorks takes its end nearest the click: ChatGPT EX6-R2)
         if not element.startswith(("Vertex", "Edge")):
             return
         QtCore.QTimer.singleShot(0, lambda: self._vertex_picked(doc, name, sub, point))
@@ -897,7 +929,7 @@ class ExtrudeFields(QtCore.QObject):
         self.sides.setCurrentIndex(TWO if on else ONE)
         self.sync()
 
-
+    # SolidWorks' Face/Plane (or Vertex) selection box for Up To Surface, Offset From Surface and
     # Up To Vertex, in place of FreeCAD's face name line and its Select Face button
     FACE_ITEMS = ("Up To Surface", "Offset From Surface", "Up To Vertex")
 
@@ -1005,7 +1037,7 @@ class ExtrudeFields(QtCore.QObject):
         obj.UpToFace = (holder, ["" if plane else element])
         if self.face_line is not None and _alive(self.face_line):
             from . import pmboxes
-            self.face_line.setText(pmboxes.sw_name(holder.Label + ("" if plane else ":" + element)))
+            self.face_line.setText(pmboxes.sw_name(holder.Label + ("" if plane else ":" + element)))      # pick-450: SolidWorks' Face<1>
             self.face_line.setProperty("FeatureName", holder.Name)
             self.face_line.setProperty("FaceName", "" if plane else element)
         self.face_active = False
@@ -1098,9 +1130,9 @@ def _face_ref(obj, name, sub):
 
 
 def _ref_text(ref):
-    ""
-
-
+    """The Face/Plane (Vertex) box's entry as SolidWorks shows it: a picked face as "Face<1>" and an
+    Up To Vertex pick as "Vertex<1>" (pmboxes draws the number), not "Boss-Extrude3:Face16" or the name
+    of the hidden plane through the vertex; a plane by its name."""
     if ref and ref[0] is not None:
         subs = ref[1] if isinstance(ref[1], (list, tuple)) else [ref[1]]
         sub = subs[0] if subs and subs[0] else ""
@@ -1114,9 +1146,9 @@ def _ref_text(ref):
 
 
 def first_face(obj, target, side2=False):
-    ""
-
-
+    """The face of target that the extrude meets first (SolidWorks' Up To Body ends at the body;
+    FreeCAD's Up to shape wants faces it reaches, and fails on the whole shape or on faces the
+    extrude passes by)."""
     import FreeCAD as App
     import Part
     sketch = obj.Profile[0] if isinstance(obj.Profile, (list, tuple)) else obj.Profile
@@ -1162,10 +1194,104 @@ def first_face(obj, target, side2=False):
     return best[1] if best else None
 
 
+# ---- Offset From Surface: Translate surface (SW) ---------------------------------------------
+# FreeCAD moves the up-to face along the extrude direction by the offset (ProfileBased::
+# addOffsetToFace). SOLIDWORKS does that only with "Translate surface" on; by default the end is
+# the face offset along its own normal. With Mod/FreeWorks PMTrueOffset on (off by default), the
+# PM shows Translate surface; off, a flat face's offset d is written to FreeCAD as d / |cos|
+# (cos = face normal . extrude direction), which puts the end where a true offset puts it.
+TRUE_OFFSET = "PMTrueOffset"
+TRANSLATE_PROP = "SWTranslateSurface"
+
+
+def true_offset_on():
+    try:
+        import FreeCAD as App
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(TRUE_OFFSET, False)
+    except Exception:
+        return False
+
+
+def translates(obj, suffix=""):
+    """Translate surface on? A feature from before (no setting kept) went by FreeCAD's translate."""
+    return bool(getattr(obj, TRANSLATE_PROP + suffix, True))
+
+
+def set_translates(obj, suffix, on):
+    if obj is None:
+        return
+    name = TRANSLATE_PROP + suffix
+    if name not in obj.PropertiesList:
+        obj.addProperty("App::PropertyBool", name, "Offset From Surface",
+                        "Translate surface: the end is the face moved along the extrude direction "
+                        "(off: the face offset along its own normal)")
+        try:
+            obj.setEditorMode(name, 2)
+        except Exception as _fw_err:
+            _fw_log("pmfields.py:translate mode", _fw_err)
+    setattr(obj, name, bool(on))
+
+
+def _up_to_face(obj, suffix=""):
+    ref = getattr(obj, "UpToFace" + suffix, None)
+    if not ref or ref[0] is None:
+        return None
+    holder, subs = ref[0], ref[1] if len(ref) > 1 else []
+    sub = subs[0] if subs else ""
+    try:
+        shape = holder.Shape.getElement(sub) if sub else holder.Shape
+    except Exception:
+        return None
+    faces = getattr(shape, "Faces", None) or []
+    return faces[0] if faces else None
+
+
+def flat_normal(face):
+    """The normal of a flat face (None for a curved one)."""
+    try:
+        if face is None or "Plane" not in face.Surface.TypeId:
+            return None
+        u, v = face.Surface.parameter(face.CenterOfMass)
+        return face.normalAt(u, v)
+    except Exception:
+        return None
+
+
+def extrude_direction(obj):
+    """The direction FreeCAD extrudes along (kept in Direction), else the sketch normal."""
+    try:
+        d = getattr(obj, "Direction", None)
+        if d is not None and d.Length > 1e-9:
+            return d
+    except Exception as _fw_err:
+        _fw_log("pmfields.py:extrude direction", _fw_err)
+    try:
+        import FreeCAD as App
+        sketch = obj.Profile[0] if isinstance(obj.Profile, (list, tuple)) else obj.Profile
+        return sketch.getGlobalPlacement().Rotation.multVec(App.Vector(0, 0, 1))
+    except Exception:
+        return None
+
+
+def offset_factor(obj, suffix=""):
+    """FreeCAD's offset per SW offset distance: 1 / |cos| for a true offset from a flat face that
+    is not square to the extrude direction, else 1 (Translate surface, a curved face, or unknown)."""
+    if obj is None or not true_offset_on() or translates(obj, suffix):
+        return 1.0
+    normal = flat_normal(_up_to_face(obj, suffix))
+    direction = extrude_direction(obj)
+    if normal is None or direction is None or normal.Length < 1e-12 or direction.Length < 1e-12:
+        return 1.0
+    c = abs(normal.dot(direction)) / (normal.Length * direction.Length)
+    if c < 1e-3:
+        return 1.0          # the face runs along the extrude direction: no end there to offset
+    return 1.0 / c
+
+
 class OffsetRow(QtCore.QObject):
-    ""
-
-
+    """SolidWorks' Offset Distance with Reverse offset under the face box (Offset From Surface),
+    driving FreeCAD's offset field (hidden). sign: FreeCAD's offset for Direction 1 is positive short
+    of the face; for Direction 2 the same number goes past it."""
 
     def __init__(self, owner, native, label, sign, suffix):
         super().__init__(owner)
@@ -1187,8 +1313,16 @@ class OffsetRow(QtCore.QObject):
         self.reverse = QtWidgets.QCheckBox("Reverse offset", holder)
         self.reverse.setObjectName("SWStyle_ReverseOffset" + suffix)
         self.reverse.setToolTip("Offset past the face instead of short of it")
+        self.suffix = suffix
+        self.owner = owner
+        self.translate = QtWidgets.QCheckBox("Translate surface", holder)
+        self.translate.setObjectName("SWStyle_TranslateSurface" + suffix)
+        self.translate.setToolTip("The end is the face moved along the extrude direction "
+                                  "(off: the face offset along its own normal)")
         lay.addWidget(self.spin)
         lay.addWidget(self.reverse)
+        lay.addWidget(self.translate)
+        self.translate.setVisible(False)
         if not _insert_before(native, holder):
             holder.deleteLater()
             return
@@ -1196,7 +1330,44 @@ class OffsetRow(QtCore.QObject):
         self.read()
         self.spin.valueChanged.connect(lambda *a: self.write())
         self.reverse.toggled.connect(lambda *a: self.write())
+        self.translate.toggled.connect(self._translate_toggled)
         holder.hide()
+
+    def _obj(self):
+        return getattr(self.owner, "obj", None)
+
+    def _factor(self):
+        try:
+            return offset_factor(self._obj(), self.suffix)
+        except Exception as _fw_err:
+            _fw_log("pmfields.py:offset factor", _fw_err)
+            return 1.0
+
+    def _translate_toggled(self, on):
+        try:
+            set_translates(self._obj(), self.suffix, on)
+        except Exception as _fw_err:
+            _fw_log("pmfields.py:translate", _fw_err)
+        self.write()
+
+    def _sync_translate(self, shown):
+        """Translate surface: shown with PMTrueOffset on, for a flat face (or none picked yet).
+        A new Offset From Surface (no offset yet) starts with it off, as in SOLIDWORKS."""
+        obj = self._obj()
+        on = bool(shown) and obj is not None and true_offset_on()
+        if on:
+            face = _up_to_face(obj, self.suffix)
+            on = face is None or flat_normal(face) is not None
+        if on and TRANSLATE_PROP + self.suffix not in obj.PropertiesList and abs(self._value()) < 1e-12:
+            try:
+                set_translates(obj, self.suffix, False)
+            except Exception as _fw_err:
+                _fw_log("pmfields.py:translate new", _fw_err)
+        if on:
+            self.translate.blockSignals(True)
+            self.translate.setChecked(translates(obj, self.suffix))
+            self.translate.blockSignals(False)
+        set_shown(self.translate, on)
 
     def _value(self):
         try:
@@ -1208,7 +1379,7 @@ class OffsetRow(QtCore.QObject):
             return 0.0
 
     def read(self):
-        v = self._value() * self.sign
+        v = self._value() * self.sign / self._factor()
         for w, val in ((self.spin, abs(v)), (self.reverse, v < -1e-12)):
             w.blockSignals(True)
             if w is self.spin:
@@ -1218,7 +1389,7 @@ class OffsetRow(QtCore.QObject):
             w.blockSignals(False)
 
     def write(self):
-        want = self.sign * self.spin.value() * (-1.0 if self.reverse.isChecked() else 1.0)
+        want = self.sign * self.spin.value() * (-1.0 if self.reverse.isChecked() else 1.0) * self._factor()
         if abs(self._value() - want) > 1e-9:
             if isinstance(self.native, QtWidgets.QDoubleSpinBox):
                 self.native.setValue(want)
@@ -1233,12 +1404,18 @@ class OffsetRow(QtCore.QObject):
                 w.hide()
         if shown and not (self.spin.hasFocus() or self.holder.isVisible()):
             self.read()
+        elif shown and true_offset_on():
+            self.write()        # the face or the direction changed: keep the offset distance
+        try:
+            self._sync_translate(shown)
+        except Exception as _fw_err:
+            _fw_log("pmfields.py:translate sync", _fw_err)
         set_shown(self.holder, shown)       # also before the PM is first shown (look audit Z1)
 
 
 class BodyBox(QtCore.QObject):
-    ""
-
+    """SolidWorks' Solid/Surface Body box for Up To Body, over FreeCAD's Up to shape controls: a
+    click on a body puts it in the box, and FreeCAD is given the face of it the extrude meets."""
     NATIVE = ("upToShapeList", "upToShapeFaces", "buttonShape", "buttonShapeFace", "checkBoxAllFaces",
               "lineShapeName", "listWidgetReferences")
 
@@ -1431,7 +1608,7 @@ class BodyBox(QtCore.QObject):
             _fw_log("pmfields.py:bodybox mark", _fw_err)
 
 
-
+# SolidWorks' Direction 2 End Condition list (Extrude and Cut-Extrude); a first feature has nothing
 # to go through or up to next
 ITEMS2 = ["Blind", "Through All", "Up To Next", "Up To Vertex", "Up To Surface", "Offset From Surface", "Up To Body"]
 FIRST_ITEMS2 = ["Blind", "Up To Vertex", "Up To Surface", "Offset From Surface", "Up To Body"]
@@ -1448,9 +1625,9 @@ def set_shown(w, on):
 
 
 class Side2Fields(QtCore.QObject):
-    ""
-
-
+    """Direction 2 as SolidWorks has it: its own End Condition list with the Face/Plane, Vertex and
+    Solid/Surface Body boxes and Offset Distance, over FreeCAD 1.1's second-side mode (Type2,
+    UpToFace2, Offset2, UpToShape2)."""
     FACE_ITEMS = ("Up To Surface", "Offset From Surface", "Up To Vertex")
 
     def __init__(self, owner, view):
@@ -1566,7 +1743,7 @@ class Side2Fields(QtCore.QObject):
         self.sync()
 
     def _claim(self):
-        ""
+        """This box takes the next pick (SolidWorks: one box is active at a time)."""
         self.face_active = True
         self.owner.face_active = False
         self.owner.face_hold = True
@@ -1800,7 +1977,7 @@ class ShellOutward(QtCore.QObject):
 
 
 class ShellFields(QtCore.QObject):
-    ""
+    """Thickness, then Faces to Remove, Shell outward, Show preview: SolidWorks' order."""
 
     DEFAULTS = (("modeComboBox", "label_2"), ("joinComboBox", "label_3"))
 
@@ -1823,7 +2000,7 @@ class ShellFields(QtCore.QObject):
         layout.insertLayout(0, row)
         refs.setToolTip("Faces to Remove")
         refs.setMaximumHeight(110)
-
+        # SolidWorks' list is always picking: the toggle button goes, a click on the list re-arms it
         if self.pick is not None:
             self.pick.hide()
             refs.viewport().installEventFilter(self)
@@ -1893,6 +2070,8 @@ def install(view):
     """Marks FreeCAD's own widget, not the view: the Tasks view outlives each panel."""
     sides = view.findChild(QtWidgets.QComboBox, "sidesMode")
     mode = view.findChild(QtWidgets.QComboBox, "changeMode")
+    if sides is not None and view.findChild(QtWidgets.QAbstractSpinBox, "revolveAngle") is not None:
+        sides = None        # FreeCAD 26.3's Revolve / Groove has a Sides list too: revolvepm dresses it, not Extrude's fields
     if sides is not None and mode is not None and sides.count() == 3 and not sides.property(DONE):
         sides.setProperty(DONE, True)
         for attempt in (1, 2):

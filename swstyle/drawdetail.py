@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: SolidWorks' Detailing mode data, so a big drawing opens in Detailing mode in seconds.
 
+Document Properties > Detailing > "Include detailing mode data when saving" (off by default, as SolidWorks): on save
+every drawing view keeps the lines it shows (visible and hidden edges, in the view's own sheet geometry) in a hidden
+text property, SWDetailCache (zlib + base64 JSON). Stock FreeCAD opens the file as any other; the property is plain
+data it ignores.
 
-
-
-
-
-
-
-
-
-
-
-
+File > Open, Mode: Detailing (drawdocprops.open_detailing): a drawing that holds the data opens without TechDraw
+projecting its views (the cost of opening a big drawing): the file is read through a copy, beside it, whose sheets
+do not keep up to date, and the document then saves to the drawing's own file. The views show their saved lines
+(our own scene items, drawn as TechDraw would) and annotations can be added as usual. Leaving Detailing mode
+projects the views again. Saving while in Detailing mode writes a file whose sheets keep up to date again, so it
+opens as usual anywhere (FreeWorks or stock FreeCAD). A drawing without the data opens in Detailing mode the old
+way (projected once, then held)."""
 
 _FW_SEEN = set()
 

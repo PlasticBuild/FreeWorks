@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""System Options > Sketch > "Turn off Automatic Solve Mode and Undo when sketch contains more than
+N sketch entities": as in SolidWorks, editing a sketch bigger than that turns Automatic Solve
+(Sketcher's AutoRecompute) and Undo off while it is edited, says so in the status bar, and puts
+both back when the sketch is closed.
+"""
 
 _FW_SEEN = set()
 
@@ -28,7 +28,7 @@ SKETCHER = "User parameter:BaseApp/Preferences/Mod/Sketcher"
 _watcher = None
 
 
-COUNT = "sketch entities"
+COUNT = "sketch entities"        # fix297: SolidWorks has a check box and a number here, not a drop-down
 
 
 def limit():

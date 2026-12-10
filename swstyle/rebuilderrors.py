@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Rebuild errors in a part, as SolidWorks shows them.
 
-
-
-
-
-
-
-
-
+- Dangling relations: a sketch relation or dimension to a model edge that a later change took
+  away. FreeCAD 1.1 drops the link but keeps the old curve, so the sketch still solves and says
+  nothing. Here such a sketch gets the yellow warning mark in the tree and a What's Wrong
+  warning row, Stop and Repair asks about it, and while the sketch is edited the lost curves
+  and their relations are drawn in brown (Options > Colors > Dimensions, Dangling).
+- Error wording: FreeCAD's reasons in plain words for the What's Wrong rows and the tree
+  tooltips, with a Help text for each kind.
+"""
 
 _FW_SEEN = set()
 
@@ -33,7 +33,7 @@ except ImportError:
 from . import paths
 
 COLOR_KEY = "DanglingColor"           # Options > Colors > Dimensions, Dangling
-BROWN = (0.55, 0.33, 0.10)
+BROWN = (0.55, 0.33, 0.10)            # the default: brown, as SolidWorks draws dangling items
 SKETCH = "Sketcher::SketchObject"
 
 
@@ -232,7 +232,7 @@ def describe(obj, text):
     """The What's Wrong / tooltip wording: plain words, FreeCAD's own reason after them."""
     plain, _help = _kind(obj, text)
     if plain is None and text and any(w in text for w in RAW):
-
+        # no plain words for this feature: SolidWorks' general ones, never the kernel's
         if any(w in text for w in LOST):
             return "A face, edge or vertex this feature uses is missing. Edit the feature and pick it again."
         return "The feature could not be built with these settings. Edit the feature and change them."
@@ -242,7 +242,7 @@ def describe(obj, text):
     if relations:
         return plain + " " + relations      # error check 417: FreeCAD's sentence said again in brackets read twice
     if text and any(w in text for w in RAW):
-        return plain
+        return plain        # SolidWorks gives the plain words only, not the kernel's
     return "%s (%s)" % (plain, text) if text and text != "The feature could not be rebuilt." else plain
 
 
@@ -446,12 +446,12 @@ def install():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: rebuild retry not installed (%s)\n" % error)
     try:
-        from . import editguard
+        from . import editguard          # no editing a frozen or rolled-back feature (SolidWorks)
         editguard.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: edit guard not installed (%s)\n" % error)
     try:
-        from . import persistrefs
+        from . import persistrefs        # picks found again by their geometry (SolidWorks' persistent references)
         persistrefs.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: persistent references not installed (%s)\n" % error)

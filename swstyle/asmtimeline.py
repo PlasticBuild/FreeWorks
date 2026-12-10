@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' MotionManager timeline for a Motion Study (Animation).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Keys: each component has key points along the timeline (a key at 0 for every component when
+  the study opens). Between keys the component moves in a straight line and turns evenly.
+- Autokey (on, as SolidWorks): moving a component with the time bar away from 0 puts a key there;
+  Add/Update Key keys the picked components (all of them when none is picked) at the time bar.
+- The timeline: a row per component under the study's own row, the time ruler, the key diamonds
+  and the time bar. Click or drag in the ruler (or empty timeline) to move the time bar, the
+  components follow; drag a key to another time; right-click a key > Delete; drag the study row's
+  end key to change the study's duration.
+- Calculate builds the frames from the keys (motors still go through FreeCAD's simulation); Play
+  and Play from Start play them.
+- Animation Wizard: Rotate model (axis, number of rotations, clockwise or counterclockwise),
+  Explode and Collapse (from the assembly's exploded view), each with its Duration and Start time.
+  Rotate model keys the view (Orientation and Camera Views), not the components.
+- Save Animation: AVI or MP4 (ffmpeg) or a series of PNG files, image size, frames per second,
+  the entire animation or a time range.
+"""
 
 _FW_SEEN = set()
 
@@ -42,6 +42,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 KEYS_PROP = "FwKeys"
 V = App.Vector
@@ -87,7 +88,7 @@ def animated(asm):
 
 
 def ensure_start(asm, sim):
-    ""
+    """A key at 0 for every component that has none (SolidWorks' study starts with them)."""
     d = data(sim)
     changed = False
     for c in ac.components(asm):
@@ -140,10 +141,10 @@ def move_key(sim, name, t, new_t):
     return True
 
 
-
+# SolidWorks' right-click a key > Interpolation mode: how the motion arrives at that key
 INTERPOLATION = ("Linear", "Snap", "Ease In", "Ease Out", "Ease In/Out")
 INTERPOLATION_TEXT = {"Linear": "Linear", "Snap": "Snap", "Ease In": "Ease in", "Ease Out": "Ease out",
-                      "Ease In/Out": "Ease in/Ease out"}
+                      "Ease In/Out": "Ease in/Ease out"}     # the menu's words (SolidWorks' own)
 
 
 # ---------------------------------------------------------------- Suppress Key
@@ -299,7 +300,7 @@ def look_of(comp):
     colour = None
     try:
         if vo is not None and getattr(vo, "OverrideMaterial", False):
-            colour = [round(c, 4) for c in vo.ShapeMaterial.DiffuseColor[:3]]
+            colour = [round(c, 4) for c in linkmat.get(vo).DiffuseColor[:3]]
     except Exception:
         colour = None
     return [bool(comp.Visibility), colour]
@@ -317,11 +318,11 @@ def apply_look(comp, look):
             if vo.OverrideMaterial:
                 vo.OverrideMaterial = False
         else:
-            now = [round(c, 4) for c in vo.ShapeMaterial.DiffuseColor[:3]]
+            now = [round(c, 4) for c in linkmat.get(vo).DiffuseColor[:3]]
             if not vo.OverrideMaterial or now != [round(c, 4) for c in colour]:
-                mat = vo.ShapeMaterial
+                mat = linkmat.get(vo)
                 mat.DiffuseColor = tuple(colour) + (0.0,)
-                vo.ShapeMaterial = mat
+                linkmat.put(vo, mat)
                 vo.OverrideMaterial = True
     except Exception as _fw_err:
         _fw_log("asmtimeline.py:326", _fw_err)
@@ -428,11 +429,36 @@ def frames(asm, sim, duration, fps):
 
 
 # ---------------------------------------------------------------- mate keys (a Distance or Angle changed over time)
+PATH_KEYS_PARAM = "AnimatePathMate"     # pathkey-050: a Path Mate's Along Path value keyed in an Animation (off)
+
+
+def _path_keys_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PATH_KEYS_PARAM, False)
+    except Exception:
+        return False
+
+
+def _keyed_path(j):
+    """pathkey-050: SolidWorks keys a Path Mate's distance (or percent) along the path in an Animation, as it keys
+    a Distance mate: a Path Mate held Along Path Distance / Percent, with the switch on."""
+    if not _path_keys_on() or ac.mate_type(j) != "Path Mate":
+        return False
+    try:
+        from . import asmpath
+        return asmpath.values(j)["mode"] in ("Along Path Distance", "Along Path Percent")
+    except Exception:
+        return False
+
+
 def keyable_mates(asm):
-    return [j for j in ac.mates(asm) if ac.mate_type(j) in ("Distance", "Angle")]
+    return [j for j in ac.mates(asm) if ac.mate_type(j) in ("Distance", "Angle") or _keyed_path(j)]
 
 
 def mate_value(j):
+    if _keyed_path(j):
+        from . import asmpath
+        return round(float(asmpath.values(j)["value"]), 6)
     if ac.mate_type(j) == "Distance":
         return round(ac.distance_value(j), 6)
     prop = "Angle" if ac.mate_type(j) == "Angle" else "Distance"
@@ -441,6 +467,12 @@ def mate_value(j):
 
 
 def set_mate_value(j, value):
+    if _keyed_path(j):
+        from . import asmpath
+        v = asmpath.values(j)
+        v["value"] = float(value)
+        asmpath._store(j, v)
+        return
     if ac.mate_type(j) == "Distance":
         ac.set_value(j, "Distance", float(value))
         return
@@ -709,7 +741,7 @@ def _step_positions(asm, view):
     return base, out
 
 
-
+# SolidWorks' MotionManager changebar and key point colours (by what the bar stands for)
 COLOURS = {
     "Drive motion": "#3d6fd6",          # a component keyed or driven (motor): blue
     "Followed motion": "#e6c21e",       # moved by its mates as another moves: yellow
@@ -813,8 +845,8 @@ def wizard_import(asm, sim, got, duration=None, start=0.0):
 
 
 class AnimationWizard(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Animation Wizard: Select an Animation Type, its options, then Duration and
+    Start Time."""
 
     def __init__(self, asm, sim, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -962,7 +994,7 @@ class AnimationWizard(QtWidgets.QDialog):
                 d["comps"] = {n: rows[:1] for n, rows in d["comps"].items()}
                 d["view"] = []
                 d["explode"] = {}
-
+                # asmpkg360: SolidWorks deletes every path: the view, mate and appearance keys too (each keeps
                 # its start row: where the study begins)
                 for k in ("cams", "mates", "look"):
                     v = d.get(k)
@@ -998,7 +1030,24 @@ def ffmpeg():
 SAVE_TYPES = (("AVI (*.avi)", ".avi"), ("MP4 (*.mp4)", ".mp4"), ("Series of PNG files (*.png)", ".png"))
 
 
-def save_animation(pane, path, width=1280, height=720, fps=None, start=None, end=None):
+RENDERERS = (("screen", "3D view (as on screen)"), ("render", "Render Tools (Render Options quality and background)"))
+
+
+def _frame_image(view, name, width, height, renderer):
+    """One frame to name: the 3D view as it is, or (renderer "render") the Render Tools picture: the
+    view drawn at the Render Options quality (oversampled for smooth edges) and background."""
+    if renderer == "render":
+        from . import renderout
+        o = renderout.options()
+        img = renderout.render_image(int(width), int(height), renderout.QUALITY[min(o["quality"], 2)][1],
+                                     renderout.BACKGROUNDS[min(o["background"], 3)][1])
+        if not img.save(name, "PNG"):
+            raise RuntimeError("frame %s not written" % os.path.basename(name))
+        return
+    view.saveImage(name, int(width), int(height), "Current")
+
+
+def save_animation(pane, path, width=1280, height=720, fps=None, start=None, end=None, renderer="screen"):
     """Renders the frames (Calculate first when needed) and writes the movie or the PNG series.
     Returns the files written."""
     if pane.frames <= 0 and not pane.calculate():
@@ -1020,7 +1069,7 @@ def save_animation(pane, path, width=1280, height=720, fps=None, start=None, end
         pane.slider.setValue(i)
         pane.show_frame(i)
         name = os.path.join(tmp, "f%05d.png" % n) if tmp else "%s%04d.png" % (base, n)
-        view.saveImage(name, int(width), int(height), "Current")
+        _frame_image(view, name, width, height, renderer)
         out.append(name)
     if tmp is None:
         return out
@@ -1037,6 +1086,36 @@ def save_animation(pane, path, width=1280, height=720, fps=None, start=None, end
     subprocess.run(cmd, check=True, timeout=600)
     shutil.rmtree(tmp, ignore_errors=True)
     return [path]
+
+
+_SCHEDULED = []        # the timers of scheduled animation saves (kept alive here)
+
+
+def schedule_animation(pane, when, path, width, height, fps, start, end, renderer="screen"):
+    """Save Animation > Schedule: the save runs at when (a QDateTime) in this session. Returns the timer."""
+    ms = max(0, QtCore.QDateTime.currentDateTime().msecsTo(when))
+
+    def fire():
+        try:
+            doc = pane.asm.Document
+            try:
+                Gui.setActiveDocument(doc.Name)
+            except Exception as _fw_err:
+                _fw_log("asmtimeline.py:sched_front", _fw_err)
+            written = save_animation(pane, path, width, height, fps, start, end, renderer)
+            App.Console.PrintMessage("FreeCAD: scheduled animation saved: %s\n" % (written[0] if len(written) == 1 else
+                                                                                    "%d files" % len(written)))
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: scheduled animation not saved: %s\n" % error)
+
+    timer = QtCore.QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(fire)
+    timer.fw_fire = fire        # the save itself (for a check, without waiting)
+    timer.start(int(ms))
+    _SCHEDULED[:] = [t for t in _SCHEDULED if t.isActive()] + [timer]
+    App.Console.PrintMessage("FreeCAD: animation save scheduled for %s\n" % when.toString("yyyy-MM-dd HH:mm"))
+    return timer
 
 
 def write_mjpeg_avi(path, pngs, fps):
@@ -1081,9 +1160,27 @@ def write_mjpeg_avi(path, pngs, fps):
     return path
 
 
-class SaveAnimationDialog(QtWidgets.QDialog):
-    ""
+ASPECT_PARAM = "SaveAnimationSW"         # SolidWorks' Renderer, Image Size and Aspect Ratio rows and Schedule (off by default)
+ASPECTS = (("4 : 3", 4 / 3.0), ("16 : 9", 16 / 9.0), ("16 : 10", 16 / 10.0), ("5 : 4", 5 / 4.0), ("1 : 1", 1.0))
 
+
+def aspect_rows_on():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(ASPECT_PARAM, False)
+
+
+def _view_size():
+    """The 3D view's size in pixels (the graphics area), else (None, None)."""
+    try:
+        v = Gui.ActiveDocument.ActiveView
+        w, h = v.getSize()
+        return (int(w), int(h)) if w > 0 and h > 0 else (None, None)
+    except Exception:
+        return None, None
+
+
+class SaveAnimationDialog(QtWidgets.QDialog):
+    """SolidWorks' Save Animation to File: file name, type, image size (fixed aspect ratio),
+    frames per second, Entire animation or a time range."""
 
     def __init__(self, pane, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -1109,6 +1206,13 @@ class SaveAnimationDialog(QtWidgets.QDialog):
             self.kind.model().item(1).setToolTip("MP4 needs ffmpeg on the computer; AVI and PNG are written here")
         self.kind.currentIndexChanged.connect(self._ext)
         lay.addRow("Save as type:", self.kind)
+        self.renderer = None
+        if aspect_rows_on():
+            self.renderer = QtWidgets.QComboBox()
+            self.renderer.setObjectName("SWSaveAnimationRenderer")
+            for key, text in RENDERERS:
+                self.renderer.addItem(text, key)
+            lay.addRow("Renderer:", self.renderer)
         self.width = QtWidgets.QSpinBox()
         self.width.setObjectName("SWSaveAnimationWidth")
         self.width.setRange(16, 8192)
@@ -1126,6 +1230,32 @@ class SaveAnimationDialog(QtWidgets.QDialog):
         size.addWidget(self.height)
         size.addWidget(self.aspect)
         lay.addRow("Image size:", size)
+        self.custom = None
+        if aspect_rows_on():
+            # SolidWorks' Image Size and Aspect Ratio: the graphics area's size to start with, Fixed
+            # aspect ratio keeps the ratio the two numbers have, and Custom aspect ratio picks one
+            vw, vh = _view_size()
+            if vw and vh:
+                self.width.setValue(vw)
+                self.height.setValue(vh)
+            self._ratio = self.width.value() / float(max(1, self.height.value()))
+            self.height.valueChanged.connect(self._h)
+            self.aspect.toggled.connect(self._keep_ratio)
+            crow = QtWidgets.QHBoxLayout()
+            self.custom = QtWidgets.QCheckBox("Custom aspect ratio (width : height)")
+            self.custom.setObjectName("SWSaveAnimationCustomAspect")
+            self.ratios = QtWidgets.QComboBox()
+            self.ratios.setObjectName("SWSaveAnimationAspectList")
+            for text, r in ASPECTS:
+                self.ratios.addItem(text, r)
+            self.ratios.setVisible(False)
+            self.custom.toggled.connect(self.ratios.setVisible)
+            self.custom.toggled.connect(lambda *_a: self._apply_ratio())
+            self.ratios.currentIndexChanged.connect(lambda *_a: self._apply_ratio())
+            crow.addWidget(self.custom)
+            crow.addWidget(self.ratios)
+            crow.addStretch(1)
+            lay.addRow("", crow)
         self.fps = QtWidgets.QSpinBox()
         self.fps.setObjectName("SWSaveAnimationFps")
         self.fps.setRange(1, 240)
@@ -1145,6 +1275,11 @@ class SaveAnimationDialog(QtWidgets.QDialog):
             rr.addWidget(w)
         lay.addRow("Frames to Output:", rr)
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        if aspect_rows_on():
+            sched = bb.addButton("Schedule...", QtWidgets.QDialogButtonBox.ActionRole)
+            sched.setObjectName("SWSaveAnimationSchedule")
+            sched.setToolTip("Save the animation at a time you set (FreeCAD has to stay open)")
+            sched.clicked.connect(self.ask_schedule)
         bb.accepted.connect(self.do_save)
         bb.rejected.connect(self.reject)
         lay.addRow(bb)
@@ -1152,10 +1287,42 @@ class SaveAnimationDialog(QtWidgets.QDialog):
         self._ext()
 
     def _w(self, v):
+        if self.custom is not None:
+            if self.aspect.isChecked() or self.custom.isChecked():
+                self._set(self.height, v / self.ratio())
+            return
         if self.aspect.isChecked():
             self.height.blockSignals(True)
             self.height.setValue(int(round(v * 9 / 16.0)))
             self.height.blockSignals(False)
+
+    # ------------------------------------------------ aspect ratio (Mod/FreeWorks SaveAnimationAspect)
+    def ratio(self):
+        if self.custom is not None and self.custom.isChecked():
+            return float(self.ratios.currentData())
+        return self._ratio
+
+    @staticmethod
+    def _set(box, value):
+        box.blockSignals(True)
+        box.setValue(int(round(value)))
+        box.blockSignals(False)
+
+    def _h(self, v):
+        if self.aspect.isChecked() or (self.custom is not None and self.custom.isChecked()):
+            self._set(self.width, v * self.ratio())
+        else:
+            self._ratio = self.width.value() / float(max(1, v))
+
+    def _keep_ratio(self, on):
+        if on and not (self.custom is not None and self.custom.isChecked()):
+            self._ratio = self.width.value() / float(max(1, self.height.value()))
+
+    def _apply_ratio(self):
+        if self.custom is not None and self.custom.isChecked():
+            self._set(self.height, self.width.value() / self.ratio())
+        else:
+            self._keep_ratio(True)
 
     def _ext(self, *a):
         ext = self.kind.currentData()
@@ -1168,12 +1335,38 @@ class SaveAnimationDialog(QtWidgets.QDialog):
         if p:
             self.path.setText(p)
 
-    def do_save(self):
+    def settings(self):
+        """What Save writes: path, width, height, fps, start, end, renderer."""
         start = self.t0.value() if self.range.isChecked() else None
         end = self.t1.value() if self.range.isChecked() else None
+        renderer = self.renderer.currentData() if self.renderer is not None else "screen"
+        return (self.path.text(), self.width.value(), self.height.value(), self.fps.value(), start, end, renderer)
+
+    def ask_schedule(self):
+        """SolidWorks' Schedule: the same save, at a time picked."""
+        box = QtWidgets.QDialog(self)
+        box.setWindowTitle("Schedule Animation")
+        bl = QtWidgets.QFormLayout(box)
+        when = QtWidgets.QDateTimeEdit(QtCore.QDateTime.currentDateTime().addSecs(300), box)
+        when.setDisplayFormat("yyyy-MM-dd HH:mm")
+        when.setCalendarPopup(True)
+        bl.addRow("Start at:", when)
+        bl.addRow(QtWidgets.QLabel("FreeCAD and this Motion Study have to stay open until then."))
+        b2 = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, box)
+        b2.button(QtWidgets.QDialogButtonBox.Ok).setText("Schedule")
+        b2.accepted.connect(box.accept)
+        b2.rejected.connect(box.reject)
+        bl.addRow(b2)
+        if not box.exec_():
+            return None
+        timer = schedule_animation(self.pane, when.dateTime(), *self.settings())
+        self.accept()
+        return timer
+
+    def do_save(self):
+        path, width, height, fps, start, end, renderer = self.settings()
         try:
-            self.written = save_animation(self.pane, self.path.text(), self.width.value(), self.height.value(),
-                                          self.fps.value(), start, end)
+            self.written = save_animation(self.pane, path, width, height, fps, start, end, renderer)
         except Exception as error:
             QtWidgets.QMessageBox.warning(self, "Save Animation", str(error))
             return
@@ -1224,7 +1417,7 @@ def set_study_options(sim, values, make_default=False):
 
 
 def full_name(comp):
-    ""
+    """Display full names: the component with its configuration, as SolidWorks' tree."""
     cfg = "Default"
     try:
         from . import asmmenu, configmanager as cm
@@ -1238,9 +1431,9 @@ def full_name(comp):
 
 
 class MotionStudyProperties(QtWidgets.QDialog):
-    ""
-
-
+    """SolidWorks' Motion Study Properties: Animation and Basic Motion frames per second, Basic
+    Motion's 3D contact resolution and Use precise contact, Motion Analysis (frames per second,
+    Animate during simulation, Replay speed), and the General Options (Display full names, Display all MotionManager tooltips, Make default)."""
 
     def __init__(self, pane, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -1542,7 +1735,7 @@ class TimelineBar(QtWidgets.QWidget):
             b.setText(text.replace("Filter ", ""))
             b.setToolTip(text)
             b.setCheckable(True)
-            b.setIcon(_bar_icon(key))
+            b.setIcon(_bar_icon(key))           # SolidWorks: small icon buttons, the name as the tooltip
             b.setIconSize(QtCore.QSize(16, 16))
             b.setToolButtonStyle(Qt.ToolButtonIconOnly)
             b.setAutoRaise(True)
@@ -1580,7 +1773,7 @@ class Timeline(QtWidgets.QWidget):
     """The MotionManager's timeline: the study row and a row per component, key diamonds, time bar."""
 
     ROW = 18
-    LEFT = 210
+    LEFT = 210      # SolidWorks shows "Orientation and Camera Views" whole in the names column
     TOP = 20
 
     def __init__(self, pane):
@@ -1595,7 +1788,7 @@ class Timeline(QtWidgets.QWidget):
         self.setFocusPolicy(Qt.ClickFocus)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._menu)
-
+        # SolidWorks' MotionManager tree scrolls under a fixed time ruler: the first row shown, and
         # its vertical scroll bar at the right edge (shown only when the rows do not fit)
         self.vrow = 0
         self.vbar = QtWidgets.QScrollBar(Qt.Vertical, self)
@@ -1634,7 +1827,7 @@ class Timeline(QtWidgets.QWidget):
         self.set_zoom(1.0)
 
     def set_zoom(self, z):
-        ""
+        """The time bar stays in view (SolidWorks zooms about it)."""
         self.zoom = max(1.0, min(64.0, z))
         vis = self.visible()
         self.offset = 0.0 if self.zoom == 1.0 else max(0.0, min(self.span() - vis, self.time - vis / 2.0))
@@ -1646,8 +1839,8 @@ class Timeline(QtWidgets.QWidget):
         self.update()
 
     def _root_text(self):
-        ""
-
+        """The MotionManager tree's top row, as SolidWorks: the assembly as its FeatureManager shows
+        it, "Assem1 (Default) <Display State-1>" (the study's name is on its tab)."""
         try:
             from . import asmui
             return asmui.top_text(self.pane.asm)
@@ -1784,7 +1977,7 @@ class Timeline(QtWidgets.QWidget):
                      if vis / st <= 20), 120.0)
         p.setPen(text)
         t = math.floor(self.offset / step) * step
-
+        # SolidWorks labels the ruler "0 sec", "2 sec", ...: a label where it has room
         every = max(1, int(math.ceil(46.0 / max(1e-6, self.x_of(step) - self.x_of(0.0)))))
         lane = QtCore.QRect(self.LEFT - 6, 0, self.width() - self.LEFT + 6, self.height())
         p.setClipRect(lane)
@@ -1794,7 +1987,7 @@ class Timeline(QtWidgets.QWidget):
             p.drawLine(int(x), self.TOP, int(x), self.height())
             p.setPen(text)
             if int(round(t / step)) % every == 0:
-                if x - 24 < self.LEFT:
+                if x - 24 < self.LEFT:      # SolidWorks draws "0 sec" whole, starting at its line
                     p.drawText(int(x) + 2, 2, 60, self.TOP - 4, Qt.AlignLeft | Qt.AlignVCenter, "%g sec" % round(t, 4))
                 else:
                     p.drawText(int(x) - 24, 2, 48, self.TOP - 4, Qt.AlignCenter, "%g sec" % round(t, 4))
@@ -1809,7 +2002,7 @@ class Timeline(QtWidgets.QWidget):
                 break
             p.setClipping(False)
             p.setPen(text)
-            ic = self._row_icon(name)
+            ic = self._row_icon(name)               # SolidWorks: the tree's icon beside each row
             pad = 4
             if ic is not None and not ic.isNull():
                 isz = min(16, self.ROW - 2)
@@ -1822,7 +2015,7 @@ class Timeline(QtWidgets.QWidget):
                 p.setPen(QtGui.QPen(QtGui.QColor(COLOURS["Drive motion"]), 3))      # a motor acts the whole study
                 p.drawLine(int(self.x_of(0.0)), y + self.ROW // 2, int(self.x_of(float(self.pane.duration.value()))),
                            y + self.ROW // 2)
-                for kt in (0.0, float(self.pane.duration.value())):
+                for kt in (0.0, float(self.pane.duration.value())):      # SolidWorks: keys at the bar's ends
                     self._diamond(p, self.x_of(kt), y + self.ROW / 2.0, False, COLOURS["Drive motion"])
                 continue
             mid = y + self.ROW // 2
@@ -1994,13 +2187,13 @@ class Timeline(QtWidgets.QWidget):
     def mouseDoubleClickEvent(self, e):
         i = self._driving_at(e.pos())
         if i is not None:
-            self.edit_driving(i)
+            self.edit_driving(i)          # SolidWorks: double-click a motor in the MotionManager tree
             return
         super().mouseDoubleClickEvent(e)
 
     def _tree_menu(self, pos):
-        ""
-
+        """Right-click in the MotionManager tree column: a motor's Edit Feature and Delete; the
+        study's Check Interference... (the motor list's menu, now on the tree rows as SolidWorks)."""
         i = self._driving_at(pos)
         menu = QtWidgets.QMenu(self)
         menu.setObjectName("FW_TimelineTreeMenu")
@@ -2030,10 +2223,10 @@ class Timeline(QtWidgets.QWidget):
         return "key", name
 
     def _menu(self, pos):
-        ""
-
-
-
+        """SolidWorks' right-click on a key (its order): Edit Key Point Time, Move Time Bar, Place
+        Key, Replace Key | Cut, Copy, Paste, Delete | Select All | Key Properties..., Suppress Key,
+        Interpolation mode | Reverse Path | Animation Wizard...; on the timeline: Move Time Bar,
+        Place Key, Paste, Select All, Animation Wizard..."""
         if pos.x() < self.LEFT and pos.y() >= self.TOP:
             return self._tree_menu(pos)
         hit = self.key_at(pos)

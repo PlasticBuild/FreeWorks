@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Derived Sketch: pick a sketch and a plane or flat face, and a copy
+of the sketch goes onto that plane, its shape tied to the original: change a
+dimension of the original and the copy follows.
 
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD's carbon copy does the tying (each dimension of the copy is an
+expression of the original's). It only copies between parallel sketches, so
+the copy is made where the original lies and then attached to the picked
+plane. The copy keeps the original's position relative to its own origin;
+unlike SolidWorks it can't be dragged as a whole, but its relations to the
+origin can be deleted to place it differently. As in SolidWorks the new sketch opens for editing,
+to be placed with relations and dimensions; Underive (SWStyle_UnderiveSketch, the derived sketch's
+right-click) breaks the tie, after which it is a sketch of its own.
+"""
 
 _FW_SEEN = set()
 
@@ -95,9 +95,9 @@ def _counts(derived, parent):
 
 
 def follow(derived):
-    ""
-
-
+    """SolidWorks: the derived sketch keeps the parent's whole shape, so geometry added to or taken out
+    of the parent shows up in it too. The copy is made again; the user's own relations and dimensions
+    (the ones placing the sketch) are put back where their geometry still exists. True when it changed."""
     parent = getattr(derived, "SWDerivedFrom", None)
     if parent is None or "SWDerivedGeo" not in derived.PropertiesList:
         return False
@@ -119,7 +119,7 @@ def follow(derived):
     _float(derived)
     _counts(derived, parent)
     if shift.Length > 1e-9:
-
+        # the copy moves as a whole, as SolidWorks drags a derived sketch: new pieces go where the
         # sketch was placed, not where they sit in the parent
         moved = []
         for g in geomkeep.read(derived):
@@ -187,8 +187,8 @@ ORIGIN = (-1, -2)     # the origin point / H axis (-1) and the V axis (-2)
 
 
 def _float(derived):
-    ""
-
+    """SolidWorks: a derived sketch comes in with its shape held but not placed (Under Defined): its
+    relations and dimensions to the origin and the axes are left out, to be placed with new ones."""
     tied = [i for i, c in enumerate(derived.Constraints)
             if c.First in ORIGIN or getattr(c, "Second", -2000) in ORIGIN or getattr(c, "Third", -2000) in ORIGIN]
     if not tied:
@@ -224,8 +224,8 @@ def is_derived(obj):
 
 
 def underive(sketch):
-    ""
-
+    """SolidWorks' Underive: the derived sketch no longer follows its parent (its dimensions stop
+    being the parent's) and can be edited as any sketch."""
     for path, _expr in list(sketch.ExpressionEngine):
         try:
             sketch.setExpression(path, None)
@@ -272,7 +272,7 @@ class DerivedSketchCommand:
         doc.commitTransaction()
         Gui.Selection.clearSelection()
         try:
-            Gui.ActiveDocument.setEdit(derived.Name)
+            Gui.ActiveDocument.setEdit(derived.Name)     # SolidWorks: place it with relations now
         except Exception:
             Gui.Selection.addSelection(derived)
         Gui.getMainWindow().statusBar().showMessage(

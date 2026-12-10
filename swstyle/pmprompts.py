@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' status bar prompts while a PropertyManager is open, for the pages that have none of
+their own (advanced engine block video):
 
+- Fillet with items picked: "Pick a callout to change its values";
+- Sweep: "Select sweep profile", then "Select sweep path", then "Select guide curves";
+- Section View: "Adjust the section settings or drag the section plane";
+- every other common page (PAGES): what to pick or set there, in FreeWorks' own words.
 
-
-
-
-
-
-
-
-
+The prompt stays while the page is open and goes with it. It never covers another message: it is
+only written over an empty status bar or one of its own prompts.
+"""
 
 _FW_SEEN = set()
 
@@ -34,7 +34,7 @@ except ImportError:
 FILLET = "Pick a callout to change its values"
 SWEEP = ("Pick the sweep profile", "Pick the sweep path", "Pick the guide curves")
 SECTION = "Adjust the section settings or drag the section plane"
-
+# what to do on each PropertyManager, in FreeWorks' own words (Engine Cover 2026: SolidWorks writes
 # one for every open tool); shown while the page has no message of its own in the status bar
 FILLET_EMPTY = "Pick the edges, faces, features or loops to round"
 PAGES = {
@@ -107,9 +107,9 @@ PAGES = {
     "Sheet Metal Gusset": "Pick the faces on either side of a bend",      # pkg439
     "Surface Curvature Combs": "Pick one or more faces, then set the curvature comb options",
 }
-
+# sketch tool pages (the left pane during a sketch) and the sketch itself, in FreeWorks' own words
 SKETCH_TOOLS = {
-    "Make Block": "Select the sketch entities for the block",
+    "Make Block": "Select the sketch entities for the block",      # pkg438: the page has no Message group (SW)
     "Insert Block": "Pick a block, then click in the graphics area to place it",
     "Trim": "Click an entity to trim it, or drag across the entities to trim",
     "Extend Entities": "Click the entity to extend",
@@ -220,8 +220,8 @@ _PICK_WORDS = ("Select", "Pick", "Please select", "Please pick", "Make a ", "Sta
 
 
 def _page_message(view):
-    ""
-
+    """pkg469: the page's own instruction ("Select two open profile sketches.") as its status prompt, for pages
+    with no prompt of their own: SolidWorks' PropertyManager says what to pick, never "Set the options"."""
     if view is None:
         return None
     try:
@@ -255,7 +255,7 @@ def _sketch_prompt():
                 from .fwsketch import hints
                 if hints._prompt.get("text"):
                     # a sketch tool with its own prompt is running (3 Point Corner Rectangle, Spline):
-
+                    # its prompt wins over the page's, as in SolidWorks
                     return hints._prompt["text"]
             except Exception as _fw_err:
                 _fw_log("pmprompts.py:tool prompt", _fw_err)
@@ -265,7 +265,7 @@ def _sketch_prompt():
                 from .fwsketch import toolbase
                 running = toolbase.active()
                 if running is not None and running.title() in DRAW_TYPES:
-                    kind = running.title()
+                    kind = running.title()      # FreeWorks' own drawing tools: the type running now
             except Exception as _fw_err:
                 _fw_log("pmprompts.py:tool title", _fw_err)
             return (SKETCH_TOOLS.get(t) or (DRAW_TYPES.get(kind) if isinstance(kind, str) else None)
@@ -364,7 +364,7 @@ def prompt():
     light = mw.findChild(QtWidgets.QWidget, "SWLightProperties")
     if light is not None and light.isVisible():      # a light's page: "Point1" is a point light, not Point
         return _generic(title)
-
+    # a page titled with its feature's number (SolidWorks' "Edge-Flange1") is looked up by its kind
     if title in ASM_PAGES:
         try:
             from . import asmcore
@@ -391,8 +391,8 @@ def _stale_note(text):
 
 
 def _tips():
-    ""
-
+    """pkg248: a CommandManager button shows its one-line description in the status bar on hover,
+    as SolidWorks does: each tool button without a status tip gets the first line of its tooltip."""
     try:
         mw = Gui.getMainWindow()
         try:
@@ -409,7 +409,7 @@ def _tips():
             a = b.defaultAction() if isinstance(b, QtWidgets.QToolButton) else None
             tip = (a.statusTip() or a.toolTip()) if a is not None else b.toolTip()
             lines = [x.strip() for x in (tip or "").replace("<br>", "\n").replace("<br/>", "\n").splitlines() if x.strip()]
-
+            # the description under the bold name, as SolidWorks' status bar shows it; else the name
             line = lines[1] if len(lines) > 1 and lines[0].startswith("<b>") else (lines[0] if lines else "")
             if "<" in line:
                 import re

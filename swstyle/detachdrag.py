@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Detach Segment on Drag (Tools > Sketch Settings): dragging a sketch segment pulls
+it loose from the entities its ends are joined to.
 
-
-
-
-
-
-
-
-
+With the setting on, a press on a sketch segment (no drawing tool running) is held back until the
+pointer moves: a plain click still picks the segment. Once it moves, the relations that join the
+segment's ends to anything else (Coincident, a point on a curve, an end-to-end Tangent or
+Perpendicular) are deleted, one "Detach Segment" Undo step, and FreeCAD's own drag starts from the
+press as usual. Off by default, as in SolidWorks; the parameter is
+Mod/FreeWorks/SketchSettings DetachSegmentOnDrag.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
@@ -43,11 +43,36 @@ def joins(sketch, geo):
     return out
 
 
+KEEP_KEY = "FwDetachKeepsTangency"     # Mod/Sketcher/General, off by default
+
+
+def keeps_tangency():
+    """Option (off by default): SolidWorks keeps a Tangent or Perpendicular relation when the segment
+    comes loose; only the shared end goes. FreeCAD's end-to-end Tangent/Perpendicular is both, so it
+    becomes the plain (curve to curve) relation. Off: deleted with the join, as before."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(KEEP_KEY, False)
+    except Exception:
+        return False
+
+
 def detach(sketch, geo):
     """Deletes the relations joining geo's ends to the rest; how many went."""
     doomed = joins(sketch, geo)
+    kept = []
+    if keeps_tangency():
+        import Sketcher
+        for i in doomed:
+            c = sketch.Constraints[i]
+            if c.Type in ("Tangent", "Perpendicular") and (int(c.FirstPos) != 0 or int(c.SecondPos) != 0):
+                kept.append(Sketcher.Constraint(c.Type, c.First, c.Second))
     for i in reversed(doomed):
         sketch.delConstraint(i)
+    for c in kept:
+        try:
+            sketch.addConstraint(c)
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: Detach Segment: %s not kept (%s)\n" % (c.Type, error))
     return len(doomed)
 
 
@@ -183,7 +208,7 @@ class _Toggle:
                 blocked = action.blockSignals(True)
                 action.setChecked(state)
                 action.blockSignals(blocked)
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
 
 def register():

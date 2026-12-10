@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Simulation's result plots for a study, on FreeCAD FEM results (CalculiX).
 
+- Results: the study's plots (Stress1, Displacement1, Strain1 at first, as SolidWorks makes them after a run), each
+  shown on the model with its colour bar, title block and Max / Min marks. Show, Edit Definition, Chart Options, Probe,
+  New Plot and Delete act on the picked plot.
+- Edit Definition (and New Plot): the plot's quantity and component (Stress: VON, P1, P2, P3, SX ... TYZ, INT;
+  Displacement: URES, UX, UY, UZ; Strain: ESTRN, EPSX ... GMYZ), units, and Deformed shape (Automatic, True scale or
+  User defined scale).
+- Chart Options: Show min annotation, Show max annotation, Show plot details, number format (Scientific, Floating,
+  General) with the number of decimal places, and the colours (Default, Rainbow, Grayscale).
+- Probe (At location): click points on the model; each gives a row with the node, its value and X, Y, Z; Save writes
+  the rows to a CSV file.
 
-
-
-
-
-
-
-
-
-
-
-
-
+The plots are kept in the study (FwPlots), so they come back with the document.
+"""
 
 _FW_SEEN = set()
 
@@ -44,7 +44,7 @@ from . import simxpress as sx
 PROP = "FwPlots"
 # quantity -> [(component, label)]
 COMPONENTS = {
-
+    # in SolidWorks' order (2024 read); a plot starts on DEFAULT_COMP
     "Stress": [("SX", "SX: X Normal Stress"), ("SY", "SY: Y Normal Stress"), ("SZ", "SZ: Z Normal Stress"),
                ("TXY", "TXY: Shear in Y Dir. on YZ Plane"), ("TXZ", "TXZ: Shear in Z Dir. on YZ Plane"),
                ("TYZ", "TYZ: Shear in Z Dir. on XZ Plane"), ("P1", "P1: 1st Principal Stress"),
@@ -55,7 +55,7 @@ COMPONENTS = {
     "Strain": [("ESTRN", "ESTRN: Equivalent Strain"), ("EPSX", "EPSX: X Normal Strain"), ("EPSY", "EPSY: Y Normal Strain"),
                ("EPSZ", "EPSZ: Z Normal Strain"), ("GMXY", "GMXY: Shear Strain in Y Dir. on YZ Plane"),
                ("GMXZ", "GMXZ: Shear Strain in Z Dir. on YZ Plane"), ("GMYZ", "GMYZ: Shear Strain in Z Dir. on XZ Plane")],
-
+    # a Frequency / Buckling study's mode shapes (CalculiX gives them mass-normalised: no unit, as in SolidWorks)
     "Amplitude": [("AMPRES", "AMPRES: Resultant Amplitude"), ("AMPX", "AMPX: X Amplitude"), ("AMPY", "AMPY: Y Amplitude"),
                   ("AMPZ", "AMPZ: Z Amplitude")],
     "Thermal": [("TEMP", "TEMP: Temperature"), ("GRADN", "GRADN: Resultant Temperature Gradient"),
@@ -72,7 +72,7 @@ DEFAULT_COMP = {"Stress": "VON", "Displacement": "URES"}
 KINDS = {"static": ("Stress", "Displacement", "Strain"), "check": ("Stress", "Displacement", "Strain"),
          "frequency": ("Amplitude",), "buckling": ("Amplitude",), "thermomech": ("Thermal",), "fatigue": ("Fatigue",),
          "drop": ("Stress", "Displacement", "Strain")}
-
+# SolidWorks' plot names: Stress1, Amplitude1, Thermal1, and Results1 for a fatigue plot
 BASE_NAME = {"Fatigue": "Results"}
 UNITS = {"Stress": {"N/m^2": 1e6, "psi": 145.0377, "kgf/cm^2": 10.19716, "N/mm^2 (MPa)": 1.0, "ksi": 0.1450377},
          "Displacement": {"am": 1e15, "nm": 1e6, "micron": 1e3, "mm": 1.0, "cm": 0.1, "m": 0.001, "microIn": 1e6 / 25.4,
@@ -81,7 +81,7 @@ UNITS = {"Stress": {"N/m^2": 1e6, "psi": 145.0377, "kgf/cm^2": 10.19716, "N/mm^2
          "Thermal": {"Kelvin": 1.0, "Celsius": 1.0, "Fahrenheit": 1.8}, "Fatigue": {"": 1.0}, "Factor of Safety": {"": 1.0}}
 DEFAULT_UNIT = {"Stress": "N/m^2", "Displacement": "mm", "Strain": "", "Amplitude": "", "Thermal": "Kelvin", "Fatigue": "",
                 "Factor of Safety": ""}
-IPS_UNIT = {"Stress": "psi", "Displacement": "in", "Thermal": "Fahrenheit"}
+IPS_UNIT = {"Stress": "psi", "Displacement": "in", "Thermal": "Fahrenheit"}   # SolidWorks' English (IPS) plots
 
 
 def default_unit(a, quantity):
@@ -128,7 +128,7 @@ SCALES = ("Automatic", "True scale", "User defined")
 FORMATS = ("Scientific", "Floating", "General")
 COLOURS = ("Default", "Rainbow", "Gray Scale", "Optimized for Colorblindness")
 CHART = {"show_min": False, "show_max": False, "details": True, "format": "Scientific", "decimals": 3, "colours": "Default",
-
+         # SolidWorks' Chart Options, besides: the legend's range (automatic, else the value typed), the thousands
          # separator, the yield strength mark (von Mises) and one colour for every value above the yield strength
          "auto_max": True, "max_value": 0.0, "auto_min": True, "min_value": 0.0, "thousands": False, "show_yield": True,
          "above": False, "above_colour": [0.55, 0.55, 0.55],
@@ -137,7 +137,7 @@ CHART = {"show_min": False, "show_max": False, "details": True, "format": "Scien
          "legend": True, "pos": [80, 20], "size": "Normal", "ncolours": 10, "flip": False}
 POSITIONS = {"Left": [3, 20], "Middle": [45, 20], "Right": [80, 20]}
 SIZES = {"Thick": 30, "Normal": 22, "Thin": 14}
-
+# SolidWorks' Settings tab: how the colours are drawn, the edges drawn over them, the model under a deformed plot
 FRINGES = ("Point", "Line", "Discrete", "Continuous")
 BOUNDARIES = ("None", "Model", "Mesh")
 SUPERIMPOSE = ("Translucent (Part colors)", "Translucent (Single color)")
@@ -318,7 +318,7 @@ def values(res, quantity, comp):
         exx, eyy, ezz = _list(res, "NodeStrainXX"), _list(res, "NodeStrainYY"), _list(res, "NodeStrainZZ")
         exy, exz, eyz = _list(res, "NodeStrainXY"), _list(res, "NodeStrainXZ"), _list(res, "NodeStrainYZ")
         if comp == "ESTRN":
-
+            # SolidWorks' equivalent strain: 2 sqrt((e1 + e2) / 3) from the strain tensor (GM = 2 e_xy)
             vals = []
             for x, y, z, a, b, c in zip(exx, eyy, ezz, exy, exz, eyz):
                 m = (x + y + z) / 3.0
@@ -444,9 +444,9 @@ def delete_plot(a, name):
 
 
 def defaults(a):
-    ""
-
-
+    """SolidWorks' plots after a run: Stress1 (VON), Displacement1 (URES), Strain1 (ESTRN) for a static study;
+    Amplitude1 (mode shape 1) for Frequency and Buckling; Thermal1 (temperature); Results1 (Damage) and Results2 (Life)
+    for Fatigue."""
     if not plots(a) and result(a) is not None:
         k = study_kind(a)
         if k in ("frequency", "buckling"):
@@ -486,7 +486,7 @@ def _config(a):
 
 
 def legend_head(p):
-    ""
+    """SolidWorks' legend title: "von Mises (N/m^2)", "URES (mm)", "ESTRN" (strain has no unit)."""
     name = "von Mises" if p["comp"] == "VON" else p["comp"]
     if p["quantity"] == "Thermal" and p["comp"] == "TEMP":
         name = "Temp"
@@ -521,8 +521,8 @@ def yield_strength(a, p):
 
 
 def auto_factor(a, res, below=False):
-    ""
-
+    """SolidWorks' automatic deformation scale: the peak shown at about 6 % of the model. below (a mode shape,
+    look-audit modescale-1120): the scale may go under 1, the amplitude being arbitrary."""
     obj = None
     for o in a.Group:
         if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None) is not None:
@@ -583,7 +583,7 @@ def summary(a, p):
     vals = [(n, conv(v)) for n, v in vals]
     vals = _on_part(a, vals)
     peak = max((abs(v) for n, v in vals), default=0.0)
-    if peak > 0:
+    if peak > 0:                         # round-off (-1.421e-14 on a fixed face) reads 0.000e+00, as in SolidWorks
         vals = [(n, 0.0 if abs(v) < peak * 1e-12 else v) for n, v in vals]
     lo = min(vals, key=lambda nv: nv[1])
     hi = max(vals, key=lambda nv: nv[1])
@@ -631,8 +631,8 @@ if Gui is not None:
              "values": None, "drawn": None}
 
     class Legend(QtWidgets.QWidget):
-        ""
-
+        """The colour bar: the unit, 11 values from max (top) to min, in the chart's number format and colours.
+        Areas below factor of safety: SolidWorks' two-colour key instead."""
 
         def __init__(self, host, head, lo, hi, chart, yield_=None, below=None):
             super().__init__(host)
@@ -651,7 +651,7 @@ if Gui is not None:
             self.bar = SIZES.get(chart.get("size", "Normal"), 22)
             # the bottom label is lo itself: hi - (hi - lo) read -1.421e-14 under a 0 minimum
             self.labels = [fmt(lo if k == n else hi - (hi - lo) * k / float(n), chart) for k in range(n + 1)]
-
+            # SolidWorks: a von Mises plot's legend names the material's yield strength under the bar and marks
             # it on the bar with a red arrow when it falls inside the range
             self.yield_ = yield_
             self.yield_text = ("Yield strength: %s" % fmt(yield_, chart)) if yield_ is not None else ""
@@ -693,7 +693,7 @@ if Gui is not None:
                 p.drawLine(int(x + w), int(y), int(x + w + 4), int(y))
                 p.drawText(QtCore.QPointF(x + w + 7, y + 4), text)
             if self.yield_text:
-
+                # SolidWorks: a red arrow before "Yield strength: ..." under the bar, and one on the bar at its value
                 p.setPen(QtCore.Qt.NoPen)
                 p.setBrush(QtGui.QColor(220, 0, 0))
                 ty = bottom + 22
@@ -729,7 +729,7 @@ if Gui is not None:
             m = SHOWN.get(key)
             if m is not None:
                 try:
-                    m[0].getSceneGraph().removeChild(m[1])
+                    from . import scenedetach; scenedetach.detach_later(m[0].getSceneGraph(), m[1])
                 except Exception as _fw_err:
                     _fw_log("simplots.py:clear2", _fw_err)
                 if key == "marks" and len(m) > 3 and m[3] is not None:      # the Min/Max callouts' layer
@@ -801,7 +801,7 @@ if Gui is not None:
                 lines += _mode_lines(a, p)
                 if p["quantity"] == "Factor of Safety":
                     lines.append("Criterion : %s" % FOS_WORDS.get(p.get("criterion", "Automatic"), p.get("criterion")))
-                    lines.append("Factor of safety distribution: Min FOS = %.2g" % s["min"])
+                    lines.append("Factor of safety distribution: Min FOS = %.2g" % s["min"])     # SW's FOS header line
                     if p.get("below"):
                         lines.append("Red < FOS = %s < Blue" % fmt(float(p.get("below_value", 1.0)), dict(chart, format="General")))
                 if p.get("deformed"):
@@ -836,8 +836,8 @@ if Gui is not None:
         return TYPE_WORDS[p["quantity"]]
 
     def _mode_lines(a, p):
-        ""
-
+        """SolidWorks' title line under a mode shape: "Mode Shape : 1  Value = 835.82 Hz" (Frequency) or
+        "Mode Shape : 1  Load Factor = 2.31" (Buckling); a time step's "Time step : 3  Time = 30 s"."""
         try:
             from . import simtypes
             return simtypes.title_lines(a, p)
@@ -847,8 +847,8 @@ if Gui is not None:
 
     # ----------------------------------------------------------------------- drawing (Settings tab)
     def bands(tris, pts, vals, cuts):
-        ""
-
+        """Each triangle cut along the levels in cuts: [(polygon [(x, y, z)], middle value)]. A linear value over
+        the triangle, so each piece holds one band (SolidWorks' Discrete fringe)."""
         out = []
         for t in tris:
             poly = [(pts[i], vals[i]) for i in t]
@@ -881,7 +881,7 @@ if Gui is not None:
         return out
 
     def contours(tris, pts, vals, levels):
-        ""
+        """Iso-lines: [(level, (x, y, z), (x, y, z))] (SolidWorks' Line fringe)."""
         out = []
         for t in tris:
             for lv in levels:
@@ -1166,8 +1166,8 @@ if Gui is not None:
         SHOWN["marks"] = (view, root, [t for t, _n in items], box)
 
     class Callouts(QtWidgets.QWidget):
-        ""
-
+        """SolidWorks' Min/Max annotations: a boxed label with a leader line to its node, kept on the node as
+        the view turns (a transparent layer over the 3D view, moved on a short timer)."""
 
         def __init__(self, host, view, points):
             super().__init__(host)
@@ -1397,8 +1397,8 @@ if Gui is not None:
             return False
 
     def picture(kind, size=24):
-        ""
-
+        """The small pictures of SolidWorks' picture buttons: the legend at the Left / Middle / Right of the graphics
+        area, and the Probe report's Save, Plot, Capture Image and Copy to Clipboard."""
         pm = QtGui.QPixmap(size, size)
         pm.fill(QtCore.Qt.transparent)
         g = QtGui.QPainter(pm)
@@ -1461,8 +1461,8 @@ if Gui is not None:
         return b
 
     def bare_box(w):
-        ""
-
+        """No title row on w's task box: SolidWorks' Definition | Chart Options | Settings tabs sit right under the
+        PM title, in no group (as the Mate PM's tabs do)."""
         try:
             box = w
             while box is not None and not box.inherits("QSint::ActionGroup"):
@@ -1507,9 +1507,9 @@ if Gui is not None:
                 self.set((c.redF(), c.greenF(), c.blueF()))
 
     class PlotPM:
-        ""
-
-
+        """SolidWorks' plot PM: the Definition, Chart Options and Settings tabs of the study type's plot (Stress /
+        Displacement / Strain, Mode Shape, Thermal, Fatigue). A Factor of Safety plot's Definition is its own
+        three-step PM (Edit Definition opens that), so here it has Chart Options and Settings only."""
 
         def __init__(self, a, name=None, quantity=None, tab="Definition"):
             self.a, self.name = a, name
@@ -1588,7 +1588,7 @@ if Gui is not None:
             self.comp.setObjectName("SWSimPlotComponent")
             self.unit = QtWidgets.QComboBox()
             self.unit.setObjectName("SWSimPlotUnit")
-            if len(kinds) > 1 and p is None:
+            if len(kinds) > 1 and p is None:            # SolidWorks: a plot keeps its kind; New Plot picks it
                 form.addRow("Plot:", self.quantity)
             else:
                 self.quantity.hide()
@@ -1690,7 +1690,7 @@ if Gui is not None:
             self._units()
             if hasattr(self, "tab_box"):
                 self.tab_box.setProperty("swstyle_pm_title", PLOT_TITLES.get(q, "Plot"))
-
+            # SolidWorks: Thermal and Fatigue plots have no Deformed Shape box; only a displacement plot is a vector plot
             self._off(self.dfm, q in ("Thermal", "Fatigue"))
             self._off(self.adv, q != "Displacement")
             if hasattr(self, "tabs"):
@@ -1980,10 +1980,10 @@ if Gui is not None:
         return PlotPM(a, name, tab="Settings")
 
     class FactorOfSafetyPM:
-        ""
-
-
-
+        """Define Factor of Safety Plot, in SolidWorks' three steps. 1: the criterion (Automatic: the material's own),
+        an upper limit for the factor, the title text and view. 2: the stress limit (yield, ultimate or a value of your
+        own) times a multiplication factor; Automatic asks only the factor. 3: the factor everywhere, or the areas below
+        a factor, with the lowest factor of safety of the study."""
 
         WORDS = {"Automatic": "Automatic takes the failure criterion the material gives (the maximum von Mises stress "
                               "for a ductile metal) and its yield strength.",
@@ -2010,7 +2010,7 @@ if Gui is not None:
             self.next.setObjectName("SWSimFosNext")
             self.next.setArrowType(QtCore.Qt.RightArrow)
             self.next.setToolTip("Next")
-
+            # SolidWorks: Back / Next at the top right under the PM title, no "Steps" group; the step's own group says
             # "Step 1 of 3"
             self.step_label.hide()
             sl.setContentsMargins(0, 0, 0, 0)
@@ -2206,7 +2206,7 @@ if Gui is not None:
                 vals = fos_values(self.a, res, self.values())
                 self.lowest = min(v for _n, v in _on_part(self.a, vals))
                 self.result.setText("Safety result\nBased on the appropriate criteria:\nMinimum factor of safety: %s"
-                                    % "{:.6g}".format(self.lowest))
+                                    % "{:.6g}".format(self.lowest))      # SolidWorks' box (plots-1120 read)
             except Exception as e:
                 self.lowest = None
                 self.result.setText(str(e))
@@ -2347,7 +2347,7 @@ if Gui is not None:
             self.sum_unit = self.p["unit"] or ""
             rep = _box("Report Options")
             pl = QtWidgets.QHBoxLayout(rep)
-
+            # SolidWorks: one row of picture buttons (their names in the tooltips)
             self.save = pic_button("Save", "SWSimProbeSave", "Save")
             self.save.clicked.connect(self.save_rows)
             self.plot = pic_button("Plot", "SWSimProbePlot", "Plot")
@@ -2550,7 +2550,7 @@ if Gui is not None:
                     if self.ann_value.isChecked():
                         lines.append("Value: %s %s" % (fmt(row[1], c), self.p["unit"] or ""))
                     q = sx._node_at(res, row[0], factor)
-
+                    # SolidWorks' probe flag: a boxed label with a leader to the node (a dot on the node itself)
                     sep = coin.SoSeparator()
                     col = coin.SoBaseColor()
                     col.rgb = (0.0, 0.0, 0.0)
@@ -2622,7 +2622,7 @@ if Gui is not None:
 
         def _drop_flags(self):
             try:
-                self.flags[0].getSceneGraph().removeChild(self.flags[1])
+                from . import scenedetach; scenedetach.detach_later(self.flags[0].getSceneGraph(), self.flags[1])
             except Exception as _fw_err:
                 _fw_log("simplots.py:probe4", _fw_err)
             try:

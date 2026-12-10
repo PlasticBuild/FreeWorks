@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
+"""SolidWorks' Take Snapshot on the Assembly tab: the view as it is now (orientation and zoom) and
+which components show, kept as Snapshot1, Snapshot2... in a Snapshots folder of the assembly.
+Double-click a snapshot to go back to it.
+"""
 
 _FW_SEEN = set()
 

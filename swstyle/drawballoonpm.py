@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Balloon PM groups as SolidWorks shows them (the Drawings thread's drawannot.BalloonPanel, extended here;
+PM thread):
 
-
-
-
-
-
-
-
-
+- Settings: the Style and Size drop-downs are labelled.
+- Leader: the arrow style of the balloon's leader (Default keeps the balloon's own: a dot on the part, an
+  arrow for a balloon with no border) and Straight or Bent leader display (a bent leader leaves the balloon
+  with a short horizontal shoulder).
+- More Properties...: once a balloon is placed, SolidWorks' button under the groups opens the Note PM of that
+  balloon (Text Format: angle, font height, Use document font / Font...; Layer). Cancel there leaves it as it was.
+"""
 
 _FW_SEEN = set()
 
@@ -107,7 +107,7 @@ def balloon_text_look(sym, size, family, look=""):
 
 
 def more_properties_panel(page, balloon):
-    ""
+    """SolidWorks' More Properties of a balloon: the Note PM of it."""
     from . import drawings as D, drawpmparts as PP
 
     class BalloonPropertiesPanel(D._Panel):
@@ -204,7 +204,7 @@ def install():
             leader_group(self)
         except Exception as _fw_err:
             _fw_log("drawballoonpm:build", _fw_err)
-        self._after.append(lambda s=self: more_button(s))
+        self._after.append(lambda s=self: more_button(s))     # after the Layer group, as SolidWorks
 
     def sheet_click(self, p):
         arrow, bent = leader_choice(self)

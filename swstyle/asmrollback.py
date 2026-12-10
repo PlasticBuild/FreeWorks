@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' rollback bar in an assembly: the blue bar under the Mates folder and the assembly
+features (cuts, holes, fillets, weld beads, feature patterns), sketches and reference geometry made
+in the assembly. Drag it up and the items under it turn grey and drop out: their cuts leave the
+parts, their sketches and planes hide. Edit > Rollback (on a picked item), Roll to Previous and
+Roll to End, the bar's right-click menu, and one Undo step each, as on a part's bar.
 
-
-
-
-
-
-
-
-
+The part's bar (rollbackbar.py) works on a PartDesign Body and its Tip. An assembly has no Tip,
+so it is given one: AsmBody stands for the assembly there (its Group is the rollable items, the
+Mates folder first, and its Tip is the last item above the bar, kept in the assembly's FwRollTip).
+A feature made while the bar is up goes in at the bar, as in SolidWorks."""
 
 _FW_SEEN = set()
 
@@ -347,7 +347,7 @@ def install():
     marks0 = rb._marks
 
     def _marks(obj, body):
-        if isinstance(body, AsmBody):
+        if isinstance(body, AsmBody):        # no Tip mark in an assembly (SolidWorks has none on a part either)
             return [m for m in marks0(obj, body) if m != "PartDesign_Overlay_Tip"]
         return marks0(obj, body)
     rb._marks = _marks

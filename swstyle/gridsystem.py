@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Grid System (Structure System > Grid System): the column grid and floor levels of a
+structure, laid out once as planes and sketches that members are then drawn on.
 
-
-
-
-
-
-
-
-
+Grid System opens a page: the spacings between the grid lines across (X, lettered A, B, C...) and
+along (Y, numbered 1, 2, 3...), the floor levels' heights, and how far the lines run past the
+outer ones. OK makes a Grid System folder holding, for each level, a datum plane at its height
+and a sketch on it with the grid lines (ordinary lines, to sweep members along), one "Grid
+System" Undo step. Grid System with a grid system picked edits it: its planes
+and sketches are made again from the new values.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part

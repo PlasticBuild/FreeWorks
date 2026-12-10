@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Reference Geometry in an assembly (Insert > Reference Geometry).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Plane and Axis: the same Plane and Axis PropertyManagers as in a part (refplane, refaxis). In an
+  assembly (no body being edited) the datum is FreeCAD's body-less datum (Part::DatumPlane,
+  Part::DatumLine) in the assembly, attached to the components' faces and edges, so it follows them.
+- Coordinate System and Point: FreeCAD's body-less datums with its attachment dialog, made in the
+  assembly.
+- Mate Reference: SolidWorks' Mate Reference PropertyManager. A reference name and up to three
+  entities (Primary, Secondary, Tertiary), each with a mate type and an alignment. It is kept in the
+  part (or the assembly) it is made in. When a component is inserted, its mate references are
+  matched by name with the other components' and the mates are added, as in SolidWorks.
+- Ground Plane: SolidWorks' Ground Plane PropertyManager: a plane or flat face, an offset and
+  Flip. The plane is kept in the assembly as "Ground Plane1"; the motion and physics tools use it
+  as the floor.
+"""
 
 _FW_SEEN = set()
 
@@ -84,8 +84,8 @@ def holder(doc):
 
 
 def datum(asm, kind):
-    ""
-
+    """Coordinate System ("cs") or Point ("point"): the SolidWorks PM (refgeom2), which puts its
+    result in the assembly through refplane.body_of; FreeCAD's datum dialog only if that fails."""
     try:
         from . import refgeom2
         return refgeom2.coordinate_system() if kind == "cs" else refgeom2.point()
@@ -144,7 +144,7 @@ def _kind(shape):
 
 
 def default_type(a, b):
-    ""
+    """The mate a Default mate reference gives two entities, as SolidWorks picks it."""
     ka, kb = _kind(a), _kind(b)
     if "cylinder" in (ka, kb) or "circle" in (ka, kb):
         if {ka, kb} <= {"cylinder", "circle", "line"}:
@@ -175,7 +175,7 @@ class MateReference:
             obj.addProperty("App::PropertyStringList", "MateTypes", "Mate Reference", "Mate type of each entity")
         if "Alignments" not in props:
             obj.addProperty("App::PropertyStringList", "Alignments", "Mate Reference", "Mate alignment of each entity")
-
+        # SolidWorks 2024
         if "NamesMatch" not in props:
             obj.addProperty("App::PropertyBool", "NamesMatch", "Mate Reference",
                             "Create mates only when names match (else a reference of the same entity types mates too)")
@@ -265,7 +265,7 @@ def make_mate_reference(doc, name, rows):
     if App.GuiUp:
         MateReferenceView(obj.ViewObject)
     set_mate_reference(obj, name, rows)
-    obj.Label = name
+    obj.Label = name        # SolidWorks' tree shows a mate reference by its Reference Name ("Default")
     if ac.assembly_of(doc) is None:
         try:
             mate_folder(doc).addObject(obj)
@@ -286,7 +286,7 @@ def _named_by_ref(obj):
 
 
 def mate_folder(doc):
-    ""
+    """SolidWorks' MateReferences folder of a part's FeatureManager design tree: made with the first mate reference."""
     for o in doc.Objects:
         if o.TypeId == "App::DocumentObjectGroup" and o.Label == FOLDER:
             return o
@@ -311,10 +311,10 @@ def signature(shape):
 
 
 def find_again(obj, sig_text):
-    ""
-
-
-
+    """SolidWorks 2024 Auto Repair for mate references: the entity that matches what it was. A
+    Concentric's axis: a round face or edge on the same axis (radius as a tie-break); a Parallel's
+    or Coincident's plane: a flat face with the same normal through the same plane; else the same
+    kind nearest the old place. None when nothing fits."""
     import json
     try:
         sig = json.loads(sig_text)
@@ -387,11 +387,11 @@ def _kind_type(shape):
 
 
 def repair(ref):
-    ""
+    """Puts back each entity whose element is gone (Auto Repair). Returns the ones repaired.
 
-
-
-
+    mrefmove: an entity whose element is still there but moved or changed size (the part changed) stays on it, as
+    SolidWorks keeps it; before, the element nearest the old place took over (a box's top face grew taller and the
+    reference jumped to a step that came up to the old height). The kept signature follows the element."""
     sigs = list(getattr(ref, "Signatures", []) or [])
     ents = list(ref.Entities)
     fixed = []
@@ -531,8 +531,8 @@ def _kinds(comp, rows):
 
 
 def _pair(comp, mine, mfeat, other, theirs, tfeat):
-    ""
-
+    """(my name, their name) to mate: the same name, else (SolidWorks 2024, unless either
+    reference has Create mates only when names match) references of the same entity types."""
     name = next((n for n in mine if n in theirs), None)
     if name is not None:
         return name, name
@@ -650,12 +650,87 @@ def _is_plane(shape):
         return False
 
 
+# materefgeo-050: a mate reference whose primary is a flat face, a straight edge or a vertex mates on drop to the
+# geometry of that kind under the drop (no component with a matching mate reference), as a round primary already
+# mates into the hole under it. Off by default: Mod/FreeWorks bool "MateRefGeometryAnyType".
+GEO_PARAM = "MateRefGeometryAnyType"
+
+
+def geo_any_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(GEO_PARAM, False)
+    except Exception:
+        return False
+
+
+def _line_dir(shape):
+    try:
+        if shape.ShapeType == "Edge" and type(shape.Curve).__name__ in ("Line", "LineSegment"):
+            return (shape.Vertexes[-1].Point - shape.Vertexes[0].Point).normalize()
+    except Exception:
+        return None
+    return None
+
+
+def under_drop(asm, comp, point, kind):
+    """(other component, its element name) of the given kind ("Face" flat, "Edge" straight, "Vertex") nearest the
+    drop point on another component: a flat face the point lies on, the nearest straight edge or vertex within a
+    reach of 5% of that component's size. None when there is none."""
+    best = None
+    for other in ac.components(asm):
+        if other is comp:
+            continue
+        try:
+            shape = other.Shape
+            size = max(shape.BoundBox.DiagonalLength, 1e-6)
+        except Exception:
+            continue
+        import Part
+        v = Part.Vertex(point)
+        if kind == "Face":
+            items, reach = [(i, f) for i, f in enumerate(shape.Faces, 1) if _is_plane(f)], 1e-4 * size + 1e-6
+        elif kind == "Edge":
+            items, reach = [(i, e) for i, e in enumerate(shape.Edges, 1) if _line_dir(e) is not None], 0.05 * size
+        else:
+            items, reach = list(enumerate(shape.Vertexes, 1)), 0.05 * size
+        for i, s in items:
+            try:
+                d = s.distToShape(v)[0]
+            except Exception:
+                continue
+            if d <= reach and (best is None or d < best[0]):
+                best = (d, other, "%s%d" % (kind, i))
+    return None if best is None else (best[1], best[2])
+
+
+def flat_match(asm, comp, point, rows, name):
+    """The geometry_match for a primary that is a flat face, a straight edge or a vertex: its row mated to the
+    entity of that kind under the drop (the primary only, as the other rows have nothing under the pointer)."""
+    try:
+        first = comp.Shape.getElement(rows[0][0])
+    except Exception:
+        return None
+    if _is_plane(first):
+        kind = "Face"
+    elif _line_dir(first) is not None:
+        kind = "Edge"
+    elif first.ShapeType == "Vertex":
+        kind = "Vertex"
+    else:
+        return None
+    hit = under_drop(asm, comp, point, kind)
+    if hit is None:
+        return None
+    other, sub = hit
+    return other, [(sub, "Default", "Any")], name
+
+
 def geometry_match(asm, comp, point):
-    ""
-
-
-
-
+    """SolidWorks: a component dropped with a mate reference and no component with one to match
+    mates its reference to the geometry under the drop: the primary's round face or edge to the
+    round hole nearest the drop point, a flat face on it to the flat face round that hole.
+    Returns (other, [(subname on other, "Default", "Any")] per row, the mate reference's name)
+    or None."""
     mine, mfeat = component_refs(comp, True)
     if not mine or point is None:
         return None
@@ -668,7 +743,7 @@ def geometry_match(asm, comp, point):
     except Exception:
         return None
     if _axis_of(first) is None:
-        return None
+        return flat_match(asm, comp, point, rows, name) if geo_any_on() else None
     best = None
     for other in ac.components(asm):
         if other is comp:
@@ -715,9 +790,9 @@ def geometry_match(asm, comp, point):
 
 
 def auto_mate(asm, comp, point=None):
-    ""
-
-
+    """SolidWorks: a component dropped in with a mate reference mates to another component that has
+    one with the same name (the one nearest the drop point when several do). Returns the mates
+    added. SolidWorks 2024: with several solutions, Tab (next_solution) goes to the next one."""
     cands = solutions(asm, comp, point)
     for k, (other, name, tname) in enumerate(cands):
         added = _mate_to(asm, comp, other, name, tname)
@@ -832,7 +907,7 @@ def _patch_insert():
 
     def _clicked(self, cb):
         # asmpkg363: the round face or edge under the drop (the preview itself left out), so a mate reference
-
+        # with no partner mates to that hole as SolidWorks does (Design Library drops already pass their point)
         self._fw_drop_at = None
         try:
             pos = cb.getEvent().getPosition().getValue()
@@ -916,7 +991,7 @@ def _align_glyph():
 
 
 def _type_icon(kind):
-    ""
+    """The mate's own icon beside each Mate Reference Type (Default has none, as SolidWorks)."""
     if kind == "Default":
         return QtGui.QIcon()
     try:
@@ -927,7 +1002,7 @@ def _type_icon(kind):
 
 
 class MateReferencePanel:
-    ""
+    """SolidWorks' Mate Reference PropertyManager."""
 
     def __init__(self, doc, feature=None):
         self.doc = doc
@@ -936,7 +1011,7 @@ class MateReferencePanel:
         self.rows = [None, None, None]          # (obj, sub)
         doc.openTransaction("Mate Reference")
         try:
-
+            # SolidWorks: each part of the page is a PropertyManager group of its own (bold title on a
             # rule, the fold chevron at its right): one panel widget per group
             def group(title, name):
                 w = QtWidgets.QWidget()
@@ -965,9 +1040,9 @@ class MateReferencePanel:
                 f = _Focus(self, i)
                 pick.installEventFilter(f)
                 self.filters.append(f)
-                pmboxes.bind(pick, remove=lambda row, k=i: self._drop(k))
+                pmboxes.bind(pick, remove=lambda row, k=i: self._drop(k))    # Delete: the entity goes (SolidWorks)
                 bl.addWidget(pick)
-
+                # SolidWorks 2024: under the selection box, Mate Reference Type and Mate Reference
                 # Alignment as two drop-downs, each with an icon on its left and no text label
                 t = QtWidgets.QComboBox(box)
                 for kind in MATE_TYPES:
@@ -1001,7 +1076,7 @@ class MateReferencePanel:
                     self.rows[i] = (obj, sub)
                     t.setCurrentText(kind)
                     a.setCurrentText(align)
-            opts, ol = self.groups[0], self.groups[0].layout()
+            opts, ol = self.groups[0], self.groups[0].layout()      # under the name, as SolidWorks 2024
             self.names_match = QtWidgets.QCheckBox("Create mates only when names match", opts)
             self.names_match.setObjectName("SWMateRefNamesMatch")
             self.names_match.setChecked(bool(getattr(feature, "NamesMatch", False)))
@@ -1061,7 +1136,7 @@ class MateReferencePanel:
         self._show()
 
     def _show(self):
-
+        # SolidWorks' box texts, as in the other Reference Geometry PMs: Face<1>, Edge<1>, Point1@Sketch2
         before = []
         for i, pick in enumerate(self.picks):
             pick.clear()
@@ -1192,7 +1267,7 @@ def floor(asm):
 
 
 class GroundPlanePanel:
-    ""
+    """SolidWorks' Ground Plane PropertyManager: a plane or face, offset distance and Flip."""
 
     def __init__(self, asm):
         self.asm, self.doc = asm, asm.Document
@@ -1210,7 +1285,7 @@ class GroundPlanePanel:
             bl = QtWidgets.QVBoxLayout(box)
             self.pick = QtWidgets.QListWidget(box)
             self.pick.setObjectName("SWGroundPick")
-            self.pick.setProperty("swpickbox", True)
+            self.pick.setProperty("swpickbox", True)     # a selection box: its SolidWorks colour strip (every-PM pass)
             self.pick.setMaximumHeight(28)
             bl.addWidget(self.pick)
             row = QtWidgets.QHBoxLayout()

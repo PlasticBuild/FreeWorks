@@ -49,6 +49,16 @@ def _label(sw_name):
 
 
 # =================================================================== open
+def _negate_distance(ac, joint):
+    """Turn a Distance mate round: the value and the side FreeWorks keeps for it."""
+    raw = float(getattr(joint.Distance, "Value", joint.Distance))
+    joint.Distance = -raw
+    side_prop = getattr(ac, "DIST_SIDE_PROP", "FwDistanceSide")
+    side = getattr(joint, side_prop, None)
+    if side is not None:
+        setattr(joint, side_prop, -side)
+
+
 class Opener:
     def __init__(self, res, read_tree_api):
         self.trees = res["assemblies"]
@@ -349,16 +359,26 @@ class Opener:
             value = math.degrees(row["value"]) if row.get("value") is not None else \
                 math.degrees(V(*a["dir"]).getAngle(V(*b["dir"])))
         before = {c: App.Placement(c.Placement) for c in ac.components(asm)}
-        joint = ac.add_mate(asm, kind, refs[0], refs[1], value=value)
+        offsets = getattr(self, "_ref_offsets", None) or None     # a point standing at a circle's centre
+        joint = ac.add_mate(asm, kind, refs[0], refs[1], value=value, offsets=offsets)
         if not matesmod._moved(before):
             return None
-        for flip in (False, True):
+        tries = [(False, False), (True, False)]
+        if kind == "Distance" and value:
+            tries += [(False, True), (True, True)]     # held on the other side (weldingrobot Distance2)
+        for flip, negate in tries:
             matesmod._restore(asm, before)
             if flip:
                 joint.Proxy.flipOnePart(joint)
                 matesmod._restore(asm, before)
+            if negate:
+                _negate_distance(ac, joint)
             if ac.solve(asm) and not matesmod._moved(before) and ac.satisfied(joint):
                 return None
+            if negate:
+                _negate_distance(ac, joint)
+            if flip:
+                joint.Proxy.flipOnePart(joint)      # back, so each try starts from the mate as made
         asm.Document.removeObject(joint.Name)
         matesmod._restore(asm, before)
         return "FreeCAD would move a component to make it"
@@ -633,13 +653,14 @@ def _circular(seed, pool, n, step, named):
 def open_assembly(path, doc=None, read_tree_api=None):
     res = swapp.run("asm-tree", [os.path.abspath(path)], "Reading the assembly...", timeout=1800)
     op = Opener(res, read_tree_api)
-    asm = op.build(path, doc)
+    from .sldasm import fcbridge as _native
+    with _native.tree_deadline(parts=_native.part_count(res)):   # past it, the remaining parts open imported
+        asm = op.build(path, doc)
     c = op.counts
     msg("%s: %d components (%d subassemblies), %d of %d mates, %d patterns, %d folders, %d assembly features" % (
         os.path.basename(path), c["components"], c["subassemblies"], c["mates_made"], c["mates"], c["patterns"],
         c["folders"], c["features"]))
-    for note in op.notes:
-        warn(note)
+    _native.open_notice(path, c, op.notes)        # one notice for mates not made and every note
     asm.Document.Meta = dict(asm.Document.Meta, FreeWorksOpenReport=json.dumps({"counts": c, "notes": op.notes}))
     return asm.Document
 

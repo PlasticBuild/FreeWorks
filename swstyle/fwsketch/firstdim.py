@@ -1,11 +1,11 @@
-""
-
-
-
-
-
-
-
+"""Scale the sketch on its first dimension, SolidWorks' "Scale sketch on first dimension creation"
+(Tools > Options > Sketch, on by default) and FreeCAD's AutoScaleMode (EditDatumDialog::
+performAutoScale, 1.1: Always by default): when the value typed for the first length-defining
+dimension of a sketch differs from the measured one, the whole sketch is scaled about the origin
+so that nothing is deformed, then the dimension is set. Nothing is scaled when the sketch already
+has another length dimension, references the model (its scale is given) or has a Block relation.
+Unlike FreeCAD the view is not zoomed (SolidWorks leaves it), and the scaling is part of the
+dimension's own undo step."""
 
 _FW_SEEN = set()
 

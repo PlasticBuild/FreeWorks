@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Untrim Surface: a trimmed surface face grown back to its natural edges.
 
+Face Untrim Type, as in SolidWorks:
+- All edges: the whole underlying surface, without holes (a B-spline surface to its own edges,
+  a cylinder all the way round);
+- Internal edges: only the holes are filled; the outline stays;
+- External edges: only the outline goes back to the natural edges; the holes stay.
+A surface with no natural edge in a direction (a plane, a cylinder along its length) reaches as
+far as the face does, plus Distance % of the face's size on each side.
 
+Picking edges of the face instead gives Edge Untrim Type: Extend edges (the face grows across the
+picked edges to its natural edges) or Connect endpoints (the picked edges are replaced by a curve
+on the surface straight across between their ends). Edges of a hole fill that hole only.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Merge with original: the untrimmed face takes the picked face's place in its surface body, and
+the original is hidden; without it, the untrimmed face is a new surface body beside the original.
+"""
 
 _FW_SEEN = set()
 
@@ -74,8 +74,8 @@ def _grown(surface, own, k, grow):
 
 
 def _natural(face, distance, exclude=False):
-    ""
-
+    """The face's surface out to its natural edges. exclude (Exclude parent surfaces, SolidWorks
+    2024): not out to the parent surface's edges, only Distance % past the face (10 % at 0)."""
     surface = face.Surface
     bounds = surface.bounds()
     own = face.ParameterRange

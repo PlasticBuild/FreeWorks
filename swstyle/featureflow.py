@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks-style starting of part features.
 
+FreeCAD disables every feature command while a task dialog is open, and a
+sketch in edit is a task dialog. SolidWorks keeps the features live while you
+sketch: clicking one closes the sketch first (an empty sketch is discarded),
+then starts the feature. Extrude, Cut, Revolve and the other sketch-based
+features use the sketch that was open.
 
+Sketch with nothing selected waits for a plane or flat face (sketchstart.py);
+Hole Wizard from the model asks for a face and places points (holewizard.py);
+a drawing tool (Line, Rectangle...) with no sketch open asks for a plane or face,
+opens the sketch there and starts the tool.
 
+Selecting the body itself and starting Fillet or Chamfer rounds every edge,
+the same as selecting the body in the SolidWorks FeatureManager tree.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Options > Sketch > "Use fully defined sketches" (parameter UseFullyDefinedSketches, off by
+default, as in SolidWorks): a sketch-based feature refuses an under-defined sketch and the sketch
+stays as it was.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -40,8 +40,8 @@ from PySide import QtCore, QtWidgets
 from . import advancedhole, directfeatures, holelegacy, holeoptions, holeslot, holewizard, material, moveface, naming, paths, patterns, previewstyle, refrepair, rib
 from . import sketchstart, suppress, thread
 
-
-
+# New features get SolidWorks names (Boss-Extrude1, Fillet1...). featureflow is
+# loaded with the ribbon, so this starts with the SolidWorks look.
 naming.install()
 sketchstart.install()
 previewstyle.install()
@@ -84,7 +84,7 @@ ALL_EDGES = {"PartDesign_Fillet", "PartDesign_Chamfer"}
 FACE_DRESSUPS = {"PartDesign_Draft", "PartDesign_Thickness"}
 
 
-
+# rcmenus pkg269: SolidWorks' Sketch button (Sketch toolbar, Insert > Sketch) stays live while a sketch is
 # open and a click exits that sketch, the same as Exit Sketch; FreeCAD greys PartDesign_NewSketch there.
 SKETCH_TOGGLE = ("PartDesign_NewSketch", "Sketcher_NewSketch")
 
@@ -108,13 +108,13 @@ def enabled(native):
     """True when only an open sketch stops the native command from running,
     or for a drawing tool that will start its own sketch."""
     if native in SKETCH_TOGGLE and editing_sketch() is not None:
-        return True
+        return True             # rcmenus pkg269: Sketch while sketching = Exit Sketch (SolidWorks)
     if sketchstart.draw_enabled(native):
         return True
     if sketchstart.waiting() is not None and _takes_over(native):
-        return True
+        return True             # SolidWorks: another command replaces the waiting Edit Sketch PM
     if native not in FEATURES and editing_sketch() is not None and leaves_sketch(native):
-        return True
+        return True             # extapps78: an Insert feature closes the sketch and starts (SolidWorks)
     if native not in FEATURES or editing_sketch() is None:
         return False
     try:
@@ -131,7 +131,7 @@ def _discard(doc, name):
     obj = doc.getObject(name)
     if obj is None:
         return
-
+    # SolidWorks: an empty sketch closed leaves nothing. Throwing it away with a step of its own left
     # two steps (make, delete) and Ctrl+Z brought the empty sketch back: when the newest step is the
     # one that made it (taking it back leaves everything else as it is), that step is taken back.
     try:
@@ -159,11 +159,11 @@ def _discard(doc, name):
 
 
 def _body_to_tip(native):
-    ""
+    """A whole body selected for Fillet/Chamfer means every edge of its solid.
 
-
-
-
+    For Shell and Draft the body selection is dropped so the command starts
+    empty and the faces are picked in its panel, as in SolidWorks.
+    """
     if native not in ALL_EDGES and native not in FACE_DRESSUPS:
         return
     try:
@@ -178,6 +178,96 @@ def _body_to_tip(native):
     Gui.Selection.clearSelection()
     if native in ALL_EDGES:
         Gui.Selection.addSelection(body.Tip)
+
+
+AXIS_FEATURES = ("PartDesign_Revolution", "PartDesign_Groove")
+ENTITY_PARAM = "SketchEntityPickUsesSketch"
+
+
+def _sketch_from_entities(native):
+    """GitHub #4: a sketch line (or point) picked in the window before Extrude/Revolve/... made FreeCAD use that
+    one edge as the profile ("Could not revolve the sketch!", an invalid feature). SOLIDWORKS uses the whole sketch,
+    and for Revolve / Revolved Cut a picked line is the Axis of Revolution. Faces keep FreeCAD's region profile.
+    Mod/FreeWorks SketchEntityPickUsesSketch (default on)."""
+    if native not in SKETCH_FEATURES or native == "PartDesign_Hole":
+        return
+    try:
+        if not paths.params().GetBool(ENTITY_PARAM, True):
+            return
+        sel = Gui.Selection.getSelectionEx()
+        if len(sel) != 1 or sel[0].Object.TypeId != "Sketcher::SketchObject":
+            return
+        subs = list(sel[0].SubElementNames)
+        if not subs or any(not s.startswith(("Edge", "Vertex")) for s in subs):
+            return
+        sketch = sel[0].Object
+        axis = None
+        edges = [s for s in subs if s.startswith("Edge")]
+        if native in AXIS_FEATURES and len(edges) == 1:
+            try:
+                curve = sketch.Shape.getElement(edges[0]).Curve
+                if type(curve).__name__ in ("Line", "LineSegment"):
+                    axis = edges[0]
+            except Exception as err:
+                _fw_log("featureflow.py:entity-axis", err)
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(sketch)
+        if axis:
+            QtCore.QTimer.singleShot(400, lambda: _axis_from_pick(sketch.Document.Name, sketch.Name, axis))
+    except Exception as err:
+        _fw_log("featureflow.py:entity-sketch", err)
+
+
+def _axis_from_pick(doc_name, sketch_name, edge, tries=10):
+    """Puts the new Revolve/Groove's axis on the picked sketch line the way a pick in its panel does (so the
+    panel's OK keeps it): the axis list's "Select reference..." entry, then the line."""
+    try:
+        doc = App.getDocument(doc_name)
+        sketch = doc.getObject(sketch_name)
+        feats = [o for o in doc.Objects if o.TypeId in ("PartDesign::Revolution", "PartDesign::Groove")
+                 and getattr(o, "Profile", None) and o.Profile[0] is sketch]
+        if not feats:
+            return
+        feat = feats[-1]
+        combo = None
+        for cb in Gui.getMainWindow().findChildren(QtWidgets.QComboBox, "axis"):
+            if cb.isVisible():
+                combo = cb
+        if combo is None:      # the FreeWorks Revolve panel hides FreeCAD's axis list behind its own Axis box
+            for cb in Gui.getMainWindow().findChildren(QtWidgets.QComboBox, "axis"):
+                if cb.window().isVisible() and cb.count() > 0:
+                    combo = cb
+        if combo is None or combo.count() < 1:
+            if tries > 0:
+                QtCore.QTimer.singleShot(100, lambda: _axis_from_pick(doc_name, sketch_name, edge, tries - 1))
+            return
+        last = combo.count() - 1
+        combo.setCurrentIndex(last)
+        try:
+            combo.activated[int].emit(last)
+        except Exception:
+            combo.activated.emit(last)
+
+        def pick():
+            try:
+                Gui.Selection.clearSelection()
+                Gui.Selection.addSelection(doc_name, sketch_name, edge)
+                QtCore.QTimer.singleShot(150, check)
+            except Exception as err:
+                _fw_log("featureflow.py:axis-pick", err)
+
+        def check():
+            try:
+                ref = feat.ReferenceAxis
+                if not (ref and ref[0] is sketch and list(ref[1]) == [edge]):
+                    feat.ReferenceAxis = (sketch, [edge])      # the panel did not take the pick: set it directly
+                Gui.Selection.clearSelection()
+                doc.recompute()
+            except Exception as err:
+                _fw_log("featureflow.py:axis-check", err)
+        QtCore.QTimer.singleShot(100, pick)
+    except Exception as err:
+        _fw_log("featureflow.py:axis", err)
 
 
 def _selected_sketches():
@@ -221,8 +311,8 @@ def _takes_over(native):
 
 
 def _replace_picker(native):
-    ""
-
+    """A feature, Sketch or a drawing tool started while the plane/face picker still waits (nothing
+    picked yet): SolidWorks closes that PropertyManager and starts the new command. True when done."""
     picker = sketchstart.waiting()
     if picker is None or not _takes_over(native):
         return False
@@ -248,7 +338,7 @@ def _replace_picker(native):
 
 
 def run(native):
-    ""
+    """Start a feature SolidWorks-style. Returns True when it was handled here."""
     if native in SKETCH_TOGGLE and editing_sketch() is not None:
         Gui.runCommand("Sketcher_LeaveSketch", 0)       # rcmenus pkg269: the Sketch button toggles the sketch off
         return True
@@ -280,6 +370,7 @@ def run(native):
     if refuses(native, used):
         return True
     if sketch is None:
+        _sketch_from_entities(native)
         if holewizard.handles(native) and holewizard.run(native):
             return True
         if sketchstart.run_feature(native):
@@ -307,7 +398,7 @@ def run(native):
 
 
 # --------------------------------------------------------------- extapps78: Insert features from a sketch
-
+# SolidWorks keeps the Insert menu (and the Features tab) on while a sketch is open: a click closes the sketch
 # and starts the feature. Our feature commands refuse while any task dialog is open, and the sketch is one.
 _INSERT = {}
 _NOT_FROM_SKETCH = {"Sketch", "Sketch3D", "Sketch3DOnPlane", "DerivedSketch", "cmd:SWStyle_SketchFromDrawing",

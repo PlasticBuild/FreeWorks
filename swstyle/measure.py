@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Measure (Tools > Evaluate > Measure).
 
+A small window that stays open beside the model. Each item clicked in the graphics area (or in
+a sketch) is added to the window's selection; clicking empty space starts again. The window shows:
 
+- one item: a vertex's X, Y, Z; an edge's length, or an arc's radius, centre and arc length, or a
+  circle's diameter and centre; a face's area and perimeter (and a cylinder's diameter);
+  several edges or faces: their total length or area;
+- two items: the distance between them (centre to centre for arcs and circles, or minimum or
+  maximum, from the Arc/Circle Measurements list), the normal distance between parallel faces or
+  lines, the angle between lines and planes that are not parallel, and with Show XYZ
+  Measurements on, Delta X, Delta Y and Delta Z.
 
+The distance is also drawn in the graphics area with its value (and its X, Y and Z legs in red,
+green and blue). Nothing is added to the document, unlike FreeCAD's Measure.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The toolbar has SolidWorks' buttons: Arc/Circle Measurements, Units/Precision, Show XYZ
+Measurements, Point-to-Point, Projected On (None, Screen, Select Face/Plane), Measurement
+History and Create Sensor (a Measurement sensor in the Sensors folder, measured again after each rebuild).
+Units/Precision also has SolidWorks' dual units, scientific notation and fractions.
+"""
 
 _FW_SEEN = set()
 
@@ -49,14 +49,15 @@ LENGTHS = {"Millimeters": ("mm", 1.0), "Centimeters": ("cm", 10.0), "Meters": ("
            "Inches": ("in", 25.4), "Feet": ("ft", 304.8), "Microns": ("um", 0.001)}
 SYSTEM_LENGTH = {"MMGS": "Millimeters", "CGS": "Centimeters", "MKS": "Meters", "IPS": "Inches"}
 TOL = 1e-7
-
+# the short names SolidWorks writes in its callouts on the model
 SHORT = {"Center Distance": "Center Dist", "Distance": "Dist", "Minimum Distance": "Min Dist",
+         "Custom Distance": "Custom Dist",       # measarc-050
          "Maximum Distance": "Max Dist", "Normal Distance": "Normal Dist"}
-PICKED_RGB = (0.25, 0.85, 0.25)
+PICKED_RGB = (0.25, 0.85, 0.25)     # measured items are drawn green, as SolidWorks highlights them
 
 
 def picked_rgb():
-    ""
+    """optioncolors-1119: Options > Colors > Measure Highlight when set, else SolidWorks' green."""
     try:
         from . import optionspages
         return optionspages.kept_color("Measure Highlight", PICKED_RGB)
@@ -81,7 +82,7 @@ def _bar_icon(name):
 
 
 class Units:
-    ""
+    """How lengths and angles are written: SolidWorks' Measure Units/Precision box."""
 
     def __init__(self, length="Millimeters", decimals=2, degrees=True, angle_decimals=2,
                  scientific=False, dual=None, denominator=0, round_fraction=False):
@@ -96,7 +97,7 @@ class Units:
         length = None
         try:
             # unitsall: the part's own length unit (Document Properties > Units), so a Custom part in feet measures
-
+            # in feet, as SolidWorks does; it was written in millimetres (Custom fell back to MMGS)
             from . import unitspage
             length = {"mm": "Millimeters", "cm": "Centimeters", "m": "Meters", "in": "Inches",
                       "ft": "Feet"}.get(unitspage.length_unit(App.ActiveDocument)[0])
@@ -111,7 +112,7 @@ class Units:
         decimals = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
         angle_decimals = decimals
         try:
-
+            # SolidWorks: angles with the part's own Angle decimals (Document Properties > Units)
             from . import unitspage
             angle_decimals = unitspage.angle_decimals(App.ActiveDocument)
         except Exception as _fw_err:
@@ -205,7 +206,7 @@ def _cyl_face(shape):
 
 
 def _axis_edge(face):
-    ""
+    """A cylinder face's axis as a long line (SolidWorks measures from the axis, not the face's ends)."""
     s = face.Surface
     c, n = V(s.Center), V(s.Axis).normalize()
     reach = max(face.BoundBox.DiagonalLength, 1.0) * 1000.0
@@ -270,10 +271,10 @@ def _loops(edges):
 
 
 def projected_area(shapes, normal, deflection=None):
-    ""
-
-
-
+    """SolidWorks 2025's projected area: the area of the shadow the picked faces or bodies cast on the
+    plane square to normal (the screen, or a picked face or plane), where they overlap counted once.
+    Each face's part that looks at the plane is outlined (its triangles' outer edges), the outlines are
+    laid flat, and the flat pieces are fused."""
     got = shadow(shapes, normal, deflection)
     return got[0].Area if got is not None else 0.0
 
@@ -366,8 +367,8 @@ def shadow(shapes, normal, deflection=None):
 
 
 def measure(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, projection=None, points=None):
-    ""
-
+    """measure_shapes, and with Projected On set (the screen or a plane), the projected area of the
+    picked faces or bodies (SolidWorks 2025)."""
     lines, draw = measure_shapes(shapes, units, arc_mode, xyz, projection, points)
     if projection is not None and points is None and shapes and \
             all(s.ShapeType in ("Face", "Shell", "Solid", "CompSolid", "Compound") and s.Faces for s in shapes):
@@ -399,8 +400,8 @@ def _reference(shape):
 
 
 def _bounded(ref, near):
-    ""
-
+    """A reference plane or axis as a finite face or edge REF_REACH across, centred where `near` falls on it,
+    so distances, angles and their end points come out as SolidWorks measures to the plane or axis."""
     kind, p, n = ref
     w = near - p
     if kind == "plane":
@@ -423,6 +424,22 @@ def _centre(shape, ref=None):
         return V()
 
 
+def _custom_arcs(a, b, arc_mode):
+    """measarc-050: (p, q, name) for Custom Distance (first and second arc conditions), else None."""
+    if not str(arc_mode or "").startswith("Custom Distance"):
+        return None
+    try:
+        from . import measarc
+        got = measarc.custom_pair(a, b, arc_mode)
+        if got is None:
+            _d, pairs, _i = a.distToShape(b)    # no arc among the picks: the plain minimum distance
+            return pairs[0][0], pairs[0][1], "Distance"
+        return got
+    except Exception as _fw_err:
+        _fw_log("measure.py:custom-arcs", _fw_err)
+        return None
+
+
 def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, projection=None, points=None):
     """Lines of (name, text) and the segments to draw [(p1, p2, label, rgb)] for picked shapes.
 
@@ -436,7 +453,7 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
         return lines, draw
     refs = [_reference(s) for s in shapes]
     if any(refs):
-
+        # SolidWorks measures to a reference plane or axis itself: a plane or axis alone has no size to
         # show, and with other items it stands for the whole plane or line (refmeasure-fix01)
         if len(shapes) == 1:
             return lines, draw
@@ -482,7 +499,7 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
             lines.append(("Items", "%d picked: pick two to measure between them" % len(shapes)))
         return lines, draw
     a, b = shapes
-    total = []
+    total = []       # SolidWorks lists the total after the distance and its X, Y, Z legs
     if any(refs):
         pass            # a reference plane or axis has no length or area of its own
     elif kinds == {"Edge"}:
@@ -518,8 +535,11 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
     circles = any(s.ShapeType == "Edge" and _circle(s) is not None for s in (a, b))
     cyls = [s for s in (a, b) if _cyl_face(s)]
     label = None
-    if cyls and arc_mode in (ARC_MODES[0], ARC_MODES[2]):
-
+    custom = _custom_arcs(a, b, arc_mode)
+    if custom is not None:          # measarc-050: Custom Distance, a condition for each arc
+        p, q, name = custom
+    elif cyls and arc_mode in (ARC_MODES[0], ARC_MODES[2]):
+        # SolidWorks (live read 11-19): a cylinder face is measured from its axis in Center to Center
         # ("Distance between cylinder axes" for two of them, the callout "Center Dist"); Maximum Distance
         # adds the radii; Minimum Distance stays the surfaces' gap
         sa = _axis_edge(a) if _cyl_face(a) else a
@@ -547,7 +567,7 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
         holder = a if pa is not None else b
         dist, pairs, _info = Part.Vertex(anchor).distToShape(other)
         p, q = (anchor, pairs[0][1]) if pa is not None else (pairs[0][1], anchor)
-
+        # SolidWorks: an arc or circle measured from its centre reads Center Distance
         name = "Center Distance" if holder.ShapeType == "Edge" and _circle(holder) is not None else "Distance"
     else:
         dist, pairs, _info = a.distToShape(b)
@@ -558,7 +578,7 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
     if angle is not None:
         lines.append(("Angle", units.angle(angle)))
     if not (any(refs) and angle is not None and shown < 1e-6):
-
+        # (a reference plane or axis crossing the other item: SolidWorks gives the angle alone)
         lines.append((name if projection is None else name + " (projected)", units.len(shown)))
     if normal_gap is not None and abs(normal_gap - shown) > 1e-6:
         lines.append(("Normal Distance", units.len(normal_gap)))
@@ -592,7 +612,7 @@ def summary_text(lines):
 
 
 def callout(shape, lines):
-    ""
+    """(anchor point, text) of the callout SolidWorks puts on the model for one measured item."""
     if shape is None or not lines:
         return None
     t = shape.ShapeType
@@ -656,13 +676,13 @@ def element(doc_name, obj_name, sub):
     if last in ("H_Axis", "V_Axis") or last.startswith("ExternalEdge") or last.startswith("Constraint"):
         return None
     # a coordinate system (or an Origin) picked as a whole, in the tree or the graphics area: its origin point,
-
+    # as SolidWorks measures it; its shape is the triad's unbounded planes, which gave a huge Area and a 0 mm
     # Distance (rcuse-fix01). Found through the pick's own path, so a component's placement counts (fix02)
     if not last:
         held = _held(obj, sub)
         if held is not None and held[0].TypeId in CS_TYPES + ("App::Origin",):
             return Part.Vertex(held[1].multVec(App.Vector()))
-    try:
+    try:            # rcmenus pkg228: an edge picked by Select Midpoint is its midpoint, as SolidWorks measures it
         from . import rcmenus
         mid = rcmenus.midpoint_pick(doc_name, obj_name, sub) if last.startswith("Edge") else None
         if mid is not None:
@@ -723,9 +743,9 @@ def coordinate_system(doc_name, obj_name, sub):
 
 
 def between_systems(a, b, units=None):
-    ""
-
-
+    """SolidWorks 2024 SP1: Measure between two coordinate systems gives the distance between
+    their origins (and its X, Y, Z legs) and the angular rotation from the first to the second
+    about X, Y and Z, and as one angle."""
     units = units or Units()
     import math
     d = b.Base - a.Base
@@ -757,9 +777,9 @@ def coin_vec(x, y, z):
     return coin.SbVec3f(x, y, z)
 
 
-
+# BB28 / EV-1: the value on the model is a boxed sans-serif callout, as SolidWorks draws it, not Coin's
 # default bitmap font (a small serif). Drawn as a screen-aligned image so it stays crisp at any zoom.
-CALLOUT_FILL = (255, 255, 225)
+CALLOUT_FILL = (255, 255, 225)      # pale callout fill, the colour of SolidWorks' graphics-area callouts
 CALLOUT_EDGE = (96, 96, 96)
 CALLOUT_INK = (0, 0, 0)
 _LABEL_IMAGES = {}                  # (text, scale) -> (w, h, bytes): pivy cannot read an SoSFImage back
@@ -847,7 +867,7 @@ class _Drawing:
         from pivy import coin
         view = Gui.ActiveDocument.ActiveView
         self.callouts = list(callouts)
-        root = coin.SoAnnotation()
+        root = coin.SoAnnotation()      # drawn over the model, as SolidWorks' measure lines
         root.setName("SWMeasureDrawing")
         pick = coin.SoPickStyle()
         pick.style = coin.SoPickStyle.UNPICKABLE
@@ -1073,7 +1093,7 @@ class MeasureWindow(QtWidgets.QDialog):
             b.setToolTip(tip)
             icon = _bar_icon(name)
             if icon is not None:
-
+                # SolidWorks' Measure toolbar is icons only (menus keep their small arrow)
                 b.setIcon(icon)
                 b.setIconSize(QtCore.QSize(20, 20))
                 b.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
@@ -1095,6 +1115,7 @@ class MeasureWindow(QtWidgets.QDialog):
             self.arc_actions.actions()[0].setChecked(True)
         self.arc_actions.triggered.connect(self._arc_mode)
         self.arc.setMenu(menu)
+        self._fw_arc_menu = menu        # measarc-050: Custom Distance is added once the window's layout is built
         self.units_button = button("Units", "Units", "Units/Precision")
         self.units_button.clicked.connect(self._units)
         self.xyz = button("XYZ", "XYZ", "Show XYZ Measurements", True)
@@ -1118,7 +1139,7 @@ class MeasureWindow(QtWidgets.QDialog):
         self.sensor = button("Sensor", "Create Sensor", "Create Sensor: a sensor that watches this measurement")
         self.sensor.clicked.connect(self.create_sensor)
         bar.addStretch(1)
-
+        # measure-1119: the pin, then the collapse arrow, as at the right end of SolidWorks' Measure bar
         self.pin = button("Pin", "Pin", "Keep Measure open when another command starts", True)
         try:
             from . import icons
@@ -1135,7 +1156,7 @@ class MeasureWindow(QtWidgets.QDialog):
         self.pin.toggled.connect(lambda on: self.params().SetBool("Pinned", bool(on)))
         self.expand = button("Expand", "", "Expand/Collapse the results", True)
         self.expand.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
-        self.expand.setArrowType(QtCore.Qt.DownArrow)
+        self.expand.setArrowType(QtCore.Qt.DownArrow)      # measure-1119b: v while collapsed, ^ when expanded (SolidWorks)
         self.expand.toggled.connect(self._expanded)
         self.picks = QtWidgets.QListWidget(self)
         self.picks.setObjectName("SWMeasurePicks")
@@ -1145,6 +1166,11 @@ class MeasureWindow(QtWidgets.QDialog):
         self.note.setObjectName("SWMeasureNote")
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
+        try:        # measarc-050: Custom Distance and its first / second arc conditions (switch, off by default)
+            from . import measarc
+            measarc.install(self, self._fw_arc_menu, layout)
+        except Exception as _fw_err:
+            _fw_log("measure.py:measarc", _fw_err)
         self.result = QtWidgets.QTextEdit(self)
         self.result.setObjectName("SWMeasureResult")
         self.result.setReadOnly(True)
@@ -1160,7 +1186,7 @@ class MeasureWindow(QtWidgets.QDialog):
         self._place()
         self.refresh()
         Gui.Selection.addObserver(self)
-
+        # measure-1119: unpinned, another command's PropertyManager or task panel closes this window (SolidWorks)
         self._sensor_until = 0.0
         self._pm_before = self._pm_open()
         self._pin_timer = QtCore.QTimer(self)
@@ -1195,9 +1221,9 @@ class MeasureWindow(QtWidgets.QDialog):
         self.refresh()
 
     def _follow_model(self):
-        ""
-
-
+        """The model changed under the picks (a delete, an edit, a rebuild, Undo): picks whose item is gone are
+        dropped and the rest are measured again, as SolidWorks re-measures or clears (measstale-fix01). Nothing is
+        read while the model has not changed (fix02: a big part's shape read is slow)."""
         _watch_model()
         stamp = _MODEL_STAMP[0]
         if stamp == getattr(self, "_model_stamp", stamp):
@@ -1252,14 +1278,18 @@ class MeasureWindow(QtWidgets.QDialog):
 
     def arc_mode(self):
         a = self.arc_actions.checkedAction()
-        return a.text() if a is not None else ARC_MODES[0]
+        text = a.text() if a is not None else ARC_MODES[0]
+        if text == "Custom Distance":       # measarc-050: with its two arc conditions
+            from . import measarc
+            return measarc.mode_of(self, text)
+        return text
 
     def projection_mode(self):
         a = self.proj_actions.checkedAction()
         return a.text() if a is not None else PROJECTIONS[0]
 
     def _expanded(self, on):
-        ""
+        """SolidWorks' Measure opens as a compact bar; the arrow shows the full results box."""
         self.params().SetBool("Expanded", bool(on))
         self.expand.setArrowType(QtCore.Qt.UpArrow if on else QtCore.Qt.DownArrow)
         for w in (self.picks, self.result):
@@ -1408,7 +1438,7 @@ class MeasureWindow(QtWidgets.QDialog):
         try:
             from . import pmprompts
             if self.items and pmprompts.graphics_section():
-
+                # SolidWorks' warning: a graphics-only section does not change what is measured
                 note = (note + "\n" if note else "") + pmprompts.MEASURE_IN_SECTION
         except Exception as _fw_err:
             _fw_log("measure.py:1073", _fw_err)
@@ -1443,8 +1473,8 @@ class MeasureWindow(QtWidgets.QDialog):
         self.drawing.show(draw, callouts, outlines)
 
     def create_sensor(self, name=None, operator="Is greater than", limit1=None, limit2=0.0, ask=True):
-        ""
-
+        """SolidWorks' Create Sensor: a Measurement sensor on what is measured now; it is measured
+        again after each rebuild and alerts when the value leaves its limits."""
         import time
         self._sensor_until = time.time() + 6.0       # the sensor's own box is no "other command"
         numeric = [(n, v) for n, v in self.lines if Units().value(v) is not None]
@@ -1459,7 +1489,7 @@ class MeasureWindow(QtWidgets.QDialog):
             what = QtWidgets.QComboBox()
             what.addItems([n for n, _v in numeric])
             op = QtWidgets.QComboBox()
-            from . import sensorpm
+            from . import sensorpm       # SolidWorks' eight alert rules, as the Sensor PM offers them (msens-fix01)
             op.addItems(list(sensorpm.RULES))
             l1, l2 = QtWidgets.QDoubleSpinBox(), QtWidgets.QDoubleSpinBox()
             for sb in (l1, l2):
@@ -1523,7 +1553,7 @@ def current():
 
 
 def toggle():
-    ""
+    """The Measure button: opens the window, or closes it when it is open (SolidWorks)."""
     global _window
     if _window is not None:
         w = _window
@@ -1547,8 +1577,8 @@ class _Command:
 
 
 class _UnitsWatch:
-    ""
-
+    """SolidWorks: Measure and Mass Properties write their values in the document's units; switched while
+    they are open (the status bar's unit system, Document Properties > Units), they show the new units at once."""
 
     def slotChangedDocument(self, doc, prop):
         if prop == "UnitSystem":

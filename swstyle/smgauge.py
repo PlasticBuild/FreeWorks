@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Sheet metal gauge tables, as SolidWorks' Sheet Metal Gauges box uses them.
 
+A gauge table lists, for each gauge, the sheet thickness, the bend radii the tooling offers and the
+K-Factor. Three tables come with FreeWorks (public gauge thicknesses: Manufacturers' Standard Gauge for
+steel, Brown & Sharpe for aluminium, and the usual stainless steel gauges, in mm); more are read from CSV
+files with the columns Gauge, Thickness, Radius (radii separated by ;) and K-Factor.
 
-
-
-
-
-
-
-
-
+Sheet Metal Parameters From Material picks the table from the part's material.
+The thicknesses are the published ones; the bend radii and the K-Factor of the built-in tables are defaults (K 0.44,
+radii from half the thickness up), not published data: a table file brings its own.
+"""
 
 _FW_SEEN = set()
 

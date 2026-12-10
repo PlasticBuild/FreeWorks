@@ -1,6 +1,6 @@
-
-""
-
+# FreeWorks: the Annotations folder at the top of a drawing's tree, as SolidWorks' FeatureManager shows it.
+"""A display-only folder object. SolidWorks keeps it first in a drawing's tree (Drawing1 > Annotations, then Sheet1);
+FreeCAD lists objects in the order they were made, so newdoc makes it before Sheet1."""
 
 _FW_SEEN = set()
 
@@ -50,7 +50,7 @@ class AnnotationsFolderView:
         return []
 
     def doubleClicked(self, vobj):
-        return True
+        return True                       # nothing to edit, as in SolidWorks
 
     def dumps(self):
         return None

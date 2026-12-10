@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Virtual sharps drawn the SolidWorks way (Document Properties > Virtual Sharps).
 
-
-
-
-
-
-
-
+A virtual sharp is a sketch point that sits where two entities would meet (Point with two lines
+picked, or a fillet's kept corner): a point held on two curves by On Entity relations. FreeCAD
+draws it as a plain point; SolidWorks draws the style Document Properties > Virtual Sharps
+chooses (Plus, Plus with lines, Star, Dot, Hollow dot, Witness lines), and with Extension lines
+on, thin lines from the sharp out to the ends of the two entities. The style is the document's
+own, as in SolidWorks; the sketch being edited shows it.
+"""
 
 _FW_SEEN = set()
 
@@ -82,7 +82,7 @@ def sharps(sketch):
     return out
 
 
-GLYPH_PX = 7.0
+GLYPH_PX = 7.0        # half the glyph's width on screen: bigger than FreeCAD's point, as in SolidWorks
 
 
 def glyph(kind, at, h):
@@ -103,8 +103,8 @@ def glyph(kind, at, h):
 
 
 def _colour():
-    ""
-
+    """The sketch geometry's colour (Sketcher's edited edge colour; SolidWorks' under-defined blue
+    when it was never set)."""
     try:
         v = App.ParamGet("User parameter:BaseApp/Preferences/View").GetUnsigned("EditedEdgeColor", 0)
         if v:

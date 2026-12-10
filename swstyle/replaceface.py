@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Replace Face: faces of the part replaced by a surface, the part growing or shrinking
+to meet it.
 
-
-
-
-
-
-
-
+Each target face is followed square off the part, through the slab the replacement surface spans:
+inside that column the part is cut back to the surface where the surface lies inside the part,
+and filled up to it where it lies outside. The faces round the target are carried on or cut short
+with it, as in SolidWorks. The replacement surface must cover each target face seen square on.
+The surface body is hidden when the feature is made, as SolidWorks absorbs it.
+"""
 
 _FW_SEEN = set()
 
@@ -93,7 +93,7 @@ def _samples(face, count=5):
 
 
 def covers(face, surfaces):
-    ""
+    """The surfaces lie over every part of the face seen square on (SolidWorks needs that)."""
     n = _normal(face)
     size = max(face.BoundBox.DiagonalLength, max(s.BoundBox.DiagonalLength for s in surfaces)) * 10 + 100
     for p in _samples(face):
@@ -170,8 +170,8 @@ def _column(face, surfaces, n=None):
 
 
 def replace_surface(shape, face, surfaces):
-    ""
-
+    """A surface body with face replaced by the surfaces (SolidWorks' Replace Face on a surface body):
+    the faces round it are trimmed back to the new surface, or carried on to meet it."""
     n, hi, column, keep, air = _column(face, surfaces, _away(shape, face))
     faces = []
     for f in shape.Faces:
@@ -210,7 +210,7 @@ def replace_surface(shape, face, surfaces):
     shells = sewn.Shells
     if len(shells) == 1:
         shell = shells[0]
-        try:
+        try:        # a wall and its carried-on piece are one face, as SolidWorks extends the face
             merged = shell.removeSplitter()
             if merged.isValid() and merged.ShapeType == "Shell" and abs(merged.Area - shell.Area) < 1e-6 * max(shell.Area, 1.0):
                 shell = merged
@@ -255,7 +255,7 @@ def _compute(obj, base):
         if f.ShapeType == "Face":
             surfaces.append(f)
         elif not f.isNull() and not f.Solids:
-            surfaces.extend(f.Faces)
+            surfaces.extend(f.Faces)       # a whole surface body (SolidWorks lists the body)
     if not targets or not surfaces:
         return None, None
     result = base
@@ -297,9 +297,9 @@ SPEC = sf.Spec(
      Field("Replacement", "pick", "Replacement surface", what=("Face", ""), many=True,
            box="Replace Parameters", tip="The surface that takes their place: it must cover them")],
     _compute, panel=Panel)
-SPEC.whole_surfaces = ("Replacement",)
+SPEC.whole_surfaces = ("Replacement",)     # a click on a surface body takes the body, as SolidWorks lists it
 
-
+# Replace Face on a surface body (SolidWorks runs it on surfaces too; look audit AJ3)
 SURFACE_SPEC = sf.Spec(
     COMMAND, "Replace Face", "Replace Face", SPEC.tip, SPEC.icon, SPEC.pixmap, SPEC.fields, _compute_surface,
     panel=Panel, needs_body=False)

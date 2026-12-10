@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Idle rest for FreeWorks' polling timers.
 
+About 70 FreeWorks timers keep the look in step with what FreeCAD is doing (the tab row, the status bar, the Selection Filter
+pointer, the prompts, the sketch helpers). They only have something to do when something changed: the user did something, or a
+document changed. So once nothing has happened for DEEP_AFTER seconds they all stop, and they start again the moment anything
+happens: a mouse move, click, wheel turn, key, touch or tablet event, a window activated, shown, resized or maximized, a
+selection change, or a document created, activated, changed, recomputed, undone or closed (a macro or the Python console changing the
+model counts). Each restarts at its own rate, so it catches up within its own interval, as when it first started.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Which timers: every repeating timer under 10 s started by one of the add-on's pollers (POLLERS: the module and function that
+start it; found by running the add-on idle), plus the ones a module hands over with slow_when_idle(timer). Not touched: one-shot
+timers, longer ones (auto-recovery, update checks, scheduled tasks), and anything started elsewhere (a motion study playing, a
+slicer or download running, a view spin: those keep running while the user watches).
+extapps/58 (2026-11-19), replacing the 1/4-rate slow-down of extapps/46 (kept as the fallback when IdleRest is off).
+Switches (Mod/FreeWorks): IdleThrottle (default on; off = timers always at full rate), IdleRest (default on; off = the 46
+behaviour: 1/4 rate after 15 s, at most 2 s). A timer stopped by its own code while resting stays stopped."""
 import sys
 import time
 import weakref

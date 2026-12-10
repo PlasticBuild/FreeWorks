@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Options > System Options > Sketch: Display arc centerpoints and Display entity points in
+part/assembly sketches (fix57).
 
-
-
-
-
-
-
-
+Off, SolidWorks draws the sketch without the centre points of arcs and circles, or without the
+end points of its lines, arcs and splines (sketch points stay). Stock FreeCAD draws every vertex
+with one marker set per layer (Sketch_EditRoot > PointSetN); while a sketch is edited this
+watcher gives the hidden vertices Coin's NONE marker, again after each redraw (FreeCAD rebuilds
+the marker list when the sketch changes). Picking a hidden point still works, as in SolidWorks.
+"""
 
 _FW_SEEN = set()
 

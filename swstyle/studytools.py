@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The study commands of SolidWorks' Simulation and Flow Simulation tabs that FreeCAD's FEM has no button for:
 
-
-
-
-
-
-
-
-
-
-
+- Compare Results (Simulation tab): every study of the part side by side, one row each: its type, whether it
+  has been run, and its main results (largest von Mises stress and displacement, lowest natural frequency,
+  lowest buckling load factor, temperature range). Show puts that study's result in the view.
+- Run All Studies (the Run This Study arrow) and Batch Run (Flow Simulation): runs every study (or every flow
+  project) of the document in turn and lists how each went.
+- Duplicate Study (the New Study arrow) and Clone Project (Flow Simulation): a copy of the active study with
+  its material, fixtures, loads, mesh settings and solver, without its results.
+- SOLIDWORKS CAM Options (CAM tab): a CAM Options box with FreeCAD's CAM pages as tabs (camopts-1127).
+Owned by the add-in tabs thread (addintabs-57).
+"""
 import os
 
 import FreeCAD as App
@@ -159,8 +159,8 @@ SKIP = ("Fem::FemResultObject", "Fem::FemPostPipeline", "Fem::FemPostObject", "A
 
 
 def duplicate(analysis, label=None):
-    ""
-
+    """A copy of the study with its setup (material, fixtures, loads, mesh with its controls, solver and its
+    equations), linked to the same geometry; results are left out, as SolidWorks' Duplicate does."""
     doc = analysis.Document
     import ObjectsFem
     new = ObjectsFem.makeAnalysis(doc, analysis.Name)
@@ -206,7 +206,7 @@ def duplicate(analysis, label=None):
 
 
 def next_label(doc, label):
-    ""
+    """SolidWorks names a duplicate "Copy[1]-Static 1"; a second copy is Copy[2]-..."""
     have = {o.Label for o in doc.Objects}
     n = 1
     while "Copy[%d]-%s" % (n, label) in have:
@@ -229,7 +229,7 @@ KEYS = (
     ("CAM_Probe", "Probe Operation", ("CAM_Probe",), "Probes the stock or the part with a touch probe.", "Probe\nOperation"),
     ("CAM_Options", "CAM Options", ("SWStyle_CAMOptions",), "The CAM settings: job, assets and dressups.", "CAM\nOptions"),
     # these three replace addintabs' own keys (installed first): FreeCAD's commands are greyed until a job or an operation
-
+    # is picked; SolidWorks CAM's run on the part's CAM tree as it is
     ("CAM_Post", "Post Process", ("SWStyle_CAMPost", "CAM_Post"), "Writes G-code for your machine.", "Post\nProcess"),
     ("CAM_Sanity", "Check Job", ("SWStyle_CAMCheck", "CAM_Sanity"), "Checks the job for problems and writes a report.", "Check\nJob"),
     ("CAM_Inspect", "Step Thru Toolpath", ("SWStyle_CAMStep", "CAM_Inspect"), "Lists the G-code of the picked (or first) toolpath.",
@@ -459,7 +459,7 @@ if Gui is not None:
     def _has_job():
         return bool(_jobs(App.ActiveDocument)) and _no_dialog()
 
-
+    # CAM Options (camopts-1127): one box of its own with a tab per CAM page, as SolidWorks has it, instead of
     # FreeCAD's whole Preferences window. The pages are FreeCAD's own (they read and write FreeCAD's CAM settings).
     CAM_PAGES = (("Job", "Path.Main.Gui.PreferencesJob", "JobPreferencesPage"),
                  ("Tool Assets", "Path.Tool.assets.ui.preferences", "AssetPreferencesPage"),
@@ -599,9 +599,9 @@ def install():
     if Gui is None:
         return
     from . import catalog, simpms, simplots, simconnect
-    simpms.install()
-    simplots.install()
-    simconnect.install()
+    simpms.install()                    # SolidWorks' Fixtures, Force, Pressure and Gravity PMs (replace FreeCAD's panels)
+    simplots.install()                  # SolidWorks' result plots: Edit Definition, Chart Options, Probe
+    simconnect.install()                # SolidWorks' Contact Sets PM; Edit Definition from the tree
     have = set(Gui.listCommands())
     for name, cmd in COMMANDS.items():
         if name not in have:

@@ -10,3 +10,10 @@ try:
 except Exception as _fw_err:
     import FreeCAD as _fw_app
     _fw_app.Console.PrintLog("FreeCAD: update check not started: %s\n" % _fw_err)
+
+try:
+    import swstyle.donateonce
+    swstyle.donateonce.install()
+except Exception as _fw_err:
+    import FreeCAD as _fw_app
+    _fw_app.Console.PrintLog("FreeCAD: donation note not started: %s\n" % _fw_err)

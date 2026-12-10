@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "histories": {
+    "0:0": {
+      "b543fbf9aebd690f031bc5a55d4558034951ef834ee34b1ba72ae74138986c08": {
+        "witness": "native-toggle-run-01/13-default-active-default-on-undo-noop.SLDPRT",
+        "native_sha256": "e7672fe6762fde4cc0596cd07426d460e4f3955705014d418a4327837815e63f",
+        "raw_rf_sha256": "82232601918606ab35a40be266046234cf739c86ab1937d66aa5e34b8da0abc0"
+      },
+      "f3306e09013a9b720e652a6b23f5b3b960e4d37f6f09803f2e31affae4112de5": {
+        "witness": "native-toggle-run-01/09-default-active-blank-off-undo-noop.SLDPRT",
+        "native_sha256": "ad3cafab9d3047d98202b01c354089e8ce567aa3bdbea12546ad696bff604d97",
+        "raw_rf_sha256": "432fb1b8e0d5e0373f2cb3cda17ff97f37e047e01482ed62dc8ef6d576364cdf"
+      }
+    },
+    "0:1": {
+      "22ba398ea1c49ed46d69943991723940e0181bb49a13cff7448bc05ca53bed87": {
+        "witness": "native-toggle-run-01/11-default-active-default-off-noop.SLDPRT",
+        "native_sha256": "10dcec1705fb1827ec08dc819cd39a150d6cccca5d5d081e1e1f78e731ca0c70",
+        "raw_rf_sha256": "bdcf2c0661d4172d822a4e97d9060b42d2726b1843466963cf34437806ff312e"
+      }
+    },
+    "1:0": {
+      "cca00ed9e2a1b01a3aaf34d57a6e6a1fe43b5b4dce1ad88ec562172ceefb7105": {
+        "witness": "active-cut-toggle-native/native-run-01/05-tall-cut-restored-resave.SLDPRT",
+        "native_sha256": "3cc54b348b3ab1f30444cacf736c4d157d531d49fd0258c7a08d5547145ba6b0",
+        "raw_rf_sha256": "df6de47f640a43577465f723c049629e8847aa19d12998e35e48c9416ad33aec"
+      },
+      "729b511d9b53c3147affbea3fac07630da20d56ff3fe3e0f48a70954f621c800": {
+        "witness": "active-cut-toggle-native/native-run-01/01-tall-cut-enabled-resave.SLDPRT",
+        "native_sha256": "8d1c81a74a57ecc0b1e74518642af385a380307981fb6af56841d00386902305",
+        "raw_rf_sha256": "7e8b9bd61adafcddac609169233495b70e713dd433db25225a258176bbb49bff"
+      }
+    },
+    "1:1": {
+      "629a84383f94fbdac47dea51cb92b18bd3d0a6fc09be3488b49a1a415fc85a1a": {
+        "witness": "active-cut-toggle-native/native-run-01/03-tall-cut-suppressed-resave.SLDPRT",
+        "native_sha256": "7daeca35760576a399f8e1cdb5ce208e5811bcae7a30496a8ea2e737969ace56",
+        "raw_rf_sha256": "c1d4cf80469775f0ecca31666f486d48b770b52e505cfc00fc3b7be76497bc6b"
+      }
+    },
+    "2:0": {
+      "813981d01e4e127745ed55c61071c49ec0664b60c736bae6ed6f0483189beae2": {
+        "witness": "native-toggle-run-01/05-blank-active-blank-on-noop.SLDPRT",
+        "native_sha256": "edd87ebb325119e5a4b324785cf10035a7584e4900fa7f394b0c2627b05bf987",
+        "raw_rf_sha256": "836d0123d76cef531b08c68e0a7cb22241e923930e42392704a11443271b28d9"
+      },
+      "617e0f26aa206aafc4147d39261bf14d89ba011e9dad18850c8090cc4e2a8375": {
+        "witness": "native-toggle-roundtrip/native-return-01/03-native-opposite-resave.SLDPRT",
+        "native_sha256": "fe13f9d89517dea38022adecf3f828d88811a9b32ceba8c1f5717c8656699465",
+        "raw_rf_sha256": "7c767cb28689d4184288b1eea928530d5dfdf99f8b76e9ad60d4de728a827f5c"
+      },
+      "44ca8236f10889b6af7d103942ec8c0018567a06c1bffaad15d882b4b5f4ea2a": {
+        "witness": "active-cut-header-prototype/independent-resave-01/01-blank-05-unchanged-resave.SLDPRT",
+        "native_sha256": "4439dd28fa4e44b1f4eacc245d7177572a3b0f48e2d948ba6acf7d113885a53e",
+        "raw_rf_sha256": "4030f835c493561e4e72e3213968392db31d997530f8c732b6c4b21305baf43c"
+      },
+      "16a31961d55b501fd42f6ba9887fe0a4c477a5a046ae4054742ca989f2b34a2f": {
+        "witness": "active-cut-header-prototype/independent-resave-01/03-FE13-unchanged-resave.SLDPRT",
+        "native_sha256": "52a7ab89b56b1b18a27a0d29304c76851cfafb57f3b2eb1ff4475eb64af983a1",
+        "raw_rf_sha256": "e0400eaf28797e1fb3761a0f322bae547622ab76589cdeada535591dd854be10"
+      }
+    },
+    "2:1": {
+      "f3874959bbcd4c7a2dff2bc8c42afb79e26c0068f85cdfc5642174d953d9802b": {
+        "witness": "native-toggle-run-01/07-blank-active-blank-off-noop.SLDPRT",
+        "native_sha256": "2352d2e6a5102696a85432d9800aa59c0a7044d97e5524feb386d4a2094f85f9",
+        "raw_rf_sha256": "a8a16b9b5d238b2576c251b94156413013446780e367312002bf04f8fffea41c"
+      }
+    }
+  }
+}

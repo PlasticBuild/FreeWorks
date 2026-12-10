@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Simulation tab buttons that opened FreeCAD's own FEM panels, given SolidWorks Simulation's PropertyManagers.
 
+- Elastic Support: the faces, Distributed or Total stiffness, Normal and Shear stiffness with units. FreeCAD's
+  CalculiX input has no spring foundation (FreeCAD writes its spring constraint for Elmer only), so each face node
+  gets springs to ground here (SPRINGA elements along the face normal and across it), its share of the area.
+- Spring and Rigid Connection: the Connectors PM (two faces, axial and tangential stiffness) and the Rigid
+  Connection PM.
+- Shell Manager: the Shell Definition PM (faces, units, thickness, offset of the picked surface: middle, top,
+  bottom). Beam: the Beam PM (edges, section shape and its sizes). Named Shell-1, Beam-1.
+- Solver Control: the study's Properties (the Static dialog and the other study types' Properties).
+- Section Clipping, Iso Clipping (and the Plot Tools button): SolidWorks' clipping PMs on the plot shown. Deformed Result: the plot shown on
+  its deformed shape or back on the model.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD's own panels stay one entry down each button's list of commands (the FEM workbench keeps them too).
+install() once, after addintabs' and simtree's keys exist.
+"""
 
 import json
 import math
@@ -595,7 +595,7 @@ if Gui is not None:
             return _study() is not None
 
         def Activated(self):
-            if Gui.Control.activeDialog():
+            if Gui.Control.activeDialog():                 # SolidWorks: a command clicked with a PM open starts over
                 Gui.Control.closeDialog()
             self.run()
 
@@ -669,7 +669,7 @@ if Gui is not None:
         _hook_recover()
         return done
 
-
+    # SolidWorks' Options > Backup/Recover: "Save auto-recover info after meshing and after running a simulation
     # study" (off by default): the document's recovery data (recovery.write, what FreeCAD's own saver writes and its
     # recovery at startup reads) is written once a mesh or a run has finished
     RECOVER_TEXT = "Save auto-recover info after meshing and after running a simulation study"

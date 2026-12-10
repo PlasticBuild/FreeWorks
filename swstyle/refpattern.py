@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks: reference geometry (planes, axes, points) in Linear Pattern, Circular Pattern and
+Mirror.
 
-
-
-
-
-
-
-
-
-
+FreeCAD's PartDesign patterns copy solid features only. Planes, axes and points picked in Features
+to Pattern are kept on the pattern (FwRefSeeds), and one datum per instance is made in the body
+(FwRefCopies), unattached, placed by the instance's move. The moves are worked out here from the
+pattern's own settings (direction, spacing, count, angle, axis, the instances skipped, the mirror
+plane) for FreeCAD's LinearPattern / PolarPattern / Mirrored and FreeWorks' own Linear, Circular
+and Mirror. When the pattern or a seed changes, the copies follow (a document observer); when the
+pattern is deleted they go with it. Sketches can sit on the patterned planes as on any datum.
+"""
 
 _FW_SEEN = set()
 

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert Component options, in Python.
 
-
-
-
-
-
-
-
-
+- Make virtual: the component is kept inside the assembly file (a copy of the part in the
+  assembly document), named "[Part^Assembly]<1>" as SolidWorks names a virtual component.
+- Envelope: the component is a reference only: shown see-through blue, left out of the bill
+  of materials and of mass properties.
+- Thumbnail Preview: the picked file's thumbnail (FreeCAD saves one in the .FCStd).
+- Show Rotate context toolbar: X / Y / Z buttons and an angle next to the pointer while the
+  component follows it; each click turns it.
+"""
 import os
 import zipfile
 
@@ -17,6 +17,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 VIRTUAL_PROP = "FwVirtual"
 ENVELOPE_PROP = "FwEnvelope"
@@ -73,7 +74,7 @@ def make_envelope(link, on=True):
                 m = App.Material()
                 m.DiffuseColor = ENVELOPE_BLUE
                 m.Transparency = 0.7
-                vo.ShapeMaterial = m
+                linkmat.put(vo, m)
                 vo.OverrideMaterial = True
             else:
                 vo.OverrideMaterial = False
@@ -122,8 +123,8 @@ def _file(comp):
 
 
 def filter_bom(bom):
-    ""
-
+    """A bill of materials without the envelope components' rows (SolidWorks leaves envelopes
+    out). A row is matched by its file; a part also used as a normal component keeps its row."""
     doc = bom.Document
     asm = ac.assembly_of(doc)
     if asm is None:
@@ -222,8 +223,8 @@ def patch_massprops():
     bm0 = massprops.body_material
 
     def body_material(obj):
-        ""
-
+        """A component of an assembly weighs with its part's own material, and with the mass its
+        part overrides (SolidWorks' assembly Mass Properties add up the parts as they are)."""
         got = bm0(obj)
         if got[1] or obj is None or obj.TypeId not in ("App::Link", "Assembly::AssemblyLink"):
             return got

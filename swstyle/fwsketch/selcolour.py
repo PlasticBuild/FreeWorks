@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""A picked sketch entity turns light blue while the sketch is edited (SolidWorks): the Sketcher
+draws picked lines in View > SelectionColor, the dark blue picked faces want, which on an under
+defined (blue) line hardly shows. While a sketch is in edit, SelectionColor is the look's
+SketchSelectionColor; it goes back when the edit ends (and at start-up, if FreeCAD stopped
+while a sketch was open)."""
 from .. import editobj
 
 _FW_SEEN = set()
@@ -50,7 +50,7 @@ def swap_out():
     if not p.GetBool(KEPT + "Set", False):
         return
     p.SetUnsigned("SelectionColor", p.GetUnsigned(KEPT, 0x0058C0FF))
-
+    # cleaninstall-1120: outside a sketch nothing of FreeWorks stays in FreeCAD's View settings
     p.RemUnsigned(KEPT)
     p.RemBool(KEPT + "Set")
 

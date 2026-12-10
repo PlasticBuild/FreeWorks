@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: File > Page Setup, Print Preview and Print, as SolidWorks has them for a drawing.
 
-
-
-
-
-
-
-
-
-
+Page Setup: Use system settings / Use this document's settings, Different settings for each sheet (Settings for:
+the sheet), Resolution and Scale (Scale to fit, Scale %, High quality), Paper (Size), Drawing Color (Automatic,
+Color / Gray scale, Black and white), Orientation (Portrait, Landscape).
+Print: Document Printer (Name, Properties...), Page Setup..., Margins..., Print range (All, Current sheet,
+Current screen image, Sheets: 1, 3-4, Selection: the picked items' area), Number of copies, Print to file, Collate, Print background, and
+Document Options > Header/Footer... (printed at the top and the bottom of each page) and Line Weights... (the print width of
+each line thickness, Thin to Thick(6)). Each sheet is drawn on its own page as
+Page Setup says; layers set not to print are left out.
+"""
 
 _FW_SEEN = set()
 
@@ -43,6 +43,11 @@ RANGES = ("All", "Current sheet", "Current screen image", "Sheets", "Selection")
 DEFAULT = {"fit": True, "scale": 100, "high": True, "paper": "Letter", "color": "Automatic",
            "landscape": True}
 ASK = {}           # checks answer the file dialog here: "file"
+# SolidWorks prints a drawing in Black and white as lines and text, as its black and white PDF: here the sheet went
+# to the printer (and Print Preview) as a 300 / 150 dpi black and white picture, so thin lines broke up and text
+# was blurred. On: the same vector black and white the PDF export draws (drawexport.mono_vector), the picture only
+# when that can't be made. Off (as shipped): the picture, as before.
+PRINT_MONO_VECTOR = False
 SAVE_PDF = "Save as PDF"     # the printer list's own entry, as the part's Print box (filecmds.SAVE_PDF): needs no printer
 
 
@@ -117,7 +122,7 @@ def margins():
 
 
 def parse_sheets(text, n):
-    ""
+    """Sheets: "1, 3-4" -> [0, 2, 3] (sheet numbers from 1, as SolidWorks counts them)."""
     out = []
     for part in str(text).replace(";", ",").split(","):
         part = part.strip()
@@ -380,6 +385,8 @@ def _draw(painter, printer, page, s, screen, scene):
         wmm, hmm = src.width() / D.REZ, src.height() / D.REZ
         target = QtCore.QRectF(0, 0, wmm * px_mm, hmm * px_mm)
         mode = QtCore.Qt.IgnoreAspectRatio
+    if s.get("color") == "Black and white" and PRINT_MONO_VECTOR and _mono_vector(painter, target, src, s, scene):
+        return True
     if s.get("color") == "Black and white":
         dpi = 300 if s.get("high", True) else 150
         wmm, hmm = src.width() / D.REZ, src.height() / D.REZ
@@ -397,6 +404,16 @@ def _draw(painter, printer, page, s, screen, scene):
             painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
         scene.render(painter, target, src, mode)
     return True
+
+
+def _mono_vector(painter, target, src, s, scene):
+    """Black and white as lines and text (drawexport.mono_vector, as the PDF export): True when it drew."""
+    try:
+        from . import drawexport
+        return bool(drawexport.mono_vector(scene, painter, target, src, s.get("high", True)))
+    except Exception as _fw_err:
+        _fw_log("drawprint.py:mono vector", _fw_err)
+        return False
 
 
 class _Turned:
@@ -422,7 +439,7 @@ def _fit(area, w, h):
 
 
 def mono(img):
-    ""
+    """Black and white: everything not (nearly) white prints black, as SolidWorks' Black and white."""
     out = img.convertToFormat(QtGui.QImage.Format_Grayscale8)
     w, h = out.width(), out.height()
     bpl = out.bytesPerLine()
@@ -441,7 +458,7 @@ WIDTH_PROPS = ("LineWidth", "HiddenWidth", "IsoWidth", "ExtraWidth")
 
 
 def line_weights():
-    ""
+    """File > Print > Line Weights (System Options): the print width (mm) of each SolidWorks line thickness."""
     try:
         from . import printextras
         return dict(printextras.line_weights())
@@ -451,8 +468,8 @@ def line_weights():
 
 
 class PrintWeights:
-    ""
-
+    """SolidWorks prints a drawing with the Line Weights: every view line whose width is one of the Line Thickness
+    page's thicknesses (Thin, Normal, Thick...) prints at that thickness' line weight. The widths go back after."""
 
     def __init__(self, pages, on=True):
         self.pages = [p for p in pages if p is not None]
@@ -520,8 +537,8 @@ def _drawing_option(text, default):
 
 
 def _out_of_sync_mark(painter, printer, page):
-    ""
-
+    """extapps84: System Options > Drawings > Print out-of-sync water mark: a sheet with a view whose model changed
+    since it was updated prints "Out of Sync" across the page, as SolidWorks does."""
     if not _drawing_option("Print out-of-sync water mark", True):
         return False
     try:
@@ -974,7 +991,7 @@ class PrintDialog(QtWidgets.QDialog):
 
 
 def preview(doc, parent=None):
-    try:
+    try:            # File handling's SolidWorks Print Preview window (fh235), the same as a part's
         from . import filecmds
         own = getattr(filecmds, "DrawingPreviewDialog", None)
     except Exception:
@@ -989,15 +1006,15 @@ def preview(doc, parent=None):
     dlg.setWindowTitle("Print Preview")
     dlg.paintRequested.connect(lambda printer: print_pages(printer, doc, "All"))
     preview_buttons(dlg, doc)
-
+    # SolidWorks' Print Preview fills the window, the page fitted; Qt's opens small
     dlg.setWindowState(dlg.windowState() | QtCore.Qt.WindowMaximized)
     dlg.exec_()
 
 
 def preview_buttons(dlg, doc):
-    ""
-
-
+    """Print Preview's Print and Page Setup buttons open the drawing's own Print and Page Setup boxes (File >
+    Print, File > Page Setup), as SolidWorks' preview does: Qt's own print box needs Qt's printer plugin, which
+    stock FreeCAD on Windows does not ship (no box opens). Returns the buttons rewired."""
     done = []
     for act in dlg.findChildren(QtGui.QAction):
         text = act.text().replace("&", "").strip().lower()

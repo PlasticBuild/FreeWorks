@@ -1,4 +1,4 @@
-
+# FreeWorks: SolidWorks' drawing dimension workflow on stock FreeCAD TechDraw.
 """Dimension Palette (beside the picked dimensions, fading as the pointer moves away; Arrange buttons for several),
 Align (Align Collinear/Radial, Align Parallel/Concentric, Space Evenly, Group / Break Alignment, Auto Arrange),
 Autodimension, Ordinate dimensions (with jogs when the texts crowd), Baseline dimensions, Chamfer Dimension and
@@ -30,7 +30,7 @@ from . import drawviews as DV
 from . import drawannot as DA
 
 V = App.Vector
-FROM_MODEL = 10.0
+FROM_MODEL = 10.0          # SolidWorks' offset distances: from the model, and between dimensions
 BETWEEN = 6.0
 ALIGN_SNAP = 1.0           # inference: a dragged text within 1mm of another's line snaps onto it
 CHAMFER_FORMATS = ("1 X 45°", "45° X 1", "1 X 1", "C1")
@@ -201,6 +201,83 @@ def space_evenly(dims):
     return done
 
 
+# SolidWorks' Auto Arrange keeps each dimension on the side of the view it is on (above / below, left / right),
+# smallest nearest the model, and dimensions that do not overlap along the view (a chain) share one row instead of
+# each taking a row of its own. Off: each view's across dimensions all go above (or all below) by the majority,
+# one row each, and the same for up dimensions.
+ARRANGE_SIDES_AND_ROWS = False
+ROW_GAP = 0.0           # mm clear between two dimensions sharing a row: 0, chained ones share an extension line
+
+
+def arrange_plan(items, lo_edge, hi_edge, from_model, between, gap=ROW_GAP):
+    """Where each dimension of one orientation in one view goes, across its rows (pure).
+    items: [(key, span_lo, span_hi, at)]: the dimension's extent along the view (extension lines and text) and
+    where its line is now across the view; lo_edge / hi_edge: the view's edges across. Each item stays on its side
+    (at below the view's middle: below / left, else above / right); per side the shortest come first and take the
+    nearest row they fit in. Returns ({key: new at}, {key: (side, row)})."""
+    mid = (lo_edge + hi_edge) / 2.0
+    out, where = {}, {}
+    for side in (1, -1):
+        mine = [it for it in items if (it[3] >= mid) == (side > 0)]
+        rows = []
+        for key, a, b, _at in sorted(mine, key=lambda it: (it[2] - it[1], it[1], str(it[0]))):
+            for n, taken in enumerate(rows):
+                if all(b + gap <= c + 1e-9 or d + gap <= a + 1e-9 for c, d in taken):
+                    taken.append((a, b))
+                    break
+            else:
+                rows.append([(a, b)])
+                n = len(rows) - 1
+            edge = hi_edge if side > 0 else lo_edge
+            out[key] = edge + side * (from_model + n * between)
+            where[key] = (side, n)
+    return out, where
+
+
+def _extent(d, o):
+    """(lo, hi) of dimension d along its view: its extension lines, widened by its text when the text is wider."""
+    pts = ref_points(d)
+    k = 0 if o == "h" else 1
+    vals = [p[k] for p in pts] or [float(d.X if o == "h" else d.Y)]
+    a, b = min(vals), max(vals)
+    try:
+        from . import drawdimlines as DL
+        hw = DL.text_box(d)[0]
+    except Exception:
+        hw = 0.0
+    c = (a + b) / 2.0
+    return min(a, c - hw), max(b, c + hw)
+
+
+def _arrange_sides_and_rows(dims, from_model, between):
+    from . import drawdimpm as DP
+    by_view = {}
+    for d in dims:
+        by_view.setdefault((view_of(d), orientation(d)), []).append(d)
+    for (v, o), ds in by_view.items():
+        if v is None or o not in ("h", "v"):
+            continue
+        x0, y0, x1, y1 = view_box(v)
+        lo, hi = (y0, y1) if o == "h" else (x0, x1)
+        items = [(i, ) + _extent(d, o) + (float(d.Y if o == "h" else d.X), ) for i, d in enumerate(ds)]
+        new, where = arrange_plan(items, lo, hi, from_model, between)
+        sides = {}
+        for i, d in enumerate(ds):
+            if o == "h":
+                put(d, y=new[i])
+            else:
+                put(d, x=new[i])
+            DP.center_text(d)
+            sides.setdefault(where[i][0], []).append(d)
+        for group in sides.values():
+            _group(group, "parallel")
+    try:
+        spread_texts([d for d in dims if view_of(d) is not None])
+    except Exception as _fw_err:
+        _fw_log("drawdimtools.py:arrange rows", _fw_err)
+    return True
+
+
 def auto_arrange(dims, between=None, from_model=None):
     """Auto Arrange: across dimensions stacked above the view, up dimensions to its right (or below/left when
     they already are there), FROM_MODEL off the model and BETWEEN apart; texts centred between the extension
@@ -209,6 +286,8 @@ def auto_arrange(dims, between=None, from_model=None):
     fm, bw = offsets()
     from_model = fm if from_model is None else from_model
     between = bw if between is None else between
+    if ARRANGE_SIDES_AND_ROWS:
+        return _arrange_sides_and_rows(dims, from_model, between)
     by_view = {}
     for d in dims:
         by_view.setdefault((view_of(d), orientation(d)), []).append(d)
@@ -236,10 +315,10 @@ def auto_arrange(dims, between=None, from_model=None):
 
 
 def spread_texts(dims, gap=1.0):
-    ""
-
-
-
+    """SolidWorks keeps dimension texts clear of each other: an across or up dimension's text that overlaps
+    another text of the view slides along its dimension line (across: left/right, up: up/down) to the nearest
+    clear place, outward first. Texts already clear stay, texts on the view stay where they are (a hole
+    spacing inside the view is fine), other dimension kinds are obstacles only. Returns how many moved."""
     from . import drawdimlines as DL, drawlabelspread as LS
     by_view = {}
     for d in dims:
@@ -343,9 +422,9 @@ class GroupWatch:
 
 # --------------------------------------------------------------------------- Dimension Palette
 class DimensionPalette(QtWidgets.QFrame):
-    ""
-
-
+    """SolidWorks' Dimension Palette: beside the picked dimensions; it fades as the pointer moves away and
+    comes back as the pointer nears it. One dimension: Tolerance/Precision, text with <DIM>, parentheses,
+    centre, inspection. Several: the Arrange buttons too."""
 
     def __init__(self):
         super().__init__(Gui.getMainWindow(), QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint)
@@ -607,7 +686,7 @@ class DimensionPalette(QtWidgets.QFrame):
         d = self.distance()
         a = 1.0 if d <= 15 else max(0.0, 1.0 - (d - 15) / 120.0)
         if a <= 0.0:
-            self.hide()
+            self.hide()           # out of reach: it goes, as SolidWorks' palette does
             self.timer.stop()
             return
         self.set_opacity(a)
@@ -655,8 +734,8 @@ class PaletteSelection:
         return bool(QtWidgets.QApplication.mouseButtons() & QtCore.Qt.LeftButton)
 
     def wait_release(self):
-        ""
-
+        """DW-5: SolidWorks brings the palette up when the click ends, not under a dimension being dragged:
+        while the button is down it waits; a drag (the pointer moved) shows no palette."""
         if PaletteSelection._wait is None:
             PaletteSelection._wait = {"from": QtGui.QCursor.pos()}
             t = QtCore.QTimer()
@@ -705,8 +784,8 @@ def _doc_row(doc, page, text, default):
 
 
 def offsets(doc=None):
-    ""
-
+    """(from the model, between dimensions) in mm: Document Properties > Dimensions > Offset distances
+    (SolidWorks' 10 and 6 by default)."""
     doc = doc or App.ActiveDocument
     out = []
     for text, default in (("Offset from model", FROM_MODEL), ("Offset between dimensions", BETWEEN)):
@@ -758,10 +837,10 @@ def ordinate_svg(values, direction, line_off, text_h=DA.TEXT_SIZE, jog=True):
 
 def make_ordinate(page, view, base, points, direction="h", line_off=None, precision=2, jog=None, as_chain=None,
                   refs=None):
-    ""
-
-
-
+    """Ordinate dimensions: base and points in view geometry; the zero at base, each point's distance from it
+    along direction. An annotation that follows the view (its X/Y are expressions of the view's). refs: the
+    view vertex index of base and each point (-1 none): the dimensions follow those vertices when the model
+    changes, as SolidWorks' do."""
     doc = page.Document
     if line_off is None:
         x0, y0, x1, y1 = view_box(view)
@@ -845,7 +924,7 @@ def _trail(text, doc):
 
 
 def _driven_hex():
-    ""
+    """SolidWorks draws dimensions added in the drawing in the Non Imported (Driven) colour, as paint_driven."""
     try:
         from . import drawdocprops
         c = drawdocprops.driven_color()
@@ -928,6 +1007,71 @@ def realign_ordinate(s):
     fm = offsets(s.Document)[0]
     s.SWOrdinateLine = (hi + fm) if cur >= (lo + hi) / 2 else (lo - fm)
     return redraw_ordinate(s)
+
+
+# SolidWorks: one value of an ordinate set can be picked and deleted on its own; the set keeps its zero and the
+# rest, and the jogs are worked out again. Here the set is one annotation, so Remove From Ordinate (its right-click
+# menu) picks the values to drop: a click on a value's text or on the point it measures. Off: no menu item.
+ORDINATE_REMOVE = False
+
+
+def ordinate_layout(s):
+    """[(value, [point indexes that show it], text position along, measured point along and across)] of the set,
+    in view-relative sheet mm (the zero first), and the text line's place across."""
+    view = s.Document.getObject(s.SWOrdinateView)
+    allp = ordinate_points(s)
+    if view is None or not allp:
+        return [], float(getattr(s, "SWOrdinateLine", 0.0) or 0.0)
+    k = DV.view_scale(view)
+    _n, jog, _c = ordinate_options(s)
+    ax = 0 if s.SWOrdinateDirection == "h" else 1
+    groups = {}
+    order = []
+    for i, p in enumerate(allp):
+        d = round(p[ax] - allp[0][ax], 6)
+        if d not in groups:
+            groups[d] = []
+            order.append(d)
+        groups[d].append(i)
+    line_off = float(s.SWOrdinateLine)
+    vals = [(allp[groups[d][0]][ax] * k, allp[groups[d][0]][1 - ax] * k, "") for d in order]
+    _body, placed = ordinate_svg(vals, s.SWOrdinateDirection, line_off, jog=jog)
+    return [(d, groups[d], placed[n], vals[n][0], vals[n][1]) for n, d in enumerate(order)], line_off
+
+
+def ordinate_value_at(layout, line_off, direction, q, tol=3.0):
+    """The value (from ordinate_layout) a click at q (view-relative sheet mm) picks: its text on the text line or
+    the point it measures, nearest within tol; None else."""
+    best = None
+    for n, (d, idx, t, a, c) in enumerate(layout):
+        if direction == "h":
+            cands = ((t, line_off), (a, c))
+        else:
+            cands = ((line_off, t), (c, a))
+        for x, y in cands:
+            dist = math.hypot(q[0] - x, q[1] - y)
+            if dist <= tol and (best is None or dist < best[0]):
+                best = (dist, n)
+    return None if best is None else best[1]
+
+
+def remove_from_ordinate(s, n):
+    """The n-th value of the set (ordinate_layout's order) taken out with every point that shows it. The zero and
+    a set's last value stay. Returns a message, '' when removed."""
+    layout, _line = ordinate_layout(s)
+    if not 0 <= n < len(layout):
+        return "Click a value of the ordinate dimensions."
+    if n == 0:
+        return "The zero stays: delete the ordinate dimension to remove it."
+    if len(layout) <= 2:
+        return "The last value stays: delete the ordinate dimension to remove it."
+    drop = set(layout[n][1])
+    pts, refs = ordinate_points(s), ordinate_refs(s)
+    s.SWOrdinatePoints = _pts_text([p for i, p in enumerate(pts) if i not in drop])
+    if "SWOrdinateRefs" in s.PropertiesList:
+        s.SWOrdinateRefs = ";".join(str(r) for i, r in enumerate(refs) if i not in drop)
+    redraw_ordinate(s)
+    return ""
 
 
 def toggle_jog(s):
@@ -1013,7 +1157,13 @@ def ordinate_menu_items(s):
         finally:
             doc.commitTransaction()
         doc.recompute()
-    return [rcmenus.action("AddToOrdinate", "Add To Ordinate", add),
+    def remove():
+        from . import drawattach
+        page = drawattach.page_of(s) or D.active_page()
+        RemoveFromOrdinatePanel.ORDINATE[0] = s
+        D._show(RemoveFromOrdinatePanel(page))
+    more = [rcmenus.action("RemoveFromOrdinate", "Remove From Ordinate", remove)] if ORDINATE_REMOVE else []
+    return [rcmenus.action("AddToOrdinate", "Add To Ordinate", add)] + more + [
             rcmenus.action("ReAlignOrdinate", "Re-Align Ordinate", lambda: act(realign_ordinate, "Re-Align Ordinate")),
             rcmenus.action("OrdinateJog", "Jog", lambda: act(toggle_jog, "Jog"), checked=jog)]
 
@@ -1065,9 +1215,9 @@ def vertex_at(page, p, tol_mm=2.0):
 
 
 def ordinate_pick(page, p, tol_mm=2.0):
-    ""
-
-
+    """(view, vertex index or -1, geometry point) an Ordinate Dimension click picks, as SolidWorks: a circle or arc
+    gives its centre, a vertex itself, a straight edge the point on it under the pointer (index: an end vertex, so
+    the dimension follows it). (view, None, None) on empty sheet in a view, (None, None, None) off the views."""
     v = DV.view_at(page, p, tol_mm + 1.0)
     if v is None or not v.isDerivedFrom("TechDraw::DrawViewPart"):
         return None, None, None
@@ -1138,9 +1288,9 @@ def _edge_run(view, p, tol_mm=2.0):
 
 
 def baseline(page, view, base, others, direction=None, from_model=None, between=None):
-    ""
-
-
+    """Baseline dimensions: from vertex base to each of others, stacked FROM_MODEL off the model and BETWEEN
+    apart (SolidWorks' Baseline Dimension; Document Properties > Dimensions > Offset distances).
+    base/others: (index, geometry point)."""
     fm, bw = offsets(page.Document)
     from_model = fm if from_model is None else from_model
     between = bw if between is None else between
@@ -1193,8 +1343,8 @@ def chain(page, view, pts, direction, from_model=None):
 
 
 def _seam_points(view):
-    ""
-
+    """The seam vertices of the view's full circles: the point where TechDraw starts a circle, which is no feature
+    (SolidWorks dimensions a hole from its centre)."""
     out = []
     for _i, e in DA.edges(view):
         try:
@@ -1206,10 +1356,10 @@ def _seam_points(view):
 
 
 def unique_points(view, axis, picked=None, side=0):
-    ""
-
-
-
+    """One vertex per distinct coordinate along axis (0 x, 1 y), lowest first: [(index, point)]. A circle's
+    seam vertex is left out (its centre counts). side +1 / -1: of the vertices sharing a coordinate, the one
+    nearest the dimensions' side of the view (highest / lowest across), so no extension line runs through the
+    part (the shortest extension lines, as SolidWorks' Autodimension draws them); 0: the first found."""
     seen = {}
     seams = _seam_points(view)
     other = 1 - axis
@@ -1226,9 +1376,9 @@ def unique_points(view, axis, picked=None, side=0):
 
 def autodimension(page, view, h_scheme="Baseline", v_scheme="Baseline", h_place="Above view", v_place="Right of view",
                   picked=None, h_on=True, v_on=True, h_origin=None, v_origin=None):
-    ""
-
-
+    """Autodimension: the view's points dimensioned across and up from its lower left (Baseline, Chain or
+    Ordinate), placed above/below and right/left of the view. h_origin / v_origin (view geometry x / y, from
+    SolidWorks' Origin edge) start the baseline or ordinate there instead."""
     made = []
     for on, axis, scheme, place, origin in ((h_on, 0, h_scheme, h_place, h_origin), (v_on, 1, v_scheme, v_place, v_origin)):
         if not on:
@@ -1267,8 +1417,8 @@ CHAMFER_TOLERANCES = ("None", "Basic", "Bilateral", "Symmetric", "Limit", "MIN",
 
 
 def tol_text(value, text, kind, plus=0.0, minus=0.0, places=2, unit=""):
-    ""
-
+    """A chamfer length or angle with its tolerance (SolidWorks 2025's chamfer tolerance types): Symmetric
+    "1.00±0.10", Bilateral "1.00 +0.10/-0.05", Limit "1.10/0.90", Basic "[1.00]", MIN / MAX after the value."""
     f = "%%.%df" % max(0, places)
 
     def signed(v):
@@ -1287,8 +1437,8 @@ def tol_text(value, text, kind, plus=0.0, minus=0.0, places=2, unit=""):
 
 
 def chamfer_text(chamfer, lead, fmt="1 X 45°", precision=2, length_tol=None, angle_tol=None):
-    ""
-
+    """SolidWorks' chamfer dimension text for chamfer edge (a, b) next to lead-in edge (c, d). length_tol and
+    angle_tol: (type, plus, minus) of CHAMFER_TOLERANCES, written after each value."""
     (a, b), (c, d) = chamfer, lead
     u = (b[0] - a[0], b[1] - a[1])
     w = (d[0] - c[0], d[1] - c[1])
@@ -1360,8 +1510,8 @@ def _edges_of(text):
 
 def make_chamfer_dimension(page, view, chamfer, lead, text_at, fmt="1 X 45°", precision=2, length_tol=None,
                            angle_tol=None):
-    ""
-
+    """A chamfer dimension: the text on a leader to the middle of the chamfer edge; it follows the view, and
+    the model (SolidWorks: change the chamfer and its dimension reads the new size, refresh_chamfers)."""
     x0, y0 = D.view_position(view)
     text = chamfer_text(chamfer, lead, fmt, precision, length_tol, angle_tol)
     body, reach = _chamfer_body(page, view, chamfer, lead, text_at, text)
@@ -1426,7 +1576,7 @@ def follow_chamfer(view, chamfer, lead):
 
 
 def refresh_chamfers(doc):
-    ""
+    """Chamfer dimensions read their chamfer as the model has it now (SolidWorks keeps them associative)."""
     for s in list(doc.Objects):
         if getattr(s, "SWAnnotation", "") != "ChamferDimension" or not hasattr(s, "SWChamferEdges"):
             continue
@@ -1462,7 +1612,7 @@ def refresh_chamfers(doc):
 
 
 # --------------------------------------------------------------------------- Display As Linear (circles)
-
+# SolidWorks: a diameter (or radius) dimension can be shown as a linear dimension across the circle, the diameter
 # mark kept; it stays that circle's dimension (it follows the model) and can go back to Diameter or Radius.
 # TechDraw has no linear dimension on a circle, so it measures between two points of ours on the circle's sides.
 LINEAR_KINDS = ("Distance", "DistanceX", "DistanceY")
@@ -1660,9 +1810,9 @@ OFFSET_SNAP = 2.0          # a dragged dimension within 2 mm of an offset distan
 
 
 def offset_snap(page, dim, p, o):
-    ""
-
-
+    """SolidWorks' dimension snap: a linear dimension dragged off the view snaps to Document Properties >
+    Dimensions > Offset distances: Offset from model off the view's outline, then Offset between dimensions
+    past each parallel dimension already on that side. ((x, y), band line) or None."""
     return _offset_band(page, view_of(dim), p, o, dim)
 
 
@@ -1694,8 +1844,8 @@ def _offset_band(page, view, p, o, dim=None):
 
 
 class InferenceDrag(QtCore.QObject):
-    ""
-
+    """While a dimension's text is dragged on a sheet, dashed inference lines show where it lines up with the
+    other dimensions; let go near one and it snaps into line (SolidWorks)."""
 
     def __init__(self):
         super().__init__()
@@ -1827,7 +1977,7 @@ class OrdinatePanel(_PickPanel):
         lay.addWidget(self.dir)
         self.lay.addWidget(box)
 
-
+    # SolidWorks: click the zero (an edge, a vertex or a hole), click where the dimensions go (above/below the view:
     # horizontal, left/right: vertical), then each edge or hole: every click adds its dimension at once (drawings-land282)
     def sheet_click(self, p):
         v, i, q = ordinate_pick(self.page, p)
@@ -1887,7 +2037,7 @@ class OrdinatePanel(_PickPanel):
             self.make()
 
     def reject(self):
-        ""
+        """Esc/Cancel keeps the dimensions already placed, as SolidWorks (each one was placed by its click)."""
         if getattr(self, "set", None) is not None:
             return self.accept()
         return super().reject()
@@ -1917,10 +2067,33 @@ class AddToOrdinatePanel(_PickPanel):
             add_to_ordinate(self.ordinate, self.others)
 
 
+class RemoveFromOrdinatePanel(_PickPanel):
+    TITLE = "Remove From Ordinate"
+    PIXMAP = "TechDraw_ExtensionCreateHorizCoordDimension"
+    HINT = "Click the values to remove (their text, or the point they measure); OK keeps the change."
+    ORDINATE = [None]
+
+    def parameters(self):
+        self.ordinate = self.ORDINATE[0]
+        self.view = self.doc.getObject(self.ordinate.SWOrdinateView) if self.ordinate is not None else None
+
+    def sheet_click(self, p):
+        if self.ordinate is None or self.view is None:
+            return True
+        x0, y0 = D.view_position(self.view)
+        layout, line_off = ordinate_layout(self.ordinate)
+        n = ordinate_value_at(layout, line_off, self.ordinate.SWOrdinateDirection, (p[0] - x0, p[1] - y0))
+        msg = remove_from_ordinate(self.ordinate, n) if n is not None else "Click a value of the ordinate dimensions."
+        self.say(msg or "Removed. Click another value, or OK.")
+        if not msg:
+            self.doc.recompute()
+        return True
+
+
 def make_angular_running(page, view, centre, ref, points, precision=2, arcs=None, as_chain=None):
-    ""
-
-
+    """Angular running dimensions (SolidWorks' Angular Running Dimension): the angles of points about centre,
+    measured from the ray to ref (0°), on one circle. Extension line arcs / Display as chain dimension per Document
+    Properties > Dimensions > Angular Running. A sheet annotation that follows the view."""
     doc = page.Document
     if arcs is None:
         arcs = bool(_doc_row(doc, "Angular Running", "Extension line arcs", True))
@@ -1980,8 +2153,8 @@ def _angular_body(view, centre, ref, points, precision, arcs, as_chain):
 
 
 def refresh_angular_running(doc):
-    ""
-
+    """Angular running dimensions measure their vertices as the model has them now (SolidWorks): each point is
+    the view's vertex nearest where it was; one gone leaves the dimension as it is."""
     for s in list(doc.Objects):
         if getattr(s, "SWAnnotation", "") != "AngularRunning" or not hasattr(s, "SWAngularPoints"):
             continue
@@ -2067,7 +2240,7 @@ class BaselinePanel(_PickPanel):
     PIXMAP = "TechDraw_ExtensionCreateHorizCoordDimension"
     HINT = "Click the base (an edge end, a vertex or a hole), then each one to dimension from it."
 
-
+    # SolidWorks: every click after the base adds its dimension at once (drawings-land282); a hole gives its centre
     def sheet_click(self, p):
         v, i, q = ordinate_pick(self.page, p)
         if v is None or i is None or i < 0:
@@ -2076,7 +2249,7 @@ class BaselinePanel(_PickPanel):
         q = _vertex_point(v, i, q)          # usage run 11-27: the dimension measures the vertex, not the pointer
         if self.view is None:
             self.view, self.base = v, (i, q)
-
+            # SolidWorks: a straight base edge is the datum, so the dimensions run across it
             run = _edge_run(v, p)
             if run and getattr(self, "_dir", None) is None:
                 self._dir = "h" if run == "v" else "v"
@@ -2105,7 +2278,7 @@ class BaselinePanel(_PickPanel):
         self._slot = n + len(made)
         return made
 
-    GROUP = "parallel"
+    GROUP = "parallel"      # SolidWorks keeps a baseline set aligned: dragging one moves the others (GroupWatch)
 
     def redo(self):
         new = list(self.newest())
@@ -2127,14 +2300,14 @@ class BaselinePanel(_PickPanel):
             self.made = list(self.build_dims())
 
     def reject(self):
-        ""
+        """Esc/Cancel keeps the dimensions already placed, as SolidWorks."""
         if self.made:
             return self.accept()
         return super().reject()
 
 
 class ChainPanel(BaselinePanel):
-    ""
+    """SolidWorks' Chain Dimension: each dimension runs from the vertex before it."""
     TITLE = "Chain Dimension"
     HINT = "Click the first one (an edge end, a vertex or a hole), then the next ones in turn."
     GROUP = None            # each chain dimension stands alone, as before
@@ -2372,7 +2545,7 @@ class AutodimensionPanel(D._Panel):
             place.setObjectName("SWAutoDim_%s_place" % key)
             place.addItems(places)
             lay.addWidget(place)
-
+            # SolidWorks: Origin: the edge (or vertex) the baseline / ordinate starts from
             row = QtWidgets.QHBoxLayout()
             org = QtWidgets.QLineEdit("", box)
             org.setObjectName("SWAutoDim_%s_origin" % key)
@@ -2461,14 +2634,14 @@ class AutodimensionPanel(D._Panel):
 # --------------------------------------------------------------------------- Smart Dimension (land54)
 PICK_POINT = 1.5            # mm on the sheet: a click this near a vertex picks the vertex
 PICK_EDGE = 2.0             # mm on the sheet: ... this near an edge picks the edge
-PICK_COLOUR = QtGui.QColor(255, 140, 0)
+PICK_COLOUR = QtGui.QColor(255, 140, 0)          # SolidWorks' orange pick highlight
 HOVER_COLOUR = QtGui.QColor(0, 120, 215)
 
 
 def entity_at(page, p):
-    ""
-
-
+    """What Smart Dimension picks under sheet point p: (view, entity) where entity is
+    ("vertex", index, (x, y)), ("circle", edge index, (cx, cy), r, full) or ("line", edge index, (ax, ay), (bx, by))
+    in the view's geometry; vertices win over edges near a corner (SolidWorks). (None, None) if nothing."""
     v = DV.view_at(page, p, PICK_EDGE + 1.0)
     if v is None or not v.isDerivedFrom("TechDraw::DrawViewPart"):
         return None, None
@@ -2490,7 +2663,7 @@ def entity_at(page, p):
     dc = abs(math.hypot(g[0] - hit_c[1].x, g[1] - hit_c[1].y) - hit_c[2]) if hit_c else None
     dl = DA._dist_seg(g, hit_l[1], hit_l[2]) if hit_l else None
     # a line through the circle's centre (its centre mark or centerline) crosses the circle where it is clicked:
-
+    # the circle is what SolidWorks picks there
     mark = bool(hit_c and hit_l) and DA._dist_seg((hit_c[1].x, hit_c[1].y), hit_l[1], hit_l[2]) < 1e-6
     if hit_c and (dl is None or dc <= dl or mark and dc <= tol):
         i, c, r = hit_c
@@ -2543,8 +2716,8 @@ def _corner(a, b):
 
 
 def angle_rays(a, b, m):
-    ""
-
+    """SolidWorks' angle between lines a and b for the text at geometry point m: the corner and the two rays
+    from it (unit vectors along a and b, each one way or the other) whose sector holds m."""
     c = _corner(a, b)
     if c is None:
         return None
@@ -2600,8 +2773,8 @@ def _orient(ent, tol=1e-3):
 
 
 def _span_kind(a, b, m):
-    ""
-
+    """SolidWorks' choice for a distance between geometry points a and b with the text at m: above or below the
+    pair -> horizontal, left or right of it -> vertical, elsewhere -> aligned."""
     x0, x1 = sorted((a[0], b[0]))
     y0, y1 = sorted((a[1], b[1]))
     in_x, in_y = x0 <= m[0] <= x1, y0 <= m[1] <= y1
@@ -2669,7 +2842,7 @@ def smart_kind_free(picks, m):
 
 
 def is_arc_length(picks):
-    ""
+    """SolidWorks' arc length: an arc, then its two end points."""
     return len(picks) == 3 and picks[0][0] == "circle" and not picks[0][4] and \
         all(e[0] == "vertex" for e in picks[1:])
 
@@ -2854,9 +3027,9 @@ def place_orientation(picks, kind):
 
 
 def place_snap(page, view, picks, p):
-    ""
-
-
+    """Where a new dimension's text goes for the pointer at sheet point p, as SolidWorks places one: in line with
+    the other dimensions' texts, else on the Offset distances band off the view (Document Properties >
+    Dimensions). ((x, y), [inference lines])."""
     try:
         kind = smart_kind(picks, DV.to_geometry(view, p))[0]
         o = place_orientation(picks, kind)
@@ -2919,7 +3092,7 @@ def make_smart(page, view, picks, at):
     return dim
 
 
-
+# the undo step each dimension tool leaves, named as the tool (SolidWorks names the step after the command)
 TOOL_NAMES = {"DistanceX": "Horizontal Dimension", "DistanceY": "Vertical Dimension", "Angle": "Angular Dimension",
               "Circle": "Radius/Diameter Dimension"}
 
@@ -2974,10 +3147,10 @@ def _first_filter(name, types, handler):
 
 
 class SmartDimension(QtCore.QObject):
-    ""
-
-
-
+    """SolidWorks' Smart Dimension on a sheet: the pointer highlights the edge, circle or point under it; click one
+    or two of them and the dimension's preview (its value) follows the pointer; click a clear place and it is
+    placed there and its Dimension PropertyManager opens. The tool stays on for the next dimension: Esc, a
+    right-click or Smart Dimension again ends it."""
 
     def __init__(self, page, gv):
         super().__init__(gv.viewport())
@@ -3270,9 +3443,9 @@ def _pick_settings(dim, panel, page):
 
 
 class SmartPickPanel:
-    ""
-
-
+    """SolidWorks' Dimension PM before the first pick (sw-read-2 B2): DimXpert | Autodimension tabs, Dimension Assist
+    Tools (Smart dimensioning, Rapid dimensioning), Style, Layer. It holds the Drawing View PM's place (D.VIEW_PM),
+    so the placed dimension's own Dimension PM takes over from it; Cancel or OK ends the tool."""
 
     def __init__(self, page):
         self.page = page
@@ -3591,7 +3764,7 @@ def follow_arc(view, cx, cy, r):
 
 
 def refresh_arc_lengths(doc):
-    ""
+    """Arc length dimensions read their arc as the model has it now (SolidWorks dimensions are associative)."""
     for s in list(doc.Objects):
         if getattr(s, "SWAnnotation", "") != "ArcLength" or not hasattr(s, "SWArcLengthGeom"):
             continue

@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The geometry behind SolidWorks' Trim Entities options that FreeCAD's Trim lacks.
 
+FreeCAD's Trim removes the piece of an entity between the two intersections around the
+click. SolidWorks' Trim PropertyManager has more:
 
+- Keep trimmed entities as construction geometry: the piece stays, as construction.
+- Corner: two entities are extended or trimmed until they meet at their (virtual) corner.
+- Trim away inside: with two bounding entities picked, the part of an entity between them goes.
+- Trim away outside: the part between them stays and the rest goes.
 
-
-
-
-
-
-
-
-
-
-
+Each works on the sketch's own geometry with FreeCAD's split (the constraints at the ends
+move with the pieces), so a piece is first made an entity of its own and then deleted or
+turned into construction. Each call is one Undo step.
+"""
 import math
 
 import FreeCAD as App
@@ -181,6 +181,108 @@ def shift(ids, deleted):
     return out
 
 
+# ---------------------------------------------------------------- SOLIDWORKS relations a trim leaves
+GENERAL = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"
+
+
+def _switch(name):
+    try:
+        return App.ParamGet(GENERAL).GetBool(name, False)
+    except Exception:
+        return False
+
+
+def keep_collinear_on():
+    """A line trimmed in its middle: the pieces left stay Collinear, as SOLIDWORKS keeps them (the arcs of
+    a trimmed circle stay Coradial, fwsketch/trim.coradial). Off by default: Sketcher/General
+    FwTrimKeepCollinear."""
+    return _switch("FwTrimKeepCollinear")
+
+
+def corner_arcs_on():
+    """Corner takes arcs too (a line and an arc, two arcs), as SOLIDWORKS' Corner takes sketch entities,
+    not only lines. Off by default: Sketcher/General FwTrimCornerArcs."""
+    return _switch("FwTrimCornerArcs")
+
+
+def _on_line(a, b):
+    """Line segment b lies on line segment a's line."""
+    d = a.EndPoint - a.StartPoint
+    if d.Length < TOL:
+        return False
+    n = App.Vector(-d.y, d.x, 0) * (1.0 / d.Length)
+    return all(abs((q - a.StartPoint).dot(n)) < TOL for q in (b.StartPoint, b.EndPoint))
+
+
+def _solid_lines_on(sketch, line):
+    return [i for i, g in enumerate(sketch.Geometry)
+            if _type(g) == "LineSegment" and not sketch.getConstruction(i) and _on_line(line, g)]
+
+
+ORIENT = ("Horizontal", "Vertical")
+
+
+def _bad(sketch):
+    sketch.solve()
+    return set(sketch.RedundantConstraints) | set(sketch.ConflictingConstraints) \
+        | set(getattr(sketch, "PartiallyRedundantConstraints", []) or [])
+
+
+def _key(g):
+    return tuple(round(v, 6) for v in (g.StartPoint.x, g.StartPoint.y, g.EndPoint.x, g.EndPoint.y))
+
+
+def others_on_line(sketch, gid):
+    """Ends of the other solid lines already on gid's line (they are not pieces of a trim of gid)."""
+    g = sketch.Geometry[gid]
+    if _type(g) != "LineSegment":
+        return set()
+    return {_key(sketch.Geometry[i]) for i in _solid_lines_on(sketch, g) if i != gid}
+
+
+def keep_collinear(sketch, line, others):
+    """Ties the pieces a trim left of line (a copy of the line segment before the trim) Collinear. others:
+    others_on_line() before the trim (other entities of the same line stay out). FreeCAD copies a
+    Horizontal / Vertical / Angle of the trimmed line onto the new piece; the one on the new piece is
+    taken out for the Collinear (the line keeps its own), so the sketch is not over-defined.
+    Returns the Collinear relations added (FreeCAD: Tangent edge to edge)."""
+    if _type(line) != "LineSegment" or not keep_collinear_on():
+        return []
+    d = line.EndPoint - line.StartPoint
+    span = d.Length
+
+    def inside(g):
+        return all(-TOL <= (q - line.StartPoint).dot(d) / span <= span + TOL
+                   for q in (g.StartPoint, g.EndPoint))
+    pieces = [i for i in _solid_lines_on(sketch, line)
+              if _key(sketch.Geometry[i]) not in others and inside(sketch.Geometry[i])]
+    if len(pieces) < 2:
+        return []
+    pieces.sort(key=lambda i: (sketch.Geometry[i].StartPoint - line.StartPoint).dot(d))
+    added = []
+    for a, b in zip(pieces, pieces[1:]):
+        if any(c.Type == "Tangent" and {c.First, c.Second} == {a, b} and c.FirstPos == 0 and c.SecondPos == 0
+               for c in sketch.Constraints):
+            continue
+        # the orientation FreeCAD copied onto the later piece (the earlier one keeps its own)
+        kinds_a = {(c.Type, round(c.Value, 9) if c.Type == "Angle" else None) for c in sketch.Constraints
+                   if c.First == a and c.Second in (-2000, None) and c.Type in ORIENT + ("Angle",)}
+        copies = [k for k, c in enumerate(sketch.Constraints)
+                  if c.First == b and c.Second in (-2000, None) and c.Type in ORIENT + ("Angle",)
+                  and (c.Type, round(c.Value, 9) if c.Type == "Angle" else None) in kinds_a]
+        kept = [sketch.Constraints[k] for k in copies]
+        for k in sorted(copies, reverse=True):
+            sketch.delConstraint(k)
+        k = sketch.addConstraint(Sketcher.Constraint("Tangent", a, b))
+        if k + 1 in _bad(sketch):
+            sketch.delConstraint(k)             # already held collinear another way: nothing to add
+            for c in kept:
+                sketch.addConstraint(c)
+            continue
+        added.append(k)
+    return added
+
+
 # ---------------------------------------------------------------- the trims
 def trim(sketch, gid, picked, construction=False, skip_construction=False):
     """Trims the piece of gid around the point picked (sketch coordinates) back to the closest
@@ -189,7 +291,10 @@ def trim(sketch, gid, picked, construction=False, skip_construction=False):
     def change():
         g = sketch.Geometry[gid]
         if not construction:
+            before = g.copy()
+            on_line = others_on_line(sketch, gid)
             sketch.trim(gid, App.Vector(picked.x, picked.y, 0))
+            keep_collinear(sketch, before, on_line)
             return None
         span = piece(g, cuts(sketch, gid, cutters(sketch, gid, skip_construction)), param(g, picked))
         if span is None:
@@ -218,9 +323,9 @@ def _bounded(sketch, gid, bounds_ids, picked):
 
 
 def _tie(sketch, gid, at, bound):
-    ""
-
-
+    """Ties the end of gid that sits at the point at to the bounding entity: Coincident with the
+    bounding entity's own end when the cut is there, else on it (SolidWorks puts a relation on
+    each end a Trim away inside/outside makes, as Trim to closest does)."""
     g = sketch.Geometry[gid]
     if not hasattr(g, "StartPoint") or closed(g):
         return
@@ -252,11 +357,16 @@ def trim_inside(sketch, gid, bounds_ids, picked, construction=False):
 
     def change():
         at_lo, at_hi = point(g, lo), point(g, hi)
+        before = g.copy()
+        on_line = others_on_line(sketch, gid)
         p, rest = isolate(sketch, gid, lo, hi)
         for r in rest:                              # the pieces that stay end on the bounding entities
             for at, b in ((at_lo, b_lo), (at_hi, b_hi)):
                 _tie(sketch, r, at, b)
-        return _drop(sketch, [p], construction)
+        gone = _drop(sketch, [p], construction)
+        if not construction:
+            keep_collinear(sketch, before, on_line)
+        return gone
     return _undo(sketch, "Trim", change)
 
 
@@ -289,6 +399,9 @@ def corner(sketch, first, first_pick, second, second_pick):
     where it was picked. The corner gets a Coincident relation."""
     geos = sketch.Geometry
     g1, g2 = geos[first], geos[second]
+    if first != second and corner_arcs_on() and {_type(g1), _type(g2)} <= {"LineSegment", "ArcOfCircle"} \
+            and "ArcOfCircle" in (_type(g1), _type(g2)):
+        return corner_arcs(sketch, first, first_pick, second, second_pick)
     if first == second or _type(g1) != "LineSegment" or _type(g2) != "LineSegment":
         raise ValueError("Corner works on two lines")
     hits = _line(g1).intersect(_line(g2))
@@ -314,5 +427,85 @@ def corner(sketch, first, first_pick, second, second_pick):
                       == {(first, ends[0]), (second, ends[1])} for c in sketch.Constraints)
         if not already:
             sketch.addConstraint(Sketcher.Constraint("Coincident", first, ends[0], second, ends[1]))
+        return []
+    return _undo(sketch, "Trim", change)
+
+
+# ---------------------------------------------------------------- Corner with arcs (FwTrimCornerArcs)
+def _full(g):
+    """The whole curve an entity lies on: an infinite line or the full circle."""
+    if _type(g) == "LineSegment":
+        return _line(g)
+    return Part.Circle(App.Vector(g.Center.x, g.Center.y, 0), App.Vector(0, 0, 1), g.Radius)
+
+
+def _ccw(a, b):
+    """Counter-clockwise sweep from angle a to angle b, in [0, 2 pi)."""
+    return (b - a) % (2 * math.pi)
+
+
+def _arc_end(g, pick, at):
+    """(end 1/2, new start angle, new end angle) for an arc whose end goes to the angle of point at so that
+    the arc still holds the picked side; None when neither end can."""
+    a0, a1 = g.FirstParameter, g.LastParameter
+    up = math.atan2(pick.y - g.Center.y, pick.x - g.Center.x)
+    uc = math.atan2(at.y - g.Center.y, at.x - g.Center.x)
+    options = []
+    if _ccw(a0, up) <= _ccw(a0, uc) + TOL and _ccw(a0, uc) > TOL:     # end 2 goes to the corner
+        options.append((abs(_ccw(a1, uc) if _ccw(a1, uc) < math.pi else _ccw(a1, uc) - 2 * math.pi), 2,
+                        a0, a0 + _ccw(a0, uc)))
+    if _ccw(uc, up) <= _ccw(uc, a1) + TOL and _ccw(uc, a1) > TOL:     # end 1 goes to the corner
+        options.append((abs(_ccw(uc, a0) if _ccw(uc, a0) < math.pi else _ccw(uc, a0) - 2 * math.pi), 1,
+                        a1 - _ccw(uc, a1), a1))
+    if not options:
+        return None
+    options.sort(key=lambda o: o[0])
+    return options[0][1:]
+
+
+def corner_arcs(sketch, first, first_pick, second, second_pick):
+    """Corner for a line and an arc or two arcs: each is extended or trimmed to the point where their
+    curves meet nearest the picks, keeping the side where it was picked; the two ends get a Coincident."""
+    geos = sketch.Geometry
+    g1, g2 = geos[first], geos[second]
+    picks = [App.Vector(first_pick.x, first_pick.y, 0), App.Vector(second_pick.x, second_pick.y, 0)]
+    try:
+        hits = _full(g1).intersect(_full(g2))
+    except Exception:
+        hits = []
+    hits = [App.Vector(h.X, h.Y, 0) for h in hits]
+    if not hits:
+        raise ValueError("The entities do not meet")
+    at = min(hits, key=lambda h: (h - picks[0]).Length + (h - picks[1]).Length)
+    plans = []
+    for gid, g, pick in ((first, g1, picks[0]), (second, g2, picks[1])):
+        if _type(g) == "LineSegment":
+            d = g.EndPoint - g.StartPoint
+            end = 2 if (pick - g.StartPoint).dot(d) < (at - g.StartPoint).dot(d) else 1
+            plans.append((gid, end, None))
+        else:
+            arc = _arc_end(g, pick, at)
+            if arc is None:
+                raise ValueError("The arc cannot reach the corner on the picked side")
+            plans.append((gid, arc[0], arc[1:]))
+
+    def change():
+        for gid, end, angles in plans:
+            g = sketch.Geometry[gid]
+            if angles is None:
+                if (g.StartPoint if end == 1 else g.EndPoint).distanceToPoint(at) > TOL:
+                    sketch.moveGeometry(gid, end, at)
+                continue
+            if (g.StartPoint if end == 1 else g.EndPoint).distanceToPoint(at) <= TOL:
+                continue
+            arc = Part.ArcOfCircle(Part.Circle(g.Center, App.Vector(0, 0, 1), g.Radius), angles[0], angles[1])
+            geos = sketch.Geometry
+            geos[gid] = arc
+            sketch.Geometry = geos              # the same entity: its relations stay
+        (a, ea, _x), (b, eb, _y) = plans
+        already = any(c.Type == "Coincident" and {(c.First, c.FirstPos), (c.Second, c.SecondPos)}
+                      == {(a, ea), (b, eb)} for c in sketch.Constraints)
+        if not already:
+            sketch.addConstraint(Sketcher.Constraint("Coincident", a, ea, b, eb))
         return []
     return _undo(sketch, "Trim", change)

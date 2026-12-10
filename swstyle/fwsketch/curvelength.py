@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Equal Curve Length (a line as long as an arc, relations package 34; or an arc as
+long as another arc, stock-05) on stock FreeCAD. Below, "line" is the follower: a line, or the
+second of two arcs, whose hidden dimension is then an arc length.
 
+Stock's solver refuses Equal between a line and an arc, so this is a one-way stand-in: the line
+gets a length dimension in virtual space (not drawn, named "EqualCurveLength<n>"), and after each
+recompute of the sketch its value is set to the arc's length. Dragging or dimensioning the arc
+carries the line along at the next recompute; the line on its own cannot change length.
 
-
-
-
-
-
-
-
-
-
-
-
-
+The arc is marked by a driven (reference) arc-length dimension, also in virtual space, named
+"EqualCurveLength<n>Arc". Both are ordinary constraints, so FreeCAD renumbers them with the
+geometry and saves them with the file; deleting the line or the arc deletes its constraint, and
+the pair's other half goes at the next recompute. relationspm.py lists the pair as one "Equal
+Curve Length" (is_link, pair_of) and deletes both halves (members).
+"""
 
 _FW_SEEN = set()
 
@@ -48,7 +48,7 @@ def _new_name(sketch):
 
 def _hide(sketch, index):
     try:
-        sketch.setVirtualSpace(index, True)
+        sketch.setVirtualSpace(index, True)      # SolidWorks shows a relation, not dimensions
     except Exception as _fw_err:
         _fw_log("fwsketch/curvelength.py:52", _fw_err)
 

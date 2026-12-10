@@ -1,19 +1,19 @@
-""
+"""Undo and Redo after a sketch is closed, the SolidWorks way (fix229).
 
+Stock FreeCAD 1.1 rebuilds the part in an Undo step of its own when a sketch closes ("Sketch
+recompute"). The first Undo after closing took only that rebuild: the part went back while the
+sketch kept the change, and a second Undo was needed for the change itself (Reviewer, 11-20).
+An Undo of a sketch step outside the sketch also left the part unbuilt. In SolidWorks one Undo
+takes the change back and the part follows.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Here:
+- The rebuild step travels with the step under it. An Undo that took "Sketch recompute" goes on
+  to undo the step below as well. A Redo that leaves "Sketch recompute" next on the Redo list
+  redoes that too. FreeCAD's own steps are not changed, so the Undo and Redo lists stay valid.
+- An Undo or Redo outside sketch edit that changed a sketch rebuilds what depends on it. This
+  rebuild has no Undo step, so the Redo list is kept.
+This uses an App document observer only (slotUndoDocument, slotRedoDocument and
+slotRecomputedDocument)."""
 
 import FreeCAD as App
 from PySide import QtCore

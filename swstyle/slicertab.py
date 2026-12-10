@@ -1,13 +1,13 @@
-""
+"""The full Orca Slicer / Bambu Studio (or an added slicer) as a document tab, with the FreeWorks frame:
+a CommandManager-style strip above the real program (Send Part, Reload Part, Slicer Updates, Slicer Apps)
+and a status line below.
 
-
-
-
-
-
-
-
-
+Send Part writes the part as a mesh file under the user's data folder and hands it to the slicer, which
+puts it on its plate. The file stays where it is. When the part changes in FreeWorks, the same file is
+rewritten (never a new name) and the slicer is asked to Reload from Disk (F5), which keeps the object's
+orientation, placement and print settings; what changes is the shape. The user is asked first: a cut or
+other change made to the part inside the slicer is lost by a reload, and FreeWorks cannot see edits made
+inside the slicer, so the question is asked every time the FreeWorks part has changed."""
 
 _FW_SEEN = set()
 
@@ -229,8 +229,8 @@ class SlicerTab(QtWidgets.QWidget):
         self.status.setText("Sent %s (%d triangles) to %s." % (path.name, facets, self.title))
 
     def send_print3d(self):
-        ""
-
+        """Several parts, or the 3D Slicer panel's plates: one 3MF with names, colours and plates (as SolidWorks'
+        Print3D sends). False when this is one plain body (sent as a mesh, which Reload from Disk can update)."""
         from . import slicer3mf
         data = slicer3mf.gather(self.key)
         if not data["items"] or (len(data["items"]) == 1 and not data["panel"]):
@@ -267,7 +267,7 @@ class SlicerTab(QtWidgets.QWidget):
         return [o for o in (doc.getObject(n) for n in info["names"]) if o is not None]
 
     def watch(self):
-        ""
+        """The FreeWorks part changed since it was sent: ask before touching the slicer."""
         for path, info in list(self.sent.items()):
             if path in self._asked or not self.host.running():
                 continue

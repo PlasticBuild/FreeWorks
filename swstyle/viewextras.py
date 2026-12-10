@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' View menu entries that FreeCAD has no command for.
 
-
-
-
-
-
-
-
-
+- Screen Capture > Record Video..., Stop Video Record: the graphics area recorded frame by frame
+  (made into a video by ffmpeg when it is installed, otherwise kept as numbered pictures);
+- Modify > Rotate, Pan, Roll: drag modes (Esc or the command again ends them);
+- Modify > Perspective..., Zebra Stripe Properties...: their settings;
+- Lights and Cameras > Add Directional / Point / Spot Light, Add Sunlight, Properties >, Delete >:
+  lights kept in the document (a Lights folder), shining in every view of it;
+- Hide/Show > Cameras, Lights, Parting Lines, Markups (added to viewtypes' types).
+"""
 
 _FW_SEEN = set()
 
@@ -332,8 +332,8 @@ class LightObject:
 
 
 def _more(obj):
-    ""
-
+    """Lock to model (lights saved before it came keep their place in the view, as they did), Ambient
+    and Specularity (SolidWorks' other two Basic amounts, lightterms.py)."""
     if not hasattr(obj, "LockToModel"):
         obj.addProperty("App::PropertyBool", "LockToModel", "Light",
                         "On: the light keeps its place on the model as the view turns; off: its place in the view")
@@ -363,13 +363,13 @@ def _folder(doc):
     return group
 
 
-
+# SolidWorks' own lights in every document's Lights folder: an added directional light is Directional4 next
 _DEFAULT_NAMES = ("Ambient", "Directional1", "Directional2", "Directional3")
 
 
 def _next_name(doc, kind, obj=None):
-    ""
-
+    """The first free "<kind><n>" in the Lights folder, past SolidWorks' default lights (no two rows named
+    Directional1)."""
     taken = set(_DEFAULT_NAMES) | {o.Label for o in lights(doc) if o is not obj}
     n = 1
     while "%s%d" % (kind, n) in taken:
@@ -531,7 +531,7 @@ def set_lights_shown(doc, on):
 
 if Gui is not None:
     def _lonlat(d):
-        ""
+        """SolidWorks' Longitude/Latitude (degrees) of the point at d from the origin."""
         n = d.Length or 1.0
         return (math.degrees(math.atan2(d.x, -d.y)), math.degrees(math.asin(max(-1.0, min(1.0, d.z / n)))))
 
@@ -540,12 +540,12 @@ if Gui is not None:
         return V(math.cos(la) * math.sin(lo), -math.cos(la) * math.cos(lo), math.sin(la)) * length
 
     class LightPanel:
-        ""
-
-
-
-
-
+        """SolidWorks' Directional / Point / Spot Light and Sunlight PropertyManager for an added light.
+        Basic: On in FreeCAD, Edit Color..., Brightness. Light Position: Lock to model, and
+        Longitude/Latitude (directional), the light's place as Spherical or Cartesian (point), the
+        source, target and cone angle (spot), or the sun's Azimuth/Elevation. Live: the light
+        changes as the values do. OK keeps it (one Undo step), Cancel puts it back; Cancel on a light
+        just added removes it."""
 
         def __init__(self, obj, new=False, done=None):
             _more(obj)
@@ -572,7 +572,7 @@ if Gui is not None:
             self.colour.setObjectName("SWLightColor")
             self.colour.clicked.connect(self._pick_colour)
             g.addWidget(self.colour, 1, 0, 1, 3)
-
+            # SolidWorks' Basic sliders: Ambient, Brightness, Specularity
             from . import lightterms
             lightterms.add_properties(obj)
             self.ambient = lightterms.percent_row(g, 2, "Ambient:", obj.Ambient, lambda v: self._live(), "SWLightAmbient")
@@ -845,7 +845,7 @@ if Gui is not None:
 
 
 def set_perspective(distance):
-    ""
+    """Perspective on, with the observer distance object sizes away (SolidWorks' setting)."""
     App.ParamGet(PARAMS).SetFloat("ObserverDistance", distance)
     view = _view()
     if view is None:
@@ -941,9 +941,9 @@ if Gui is not None:
                          lambda kind=kind: add_and_edit(kind), None))
 
     def lights_menu(menu, what):
-        ""
-
-
+        """The Properties > and Delete > submenus, as SolidWorks: Properties lists the scene's lights
+        (Ambient, Directional1-3, then the ones added), Delete the added ones. A submenu with nothing
+        to offer (no added light to delete, or a PropertyManager open) is left out, not greyed."""
         menu.clear()
         if what == "properties" and Gui.Control.activeDialog():
             return
@@ -1033,8 +1033,8 @@ def register():
 
 
 def _zebra_properties(fallback):
-    ""
-
+    """look-audit zebra-1121: Zebra Stripe Properties opens SolidWorks' Zebra Stripes PropertyManager (left alone
+    when it is already open); the small box only when the page cannot open."""
     try:
         from . import evalpanel
         cur = evalpanel._open[0] if getattr(evalpanel, "_open", None) else None

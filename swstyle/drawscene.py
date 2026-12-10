@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: how a drawing view looks under the pointer, as in SolidWorks.
 
+SolidWorks never fills a face of a drawing view: hovering a view shows its dotted boundary (or the edge under
+the pointer), and a click inside the view picks the view. It shows no view name on the sheet either.
+TechDraw fills the face under the pointer with the preselection color, keeps the face picked on a click
+and writes the view's name under its frame on hover and selection.
 
-
-
-
-
-
-
-
-
+hook(gv) watches a sheet's scene; after each change the faces of plain views (no section cut, no hatch) are
+not drawn, so neither hover nor a pick fills them, and a face picked by a click becomes its view, unless the
+Selection Filter lets faces through or a tool waits for one (then faces show and stay picked). The view-name
+labels are kept invisible. The C++ items are left in place; only their opacity changes."""
 
 _FW_SEEN = set()
 
@@ -36,8 +36,8 @@ MODE = {"on": False, "run": None, "seen": False, "ticks": 0}
 
 
 def faces_pickable():
-    ""
-
+    """Faces take clicks while the Selection Filter has faces on (SolidWorks: Filter Faces), or while a FreeCAD
+    drawing tool that works on faces waits for one (face_mode)."""
     if MODE["on"]:
         return True
     try:
@@ -54,10 +54,10 @@ def _poke_all():
 
 
 def face_mode(run=None, interactive=False):
-    ""
-
-
-
+    """Faces of the views take clicks for one FreeCAD tool. run (a command name): the faces are picked first;
+    the first face picked runs it, then the faces go back to the SolidWorks way. interactive: the tool is
+    running now and picks on its own (FreeCAD's Dimension tools); the faces go back once its cursor is gone.
+    A click on the empty sheet ends a run mode."""
     MODE.update(on=True, run=run, seen=False, ticks=0)
     _observe()
     _poke_all()
@@ -107,7 +107,7 @@ class _Picks:
         cmd = MODE["run"]
         face = str(sub or "").split(".")[-1].startswith("Face")
         if face and not faces_pickable() and _is_view(doc, obj):
-
+            # SolidWorks: a click inside a view picks the view, not a face of it
             def to_view():
                 try:
                     import FreeCADGui as Gui
@@ -188,9 +188,9 @@ def _kept_boxes(doc):
 
 
 def tidy(scene, doc=None):
-    ""
-
-
+    """The scene's view faces and view-name labels, set the SolidWorks way: a plain view's faces are not drawn
+    (no fill on hover or when picked; they still take hover and clicks, which the sheet's menus and tools use),
+    except while faces may be picked. Returns the items changed."""
     if scene is None:
         return 0
     pick = faces_pickable()
@@ -271,9 +271,9 @@ class _Tidier(QtCore.QObject):
 
 
 def regroup(doc):
-    ""
-
-
+    """Drawings saved before the add-on's property groups were named "FreeCAD" still show a "FreeWorks" group in
+    the Property View: those properties move to "FreeCAD" (when a sheet of it is first shown; the document stays
+    unmodified)."""
     if doc is None:
         return 0
     n = 0

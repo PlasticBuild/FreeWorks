@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Thickness Analysis (Evaluate): how thick the part is under each face, against a
+target thickness.
 
-
-
-
-
-
-
-
-
-
+Each face is sampled; from each sample a ray goes into the part along the face's inward normal,
+and the wall thickness there is how far the ray stays inside. A face takes its thinnest sample.
+Show thin regions colours the faces thinner than the target from red (thinnest) to yellow (at the
+target) and leaves the rest grey; Show thick regions colours the faces thicker than the target
+from yellow (at the target) to blue (thickest). The table lists the thinnest and thickest walls
+and how much of the part's area is under the target. As in SolidWorks the colours stay while the
+window is open.
+"""
 
 _FW_SEEN = set()
 
@@ -81,10 +81,10 @@ def wall(solid, point, normal, reach):
 
 
 def face_thickness(solid, face, corners_zero=False):
-    ""
-
-
-
+    """The wall under face, as SolidWorks measures it: the biggest ball touching the face that stays
+    inside the part (wallthick.py), so a sheet's end face reads the sheet's thickness, not its length.
+    Samples pinched by a corner are left out unless corners_zero (Treat corners as zero thickness).
+    The ray along the normal (wall) is the fallback."""
     try:
         from . import wallthick
         got = wallthick.face_thickness(solid, face, SAMPLES, corners_zero)
@@ -126,8 +126,8 @@ def colour(t, target, low, high, thin=True):
 
 
 class ThicknessWindow(evaluate.ReportWindow):
-    ""
-
+    """SolidWorks: Evaluate > Thickness Analysis: target thickness, thin or thick regions, then
+    the colours and the results."""
 
     def __init__(self):
         super().__init__("Thickness Analysis", ["Result", "Value"])
@@ -140,7 +140,7 @@ class ThicknessWindow(evaluate.ReportWindow):
         self.target.setDecimals(3)
         self.target.setSuffix(" mm")
         self.target.setValue(1.0)
-        evaluate.unit_spin(self.target)
+        evaluate.unit_spin(self.target)                     # shown in the part's units (SolidWorks)
         self.options.addWidget(self.target)
         self.thin = QtWidgets.QRadioButton("Show thin regions")
         self.thin.setObjectName("SWThicknessThin")

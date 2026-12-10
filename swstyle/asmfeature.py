@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Assembly Features (the Assembly tab's flyout before Reference Geometry): Extruded
+Cut and Revolved Cut made in the assembly. A sketch in the assembly is the profile; the cut goes
+through the components in its Feature Scope (Auto-select: every component it reaches) and lives
+in the assembly only: the part files are not changed.
 
-
-
-
-
-
-
+How: each cut component shows a copy of its part with the assembly's cuts taken out (a hidden
+object in the assembly's document, named as the part). The component itself stays (its mates,
+name and moves are its own); deleting the last cut puts its own part back."""
 
 _FW_SEEN = set()
 
@@ -88,6 +88,11 @@ EXTRA = (   # added to every assembly feature (older files get them when edited)
     ("App::PropertyLength", "Radius2", "Edges", "Variable Size: the radius at each edge's end"),
     ("App::PropertyLength", "Distance3", "Edges", "Vertex chamfer: the third distance"),
     ("App::PropertyBool", "EqualDistance", "Edges", "Vertex chamfer: Equal distance"),
+    ("App::PropertyBool", "Thin", "Thin Feature", "Thin Feature: the cut is a wall of the profile, open or closed"),
+    ("App::PropertyString", "ThinType", "Thin Feature", "One-Direction, Mid-Plane, Two-Direction"),
+    ("App::PropertyLength", "ThinT1", "Thin Feature", "Thickness (Direction 1)"),
+    ("App::PropertyLength", "ThinT2", "Thin Feature", "Two-Direction: Direction 2 thickness"),
+    ("App::PropertyBool", "ThinReverse", "Thin Feature", "Reverse Direction of the wall"),
 )
 FILLET_TYPES = ("Constant Size", "Variable Size", "Face Fillet", "Full Round Fillet")
 FACE_FILLETS = ("Face Fillet", "Full Round Fillet")
@@ -147,7 +152,7 @@ def _extra(obj):
     try:
         if hasattr(obj, "EndCondition") and list(obj.getEnumerationsOfProperty("EndCondition")) != list(END):
             now = obj.EndCondition
-            obj.EndCondition = list(END)
+            obj.EndCondition = list(END)           # older files: the longer SolidWorks list
             obj.EndCondition = now if now in END else END[0]
     except Exception as _fw_err:
         _fw_log("asmfeature.py:149", _fw_err)
@@ -155,6 +160,52 @@ def _extra(obj):
         obj.Diameter = 10.0
     if float(getattr(obj.Radius, "Value", obj.Radius)) == 0:
         obj.Radius = 2.0
+    if float(getattr(obj.ThinT1, "Value", obj.ThinT1)) == 0:
+        obj.ThinT1 = 1.0
+    if float(getattr(obj.ThinT2, "Value", obj.ThinT2)) == 0:
+        obj.ThinT2 = 1.0
+
+
+# ----------------------------------------------------------------------------- Thin Feature
+# SolidWorks' assembly Extruded Cut and Revolved Cut have the part's Thin Feature box: the cut is a wall of the
+# profile (an open sketch too), One-Direction / Mid-Plane / Two-Direction with Reverse Direction. Off by default
+# until the PC check passes: Preferences parameter "AssemblyCutThin" (FreeWorks params) = True. With it off the
+# box is not shown and a feature's Thin is not used (the cut is the closed profile, as before).
+THIN_PARAM = "AssemblyCutThin"
+THIN_TYPES = ("One-Direction", "Mid-Plane", "Two-Direction")
+THIN_KINDS = ("Extrude", "Revolve")
+
+
+def thin_enabled():
+    try:
+        from . import paths
+        return paths.params().GetBool(THIN_PARAM, False)
+    except Exception:
+        return False
+
+
+def thin_on(feat):
+    return thin_enabled() and getattr(feat, FEATURE_PROP, "") in THIN_KINDS and bool(getattr(feat, "Thin", False))
+
+
+def thin_profile(feat, sketch):
+    """The thin wall of the sketch's wires (open or closed), in the assembly, or None."""
+    import Part
+    from . import contours
+    place = sketch.getGlobalPlacement()
+    local = sketch.Shape.copy()
+    local.Placement = App.Placement()           # the sketch's own plane: z = 0
+    wires = list(local.Wires)
+    if not wires:
+        return None
+    kind = getattr(feat, "ThinType", "") or THIN_TYPES[0]
+    faces = contours.thin_faces(wires, kind if kind in THIN_TYPES else THIN_TYPES[0], _val(feat.ThinT1),
+                                _val(feat.ThinT2), bool(getattr(feat, "ThinReverse", False)))
+    if not faces:
+        return None
+    shape = faces[0] if len(faces) == 1 else Part.makeCompound(faces)
+    shape.transformShape(place.toMatrix())
+    return shape
 
 
 class ViewProviderFeature:
@@ -260,8 +311,8 @@ _FOLLOW = {}        # (document, feature) -> the components' placements its bead
 
 
 def _part_stamp(comp):
-    ""
-
+    """The component's own part as it is built now: a part changed in its file (a longer plate)
+    has a new shape, and the assembly's cut through it is made again, as SolidWorks rebuilds it."""
     try:
         return own_part(comp).Shape.hashCode()
     except Exception:
@@ -273,10 +324,10 @@ def _stamp(asm):
 
 
 def follow(asm):
-    ""
-
-
-
+    """After a solve: the assembly features made again where a component moved. SolidWorks keeps
+    an assembly cut, hole or fillet where it is in the assembly and rebuilds the weld beads and
+    belts on the faces and pulleys they reference, so a moved component is cut in its new place
+    and the bead or belt follows it. Nothing to do in an assembly without features."""
     feats = [f for f in features(asm) if not is_suppressed(f)]
     if not feats:
         return False
@@ -395,7 +446,7 @@ def _length(feat, asm):
 
 
 def _row_visible(w, on):
-    ""
+    """Shows or hides a box and its form label (SolidWorks shows only what applies; nothing greyed)."""
     if w.parentWidget() is None:
         return              # a box this kind of PM never lays out
     w.setVisible(bool(on))
@@ -521,7 +572,8 @@ def tool(feat, asm=None):
     if sketch is None:
         return None
     _extra(feat)
-    face = profile_face(sketch, list(getattr(feat, "Contours", []) or []))
+    thin = thin_on(feat)
+    face = thin_profile(feat, sketch) if thin else profile_face(sketch, list(getattr(feat, "Contours", []) or []))
     if face is None or face.isNull():
         return None
     kind = getattr(feat, FEATURE_PROP)
@@ -540,8 +592,8 @@ def tool(feat, asm=None):
             solid = solid.fuse(face.revolve(axis[0], ax * -1, _val(feat.Angle2)))
         return solid
     normal = sketch.getGlobalPlacement().Rotation.multVec(V(0, 0, 1))
-    direction = normal * (1 if feat.Reversed else -1)
-    draft = _val(feat.DraftAngle) if feat.Draft else 0.0
+    direction = normal * (1 if feat.Reversed else -1)     # into the material, as SolidWorks' cut
+    draft = _val(feat.DraftAngle) if feat.Draft and not thin else 0.0      # SolidWorks: no draft on a thin cut
     if feat.EndCondition == "Mid Plane":
         L = _val(feat.Depth)
         start = face.copy()
@@ -637,7 +689,7 @@ def keeping_mates(asm, fn):
         asm.Document.recompute()
         _restore_refs(asm, snap)
         # a cut changes the faces' frames and FreeCAD's solve may slide a part along its mate:
-
+        # the components go back where they were and the mates solve from there (SolidWorks
         # does not move parts for an assembly feature)
         moved = [c for c in ac.components(asm) if c.Name in keep and not c.Placement.isSame(keep[c.Name], 1e-9)]
         if moved:
@@ -908,7 +960,7 @@ def weld_path(feat, asm):
 
 
 def bead_shape(edges, size):
-    ""
+    """A round bead of diameter size along each edge (SolidWorks shows weld beads as a cosmetic body)."""
     import Part
     out = None
     for e in edges:
@@ -1003,8 +1055,8 @@ def flips_of(items, flipped):
 
 
 def belt_wire(members, offset=0.0, flips=None):
-    ""
-
+    """The belt around the pulleys in order, outside each (inside the ones in flips: SolidWorks'
+    Flip belt side), as one closed wire in the first pulley's plane (SolidWorks' Belt sketch)."""
     import math
     import Part
     if len(members) < 2:
@@ -1074,8 +1126,8 @@ def belt_solid(wire, members, thickness):
 
 
 def drive_length(asm, items, flips, offset, target):
-    ""
-
+    """SolidWorks' Driving belt length: the last member that is not fixed slides along the line from
+    the member before it until the belt is target long. True when it got there."""
     import FreeCAD as App
     fixed = set(ac.grounded(asm))
     members = pulleys(asm, items)
@@ -1221,8 +1273,8 @@ def _series_json(feat, name):
 
 
 def series_parts(feat):
-    ""
-
+    """The Hole Series' Middle Part and Last Part tabs, with older files' Tapped read as SolidWorks'
+    defaults (middle: auto size; last: tapped when Tapped, Through All)."""
     middle = dict({"auto": True}, **_series_json(feat, "SeriesMiddle"))
     last = _series_json(feat, "SeriesLast")
     if not last:
@@ -1233,10 +1285,10 @@ def series_parts(feat):
 
 
 def series_tools(feat, asm):
-    ""
-
-
-
+    """SolidWorks' Hole Series: one hole through a stack of components, each part getting its own
+    piece: the first the First Part tab's hole (its head, counterbore or countersink), the middle
+    ones the Middle Part tab's clearance (auto: the first part's), the last one the Last Part tab's
+    hole or tap drill, Through All or Blind from where it enters that part. [(component, solid)]."""
     import json
     import Part
     try:
@@ -1273,7 +1325,7 @@ def series_tools(feat, asm):
     rot = App.Rotation(V(0, 0, 1), normal)
     comps = [c for c in ac.components(asm) if c.TypeId == "App::Link" and not _fastener(c)]
     kept = set(getattr(feat, "Scope", []) or [])
-    if kept:
+    if kept:        # SolidWorks keeps the parts the series was made through: a part put in the hole later is not drilled
         comps = [c for c in comps if c.Name in kept]
     out = []
     for p in points:
@@ -1703,7 +1755,7 @@ def update(feat, structure=False):
     for f in features(asm):
         kind = getattr(f, FEATURE_PROP)
         if is_suppressed(f):
-
+            # SolidWorks' Suppress: the feature does nothing (its bead or belt not shown)
             bead = getattr(f, "Bead", None)
             if bead is not None and not bead.Shape.isNull():
                 import Part
@@ -1741,7 +1793,7 @@ def update(feat, structure=False):
             welds.append(f)
             continue
         if kind == "Series":
-
+            # SolidWorks' Hole Series is the assembly feature that goes into the parts: each part
             # gets its own piece as a feature (Hole Series1->), as Propagate does
             pieces = {}
             for comp, solid in series_tools(f, asm):
@@ -2002,7 +2054,7 @@ def propagate(feat, comp, solid):
         PropagatedCut(cut)
         setattr(cut, PROPAGATED_PROP, key)
         cut.Tool = local
-        cut.Label = "%s->" % feat.Label
+        cut.Label = "%s->" % feat.Label         # SolidWorks marks it as an external reference
         try:
             if App.GuiUp and cut.ViewObject is not None:
                 cut.ViewObject.Proxy = 0
@@ -2113,7 +2165,7 @@ class CutPanel:
         lay.addLayout(form)
         self.flip = QtWidgets.QCheckBox("Reverse Direction" if kind == "Revolve" else "Flip side to cut")
         from . import pmvalues
-        self.flip.setIcon(pmvalues.reverse_icon())
+        self.flip.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.flip.setObjectName("FW_AsmCutFlip")
         lay.addWidget(self.flip)
         self.draft = QtWidgets.QCheckBox("Draft On/Off")
@@ -2148,6 +2200,27 @@ class CutPanel:
         d2lay.addLayout(f2)
         self.dir2.toggled.connect(self._dir2)
         self.end2.currentTextChanged.connect(lambda *_a: self._dir2(self.dir2.isChecked()))
+        tbox, tlay = asmpm._box("Thin Feature")
+        self._thinbox = tbox
+        self.thin = QtWidgets.QCheckBox("Thin Feature")
+        self.thin.setObjectName("FW_AsmCutThin")
+        tlay.addWidget(self.thin)
+        tf = QtWidgets.QFormLayout()
+        self.thin_type = QtWidgets.QComboBox()
+        self.thin_type.setObjectName("FW_AsmCutThinType")
+        self.thin_type.addItems(list(THIN_TYPES))
+        self.thin_t1 = spin("FW_AsmCutThinT1", 0.001, 1.0e6, 1.0, "mm")
+        self.thin_t2 = spin("FW_AsmCutThinT2", 0.001, 1.0e6, 1.0, "mm")
+        self.thin_rev = QtWidgets.QCheckBox("Reverse Direction")
+        self.thin_rev.setObjectName("FW_AsmCutThinReverse")
+        tf.addRow("Type:", self.thin_type)
+        tf.addRow("Thickness:", self.thin_t1)
+        tf.addRow("Direction 2:", self.thin_t2)
+        tf.addRow("", self.thin_rev)
+        tlay.addLayout(tf)
+        self.thin.toggled.connect(lambda *_a: self._thin())
+        self.thin_type.currentTextChanged.connect(lambda *_a: self._thin())
+        tbox.setVisible(thin_enabled())
         cbox, clay = asmpm._box("Selected Contours")
         self.contours = QtWidgets.QListWidget()
         self.contours.setObjectName("FW_AsmCutContours")
@@ -2177,7 +2250,7 @@ class CutPanel:
         self.error.setStyleSheet("color: #d04040;")
         self.error.hide()
         lay.addWidget(self.error)
-        self.form = [box, d2, cbox, sbox]
+        self.form = [box, d2, tbox, cbox, sbox] if thin_enabled() else [box, d2, cbox, sbox]
         if feat is not None:
             _extra(feat)
             self.end.setCurrentText(feat.EndCondition)
@@ -2199,6 +2272,11 @@ class CutPanel:
             self.flip.setChecked(feat.Reversed)
             self.auto.setChecked(feat.AutoSelect)
             self.propagate.setChecked(bool(getattr(feat, "Propagate", False)))
+            self.thin.setChecked(bool(feat.Thin))
+            self.thin_type.setCurrentText(feat.ThinType or THIN_TYPES[0])
+            self.thin_t1.setValue(_val(feat.ThinT1) or 1.0)
+            self.thin_t2.setValue(_val(feat.ThinT2) or 1.0)
+            self.thin_rev.setChecked(bool(feat.ThinReverse))
             for c in scope_of(feat, asm):
                 self._add(c)
             self.doc.openTransaction("Edit " + feat.Label)
@@ -2206,13 +2284,31 @@ class CutPanel:
         self._show_sketch(list(getattr(feat, "Contours", []) or []) if feat is not None else None)
         self._end(self.end.currentText())
         self._dir2(self.dir2.isChecked())
+        self._thin()
         if self.kind == "Revolve":
             self._mid(self.rtype.currentText() == "Mid-Plane")
         _takes_over(self.list, self.auto, False)        # picking scope turns Auto-select off
         Gui.Selection.addObserver(self, 0)
 
+    def _thin(self):
+        """Thin Feature: its sizes show while it is on; Direction 2 only for Two-Direction; no Draft on a thin cut
+        and no Selected Contours (the wall follows every wire), as SolidWorks shows it."""
+        on = self.thin.isChecked() and thin_enabled()
+        two = self.thin_type.currentText() == "Two-Direction"
+        _row_visible(self.thin_type, on)
+        _row_visible(self.thin_t1, on)
+        _row_visible(self.thin_t2, on and two)
+        _row_visible(self.thin_rev, on and not self.thin_type.currentText() == "Mid-Plane")
+        if self.kind == "Extrude":
+            for w in (self.draft, self.draft_angle, self.draft_out):
+                w.setVisible(not on)
+        try:
+            self.contours.parentWidget().setVisible(not on)
+        except Exception as _fw_err:
+            _fw_log("asmfeature:thin-contours", _fw_err)
+
     def _mid(self, mid):
-        ""
+        """Mid Plane cuts both ways: no Direction 2 (SolidWorks hides its box)."""
         self._no_dir2 = mid
         self._d2box.setVisible(not mid)
         self._dir2(self.dir2.isChecked())
@@ -2258,7 +2354,9 @@ class CutPanel:
                 "End2": self.end2.currentText(), "Depth2": self.depth2.value(), "Angle2": self.angle2.value(),
                 "RevolveType": self.rtype.currentText(), "Draft": self.draft.isChecked(),
                 "DraftAngle": self.draft_angle.value(), "DraftOutward": self.draft_out.isChecked(),
-                "Contours": self.chosen_contours(), "Propagate": self.propagate.isChecked()}
+                "Contours": self.chosen_contours(), "Propagate": self.propagate.isChecked(),
+                "Thin": self.thin.isChecked(), "ThinType": self.thin_type.currentText(),
+                "ThinT1": self.thin_t1.value(), "ThinT2": self.thin_t2.value(), "ThinReverse": self.thin_rev.isChecked()}
 
     def _auto(self, on):
         if on:
@@ -2443,7 +2541,7 @@ class _FeaturePanel:
 
 
 class HolePanel(_FeaturePanel):
-    ""
+    """SolidWorks' Simple Hole in an assembly: pick a flat face where the hole goes."""
 
     def __init__(self, asm, feat=None):
         from . import asmpm
@@ -2469,7 +2567,7 @@ class HolePanel(_FeaturePanel):
         lay.addLayout(form)
         self.flip = QtWidgets.QCheckBox("Reverse Direction")
         from . import pmvalues
-        self.flip.setIcon(pmvalues.reverse_icon())
+        self.flip.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.flip.setObjectName("FW_AsmHoleFlip")
         lay.addWidget(self.flip)
         self.end.currentTextChanged.connect(lambda t: _row_visible(self.depth, t == "Blind"))
@@ -2593,7 +2691,7 @@ def full_round(side1, center, side2):
 
 
 class EdgePanel(_FeaturePanel):
-    ""
+    """SolidWorks' assembly Fillet / Chamfer (weld preparation): edges of components, one size."""
 
     def __init__(self, asm, kind, feat=None):
         from . import asmpm
@@ -2733,7 +2831,7 @@ class EdgePanel(_FeaturePanel):
         self.face_sets[i].append((comp, name, shape))
         self.face_lists[i].addItem("%s@%s" % (name, comp.Label))
         if i < n - 1 and len(self.face_sets[i]) == 1 and not self.face_sets[i + 1]:
-            self.active_set = i + 1
+            self.active_set = i + 1           # the next set, as SolidWorks moves on
 
     def face_edges(self):
         """The edges (and for Full Round the radius) the face sets give."""
@@ -2804,7 +2902,7 @@ class EdgePanel(_FeaturePanel):
         if shape.ShapeType == "Edge":
             edges = [shape]
         elif shape.ShapeType == "Face":
-            edges = list(shape.Edges)
+            edges = list(shape.Edges)       # a face: all its edges, as SolidWorks
         else:
             return
         for e in edges:
@@ -2824,7 +2922,7 @@ class EdgePanel(_FeaturePanel):
             self.edges = []
             for comp, e in found:
                 self._add(comp, comp.Placement.inverse().multVec(_mid(e)), "Edge@%s" % comp.Label)
-            ftype = "Constant Size"
+            ftype = "Constant Size"       # stored as the edges it rounds, as SolidWorks shows the result
         if not self.edges:
             return self._fail("Pick the edges (or faces) of the components.")
         items = ["%s|%.9g,%.9g,%.9g" % (c.Name, p.x, p.y, p.z) for c, p, _t in self.edges]
@@ -2852,7 +2950,7 @@ class EdgePanel(_FeaturePanel):
 
 
 class SweepPanel(_FeaturePanel):
-    ""
+    """SolidWorks' Swept Cut in an assembly: a profile sketch along a path sketch."""
 
     def __init__(self, asm, feat=None, profile=None, path=None):
         from . import asmpm
@@ -3227,12 +3325,12 @@ class _SpecBox(QtWidgets.QWidget):
 
 
 class HoleSeriesPanel(WizardPositionsPanel):
-    ""
+    """SolidWorks' Hole Series PM: its five tabs, Hole Position (Create new hole / Use existing
+    hole), First Part (the head: Counterbore, Countersink or Hole), Middle Part (auto size based
+    on the start part, or its own clearance), Last Part (Hole or Tap, auto size, Through All or
+    Blind) and Smart Fasteners (add fasteners to the series when it is made)."""
 
-
-
-
-    TABS = ("Hole Position", "Hole Start", "Hole Middle", "Hole End", "Smart Fasteners")
+    TABS = ("Hole Position", "Hole Start", "Hole Middle", "Hole End", "Smart Fasteners")     # SolidWorks 2024
 
     def __init__(self, asm, spec=None, first=None, feat=None):
         from . import asmpm, holespec
@@ -3321,7 +3419,7 @@ class HoleSeriesPanel(WizardPositionsPanel):
                 wl.addStretch(1)
             self.tabs.addTab(wrap, title)
             self.tabs.setTabToolTip(self.tabs.count() - 1, title)
-
+        # five tabs in the narrow PM: Qt's scroll arrows would show, the left one greyed. SolidWorks
         # shows every tab, so they share the width (names shortened, the whole name as a tooltip)
         bar = self.tabs.tabBar()
         bar.setUsesScrollButtons(False)
@@ -3406,8 +3504,8 @@ def json_spec(feat):
 
 def add_series_fasteners(feat, asm, kind=None, top_stack=None, bottom_stack=("plain-washer", "hex-nut"),
                          auto_length=True):
-    ""
-
+    """The Smart Fasteners tab: a fastener in each hole of the series (FreeWorks' Toolbox), its
+    type, top stack, bottom stack and Auto size as the tab says."""
     try:
         from . import toolbox
         comps = series_components(feat, asm)
@@ -3420,12 +3518,12 @@ def add_series_fasteners(feat, asm, kind=None, top_stack=None, bottom_stack=("pl
 
 
 def hole_series(asm, first=None):
-    ""
+    """SolidWorks' Hole Series PM, its own tabs (not the Hole Wizard's)."""
     return _show(HoleSeriesPanel(asm, first=first))
 
 
 def hole_wizard(asm, first=None, kind="Wizard"):
-    ""
+    """Type tab (FreeWorks' own Hole Specification), then Positions in the assembly."""
     from . import holespec
 
     class AsmSpecPanel(holespec.HoleSpecPanel):
@@ -3485,7 +3583,7 @@ def hole_wizard(asm, first=None, kind="Wizard"):
 
 
 class WeldPanel(_FeaturePanel):
-    ""
+    """SolidWorks' assembly Weld Bead: Weld From faces, Weld To faces, Bead size."""
 
     def __init__(self, asm, feat=None):
         from . import asmpm
@@ -3570,7 +3668,7 @@ class WeldPanel(_FeaturePanel):
         (self.from_list if self.active == "from" else self.to_list).addItem(
             "%s@%s" % (ref[1].split(".")[-1], comp.Label))
         if self.active == "from" and not self.items["to"]:
-            self.active = "to"
+            self.active = "to"          # SolidWorks goes on to Weld To
             self._focus()
         self._show_length()
         self.error.hide()
@@ -3584,8 +3682,8 @@ class WeldPanel(_FeaturePanel):
 
 
 class BeltPanel(_FeaturePanel):
-    ""
-
+    """SolidWorks' Belt/Chain: Belt Members (the pulleys' round faces in order), Properties: Use belt
+    thickness, Engage belt, Create belt part, and the belt length."""
 
     def __init__(self, asm, feat=None):
         from . import asmpm
@@ -3606,7 +3704,7 @@ class BeltPanel(_FeaturePanel):
         lay.addLayout(row)
         self.up.clicked.connect(lambda: self._move(-1))
         self.down.clicked.connect(lambda: self._move(1))
-
+        # SolidWorks' Flip belt side: the picked member's belt goes round its other side
         self.flip_side = QtWidgets.QPushButton("Flip belt side")
         self.flip_side.setObjectName("FW_AsmBeltFlipSide")
         self.flip_side.clicked.connect(self._flip_side)
@@ -3616,7 +3714,7 @@ class BeltPanel(_FeaturePanel):
         self.length = QtWidgets.QLabel("")
         self.length.setObjectName("FW_AsmBeltLength")
         play.addWidget(self.length)
-
+        # SolidWorks' Driving: the typed belt length sets how far apart the pulleys go
         self.driving = QtWidgets.QCheckBox("Driving")
         self.driving.setObjectName("FW_AsmBeltDriving")
         play.addWidget(self.driving)
@@ -3679,7 +3777,7 @@ class BeltPanel(_FeaturePanel):
     def _flip_side(self):
         i = self.list.currentRow()
         if i < 0 or i >= len(self.items):
-            i = len(self.items) - 1
+            i = len(self.items) - 1         # none picked in the list: the last member (SolidWorks: the one picked)
         if i < 0:
             return
         item = self.items[i]

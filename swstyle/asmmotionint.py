@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""SolidWorks' Check Interference in a Motion Study (right-click in the MotionManager: Check
+Interference...): the Find Interferences PropertyManager. Parts to Test (the picked components,
+or all), Find Now steps through the calculated study and lists each interference with its time,
+the two components and the volume; clicking a row moves the study to that time and selects
+the pair. "Stop at first interference" ends the search at the first hit."""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets

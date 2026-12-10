@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A feature's dimensions in the graphics area, as SolidWorks shows them.
 
-
-
-
-
-
-
-
-
-
-
+- Double-click a face of the part (or a feature or sketch in the FeatureManager tree): the
+  dimensions of the feature that made it are shown: its sketch's dimensions and its own (depth,
+  angle, radius, distance, thickness). A click in empty space or Esc takes them away. FreeCAD
+  would open the feature for editing on a double-click; SolidWorks edits with Edit Feature.
+- Double-click a shown dimension (or one shown by Annotations > Show Feature Dimensions): the
+  Modify box opens on it; its rebuild button and the check rebuild the part.
+- Colours are the Options colour scheme's: Dimensions, Imported (Driving) for the dimensions
+  that drive the model, Dimensions, Non Imported (Driven) for reference dimensions, which are
+  shown but cannot be changed.
+"""
 
 _FW_SEEN = set()
 
@@ -138,7 +138,7 @@ def _own_point(feature, prop, k):
                 depth = getattr(feature, prop).Value
                 if prop == "Length2":
                     n, depth = n * -1, depth
-                if getattr(feature, "Midplane", False):
+                if getattr(feature, "Midplane", False) or str(getattr(feature, "SideType", "")) == "Symmetric":
                     depth /= 2.0
                 return centre + n * (depth / 2.0)
             bb = sk.Shape.BoundBox
@@ -166,9 +166,14 @@ def own_dims(feature):
             continue
         if prop == "Length" and (getattr(feature, "Type", "") in _HIDDEN_LENGTH or getattr(feature, "SWUpToNext", False)):
             continue
-        if prop == "Length2" and getattr(feature, "Type", "") != "TwoLengths":
+        if prop == "Length2" and str(getattr(feature, "Type", "")).lstrip("?") != "TwoLengths" and not (
+                str(getattr(feature, "SideType", "")) == "Two sides" and str(getattr(feature, "Type2", "")) == "Length"):
             continue
-        if prop == "Angle2" and getattr(feature, "Type", "") != "TwoAngles":
+        if prop == "Angle2" and feature.TypeId in ("PartDesign::Revolution", "PartDesign::Groove"):
+            from . import revside      # FreeCAD 26.3: two sides are SideType, not Type "TwoAngles"
+            if not revside.angle2_used(feature):
+                continue
+        elif prop == "Angle2" and getattr(feature, "Type", "") != "TwoAngles":
             continue
         if prop == "Size2" and getattr(feature, "ChamferType", "") == "Equal distance":
             continue
@@ -230,7 +235,7 @@ def _on(shape, p, tol=1e-4):
 
 
 def feature_of(obj, sub):
-    ""
+    """The feature of a body that made the picked face (SolidWorks' double-click target)."""
     if obj is None:
         return None
     body = obj if obj.TypeId == "PartDesign::Body" else None
@@ -342,7 +347,7 @@ class _Adapter:
     def __init__(self, feature, prop, kind):
         self.feature, self.prop = feature, prop
         value = getattr(feature, prop).Value
-
+        # the Modify box names the dimension "<name>@<Label>": SolidWorks' D1@Boss-Extrude1 (the box read
         # sketch.Label, which this stand-in lacked: Enter then failed and the box stayed open)
         self.Label = feature.Label
         short = prop
@@ -369,9 +374,9 @@ class _Adapter:
 
     @property
     def ExpressionEngine(self):
-        ""
-
-
+        """The feature's expression on this dimension, as the Modify box looks for it on a sketch: a
+        linked value then opens with its value and a new value changes every dimension on it, an
+        equation opens with its equation (SolidWorks)."""
         expr = dict(getattr(self.feature, "ExpressionEngine", []) or []).get(self.prop)
         return [("Constraints[0]", expr)] if expr else []
 
@@ -557,7 +562,7 @@ def _handle(obj, event):
     if feature is None or not dims_of(feature):
         return False
     show(feature)
-    return True
+    return True        # SolidWorks shows the dimensions; it edits with Edit Feature, not here
 
 
 _swallow = [False]
@@ -572,7 +577,7 @@ def path_of(d):
 
 
 def _right(widget, event, t):
-    ""
+    """Right-click on a shown dimension: Link Values / Unlink Value (SolidWorks' dimension menu)."""
     QE = QtCore.QEvent
     if t == QE.MouseButtonRelease and _swallow[0]:
         return True
@@ -626,7 +631,7 @@ def _do(doc, title, fn):
 
 
 def link_dialog(d, name=None):
-    ""
+    """SolidWorks' Shared Values box: a name (new, or one of the part's linked values)."""
     from . import equations
     obj, path = path_of(d)
     doc = obj.Document
@@ -697,8 +702,8 @@ class _Watch:
         hide()
 
 
-
-
+# pkg443: SolidWorks with Instant3D on: a face picked in the graphics area shows the dimensions of the
+# feature that made it (its sketch's and its own, the depth: SW study shot 12, videos), and a feature
 # picked in the FeatureManager tree shows its own dimension (the depth, shot 14; its sketch's
 # dimensions are Instant3D's handles). Another pick, or nothing picked, takes them away again; the
 # dimensions a double-click showed stay until a click in empty space or Esc, as before.
@@ -741,7 +746,7 @@ def _pick_changed():
                 hide()
             return
         if SHOWN.root is not None and not _PICKED["ours"]:
-            hide()
+            hide()          # a pick replaces what a double-click showed, as SolidWorks
         _PICKED["ours"] = bool(SHOWN.show(target[0], own=target[1]))
         _PICKED["at"] = time.monotonic()
     except Exception as _fw_err:
@@ -803,7 +808,7 @@ def names_on():
 
 
 def dim_name(d):
-    ""
+    """SolidWorks' name of a shown dimension (D1@Sketch1, D1@Boss-Extrude1)."""
     try:
         from . import equations
         return equations.sw_name(*path_of(d))
@@ -819,9 +824,9 @@ def shown_lines(d):
 
 
 def shown_text(d):
-    ""
-
-
+    """The value as Document Properties > Dimensions shows it: 'Include leading zero for values
+    less than 1\" off writes .50\" for 0.50\" (inch values only); with System Options > Display > Display unique equation
+    identifier on, a value an equation drives gets SolidWorks' sigma in front."""
     from . import optionspages as op
     text = d.text
     try:

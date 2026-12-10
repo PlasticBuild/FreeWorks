@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Task Pane tab "Appearances, Scenes, and Decals".
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Top: the folders (Appearances (color) with Plastic, Metal, Painted, Rubber, Glass, Stone; Scenes;
+Decals). Bottom: the swatches of the folder picked. FreeWorks' own colours, no SolidWorks files.
+- an appearance dragged onto the model shows SolidWorks' pop-up: Face / Feature / Body / Part, each
+  with the colour it would replace; the pick applies it there (one Undo step);
+- a double-click applies it to what is selected (the part when nothing is);
+- a scene dragged onto the view (or double-clicked) becomes the background (Apply Scene);
+- a decal (FreeWorks' own, or one kept with Save Decal...) dragged onto a face, or
+  double-clicked with a face picked, goes there and the Decals PropertyManager opens;
+- an appearance dropped on a FeatureManager tree row shows the same pop-up for that item;
+- Alt held at the drop: no pop-up, the appearance goes on the item under the pointer and the
+  Appearances PropertyManager opens on it at once.
+Look as SolidWorks 2024: a toolbar row (Back, Forward with its list, Edit Appearance, Refresh, Up One
+Level), folder pictures on the tree rows, a light selected row, "Default Appearance" and the yellow
+drag-and-drop note under the tree, and large swatches one under another with the whole name under each.
+"""
 
 _FW_SEEN = set()
 
@@ -56,8 +56,8 @@ PALETTE = (
                 ("Red Rubber", (0.55, 0.12, 0.10), 0.0))),
     ("Glass", (("Clear Glass", (0.90, 0.95, 0.97), 0.8), ("Blue Glass", (0.45, 0.60, 0.80), 0.6),
                ("Green Glass", (0.45, 0.70, 0.55), 0.6), ("Frosted Glass", (0.92, 0.93, 0.94), 0.4))),
-
-
+    # SolidWorks' Appearances(color) folders, in its order: ... Glass, Light, Fabric, Organic, Stone,
+    # Miscellaneous (our own colours; no SolidWorks files)
     ("Light", (("White Light", (1.00, 1.00, 0.96), 0.0), ("Warm Light", (1.00, 0.86, 0.60), 0.0),
                ("Red Light", (0.95, 0.12, 0.10), 0.0), ("Green Light", (0.15, 0.85, 0.25), 0.0),
                ("Blue Light", (0.20, 0.45, 1.00), 0.0), ("Amber Light", (1.00, 0.62, 0.05), 0.0))),
@@ -75,7 +75,7 @@ PALETTE = (
                        ("Clay", (0.70, 0.45, 0.32), 0.0), ("Wax", (0.92, 0.88, 0.75), 0.25))),
 )
 
-
+# SolidWorks' Appearances > Metal subfolders, each with its finishes (features/164, Exercise 13)
 _METALS = (("Steel", (0.70, 0.71, 0.72)), ("Chrome", (0.86, 0.87, 0.89)), ("Aluminum", (0.76, 0.77, 0.78)),
            ("Bronze", (0.62, 0.45, 0.25)), ("Brass", (0.80, 0.66, 0.30)), ("Copper", (0.72, 0.45, 0.20)),
            ("Nickel", (0.66, 0.62, 0.55)), ("Zinc", (0.68, 0.70, 0.72)), ("Magnesium", (0.74, 0.74, 0.73)),
@@ -88,7 +88,7 @@ def _shade(rgb, k):
     return tuple(min(1.0, round(c * k, 4)) for c in rgb)
 
 
-
+# more finishes some metals have in SolidWorks' library (Engine Cover video 37:20, 10:30)
 _EXTRAS = {
     "Aluminum": (("sandblasted aluminum", (0.70, 0.71, 0.72)), ("burnished aluminum", (0.80, 0.80, 0.79)),
                  ("cast aluminum", (0.63, 0.64, 0.65)),
@@ -107,8 +107,8 @@ METAL_SUBFOLDERS = tuple((name, tuple(("%s %s" % (finish, name.lower()), _shade(
                          for name, rgb in _METALS)
 
 
-
-
+# The other folders' subfolders, as SolidWorks' Appearances(color) tree has them (our own colours; the folder and
+# swatch names are SolidWorks' library names as best known without an installed-SolidWorks read: to confirm, see
 # viewdisplay/appearance-library-1126.md)
 _COLOURS = (("black", (0.05, 0.05, 0.05)), ("white", (0.94, 0.94, 0.93)), ("red", (0.78, 0.07, 0.07)),
             ("blue", (0.08, 0.24, 0.72)), ("green", (0.10, 0.52, 0.20)), ("yellow", (0.95, 0.78, 0.10)),
@@ -145,7 +145,7 @@ SUBFOLDERS = {
 }
 
 
-
+# Advanced > Illumination of each library swatch, as SolidWorks' appearance types give them:
 # (diffuse, specular, spread, reflection, blurry, luminous). RealView shows the difference
 # (a metal reflects the studio in its own colour, glass turns mirror-like at a grazing angle).
 _LIGHTS = (
@@ -156,7 +156,7 @@ _LIGHTS = (
     (("transparent plastic",), (0.8, 0.6, 0.15, 0.3, 0.0, 0.0)),
     (("beech", "mahogany"), (0.8, 0.05, 0.9, 0.0, 0.8, 0.0)),
     (("white light", "warm light", "red light", "green light", "blue light", "amber light"),
-     (0.8, 0.1, 0.5, 0.0, 0.0, 1.0)),
+     (0.8, 0.1, 0.5, 0.0, 0.0, 1.0)),        # the Light folder glows (luminous), as SolidWorks' emissive
     (("leather", "nylon", "wax"), (0.8, 0.3, 0.4, 0.1, 0.3, 0.0)),
     (("cotton", "canvas", "denim", "felt", "oak", "maple", "walnut", "cherry", "pine", "cork", "bamboo",
       "sand", "clay", "carbon"), (0.8, 0.05, 0.9, 0.0, 0.8, 0.0)),
@@ -191,8 +191,8 @@ def payload_of(label, rgb, tr):
     return "appearance:" + ",".join("%.4f" % v for v in tuple(rgb) + (tr,) + tuple(light or ()))
 
 
-
-
+# Scenes > its SolidWorks subfolders, by the scene names in style.SCENES
+# (SolidWorks 2024 live read 11-20, item 8: Basic Scenes lists 3 Point Beige ... Soft Box, A to Z)
 SCENE_FOLDERS = (
     ("Basic Scenes", ("3 Point Beige", "3 Point Blue", "3 Point Faded", "3 Point Green", "3 Point Orange",
                       "Backdrop - Ambient White", "Backdrop - Black with Fill Lights",
@@ -212,7 +212,7 @@ def scenes_of(group, order):
     from . import style
     names = dict(SCENE_FOLDERS).get(group, ())
     by_name = {style.SCENES[i][0]: i for i in order}
-    return [by_name[n] for n in names if n in by_name]
+    return [by_name[n] for n in names if n in by_name]       # the folder's own order (A to Z, as SolidWorks)
 
 
 def entries_of(folder):
@@ -251,9 +251,9 @@ def tooltip(label):
 
 
 def scene_icon(index, size=40):
-    ""
-
-
+    """A scene's thumbnail, the way SolidWorks shows a scene as a small picture of it: its own
+    background (the wall fading into the floor), a grey ball standing on the floor with a soft
+    shadow, in a thin frame. Each scene is told apart at a glance (the white ones were all alike as balls)."""
     from . import hidpi as _hidpi
     from . import style
     _label, colours, graded = style.SCENES[index]
@@ -416,8 +416,8 @@ def apply_to(level, obj, sub, rgbt):
 
 
 def drop_menu(obj, sub, rgbt, parent=None, comp=None):
-    ""
-
+    """SolidWorks' drop pop-up: the levels the dropped-on spot has. comp: the assembly component
+    dropped on, which adds SolidWorks' Component (<name>) row (this instance only, in this assembly)."""
     from . import appearance
     levels = ["face", "feature", "body", "part"] if sub.startswith("Face") else ["feature", "body", "part"]
     menu = QtWidgets.QMenu(parent or Gui.getMainWindow())
@@ -624,7 +624,7 @@ def watch_views():
             w.setAcceptDrops(True)
             w.installEventFilter(_dropper)
             w.setProperty("swAppearanceDrops", True)
-
+    # the FeatureManager tree takes appearances too (SolidWorks: "onto the model or FeatureManager tree")
     for tree in Gui.getMainWindow().findChildren(QtWidgets.QTreeView, "SWFeatureTree"):
         port = tree.viewport()
         if not port.property("swAppearanceTreeDrops"):
@@ -634,7 +634,7 @@ def watch_views():
 
 
 # --------------------------------------------------------------------------- the page
-SWATCH = 104
+SWATCH = 104      # the swatch picture, px (SolidWorks 2024: about 110)
 
 
 def _folder_icon(kind="appearance", size=16):
@@ -732,7 +732,7 @@ class Swatches(QtWidgets.QListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("SWAppearanceSwatches")
-
+        # SolidWorks 2024: large swatches one under another, the whole name under each
         self.setViewMode(QtWidgets.QListView.IconMode)
         self.setFlow(QtWidgets.QListView.TopToBottom)
         self.setWrapping(False)
@@ -777,7 +777,7 @@ def page(pane):
     tree = QtWidgets.QTreeWidget()
     tree.setObjectName("SWAppearanceFolders")
     tree.setHeaderHidden(True)
-
+    # SolidWorks: the row picked is light with dark text, not the solid highlight
     tree.setStyleSheet("QTreeView#SWAppearanceFolders::item:selected { background: #cce4f7; color: #000000; }"
                        "QTreeView#SWAppearanceFolders::item:hover:!selected { background: #e5f1fb; }")
     folder, root_icon = _folder_icon("appearance"), _folder_icon("root")
@@ -800,7 +800,7 @@ def page(pane):
     scenes = QtWidgets.QTreeWidgetItem(["Scenes"])
     scenes.setIcon(0, scene_folder)
     scenes.setData(0, ROLE, ("scenes", None))
-    for group, _members in SCENE_FOLDERS:
+    for group, _members in SCENE_FOLDERS:          # SolidWorks: Basic, Studio and Presentation Scenes
         sub = QtWidgets.QTreeWidgetItem([group])
         sub.setIcon(0, scene_folder)
         sub.setData(0, ROLE, ("scenes", group))
@@ -919,7 +919,7 @@ def page(pane):
     def show(item, *args):
         kind, name = item.data(0, ROLE) if item is not None else ("folder", None)
         sw.clear()
-
+        # the tip under the tree speaks of what the list holds, as SolidWorks' does
         note.setText(NOTES.get(kind, NOTE))
         default.setVisible(kind == "folder")
         if kind == "folder":
@@ -937,7 +937,7 @@ def page(pane):
                 s.setToolTip(label)
                 sw.addItem(s)
         else:
-
+            # FreeWorks' own decals and the ones kept with Save Decal...
             from . import decalpm
             for label, picture, saved in decalpm.library():
                 s = QtWidgets.QListWidgetItem(QtGui.QIcon(picture), label)

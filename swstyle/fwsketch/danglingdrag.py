@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' drag repair of a dangling sketch relation or dimension (fix317).
 
+A relation or dimension whose model edge or vertex is gone is dangling: SolidWorks draws a red dot
+where the lost entity was, and dragging that dot onto an edge or vertex of the model re-attaches
+the relation (or dimension) to it. Here the dot sits on the lost external geometry FreeCAD keeps
+(nearest to the sketch point the relation holds, else its middle); dropped on a model edge or
+vertex (element_at), the relations of that external reference move onto the new
+element and the dead reference goes (relationspm.repair_one), one undo step "Repair Dangling
+Relation". Dropped anywhere else, nothing changes and the status bar says where to drop it.
 
-
-
-
-
-
-
-
-
-
-
-
+The dots are a see-through Qt widget over the 3D view (as pointglyphs.py), redrawn after each
+over-defined/dangling refresh (overdefined.py) and on each repaint of the view. Presses come
+through the sketch tools' one application filter (appevents.py), ahead of the model picker.
+"""
 
 _FW_SEEN = set()
 

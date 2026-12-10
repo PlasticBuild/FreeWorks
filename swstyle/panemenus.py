@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menus in the Design Library tab of the Task Pane.
 
-
-
-
-
-
-
-
+- A folder (SolidWorks 2024's root-folder read, R7 A9): Add Existing Folder..., Open Folder...,
+  Forming Tools Folder, Assemblies Folder (ticks kept per folder), New Folder, Delete (to the
+  recycle bin; an added folder is only taken off the list), Rename, Properties.
+- A file: Open, Insert, Rename, Delete (to the recycle bin), Explore; a Toolbox fastener keeps
+  Add to Favorites / Remove from Favorites.
+The Design Library folder itself, the Parts Library and Toolbox cannot be renamed or deleted.
+"""
 
 _FW_SEEN = set()
 

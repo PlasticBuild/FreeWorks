@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' in-context external references for a part edited in an assembly.
 
+A reference to another component's geometry is FreeCAD's dependent copy, a SubShapeBinder in
+the part's body that follows the other component through the assembly. A sketch made on another
+component's face while editing in context (sketch_on_reference) gets one, as SolidWorks makes
+the reference itself.
 
-
-
-
-
-
-
-
-
-
+List External References: each reference with its Feature, Data (the referenced geometry),
+Status (In context / Out of context / Locked / Broken) and Referenced Entity, plus Lock All,
+Unlock All and Break All. Locked is the binder's Frozen mode (the geometry stays as it is now),
+Broken its Detached mode (cut off for good, as SolidWorks warns). The tree marks the features:
+"->" in context, "->?" out of context, "->*" locked, "->x" broken."""
 
 _FW_SEEN = set()
 
@@ -72,8 +72,8 @@ def binders(doc):
 
 
 def prune(doc):
-    ""
-
+    """A reference made for an in-context sketch that was left empty (and so dropped, as
+    SolidWorks drops an empty sketch) goes with it."""
     n = 0
     for b in [o for o in doc.Objects if o.TypeId == "PartDesign::SubShapeBinder"]:
         if getattr(b, "FwInContext", False) and not dependents(b):
@@ -92,7 +92,7 @@ def status(binder):
     if mode == "Detached":
         return "Broken"
     ctx = getattr(binder, "FwContext", "")
-    if ctx:
+    if ctx:     # SolidWorks: in context while the assembly it was made in is open
         want = os.path.normcase(os.path.normpath(ctx))
         for d in App.listDocuments().values():
             if d.FileName and os.path.normcase(os.path.normpath(d.FileName)) == want:
@@ -108,7 +108,7 @@ def status(binder):
 
 
 def referenced_entity(binder):
-    ""
+    """'Face6 of Plate<1>' (as SolidWorks names it), from the binder's support path."""
     if getattr(binder, "FwReferenced", ""):
         return binder.FwReferenced
     out = []
@@ -132,8 +132,8 @@ def dependents(binder):
 
 
 def derived(doc):
-    ""
-
+    """asmpkg346: the features of doc made from another part's file (Insert Part, Mirror Part,
+    Derive Part): SolidWorks lists them in External References with the parent file."""
     out = []
     for o in getattr(doc, "Objects", []):
         try:
@@ -232,7 +232,7 @@ def feature_component(binder):
 
 
 def marks(doc):
-    ""
+    """{label: label with SolidWorks' external reference mark}."""
     out = {}
     from . import asmrefopts
     show_x = asmrefopts.on(asmrefopts.SHOW_X)
@@ -247,8 +247,8 @@ def marks(doc):
 
 
 def component_mark(comp):
-    ""
-
+    """The component's own external reference mark ("Part1<1> ->"), as SolidWorks shows it after
+    the name of a component whose part references another one: "" when it has none."""
     body = _body_of(comp)
     if body is None:
         return ""
@@ -373,14 +373,14 @@ def reference_binder(asm, body, other, sub):
 
 
 def note_context(binder, asm):
-    ""
-
-
+    """The binder's context is the file of the assembly it follows now: one made before the
+    assembly's first save, or an assembly saved under another name (SolidWorks' Save As moves
+    the part's in-context references to the new assembly)."""
     path = asm.Document.FileName or ""
     was = getattr(binder, "FwContext", None)
     if not path or was in (None, path):
         return
-
+    # another assembly that also holds the part is not its context (SolidWorks keeps the reference in the
     # assembly it was made in): only a context with no file yet, or its own assembly saved under a new name
     if not was or _norm(path) in RENAMED.get(_norm(was), ()):
         binder.FwContext = path
@@ -466,7 +466,7 @@ def in_context_items(sketch, obj, name, detach=True):
     _remember_context(binder, asm)
     if binder.ViewObject is not None:
         binder.ViewObject.Visibility = False
-        binder.ViewObject.ShowInTree = False
+        binder.ViewObject.ShowInTree = False    # SolidWorks lists only the sketch (Sketch1->), not the reference
     if not asmrefopts.on(asmrefopts.ALLOW_EXTERNAL):
         binder.addProperty("App::PropertyBool", "FwNoReference", "FreeCAD", "A copy, not an external reference")
         binder.FwNoReference = True
@@ -493,10 +493,10 @@ def _same_edge(a, b):
 
 
 def in_context_many(sketch, items):
-    ""
-
-
-
+    """Convert Entities of several entities at once (edges picked together, a face's loop): the
+    entities of each other component go in ONE reference, as SolidWorks makes one external
+    reference per Convert Entities. items [(object, element)] -> the items with each in-context
+    one replaced by [(binder, EdgeN)], or None when none is in context."""
     groups, order = {}, []
     for obj, name in items:
         try:
@@ -569,9 +569,9 @@ def in_context_many(sketch, items):
 
 
 def toolbar_sketch():
-    ""
-
-
+    """The Sketch command (toolbar, S key, menus) while a part is edited in context with a face of
+    another component picked: the sketch goes on that face through a reference, as SolidWorks
+    does. Returns the sketch, else None (the command then runs as always)."""
     from . import asmmenu, asmtools
     ed = asmtools.editing()
     if not ed:
@@ -588,7 +588,7 @@ def toolbar_sketch():
 
 
 class ExternalRefsDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' External References for (part): the list, Lock All, Break All."""
 
     def __init__(self, doc, title=None, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -599,7 +599,7 @@ class ExternalRefsDialog(QtWidgets.QDialog):
         lay = QtWidgets.QVBoxLayout(self)
         self.table = QtWidgets.QTreeWidget()
         self.table.setObjectName("FW_ExternalRefsList")
-
+        # SolidWorks: the assembly the references were made in, above the list
         self.assembly = QtWidgets.QLabel("")
         self.assembly.setObjectName("FW_ExternalRefsAssembly")
         lay.addWidget(self.assembly)
@@ -709,9 +709,9 @@ def context_of(doc, target=None):
 
 
 def edit_in_context(doc, target=None):
-    ""
-
-
+    """SolidWorks' Edit In Context: a part opened on its own with in-context references opens the
+    assembly they were made in (the open one when it is already open) and edits the part there,
+    on the instance the references belong to. Returns the component, else None."""
     import os
     path, binder = context_of(doc, target)
     if not path:
@@ -755,9 +755,9 @@ def edit_in_context(doc, target=None):
 
 
 def _holder(asm, binder, body):
-    ""
-
-
+    """SolidWorks 2026: the component instance an in-context reference belongs to. Copies of the
+    part (Copy with Mates, Ctrl+drag, patterns) share its file but not its references: the
+    reference keeps following from the instance it was made in, kept by name the first time."""
     comps = ac.components(asm)
     want = getattr(binder, HOLDER_PROP, "")
     if want:
@@ -777,8 +777,8 @@ def _holder(asm, binder, body):
 
 
 def freeze_references(features, on):
-    ""
-
+    """SolidWorks 2026: frozen features lock their external references (List External References
+    shows them Locked); thawed, the references they locked follow again."""
     out = []
     for f in features:
         for b in [f] + list(getattr(f, "OutList", []) or []):
@@ -973,10 +973,10 @@ def _remember_refs(doc):
 
 
 def _mend_attachments(doc):
-    ""
-
-
-
+    """A sketch made on another component's face sits on its reference's face. When that part
+    changes, FreeCAD names the reference's face anew and marks the sketch's face missing (?Face1):
+    the sketch and its feature fail where SolidWorks follows the face. The reference holds only
+    what was picked, so the same face is still there under the same plain name: put it back."""
     mended = []
     for o in doc.Objects:
         try:
@@ -1192,9 +1192,9 @@ def rebind(asm, binders=None):
 
 
 def refresh_stale(asm):
-    ""
-
-
+    """The assembly opened: an in-context reference whose part changed while the assembly was
+    closed reads it again, as SolidWorks updates in-context features when their context opens.
+    FreeCAD does not rebuild it by itself (the changed part was saved, so nothing is touched)."""
     docs, ref_docs, stale = set(), set(), []
     for c in ac.components(asm):
         try:
@@ -1294,7 +1294,7 @@ def follow_binders(asm):
     for d in docs[1:]:
         try:
             # a reference rebuilt in a copied file (Save As with references) names its edges anew
-
+            # and FreeCAD drops the sketch's converted edges: put back on their edges, as SolidWorks
             # keeps the converted entities
             if _restore_refs(d):
                 d.recompute()

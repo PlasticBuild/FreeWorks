@@ -1,34 +1,34 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Convert to Sheet Metal and Insert Bends (Sheet Metal tab).
 
+Convert to Sheet Metal turns a solid into sheet metal, as in SolidWorks:
+- Sheet Metal Parameters: the fixed face, the sheet thickness, Reverse thickness (off: the sheet lies
+  inside the solid's faces), Keep body (the solid stays as a second body), the default bend radius.
+- Bend Edges: the edges that become bends. The faces they join (and the fixed face) become the sheet,
+  the other faces are left open. Where two sheet faces meet on an edge that is not a bend, the
+  corner is ripped (Rip edges found, read-only). Collect all bends adds the solid's rounds as bends.
+  Show callouts labels each bend with its radius and each rip with its gap in the 3D view.
+- Rip Sketches: sketches whose lines, drawn on the solid's faces, rip the sheet there (a slot as wide as
+  the default gap, through the sheet along each line).
+- Corner Defaults for the rips: Open butt (both walls stop short of the corner, the gap between
+  them), Overlap (the bigger wall runs over the other's end), Underlap (the smaller wall does), the
+  default gap and overlap ratio.
+- Custom Bend Allowance (K-Factor) and Custom Relief Type, kept for the flanges made after it.
 
+Insert Bends turns a thin-walled part (a shelled solid) into sheet metal, as in SolidWorks:
+- Bend Parameters: the fixed face or edge, the bend radius (the sheet thickness is the part's).
+  Every sharp edge between two walls becomes a bend. Ignore beveled faces (on by default): chamfers on
+  the sheet's edges stay chamfers; off, the sheet's edges come out square where the fixed side's faces
+  stop. The flat pattern shows those edges square (SheetMetal's unfolder cannot lay a chamfered edge flat).
+- Bend Allowance and Auto Relief, kept for the flanges made after it.
+- Rip Parameters: edges to rip (as the Rip feature: Change Direction, Rip gap), so that a closed
+  box can unfold.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Both build the sheet from the faces on one side of it (the fixed face's side) with the SheetMetal
+add-on's Make Sheet Metal from Solid engine (SheetMetalFromSolid), with FreeWorks' own trimming at
+the rips so that open edges keep their length. The feature is the part's sheet metal start: Flatten,
+Unfold and the flanges read its thickness, bend radius and K-Factor.
+"""
 
 _FW_SEEN = set()
 
@@ -458,9 +458,9 @@ class SWConvertSolid:
 
 
 def _without_holes(faces):
-    ""
-
-
+    """The skin faces with the holes of flat faces taken out (the engine takes only edges with two
+    ends, so a round hole stopped the conversion), and the holes' (wire, normal) to cut through the
+    sheet after: SolidWorks keeps a plate's holes in the sheet metal part."""
     out, holes = [], []
     for f in faces:
         if _plane(f) and len(f.Wires) > 1:
@@ -796,8 +796,8 @@ class _Panel:
         Gui.Selection.addObserver(self)
 
     def _preview(self, on):
-        ""
-
+        """While the PropertyManager is open the result shows with the solid see-through over it,
+        to pick the solid's faces and edges on, as SolidWorks' preview."""
         doc = self.obj.Document
         if on:
             base = self.obj.BaseFeature

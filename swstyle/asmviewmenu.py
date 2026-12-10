@@ -1,26 +1,26 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menus in an assembly (screen read 2, part A), on rcmenus' Builder:
 
+- A1 a component's row in the FeatureManager tree: two icon lines (Open Part, Open Part in
+  Position, Open Drawing, Edit Part, Hide Components, Change Transparency, Suppress, Mate, View
+  Mates, Component Properties... / Zoom to Selection, Component Preview Window, Appearances), then
+  Invert Selection, Go To..., "Component (name)" with its commands, then Create New Folder, Rename
+  tree item, Hide/Show Tree Items..., Collapse Items.
+- A2 a face of a component in the graphics area: three icon lines (the 10 above / Edit Feature,
+  Appearances, Copy Appearance / Select Other, Zoom to Selection, Component Preview Window, Normal
+  To, Fillet, Chamfer), Select Tangency, Selection Tools >, Zoom/Pan/Rotate >, Save Selection >,
+  "Component (name)", "Feature (Fillet1)", "Face".
+- A3 empty space: one icon line, the view commands, Show Hidden Components, Open Drawing,
+  Temporary Fix/Group ([Move Component], [Contour Select Tool] in the long form). No Recent
+  Commands (unlike a part).
+- A4 the Mate PropertyManager (featuremenu asks mate_pm_items): Box Selection, Lasso Selection,
+  Clear Selections, [Select Other on a component], OK, Cancel, Pin Dialog; on a component
+  "Component (name)": Hide, Reference Geometry Display >. No icon rows, no chevron.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The component commands come from the assemblies thread's asmmenu: sw_component_items(comp,
+long_form) and sw_component_rows(comp) when they are there, else component_items and the tree
+menu's entries (fmmenu, which asmmenu wraps). Items are matched by their SolidWorks label.
+"""
 
 _FW_SEEN = set()
 
@@ -46,8 +46,8 @@ T_SHOW_HIDDEN = "Show Hidden Components"
 T_TEMP_FIX = "Temporary Fix/Group"
 T_MOVE = "Move Component"
 
-
-
+# SolidWorks' "Component (name)" section, A1/A2 (more = long form only)
+# SolidWorks 2024 live read (11-19, A1 subassembly row): a virtual component's Save ... (in External File) right
 # under the heading; Dissolve Subassembly after Form New Subassembly; Make Subassembly Flexible / Rigid is on the
 # icon row (row 2), not in the menu (pkg211)
 A1_COMPONENT = (("Hidden Tree Items", False), ("Save Part (in External File)", False),
@@ -60,9 +60,9 @@ A1_COMPONENT = (("Hidden Tree Items", False), ("Save Part (in External File)", F
                 ("Save Selection", False), ("Add to New Folder", False), ("Comment", False), ("Material", False))
 A2_SKIP = ("Hidden Tree Items", "Save Selection", "Add to New Folder")
 INNER_SKIP = ("Float", "Form New Subassembly", "Copy with Mates", "Make Independent", "Delete")
-
+# asmmenu.delete changes the subassembly (Assemblies pkg270). Fix / Float stay off: SolidWorks 2024's menu on a part
 # inside a subassembly has no Fix or Float (read 11-19 A2: Move with Triad, Temporary Fix/Group, ..., Delete), pkg255
-INNER_REACHED = ("Delete", "Form New Subassembly",
+INNER_REACHED = ("Delete", "Form New Subassembly",    # rcmenus Q69: SolidWorks lists it on a nested part (rows 17/19)
                  "Make Independent")    # the part and its subassembly get their own copies (asmpkg357, read A3-3 pending)
 
 
@@ -80,7 +80,7 @@ ROW1 = ("Open Part", "Open Part in Position", "Open Drawing", "Edit Part", "Hide
         "Suppress", "Mate", "View Mates", "Component Properties")
 A1_ROW2 = ("ZoomSelection", "ComponentPreview", "EditAppearance")
 A2_ROW2 = ("EditFeature", "EditAppearance", "CopyAppearance")
-A2_ROW3 = ("SelectOther", "Sketch", "ZoomSelection", "ComponentPreview", "NormalTo", "Fillet", "Chamfer")
+A2_ROW3 = ("SelectOther", "Sketch", "ZoomSelection", "ComponentPreview", "NormalTo", "Fillet", "Chamfer")   # SW 2024 read: Sketch 2nd (pkg212)
 A3_ROW = ("BoxSelect", "LassoSelect", "SelectionFilter", "SelectOther", "Select", "MagnifiedSelection")
 ALIASES = {"float": ("float", "fix"), "hide components": ("hide components", "show components"),
            "suppress": ("suppress", "resolve", "unsuppress"), "isolate": ("isolate", "isolate component"),
@@ -211,7 +211,7 @@ def component_section(comp, skip=(), long_only=()):
         if label in skip:
             continue
         if label == "Move with Triad" and "float" in pool:
-            continue
+            continue        # a fixed component (its item reads Float): SolidWorks leaves Move with Triad out (read 2 A1/A2)
         it = _find(pool, label)
         if it is None or not getattr(it, "enabled", True):
             continue        # nothing greyed: an entry that cannot work on this component is left out (pkg208)
@@ -292,7 +292,7 @@ def _catalog(keys, comp=None):
             continue
         e = rcextras._entry(sh, k)
         if e is not None and k == "EditAppearance":
-
+            # SolidWorks' tip on a component is "Appearances" (the drop-down), as on the tree row
             e = contextbar.Entry(e.key, "Appearances", e.icon, rcextras._tip("Appearances"), e.run, e.enabled)
         if e is not None:
             out.append(e)
@@ -402,7 +402,7 @@ def face_items(item, comp, sub=None):
         from . import asmcore
         sub = sub if sub is not None else comp
         if asmcore.is_subassembly(sub) and item[2].count(".") >= 2:
-
+            # SolidWorks 2024 live read (11-19): a face or edge of a part inside a subassembly: Select Subassembly
             # first (pkg212); the rest of the menu is the part's (pkg213)
             out.append(rcmenus.action("SelectSubassembly", "Select Subassembly", lambda c=sub: _select_only(c)))
     except Exception as _fw_err:
@@ -473,7 +473,7 @@ def face_rows(comp, leaf="Face"):
     if leaf.startswith("Vertex"):
         return (one, [], set())         # a vertex: the component's line only (read 2 D3 has none of its own)
     if leaf.startswith("Edge"):
-
+        # SolidWorks 2024 live read (11-19): an edge of a component has three lines, the middle one Appearances only
         return (one, _catalog(("EditAppearance",)), set(), _catalog(A2_EDGE_ROW3))      # (pkg212)
     return (one, [e for e in _catalog(A2_ROW2) if getattr(e, "enabled", True)], set(),
             [e for e in _catalog(A2_ROW3) if getattr(e, "enabled", True)])
@@ -530,8 +530,8 @@ def empty_row():
 
 
 def edit_assembly_item():
-    ""
-
+    """SolidWorks, while a component is edited in the assembly (Edit Component): "Edit Assembly: Assem1"
+    at the top of the graphics area menu takes you back to the assembly. None when nothing is edited."""
     try:
         from . import asmtools
         e = asmtools.editing()
@@ -562,7 +562,7 @@ def show_view_menu(pos, item):
     partmenu.pick(item)
     leaf = item[2].split(".")[-1]
     name = "AsmEdge" if leaf.startswith("Edge") else "AsmVertex" if leaf.startswith("Vertex") else "AsmFace"
-
+    # SolidWorks 2024 live read (11-19): a face or edge of a part inside a subassembly opens that PART's menu
     # (Component (Plate)), with Select Subassembly first for the subassembly itself (pkg213)
     holder = flexible_holder(item, comp)
     if holder is not None:
@@ -619,8 +619,8 @@ def mate_panel():
 
 
 def pinned(panel):
-    ""
-
+    """Pin Dialog: the Mate PropertyManager stays open for the next mate (SolidWorks: on). The
+    pushpin in its header shows it; panel.fw_pinned keeps it when the header has none."""
     pin = getattr(panel, "pin", None)
     try:
         if pin is not None:
@@ -716,7 +716,7 @@ def bar_for(comp, leaf=None):
     for line in lines:
         out += [e for e in line if getattr(e, "key", "") != "SelectOther"]
     try:
-
+        # quickcfg-1127 (GitHub #5): SolidWorks' component toolbar in the graphics area starts with the Configurations
         # drop-down (the instance's configuration name; a pick shows another one for this instance only). This bar
         # replaced asmmenu's row and left it out, so a click on a component's face offered no way to switch.
         from . import asmmenu, swmenus

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' recent documents with pins: Browse Recent Documents (R) and Browse Recent Folders.
 
-
-
-
-
-
-
-
+R opens a panel at the pointer with two tabs, Documents and Folders. Documents shows the recent
+documents as tiles (the file's own thumbnail when it has one, the name under it). A pin in a tile's
+corner keeps that document at the top of the list for good, as SolidWorks' pushpin does, and a
+click on the pin again lets it go. Folders lists the folders of those documents (pinned ones
+first) and opens the Open dialog there. File > Open Recent lists the pinned documents first too.
+The pins live in the FreeWorks parameters (RecentPinned, RecentPinnedFolders), one path per line.
+"""
 
 _FW_SEEN = set()
 
@@ -219,6 +219,15 @@ class RecentPanel(QtWidgets.QFrame):
         self.list = QtWidgets.QListWidget(self)
         self.list.setObjectName("SWRecentList")
         self.list.setMouseTracking(True)
+        self.quick = None
+        try:        # recentfilter-050: Parts / Assemblies / Drawings and the right-click menu (switch, off by default)
+            from . import recentfilter
+            self.quick = recentfilter.add_row(lay, self.list, self.fill, "SWRecent")
+            if self.quick is not None:
+                self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+                self.list.customContextMenuRequested.connect(lambda pos: recentfilter.panel_menu(self, pos))
+        except Exception as _fw_err:
+            _fw_log("recentdocs.py:recentfilter", _fw_err)
         lay.addWidget(self.list)
         self.list.viewport().installEventFilter(self)
         self.list.itemActivated.connect(self._open)
@@ -233,6 +242,8 @@ class RecentPanel(QtWidgets.QFrame):
     def fill(self, *args):
         self.list.clear()
         folders_tab = self.tabs.currentIndex() == 1
+        if getattr(self, "quick", None) is not None:
+            self.quick.setVisible(not folders_tab)      # recentfilter-050: the quick filter is for documents
         if folders_tab:
             self.list.setViewMode(QtWidgets.QListView.ListMode)
             self.list.setIconSize(QtCore.QSize(16, 16))
@@ -244,6 +255,11 @@ class RecentPanel(QtWidgets.QFrame):
             self.list.setResizeMode(QtWidgets.QListView.Adjust)
             self.list.setMovement(QtWidgets.QListView.Static)
             entries = documents()
+            try:        # recentfilter-050: only the kinds pressed
+                from . import recentfilter
+                entries = [e for e in entries if recentfilter.keep_on(self.list, e[0])]
+            except Exception as _fw_err:
+                _fw_log("recentdocs.py:recentfilter-fill", _fw_err)
         if not entries:
             it = QtWidgets.QListWidgetItem("No recent folders" if folders_tab else "No recent documents")
             it.setFlags(Qt.NoItemFlags)

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Quick Tips: the question-mark button at the right end of the status bar turns on a
+small panel at the bottom right of the graphics area that suggests next steps for what is on
+screen (an empty part, a part with features, a sketch, an assembly, a drawing). A click on a
+suggestion shows where its command is (the CommandManager tab and a red arrow at the button,
+cmdlocate.py), as SolidWorks points at the button. The panel's close box turns Quick Tips off.
 
-
-
-
-
-
-
+The wording is FreeWorks' own.
+"""
 
 _FW_SEEN = set()
 
@@ -222,8 +222,8 @@ class QuickTips(QtCore.QObject):
         self._sync_button()
 
     def keep_last(self):
-        ""
-
+        """SolidWorks has the ? at the far right; items added to the status bar later (Tags, a
+        drawing's units) would push it inward, so it goes back on at the end."""
         b = getattr(self.shell, "status_quicktips", None)
         if b is None or not alive(b):
             return

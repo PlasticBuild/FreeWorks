@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Defeature rules: a list of rules, applied in order (Rules Editor, Apply Rules).
 
+Each rule picks components or geometry and removes or replaces it:
+- Remove internal components (inside another one)
+- Remove components by name (wildcards: bolt*, *washer*)
+- Remove components smaller than a size (the diagonal of the component's box)
+- Remove holes up to a diameter
+- Remove fillets and chamfers up to a radius
+- Replace with bounding box / Replace with cylinder (components by name; * for all)
 
-
-
-
-
-
-
-
-
-
-
-
+The rules are kept between sessions and can be saved to a file and loaded again. Apply Rules runs
+them top to bottom on the components; its log says what each rule did and the preview list what
+each component becomes. The order matters, as in SolidWorks: a component removed by an earlier
+rule is not replaced by a later one."""
 
 _FW_SEEN = set()
 
@@ -32,6 +32,7 @@ import json
 import FreeCAD as App
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 PARAM = "User parameter:BaseApp/Preferences/Mod/SWStyle/Defeature"
 KINDS = (
@@ -42,7 +43,7 @@ KINDS = (
     ("Remove fillets and chamfers up to", "size"),
     ("Replace with bounding box", "name"),
     ("Replace with cylinder", "name"),
-
+    # SolidWorks 2024 rule sets: by custom property and by mass property
     ("Remove components by custom property", "prop"),
     ("Remove components lighter than", "mass"),
 )
@@ -236,8 +237,8 @@ def visuals(comp):
     assembly, else its part's."""
     vo = getattr(comp, "ViewObject", None)
     try:
-        if vo is not None and getattr(vo, "OverrideMaterial", False) and hasattr(vo, "ShapeMaterial"):
-            return [vo.ShapeMaterial], getattr(vo, "Transparency", 0), None
+        if vo is not None and getattr(vo, "OverrideMaterial", False) and linkmat.has(vo):
+            return [linkmat.get(vo)], getattr(vo, "Transparency", 0), None
     except Exception as _fw_err:
         _fw_log("asmdefrules.py:241", _fw_err)
     try:
@@ -250,7 +251,7 @@ def visuals(comp):
 
 
 def propagate_visuals(comp, body):
-    ""
+    """SolidWorks 2024: Propagate visual properties: the new body looks as the component did."""
     if body.ViewObject is None:
         return
     app, transp, _faces = visuals(comp)

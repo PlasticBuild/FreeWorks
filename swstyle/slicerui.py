@@ -2234,7 +2234,7 @@ class SlicerPanel:
         env = clean_env()
         QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-
+            # the parts' names, filaments and colours and the plates, as SolidWorks' Print3D sends them (slicer3mf)
             from . import slicer3mf
             ok, msg, written = slicer3mf.write(self.key, path, env=env)
         finally:

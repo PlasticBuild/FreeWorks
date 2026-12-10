@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sheet-Metal folder and Sheet-Metal1 feature.
 
-
-
-
-
-
-
-
+A sheet metal part gets a "Sheet-Metal" folder holding "Sheet-Metal1" when its first Base Flange is made.
+Edit Feature on Sheet-Metal1 opens the part-wide defaults: Sheet Metal Gauges (Use gauge table), Bend
+Parameters (Fixed face or edge, Thickness, Reverse direction, Bend radius, Override thickness and radius),
+Bend Allowance and Auto Relief. They are kept on the first Base Flange (smbaseflange), where the
+flat pattern and the flanges made later read them. OK carries a new thickness to every Tab, and a new
+bend radius and relief to every bend still on the old defaults (Use default radius).
+"""
 
 _FW_SEEN = set()
 

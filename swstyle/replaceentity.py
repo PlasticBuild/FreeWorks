@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Replace Entity (Tools > Sketch Tools > Replace Entity).
 
-
-
-
-
-
-
-
-
-
+Pick the sketch entity to replace, then the entity that replaces it. The check moves the old
+entity's relations and dimensions onto the new one, each point to the new entity's nearest point
+(a line's ends to an arc's ends, say), and leaves out those that cannot apply to it (a Vertical on
+an arc). The new entity also takes over the old one's geometry id, which FreeCAD's naming of
+faces and edges follows: features after the sketch that used faces or edges made by the old
+entity (a fillet on its edge, a face picked for a plane) keep finding them. The old entity is
+then deleted, or kept as construction geometry with "Make construction". One Undo step; the cross
+leaves the sketch as it was.
+"""
 
 _FW_SEEN = set()
 
@@ -202,7 +202,7 @@ class ReplacePage(sketchtoolpm.ToolPage):
         if item is None or item.geo < 0:
             return
         if item.pos in (START, END, MID) and dimtools._kind(self.sketch.Geometry[item.geo]) != "point":
-            return
+            return                       # a point of an entity: SolidWorks takes entities only
         name = relationspm._entity_names(self.sketch.Geometry)[item.geo]
         if self.active is self.old_box:
             if item.geo == self.new:

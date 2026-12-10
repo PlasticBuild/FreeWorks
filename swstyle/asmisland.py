@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A drag solves only the components it can move (SolidWorks moves what the dragged component is
+mated to and leaves the rest of a large assembly alone).
 
+FreeCAD's drag puts every mate of the assembly into its solver when the drag starts (a whole
+solve, 3.9 s on a 301-part assembly) and solves all of them again on every pointer move (about
+0.5 s each), then sets the placement of every component. A component can only move with the
+ones joined to it by mates, up to the fixed components: those mates are all the drag needs. For
+the drag, the other mates are switched off (Suppressed) and come back as they were once the drag
+has ended and FreeCAD has closed its undo step, so Undo and the saved file never see it.
 
-
-
-
-
-
-
-
-
+Only for assemblies with many mates, no flexible subassembly, and no undo step open."""
 
 _FW_SEEN = set()
 
@@ -130,7 +130,7 @@ def begin(asm, comp):
             return False
         off = []
         STATE.update(doc=doc.Name, off=off, active=True)
-        _freeze_trees()
+        _freeze_trees()     # SolidWorks shows the mates as they are while a drag runs (no grey rows)
         from . import asmgen
         asmgen.OVERLAY_HOLD.append(True)     # the mate rows' marks as before the drag
         STATE["topo"] = asmgen.topo(doc)

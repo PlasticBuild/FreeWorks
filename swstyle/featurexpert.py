@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FeatureXpert, a rough match: the What's Wrong box's repair of failed fillets, chamfers and drafts.
 
-
-
-
-
-
-
+SolidWorks' FeatureXpert changes constant-radius fillets and neutral-plane drafts until they
+rebuild. Here a failed Fillet's Radius, a Chamfer's Size (and Size2) and a Draft's Angle are made
+smaller step by step (a Draft first tries the other pull direction) until the feature rebuilds.
+When nothing works the feature keeps its own values. All of it is one undo step (FeatureXpert).
+Options > General > Enable FeatureXpert off: the button is greyed, as in SolidWorks.
+"""
 import FreeCAD as App
 
 STEP = 0.8

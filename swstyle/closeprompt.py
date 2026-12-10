@@ -1,14 +1,14 @@
-""
+"""SolidWorks' close prompt in place of FreeCAD's.
 
+Closing the last window of a changed part, Window > Close All and File > Exit ask once, in one box:
+"Save modified documents" with the changed documents listed (each with a tick box) and the buttons
+Save All, Don't Save and Cancel. Save All saves the ticked documents (Save As for a part never saved),
+Don't Save closes without saving, Cancel keeps everything open.
 
-
-
-
-
-
-
-
-
+FreeCAD asks in MDIView::canClose / MainWindow::closeEvent; FreeWorks answers first from a Close event
+filter on the main window and on each document window, saves or marks the documents unchanged
+(Gui Document.Modified = False), so FreeCAD finds nothing to ask about.
+"""
 
 _FW_SEEN = set()
 
@@ -53,7 +53,7 @@ def _name(doc):
 
 
 def _link_blue():
-
+    # the heading and command-link blue: SW's dark blue on Light, a light blue on Dark and AMOLED (DLG-1)
     try:
         from . import style
         if style.dark():
@@ -64,12 +64,12 @@ def _link_blue():
 
 
 class SaveModifiedBox(QtWidgets.QDialog):
-    ""
+    """SolidWorks' two close boxes.
 
-
-
-
-
+    One changed document: a task box (warning icon, "Save modified documents", one line of text, the
+    command links "Save all" and "Don't Save" with their sub-lines, Cancel in a grey footer).
+    Several: "Save Modified Documents" with a table (tick, Filename, Read-only, In Use By) and the buttons
+    Save All (Save Selected when one is unticked), Don't Save, Cancel and Help."""
 
     def __init__(self, docs, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -256,7 +256,7 @@ class SaveModifiedBox(QtWidgets.QDialog):
 
 
 def _file_name(doc):
-    ""
+    """SolidWorks lists Part1.SLDPRT even before the first save: name plus extension."""
     return os.path.basename(doc.FileName) if doc.FileName else doc.Label + ".FCStd"
 
 
@@ -298,8 +298,30 @@ def ask(docs):
     return answer, (chosen if chosen is not None else ([] if answer != SAVE else list(docs)))
 
 
+REBUILD_PARAM = "CloseSaveRebuildPrompt"     # closesave-050, off by default
+
+
+def rebuild_first(doc):
+    """closesave-050: Save All in this box saves as File > Save does (swsave.save): a document whose features need a
+    rebuild asks SolidWorks' "Rebuild and save the document (recommended)" question first, and one with rebuild
+    errors asks whether to save anyway (Options: Warn me when saving documents with rebuild errors). Cancel there
+    cancels the close, as it cancels the save. Before this, Save All saved without either question.
+    Off by default: Mod/FreeWorks/CloseSaveRebuildPrompt (bool). True to go on with the save."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(REBUILD_PARAM, False):
+            return True
+        from . import rebuildsave
+        if not rebuildsave.ask(doc):
+            return False
+        if not rebuildsave.ask_errors(doc):
+            return False
+    except Exception as _fw_err:
+        _fw_log("closeprompt.py:rebuild", _fw_err)
+    return True
+
+
 def _save(doc):
-    ""
+    """True when saved; Save As (FreeWorks' box) for a document without a file."""
     try:
         try:
             from . import drawings
@@ -307,7 +329,7 @@ def _save(doc):
         except Exception:
             holding = None
         if holding:
-            return bool(drawings.save_as_first(doc))
+            return bool(drawings.save_as_first(doc))    # its first Save is Save As, as SolidWorks
         try:
             from . import filecmds
             read_only = bool(doc.FileName) and filecmds.is_read_only(doc)
@@ -318,6 +340,8 @@ def _save(doc):
             QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save", filecmds.read_only_message(doc))
             return True
         if doc.FileName:
+            if not rebuild_first(doc):  # closesave-050: the same rebuild questions as File > Save
+                return False
             from . import filelock      # fh163: a file changed on disk after it was opened here: ask first
             if not filelock.save_over_ok(doc):
                 return False
@@ -331,7 +355,7 @@ def _save(doc):
 
 
 def _cancel_button():
-    ""
+    """The Cancel button of the open task panel (FreeCAD's or a FreeWorks PropertyManager)."""
     mw = Gui.getMainWindow()
     for box in mw.findChildren(QtWidgets.QDialogButtonBox):
         button = box.button(QtWidgets.QDialogButtonBox.Cancel)
@@ -341,12 +365,12 @@ def _cancel_button():
 
 
 def _leave_edit(docs):
-    ""
+    """Close an open sketch or feature edit, as FreeCAD does while closing: leaving it can change
+    the part again, which would bring FreeCAD's own prompt up after ours.
 
-
-
-
-
+    A sketch is kept (Exit Sketch); a feature PropertyManager is cancelled, as SolidWorks does when a
+    part closes with one open. FreeCAD's resetEdit would keep the half-made feature: Ctrl+W on a
+    part with Extrude open added the extrude as a new solid body."""
     for doc in (docs if docs is not None else App.listDocuments().values()):
         try:
             gdoc = Gui.getDocument(doc.Name)
@@ -443,6 +467,49 @@ def _doc_of(sub):
     return None, False
 
 
+def _drawing_of_sheet(sub):
+    """drwclose050: the drawing document whose LAST sheet window sub is, or None. A SolidWorks drawing has only its
+    sheet, so closing the sheet closes the drawing; FreeCAD kept the document open and its empty 3D window came up
+    in the sheet's place. Only a document that is just a drawing (no part geometry) counts."""
+    try:
+        w = sub.widget()
+        if w is None or "MDIViewPage" not in w.metaObject().className():
+            return None
+        from . import windowmenu
+        area = windowmenu.mdi()
+        if area is None:
+            return None
+        pairs = windowmenu._drawing_model_windows(area, list(area.subWindowList()))
+        for model, sheet in pairs.items():
+            if sheet is not sub:
+                continue
+            doc = windowmenu.document_of(model)
+            if doc is None or any(o.isDerivedFrom("Part::Feature") for o in doc.Objects):
+                return None
+            gdoc = Gui.getDocument(doc.Name)
+            if gdoc is None or len(gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage")) != 1:
+                return None             # another sheet of it is still open
+            return doc
+    except Exception as _fw_err:
+        _fw_log("closeprompt.py:drawing_of_sheet", _fw_err)
+    return None
+
+
+def _close_drawing_left(name):
+    """After its last sheet window closed: the drawing document goes too (already asked about)."""
+    try:
+        if QtCore.QCoreApplication.closingDown() or name not in App.listDocuments():
+            return
+        gdoc = Gui.getDocument(name)
+        if gdoc is not None and gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
+            return                      # a sheet came back (undo of the close, a script)
+        if gdoc is not None:
+            gdoc.Modified = False
+        App.closeDocument(name)
+    except Exception as _fw_err:
+        _fw_log("closeprompt.py:close_drawing_left", _fw_err)
+
+
 def close_all():
     """Window > Close All: one prompt for every changed document, then the windows close."""
     if settle(None):
@@ -462,8 +529,16 @@ class _CloseFilter(QtCore.QObject):
                     return True
                 return False
             doc, last = _doc_of(obj)
+            if doc is None and not QtCore.QCoreApplication.closingDown():
+                drawing = _drawing_of_sheet(obj)
+                if drawing is not None:
+                    if not settle([drawing]):
+                        event.ignore()
+                        return True
+                    QtCore.QTimer.singleShot(0, lambda name=drawing.Name: _close_drawing_left(name))
+                    return False
             if doc is not None and _feature_open(doc):
-
+                # SolidWorks does not close a part while a feature PropertyManager is open
                 event.ignore()
                 return True
             if doc is not None and last and not settle([doc]):

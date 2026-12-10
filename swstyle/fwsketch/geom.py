@@ -69,9 +69,9 @@ def _angle_between(a, b):
 
 
 def arc_transition_for(direction, away):
-    ""
-
-
+    """Which arc the pointer asks for when it leaves the start point in direction away, given the
+    previous segment's direction (SolidWorks' intent zones): 'tangent' along it (ahead or back),
+    'perpendicular_l' / 'perpendicular_r' sideways."""
     along = direction[0] * away[0] + direction[1] * away[1]
     side = direction[0] * away[1] - direction[1] * away[0]
     if abs(along) >= abs(side):

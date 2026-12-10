@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Tools > Toolbox menu: Beam Calculator, Bearing Calculator, Cams, Grooves, Structural Steel and
+Configure (the Toolbox Settings).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Beam Calculator: a beam's deflection or bending stress for the usual load cases (cantilever, simply supported,
+  fixed at both ends; a point load, a uniform load, an end moment). Pick the load type and the calculation
+  (Deflection or Stress), get the moment of inertia and section modulus from a Structural Steel size (Primary
+  or Secondary axis) or type them in, then pick the one value to solve for and press Solve: any one of the
+  load, the length, the moment of inertia (section modulus for stress), or the deflection (stress).
+- Bearing Calculator: the rating life of a Toolbox bearing (ISO 281): the bearing's basic dynamic load rating C,
+  the equivalent load, the speed and the reliability give the life in millions of revolutions and in hours.
+- Cams: a circular plate cam with a translating roller follower. Setup (follower diameter, starting radius,
+  rotation direction), Motion (rows of Dwell, Harmonic, Cycloidal, Uniform or 3-4-5 Polynomial motion, each
+  to its ending radius over its degrees, adding up to 360), Creation (blank thickness, hub, bore). Create makes
+  the cam as a new part: its profile a sketch, padded.
+- Grooves: an O-ring groove or a retaining ring groove on the cylindrical face picked (a shaft or a bore), its
+  size from the face (DIN 471/472 groove diameter and width; O-ring grooves for a static radial seal), at a
+  distance from the end face picked (or the cylinder's nearer end). Create adds a Groove feature to the part.
+- Structural Steel: a standard section (ISO / EN, ANSI Inch) with its section properties (area, moments of
+  inertia, section moduli, radii of gyration, mass per length); Create puts its sketch in the part, on the
+  plane or face picked (else the Front Plane), or in the sketch being edited.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -686,7 +686,7 @@ if Gui is not None:
             return section_properties(face, w)
 
     class StructuralSteel(QtWidgets.QDialog):
-        ""
+        """SolidWorks' Toolbox Structural Steel: a section, its properties, Create."""
 
         def __init__(self, parent=None, pick=None):
             super().__init__(parent or Gui.getMainWindow())
@@ -767,7 +767,7 @@ if Gui is not None:
             return made
 
     class BeamCalculator(QtWidgets.QDialog):
-        ""
+        """SolidWorks' Toolbox Beam Calculator."""
 
         def __init__(self, parent=None):
             super().__init__(parent or Gui.getMainWindow())
@@ -911,7 +911,7 @@ if Gui is not None:
             return got
 
     class BearingCalculator(QtWidgets.QDialog):
-        ""
+        """SolidWorks' Toolbox Bearing Calculator (ISO 281 rating life)."""
 
         def __init__(self, parent=None):
             super().__init__(parent or Gui.getMainWindow())
@@ -988,7 +988,7 @@ if Gui is not None:
             return L, h
 
     class Cams(QtWidgets.QDialog):
-        ""
+        """SolidWorks' Toolbox Cams: Setup, Motion and Creation tabs, Create."""
 
         def __init__(self, parent=None):
             super().__init__(parent or Gui.getMainWindow())
@@ -1082,7 +1082,7 @@ if Gui is not None:
             self._kind()
 
         def _kind(self):
-            ""
+            """What the cam and follower types ask for (SolidWorks shows only the fields that apply)."""
             linear = self.ctype.currentText() == "Linear"
             self.setWindowTitle("Cam - " + self.ctype.currentText())
             model = self.follower_type.model()
@@ -1168,7 +1168,7 @@ if Gui is not None:
             return body
 
     class Grooves(QtWidgets.QDialog):
-        ""
+        """SolidWorks' Toolbox Grooves: O-ring and retaining ring grooves on the cylindrical face picked."""
 
         def __init__(self, parent=None):
             super().__init__(parent or Gui.getMainWindow())

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
-
-
-
-
+"""SolidWorks' Flat-Pattern PropertyManager (Edit Feature on Flat-Pattern1) and the settings it drives:
+- Parameters: Fixed face (a flat face of the part; empty = the Base Flange's), Merge faces (the flat's
+  faces in the bend regions merge with the flat walls), Simplify bends (curved edges the bends leave in
+  the flat become straight lines), Show slit (a slit at each end of every bend line), Recreate flat pattern.
+- Corner Options: Corner treatment (tiny edges at the flat's corners are taken out and straight runs
+  merged).
+- Grain direction: a straight edge; the bounding box lines up with it.
+- Faces to Exclude: faces left out of the flat (with the sheet behind them).
+smflatten.FlatPattern.execute reads them through fixed(), shape_for() and finish().
+"""
 
 _FW_SEEN = set()
 

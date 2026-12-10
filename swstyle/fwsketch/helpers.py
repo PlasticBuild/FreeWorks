@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Hidden helper geometry: construction entities FreeWorks adds so that a SolidWorks relation
+FreeCAD has no constraint for holds exactly (review 1119).
 
+- An arc's Midpoint relation: a point on the arc stays at its middle. FreeCAD has no such
+  constraint. The point gets On edge plus a hidden construction circle centred on it through
+  both arc ends: the point is as far from one end as from the other.
+- An arc slot's centre arc: centre on the slot centre and both ends on the cap centres is one
+  equation more than the geometry needs (FreeCAD reports a partially redundant relation, and every
+  solve of the sketch costs about 0.1 s more). One end goes on a hidden line from the slot centre
+  to that cap's centre instead.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+A helper is tagged (a GeometryStringExtension named TAG whose value is "kind:n", n being how many
+relations hold it) and sits on the sketch's hidden visual layer, so it is not drawn and cannot be
+picked. The relations lists leave out its relations, entity names do not count it, snapping does not
+see it, and once its owner is deleted (fewer than n relations left) it is deleted too.
+"""
 
 import FreeCAD as App
 import Part
@@ -30,13 +30,13 @@ from . import inference as I
 TAG = "fw-helper"
 HIDDEN_LAYER = 2            # ViewProviderSketch's hidden visual layer
 MIDPOINT_GROUP = "FWMidArc_"    # the arc Midpoint relation's constraints: one row in the relations lists
-INTERSECTION_GROUP = "FWInter_"
+INTERSECTION_GROUP = "FWInter_"  # fix279: a point on two curves at their crossing, SolidWorks' Intersection
 
 
 def name_intersections(sketch, first):
-    ""
-
-
+    """fix279: the point-on-curve pairs among the relations from index first that put one point
+    on two different curves (a point placed where they cross) are SolidWorks' one Intersection
+    relation: named FWInter_<k>_0/1 so the relations lists show one Intersection row."""
     try:
         cons = sketch.Constraints
         groups = {}
@@ -190,9 +190,9 @@ def lock_arc_midpoint(sketch, geo, pos, arc, on_edge=None):
 
 
 def lock_new_arc_midpoints(sketch, suggestions, geo, pos, first_new):
-    ""
-
-
+    """After a tool's automatic relations on point (geo, pos): an On edge relation (added from
+    index first_new) onto a circular arc whose middle the point sits on becomes SolidWorks' Midpoint.
+    Not when the point is also held level with the arc's centre (a quadrant: already exact)."""
     if any(s.type in ("Horizontal", "Vertical") and s.pos == I.MID for s in suggestions):
         return
     for i in range(first_new, len(sketch.Constraints)):

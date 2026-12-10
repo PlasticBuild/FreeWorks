@@ -45,7 +45,7 @@ KEEP = 2
 
 
 def network_off():
-    ""
+    """FREEWORKS_NO_NET=1 (test runs): no update check or download goes to the network (extapps/67)."""
     return os.environ.get("FREEWORKS_NO_NET", "") not in ("", "0")
 
 

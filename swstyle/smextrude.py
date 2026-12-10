@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Extrude and Extruded Cut in a sheet metal part, as SolidWorks:
+- Direction 1 "Link to thickness": the depth is the sheet's thickness and follows it (Extrude and Cut).
+- Extruded Cut: "Normal cut" (on by default) with "Optimize geometry": the cut's walls are made square to
+  the sheet, so the part unfolds and is cut as a laser would. The Normal Cut engine (smnormalcut) does
+  the work in a Normal Cut feature right after the cut, made or updated when the panel closes.
 
-
-
-
-
-
-
-
+register() (smengine) starts a light watch: when an Extrude or Extruded Cut panel of a sheet metal part
+opens, install() adds the rows to it. Nothing changes outside a sheet metal part.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -172,7 +172,7 @@ def finish(doc_name, name):
     nc.FaceGroups = [0] * len(pts)
     nc.GroupCount = 1
     nc.OptimizeGeometry = feat.SWOptimizeGeometry
-    smnormalcut.hide_row(nc)
+    smnormalcut.hide_row(nc)        # SolidWorks shows only the Extruded Cut
     doc.recompute()
 
 

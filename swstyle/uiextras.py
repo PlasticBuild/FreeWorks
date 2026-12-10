@@ -1,7 +1,7 @@
-""
-
-
-
+"""SolidWorks' View > Workspace (Default, Widescreen, Dual Monitor), View > User Interface (Dynamic
+Reference Visualization Parent/Child, Task Pane, MotionManager), View > Touch Mode and
+Window > Span Displays (menus-sldresu.txt lines 585-597 and 1147). Each is remembered between
+sessions in the SolidWorksStyle/Interface parameters."""
 
 _FW_SEEN = set()
 
@@ -63,10 +63,10 @@ def _second_screen():
 
 
 def set_workspace(name):
-    ""
-
-
-
+    """Default: the FeatureManager pane at its width, the Task Pane sliding. Widescreen: the
+    FeatureManager pane twice as wide (SolidWorks spreads the tree and the PropertyManager side by
+    side on a wide screen) and the Task Pane kept open. Dual Monitor: the FeatureManager pane floats on
+    the second display (with one display it does what Widescreen does)."""
     if name not in WORKSPACES:
         name = "Default"
     _param().SetString("Workspace", name)
@@ -194,8 +194,8 @@ def tab_row_shown():
 
 
 def set_tab_row(on):
-    ""
-
+    """SolidWorks: View > User Interface > MotionManager unticked takes the Model / Motion Study tabs
+    away as well; ticked brings them back. Remembered for the next session."""
     _param().SetBool("ModelTabsHidden", not on)
     tb = _tab_row()
     if tb is not None:
@@ -217,13 +217,13 @@ def motion_manager_shown():
 
 
 def set_motion_manager(on):
-    ""
-
-
+    """SolidWorks' MotionManager bar under the graphics area. With a motion study it is the study's
+    pane (asmmotion.py); without one, the bar says how to start a study, as SolidWorks' empty
+    Motion Study tab does."""
     _param().SetBool("MotionManager", bool(on))
     if _tab_row() is not None:
         if on and not tab_row_shown():
-            set_tab_row(True)
+            set_tab_row(True)                   # SolidWorks: the tabs come back; a study opens from its tab
             _param().SetBool("MotionManager", False)
             return
         if not on:
@@ -262,7 +262,7 @@ def set_motion_manager(on):
         label = QtWidgets.QLabel("No motion study yet: Insert > New Motion Study starts one in an assembly.", box)
         lay.addWidget(label)
         button = QtWidgets.QPushButton("New Motion Study", box)
-
+        # asmmotion registers SWStyle_NewMotionStudy (the FreeWorks_ name was never registered: dead button)
         button.clicked.connect(lambda: Gui.runCommand("SWStyle_NewMotionStudy", 0)
                                if "SWStyle_NewMotionStudy" in Gui.listCommands() else None)
         button.setEnabled("SWStyle_NewMotionStudy" in Gui.listCommands())
@@ -277,10 +277,10 @@ def set_motion_manager(on):
 
 # --------------------------------------------------------------------------- Dynamic Reference Visualization
 class _ReferenceArrows(QtWidgets.QWidget):
-    ""
-
+    """SolidWorks' Dynamic Reference Visualization: hover a feature in the tree and arrows run to its
+    parents (blue, up) and its children (purple, down). Drawn over the tree, see-through for the mouse."""
     PARENT = QtGui.QColor(0, 102, 204)
-    CHILD = QtGui.QColor(128, 0, 160)
+    CHILD = QtGui.QColor(128, 0, 160)      # drv-1120b: purple, as SolidWorks (parents blue)
 
     def __init__(self, tree):
         super().__init__(tree.viewport())
@@ -384,7 +384,7 @@ class _ReferenceArrows(QtWidgets.QWidget):
 
 
 def reference_visualization(kind):
-    return _param().GetBool("RefVis" + kind, False)
+    return _param().GetBool("RefVis" + kind, False)      # drv-1120: SolidWorks starts with the arrows off
 
 
 def set_reference_visualization(kind, on):
@@ -431,9 +431,9 @@ class _RotationLock(QtCore.QObject):
 
 
 class TouchBar(QtWidgets.QToolBar):
-    ""
-
-
+    """SolidWorks' Touch Mode toolbar down the side of the graphics area: Escape, Shift, Ctrl, Delete,
+    Multi-select, Undo and Lock 3D Rotation, big enough for a finger. Shift and Ctrl latch, so a tap
+    adds to the selection or snaps as the held key would."""
     NAME = "SWTouchBar"
 
     def __init__(self, parent):
@@ -562,8 +562,8 @@ def spanning():
 
 
 def set_span_displays(on):
-    ""
-
+    """SolidWorks' Window > Span Displays: the window stretches across every display; off puts
+    it back where it was. Greyed with one display, as SolidWorks greys it."""
     mw = _mw()
     if mw is None:
         return
@@ -594,9 +594,9 @@ def add_span_action(menu):
 
 # --------------------------------------------------------------------------- the User Interface submenu
 def fill_user_interface(menu, shell, drawing=False):
-    ""
-
-
+    """SolidWorks' order: FeatureManager Tree Area (F9) | Dynamic Reference Visualization (Parent),
+    (Child) | Toolbars (F10) | Task Pane | MotionManager | Status Bar. On a drawing (menus-sldresu.txt
+    2756-2763) no reference arrows, and Rulers and Zone Lines after Status Bar."""
     from . import swmenus
     for name, label in (("SWStyle_FeatureManagerArea", "FeatureManager Tree Area"),):
         item = swmenus._command_item(name, label)
@@ -641,8 +641,8 @@ def touch_mode_item(label):
 
 # --------------------------------------------------------------------------- start / stop
 def install():
-    ""
-
+    """Brings back what was on last session: the workspace, the Task Pane tick, Touch Mode and the
+    reference arrows. SolidWorks' toolbars come back through swtoolbars.restore."""
     try:
         s = _shell()
         if s is not None:

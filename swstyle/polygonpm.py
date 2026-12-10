@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Edit Polygon.
 
-
-
-
-
-
-
-
-
+Pick a side of a polygon (FreeCAD's polygon: equal sides with their corners on
+a construction circle) and Edit Polygon opens its Parameters: number of sides,
+inscribed or circumscribed circle, centre X and Y, circle diameter and angle.
+Each change redraws the polygon at once; the check keeps it, the cross puts
+the old one back. The construction circle stays (with whatever dimensions and
+relations it has), only the sides are drawn again. New Polygon closes the page
+and starts FreeCAD's polygon tool.
+"""
 
 _FW_SEEN = set()
 
@@ -27,7 +27,7 @@ import math
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from . import unitbox
+from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 from . import geomkeep
@@ -38,9 +38,9 @@ def _is_line(sketch, g):
 
 
 def find_polygon(sketch, line):
-    ""
-
-
+    """(circle, [sides in order], mode) for the polygon that line belongs to, else None.
+    mode, SolidWorks' meaning: 'inscribed' (the circle inside, touching the sides) or
+    'circumscribed' (the circle through the corners, FreeCAD's polygon)."""
     if not _is_line(sketch, line):
         return None
     on_circle, tangent = {}, {}

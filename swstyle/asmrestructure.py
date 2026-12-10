@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' assembly structure editing in the FeatureManager tree (drag and drop):
 
+- Drag a component up or down among its neighbours: Reorder (the tree order, also the BOM's
+  assembly order).
+- Drag components onto a subassembly: they move into it (into the subassembly's file, where they
+  are now in the window). Mates among them go with them; mates to the rest of the assembly stay
+  here and hold the components inside the subassembly.
+- Drag a subassembly's component out onto the top assembly (or between top-level rows): it moves
+  up a level, its mates come with it.
+- Drag a component of one subassembly onto another: out of the first, into the second.
 
-
-
-
-
-
-
-
-
-
-
+Form New Subassembly, Dissolve Subassembly and Make Subassembly Flexible / Rigid are on the
+right-click (asmcomp, asmmenubar, asmmenu). Every drag is one Undo step in the top assembly."""
 
 _FW_SEEN = set()
 

@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' five rectangle types on stock FreeCAD (DrawSketchHandlerRectangle.h, Diagonal,
+CenterAndCorner and ThreePoints methods, with package 29's centre).
 
+Corner: click (or press) one corner, click (or release) the opposite one. Four lines joined at
+the corners, two Horizontal and two Vertical, width and height read out while drawing.
+Center: click the centre, then a corner.
+3 Point Corner: two corners (the first side, at any angle), then the width.
+3 Point Center: the centre, the middle of a side (the angle and half the width), then a corner.
+Parallelogram: two corners, then the third (sides Parallel two by two).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+SolidWorks' "Add construction lines" (the Rectangle PropertyManager): From Corners (the
+diagonals) or From Midpoints (lines joining the middles of opposite sides). On by default for the
+two centre types, off for the others; the centre types put a centre point at the Midpoint of a
+construction line. Start values: Mod/Sketcher/General RectangleConstructionLines (Corner, 3 Point
+Corner, Parallelogram), RectangleConstructionLinesCenter (the centre types; CenterRectangleDiagonals
+off, the Options box, turns it off too), RectangleConstructionLinesFrom. The page sets the running
+tool's add_lines / lines_from / construction at once. The first and last click get their
+automatic relations."""
 
 import math
 
@@ -39,9 +39,35 @@ CENTERED = (CENTER, THREE_CENTER)
 THREE_CLICKS = (THREE_CORNER, THREE_CENTER, PARALLELOGRAM)
 
 
+BARE_GROUP = "User parameter:BaseApp/Preferences/Mod/Sketcher/Snap"
+BARE_OPTION = "FwAutoOffBareRectangle"
+
+
+def bare_rectangle():
+    """SolidWorks: with Tools > Sketch Settings > Automatic Relations off, a rectangle (every kind)
+    is placed with no Horizontal, Vertical, Parallel, Perpendicular or Equal of its own (SW read
+    sw-snap-01b s09 auto_off: 0 relations). The corners still join. Option off by default: the
+    stock tool keeps its sides' relations."""
+    try:
+        if not App.ParamGet(BARE_GROUP).GetBool(BARE_OPTION, False):
+            return False
+        from .toolbase import automatic_relations
+        return not automatic_relations()
+    except Exception:
+        return False
+
+
 def diagonals():
-    ""
+    """SolidWorks' "Add construction lines" for the Center Rectangle (relations stock-06)."""
     return param_bool(GENERAL_GROUP, "CenterRectangleDiagonals", True)
+
+
+def centre_on_diagonals():
+    """SolidWorks: the Center Rectangle's centre point is Coincident with each construction diagonal
+    (sw-snap-02 t12 auto_on: two Coincident rows, Pt to each diagonal; no Midpoint). Off by default:
+    the centre stays at the Midpoint of the first diagonal (package 29). Mod/Sketcher/General
+    FwCenterRectOnDiagonals."""
+    return param_bool(GENERAL_GROUP, "FwCenterRectOnDiagonals", False)
 
 
 def start_lines(method):
@@ -118,7 +144,7 @@ class RectangleTool(SketchTool):
             k = dot(sub(pos, b), v)
             return add(b, mul(v, length(u) * (1.0 if k >= 0 else -1.0)))
         if self.method == PARALLELOGRAM:
-
+            # SolidWorks 2025 SP2: the second side as long as the first, at the angle the pointer gives
             d = sub(pos, b)
             if length(d) < 1e-12:
                 return pos
@@ -154,7 +180,7 @@ class RectangleTool(SketchTool):
                 self.preview([], construction=[[end, pos]], points=[self.anchor])
                 self.readout(pos, "L = %s" % fmt_length(2.0 * length(sub(pos, self.anchor))))
             elif self.method == THREE_CORNER:
-
+                # SolidWorks: the first side's length and angle, "d = 139.65, a = 113.75°"
                 self.preview([[self.anchor, pos]])
                 rel = sub(pos, self.anchor)
                 angle = math.degrees(math.atan2(rel[1], rel[0])) % 360.0
@@ -168,7 +194,7 @@ class RectangleTool(SketchTool):
         self.snapper.set_reference(self.second if three else self.anchor)
         d = self.snap(p, px, allow_angle=self.method == PARALLELOGRAM)
         pos = d.position
-
+        # SolidWorks 2025 SP2: Shift held while the rectangle is sized makes it a square (an
         # Equal relation on two sides); the Parallelogram gets equal sides at its own angle
         self.square = shift_held()
         if self.square:
@@ -181,7 +207,7 @@ class RectangleTool(SketchTool):
                      points=[self.center] if self.method in CENTERED else [])
         w, h = length(sub(c[1], c[0])), length(sub(c[2], c[1]))
         if self.method in (CORNER, CENTER):
-
+            # width and height, as SolidWorks shows them while a rectangle is drawn
             self.readout(pos, "x = %s, y = %s" % (fmt_length(w), fmt_length(h)))
         else:
             self.readout(pos, "%s x %s" % (fmt_length(w), fmt_length(h)))
@@ -279,7 +305,9 @@ class RectangleTool(SketchTool):
             cs = []         # one add for all: each add solves and redraws the whole sketch (review 1119 perf2)
             for i in range(4):
                 cs.append(Sketcher.Constraint("Coincident", first + i, I.END, first + (i + 1) % 4, I.START))
-            if method in (CORNER, CENTER):
+            if bare_rectangle():
+                pass        # Automatic relations off: the sides stay free (FwAutoOffBareRectangle)
+            elif method in (CORNER, CENTER):
                 type_a, type_b = geom.rectangle_relation_types(c[0], c[2])
                 cs.append(Sketcher.Constraint(type_a, first))
                 cs.append(Sketcher.Constraint(type_a, first + 2))
@@ -290,7 +318,7 @@ class RectangleTool(SketchTool):
                 cs.append(Sketcher.Constraint("Parallel", first + 1, first + 3))
                 if method != PARALLELOGRAM:
                     cs.append(Sketcher.Constraint("Perpendicular", first, first + 1))
-            if square:
+            if square and not bare_rectangle():
                 cs.append(Sketcher.Constraint("Equal", first, first + 1))
             point = None
             if lines:
@@ -311,7 +339,12 @@ class RectangleTool(SketchTool):
                     # the centre is the Midpoint of a construction line (package 29; the other one
                     # passes through it by the rectangle's own relations)
                     point = self.add_geometry(Part.Point(App.Vector(center[0], center[1], 0)), True)
-                    cs.append(Sketcher.Constraint("Symmetric", l1, I.START, l1, I.END, point, I.START))
+                    if method == CENTER and frm != FROM_MIDPOINTS and centre_on_diagonals():
+                        # SolidWorks: Coincident with each diagonal (FwCenterRectOnDiagonals)
+                        cs.append(Sketcher.Constraint("PointOnObject", point, I.START, l1))
+                        cs.append(Sketcher.Constraint("PointOnObject", point, I.START, l2))
+                    else:
+                        cs.append(Sketcher.Constraint("Symmetric", l1, I.START, l1, I.END, point, I.START))
             sk.addConstraint(cs)
             if method in CENTERED:
                 if point is not None:

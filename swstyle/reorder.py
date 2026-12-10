@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' reorder by drag in the FeatureManager tree.
 
+Drag a feature up or down the tree and drop it: it moves there, with the sketch it uses (the
+sketch sits under it in the tree), and the part rebuilds in the new order. A drop where the
+feature would come before something it is built on, or after something built on it, is refused
+as SolidWorks refuses it (the no-entry pointer and a message saying what it depends on).
 
-
-
-
-
-
-
-
-
-
+FreeCAD keeps a body's order in Body.Group and chains its solid features through BaseFeature;
+the body rewires that chain itself when a feature is taken out and put back in (as FreeCAD's own
+Move Feature In Tree does), so BaseFeature is not a dependency here. Everything else a feature
+links to (its sketch, a face it is attached to, an expression) is.
+"""
 
 _FW_SEEN = set()
 
@@ -43,8 +43,8 @@ PICK_FIELDS = ("Base", "NeutralPlane", "PullDirection", "Faces")
 
 
 def _picks(obj, base):
-    ""
-
+    """[(field, sub)] of obj's picks on base: a Fillet's, Chamfer's or Draft's Base edges, and the
+    Faces of FreeWorks' own features (Dome, Move Face, Split Line...)."""
     out = []
     for name in PICK_FIELDS:
         try:
@@ -69,8 +69,8 @@ def _picks(obj, base):
 
 
 def _picks_on(obj, base):
-    ""
-
+    """True when obj picks faces or edges of base: then base is its parent, as in SolidWorks, and
+    not only the body's chain."""
     return bool(_picks(obj, base))
 
 
@@ -81,9 +81,9 @@ def _uses(obj):
 
 
 def _made_by(obj):
-    ""
-
-
+    """The features that made the edges and faces obj picks: its parents as SolidWorks has them,
+    whatever feature FreeCAD links the picks to (a chamfer on a cut's rim, picked after a fillet,
+    is linked to the fillet; the cut made the rim)."""
     try:
         from . import suppress
     except Exception:
@@ -159,9 +159,9 @@ def problem(order):
 
 
 def _picks_found(obj, base, before):
-    ""
-
-
+    """True when obj only picks faces or edges of its chain base, and the solid it would be built
+    on in the new order still has them: SolidWorks moves a shell or a fillet back above a feature
+    that came after its faces (Shell1 below Rib1 and back), as only the picks tie them."""
     if base is not getattr(obj, "BaseFeature", None):
         return False
     solids = [o for o in before if o.isDerivedFrom("PartDesign::Feature") and o.TypeId != BODY]
@@ -183,10 +183,10 @@ def _picks_found(obj, base, before):
 
 
 def _support_face(sketch, base, before):
-    ""
-
-
-
+    """(solid, face name): the feature above sketch in the new order that still has the face sketch is
+    drawn on, picked on base (a later feature). SolidWorks ties a sketch to the face, not to the
+    feature it was picked on: Cut-Extrude1 drawn on the top face moves up above Fillet1, onto the
+    top face of Boss-Extrude1. None when sketch is not on base's face or the face is not there."""
     try:
         if not sketch.isDerivedFrom("Sketcher::SketchObject"):
             return None
@@ -258,7 +258,7 @@ def move(objs, target, after=False):
     tip_at_end = bool(_solids(body)) and tip is _solids(body)[-1]
     moving = [o for o in order if o in set(old) and (o in objs or o in sum((unit(x) for x in objs), []))]
     from . import picksgeo
-    saved = picksgeo.dressups(old)
+    saved = picksgeo.dressups(old)          # SolidWorks keeps a fillet's edges when it moves
     faces = _face_picks(old)
     doc.openTransaction("Reorder")
     try:
@@ -299,8 +299,8 @@ def move(objs, target, after=False):
 
 
 def _face_picks(objs):
-    ""
-
+    """[(feature, base name, [(sub, signature)])]: the Faces a FreeWorks feature picked on the
+    feature it is built on (its BaseFeature), before the move."""
     from . import picksgeo
     out = []
     for obj in objs:
@@ -324,8 +324,8 @@ def _face_picks(objs):
 
 
 def _follow_faces(saved, body):
-    ""
-
+    """A feature now built on another feature (the move changed what is above it) picks the same
+    faces on it, as SolidWorks keeps a pick when the tree is reordered. Returns the changed."""
     from . import picksgeo
     changed = []
     for obj, old_base, picks in saved:
@@ -364,8 +364,8 @@ def _follow_faces(saved, body):
 
 
 def _leave_folders(body, moving):
-    ""
-
+    """A feature dragged away from the rest of its folder leaves the folder (SolidWorks keeps a
+    folder's features together)."""
     try:
         from . import treefolders
     except Exception:

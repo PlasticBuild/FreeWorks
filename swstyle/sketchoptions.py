@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Sketch options laid out like SolidWorks' System Options > Sketch and > Relations/Snaps.
 
-
-
-
-
-
-
+Two pages in the Sketcher group of FreeCAD's Preferences (the Options button), plus a checkable
+Automatic Relations command like SolidWorks' Tools > Sketch Settings > Automatic Relations. The pages
+only read and write FreeCAD parameters: the sketcher watches the snap and automatic-relation
+parameters, so a change applies to a sketch that is already open, and it reads the others each time
+it uses them.
+"""
 import copy
 
 import FreeCAD as App
@@ -117,7 +117,7 @@ class Number(Setting):
         self.loaded = self.value()
 
 
-
+# Each page: (title, [(section heading or None, [settings])]), in SolidWorks' order.
 RELATIONS_SNAPS = ("Relations/Snaps", [
     (None, [
         Bool(SNAP, "Snap", True, "Enable snapping",
@@ -128,9 +128,66 @@ RELATIONS_SNAPS = ("Relations/Snaps", [
         Bool(GENERAL, "AutoConstraints", True, "Automatic relations",
              "Add relations (Coincident, Horizontal, Tangent...) while drawing. Hold Ctrl to leave "
              "them out for one click"),
+        Bool(SNAP, "FwCtrlSuppressesAllRelations", True, "Ctrl leaves out relations in every tool",
+             "Holding Ctrl also leaves out the relations a tool adds by itself: a line start on an "
+             "existing end point, a centerpoint arc end level with its center (also left out with "
+             "Automatic relations off), a tangent arc's Tangent when Ctrl is held at its end click. "
+             "A rectangle's own sides stay"),
+        Bool(SNAP, "FwAutoOffBareRectangle", True, "Rectangles add no relations of their own with Automatic relations off",
+             "With Automatic relations off, a rectangle or parallelogram is placed with no Horizontal, "
+             "Vertical, Parallel, Perpendicular or Equal on its sides. The corners still join"),
+        Bool(SNAP, "FwTangentArcAutomatic", True, "Tangent arc's tangency is an automatic relation",
+             "Holding Ctrl at the tangent arc's end click leaves out its Tangent; the arc still starts "
+             "at the end point", needs="FwCtrlSuppressesAllRelations", indent=True),
+        Bool(SNAP, "FwQuadrantKeepsCenter", True, "Quadrant start keeps the relation to the center",
+             "A line leaving a circle's quadrant along the circle gets Tangent and keeps Vertical "
+             "(Horizontal) to the circle's center, in place of the line's own Horizontal (Vertical)",
+             needs="AutoConstraints", indent=True),
+        Bool(SNAP, "FwNormalLineThroughCenter", True, "Line along an arc's radius passes through its center",
+             "A line leaving an arc's end along the arc's radius gets the arc's center On the line",
+             needs="AutoConstraints", indent=True),
+        Bool(SNAP, "FwIntersectionOnAxisLine", True, "Crossing with a line on an axis keeps both relations",
+             "An end placed where a curve crosses a sketch line lying on the X or Y axis is On both: the "
+             "crossing curve and that line", needs="AutoConstraints", indent=True),
+        Bool(SNAP, "FwPartialEllipseEnds", True, "Partial ellipse ends join what they are clicked on",
+             "The start and the end of a partial ellipse get Coincident on a point, On a line or curve, and "
+             "Midpoint on a line's middle, as an arc's ends do", needs="AutoConstraints", indent=True),
+        Bool(SNAP, "FwQuickSnaps3DQuadrant", False, "3D sketch Quick Snaps offer Quadrant",
+             "In a 3D sketch, the Quick Snaps menu has Quadrant Snap: over a circle or arc of the sketch or the "
+             "model, the point goes to its nearest quadrant point"),
+        Bool(SNAP, "FwQuickSnaps3DIntersection", False, "3D sketch Quick Snaps offer Intersection",
+             "In a 3D sketch, the Quick Snaps menu has Intersection Snap: the point goes to where two lines, "
+             "circles or arcs of the sketch meet in space, and is On both"),
+        Bool(SNAP, "FwQuickSnaps3DTanPerpPar", False, "3D sketch Quick Snaps offer Tangent, Perpendicular, Parallel",
+             "In a 3D sketch, the Quick Snaps menu has Tangent, Perpendicular and Parallel Snap for the line being "
+             "drawn: tangent to a circle or arc, perpendicular onto a line, or parallel to a line passed over"),
+        Bool(SNAP, "FwQuickSnaps3DAngle", False, "3D sketch Quick Snaps offer Angle",
+             "In a 3D sketch, the Quick Snaps menu has Angle Snap: the line being drawn turns in steps of the "
+             "snap angle on the sketch plane in use. Snap only: no relation is added"),
+        Bool(SNAP, "FwQuickSnaps3DLength", False, "3D sketch Quick Snaps offer Length",
+             "In a 3D sketch, the Quick Snaps menu has Length Snap: the line being drawn keeps the pointer's "
+             "direction and its length goes in steps of the grid spacing. Snap only: no relation is added"),
+        Bool(SNAP, "FwSnap3DOnSpline", False, "3D sketch points snap onto splines",
+             "In a 3D sketch, a point placed on one of the sketch's splines lands on it and gets Coincident, "
+             "and stays on it when the spline's points move"),
+        Bool(SNAP, "FwSnap3DArcMidpoint", False, "3D sketch points snap to arc midpoints",
+             "In a 3D sketch, a point placed at the middle of one of the sketch's arcs lands there and gets "
+             "Midpoint (also with the Midpoint Quick Snap)"),
+        Bool(SNAP, "FwQuickSnaps3DModel", False, "3D sketch Quick Snaps snap to the model",
+             "In a 3D sketch, Point, Midpoint, Center Point and Nearest Quick Snaps also work on model edges "
+             "(end, middle, circle centre, on the edge), not only on the sketch's own entities"),
+        Bool(SNAP, "FwSnapModelCurves", True, "Snap to model ellipse and spline edges",
+             "Sketching on or parallel to a model face, its ellipse, elliptical arc and spline edges are snap "
+             "targets too (end points, on the edge), like its lines, circles and arcs"),
+        Bool(SNAP, "FwDragAltNoRelations", False, "Alt while dragging a point adds no relations",
+             "Hold Alt while dragging a sketch point: it goes where the pointer is, with no snap and no relation, "
+             "as with Ctrl"),
+        Bool(SNAP, "FwInferenceLinesSW2024", True, "Inference lines across the whole view",
+             "The candidate line through the point solid pale yellow and the relation in use dotted grey, "
+             "both across the whole view; the line being drawn in the sketch blue", needs="Snap"),
     ]),
     ("Sketch snaps", [
-
+        # SolidWorks' list, in its order
         Bool(SNAP, "SnapToEndPoints", True, "End points and sketch points", needs="Snap"),
         Bool(SNAP, "SnapToCenterPoints", True, "Center Points", needs="Snap"),
         Bool(SNAP, "SnapToMidpoints", True, "Mid-points", needs="Snap"),
@@ -139,10 +196,20 @@ RELATIONS_SNAPS = ("Relations/Snaps", [
         Bool(SNAP, "SnapToNearest", True, "Nearest", "Snap onto the curve under the pointer", needs="Snap"),
         Bool(SNAP, "SnapToTangent", True, "Tangent", "Tangent points on arcs and circles from the line's start",
              needs="Snap"),
+        Bool(SNAP, "FwTangentSnapCurves", True, "Tangent on ellipses and splines",
+             "Tangent also snaps to tangent points on ellipses, elliptical arcs, parabolas, hyperbolas and "
+             "splines; a line ending there on an ellipse or conic gets Tangent", needs="SnapToTangent", indent=True),
+        Bool(SNAP, "FwThreePointArcTangent", True, "Tangent for 3 Point Arcs",
+             "A 3 Point Arc with an end on the end of a line or arc snaps tangent to it when the pointer comes "
+             "near that arc, and gets Tangent there", needs="SnapToTangent", indent=True),
         Bool(SNAP, "SnapToPerpendicular", True, "Perpendicular",
              "Perpendicular points and dotted lines square to a line the pointer passed over", needs="Snap"),
         Bool(SNAP, "SnapToParallel", True, "Parallel",
              "Dotted lines parallel to a line the pointer passed over", needs="Snap"),
+        Bool(SNAP, "FwQuickParallelLevelLines", True, "Parallel/Perpendicular also to level lines",
+             "With Horizontal/vertical lines off (the Parallel or Perpendicular Quick Snap), a line along or "
+             "across a horizontal or vertical line the pointer passed over still snaps (and gets Horizontal "
+             "or Vertical)", needs="Snap", indent=True),
         Bool(SNAP, "SnapToHVLines", True, "Horizontal/vertical lines",
              "Lines snap level or upright and get the Horizontal or Vertical relation", needs="Snap"),
         Bool(SNAP, "SnapToAlignments", True, "Horizontal/vertical to points",
@@ -205,9 +272,92 @@ SKETCH = ("Sketch", [
         Bool(GENERAL, "CenterRectangleDiagonals", True,
              "Center Rectangle adds construction lines from corners",
              "Two construction diagonals, the center point where they cross"),
+        Bool(GENERAL, "FwCenterRectOnDiagonals", True,
+             "Center Rectangle: center point Coincident with both diagonals",
+             "The center point gets a Coincident with each construction diagonal. "
+             "Off: it sits at the Midpoint of one diagonal"),
+        Bool(GENERAL, "FwEllipseAxisEndCoincident", False,
+             "Ellipse: an axis end placed on a point stays at that point",
+             "Placing an ellipse's first axis end on an existing point makes the point Coincident with the "
+             "axis end, so it stays there when the ellipse moves. Off: the point lies on the ellipse and can slide along it"),
+        Bool(GENERAL, "FwSlotAlignCenterline", False,
+             "Slots: Horizontal or Vertical goes on the centerline",
+             "A straight slot drawn level or upright gets its Horizontal or Vertical on the construction "
+             "centerline. Off: on a side line"),
         Bool(GENERAL, "LineContextMenu", True,
              "Right-click in the Line tool shows its menu",
              "Select, End Chain and Switch to Arc. Off: a right-click ends the chain"),
+        Bool(GENERAL, "FwFilletConstrainedCorners", False,
+             "Sketch Fillet keeps only constrained corners",
+             "Keep constrained corners leaves a corner point only where the corner has dimensions or "
+             "relations; cleared, a corner with dimensions or relations asks before they are deleted"),
+        Bool(GENERAL, "FwFilletEqualChain", False,
+             "Sketch Fillet ties each fillet Equal to the one before",
+             "Filleting several corners at once makes each fillet Equal to the previous one (Equal1 to Equal2, "
+             "Equal2 to Equal3). Off: every fillet is Equal to the first"),
+        Bool(GENERAL, "FwMirrorOnLineKept", False,
+             "Mirror Entities takes points, keeps entities on the mirror line single",
+             "Sketch points can be picked to mirror. A point or line lying on the mirror line is its own "
+             "mirror image: it is not doubled and stays on the line (also with Copy cleared)"),
+        Bool(GENERAL, "FwCircularPatternRigid", False,
+             "Circular Sketch Pattern copies turn with the seed",
+             "Each instance is the seed turned by the spacing angle: dragging the seed or a copy keeps "
+             "every copy's turn, instead of letting a copy line swing about its own spoke"),
+        Bool(GENERAL, "FwMoveKeepFollows", False,
+             "Move and Rotate Entities with Keep relations: the rest of the sketch follows",
+             "The moved or rotated entities go exactly where they are sent; entities tied to them by a kept "
+             "relation or dimension (On, Tangent, Parallel...) follow, instead of the solver meeting them halfway. "
+             "A fixed entity never moves"),
+        Bool(GENERAL, "FwSolveMoveLeast", False,
+             "Move only the newest geometry when a relation or dimension is applied",
+             "A dimension edit or an added relation moves the most recently drawn entities and leaves the older "
+             "ones where they are"),
+        Bool(GENERAL, "FwRelationsHideExisting", False,
+             "Add Relations leaves out relations the selection already has",
+             "A relation the picked entities already have among themselves (two lines already Parallel, a line "
+             "already Horizontal) is listed under Existing Relations and not offered again under Add Relations"),
+        Bool(GENERAL, "FwRelationsModelFaces", False,
+             "Add Relations takes planar model faces",
+             "A planar part face standing upright to the sketch, picked with sketch entities, is related as the line "
+             "the sketch sees it as: Coincident for a point, Collinear, Parallel or Perpendicular for a line"),
+        Bool(GENERAL, "FwRelationsOneRow", True,
+             "Coradial and Symmetric as one relation",
+             "Display/Delete Relations lists Coradial on two arcs, and Symmetric on two lines and a centerline, as one "
+             "relation each."),
+        Bool(GENERAL, "FwTrimKeepCollinear", False,
+             "Trim keeps the pieces of a line Collinear",
+             "A line trimmed in its middle leaves two pieces related Collinear, as the arcs of a trimmed circle "
+             "stay Coradial"),
+        Bool(GENERAL, "FwTrimCornerArcs", False,
+             "Trim Corner takes arcs",
+             "Corner in Trim Entities extends or trims a line and an arc, or two arcs, to where they meet, "
+             "not only two lines"),
+        Bool(GENERAL, "FwSplitLineSafe", True,
+             "Split Entities splits lines without FreeCAD's split",
+             "A line is split without FreeCAD's split, which closes FreeCAD on a line that has an Angle"),
+        Bool(GENERAL, "FwSplitClosedTie", True,
+             "Split Entities ties a split circle at both split points",
+             "A circle split at two points becomes two arcs joined at both points (FreeCAD left them free at "
+             "the first one, and could not split some circles at all)"),
+        Bool(GENERAL, "FwSplitPointDeleteJoins", False,
+             "Deleting a split point combines the entities",
+             "Delete on a split point picked alone makes the two entities it joins one entity again"),
+        Bool(GENERAL, "FwJogLineDrag", False,
+             "Jog Line: click, move the pointer, click",
+             "Jog Line starts where the line is clicked; the pointer sets the jog's width and depth (previewed) "
+             "and a second click places it. Off: a click centres a jog of the page's width and depth"),
+        Bool(GENERAL, "FwTangentArcCurveEnds", False,
+             "Tangent Arc starts from spline and ellipse ends",
+             "Tangent Arc also starts from the end of a spline or of an elliptical, parabolic or hyperbolic arc, "
+             "tangent to it, and gets Tangent there"),
+        Bool(GENERAL, "FwVirtualSharpArcs", False,
+             "Virtual sharps between lines and arcs",
+             "With a line and an arc, or two arcs, picked, Point adds a virtual sharp where they would meet if they "
+             "ran on (the arcs round their circles), not only between two lines"),
+        Bool(GENERAL, "FwConstructionNeedsPick", False,
+             "Construction Geometry with nothing picked says what to do first",
+             "Construction Geometry clicked in a sketch with nothing picked tells you to pick the entities first "
+             "(it switched a hidden mode the sketch tools do not use, so nothing happened)"),
     ]),
 ])
 
@@ -232,7 +382,7 @@ NEEDS_PATCH = {
 
 
 def _tool_menu_owns_right_click():
-    ""
+    """True when the look's sketch-tool menu is installed and on (Mod/FreeWorks SketchToolMenu)."""
     try:
         from . import sketchtoolmenu
         return bool(sketchtoolmenu.enabled())
@@ -286,7 +436,7 @@ class Page:
             box.toggled.connect(self.update_enabled)
 
     def update_enabled(self):
-        ""
+        """Greys out an option while one it needs is off, like SolidWorks' snap list."""
         for setting in self.settings:
             on, key = True, setting.needs
             while on and key in self.boxes:
@@ -295,6 +445,10 @@ class Page:
             setting.row.setEnabled(on)
 
     def loadSettings(self):
+        try:
+            _sw_snaps_on()
+        except Exception:
+            pass
         for setting in self.settings:
             setting.load()
         self.update_enabled()
@@ -351,7 +505,7 @@ class AutomaticRelationsCommand:
                 blocked = action.blockSignals(True)
                 action.setChecked(on)
                 action.blockSignals(blocked)
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
 
 ESCAPE_MOVED = "EscapeStaysInSketchSet"   # in the look's own group: the move below is done
@@ -361,9 +515,9 @@ BAND_SET = "AxisBandSolidWorksSet"
 
 
 def _band_once():
-    ""
-
-
+    """SolidWorks snaps a line level or upright only within about 1.5 pixels (PC recheck 11-11:
+    1 px low over 186 px got Horizontal, 2 px did not). The earlier default was 1.5 degrees: a
+    stored 1.5 goes to 0.5 once. After that, the value is the user's."""
     from . import paths
     own = paths.params()
     if own.GetBool(BAND_SET, False):
@@ -375,9 +529,9 @@ def _band_once():
 
 
 def _escape_leaves_sketch_once():
-    ""
-
-
+    """Esc with no tool running keeps you in the sketch, as in SolidWorks (PC sketch verify 11-08:
+    the second Esc left the sketch). An earlier version set FreeCAD's LeaveSketchWithEscape on: set
+    it off once. After that, the box is the user's."""
     from . import paths
     own = paths.params()
     if own.GetBool(ESCAPE_MOVED, False):
@@ -390,8 +544,8 @@ DIAGONALS_SET = "CenterRectangleDiagonalsSet"   # in the look's own group
 
 
 def _center_diagonals_once():
-    ""
-
+    """SolidWorks' Center Rectangle draws its construction diagonals by default; the Sketcher's own
+    default is off (stock FreeCAD draws none). Set it on once; after that the box is the user's."""
     from . import paths
     own = paths.params()
     if own.GetBool(DIAGONALS_SET, False):
@@ -404,8 +558,8 @@ LINE_MENU_SET = "LineContextMenuSet"   # in the look's own group
 
 
 def _line_menu_once():
-    ""
-
+    """SolidWorks opens a menu on a right-click in the Line tool; the Sketcher's own default ends
+    the chain. Set it on once; after that the box is the user's."""
     from . import paths
     own = paths.params()
     if own.GetBool(LINE_MENU_SET, False):
@@ -418,9 +572,9 @@ LOOK29_SET = "SolidWorksSketchLookSet"   # in the look's own group
 
 
 def _sketch_look_once():
-    ""
-
-
+    """Package 29, SolidWorks' sketch look: green square relation glyphs, a just-drawn
+    rectangle stays picked, dash-dot construction lines. The Sketcher's own defaults are FreeCAD's;
+    set them once, after that they are the user's."""
     from . import paths
     own = paths.params()
     if own.GetBool(LOOK29_SET, False):
@@ -437,9 +591,9 @@ POLYGON31_SET = "SolidWorksPolygonSet"   # in the look's own group
 
 
 def _polygon_once():
-    ""
-
-
+    """Package 31: SolidWorks' Polygon tool starts on "Inscribed circle" (the construction
+    circle touches the sides); FreeCAD's default is the circle through the corners. Set once,
+    after that it is the user's."""
     from . import paths
     own = paths.params()
     if own.GetBool(POLYGON31_SET, False):
@@ -448,12 +602,33 @@ def _polygon_once():
     own.SetBool(POLYGON31_SET, True)
 
 
+# Relations/Snaps rows that match SolidWorks' snapping and automatic relations: on unless the user
+# turned them off. The sketch tools read them with a False default, so the value is stored.
+SW_SNAPS_ON = (
+    "FwCtrlSuppressesAllRelations", "FwQuadrantKeepsCenter", "FwNormalLineThroughCenter",
+    "FwIntersectionOnAxisLine", "FwPartialEllipseEnds", "FwSnapModelCurves", "FwInferenceLinesSW2024",
+    "FwTangentSnapCurves", "FwThreePointArcTangent", "FwQuickParallelLevelLines",
+    "FwAutoOffBareRectangle", "FwTangentArcAutomatic",   # SW GUI read 02 (G3/G5/G6, G10b)
+)
+SW_GENERAL_ON = ("FwRelationsOneRow", "FwCenterRectOnDiagonals")   # FwCenterRectOnDiagonals: SW GUI read 02 G23   # Sketch page rows that match SolidWorks, same rule
+
+
+def _sw_snaps_on():
+    """Stores True for each SW_SNAPS_ON / SW_GENERAL_ON key that has no value yet (new profile, or after the page's
+    Reset). A value the user set, on or off, stays."""
+    for path, keys in ((SNAP, SW_SNAPS_ON), (GENERAL, SW_GENERAL_ON)):
+        grp = _param(path)
+        for key in keys:
+            if grp.GetBool(key, True) != grp.GetBool(key, False):   # no stored value
+                grp.SetBool(key, True)
+
+
 SNAP_RADIUS_RESET = "SnapRadiusReset1"   # in Mod/Sketcher/Snap: the 8 px to 5 px move is done
 
 
 def _snap_radius_once():
-    ""
-
+    """SolidWorks catches points and edges within about 4-5 px, so the default snap distance went
+    from 8 to 5 px. An 8 stored by the old default goes once; a value the user picked stays."""
     grp = _param(SNAP)
     if grp.GetBool(SNAP_RADIUS_RESET, False):
         return
@@ -466,6 +641,10 @@ def _snap_radius_once():
 
 def register():
     """Adds the two pages and the command. Call once while FreeCAD starts."""
+    try:
+        _sw_snaps_on()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: snap and relation defaults not set: %s\n" % error)
     try:
         _snap_radius_once()
     except Exception as error:

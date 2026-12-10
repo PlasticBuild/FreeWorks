@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' View Settings flyout on the heads-up toolbar: RealView Graphics, RealView Plus, Shadows In
+Shaded Mode, Ambient Occlusion, Perspective and Cartoon, each a toggle with a check (1000-hour recordings
+69840c82, 20118498).
 
-
-
-
-
-
-
-
+Shadows In Shaded Mode drops a soft grey shadow of the model on an unseen floor just under it,
+lit from straight above with a soft edge, the way SolidWorks does. It shows only while the model is
+shaded (As is, Shaded or Shaded With Edges) and follows the model when it changes.
+Ambient Occlusion darkens the corners, hollows and holes of the model, as SolidWorks' does: FreeCAD's
+3D view cannot work it out per pixel, so it is baked once per shape (rays cast from each face's mesh
+points, _Occlusion and _RayMesh) and laid over the model as a darkening skin, baked again when the model
+changes. RealView Plus turns RealView, Shadows In Shaded Mode and Ambient Occlusion on together.
+"""
 
 _FW_SEEN = set()
 
@@ -69,7 +72,7 @@ def draw_style_index():
                     try:
                         from . import hlv
                         if hlv.shaded():
-                            return 5
+                            return 5     # SolidWorks' Shaded sits on Flat lines (hlv)
                     except Exception as _fw_err:
                         _fw_log("viewsettings.py:shaded", _fw_err)
                 return i
@@ -89,11 +92,11 @@ def floor_matrix(z0, lean=LIGHT):
 
 
 class _Shadow:
-    ""
-
-
-
-
+    """A soft shadow on an unseen floor just under the model, lit from straight above, the way
+    SolidWorks draws Shadows In Shaded Mode: darkest under the middle of the model and fading out
+    past its outline. The model's outline seen from above is painted into a small picture, blurred,
+    and laid on the floor as one textured square: one cheap shape to draw however big the model is,
+    painted again only when the model changes."""
 
     def __init__(self, view):
         from pivy import coin
@@ -231,7 +234,7 @@ class _Shadow:
                     images[1][1].drawPolygon(poly)
         for _image, painter in images:
             painter.end()
-
+        # SolidWorks' floor shadow: dark and fairly crisp where the model sits on the floor, with a
         # wide soft shade around it (the two covers laid one over the other)
         wide = _blurred_alpha(images[0][0], max(1.0, blur * scale), SHADOW_DARKEST)
         near = _blurred_alpha(images[1][0], max(1.0, contact_blur * scale), SHADOW_CONTACT_DARKEST)
@@ -459,8 +462,8 @@ def perspective_on(view=None):
 
 
 def perspective_angle():
-    ""
-
+    """The lens, top to bottom, from the observer position of View > Modify > Perspective (object
+    sizes away, SolidWorks' 2 by default: about 28 degrees, a moderate lens)."""
     import math
     distance = 2.0
     try:
@@ -472,8 +475,8 @@ def perspective_angle():
 
 
 def set_perspective(on, view=None):
-    ""
-
+    """SolidWorks' Perspective: a moderate lens from far enough back that the model stays framed
+    as it was, and back to the same framing when it is turned off."""
     view = view or _view()
     if view is None:
         return
@@ -583,10 +586,10 @@ AO_SPACING = 15.0      # a flat face is meshed with points at most this many mes
 
 
 class _Occlusion:
-    ""
-
-
-
+    """SolidWorks' Ambient Occlusion: the corners, hollows and holes of the model go darker, as the
+    light from all around reaches them less. Each point of the model's mesh sends rays over the half
+    sphere it faces; the share that hits the model darkens it (a black, partly see-through skin drawn
+    just over the faces). Baked again in the background when the model changes; nothing is saved."""
 
     def __init__(self, view):
         from pivy import coin
@@ -1059,7 +1062,7 @@ class _Toggle:
 
 
 def entries():
-    ""
+    """(text, is on, turn on/off) for the View Settings flyout, in SolidWorks' order."""
     from . import cartoon
     return (("RealView Graphics", realview_on, set_realview),
             ("Shadows In Shaded Mode", shadows_on, set_shadows),

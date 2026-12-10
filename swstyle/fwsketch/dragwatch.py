@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Drag to connect (package 06): a sketch point dragged onto another point, a curve, a midpoint,
+a quadrant, a crossing, an axis or an edge of the 3D model gets the relation the sketch tools
+would give there (Coincident, On edge, Midpoint, ...), the target lights up while dragging, and
+the move with its relation is one undo step. Port of the FreeWorks findDropTarget /
+showDropTarget / addDropRelations (ViewProviderSketch.cpp) to stock FreeCAD.
 
-
-
-
-
-
-
-
-
-
-
+Stock FreeCAD drags and drops the point itself and commits a "Drag Point" step. The watcher sees
+the same mouse events on the view (an application event filter): a left press on a preselected
+point of the edited sketch starts a session, the moves look for a drop target, and right after
+FreeCAD's own step it takes that step back and does the move again, onto the target and with the
+relations, as one step ("Drag Point" in the undo list, as before).
+"""
 
 _FW_SEEN = set()
 
@@ -46,6 +46,23 @@ from .toolbase import ViewMath, active as tool_active, GENERAL_GROUP, param_bool
 TARGET_WINNERS = (S.SKETCH_POINT, S.MIDPOINT, S.QUADRANT, S.INTERSECTION, S.SKETCH_CURVE, S.AXIS)
 GRID_WINNERS = (S.GRID, S.AXIS_GRID)
 DRAG_STEP = "Drag Point"  # FreeCAD's own undo name for the drop (translated in the UI)
+
+
+ALT_OPTION = "FwDragAltNoRelations"     # Sketcher/Snap, off by default
+
+
+def alt_drop_on():
+    """(off by default) Alt held while dragging a sketch point: no snaps, no relations at the drop, as
+    with Ctrl (User parameter .../Sketcher/Snap, FwDragAltNoRelations; Options > Relations/Snaps)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(ALT_OPTION, False)
+    except Exception:
+        return False
+
+
+def _quiet(s):
+    """No snap target and no relation for this drag: Ctrl (inference suppressed), or Alt (option)."""
+    return S.inference_suppressed() or (getattr(s, "alt", False) and alt_drop_on())
 
 
 def no_targets(sketch, geo, pos):
@@ -205,6 +222,7 @@ class DragSession(ViewMath):
             self.watch_pos = I.MID if isinstance(g, (Part.Circle, Part.Ellipse)) else I.START
         self.point_before = sketch.getPoint(geo, self.watch_pos)
         self.tries = 0
+        self.alt = False                 # Alt held during the drag (FwDragAltNoRelations)
 
     # --- while the button is down ------------------------------------------------------------
     def moved_to(self, global_point):
@@ -236,8 +254,15 @@ class DragSession(ViewMath):
         p, px = self.pointer()
         if p is None:
             return
+        self.raw = (p[0], p[1])          # the pointer itself, for an Alt drop
         d = self.snapper.snap(p, px, allow_point=True, allow_edge=True, allow_angle=False, allow_grid=False)
         self.target = d if d.winner in TARGET_WINNERS else None
+        if self.alt and alt_drop_on():
+            # Alt: the point goes where the pointer is (not the snapped place), nothing lights up
+            self.target = None
+            self.log.append(("Free", (p[0], p[1])))
+            self.show()
+            return
         if self.target is None and self.snapper.p.grid:
             # Snap to grid on: a dragged point with nothing under it lands on the grid, as one
             # being sketched does (fix66)
@@ -275,8 +300,8 @@ class DragSession(ViewMath):
         self.show_glyph(d)
 
     def show_glyph(self, d):
-        ""
-
+        """SolidWorks' yellow glyph beside the drag pointer: Merge when the point will land on a point,
+        Coincident (on edge) when it will land on a curve; nothing elsewhere."""
         glyph = None
         if d is not None and d.geo != I.GEO_UNDEF and d.geo not in (I.H_AXIS, I.V_AXIS):
             glyph = MERGE if d.winner == S.SKETCH_POINT else ON_EDGE if d.winner != S.INTERSECTION else None
@@ -318,9 +343,9 @@ class DragSession(ViewMath):
         return list(sk.Document.UndoNames) != self.names_before
 
     def drop_free(self):
-        ""
-
-
+        """Ctrl held at the drop (SolidWorks: no snaps, no relations): FreeCAD's own drag still pulls
+        the point onto a point under the pointer, so it goes where the pointer was, in FreeCAD's
+        step. Returns True when it was moved."""
         sk = self.sketch
         x, y = self.log[-1][1]
         try:
@@ -387,7 +412,7 @@ class DragSession(ViewMath):
             if held and dropped_there:
                 # fix260: after FreeCAD's own drop is taken back, moveGeometries can leave a point
                 # that FreeCAD itself had just moved (a free line's end dropped on a fully defined
-
+                # rectangle's corner): not held; the relation brings it over, as SolidWorks' Merge does
                 held = False
             if held:
                 # the point is held where it is (fully defined): the move stays as FreeCAD's own drop
@@ -415,7 +440,7 @@ class DragSession(ViewMath):
 
 
 class DragWatcher(QtCore.QObject):
-    ""
+    """Watches the left button on the 3D view while a sketch is edited and no FreeWorks tool runs."""
 
     def __init__(self):
         super().__init__()
@@ -463,7 +488,7 @@ class DragWatcher(QtCore.QObject):
             return False     # a stale wrapper (a QWidgetItem) when a page re-lays its rows
         t = event.type()
         if self.frozen is not None:
-
+            # SolidWorks: a fully defined (black) entity does not drag. FreeCAD would "drag" it in
             # place and commit an empty Drag Point / Drag Curve step that also wipes Redo; it never
             # sees the moves, so the press and release stay a plain click (the pick still works)
             if t == QtCore.QEvent.MouseMove and obj is self.frozen and (event.buttons() & QtCore.Qt.LeftButton):
@@ -483,18 +508,23 @@ class DragWatcher(QtCore.QObject):
             return False
         if t == QtCore.QEvent.MouseMove:
             if obj is s.viewport and not other_buttons(event):
+                s.alt = bool(event.modifiers() & QtCore.Qt.AltModifier)
                 s.moved_to(self._global(event))
             return False
         if t == QtCore.QEvent.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton:
             self.session = None
+            if event.modifiers() & QtCore.Qt.AltModifier:
+                s.alt = True
+                if alt_drop_on() and getattr(s, "raw", None) is not None:
+                    s.log.append(("Free", s.raw))     # dropped where the pointer is
             if s.dragged:
-
+                # SolidWorks leaves nothing picked after a drag (a just-drawn rectangle stays picked
                 # until then; left picked, the next Smart Dimension would take it): after FreeCAD's drop
                 QtCore.QTimer.singleShot(60, lambda: _unpick(s.sketch))
             if s.dragged and s.pos is not None:
                 # package 37: an invalid result is taken back; else the drop target as before
                 QtCore.QTimer.singleShot(0, lambda: self._after_drop(s))
-            elif s.dragged and s.target is not None and not S.inference_suppressed():
+            elif s.dragged and s.target is not None and not _quiet(s):
                 # after FreeCAD has handled this release and committed its own step
                 QtCore.QTimer.singleShot(0, lambda: self._finish(s))
             else:
@@ -557,9 +587,9 @@ class DragWatcher(QtCore.QObject):
             finally:
                 s.close()
                 self.last = s
-        elif s.target is not None and not S.inference_suppressed():
+        elif s.target is not None and not _quiet(s):
             self._finish(s)
-        elif S.inference_suppressed() and s.log:
+        elif _quiet(s) and s.log:
             try:
                 s.drop_free()
             except Exception:
@@ -589,7 +619,7 @@ class DragWatcher(QtCore.QObject):
 
 
 def fully_defined_pick(sketch):
-    ""
+    """The preselected point or curve is fully defined (SolidWorks draws it black): it cannot move."""
     try:
         picked = preselected_point(sketch)
         geo = picked[0] if picked is not None else preselected_edge(sketch)
@@ -606,8 +636,8 @@ def fully_defined_pick(sketch):
 
 
 def _adding_pick(event):
-    ""
-
+    """Ctrl+click or Shift+click adds the point to the pick, and a page that gathers picks (Add Relations,
+    Mirror Entities...) adds it on a plain click: then the press must not clear the pick (SolidWorks)."""
     try:
         if event.modifiers() & (QtCore.Qt.ControlModifier | QtCore.Qt.ShiftModifier):
             return True
@@ -620,10 +650,10 @@ def _adding_pick(event):
 
 
 def _drag_point_alone(sketch):
-    ""
-
-
-
+    """fix266: SolidWorks resizes when a corner point is dragged, even right after drawing a rectangle
+    (whose lines stay picked here, SelectNewRectangle): the press on a point that is not itself picked
+    clears the pick first, so FreeCAD drags that point only (True: cleared). Lines picked and a picked line dragged
+    still move together; points picked and one of them dragged too."""
     try:
         sels = [s for s in Gui.Selection.getSelectionEx() if s.Object == sketch]
         if not sels:

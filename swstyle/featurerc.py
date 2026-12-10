@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Per-feature-type right-click entries: the items SolidWorks adds on top of the common
+FeatureManager / graphics menus (fmmenu.entries, partmenu.items call in here).
 
+- feature rows: Configure Feature (between Parent/Child... and Delete..., as the graphics menu);
+  a suppressed feature: Unsuppress / Unsuppress with Dependents (behind the chevron)
+- reference planes, axes and points you made: Configure Feature and Delete... (the default planes
+  and the origin cannot be deleted, as in SolidWorks)
+- a body row and the Solid Bodies folder: Delete/Keep Body..., Insert into New Part...,
+  Isolate, Move/Copy Body..., Combine..., Create Assembly... (folder), Body Properties...
+- a plane, axis or point picked in the graphics area: its "Feature (name)" items, no Body section
 
-
-
-
-
-
-
-
-
-
-
-
-
+Insert into New Part (rough match of SolidWorks' derived part): a new part document holding the
+body's shape, which keeps the source file and body (SourceFile, SourceBody) and is saved where
+you choose.
+"""
 
 _FW_SEEN = set()
 
@@ -144,6 +144,10 @@ def tree(out, target, kind):
                 add += libfeature.rc_entries(target)
             if kind == "feature" and (getattr(target, "Comment", "") or "").strip():
                 add.append(_entry("CommentStatus", "Comment Status...", lambda: comment_status(target)))
+            if kind == "feature":
+                from . import weldbeadprops
+                if weldbeadprops.is_bead(target):
+                    add.append(_entry("WeldBeadProperties", "Weld Bead Properties...", lambda: weldbeadprops.show(target)))
             if kind in ("plane", "reference") and t in USER_REFS and "Delete" not in keys:
                 add.append(_entry("Delete", "Delete...", lambda: _delete(target)))
             out = _insert_after(out, ("ParentChild",), add)
@@ -215,7 +219,7 @@ _ROW_DROP = ("ParentChild", "ConfigureFeature", "Delete", "Favorites", "SaveSele
 
 
 def _solid_row_entries(out, row):
-    ""
+    """SolidWorks' menu for one body in the Solid Bodies folder."""
     from . import multibody
     doc = row.Document
     rows = [r for r in _picked_rows(doc) if r is not row] + [row]
@@ -271,7 +275,7 @@ def _has_solid(obj):
 
 
 def _body_material(body):
-    ""
+    """SolidWorks: right-click a solid body > Material: the body's own material for Mass Properties."""
     from . import massprops
     return massprops.edit_body_material(body)
 
@@ -283,7 +287,7 @@ def _body_properties(body):
 
 # --------------------------------------------------------------------------- the graphics area (partmenu)
 def reference_items(feature):
-    ""
+    """A plane, axis or point picked in the view: SolidWorks' "Feature (name)" items, no Body."""
     from . import rcmenus, fmmenu
     rows = {}
     try:

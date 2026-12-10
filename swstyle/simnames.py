@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Simulation study rows named as SolidWorks names them (Fixed-1, Force-1, Elastic Support-1, Control-1 ...).
 
+Our PropertyManagers name what they make (simpms, the PM thread's loads). FreeCAD's own FEM commands, which some
+right-click entries still open (Rigid Connection, Elastic Support, mesh controls ...), leave FreeCAD's names
+("ConstraintSpring", "MeshRegion001"). A document observer gives such an object the next free "<Kind>-<n>" name once
+it joins a study. Only FreeCAD's default label is ever changed: a name the user or a PM gave is kept.
 
-
-
-
-
-
-
+install() once (addintabs, when the FEM tools load). rename(a) names a study's members by hand.
+"""
 
 import re
 
 import FreeCAD as App
 
-
+# FreeCAD type -> SolidWorks' name (the row name before -1, -2 ...)
 NAMES = {
     "Fem::ConstraintFixed": "Fixed",
     "Fem::ConstraintDisplacement": "Roller/Slider",
@@ -57,7 +57,7 @@ def ftype(o):
 
 
 def kind_name(o):
-    ""
+    """SolidWorks' name for o's kind, or None."""
     try:
         return NAMES.get(ftype(o))
     except Exception:
@@ -76,6 +76,7 @@ def _members(a):
         out.append(o)
         if o.isDerivedFrom("Fem::FemMeshObject"):      # mesh controls live in the mesh's own group
             out += [c for c in (getattr(o, "MeshRegionList", []) or []) + (getattr(o, "MeshBoundaryLayerList", []) or [])
+                    + (getattr(o, "MeshRefinementList", []) or [])          # FreeCAD 26.3
                     if c is not None]
     return out
 
@@ -89,7 +90,7 @@ def next_name(a, base):
 
 
 def rename(a):
-    ""
+    """Gives each of study a's members that still has FreeCAD's label its SolidWorks name. Returns the renamed."""
     done = []
     for o in _members(a):
         base = kind_name(o)
@@ -117,7 +118,7 @@ class _Observer:
     """A study's Group (or a mesh's control list) grew: name its new members."""
 
     def slotChangedObject(self, obj, prop):
-        if prop not in ("Group", "MeshRegionList", "MeshBoundaryLayerList"):
+        if prop not in ("Group", "MeshRegionList", "MeshBoundaryLayerList", "MeshRefinementList"):
             return
         try:
             a = obj if obj.isDerivedFrom("Fem::FemAnalysis") else _study_of(obj) if obj.isDerivedFrom("Fem::FemMeshObject") else None

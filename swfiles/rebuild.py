@@ -82,7 +82,12 @@ class Rebuilder:
         try:
             common = abs(shape.common(self.ref).Volume)
             err = abs(shape.Volume) + self.ref_vol - 2 * common
-            return err if err > -1e-6 * max(1.0, self.ref_vol) else float("inf")
+            if err >= 0:
+                return err
+            # coincident faces leave boolean noise (common a little above either volume): a shape that matches
+            # the reference almost exactly comes out slightly negative. Same tolerance as choice_score
+            # (1.Piston: the right mirror matched to 0.002 % and was scored "failed")
+            return 0.0 if err > -1e-3 * max(1.0, self.ref_vol) else float("inf")
         except Exception:
             return float("inf")
 
@@ -636,7 +641,7 @@ class Rebuilder:
         final = self.tip_shape()
         err = self.mismatch(final)
         refobj = self.doc.addObject("Part::Feature", "SolidWorksGeometry")
-        refobj.Label = "SolidWorks geometry (exact)"
+        refobj.Label = "Original geometry (exact)"
         refobj.Shape = self.ref
         good = err <= 0.005 * self.ref_vol
         refobj.Visibility = not good
@@ -657,6 +662,8 @@ def as_solid(shape):
         return shape
     out = []
     for sh in shape.Shells:
+        if not sh.isClosed():
+            continue
         try:
             so = Part.Solid(sh)
             if so.Volume < 0:

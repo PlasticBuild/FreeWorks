@@ -1,6 +1,6 @@
-""
-
-
+"""A drawn original picture for menu-bar rows that have none (menus-icons-1119): resources/icons-drawn/FW_<command>.svg by the
+command name, else by the catalog key the command belongs to (FW_<key>.svg, the pack's or ours), else by the row's label, and a few
+rows that run no command by their label. Used after the SolidWorks icon pack and before FreeCAD's own picture."""
 
 LABELS = {"Exit": "MENU_Exit", "Touch Mode": "MENU_TouchMode", "Exit Sketch without Saving Changes": "MENU_ExitSketchNoSave",
           # toolsins-1126: assembly and drawing rows that run no catalog command, the picture of their CommandManager button

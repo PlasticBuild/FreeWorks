@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: Insert > Annotations > Cosmetic Thread on a drawing, as in SolidWorks.
 
-
-
-
-
-
-
-
+Pick a circular edge of a shaft or hole in a drawing view (seen end on: the circle). The Cosmetic Thread
+PropertyManager has SolidWorks' groups: Thread Settings (the edge, Reverse direction), Specification (Standard,
+Size or the thread diameter for Standard None, End condition, Depth) and Thread Callout. OK adds the thread to the
+part (the part's own Cosmetic Thread feature, so the part shows it too) and draws it in every view of the drawing
+that shows that part: a thin circle at the thread's other diameter seen end on, the thread lines seen from the
+side. The part is not otherwise changed.
+"""
 
 _FW_SEEN = set()
 
@@ -33,6 +33,34 @@ from . import drawannot as DA
 
 V = App.Vector
 PICK = 2.0          # mm on the sheet
+# The drawing's Cosmetic Thread PM with the part feature's Thread class (ANSI Inch) and With thread callout rows, as
+# SOLIDWORKS's PM has them: the class goes into the callout, and the thread is made with or without its callout.
+# Off: the PM as before (the class from the standard, always a callout).
+THREAD_CLASS_ROWS = False
+THREAD_CLASSES = ("", "1B", "2B", "3B", "1A", "2A", "3A")
+
+
+def class_shown(standard):
+    """The Thread class row applies (the part feature keeps a class for ANSI Inch threads only)."""
+    return THREAD_CLASS_ROWS and standard == "ANSI Inch"
+
+
+def callout_text(ct, standard, name, internal, end, length, other, thread_class="", with_callout=True):
+    """The PM's Thread Callout text: the part feature's own callout (blank without a callout)."""
+    if THREAD_CLASS_ROWS and not with_callout:
+        return ""
+    cls = thread_class if class_shown(standard) else ""
+    return ct.callout(standard, name, internal, end, length, other, cls)
+
+
+def feature_values(values, thread_class, with_callout):
+    """The part feature's values with the PM's class and callout rows (unchanged while they are off)."""
+    out = dict(values)
+    if THREAD_CLASS_ROWS:
+        out["WithCallout"] = bool(with_callout)
+        if class_shown(out.get("Standard", "")):
+            out["ThreadClass"] = thread_class if thread_class in THREAD_CLASSES else ""
+    return out
 
 
 def _ct():
@@ -132,9 +160,19 @@ class CosmeticThreadPanel(D._Panel):
         self.depth.setSuffix(" mm")
         self.depth.setValue(10.0)
         grid.addRow("Depth:", self.depth)
+        self.thread_class = QtWidgets.QComboBox(box)
+        self.thread_class.setObjectName("SWThreadClass")
+        self.thread_class.addItems(list(THREAD_CLASSES))
+        self.thread_class.setToolTip("Into the callout; blank: 2B in a hole, 2A on a shaft")
+        grid.addRow("Thread class:", self.thread_class)
         lay.addLayout(grid)
         self.lay.addWidget(box)
         box, lay = D._group("Thread Callout", self.form)
+        self.with_callout = QtWidgets.QCheckBox("With thread callout", box)
+        self.with_callout.setObjectName("SWThreadWithCallout")
+        self.with_callout.setChecked(True)
+        self.with_callout.setVisible(THREAD_CLASS_ROWS)      # hidden (never greyed) while the switch is off
+        lay.addWidget(self.with_callout)
         self.callout = QtWidgets.QLineEdit(box)
         self.callout.setObjectName("SWThreadCallout")
         self.callout.setReadOnly(True)
@@ -146,6 +184,8 @@ class CosmeticThreadPanel(D._Panel):
         for w in (self.diameter, self.depth):
             w.valueChanged.connect(self._refresh)
         self.reverse.toggled.connect(self._refresh)
+        self.thread_class.currentTextChanged.connect(self._refresh)
+        self.with_callout.toggled.connect(self._refresh)
         self._standard_changed(self.standard.currentText())
         self._preselected()
 
@@ -188,6 +228,8 @@ class CosmeticThreadPanel(D._Panel):
                 self.size.setCurrentText(pick)
         self.size.blockSignals(False)
         none = standard == "None"
+        self.thread_class.setVisible(class_shown(standard))
+        self._label(self.thread_class).setVisible(class_shown(standard))
         self.size.setVisible(not none)
         self.diameter.setVisible(none)
         self._label(self.size).setVisible(not none)
@@ -223,13 +265,14 @@ class CosmeticThreadPanel(D._Panel):
         else:
             found = ct.size(std, self.size.currentText())
             other = (found[0] if g["internal"] else found[0] - 1.0825318 * found[1]) if found else 0.0
-        self.callout.setText(ct.callout(std, self.size.currentText(), g["internal"], self.end.currentText(),
-                                        g["length"], other))
+        self.callout.setText(callout_text(ct, std, self.size.currentText(), g["internal"], self.end.currentText(),
+                                          g["length"], other, self.thread_class.currentText(),
+                                          self.with_callout.isChecked()))
         self.say("OK adds the thread to %s." % self.edge[1].Document.Label)
 
     # ---- picking
     def _preselected(self):
-        ""
+        """A circle picked in a view before the command (SolidWorks takes it as the edge)."""
         try:
             for sel in Gui.Selection.getSelectionEx():
                 v = sel.Object
@@ -292,6 +335,7 @@ class CosmeticThreadPanel(D._Panel):
             values["Diameter"] = self.diameter.value()
         else:
             values["Size"] = self.size.currentText()
+        values = feature_values(values, self.thread_class.currentText(), self.with_callout.isChecked())
         body = body_of(obj)
         if body is None:
             raise RuntimeError("the part has no body to keep the thread in")

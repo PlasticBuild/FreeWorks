@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Design Study Parameters (Evaluate > Design Study flyout > Parameters): named parameters a Design
+Study's variables link to.
 
-
-
-
-
-
-
-
+A table like SolidWorks': Name, Category, Parameter Link, Value, Units, Comment, Linked. The last row ("Click here
+to add") adds a parameter. Category is Model Dimension (a feature's size or angle, or a sketch dimension, the
+sizes Find/Modify lists). Value is the model's own value: changing it there changes the model on OK (one Undo
+step "Parameters"). Linked says how many open Design Study variables use the parameter. Delete key or the
+right-click Delete takes a row out. The parameters are kept in the document (Meta), so they come back with it.
+"""
 import json
 
 import FreeCAD as App

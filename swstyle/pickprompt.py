@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The "what to pick" prompt of the sheet metal and weldment pages, as SolidWorks shows it.
 
-
-
-
-
-
-
+Those pages have one red line under their boxes (self.error) that showed both the start prompt
+("Please select corner edge(s) or flange face(s).") and real errors. SolidWorks shows the prompt in
+the pale yellow message box and keeps red for a real error (look audit AI1). style(label) makes the
+line choose by its text: a prompt (Please select / Select / Pick / Click / Choose ...) gets the
+yellow message box, anything else stays red text.
+"""
 
 _FW_SEEN = set()
 

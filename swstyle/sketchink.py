@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sketch Ink (Sketch tab, for pen and touch): strokes drawn freehand in the sketch
+become sketch entities.
 
-
-
-
-
-
-
-
-
+While the page is open, a press-drag-release in the sketch draws a stroke. With Recognize shapes
+on (the default, as in SolidWorks) a nearly straight stroke becomes a line, a round closed one a
+circle, a round open one an arc, a closed oblong one an ellipse or a straight slot (whichever it
+follows more closely); any other stroke becomes a spline through it. With it off,
+every stroke is a spline. Each stroke is its own "Sketch Ink" Undo step. The check or Esc ends
+the tool.
+"""
 
 _FW_SEEN = set()
 
@@ -145,7 +145,7 @@ def recognise(points):
             start, end = end, start
         return ("arc", c, r, start, end)
     if (b - a).Length <= CLOSED * length:
-
+        # SolidWorks' Sketch Ink also knows ellipses and slots (2019): a closed oblong stroke
         other = _closed_shape(pts)
         if other is not None:
             return other

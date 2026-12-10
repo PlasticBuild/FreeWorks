@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' FloXpress (Tools > Xpress Products, Evaluate tab): a first look at a fluid flowing
+through a part or an assembly, in SolidWorks' wizard steps:
 
+Welcome (units) > Check Geometry (the closed internal volume; View fluid volume) > Fluid (Water,
+Air ...) > Flow Inlet (faces, volume or mass flow rate, or velocity) > Flow Outlet (faces,
+environment pressure) > Solve > Results (flow trajectories coloured by velocity, number of
+trajectories, Play; the report with maximum velocity and pressure drop; Save Report).
 
-
-
-
-
-
-
-
-
-
-
-
+The flow is FreeWorks' own quick estimate, not a CFD solve: the fluid volume is the closed cavity
+the model makes with its lids; along the line from inlet to outlet the cavity is cut every step,
+each cut's area gives the mean velocity there (continuity), and the pressure drop adds up wall
+friction (Darcy-Weisbach with the cut's hydraulic diameter: laminar 64/Re, turbulent Blasius)
+and the losses where the section grows or shrinks. Trajectories start spread over the inlet and
+keep their place in the section as it changes."""
 
 _FW_SEEN = set()
 
@@ -82,8 +82,8 @@ def model_shape(doc):
 
 
 def fluid_volume(shape):
-    ""
-
+    """The closed internal volume (SolidWorks: 'the fluid volume'), or None when the model has no
+    closed cavity (open ends need lids)."""
     import Part
     if shape is None:
         return None
@@ -282,7 +282,7 @@ def save_report(res, path, units="SI (m-kg-s)"):
 
 # ---------------------------------------------------------------- the view
 def _color(t):
-    ""
+    """Blue (slow) .. green .. red (fast), as SolidWorks' velocity legend."""
     t = max(0.0, min(1.0, t))
     if t < 0.5:
         return (0.0, 2 * t, 1 - 2 * t)

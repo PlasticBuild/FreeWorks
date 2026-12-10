@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks 2026: a component picked on its own (its tree row, or the whole part in the view)
+shows a small orange triad at its centre while Instant3D is on: three arrows (X, Y, Z of the
+assembly), a ring round each axis, a light see-through ball and a white centre dot. Dragging an
+arrow moves the component along it, dragging a ring turns it round that axis; letting go solves
+the mates and keeps the move as one undo step (Escape during the drag puts it back).
 
-
-
-
-
-
-
-
-
+A fixed component gets no triad (it cannot move). The triad is plain Coin nodes and the pointer is
+followed with a Qt event filter on the 3D view (FreeCAD 1.1's pivy dragger callbacks crash, see
+instant3d.py), the selection is watched from a QTimer: no selection or document observers.
+"""
 
 _FW_SEEN = set()
 
@@ -31,9 +31,9 @@ from PySide import QtCore
 from . import asmcore as ac
 from . import instant3d
 
-ARROW_PX = 95
+ARROW_PX = 95                    # arrow length on screen (the SolidWorks 2026 frame: about 100 px at 1080p)
 HIT_PX = 8
-ORANGE = (1.0, 0.55, 0.05)
+ORANGE = (1.0, 0.55, 0.05)       # SolidWorks' triad orange
 HOVER = (1.0, 0.8, 0.2)
 BALL = (0.62, 0.8, 1.0)          # the light-blue see-through ball in the middle
 LABEL = (0.25, 0.25, 0.25)
@@ -116,7 +116,7 @@ class CompTriad(instant3d._Instant3D):
             from . import asmmenu
             asm = asmmenu.assembly_of(comp)
         if asm is None or getattr(asm, "TypeId", "") != "Assembly::AssemblyObject":
-            return None
+            return None             # a part inside a subassembly: SolidWorks moves the subassembly
         if comp not in ac.components(asm) or comp in ac.grounded(asm):
             return None
         self._found = (comp, asm)
@@ -403,7 +403,7 @@ class CompTriad(instant3d._Instant3D):
     def release(self):
         d = self.drag
         try:
-            ac.solve(self.asm)
+            ac.solve(self.asm)      # the mates have their say, as SolidWorks' drag
             d["doc"].commitTransaction()
             d["doc"].recompute()
         except Exception as error:

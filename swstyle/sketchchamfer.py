@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Sketch Chamfer PropertyManager (tester SK7-07: the ribbon opened stock Fillet/Chamfer,
+with no distance fields until a pick).
 
-
-
-
-
-
-
-
+Chamfer Parameters show at once: Angle-distance or Distance-distance, Equal distance, Distance 1
+and Direction 1 Angle (or Distance 2). Pick corners, or the two lines of a corner (the first line
+picked is Direction 1). Each corner gets a chamfer line; a construction point stays where the sharp
+corner was, On both lines, so the relations and dimensions to the corner survive, and the chamfer
+is dimensioned from it. The check makes the chamfers (one Undo), the cross makes none.
+"""
 
 _FW_SEEN = set()
 
@@ -26,7 +26,7 @@ import math
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtWidgets
-from . import unitbox
+from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 from .sketchfillet import TOL, _corner_of_lines, _num
@@ -60,8 +60,8 @@ def _free_name(sketch, base):
 
 
 def _tie_equal(sketch, shown, follower):
-    ""
-
+    """fix304: Equal distance shows ONE dimension, as SolidWorks; the second distance is hidden and
+    follows it (named <shown>_t1, as Offset Entities' followers; exprkeep drops it with the shown one)."""
     name = _free_name(sketch, "Chamfer")
     sketch.renameConstraint(shown, name)
     sketch.renameConstraint(follower, name + "_t1")
@@ -105,6 +105,13 @@ def chamfer_corner(sketch, point, d1, second, angle_mode, first=None, equal=Fals
     sharp = sketch.addGeometry(Part.Point(P), True)
     moved, doomed = [], []
     for i, c in enumerate(sketch.Constraints):
+        if c.Type in ("Group", "Text"):
+            try:
+                from .fwsketch import groups263
+                if groups263.carry_on():
+                    continue            # 26.3 Text / Group: ties whole entities, not the corner; kept as it is
+            except Exception as _fw_err:
+                _fw_log("sketchchamfer.py:group", _fw_err)
         refs = [(c.First, c.FirstPos), (c.Second, c.SecondPos), (c.Third, c.ThirdPos)]
         hits = [r for r in refs if r in corner]
         if not hits:

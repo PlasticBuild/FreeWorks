@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The tops of SolidWorks' Fillet and Chamfer PropertyManagers.
 
+Fillet: SolidWorks' Fillet PropertyManager starts with the Fillet Type row
+(Constant Size, Variable Size, Face Fillet, Full Round); picking another type
+changes the fillet being made, keeping the picked edges where the new type
+takes edges. Here Constant Size is FreeCAD's Fillet and the other three are the
+add-on's own features (directfeatures.py, filletkinds.py): a click cancels the
+new feature and starts the other one with the same edges picked. The row is on
+new fillets only; an existing fillet keeps its type.
 
+Chamfer: the Chamfer Type row, Angle Distance and Distance Distance (with
+Symmetric / Asymmetric), drives FreeCAD's own type list (Distance and Angle,
+Equal distance, Two distances), which it replaces. Vertex, Offset Face and
+Face Face chamfers are not in FreeCAD and are left out.
 
+New fillets and chamfers start from the last values used, as in SolidWorks
+(first time: 10 mm, and Angle Distance 10 mm x 45 deg), in
+Mod/FreeWorks/FilletChamfer. Mod/FreeWorks/FilletChamfer LastValues false
+keeps FreeCAD's 1 mm.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+1000-hour recordings: 61 tasks use Fillet, 19 Chamfer; chamfers open at
+"10 mm distance and 45 degree angle", fillets at 10 mm or the last radius.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -48,7 +48,7 @@ PARAMS = paths.PARAM_PATH + "/FilletChamfer"
 FILLET_ROW = "SWStyle_FilletType"
 CHAMFER_ROW = "SWStyle_ChamferType"
 
-
+# (button text, SolidWorks icon family, how the feature is recognised, command to start it)
 FILLET_TYPES = (
     ("Constant Size", "FEATURES_FILLET", "PartDesign::Fillet", "PartDesign_Fillet"),
     ("Variable Size", "FEATURES_VARIABLE_FILLET", "VariableSizeFillet", "SWStyle_VariableFillet"),
@@ -283,9 +283,9 @@ class _Tiles(QtCore.QObject):
 
 
 def type_box(obj):
-    ""
-
-
+    """SolidWorks' Fillet Type group for the add-on's Variable Size, Face and Full Round pages: the
+    same four tiles, in the same place (first, under the check and cross), as on the Fillet page, in
+    place of a row of named buttons under the first box. New fillets only, as there."""
     if not _is_fresh(obj):
         return None
     current = fillet_type(obj)
@@ -398,7 +398,7 @@ def _label_for(widget):
 
 # ------------------------------------------------------------------ last values
 def _start_values(view, feature):
-    ""
+    """A new fillet or chamfer starts from the last values used (SolidWorks)."""
     _fresh.pop(_key(feature), None)
     if not last_values():
         return

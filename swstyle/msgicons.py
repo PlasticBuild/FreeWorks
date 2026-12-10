@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Message boxes with flat SolidWorks-style pictures instead of the Windows/Qt stock ones.
 
+The add-on raises about 270 stock QMessageBox calls (information, warning, question, critical). Qt draws the
+platform's own picture beside the text, which is the one place a plain Windows box still shows. One application
+event filter swaps the picture when a box is shown: the box keeps its icon kind (so the warning sound and the
+default button logic stay), only the pixmap in its icon label changes. Boxes with a custom icon pixmap and
+boxes that already show our picture are left alone. Own drawings, nothing taken from SolidWorks.
 
-
-
-
-
-
-
-
+install() turns it on (startup.init), uninstall() takes it off again (the style off switch).
+"""
 from PySide import QtCore, QtGui, QtSvg, QtWidgets
 
 _DEFS = ('<defs>'

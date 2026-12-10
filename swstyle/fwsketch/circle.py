@@ -35,9 +35,9 @@ ON_CURVE = (S.SKETCH_CURVE, S.AXIS, S.AXIS_GRID, S.MIDPOINT, S.QUADRANT)
 
 
 def _pick_constraint(snapper, d):
-    ""
-
-
+    """What a Perimeter Circle pick holds the circle to, as SolidWorks: a pick on a line, arc or
+    circle makes the circle Tangent to it ("curve"); a pick on a sketch point puts that point on the
+    circle ("point"); anything else is a free rim point. Returns (kind, data)."""
     if d is None:
         return ("free", d.position if d is not None else None)
     if d.winner in ON_CURVE and d.geo not in (None, I.GEO_UNDEF) and not S.is_model_geo(d.geo):
@@ -181,7 +181,7 @@ class CircleTool(SketchTool):
         self.fit_failed = False
         self._close_numeric_input()
 
-
+    # --- SolidWorks' on-screen numeric input (fix64): after the centre, a typed number is the radius
     def numeric_input_wanted(self):
         return self.method == CENTER and self.state == self.SECOND and getattr(self, "numeric", None) is None \
             and param_bool(GENERAL_GROUP, "OnScreenNumericInput", False)
@@ -247,7 +247,7 @@ class CircleTool(SketchTool):
             pos = d.position
             self.radius = length(sub(pos, self.center))
             self._draw_circle(pos)
-
+            # SolidWorks: "R = 13.32" with a dashed radius line from the centre to the pointer
             self.readout(pos, "R = %s" % fmt_length(self.radius))
             self.sug[1] = self.seek(pos, sub(pos, self.center), R.CURVE)
             return self.sug[1]
@@ -282,7 +282,7 @@ class CircleTool(SketchTool):
         return self.sug[2]
 
     def _perimeter_sug(self, pos, d):
-        ""
+        """A pick's relations: a pick on a curve is Tangent to it (SolidWorks' Perimeter Circle)."""
         sug = self.seek(pos, (0.0, 0.0), R.CURVE)
         kind, data = _pick_constraint(self.snapper, d)
         if kind in ("line", "circle"):
@@ -332,7 +332,7 @@ class CircleTool(SketchTool):
                     self.add_relations(s, geo, I.NONE)
             if dimension is not None:
                 import Sketcher
-
+                # the typed radius, kept: as a diameter with the page's Diameter dimensions (SW's default)
                 if param_bool(GENERAL_GROUP, "CircleDiameterDimension", True):
                     sk.addConstraint(Sketcher.Constraint("Diameter", geo, 2.0 * dimension))
                 else:

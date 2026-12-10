@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Animate explode / Animate collapse (right-click an exploded view) and the Animation
+Controller toolbar they open.
 
-
-
-
-
-
-
-
+The explode steps play one after the other, each component sliding (and turning) from where the
+step before left it. The Animation Controller: Start, Rewind, Play, Fast Forward, End, Pause, Stop,
+Save Animation, Normal / Loop / Reciprocate and Slow Play (0.5x) / Fast Play (2x), with a slider
+for the time. Closing it leaves the assembly as the animation left it: exploded at the end of
+Animate explode, collapsed at the end of Animate collapse.
+"""
 
 _FW_SEEN = set()
 
@@ -46,7 +46,7 @@ def poses(asm, view):
     out = [dict(base)]
     com, size = ax._ua().getComAndSize(asm)
     try:
-        for step in view.Group:
+        for step in ax.active_steps(view):
             data = ax.step_data(step)
             if data:
                 ax._apply_own(asm, step, data)
@@ -115,8 +115,8 @@ def _button_icon(widget, key):
 
 
 def _place(bar):
-    ""
-
+    """asmpkg373: SolidWorks opens the controller over the top left of the graphics area (it was put at the
+    screen's corner, over FreeCAD's title bar and Quick Access buttons)."""
     try:
         mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
         area = mdi.viewport() if mdi is not None else Gui.getMainWindow()
@@ -128,7 +128,7 @@ def _place(bar):
 
 
 class AnimationController(QtWidgets.QWidget):
-    ""
+    """SolidWorks' Animation Controller toolbar."""
 
     def __init__(self, asm, view, collapse=False):
         super().__init__(Gui.getMainWindow(), QtCore.Qt.Tool)
@@ -158,7 +158,7 @@ class AnimationController(QtWidgets.QWidget):
             b.setObjectName("FW_Anim" + key)
             b.setText(text)
             b.setToolTip(tip)
-            icon = _button_icon(self, key)
+            icon = _button_icon(self, key)      # asmpkg373: SolidWorks' controller has picture buttons, not "|<" text
             if icon is not None:
                 b.setIcon(icon)
                 b.setIconSize(QtCore.QSize(20, 20))
@@ -303,7 +303,7 @@ class AnimationController(QtWidgets.QWidget):
             self.save(path)
 
     def closeEvent(self, e):
-        ""
+        """The assembly stays as the animation left it, the way SolidWorks leaves it."""
         self.timer.stop()
         self._settle()
         _OPEN.pop("bar", None)
@@ -358,7 +358,7 @@ def is_view(obj):
 
 
 def view_items(view):
-    ""
+    """SolidWorks' right-click on an exploded view."""
     asm = ac.assembly_of(view.Document)
     on = ax.is_exploded(view)
 
@@ -385,6 +385,6 @@ def view_items(view):
                                                          lambda: asmexplines.smart_lines(asm, view)), on))
     except Exception as _fw_err:
         _fw_log("asmexpanim.py:328", _fw_err)
-
+    # SolidWorks lists only what applies (Animate collapse and Smart Explode Lines while exploded,
     # Animate explode while collapsed): nothing greyed
     return [i for i in items if i[3]]

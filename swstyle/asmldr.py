@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Large Design Review, and the Open dialog's Mode list for assemblies.
 
+File > Open has SolidWorks' Mode: Resolved, Lightweight, Large Assembly Settings, Large Design
+Review. Large Design Review opens the assembly to look at it: rotate, zoom, measure, section,
+walk through, snapshots, but the assembly commands (mates, moving components, inserting, assembly
+features...) are off, as SolidWorks has them, until Edit Assembly (the bar FreeWorks shows over
+the assembly, SolidWorks' check at the top of the FeatureManager) is checked. Unchecking Edit
+Assembly goes back to review; closing the document ends it.
 
-
-
-
-
-
-
-
-
-
+Options > Assemblies: "Use Large Design Review mode when components exceed" and "Use Lightweight
+mode and Large Assembly Settings when components exceed" pick the mode for assemblies opened with
+more components than that."""
 
 _FW_SEEN = set()
 
@@ -236,10 +236,10 @@ def _chosen(doc, which):
 
 
 def selective_open(doc, comps, include_mates=True):
-    ""
-
-
-
+    """SolidWorks' Selective Open from Large Design Review: the chosen components open resolved,
+    the others stay hidden and lightweight; review ends with Edit Assembly on. Without Include
+    mates the mates are not loaded (suppressed); with it, the mates between opened components
+    are, and those reaching an unopened one are not."""
     from . import asmcomp, asmmenu, asmreview
     if asmreview.is_review(doc):
         return asmreview.selective_open(doc, comps, include_mates)
@@ -393,9 +393,9 @@ class _DocWatch:
 
 # ---------------------------------------------------------------- the Open dialog's Mode
 def _add_mode(box):
-    ""
-
-
+    """Mode: under File type, as SolidWorks' Open dialog. The Open dialog has its own Mode box now
+    (with Use Speedpak and Do not load hidden components): that one is used, with Large Assembly
+    Settings in its assembly list; a Mode box is only added to a dialog without one."""
     own = getattr(box, "mode", None)
     if own is not None:
         box._fw_mode = own
@@ -446,7 +446,7 @@ def install():
         mode = _mode or mode or STATE.get("mode") or "Resolved"
         speedpak = speedpak or STATE.get("speedpak", False)
         skip_hidden = skip_hidden or STATE.get("skip_hidden", False)
-        if mode not in MODES:           # Detailing (a drawing): the Open dialog's own
+        if mode not in MODES or _drawing_file(path):    # Detailing, or a drawing's Lightweight (fh270): the Open dialog's own
             return opener(path, mode, speedpak, skip_hidden, **choices)
         if path.lower().endswith(".fcstd"):
             from . import asmreview
@@ -515,6 +515,16 @@ def install():
 
 
 STATE = {"mode": None}
+
+
+def _drawing_file(path):
+    """fh270: a drawing opened Lightweight is saveas' (SW read 1127b F-OPEN: a drawing's Mode is Detailing, Lightweight,
+    Resolved); the assembly modes are for assemblies."""
+    try:
+        from . import fcstdinfo
+        return str(path).lower().endswith(".fcstd") and fcstdinfo.kind(path) == "drawing"
+    except Exception:
+        return False
 # what Large Design Review keeps on: looking, measuring, sections, snapshots, motion playback
 OPEN_IN_REVIEW = ("Snapshot", "Measure", "Section", "Walk", "Display", "Evaluate", "Preview", "Interference",
                   "Clearance", "Hole Alignment", "Large", "Exploded", "Motion")

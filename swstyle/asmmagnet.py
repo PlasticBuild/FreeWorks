@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Magnetic Mates (Tools > Magnetic Mate ON/OFF).
 
+Parts published with Asset Publisher carry connection points. With Magnetic Mate on, a
+component dragged (or dropped from Insert Components) so that one of its connection points
+comes near a connection point of another component snaps onto it, and a MagneticMate1 is
+added between the two points. The mate shows in the Mates folder like any other; delete it
+(or drag with Magnetic Mate off) to free the component.
 
-
-
-
-
-
-
-
-
-
+[ and ] cycle the connection points of the component being placed (while it follows the pointer
+from Insert Components, while it is dragged, or right after it snapped: it snaps again on the
+next point).
+"""
 
 _FW_SEEN = set()
 

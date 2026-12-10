@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Vent (Sheet Metal tab, also Insert > Fastening Feature > Vent).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Cuts a vent into a flat face from one sketch: the boundary is cut through the wall, and ribs, spars and a
+fill-in boundary are left standing in it, as in SolidWorks:
+- Boundary: a closed sketch outline (one pick takes the whole loop).
+- Geometry Properties: the face the vent goes on, Draft On/Off with the draft angle and Draft inward (the
+  walls of the boundary, ribs, spars and fill-in lean by the angle: by default the solid parts get thinner
+  going into the part and the opening wider; Draft inward the other way), fillet radius (rounds the vent's
+  inside corners), Show preview.
+- Flow Area: the boundary's area and the open part of it, live.
+- Ribs: sketch lines across the vent, with depth, width and offset from the face.
+- Spars: sketch curves (circles, arcs, lines), with depth, width and offset.
+- Fill-In Boundary: a closed outline left solid (one pick takes the whole loop), with depth and offset.
+- Favorite: named sets of the vent's values (smfavorite.py), kept between sessions and saved to files.
+Depth is measured into the part from the face (or from the offset). The defaults are SolidWorks' (0.05 in
+deep, ribs 0.20 in and spars 0.08 in wide).
+"""
 
 _FW_SEEN = set()
 
@@ -525,7 +525,7 @@ class Panel:
             self._mark()
 
     def _mark(self):
-        ""
+        """One pink box, the one the next pick goes into (SolidWorks)."""
         from . import pmboxes
         for b in (self.boundary, self.face):
             pmboxes.mark(b, b is self.active)

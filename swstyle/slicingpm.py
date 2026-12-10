@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""SolidWorks Slicing (Insert > Features > Slicing; Features > Curves): sketches of the model's
+section at evenly spaced planes. The PropertyManager: Slicing Plane (a plane or a flat face, with
+Reverse), Slicing Parameters (Number of slices, Spacing) and Options (one 3D sketch of all the
+slices, or a 2D sketch per slice). The sketches go in a Slicing group in the tree, as SolidWorks'
+Slicing folder. Replaces the FreeCAD Cross Sections page the command fell to (PM sweep, pkg92).
+"""
 
 _FW_SEEN = set()
 
@@ -23,7 +23,7 @@ import FreeCADGui as Gui
 
 
 def _error_css():
-    ""
+    """SolidWorks' red error line, readable on the dark look too (propertymanager.error_css)."""
     try:
         from . import propertymanager
         return propertymanager.error_css()
@@ -176,7 +176,7 @@ def slice_edges(shape, origin, normal, count, spacing, reverse=False):
 
 
 class _Preview:
-    ""
+    """SolidWorks previews the slice curves while the PropertyManager is open."""
 
     def __init__(self):
         self.node = None
@@ -217,7 +217,7 @@ class _Preview:
     def clear(self):
         if self.node is not None and self.view is not None:
             try:
-                self.view.getSceneGraph().removeChild(self.node)
+                from . import scenedetach; scenedetach.detach_later(self.view.getSceneGraph(), self.node)   # issue #17: not mid-traversal
             except Exception as _fw_err:
                 _fw_log("slicingpm.py:177", _fw_err)
         self.node = None
@@ -267,7 +267,7 @@ def make(doc, origin, normal, count, spacing, reverse=False, single=False):
             if not edges:
                 continue
             if single:
-
+                # SolidWorks: one 3D sketch of all the slices, each at its own plane
                 if single_sketch is None:
                     from . import sketch3d
                     single_sketch = sketch3d.make(doc)
@@ -298,7 +298,7 @@ def make(doc, origin, normal, count, spacing, reverse=False, single=False):
 
 
 class SlicingPanel:
-    ""
+    """SolidWorks' Slicing PropertyManager."""
 
     def __init__(self, doc, plane=None):
         self.doc = doc

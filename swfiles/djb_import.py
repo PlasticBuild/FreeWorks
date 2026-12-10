@@ -22,6 +22,7 @@ if _here not in sys.path:
 from sw2fc import assembly as _asm          # noqa: E402
 from sw2fc import cache as _cache           # noqa: E402
 from sw2fc.convert import ConversionError, convert, _doc_name   # noqa: E402
+from sw2fc.loader import NoBodyGeometry  # noqa: E402
 
 PART_EXTS = (".sldprt", ".x_t", ".x_b", ".xmt_txt", ".xmt_bin")
 ASM_EXTS = (".sldasm",)
@@ -34,21 +35,21 @@ _search_dirs = []
 
 
 def _msg(text):
-    FreeCAD.Console.PrintMessage("SolidWorks import: %s\n" % text)
+    FreeCAD.Console.PrintMessage("SOLIDWORKS import: %s\n" % text)
 
 
 def _warn(text):
-    FreeCAD.Console.PrintWarning("SolidWorks import: %s\n" % text)
+    FreeCAD.Console.PrintWarning("SOLIDWORKS import: %s\n" % text)
 
 
 def _error(text):
-    FreeCAD.Console.PrintError("SolidWorks import: %s\n" % text)
+    FreeCAD.Console.PrintError("SOLIDWORKS import: %s\n" % text)
     if _batch_errors is not None:
         _batch_errors.append(text)
     elif FreeCAD.GuiUp:
         try:
             from PySide import QtGui
-            QtGui.QMessageBox.warning(None, "SolidWorks import", text)
+            QtGui.QMessageBox.warning(None, "SOLIDWORKS import", text)
         except Exception:
             pass
 
@@ -189,13 +190,13 @@ def _resolve_components(leaves, asm_path):
             from PySide import QtGui
             names = "\n".join("  " + _asm._basename(p) for p in lost)
             ask = QtGui.QMessageBox.question(
-                None, "SolidWorks import",
+                None, "SOLIDWORKS import",
                 "These part files used by the assembly were not found:\n\n%s\n\n"
                 "Choose the folder that contains them?" % names,
                 QtGui.QMessageBox.Yes | QtGui.QMessageBox.No)
             if ask == QtGui.QMessageBox.Yes:
                 folder = QtGui.QFileDialog.getExistingDirectory(
-                    None, "Folder with the SolidWorks part files",
+                    None, "Folder with the SOLIDWORKS part files",
                     os.path.dirname(os.path.abspath(asm_path)))
                 if folder:
                     for p in lost:
@@ -274,7 +275,7 @@ def open_folder(folder, recursive=False):
     top, loose, skipped = plan_folder(folder, recursive)
     items = top + loose
     if not items:
-        _error("no SolidWorks parts or assemblies found in %s" % folder)
+        _error("no SOLIDWORKS parts or assemblies found in %s" % folder)
         return []
     docs = []
     errors = []
@@ -283,7 +284,7 @@ def open_folder(folder, recursive=False):
     try:
         try:
             progress = FreeCAD.Base.ProgressIndicator()
-            progress.start("Importing SolidWorks folder", len(items))
+            progress.start("Importing SOLIDWORKS folder", len(items))
         except Exception:
             progress = None
         for i, path in enumerate(items):
@@ -319,7 +320,7 @@ def open_folder(folder, recursive=False):
         try:
             from PySide import QtGui
             box = QtGui.QMessageBox.warning if errors else QtGui.QMessageBox.information
-            box(None, "SolidWorks import", summary)
+            box(None, "SOLIDWORKS import", summary)
         except Exception:
             pass
     return docs

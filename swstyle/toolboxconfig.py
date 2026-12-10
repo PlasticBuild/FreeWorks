@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Toolbox Settings (Options > Hole Wizard/Toolbox > Configure), as a rough match.
 
+SolidWorks opens a separate Toolbox Settings window with five steps; here they are one box:
 
+1 Hole Wizard: per standard and hole type, the sizes with their Close, Normal and Loose
+  clearance diameters (ISO 273 / ASME B18.2.8); untick a size to leave it out.
+2 User Settings: the Hole Wizard and Toolbox folder (the same setting as the Options page) and
+  how Toolbox components are made (each size its own part file, as FreeWorks' Toolbox does).
+3 Permissions: whether the data may be changed, and an optional password asked before the
+  settings open.
+4 Customize Hardware: Standard > category > component; tick the sizes the component offers in
+  the Design Library's Configure Component list.
+5 Smart Fasteners: the fastener Smart Fasteners puts in each Hole Wizard hole type, and the
+  default top and bottom stacks.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Everything is kept in Mod/FreeWorks/Toolbox. toolbox.sizes() and Smart Fasteners read it
+(install() wraps them), so a size left out is gone from every size list.
+"""
 
 _FW_SEEN = set()
 
@@ -42,7 +42,7 @@ from . import toolbox
 TITLE = "Toolbox Settings"
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Toolbox"
 HOLE_KINDS = ("Counterbore", "Countersink", "Hole", "Straight Tap", "Tapered Tap")
-PAGES = ("1 Hole Wizard", "2 Customize Hardware", "3 User Settings", "4 Permissions", "5 Smart Fasteners")
+PAGES = ("1 Hole Wizard", "2 Customize Hardware", "3 User Settings", "4 Permissions", "5 Smart Fasteners")     # extapps107: SolidWorks' order
 GRID = ("Size", "Finish", "Thread Display", "Part Name", "Specification", "Standard", "Configuration Name",
         "Designation", "Part Number", "Description")
 # ISO 273 clearance holes: close (fine) and loose (coarse); normal (medium) is toolbox.SIZES[2]
@@ -322,7 +322,7 @@ class ToolboxSettings(QtWidgets.QDialog):
             self.hw_tree.addTopLevelItem(top)
         lay.addWidget(self.hw_tree, 1)
         right = QtWidgets.QVBoxLayout()
-        self.sizes = QtWidgets.QTableWidget(0, len(GRID))
+        self.sizes = QtWidgets.QTableWidget(0, len(GRID))     # SolidWorks' grid of the item's configurations
         self.sizes.setObjectName("SWToolboxSizes")
         self.sizes.setHorizontalHeaderLabels(list(GRID))
         self.sizes.horizontalHeader().setStretchLastSection(True)

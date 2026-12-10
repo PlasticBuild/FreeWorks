@@ -382,7 +382,11 @@ def _cut_surface(obj, base):
         raise RuntimeError("Cut with Surface would remove the whole part: flip the side")
     if not removed:
         raise RuntimeError("The surface does not cut the part")
-    result = keep[0] if len(keep) == 1 else keep[0].fuse(keep[1:])
+    try:
+        from . import surfacescope      # surfacescope-050: a multibody part keeps its bodies apart
+        result = surfacescope.join_kept(keep, base)
+    except ImportError:
+        result = keep[0] if len(keep) == 1 else keep[0].fuse(keep[1:])
     return result, Part.makeCompound(removed)
 
 
@@ -613,6 +617,11 @@ THICK_CUT = sf.Spec(
     "SWStyle_ThickenedCut", "Thickened Cut", "Thicken-Cut", "Cuts the part with a thickened surface.",
     "FEATURES_THICKENED_CUT", "Part_Thickness", _THICK_FIELDS("cut"), _thick_cut, subtractive=True)
 THICKEN.whole_surfaces = THICK_CUT.whole_surfaces = ("Surface",)    # a click on a surface takes the whole surface body
+try:
+    from . import surfacescope      # surfacescope-050: Feature Scope at the end of both surface cuts (multibody, switch on)
+    CUT_SURFACE.tail_box = THICK_CUT.tail_box = surfacescope.scope_box
+except ImportError:
+    pass
 
 
 # --------------------------------------------------------------------------- Indent
@@ -1672,6 +1681,8 @@ def register():
     molds.register()
     from . import loftsweep           # Loft/Sweep with constraints, guides, thin feature, scope
     loftsweep.register()
+    from . import threesectionloft
+    threesectionloft.register()
     from . import holeends            # Hole Wizard Up To Next/Vertex/Surface depths follow the part
     holeends._watch()
     from . import createassembly    # Insert > Features > Create Assembly

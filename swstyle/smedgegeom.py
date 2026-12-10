@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The Edge Flange options SheetMetal's wall (SMBendWall) has no setting for, worked out around its own build:
 
+- Flange Position Bend from Virtual Sharp and Tangent to Bend (an Offset wall at the offset they give);
+- Angle from a face, Perpendicular to face (SheetMetal's own reference angle covers Parallel to face);
+- Flange Length Up To Vertex, Perpendicular to flange plane or Parallel to base flange;
+- Edit Flange Profile: the flange's outline drawn in a sketch on the flange's outer face.
+- Trim side bends: the wall's build cuts back the bends beside the new flange (the side bends) along with
+  the sheet; that is Trim side bends on. Off, the default for a new flange as in SolidWorks, puts that
+  material back, less a relief gap as wide as the flange's relief beside each end of the edge (when the
+  part stays one valid solid). (Also used by the Miter Flange.)
+  The material kept is not something SheetMetal's builds understand (a wall built on a flange that kept
+  its side bends can fail), so each such flange also keeps its shape without it (SWTrimmedShape): the
+  next flange is built on that shape and the kept material goes back on its result.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+The wall's own build (original) is run once or more; these work out its settings from what it builds.
+"""
 
 _FW_SEEN = set()
 
@@ -44,7 +44,7 @@ PROPS = {
     "SWTear": ("App::PropertyString", "Rip"),
     "SWProfile": ("App::PropertyLink", None),
     "SWTrimSideBends": ("App::PropertyBool", False),
-
+    # SolidWorks 2025 Multi-length flange: each edge its own Flange Length (in the order of baseObject's edges)
     "SWMultiLength": ("App::PropertyBool", False),
     "SWEdgeLengths": ("App::PropertyFloatList", None),
 }
@@ -304,8 +304,8 @@ def after(fp, build):
 
 
 def mark_live(obj, trim="SWTrimSideBends"):
-    ""
-
+    """A new flange: Trim side bends takes effect, off to start with as in SolidWorks (the side bends keep
+    their material up to the relief)."""
     if LIVE not in obj.PropertiesList:
         obj.addProperty("App::PropertyBool", LIVE, "FreeCAD", "Trim side bends takes effect")
         obj.setEditorMode(LIVE, 2)

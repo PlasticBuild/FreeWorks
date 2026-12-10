@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Task Pane tab "View Palette": the standard views of a part or assembly, ready to put on
+the drawing sheet that is open.
 
-
-
-
-
-
-
-
+Top: the documents the views come from (the open parts and assemblies; ... opens one), Refresh.
+Below: *Front, *Top, *Right, *Back, *Bottom, *Left, *Isometric, *Dimetric, *Trimetric.
+A double-click puts the view on the sheet (at its middle); a drag puts it where it is dropped.
+The views are TechDraw part views whose source is the document's bodies (or its assembly), as
+Make Drawing from Part does; FreeCAD keeps a link to another file only when both are saved, so an
+unsaved part or drawing is saved first, as SolidWorks asks."""
 
 _FW_SEEN = set()
 
@@ -172,7 +172,7 @@ class Views(QtWidgets.QListWidget):
 
 
 def _icon(direction):
-    ""
+    """A small cube seen from the view's direction (FreeWorks' own drawing)."""
     from . import hidpi as _hidpi   # hidpi-1119: drawn at the screen's scale
     pix = _hidpi.canvas(48, 48)
     pix.fill(Qt.transparent)

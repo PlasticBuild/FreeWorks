@@ -65,7 +65,7 @@ TOOLS = ("move", "rotate", "scale", "cut", "boolean", "text", "measure", "suppor
 PAINT_TOOLS = ("support", "seam", "color", "fuzzy")
 
 
-
+# the SolidWorks icon for a button, when the private SolidWorks icon set is there (as the heads-up
 # view toolbar uses); the slicers' own icon otherwise
 SW_ICONS = {
     "add": "STANDARD_OPEN",
@@ -190,8 +190,8 @@ class PlateToolbar(QtWidgets.QFrame):
         self.show()
 
     def _restyle(self, *_):
-        ""
-
+        """SolidWorks' heads-up toolbar: no box of its own, flat buttons that frame on hover
+        (theme tokens, as the view toolbar above); the tool panels as small PropertyManagers."""
         T = style.T
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setStyleSheet(

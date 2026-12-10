@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Cross-Break (Sheet Metal tab).
 
-
-
-
-
-
-
-
+Marks a flat rectangular face with crossed break lines, the light X a press puts in a panel to stiffen it,
+as in SolidWorks:
+- Message: "Select a planar rectangular face for Cross Break insertion".
+- Cross Break Parameters: the face (blue), Reverse direction (the break goes up or down), Edit Cross Profile
+  (the lines are a sketch on the face, corner to corner, that can be edited), break radius, break angle.
+Like SolidWorks the part's solid does not change: the cross break is its lines and its values.
+"""
 
 _FW_SEEN = set()
 
@@ -413,7 +413,7 @@ def _sheet_body():
     try:
         if Gui.Control.activeDialog():
             return None
-        body = smflatten._body()
+        body = smflatten._body()  # no active body: the part's sheet metal body, as the other sheet metal tools (SolidWorks has one part)
     except Exception as _fw_err:
         _fw_log("smcrossbreak.py:417", _fw_err)
         return None

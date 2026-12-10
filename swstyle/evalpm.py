@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The Evaluate tools' own boxes and PropertyManagers, matched to SolidWorks 2024 control by control.
+evaluate.py, evaluate2.py, undercut.py and thickness.py do the computing; this module gives each tool
+the options SolidWorks offers and takes over the tool's command (evaluate.COMMANDS, evaluate2.COMMANDS).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Check: SolidWorks' Check Entity box. Strict check; All / Selected items / Feature; check for invalid
+  faces, invalid edges, short edges (with a length), minimum radius, maximum edge gap and maximum vertex
+  gap; a result list whose rows select the entity.
+- Section Properties: Options... (the shared Mass/Section Property Options), Selected items, Report
+  coordinate values relative to, Print..., Copy to Clipboard, Recalculate.
+- Geometry Analysis: Ignore edges/faces smaller than or equal to; knife edges, knife vertices, short edges,
+  small faces, sliver faces, discontinuous faces and edges, each with its own switch; Save Report and Reset.
+- Draft Analysis: Direction of Pull, Reverse, Draft angle, Face classification, Find steep faces,
+  Gradual transition, and the colour settings (each class can be shown or hidden and given a colour).
+- Undercut Analysis: Direction of pull or Parting line, and the five classes with show/hide and colour.
+- Thickness Analysis: Target thickness, thin or thick regions, Thick region limit, Resolution, Treat
+  corners as zero thickness, Full color range, Continuous or Discrete colours with the number of colours,
+  the thickness ranges table and Save Report.
+- Deviation Analysis: the edges, Number of sample points, Check; the maximum, minimum and average
+  deviation, and the sample points drawn on the edges in colour.
+- Symmetry Check: the plane, the bodies, and symmetric, asymmetric and unique faces with show/hide and colour.
+- Zebra Stripes: Number of stripes, Stripe width, Precision, Horizontal or Vertical stripes, Spherical map,
+  Stripe color and Background color.
+"""
 
 _FW_SEEN = set()
 
@@ -65,7 +65,7 @@ def _rgb(text, default):
 
 # --------------------------------------------------------------------------- shared: colour settings
 class ClassRows(QtWidgets.QGroupBox):
-    ""
+    """SolidWorks' Color Settings group: per class a Show/Hide switch, its colour and its count."""
 
     changed = QtCore.Signal()
 
@@ -82,7 +82,7 @@ class ClassRows(QtWidgets.QGroupBox):
             box.toggled.connect(lambda on, k=k: (_p().SetBool("%sShow_%s" % (self.key, k), on), self.changed.emit()))
             btn = QtWidgets.QPushButton()
             btn.setObjectName("SWColor_%s_%s" % (key, k))
-            btn.setFixedWidth(28)
+            btn.setFixedWidth(28)          # a small swatch keeps the PM at the user's width, as in SW
             btn.setToolTip("Edit Color")
             self.colour[k] = _rgb(_p().GetString("%sColor_%s" % (key, k), ""), colours[k])
             btn.clicked.connect(lambda _c=False, k=k: self.edit(k))
@@ -225,7 +225,7 @@ INFO_ROWS = (("min radius", "Minimum radius"), ("edge gap", "Maximum edge gap"),
 
 
 class CheckEntityWindow(evaluate.ReportWindow):
-    ""
+    """SolidWorks: Tools > Evaluate > Check (the Check Entity box)."""
 
     def __init__(self):
         super().__init__("Check Entity", ["Problem", "Body", "Entity", "Value"])
@@ -252,7 +252,7 @@ class CheckEntityWindow(evaluate.ReportWindow):
         self.short_len.setRange(0.0001, 1000)
         self.short_len.setValue(0.01)
         self.short_len.setSuffix(" mm")
-        evaluate.unit_spin(self.short_len)
+        evaluate.unit_spin(self.short_len)                  # shown in the part's units (SolidWorks)
         self.short_len.valueChanged.connect(lambda _v: self.short.setChecked(True))   # the length is for Short edge(s)
         self.radius = QtWidgets.QCheckBox("Minimum radius")
         self.edge_gap = QtWidgets.QCheckBox("Maximum edge gap")
@@ -269,7 +269,7 @@ class CheckEntityWindow(evaluate.ReportWindow):
         top.addWidget(look)
         self.layout_.insertLayout(1, top)
         self.info = {}
-
+        # SolidWorks reports Minimum radius and the two gaps as values under the result list, not as
         # problems in it (look audit EV-3). Each value still selects its face, edge or vertex.
         values = QtWidgets.QGridLayout()
         values.setObjectName("SWCheckEntityValues")
@@ -334,7 +334,7 @@ class CheckEntityWindow(evaluate.ReportWindow):
                                         self.short.isChecked(), evaluate.mm_of(self.short_len), self.radius.isChecked(),
                                         self.edge_gap.isChecked(), self.vertex_gap.isChecked(), only)
         rows = [((k, o.Label, ent, val), [(o.Document.Name, o.Name, ent)]) for k, o, ent, val in found]
-        self.set_rows(rows)
+        self.set_rows(rows)             # problems only: the values go under the list (SolidWorks)
         for key, _text in INFO_ROWS:
             lab = self.value_labels.get(key)
             if lab is None:
@@ -352,8 +352,8 @@ class CheckEntityWindow(evaluate.ReportWindow):
 
 # --------------------------------------------------------------------------- Section Properties
 class SectionWindow(evaluate.SectionPropertiesWindow):
-    ""
-
+    """SolidWorks' Section Properties box (the controls are in evaluate.SectionPropertiesWindow), with
+    the report in the unit system the shared Mass/Section Property Options pick."""
 
     def __init__(self):
         super().__init__()
@@ -467,7 +467,7 @@ def geometry_problems(objs, ignore=0.0, knife_edges=True, knife_vertices=True, s
 
 
 class GeometryWindow(evaluate.ReportWindow):
-    ""
+    """SolidWorks: Tools > Evaluate > Geometry Analysis."""
 
     def __init__(self):
         super().__init__("Geometry Analysis", ["Problem", "Body", "Entity", "Value"])
@@ -503,7 +503,7 @@ class GeometryWindow(evaluate.ReportWindow):
         self.discont_faces = QtWidgets.QCheckBox("Faces")
         self.discont_edges = QtWidgets.QCheckBox("Edges")
         for s, power in ((self.ignore, 1), (self.short_len, 1), (self.small_area, 2)):
-            evaluate.unit_spin(s, power)
+            evaluate.unit_spin(s, power)                    # shown in the part's units (SolidWorks)
         rows = [(self.knife, None), (self.knife_edges, self.knife_angle), (self.knife_vertices, None),
                 (self.short, self.short_len), (self.small, self.small_area), (self.sliver, None),
                 (self.discont, None), (self.discont_faces, None), (self.discont_edges, None)]
@@ -666,8 +666,8 @@ def _parting_window():
     colours = dict(evaluate.COLOURS, line=partingline.LINE)
 
     class PartingWin(partingline.PartingLineWindow):
-        ""
-
+        """SolidWorks' Parting Line Analysis PM: Analysis Parameters, then Color Settings (each class
+        shown or hidden, its colour and its count, and the parting line's own colour)."""
 
         def __init__(self):
             super().__init__()
@@ -849,7 +849,7 @@ def _thickness_window():
             self.limit.setDecimals(3)
             self.limit.setSuffix(" mm")
             self.limit.setValue(10.0)
-            evaluate.unit_spin(self.limit)
+            evaluate.unit_spin(self.limit)                  # shown in the part's units (SolidWorks)
             g.addWidget(self.limit, 0, 1)
             g.addWidget(QtWidgets.QLabel("Resolution:"), 1, 0)
             self.resolution = QtWidgets.QComboBox()
@@ -935,7 +935,7 @@ def _thickness_window():
             self.colours.restore()
             for _name, (obj, rows) in self.walls.items():
                 self.colours.paint(obj, [self._colour(t, target, low, high, thin) for _i, t, _a in rows])
-
+            # SolidWorks' thickness ranges table: share of the area in each band
             n = self.ncolours.value() if high - low > 1e-9 else 1     # one wall thickness: one band, not n equal rows
             total = sum(a for _o, rows in self.walls.values() for _i, _t, a in rows) or 1.0
             edges = [low + (high - low) * k / n for k in range(n + 1)]
@@ -1181,7 +1181,7 @@ def apply_zebra(z=None):
 
 
 class ZebraPM(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Zebra Stripes PropertyManager (it stays open while the stripes are shown)."""
 
     def __init__(self, parent=None):
         super().__init__(parent or Gui.getMainWindow())

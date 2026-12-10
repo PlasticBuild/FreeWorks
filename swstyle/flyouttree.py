@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' flyout FeatureManager tree.
 
+While a PropertyManager takes the left pane (a feature being edited, a sketch tool running),
+SolidWorks shows the part's name at the top left of the graphics area; a click unfolds the
+tree there, so planes and features can still be picked. Here the header sits over the active
+3D view and a click lends it FreeCAD's own tree, which goes back to its place in the pane as
+soon as the PropertyManager closes, the Model tab is picked or the style is switched off.
 
+On a drawing sheet the flyout lists the drawing as SolidWorks' does: each sheet, the views on it and
+the model under each view (Model View, Section View and the other drawing PropertyManagers pick
+from it). FreeCAD's tree keeps the models apart from the views, so that tree is the flyout's own.
 
-
-
-
-
-
-
-
-
-
-
-
-
+The flyout is a child of the main window, not of the 3D view: a closing view must never take
+FreeCAD's tree down with it. The tree is walked through model indexes, not QTreeWidgetItem
+wrappers: FreeCAD deletes and makes items itself, and a stale wrapper raises.
+"""
 
 _FW_SEEN = set()
 
@@ -170,7 +170,7 @@ class FlyoutTree(QtWidgets.QWidget):
         return None
 
     def wanted(self):
-        ""
+        """True while a PropertyManager covers the tree, as SolidWorks shows the flyout then."""
         if not self.shell.enabled or Gui.ActiveDocument is None or self.host() is None:
             return False
         pane = getattr(self.shell, "left_pane", None)
@@ -195,6 +195,11 @@ class FlyoutTree(QtWidgets.QWidget):
                 self._fill_sheet_tree(record["tree"], doc)   # a view was added, renamed or deleted
         elif record is not None and record["root"] and alive(record["tree"]) and not record["tree"].rootIndex().isValid():
             self.collapse()          # its document went away
+        elif record is not None and record.get("doc") and (doc is None or record["doc"] != doc.Name):
+            # flywin050: another document's window came to the front (tiled windows): the open tree was the
+            # first document's under the new one's name; it folds, and opens again on the new one
+            self.collapse()
+            record = None
         if self.expanded and record is not None and not record.get("own"):
             self._part_root()       # the overlay's model was rebuilt: its root is reset
         text = doc.Label if doc is not None else ""
@@ -275,6 +280,7 @@ class FlyoutTree(QtWidgets.QWidget):
         self.borrowed = {
             "tree": tree, "panel": panel, "index": index, "hidden": tree.isHidden(),
             "qss": tree.styleSheet(), "fill": tree.viewport().autoFillBackground(),
+            "doc": App.ActiveDocument.Name if App.ActiveDocument is not None else None,     # flywin050
         }
         layout.removeWidget(tree)
         tree.setParent(self)
@@ -282,7 +288,7 @@ class FlyoutTree(QtWidgets.QWidget):
         tree.viewport().setAutoFillBackground(False)
         self.slot.addWidget(tree, 1)
         tree.show()
-
+        # The part's own branch only, under its name as in SolidWorks (the header already names it)
         root = self._document_index(tree)
         if root is not None:
             tree.setRootIndex(root)
@@ -297,7 +303,7 @@ class FlyoutTree(QtWidgets.QWidget):
         self.place()
 
     # pkg428: the FeatureManager layout (fmtree's SWFeatureTree) is laid over the borrowed tree. Its
-
+    # first row is the part, which the flyout's header already names (SolidWorks shows the name once),
     # and it has more rows than FreeCAD's tree (History, Sensors, Annotations, the planes)
     def _overlay(self):
         tree = (self.borrowed or {}).get("tree")
@@ -385,8 +391,8 @@ class FlyoutTree(QtWidgets.QWidget):
         return None
 
     def _open_bodies(self, tree, root):
-        ""
-
+        """Unfolds the part's bodies, so the features show as in SolidWorks' flyout.
+        Returns what was unfolded here, to fold it again when the tree goes home."""
         doc = App.ActiveDocument
         if root is None or doc is None:
             return []
@@ -424,7 +430,7 @@ class FlyoutTree(QtWidgets.QWidget):
         self.place()
 
     def _fill_sheet_tree(self, tree, doc):
-        ""
+        """Sheet > views > models, each sheet and view unfolded as SolidWorks opens them."""
         record = self.borrowed
         closed = set()                      # what the user folded keeps folded on a refill
         for i in range(tree.topLevelItemCount()):
@@ -509,6 +515,9 @@ class FlyoutTree(QtWidgets.QWidget):
             width = max(width, MIN_WIDTH, tree.sizeHintForColumn(0) + 14 + 24)
             height = header_h + 2 + rows * row_h + 6
         width = min(width, max(MIN_WIDTH, int(host.width() * 0.5)))
+        # flywin050: a narrow tiled window (six side by side) is smaller than MIN_WIDTH: the flyout stays inside
+        # its own window instead of running over the next one
+        width = max(1, min(width, host.width() - 2 * MARGIN))
         height = min(height, max(header_h, host.height() - 2 * MARGIN - 40))
         geometry = QtCore.QRect(top_left, QtCore.QSize(width, height))
         if self.geometry() != geometry:
@@ -527,7 +536,7 @@ class FlyoutTree(QtWidgets.QWidget):
 
 # ---------------------------------------------------------------- drawing documents
 def is_drawing(doc):
-    ""
+    """A document with a drawing sheet in it (SolidWorks' .slddrw)."""
     return bool(doc is not None and _pages(doc))
 
 
@@ -541,8 +550,8 @@ def _pages(doc):
 
 
 def _views(page):
-    ""
-
+    """The drawing views on a sheet, a projected view group's views in the group's place
+    (SolidWorks lists every view on its own); dimensions, notes and tables are not views."""
     out = []
     for view in getattr(page, "Views", []) or []:
         try:

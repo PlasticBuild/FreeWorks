@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The parts of SolidWorks' sketch right-click menus that FreeCAD has nothing for, built here.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- The two-line icon row over every sketch right-click (SolidWorks 2024, screen read 2026-11-02):
+  second line Select Other, Construction Geometry, Make Block, Zoom to Selection, Replace Entity,
+  Sketch Numeric Input, Smart Dimension, Exit Sketch, Extruded Boss/Base (7 on a point: no Make
+  Block, no Extruded Boss/Base); top line by what is under the pointer: Preview Sketch Dimension
+  alone (empty space, dimension, relation), Make Horizontal, Make Vertical, Make Fixed, Preview
+  Sketch Dimension (a line, or a line being drawn), Make Fixed, Preview Sketch Dimension (a point,
+  or a spline being drawn). A tool that runs shows its own button pressed.
+- Make Horizontal / Vertical / Fixed while a line is being drawn: the relation goes on the
+  segment the next click places.
+- Preview Sketch Dimension (System Options > Sketch "Preview sketch dimension when selected"):
+  on, picking a sketch line, circle or arc shows the dimension Smart Dimension would give it.
+- Sketch Numeric Input: the on-screen length and angle boxes while drawing, on or off.
+- A sketch dimension: Link Values, Reverse Direction, Display Options > (Center Dimension, Offset
+  Text, Show Parentheses, Show as Inspection), Annotations > (Note, Balloon, Stacked Balloon,
+  Surface Finish Symbol, Weld Symbol, Geometric Tolerance, Datum Feature Symbol, Datum Target,
+  Area Hatch/Fill, Insert Block, Format Painter) and Select Annotation View.
+  The display flags and the annotation view are kept on the sketch (hidden FWDimDisplay and
+  FWAnnotationView string lists, by constraint name or #index) for drawings; Center Dimension
+  also puts the value in the middle of its dimension line.
+- Set Current View As > and Relations/Snaps Options...
+"""
 
 _FW_SEEN = set()
 
@@ -56,7 +56,7 @@ T_LINK_VALUES = "Link Values"
 T_REVERSE = "Reverse Direction"
 T_DISPLAY_OPTIONS = "Display Options"
 T_ANNOTATIONS = "Annotations"
-T_ANNOT_VIEW = "Select Annotation View (Unassigned Items"
+T_ANNOT_VIEW = "Select Annotation View (Unassigned Items"     # cut like that in SolidWorks
 T_PREVIEW = "Preview Sketch Dimension"
 T_NUMERIC = "Sketch Numeric Input"
 T_MAKE_H, T_MAKE_V, T_MAKE_FIX = "Make Horizontal", "Make Vertical", "Make Fixed"
@@ -97,20 +97,20 @@ def _icon(label, *families):
         return QtGui.QIcon()
 
 
-
-
+# The pictures SolidWorks shows beside right-click menu items (solidworks-study shots/15, 16, live dr-view-short;
+# screen read 2d), from the icon pack (rcmenus/pack-names.txt). Items SolidWorks draws without a picture stay plain.
 ITEM_ICONS = {
     "Delete...": "STANDARD_DELETE", "Delete": "STANDARD_DELETE",
     "Feature Properties...": "STANDARD_PROPERTIES", "Properties...": "STANDARD_PROPERTIES",
-    "Configure Feature": "CONFIGURATION_TAB",
+    "Configure Feature": "FW_FeatureConfigure",
     "Create Plane Parallel to Screen": "REFGEO_PLANE",
     "Select Other": "SELECT_OTHER",
     "Change Layer": "FONTTOOLBAR_LAYER_PROP",
     "Display Grid": "VIEW_GRID",
     "Fully Define Sketch...": "DIMENSIONS_FULLY_DEFINE_SKETCH",
 
-    "Add to Favorites": "FW_AddToFavorites", "Add to New Folder": "FW_AddToNewFolder",
-    "Change Transparency": "FW_ChangeTransparency",
+    "Add to Favorites": "FW_FeatureFavorite", "Add to New Folder": "FW_FeatureFolder",
+    "Change Transparency": "FW_FeatureOpacity",
 }
 
 
@@ -220,12 +220,12 @@ def _watch_preview():
 
 def install():
     try:
-        from . import pmtips
+        from . import pmtips        # SolidWorks-style tips on PropertyManager fields that have none
         pmtips.install()
     except Exception as _fw_err:
         _fw_log("rcextras.py:193", _fw_err)
     try:
-        from . import dimmenu
+        from . import dimmenu       # SolidWorks' menu on a dimension shown in the part
         dimmenu.install()
     except Exception as error:
         App.Console.PrintLog("FreeCAD: dimension menu: %s\n" % error)
@@ -238,10 +238,10 @@ def install():
 
 
 # --------------------------------------------------------------------------- the right-click rows by pick (pkg212)
-
+# SolidWorks 2024 live read (11-19), no tool running:
 # - a circle or an arc: Make Fixed, Preview Sketch Dimension / Select Other, Construction Geometry, Make Block, Zoom to
 #   Selection, Exit Sketch, Extruded Boss/Base (Replace Entity, Sketch Numeric Input, Smart Dimension are line-only)
-
+# - several entities picked: the relations that fit the picks (the PM's Add Relations set, SolidWorks' order) then
 #   Make Fixed, Preview Sketch Dimension; two lines: Horizontal, Vertical, Collinear, Perpendicular, Parallel, Equal
 # - a line and a point picked, right-click on the point: the point's second line keeps Make Block
 # - a radius or diameter dimension: Display As Radius, Display As Diameter, Preview Sketch Dimension / the sketch line
@@ -281,7 +281,7 @@ def pick_rows(sketch, element, rows):
                 out.append(contextbar.Entry("DisplayAs" + kind, text, _icon(text, icon), _tip(text), run))
                 if c.Type == kind:
                     pressed = set(pressed) | {"DisplayAs" + kind}
-            try:
+            try:        # dimdisp-1127: Display As Linear, the third of SolidWorks' set (read 11-19)
                 from . import dimdisplay
                 out, pressed = dimdisplay.icon_row(sketch, index, out, pressed, _icon, _tip)
             except Exception as _fw_err:
@@ -348,8 +348,8 @@ def hook_sketch_bar():
 
 # --------------------------------------------------------------------------- relations while drawing
 class _Pending(QtCore.QObject):
-    ""
-
+    """A relation picked from the icon row while a line is being drawn: it goes on the next
+    segment the tool places (SolidWorks puts it on the line being drawn)."""
 
     def __init__(self, sketch, tool, kind):
         super().__init__(Gui.getMainWindow())
@@ -363,7 +363,7 @@ class _Pending(QtCore.QObject):
         if kind in ("Horizontal", "Vertical"):
             self.lock()
 
-
+    # the rubber band follows the relation at once, as SolidWorks' line being drawn does
     def lock(self):
         tool, kind = self.tool, self.kind
         original = getattr(type(tool), "on_move", None)
@@ -547,7 +547,7 @@ def row_entries(sketch, kind="none", tool=None):
                                            toggle_numeric_input))
         elif key == "ConstructionPlane":
             # a picked line, arc or curve: toggles it; nothing picked: FreeCAD's construction mode for what is drawn
-
+            # next (SolidWorks greys it there). Only points picked: it does nothing, so it stays out (greyed = dead)
             live = rc._has_sketch_pick() or not Gui.Selection.getSelectionEx("", 0)
             e = _entry(sh, key) if live else None
             if e is not None:
@@ -576,8 +576,8 @@ def row_entries(sketch, kind="none", tool=None):
 
 
 def rows_in_menus():
-    ""
-
+    """Tools > Customize > Toolbars > Context toolbar settings: Show in shortcut menu (on by default). Off, SolidWorks
+    opens the right-click menus without their icon rows."""
     try:
         from . import customizedlg
         return bool(customizedlg.option("ShowInShortcutMenu"))
@@ -731,7 +731,7 @@ def toggle_display_flag(sketch, index, flag):
     rc._sketch_transaction(sketch, dict(DISPLAY_FLAGS + (("HideDimLine", T_HIDE_DIM_LINE),)).get(flag, flag), body)
 
 
-
+# SolidWorks puts Hide Dimension Line (Show Dimension Line once hidden) at the top of the Dimension
 # block of a linear or angular dimension (Beginners-1 video, 8:30). FreeCAD draws a sketch dimension as one
 # piece, so the sketch keeps the choice as a display flag (FWDimDisplay "...:HideDimLine") for drawings'
 # model items, and the row reads back what is set.
@@ -776,16 +776,16 @@ def _center_label(sketch, index):
 
 
 def display_options_menu(sketch, index, as_kind=None, more=()):
-    ""
-
-
+    """Display Options >. SolidWorks 2024 (live read 11-19): a linear dimension's Center Dimension, Offset Text,
+    Show Parentheses, Show as Inspection; a radius or diameter's Center Dimension, Display As Diameter (or Radius),
+    Show Parentheses, Show as Inspection (no Offset Text). more: FreeWorks' own extra toggles, last (pkg211)."""
     rc = _rc()
     flags = DISPLAY_FLAGS if as_kind is None else tuple(f for f in DISPLAY_FLAGS if f[0] != "OffsetText")
     items = [rc.action(key, text, lambda k=key: toggle_display_flag(sketch, index, k),
                        checked=display_flag(sketch, index, key)) for key, text in flags]
     if as_kind is not None:
         items.insert(1, as_kind)
-        try:
+        try:        # dimdisp-1127: Display As Linear and Foreshorten in SolidWorks' places (read 11-19)
             from . import dimdisplay
             items = dimdisplay.display_options(sketch, index, items)
         except Exception as _fw_err:
@@ -902,7 +902,7 @@ def linked_value_name(sketch, index):
 
 
 def unlink_item(sketch, index):
-    ""
+    """Unlink Value, after Link Values, when the dimension is on a linked value (SolidWorks)."""
     if linked_value_name(sketch, index) is None:
         return None
     rc = _rc()
@@ -927,9 +927,9 @@ def unlink_value(sketch, index):
 
 
 def link_values(sketch, index):
-    ""
-
-
+    """SolidWorks' Link Values: dimensions sharing a name keep one value, across sketches and
+    features (features' equations.link_value: a linked value of the Equations folder). The first
+    one gives the name its value, the others take it."""
     eq = _equations()
     if eq is not None:
         names = eq.linked_values(sketch.Document)
@@ -1066,7 +1066,7 @@ def area_hatch(sketch):
         doc.recompute()
         if not f.isValid():
             # the sketch also has open entities (an arc, a spline...): Part's Face takes none of it. Fill the closed
-
+            # regions only, as SolidWorks does (it showed nothing before; pkg218)
             doc.removeObject(f.Name)
             import Part
             wires = [w for w in sketch.Shape.Wires if w.isClosed()]

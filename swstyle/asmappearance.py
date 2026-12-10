@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Appearances in an assembly, as SolidWorks has them.
 
+Edit Appearance on a component's face (the graphics area, the face's right-click, or the
+component's tree row) drops down SolidWorks' list for that pick: Face, Feature, Body and Part go
+to the part document (what the part's own Edit Appearance does), and Component (<name>) colours
+this instance only, in this assembly (the part file is left as it is). Each row opens the
+Appearances PropertyManager on its level. Edit Appearance with nothing picked colours every
+component of the assembly (component level).
 
-
-
-
-
-
-
-
-
-
+The component level is an override material on the component (FreeCAD's link), kept in the
+component's FwAppearance property so it survives a save and Change Transparency.
+"""
 
 _FW_SEEN = set()
 
@@ -29,6 +29,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import asmcore as ac
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 PROP = "FwAppearance"
 LAST = {}
@@ -109,7 +110,7 @@ def paint(comp):
         except Exception as _fw_err:
             _fw_log("asmappearance.py:109", _fw_err)
     m.Transparency = t
-    vo.ShapeMaterial = m
+    linkmat.put(vo, m)
     vo.OverrideMaterial = True
 
 
@@ -132,7 +133,7 @@ def open_component_page(asm, comps):
     targets = [ComponentTarget(c) for c in comps]
     LAST["page"] = targets
     if not targets:
-
+        # an empty assembly: SolidWorks still opens the Appearances PM, on the assembly itself, so a
         # component picked or inserted afterwards can be coloured from it
         def show_empty():
             panel = ap.AppearancePanel(asm.Document, "part", [])
@@ -288,8 +289,8 @@ def _maker(body, face_name):
 
 
 def menu_for(asm, comp, part_obj=None, sub=""):
-    ""
-
+    """SolidWorks' Appearances drop-down for a pick on a component: the part's levels, then the
+    component's own."""
     ap = _ap()
     menu = None
     if part_obj is None:

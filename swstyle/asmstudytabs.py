@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Model and Motion Study tabs at the bottom of an assembly's graphics area.
 
-
-
-
-
-
-
-
-
-
-
-
+- Model: the assembly itself; the MotionManager closes and the components go back to where the
+  study started them (its keys at 0).
+- Motion Study 1, 2...: opens that study's MotionManager.
+- Simulation studies (FreeCAD FEM analyses: Static, Frequency, Buckling, Thermal) and Design
+  studies have their tabs too, in the order they were made. A simulation tab makes its analysis
+  the active one; a design study tab opens the Design Study.
+- Right-click a study tab: Copy Study, Rename, Delete; while there are simulation studies Cancel
+  Solver, Show Solver Status, Delete All Simulation Studies; then Create New Motion Study, Create
+  New Simulation Study, Create New Design Study. Right-click Model: the same without the first three.
+  Double-click a study tab renames it in place.
+"""
 
 _FW_SEEN = set()
 
@@ -101,7 +101,7 @@ def design_studies(asm):
 
 
 def all_studies(asm):
-    ""
+    """Every study of the assembly, in the order they were made (SolidWorks' tab order)."""
     out = list(_mo().studies(asm)) + simulation_studies(asm) + design_studies(asm)
     return sorted(out, key=lambda o: getattr(o, "ID", 0))
 
@@ -162,7 +162,7 @@ def create_design(asm):
         study.setPropertyStatus(KIND_PROP, "Hidden")
         if App.GuiUp and study.ViewObject is not None:
             try:
-                study.ViewObject.ShowInTree = False
+                study.ViewObject.ShowInTree = False     # SolidWorks keeps studies in their tabs
             except Exception as _fw_err:
                 _fw_log("asmstudytabs.py:166", _fw_err)
     finally:
@@ -217,7 +217,7 @@ def copy_study(asm, study):
                 _fw_log("asmstudytabs.py:216", _fw_err)
             for child in list(getattr(study, "Group", [])):
                 if child.TypeId.startswith("Fem::FemResult") or "Result" in child.Name:
-                    continue
+                    continue            # SolidWorks copies the setup, not the results
                 try:
                     new.addObject(doc.copyObject(child, False))
                 except Exception as error:
@@ -512,8 +512,8 @@ class StudyTabs(QtWidgets.QTabBar):
         return ed
 
     def menu_entries(self, i):
-        ""
-
+        """[(text, callable)] of the tab's right-click menu, as SolidWorks has it ("-" is a
+        separator)."""
         asm = self.asm()
         if asm is None:
             return []
@@ -585,7 +585,7 @@ def refresh():
         b = BARS[doc.Name] = StudyTabs(doc, parent)
     b.fill()
     if strip() is not None:
-
+        # SolidWorks has one row of tabs: with the FreeWorks look on, the bottom strip
         # (Model | 3D Views | Motion Study 1...) carries the studies; this bar stays filled but hidden
         _patch_strip()
         b.hide()
@@ -668,7 +668,7 @@ def _patch_strip():
             try:
                 asm = ac.assembly_of(App.ActiveDocument)
                 if asm is not None and (_shown(asm) is not None or CURRENT.get(asm.Document.Name) is not None):
-                    to_model(asm)
+                    to_model(asm)       # Model: back from the study, as SolidWorks
             except Exception as _fw_err:
                 _fw_log("asmstudytabs.py:651", _fw_err)
         return r

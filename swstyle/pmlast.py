@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks habit: a PropertyManager starts with the values used the last time it was OK'd
+(Fillet radius, Chamfer distance, Shell thickness, Draft angle, Revolve angle, pattern spacing...).
 
-
-
-
-
-
-
-
-
-
-
+- remember(view): connects the page's OK (the task panel's accept button, which the header check,
+  Enter and the right-click OK all press) so the page's number fields are written to
+  Mod/<look>/PMLast/<title> when the page is accepted. Cancel keeps nothing.
+- restore(view): once per page, when the page makes a new feature (an object was created just
+  before it opened), sets its number fields to the remembered values. Edit Feature never changes
+  anything: no object is created for it.
+Extrude and Cut keep their own last depth (pmkeys). Assembly, drawing and sketch pages are left alone.
+pmlayout.install calls both on every refresh; both are idempotent. Off switch: Mod/<look> PMLastValues false.
+"""
 
 _FW_SEEN = set()
 

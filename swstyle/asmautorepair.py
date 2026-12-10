@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Auto Repair for mate errors: mates whose face, edge or vertex is missing.
 
-
-
-
-
-
-
-
-
-
+A part change can take away the element a mate names (Face12 when the part has 9 faces now). In
+SolidWorks the mate shows an error and Auto Repair (right-click the mate or the Mates folder)
+finds the element it held and puts the mate back on it. Here, in this order:
+1. What the mate remembers of its element (asmpersist: kind, normal or axis, size, place), when
+   the part changed in this session.
+2. Where the mate sits on the part (its coordinate system, kept with the mate): the element of
+   the same kind there with the mate's direction (a face through that point with that normal,
+   a cylinder or circle around that axis, an edge or vertex at that point).
+A mate with nothing that clearly matches is left as it is and named in the report."""
 
 _FW_SEEN = set()
 

@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' middle mouse button in the 3D view.
 
+A drag with the middle button turns the model about its middle when the whole model
+is in view, as SolidWorks does; when part of it is out of view, about the spot on the
+geometry nearest the middle of the screen, shown in magenta while the model turns. A
+click with the middle button on a face, an edge or a vertex picks it, in magenta, and
+the next middle drag turns the model about it: about a vertex, along a straight edge or
+an axis, about the axis of a round edge or face, and about a flat face's normal through
+the spot clicked. Not inside a sketch, as in SolidWorks. Alt with a middle drag rolls
+the model in the screen about its middle. A middle click never moves the view (FreeCAD
+centres the view on the spot clicked), and a middle double-click zooms to fit.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Ctrl and Shift with a middle drag stay FreeCAD's pan and zoom, which are SolidWorks'
+too; only a click or double-click with them no longer centres the view. The model turns the way the
+pointer moves, about the screen's own axes, one and a half turns for a drag across the view
+(2.5 times FreeCAD's pace, which felt slow next to SolidWorks). The pace goes by the view's
+width in Qt pixels, so a 200 % screen turns as far for the same hand movement as a 100 % one;
+Mod/FreeWorks RotateSpeed (percent, default 100) makes it faster or slower. Only the
+SolidWorks navigation style gets this, and a press while another button is held is
+left to FreeCAD. Mod/FreeWorks MiddleButton false gives FreeCAD's own back.
+"""
 
 _FW_SEEN = set()
 
@@ -34,6 +34,7 @@ def _fw_log(site, err):
         return
 
 import math
+import sys
 import time
 
 import FreeCAD as App
@@ -45,7 +46,7 @@ from .widgets import alive
 
 Qt = QtCore.Qt
 
-PARAM = "MiddleButton"
+PARAM = "MiddleButton"       # addon parameter: SolidWorks' middle button (default on)
 RATE = 3.0 * math.pi         # radians the model turns for a drag across the view's width (FreeCAD: 3.85)
 SPEED = "RotateSpeed"        # addon parameter: percent of RATE
 CLICK = 3.0                  # pixels the pointer may move during a click
@@ -58,11 +59,21 @@ OUTLINE_EDGES = 64           # most edges of a face drawn in magenta
 MODS = Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier
 MOUSE = (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.MouseMove)
 
-IDLE, PRESSED, TURNING, PASSED, SWALLOW = range(5)
+IDLE, PRESSED, TURNING, PASSED, SWALLOW, RELAY = range(6)
 
 
 def enabled():
     return paths.params().GetBool(PARAM, True)
+
+
+RIGHT_PARAM = "RightButtonTurn"  # bool: a right drag turns the model (default on macOS, where few mice have a middle button)
+RIGHT_START = 4.0                # px the pointer moves with the right button down before the model turns
+
+
+def right_enabled():
+    """A right drag turns the model; a right click without a drag still opens the context menu, and
+    the mouse gestures move to Alt + right drag (gestures.py)."""
+    return paths.params().GetBool(RIGHT_PARAM, sys.platform == "darwin")
 
 
 def speed():
@@ -250,9 +261,9 @@ def _shape_of(info):
 
 
 def pivot_for_shape(shape, point, obj=None):
-    ""
-
-
+    """SolidWorks' turn about a picked element: a vertex is a point; a straight edge, a datum
+    axis or the axis of a round edge, a cylinder or a cone is a line; a flat face or a plane
+    turns about its normal through the spot picked; anything else about the spot picked."""
     if shape is None or shape.isNull():
         return _pivot_for_datum(obj, point)
     kind = shape.ShapeType
@@ -377,8 +388,8 @@ _CURSORS = {}
 
 
 def cursor(about=False):
-    ""
-
+    """FreeCAD's rotate cursor; with a green line through it while a picked item waits, as in
+    SolidWorks."""
     key = (bool(about), style.viewport_dark())      # the drawn ring follows the viewport's brightness
     if key in _CURSORS:
         return _CURSORS[key]
@@ -470,8 +481,8 @@ class Turn:
 
 
 class MiddleMouse:
-    ""
-
+    """SolidWorks' middle button on the active 3D view. ViewKeys passes the viewport's mouse
+    events on: its filter sits ahead of FreeCAD's."""
 
     def __init__(self, owner):
         self.owner = owner           # ViewKeys
@@ -618,8 +629,8 @@ class MiddleMouse:
 
     # ------------------------------------------------------------------ click
     def click(self, widget, event, view):
-        ""
-
+        """A middle click picks the face, edge or vertex under the pointer for the next drag, as in
+        SolidWorks; nothing else happens, and a click on empty space drops a pick."""
         self.forget()
         if view is None or contextbar.sketch_in_edit() is not None:
             return
@@ -705,8 +716,8 @@ class MiddleMouse:
         return True
 
     def centre(self, view, widget):
-        ""
-
+        """SolidWorks turns about the model's middle when all of it is in view; otherwise about a
+        spot on the geometry it shows, nearest the middle of the screen (shown in magenta)."""
         box = model_box()
         if box is None:
             return Pivot(self._focal(view), None, [], False, "screen"), False
@@ -808,3 +819,162 @@ class MiddleMouse:
             QtWidgets.QApplication.sendEvent(widget, move)
         finally:
             self._sending = False
+
+
+class RightTurn(MiddleMouse):
+    """A right drag turns the model as a middle drag does (the same pivot, speed and Turn). The press
+    is held back until the pointer moves: a right click that does not move is handed to FreeCAD as it
+    came, press, context menu and release, so the context menu opens as before. With Alt the right
+    button is left to the mouse gestures."""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.held = None             # (widget, local, global, modifiers) of the held press
+        self.menu = None             # a context menu event that came while the press was held
+
+    def _usable(self, view):
+        return view is not None and right_enabled() and wheelzoom._navigation_ok(view)
+
+    def filter(self, obj, event, view):
+        if self._sending:
+            return False
+        if isinstance(obj, QtWidgets.QAbstractScrollArea):
+            return False
+        t = event.type()
+        if t == QtCore.QEvent.ContextMenu:
+            # macOS and Linux send it with the press: kept until it is clear the press is a click
+            if self.state == PRESSED:
+                self.menu = (obj, event.pos(), event.globalPos())
+                return True
+            return self.state in (TURNING, SWALLOW)
+        if t == QtCore.QEvent.MouseButtonPress:
+            return self._right_pressed(obj, event, view)
+        if t == QtCore.QEvent.MouseMove:
+            return self._right_moved(obj, event)
+        if t == QtCore.QEvent.MouseButtonRelease:
+            return self._right_released(obj, event)
+        return False
+
+    def _right_pressed(self, obj, event, view):
+        button = event.button()
+        if button != Qt.RightButton:
+            if self.state in (PRESSED, TURNING):
+                self.swallowed.add(button)
+                if self.state == PRESSED:
+                    self.held, self.menu, self.state = None, None, SWALLOW
+                return True
+            return False
+        if self.state != IDLE:
+            self.reset()             # a release went missing
+        if event.buttons() != Qt.RightButton or not self._usable(view):
+            return False
+        mods = event.modifiers() & MODS
+        if mods in (Qt.ControlModifier, Qt.ShiftModifier):
+            # Ctrl (the Command key on macOS) pans and Shift zooms, as with the middle button: the drag is
+            # handed to FreeCAD as a middle-button drag with the same key
+            self.relay = obj
+            self._relay(QtCore.QEvent.MouseButtonPress, event, Qt.MiddleButton, Qt.MiddleButton)
+            self.state = RELAY
+            return True
+        if mods:
+            return False
+        self.held = (obj, QtCore.QPointF(event.position()), QtCore.QPointF(event.globalPosition()),
+                     event.modifiers())
+        self.press = (QtCore.QPointF(event.position()), time.monotonic())
+        self.last = QtCore.QPointF(event.position())
+        self.menu = None
+        self.kind = "turn"
+        self.state = PRESSED
+        return True
+
+    def _relay(self, kind, event, button, buttons):
+        widget = self.relay
+        if widget is None or not alive(widget):
+            return
+        sent = QtGui.QMouseEvent(kind, event.position(), event.globalPosition(), button, buttons, event.modifiers())
+        self._sending = True
+        try:
+            QtWidgets.QApplication.sendEvent(widget, sent)
+        finally:
+            self._sending = False
+
+    relay = None
+
+    def _right_moved(self, obj, event):
+        if self.state == IDLE:
+            return False
+        if self.state == RELAY:
+            if not event.buttons() & Qt.RightButton:
+                self._relay(QtCore.QEvent.MouseButtonRelease, event, Qt.MiddleButton, Qt.NoButton)
+                self.state, self.relay = IDLE, None
+                return False
+            self._relay(QtCore.QEvent.MouseMove, event, Qt.NoButton, Qt.MiddleButton)
+            return True
+        pos = QtCore.QPointF(event.position())
+        if not event.buttons() & Qt.RightButton:
+            self.reset()             # the release went elsewhere
+            return False
+        if self.state == SWALLOW:
+            return True
+        if self.state == PRESSED:
+            start = self.press[0]
+            if math.hypot(pos.x() - start.x(), pos.y() - start.y()) < RIGHT_START:
+                return True
+            self.held, self.menu = None, None
+            if not self.begin(obj):
+                self.state = SWALLOW
+                return True
+        if self.state == TURNING and self.turn is not None:
+            try:
+                self.turn.step(self.last, pos)
+            except Exception as error:
+                App.Console.PrintWarning("FreeCAD: right button turn: %s\n" % error)
+                self.finish()
+                self.state = SWALLOW
+                return True
+            self.last = pos
+        return True
+
+    def _right_released(self, obj, event):
+        button = event.button()
+        if button != Qt.RightButton:
+            if button in self.swallowed:
+                self.swallowed.discard(button)
+                return True
+            return False
+        state, self.state = self.state, IDLE
+        if state == RELAY:
+            self._relay(QtCore.QEvent.MouseButtonRelease, event, Qt.MiddleButton, Qt.NoButton)
+            self.relay = None
+            return True
+        if state == PRESSED:
+            self._replay()           # a click: FreeCAD gets the press now, then this release
+            return False
+        if state == TURNING:
+            self.finish()
+            QtCore.QTimer.singleShot(0, lambda: self._hover(obj))
+            return True
+        return state == SWALLOW
+
+    def _replay(self):
+        held, self.held = self.held, None
+        menu, self.menu = self.menu, None
+        if held is None:
+            return
+        widget, local, glob, mods = held
+        if not alive(widget):
+            return
+        press = QtGui.QMouseEvent(QtCore.QEvent.MouseButtonPress, local, glob, Qt.RightButton, Qt.RightButton, mods)
+        self._sending = True
+        try:
+            QtWidgets.QApplication.sendEvent(widget, press)
+            if menu is not None and alive(menu[0]):
+                QtWidgets.QApplication.sendEvent(menu[0], QtGui.QContextMenuEvent(
+                    QtGui.QContextMenuEvent.Mouse, menu[1], menu[2]))
+        finally:
+            self._sending = False
+
+    def reset(self):
+        super().reset()
+        self.held, self.menu = None, None
+        self.state = IDLE

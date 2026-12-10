@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' MBD Dimensions tab (3D annotations on the model, no drawing), as rough matches.
 
-
-
-
-
-
-
-
-
-
-
+Each annotation is a PMI object in the part: its kind, its text, the faces / edges it is on and where its
+text sits; it draws a leader from the face to the text in the 3D view and lives in an "Annotations"
+folder of the tree. Size Dimension sizes a hole, boss or slab; Location Dimension and Angle Dimension
+measure between two picks; Basic Location gives the boxed value; Datum and Datum Target letter faces;
+Geometric Tolerance makes a feature control frame; Pattern Feature counts equal holes ("4X"); Auto
+Dimension Scheme puts datums A/B/C on the three main faces and sizes and locates every hole from them;
+Show Tolerance Status colours faces green (sized and located), yellow (partly), red (over
+dimensioned) and leaves the rest;
+Tolerance Stack-Up adds a chain of location dimensions worst case and RSS.
+"""
 
 _FW_SEEN = set()
 
@@ -45,7 +45,7 @@ GTOL_SYMBOLS = {"Position": "⌖", "Flatness": "⏥", "Perpendicularity": "⟂",
                 "Profile of a Surface": "⌓", "Circularity": "○", "Cylindricity": "⌭",
                 "Concentricity": "◎", "Straightness": "⏤", "Angularity": "∠",
                 "Total Runout": "⌰", "Circular Runout": "↗", "Symmetry": "⌯", "Profile of a Line": "⌒"}
-
+# the Symbols palette of the frame builder, in SolidWorks' order (form, orientation, location, runout)
 GTOL_PALETTE = ("Straightness", "Flatness", "Circularity", "Cylindricity", "Profile of a Line", "Profile of a Surface",
                 "Angularity", "Perpendicularity", "Parallelism", "Position", "Concentricity", "Symmetry",
                 "Circular Runout", "Total Runout")
@@ -54,10 +54,10 @@ KINDS = ("Size", "Location", "Angle", "BasicLocation", "BasicSize", "Datum", "Da
 MATERIAL = {"None": "", "MMC": "Ⓜ", "LMC": "Ⓛ", "RFS": "Ⓢ", "Free state": "Ⓕ", "Projected": "Ⓟ",
             "Tangent plane": "Ⓣ"}
 TOLERANCE_TYPES = ("Bilateral", "Symmetric", "Limit", "Basic", "MIN", "MAX", "None")
-FIT_TYPES = ("Fit", "Fit with tolerance", "Fit (tolerance only)")
+FIT_TYPES = ("Fit", "Fit with tolerance", "Fit (tolerance only)")       # SolidWorks' ISO 286 fits (drawdimpm)
 TOLERANCED = ("Size Dimension", "Location Dimension", "Angle Dimension", "Pattern Feature")
 MATERIAL_CONDITIONS = ("None", "MMC", "LMC", "RFS")
-MODIFIERS = ("None", "Free state", "Projected", "Tangent plane")
+MODIFIERS = ("None", "Free state", "Projected", "Tangent plane")      # SolidWorks keeps these apart
 
 
 # --------------------------------------------------------------------- the PMI object
@@ -187,9 +187,9 @@ class PMIView:
             self._arrow(obj, anchor, tp)
 
     def _frame(self, obj):
-        ""
-
-
+        """A Geometric Tolerance draws SolidWorks' boxed frame when its text is flat to the screen; a Datum its
+        letter in a square frame (Datums > Display type: Per Standard / Square); a Surface Finish its symbol
+        drawn (the √ and ∀ characters are missing from most fonts: only the leader showed)."""
         if not hasattr(self, "frame_img"):
             return
         if obj.Kind in ("Datum", "SurfaceFinish") and self.text_switch.whichChild.getValue() in (0, 2):
@@ -251,8 +251,8 @@ class PMIView:
             self.colour.rgb.setValue(*kind_colour(obj.Kind))
 
     def _target_area(self, obj, anchor):
-        ""
-
+        """SolidWorks' datum target on the face: an X for a target point, the circle or the rectangle of
+        a target area (lines in the face's plane)."""
         from pivy import coin
         n = _face_normal_at(obj, anchor) or App.Vector(0, 0, 1)
         u = n.cross(App.Vector(0, 0, 1))
@@ -285,8 +285,8 @@ class PMIView:
         self.target_runs = list(runs)
 
     def _datum_triangle(self, obj, anchor, style):
-        ""
-
+        """SolidWorks' datum triangle on the face: its base on the face, its tip along the leader's first
+        leg; filled or empty (an outline)."""
         from pivy import coin
         pts = getattr(self, "leader", None) or [anchor]
         if len(pts) < 2:
@@ -498,7 +498,7 @@ def hidden_as_redundant(obj):
 
 OVERRIDDEN = (0.65, 0.35, 0.0)    # Highlight overridden dimensions in a different color
 OVERRIDDEN_DARK = (1.0, 0.66, 0.28)
-
+# annotation colours: SolidWorks' dark blue / green / magenta on a light viewport; on the Dark theme's dark grey
 # viewport they sat at about 1.6:1 contrast (look audit MBD-1), so the Dark theme uses light tints of the same hues
 KIND_COLOURS = {"Datum": (0.1, 0.55, 0.1), "DatumTarget": (0.1, 0.55, 0.1), "GTol": (0.6, 0.1, 0.6)}
 KIND_COLOURS_DARK = {"Datum": (0.45, 0.88, 0.45), "DatumTarget": (0.45, 0.88, 0.45), "GTol": (0.93, 0.55, 0.93)}
@@ -614,7 +614,7 @@ def _screen_right():
         return V(1, 0, 0)
 
 
-
+# SolidWorks' Datum Feature attachment styles (the Leader group of its PropertyManager)
 ATTACH_STYLES = ("Filled triangle", "Filled triangle with shoulder", "Empty triangle", "Empty triangle with shoulder")
 
 
@@ -644,9 +644,9 @@ def _face_normal_at(obj, point):
 
 
 def leader_points(obj, anchor, tp):
-    ""
-
-
+    """The leader from the model to the text: straight, or bent with a horizontal shoulder (in the
+    screen's horizontal) of the leader length just before the text. A datum with a shoulder leaves
+    the face square to it first (SolidWorks' Filled / Empty triangle with shoulder)."""
     style = datum_attach(obj)
     if style is not None and style.endswith("with shoulder") and (tp - anchor).Length > 1e-9:
         n = _face_normal_at(obj, anchor)
@@ -904,6 +904,11 @@ def make(doc, kind, refs, text, value=0.0, plus=TOL, minus=-TOL, position=None):
     obj.Label = "%s%d" % (names[kind].replace(" ", ""), n) if kind not in ("Datum", "DatumTarget") else \
         "%s %s" % (names[kind], text)
     _folder(doc).addObject(obj)
+    try:
+        from . import dimxpertcfg            # dimxpertcfg-050: a new annotation joins the configuration shown
+        dimxpertcfg.adopt(obj)
+    except Exception as _fw_err:
+        _fw_log("mbd.py:make-config", _fw_err)
     if App.GuiUp:
         PMIView(obj.ViewObject)
     doc.recompute()
@@ -1102,7 +1107,7 @@ def size_dimension(doc, obj, sub, plus=None, minus=None):
             dr = drafted(obj.Shape, f)
             if dr is None:
                 raise RuntimeError("Pick a hole, a boss or a face with a parallel face opposite")
-
+            # SolidWorks 2025: a drafted feature's size is its width, with the draft under it
             width, draft, _other = dr
             text = _tol_text(width, plus, minus, "") + "\nDRAFT %.1f°" % draft
             return make(doc, "Size", [(obj, sub)], text, width, plus, minus)
@@ -1114,7 +1119,7 @@ def size_dimension(doc, obj, sub, plus=None, minus=None):
 
 
 def fillet_dimension(doc, obj, sub, plus=None, minus=None):
-    ""
+    """A fillet's size dimension: its radius, R (SolidWorks sizes a fillet by radius, a hole by ⌀)."""
     plus = default_tol(doc) if plus is None else plus
     minus = -plus if minus is None else minus
     f = _el(obj, sub)
@@ -1361,7 +1366,7 @@ TARGET_AREAS = ("Point", "Circle", "Rectangle")
 
 
 def set_target(obj, area="Point", width=0.0, height=0.0):
-    ""
+    """Keep a datum target's area (SolidWorks' Target point, circle or rectangle) and its size, and redraw."""
     for name, kind, doc in (("TargetArea", "App::PropertyString", "Datum target: Point, Circle or Rectangle"),
                             ("TargetWidth", "App::PropertyFloat", "Target circle diameter, or rectangle width"),
                             ("TargetHeight", "App::PropertyFloat", "Target rectangle height")):
@@ -1388,7 +1393,7 @@ def target_size_text(obj):
 
 
 def target_image(label, size="", rgb=(0.1, 0.55, 0.1), width=1.0, font="Century Gothic", px=14):
-    ""
+    """SolidWorks' datum target symbol: a circle split across, the target area size above, the label below."""
     from PySide import QtCore, QtGui
     f = QtGui.QFont(font)
     f.setPixelSize(px)
@@ -1486,8 +1491,8 @@ def _draw_cell(qp, rect, text, f, px, big=False):
 
 
 def frame_image(text, rgb=(0.6, 0.1, 0.6), width=1.0, font="Century Gothic", px=14):
-    ""
-
+    """SolidWorks' feature control frame: each value in its own box, rows stacked, a composite frame's
+    symbol box spanning its rows, a slot's WIDTH/LENGTH after its row. A QImage (transparent)."""
     from PySide import QtCore, QtGui
     rows = gtol_rows(text)
     f = QtGui.QFont(font)
@@ -1537,7 +1542,7 @@ def frame_image(text, rgb=(0.6, 0.1, 0.6), width=1.0, font="Century Gothic", px=
 
 
 def datum_image(letter, rgb=(0.1, 0.55, 0.1), width=1.0, font="Century Gothic", px=14):
-    ""
+    """SolidWorks' datum feature symbol's label: the letter in a square frame. A QImage (transparent)."""
     from PySide import QtCore, QtGui
     f = QtGui.QFont(font)
     f.setPixelSize(px)
@@ -1564,9 +1569,9 @@ FINISH_CHARS = {"√": "Basic", "∀": "Machining required", "⍻": "Machining p
 
 
 def finish_image(text, symbol="", rgb=(0.0, 0.35, 0.85), font="Century Gothic", px=14):
-    ""
-
-
+    """SolidWorks' surface finish symbol drawn: the check mark (a short leg and a long leg), closed by a bar for
+    Machining required, a circle in it for Machining prohibited, a circle at the knee for All around; the
+    roughness by it, the production method over the long leg's line, the other values under it."""
     from PySide import QtCore, QtGui
     lines = [ln for ln in str(text or "").split("\n")]
     sym_row = next((i for i, ln in enumerate(lines) if any(c in ln for c in FINISH_CHARS)), None)
@@ -1658,7 +1663,7 @@ def gtol(doc, obj, sub, symbol="Position", value=None, datums=("A", "B", "C"), d
         slot = next((sl for sl in slot_faces(obj.Shape) if f.ShapeType == "Face" and
                      any(f.isSame(obj.Shape.Faces[k]) for k in sl[:2])), None)
         if slot is not None:
-
+            # SolidWorks 2025: a slot's position tolerance, one for its width and one for its length
             rows = ["|" + "|".join([parts[0], "%g" % value + (MATERIAL.get(material, "") + MATERIAL.get(modifier or "None", ""))] + ds) + "| WIDTH",
                     "|" + "|".join([parts[0], "%g" % slot_length + (MATERIAL.get(material, "") + MATERIAL.get(modifier or "None", ""))] + ds) + "| LENGTH"]
             return make(doc, "GTol", [(obj, sub)], "\n".join(rows), value, value, 0)
@@ -1688,8 +1693,8 @@ def _sketch_edge(sketch, index):
 
 
 def sketch_dimensions(doc, body=None, plus=None, minus=None):
-    ""
-
+    """SolidWorks 2025's DimXpert from sketch dimensions: each driving dimension of the sketches the
+    part's features use becomes a 3D annotation (radius R, diameter ⌀, distance, angle) on its edge."""
     plus = default_tol(doc) if plus is None else plus
     minus = -plus if minus is None else minus
     bodies = [body] if body is not None else [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
@@ -1723,8 +1728,8 @@ def sketch_dimensions(doc, body=None, plus=None, minus=None):
 
 
 def set_hide_mode(doc, on):
-    ""
-
+    """SolidWorks 2026's Hide/Show Annotations: on, the hidden annotations show grey and a click on
+    one hides or shows it; off, the grey ones are hidden again."""
     ghost = HIDE_GHOST.setdefault(doc.Name, set())
     if on:
         for o in doc.Objects:
@@ -1973,9 +1978,9 @@ def auto_scheme(doc, obj, plus=None, minus=None, geometric=False, datums=None, f
 
 
 def tolerance_status(doc, obj):
-    ""
-
-
+    """{face index: "full" | "partial" | "over"} from the annotations on it: sized + located (or a
+    datum) = full (green); only one of them = partial (yellow); sized twice, or located twice from
+    the same faces = over (red), as SolidWorks' Show Tolerance Status."""
     sized, located = set(), set()
     size_count, pair_count = {}, {}
     patterns = []
@@ -2122,8 +2127,8 @@ if Gui is not None:
         return prefix + lead
 
     class _TextPart:
-        ""
-
+        """The text before (0) or after (1) <DIM> in SolidWorks' Dimension Text box (what Text before /
+        Text after were): .text() reads it, .setText() writes it back round <DIM>."""
 
         def __init__(self, box, side):
             self.box, self.side = box, side
@@ -2152,7 +2157,7 @@ if Gui is not None:
             self.form.setWindowTitle(title)
             self.form.setProperty("swstyle_pm_title", title)
             lay = QtWidgets.QFormLayout(self.form)
-            lay.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
+            lay.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)      # SW: a long label puts its field under it
             self.list = QtWidgets.QListWidget()
             self.list.setMaximumHeight(70)
             pmboxes.mark(self.list, True)
@@ -2178,7 +2183,7 @@ if Gui is not None:
                 self.ttype.setCurrentText("Symmetric")
                 lay.addRow("Tolerance type", self.ttype)
             if title in TOLERANCED:
-
+                # SolidWorks' words; a PM that makes no toleranced dimension (Datum, Geometric Tolerance, Note...)
                 # has no tolerance rows (they did nothing there)
                 lay.addRow("Maximum variation", self.plus)
                 lay.addRow("Minimum variation", self.minus)
@@ -2197,7 +2202,7 @@ if Gui is not None:
                 self.precision.setObjectName("SWMBDPrecision")
                 self.precision.addItems(["Document", "0", ".1", ".12", ".123", ".1234"])
                 lay.addRow("Unit precision", self.precision)
-
+                # SolidWorks' Dimension Text: the text round <DIM>
                 self.dimtext = QtWidgets.QLineEdit("<DIM>")
                 self.dimtext.setObjectName("SWMBDDimText")
                 lay.addRow("Dimension text", self.dimtext)
@@ -2217,7 +2222,7 @@ if Gui is not None:
                 from . import safe_later as _sl; _sl.later(0, self._done_auto, self, "msg")
 
         def _row(self, w, on):
-            ""
+            """SolidWorks shows only the rows the tolerance type uses (a greyed row did nothing)."""
             w.setVisible(on)
             par = w.parentWidget()
             lay = par.layout() if par is not None else None
@@ -2228,8 +2233,8 @@ if Gui is not None:
                 label.setVisible(on)
 
         def _tol_groups(self, lay):
-            ""
-
+            """SolidWorks' DimXpert PropertyManager groups: Tolerance/Precision (tolerance type, variations,
+            fits, precision) and Dimension Text (the text round <DIM> and its symbol buttons)."""
             def group(title, name):
                 w = QtWidgets.QWidget()
                 w.setWindowTitle(title)
@@ -2363,7 +2368,7 @@ if Gui is not None:
                 from . import safe_later as _sl; _sl.later(0, self._done_auto, self, "msg")
 
         def _done_auto(self):
-
+            # SolidWorks places the annotation as soon as its picks are made; the PM stays for the next one
             try:
                 App.ActiveDocument.openTransaction(self.title)
                 try:
@@ -2381,7 +2386,7 @@ if Gui is not None:
                 self.msg.setStyleSheet("")
                 self.msg.setText("%s placed. Pick again for another, or OK." % self.title)
                 if self.title == "Datum" and hasattr(self.extra, "setText"):
-                    self.extra.setText(next_letter(App.ActiveDocument))
+                    self.extra.setText(next_letter(App.ActiveDocument))     # SolidWorks: the next letter
             except Exception as error:
                 App.ActiveDocument.abortTransaction()
                 self.msg.setStyleSheet("color: #c00000;")
@@ -2410,13 +2415,13 @@ if Gui is not None:
             return True
 
     class _GTolWidgets(tuple):
-        ""
+        """The Geometric Tolerance fields (the SPEC reads them by place) and SolidWorks' groups under the pick."""
         groups = ()
 
     def _gtol_extra(lay):
-        ""
-
-
+        """SolidWorks' Geometric Tolerance Properties under the pick: the Symbols palette, Tolerance 1 with
+        its diameter and modifier buttons, the Primary, Secondary and Tertiary datums with their material
+        conditions, and a preview of the frame; Frame: a composite frame and a slot's length tolerance."""
         from PySide import QtGui
         props = QtWidgets.QWidget()
         props.setWindowTitle("Geometric Tolerance Properties")
@@ -2494,7 +2499,7 @@ if Gui is not None:
         slot.setSpecialValueText("Same as width")
         slot.setToolTip("A slot's position tolerance along its length (Tolerance is across its width)")
 
-
+        # Symbol: SolidWorks' Symbols palette (a button showing the symbol; a click opens the 14)
         pick = QtWidgets.QToolButton()
         pick.setObjectName("SWMBDSymbolButton")
         pick.setPopupMode(QtWidgets.QToolButton.InstantPopup)
@@ -2524,7 +2529,7 @@ if Gui is not None:
         sym.currentTextChanged.connect(show_symbol)
         show_symbol(sym.currentText())
 
-
+        # Tolerance 1: ⌀ and the modifiers as buttons (SolidWorks' Tolerance dialog)
         dbutton = QtWidgets.QToolButton()
         dbutton.setObjectName("SWMBDDiameterButton")
         dbutton.setText("⌀")
@@ -2625,8 +2630,8 @@ if Gui is not None:
         return e
 
     class _DatumPage:
-        ""
-
+        """SolidWorks' Datum Feature groups under the pick: Label Settings (the label, starting at the next
+        free letter) and Leader (the four attachment styles). The datum placed last follows them."""
 
         def __init__(self):
             self.settings = QtWidgets.QWidget()
@@ -2690,8 +2695,8 @@ if Gui is not None:
         return _DatumPage()
 
     class _TargetPage:
-        ""
-
+        """SolidWorks' Datum Target groups under the pick: Settings (the label, the target area: point,
+        circle or rectangle, and its size). The target placed last follows them."""
 
         def __init__(self):
             self.settings = QtWidgets.QWidget()
@@ -2858,7 +2863,7 @@ if Gui is not None:
             pm = PickPM(title, need, run, extra, hint)
             groups = list(getattr(pm, "groups", None) or []) + list(getattr(pm.extra, "groups", None) or [])
             if groups:
-                pm.form = [pm.form] + list(groups)
+                pm.form = [pm.form] + list(groups)      # SolidWorks' groups under the pick (Datum Feature)
             Gui.Control.showDialog(pm)
 
     class _Auto:
@@ -2905,7 +2910,7 @@ if Gui is not None:
             self.refs.setObjectName("SWMBDAutoRefs")
             self.refs.setMaximumHeight(70)
             pmboxes.mark(self.refs, True)
-            self.refs.hide()
+            self.refs.hide()                      # kept: the three datum boxes below are SolidWorks' own
             gl.addWidget(self.refs)
             self.datum_boxes = []
             for name in ("Primary Datum", "Secondary Datum", "Tertiary Datum"):
@@ -2929,7 +2934,7 @@ if Gui is not None:
             self.scope_list.setObjectName("SWMBDAutoScope")
             self.scope_list.setMaximumHeight(60)
             pmboxes.mark(self.scope_list, True)
-            self.scope_list.setVisible(False)
+            self.scope_list.setVisible(False)       # SolidWorks shows the box only for Selected features
             self.sel.toggled.connect(self.scope_list.setVisible)
             gl.addWidget(self.scope_list)
             lay.addWidget(g)
@@ -3115,9 +3120,9 @@ KEYS = (("MBD_Auto", "Auto Dimension Scheme", "SWStyle_MBDAutoScheme", "Auto Dim
         ("MBD_Status", "Show Tolerance Status", "SWStyle_MBDToleranceStatus", "Show Tolerance\nStatus", "MBD_TOLERANCE_STATUS"),
         ("MBD_Stack", "Tolerance Stack-Up Study", "SWStyle_MBDStackUp", "Stack-Up\nStudy", "MBD_STACK_UP"))
 
-
+# SolidWorks' MBD Dimensions tab, button for button. Ours beyond it sit in flyouts: General Profile Tolerance under
 # Geometric Tolerance; Auto Pair Tolerance and Delete All Tolerances under Show Tolerance Status. Copy Scheme and
-
+# Import Scheme are on the MBD tab, as in SolidWorks.
 TAB = ("MBD Dimensions", (
     ("large", "MBD_Auto", None), ("large", "MBD_Location", None), ("large", "MBD_Size", None),
     ("large", "MBD_Angle", None), ("large", "MBD_BasicLocation", ("MBD_BasicLocation", "MBD_BasicSize")),
@@ -3231,3 +3236,11 @@ def register():
             drawmbd.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: MBD scheme tools: %s\n" % error)
+
+
+try:    # SolidWorks: DimXpert / MBD dimensions follow the model at the rebuild (mbdfollow, off by default)
+    import sys as _fw_sys
+    from . import mbdfollow as _fw_mbdfollow
+    _fw_mbdfollow.install(_fw_sys.modules[__name__])
+except Exception as _fw_err:
+    _fw_log("mbd.py:follow install", _fw_err)

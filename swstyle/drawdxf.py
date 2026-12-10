@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: the DXF/DWG Export Options SolidWorks has and TechDraw's DXF writer does not.
 
-
-
-
-
-
-
-
-
-
-
-
+TechDraw writes a sheet as an R14 DXF in sheet millimetres. This module rewrites that file (standard library
+only) for the Export Options:
+- Version: R12, R13, R14, 2000-2002, 2004-2006, 2007-2009, 2010-2012, 2013-2017, 2018. R12 is written in R12's own
+  form (no handles or subclass markers; lightweight polylines, ellipses and splines become polylines, MTEXT
+  becomes TEXT). R13 and later get a fresh header, tables, blocks and (2000 and later) the layout objects.
+- Scale output 1:1: every coordinate and length divided by the views' scale, so the model comes out full size.
+- Splines: kept as splines, or written as polylines.
+- Fonts: TrueType (the text style points to arial.ttf) or AutoCAD STANDARD (txt).
+- Export drawing views as blocks (SolidWorks 2025): each view, with its dimensions and annotations, goes out as a
+  block of its own (named after the view) inserted where it is, so a 2D program moves it as one piece.
+"""
 
 _FW_SEEN = set()
 
@@ -33,7 +33,7 @@ import shutil
 VERSIONS = (("R12", "AC1009"), ("R13", "AC1012"), ("R14", "AC1014"), ("2000-2002", "AC1015"),
             ("2004-2006", "AC1018"), ("2007-2009", "AC1021"), ("2010-2012", "AC1024"), ("2013-2017", "AC1027"),
             ("2018", "AC1032"))
-DEFAULT_VERSION = "2000-2002"
+DEFAULT_VERSION = "2000-2002"    # as SolidWorks: a version with $INSUNITS, so other programs know the unit
 TECHDRAW_VERSION = "R14"         # what TechDraw writes (no units field); with no other option set it is left as it is
 SAMPLES = 64                     # polyline points for a full ellipse or a spline
 
@@ -413,7 +413,7 @@ def insert_entity(name, layer="0"):
     return [(0, "INSERT"), (8, layer), (100, "AcDbBlockReference"), (2, name), (10, "0.0"), (20, "0.0"), (30, "0.0")]
 
 
-
+# units105: $INSUNITS of the document's length unit (SolidWorks writes DXF/DWG in the document's units)
 INSUNITS = {"in": 1, "ft": 2, "mm": 4, "cm": 5, "m": 6}
 UNITS_CODE = [4]            # the $INSUNITS of the file being written (convert's units)
 
@@ -432,19 +432,19 @@ def doc_units(doc):
 
 def convert(src, dst, version=DEFAULT_VERSION, scale=1.0, splines=True, font="TrueType", more=(), hidden=None, merge=0.0,
             extra=(), layers=None, view_blocks=None, units=4):
-    ""
-
-
-
-
-
-
-
-
-
-
-
-
+    """TechDraw's DXF src rewritten to dst for the Export Options. With the defaults dst is a plain copy.
+    more: [(path, dx)] other sheets' DXFs put in the same file dx to the right (All sheets to one file).
+    hidden: {"lines": [(dx, hidden edge)], "linetype": HIDDEN or SLD-Dashed} (hidden_lines): TechDraw writes the
+    views' hidden lines as plain lines; those entities get the dashed linetype (and its LTYPE record).
+    merge: Export Options > End points merge distance (output mm; 0 = off): line and polyline ends closer than
+    this are written meeting exactly (merge_entities).
+    extra: entities (sheet mm) added to the first sheet: its sheet format (format_entities), centre marks.
+    layers: {"rename": {TechDraw layer: layer}, "records": [LAYER records], "weights": {TechDraw layer: mm}}
+    (sheet_layers): the views' entities on the drawing's layers as SolidWorks writes them (layer 0 when none,
+    the sheet format on FORMAT), with line weights in 2000 and later.
+    view_blocks: [{TechDraw layer: view block name}] one per sheet (src first): Export drawing views as blocks, the
+    entities of each view (and its annotations) in a block of that name, with an INSERT of it.
+    units: the $INSUNITS written (units105; scale already holds the change from millimetres)."""
     UNITS_CODE[0] = units
     if (hidden and hidden.get("lines")) or merge > 0 or extra or layers or view_blocks:
         pass
@@ -610,8 +610,8 @@ def merge_entities(ents, tol):
 
 
 # --------------------------------------------------------------------------- hidden lines
-
-
+# Export Options > Line styles: AutoCAD standard styles (acadiso.lin HIDDEN) or SOLIDWORKS custom styles
+# (SolidWorks writes its own SLD-Dashed). (name, description, dash pattern mm: + dash, - gap)
 HIDDEN_LTYPES = (("HIDDEN", "Hidden __ __ __ __ __ __ __ __", (6.35, -3.175)),
                  ("SLD-Dashed", "Dashed __ __ __ __", (6.0, -2.0)))
 LINE_STYLES = ("AutoCAD standard styles", "Custom styles (SLD-Dashed)")
@@ -664,9 +664,9 @@ def with_linetype(ent, linetype):
 
 
 def hidden_lines(page):
-    ""
-
-
+    """The hidden edges the sheet's views show (Hidden Lines Visible: HardHidden) that TechDraw's DXF writes as
+    plain lines, in sheet mm: [("line", a, b) | ("circle", centre, r)]. Hidden edges lying on a visible edge are
+    left out (SolidWorks draws the visible line there)."""
     import math as _m
     from . import drawings as D
     out = []
@@ -951,9 +951,9 @@ def _same(seg, a, b, tol):
 
 
 def bend_layer(path, segs, layer=BEND_LAYER, tol=0.05):
-    ""
-
-
+    """SolidWorks writes a flat pattern's bend lines on a layer of their own: TechDraw's DXF at path gets each LINE
+    that lies on one of segs moved to layer (the layer is added to the LAYER table as a copy of layer 0).
+    Returns how many lines moved."""
     if not segs:
         return 0
     raw = open(path, "rb").read()
@@ -1095,7 +1095,7 @@ def layer_record(name, colour="#000000", on=True, linetype="CONTINUOUS"):
     return [(2, name), (70, "0"), (62, str(n if on else -n)), (6, linetype)]
 
 
-
+# ---- the sheet format as DXF entities (SolidWorks writes the sheet format into the DXF / DWG, on its layer)
 def _mat(a, b):
     """a then b, 2D affine (a, b, c, d, e, f) as SVG's matrix."""
     return (a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3],
@@ -1338,8 +1338,8 @@ def sheet_layers(page, visible_mm=0.35, thin_mm=0.18):
 
 
 def center_marks(page, linetype="CENTER", ext=2.5):
-    ""
-
+    """The centre marks the views show on their circles (ArcCenterMarks), as lines in sheet mm with the centre
+    linetype: SolidWorks writes them; TechDraw's DXF leaves them out."""
     import math as _m
     from . import drawings as D
     out = []
@@ -1375,8 +1375,8 @@ def center_marks(page, linetype="CENTER", ext=2.5):
 
 
 def view_captions(page, size=3.5, layer="0"):
-    ""
-
+    """The views' labels (SECTION A-A / SCALE 1 : 1, DETAIL B, VIEW C: their Caption), as TEXT entities in sheet mm
+    centred under each view: SolidWorks writes them; TechDraw's DXF leaves them out."""
     from . import drawings as D, drawviews as DV
     out = []
     for v in D.views_of(page):
@@ -1430,9 +1430,9 @@ def _section_faces(v):
 
 
 def section_hatches(page, layer="0", pattern="ANSI31", scale=1.0):
-    ""
-
-
+    """The section views' cut faces as HATCH entities (sheet mm): SolidWorks writes the hatch; TechDraw's DXF has
+    none. Each cut face is projected as the view projects its piece and placed where the view's own drawn edges
+    are (checked point by point, else left out)."""
     import math as _m
     import FreeCAD as App
     from . import drawings as D, drawviews as DV

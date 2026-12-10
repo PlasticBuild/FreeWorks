@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Appearance extras that SolidWorks has and the appearance modules leave out.
 
-
-
-
-
-
-
-
-
+- Change Transparency (the heads-up Edit Appearance flyout, View > Display): on a picked assembly
+  component it is the component's own see-through look (asmmenu.change_transparency, an override
+  material), never the part's; on anything else FreeCAD's Toggle Transparency.
+- Swatches in the Appearances PropertyManager's Color box: a palette list (Standard and the
+  user's own), a grid of colour cells (a click takes that colour), Add current colour to the
+  palette, New palette... and Delete palette. The user's palettes are kept in FreeWorks' settings.
+  The colours are FreeWorks' own picks.
+"""
 
 _FW_SEEN = set()
 
@@ -31,7 +31,7 @@ from PySide import QtCore, QtGui, QtWidgets
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/Swatches"
 COMMAND = "SWStyle_ChangeTransparency"
 
-
+# FreeWorks' own palettes (name: colours as hex)
 OWN = (
     ("Standard", ("#ffffff", "#c0c0c0", "#808080", "#404040", "#000000", "#ff0000", "#ff8000", "#ffff00",
                   "#80ff00", "#00ff00", "#00ff80", "#00ffff", "#0080ff", "#0000ff", "#8000ff", "#ff00ff",
@@ -58,7 +58,7 @@ def _save_user(data):
 
 
 def palettes():
-    ""
+    """[(name, [hex colours])]: FreeWorks' own, then the user's."""
     user = _user()
     out = [(n, list(c) + list(user.get(n, []))) for n, c in OWN]
     out += [(n, list(c)) for n, c in user.items() if n not in OWN_NAMES]
@@ -88,7 +88,7 @@ def new_palette(name):
 
 
 def delete_palette(name):
-    ""
+    """A user palette goes; on one of FreeWorks' own only the colours the user added go."""
     data = _user()
     if name in data:
         del data[name]

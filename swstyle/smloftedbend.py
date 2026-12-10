@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Lofted-Bend (Sheet Metal tab).
 
-
-
-
-
-
-
-
-
-
-
-
+A sheet metal part lofted between two open profiles (a square-to-round transition, say), as in SolidWorks:
+- Manufacturing Method: Bent (flat facets with bend lines between them, as a press brake makes it) or
+  Formed (one smooth surface, as rolled).
+- Profiles: the two open sketches, with up and down to swap them.
+- Faceting Options (Bent): Chord Tolerance, Number of Bends, Segment Length or Segment Angle, the Facet Value,
+  and Refer to endpoint.
+- Sheet Metal Parameters: the part's thickness and bend radius unless Override default parameters, Reverse
+  direction, Symmetric; and Bend Allowance (K-Factor) the same way.
+The flat pattern is the lofted sheet developed flat, its facets laid out edge to edge, with the bend lines
+between them for Bent.
+"""
 
 _FW_SEEN = set()
 
@@ -749,7 +749,7 @@ class Panel:
             except Exception as _fw_err:
                 _fw_log("smloftedbend.py:742", _fw_err)
         if body is not None:
-            smflatten.ensure(body)
+            smflatten.ensure(body)      # SolidWorks adds Flat-Pattern1 with the part's first sheet metal feature
         self.obj.Document.commitTransaction()
         _close_transaction(False)
         self._close()

@@ -1,15 +1,30 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
+# MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
 ""
+from functools import lru_cache
+from pathlib import Path
+
 from PySide import QtCore, QtGui
 
-from . import paths
+from . import iconpacks
 
-_ROOT = paths.icon_root()
+_pack = iconpacks.selection()
+_ROOT, _DRAWN = iconpacks.roots(_pack)
+_FAMILY_ROOT = iconpacks.roots(iconpacks.V3)[0] if _pack == iconpacks.RECOLORED else _ROOT
+_installed_paths = set()
 _cache = {}
+_generation = 0
+
+
+class _Signals(QtCore.QObject):
+    changed = QtCore.Signal()
+
+
+signals = _Signals()
 
 
 def available():
-    return _ROOT is not None
+    return _FAMILY_ROOT is not None
 
 
 # v2extra-1127b: ChatGPT's V2 extra families (png/FWV2_<key>) take the place of FW_<key> for their commands, and of
@@ -20,19 +35,19 @@ _fwv2_map = {}
 
 def fwv2(name):
     """The FWV2_ family that replaces this family name, or the name itself."""
-    if not name or _ROOT is None:
+    if not name or _FAMILY_ROOT is None:
         return name
     if not _fwv2_map:
         try:
-            for p in (_ROOT / "png").iterdir():
+            for p in (_FAMILY_ROOT / "png").iterdir():
                 if p.name.startswith("FWV2_") and p.is_dir():
                     _fwv2_map["FW_" + p.name[5:]] = p.name
             for old, new in FWV2_ICONS.items():
-                if (_ROOT / "png" / new).is_dir():
+                if (_FAMILY_ROOT / "png" / new).is_dir():
                     _fwv2_map[old] = new
             for colour in ("Black", "Blue", "Green", "Orange", "Purple", "Red"):
                 new = "FW_INK_" + colour.lower()      # ink-1127: the Ink Color swatches (exact fills, themed rim)
-                if (_ROOT / "png" / new).is_dir():
+                if (_FAMILY_ROOT / "png" / new).is_dir():
                     _fwv2_map["FW_InkColor" + colour] = new
         except OSError:
             pass
@@ -40,18 +55,20 @@ def fwv2(name):
     return _fwv2_map.get(name, name)
 
 
-_stock = {}
-
-
 def stock():
-    """stockicons-1127: Options > Colors > Icon color = FreeCAD stock icons, as it was when FreeCAD started."""
-    if "on" not in _stock:
-        try:
-            from . import optionsextras4
-            _stock["on"] = bool(optionsextras4.is_stock_icons())
-        except Exception:
-            _stock["on"] = False
-    return _stock["on"]
+    return _pack == iconpacks.STOCK
+
+
+def native_style():
+    return _pack in (iconpacks.RECOLORED, iconpacks.STOCK)
+
+
+def pack():
+    return _pack
+
+
+def generation():
+    return _generation
 
 
 def root():
@@ -65,9 +82,9 @@ def pixmap_path(name, fallback=""):
     never enlarges a Pixmap file, so a 20 px file drew at 20 screen px in a 28 px slot at 175 %."""
     path = None
     name = fwv2(name)
-    if name and _ROOT is not None:
+    if name and _FAMILY_ROOT is not None:
         for size in (64, 40, 32, 24, 20, 16):
-            cand = _ROOT / "png" / name / ("%d.png" % size)
+            cand = _FAMILY_ROOT / "png" / name / ("%d.png" % size)
             if cand.is_file():
                 path = cand
                 break
@@ -83,7 +100,7 @@ def pixmap_path(name, fallback=""):
         try:
             import FreeCAD as App
             import os
-            folder = os.path.join(App.getUserCachePath(), "FreeWorksDarkIcons", name)
+            folder = os.path.join(App.getUserCachePath(), "FreeWorksDarkIcons", _pack, name)
             out = os.path.join(folder, path.name)
             if not os.path.isfile(out) or os.path.getmtime(out) < os.path.getmtime(str(path)):
                 os.makedirs(folder, exist_ok=True)
@@ -97,22 +114,26 @@ def pixmap_path(name, fallback=""):
 
 
 def family(name, large=False):
-    ""
-
-
-
+    """Multi-size QIcon for one SolidWorks icon family (20, 32, 40, 64, ... px files).
+    large (welcomefit-1120): a big picture (Welcome and New tiles, 48-100 px): in a dark theme every size is
+    turned light, not only the button sizes up to DARK_MAX_PX, so the tile stays sharp at 150-175 %.
+    A path to a picture file is loaded as it is (the 3D Slicer tab's slicer and tool icons)."""
     if name and name.lower().endswith((".svg", ".png")):
         own = _pack_for_drawn(name)       # v2audit-1127: an old drawn SVG the V2 pack now has, themed
         if own:
             return family(own, large)
         icon = _cache.get(name)
         if icon is None:
-            icon = _cache[name] = QtGui.QIcon(name)
+            icon = _cache[name] = QtGui.QIcon(str(_selected_drawing(Path(name))))
         return icon
     if not name:
         return QtGui.QIcon()
+    if native_style() and name != "FLYOUT_ADD_INS":
+        native = _native_family(name)
+        if native is not None:
+            return native
     name = fwv2(name)
-    if _ROOT is None:
+    if _FAMILY_ROOT is None:
         # drawnfb-1127 (Menus): no icon pack (a public install has none): the drawn set straight away. Before, this
         # returned an empty icon, so the drawn <FAMILY>.svg pictures were only ever reached with a pack installed,
         # and 26 CommandManager buttons, about 130 menu rows and every PM_/tab family painted nothing or initials.
@@ -126,7 +147,7 @@ def family(name, large=False):
     icon = _cache.get(key)
     if icon is None:
         icon = QtGui.QIcon()
-        folder = _ROOT / "png" / name
+        folder = _FAMILY_ROOT / "png" / name
         own = dark_folder(name) if dark else None
         if own is not None:
             # darkpack-1127: the pack's own dark artwork (icons/dark/png/<family>) is used as drawn, every size;
@@ -163,7 +184,7 @@ def family(name, large=False):
     return icon
 
 
-
+# drawnfam-1119: a family the pack lacks falls back to a pack family of the same picture, then to FreeWorks'
 # drawn set (resources/icons-drawn/<FAMILY>.svg, or the FW_<key> drawing of that command), so a PropertyManager
 # header or button asking for it is never empty
 PACK_ALIAS = {"REFGEO_MATE_REFERENCE": "REFGEO_MATE_REF", "CURVES_THROUGH_XYZ_POINTS": "FW_CurveThroughXYZPoints",
@@ -182,12 +203,12 @@ def _family_fallback(name):
         icon = family(other)
         if not icon.isNull():
             return icon
-    path = _DRAWN / ("%s.svg" % DRAWN_ALIAS.get(name, name))
+    path = _selected_drawing(iconpacks.RESOURCES / "icons-drawn" / ("%s.svg" % DRAWN_ALIAS.get(name, name)))
     return QtGui.QIcon(str(path)) if path.is_file() else QtGui.QIcon()
 
 
 # ---------------------------------------------------------------- the dark themes
-
+# SolidWorks' Background: Dark redraws its icons light (white outlines, the colours kept). The pack's
 # pictures are drawn for a light pane: their near-black outlines and marks vanish on #494949. In a
 # dark theme the dark, grey (unsaturated) pixels are turned light; coloured fills stay as they are.
 DARK_MAX_PX = 64                  # larger sizes are not used on buttons; leaving them out keeps start-up quick
@@ -210,9 +231,9 @@ _authored = set()
 
 def dark_folder(name):
     """The family's folder in the pack's dark set, or None (then Dark lifts the Light files as before)."""
-    if not name or _ROOT is None:
+    if not name or _FAMILY_ROOT is None:
         return None
-    folder = _ROOT / "dark" / "png" / name
+    folder = _FAMILY_ROOT / "dark" / "png" / name
     return folder if folder.is_dir() else None
 
 
@@ -270,7 +291,12 @@ def dark_pixmap(path):
         return None
 
 
-_DRAWN = __import__("pathlib").Path(__file__).resolve().parent / "resources" / "icons-drawn"
+def _selected_drawing(path):
+    if path.parent.name == "icons-drawn":
+        own = _DRAWN / path.name
+        if own.is_file():
+            return own
+    return path
 
 
 # v2last-1127: the add-on's own drawing folders and the V2 family prefix that replaces each
@@ -283,7 +309,7 @@ def _pack_for_drawn(path):
     resources/slicer|ink|extapps/<name>.svg (FW_SLICER_/FW_INK_/FW_EXTAPP_<name>)."""
     try:
         p = __import__("pathlib").Path(path)
-        if _ROOT is None or p.suffix.lower() != ".svg":
+        if _FAMILY_ROOT is None or p.suffix.lower() != ".svg":
             return ""
         folder = p.parent.name
         if folder == "icons-drawn":
@@ -294,7 +320,7 @@ def _pack_for_drawn(path):
             fam = _V2_FOLDERS[folder] + "".join(ch if ch.isalnum() else "_" for ch in p.stem)
         else:
             return ""
-        return fam if (_ROOT / "png" / fwv2(fam)).is_dir() else ""
+        return fam if (_FAMILY_ROOT / "png" / fwv2(fam)).is_dir() else ""
     except Exception:
         return ""
 
@@ -303,7 +329,8 @@ def v2_file(path):
     """v2last-1127: a file for a FreeCAD command Pixmap: the V2 family's PNG for this theme when the pack replaces
     this drawing, else the drawing itself."""
     fam = _pack_for_drawn(path)
-    return pixmap_path(fam, str(path)) if fam else str(path)
+    fallback = str(_selected_drawing(Path(path)))
+    return pixmap_path(fam, fallback) if fam else fallback
 
 
 # v2audit-1127: commands whose V2 picture is a pack family of another name
@@ -312,16 +339,16 @@ DRAWN_V2 = {"EditComponent": "ASSEMBLIES_EDIT_COMPONENT", "ExplodedView": "ASSEM
 
 
 def drawn(key):
-    ""
-
-
+    """FreeWorks' own SolidWorks-style picture for a command the pack has none for:
+    resources/icons-drawn/FW_<key>.svg (drawnicons-1119; a set of its own, so it can be swapped later).
+    v2audit-1127: the V2 pack's FW_<key> family first when it has one (both themes)."""
     own = DRAWN_V2.get(key, "FW_%s" % key)
-    if _ROOT is not None and (_ROOT / "png" / fwv2(own)).is_dir():
+    if _FAMILY_ROOT is not None and (_FAMILY_ROOT / "png" / fwv2(own)).is_dir():
         return family(own)
     name = "drawn:" + str(key)
     icon = _cache.get(name)
     if icon is None:
-        path = _DRAWN / ("FW_%s.svg" % key)
+        path = _selected_drawing(iconpacks.RESOURCES / "icons-drawn" / ("FW_%s.svg" % key))
         icon = _cache[name] = QtGui.QIcon(str(path)) if path.is_file() else QtGui.QIcon()
     return icon
 
@@ -377,6 +404,16 @@ def has(name):
 
 
 def command_icon(cmd, native_action=None):
+    if cmd.icon == "FLYOUT_ADD_INS":
+        return family(cmd.icon)
+    if native_style():
+        for name in cmd.natives:
+            icon = _native_command_icon(name)
+            if icon is not None:
+                return icon
+        if (native_action is not None and not native_action.objectName().startswith(("SWStyle_", "FreeWorks_"))
+                and paints(native_action.icon())):
+            return native_action.icon()
     icon = family(cmd.icon) if cmd.icon else QtGui.QIcon()
     if icon.isNull() and native_action is not None:
         icon = native_action.icon()
@@ -391,9 +428,14 @@ def install_freecad_overrides():
     replace command, tree and view icons by name. It must run before the icons
     are first loaded, i.e. from InitGui.
     """
-    if stock():                       # stockicons-1127: FreeCAD's own icons stay on its commands and icon names
+    _schedule_command_icons()
+    if not _dark_names.get("follows"):
+        from . import style
+        style.signals.theme_changed.connect(_theme_icons)
+        _dark_names["follows"] = True
+    remove_freecad_overrides()
+    if stock() or _cmd_icons.get("classic"):
         return False
-    _schedule_command_icons()         # icons-exact-1122b; pkg172: also with no pack, so our drawn pictures reach the buttons
     if _ROOT is None:
         return False
     folder = _ROOT / "fc"
@@ -402,7 +444,7 @@ def install_freecad_overrides():
     text = folder.as_posix()
     first = [text]
     if _dark():
-        dark = dark_names_folder()
+        dark = "" if native_style() else dark_names_folder()
         if dark:
             build_dark_names(pack_only=True)        # the pack's own names now, FreeCAD's in the background
             first = [dark, text]
@@ -410,22 +452,9 @@ def install_freecad_overrides():
         own = dark_fc_text()                # darkpack-1127: the authored dark FreeCAD names come first
         if own:
             first = [own] + first
-    if not _dark_names.get("follows"):
-        try:
-            from . import style
-            style.signals.theme_changed.connect(lambda *_a: None if _cmd_icons.get("classic") else install_freecad_overrides())
-            # icons-refresh-1126: after the search path above, the pictures already on our command actions
-            # (and their copies) are put on again in the new theme's ink (family() keys by theme)
-            style.signals.theme_changed.connect(lambda *_a: QtCore.QTimer.singleShot(0, refresh_command_icons))
-            _dark_names["follows"] = True
-        except Exception:
-            pass
     paths = list(QtCore.QDir.searchPaths("icons"))
-    ours = {_dark_dir_text(), dark_fc_text()} - {""}
-    if paths[:len(first)] == first and not ((ours - set(first)) & set(paths)):
-        return True
-    current = [item for item in paths if item not in first and item not in ours]
-    QtCore.QDir.setSearchPaths("icons", first + current)
+    _installed_paths.update(first)
+    QtCore.QDir.setSearchPaths("icons", first + [item for item in paths if item not in _installed_paths])
     return True
 
 
@@ -443,7 +472,7 @@ def _dark_dir_text():
     try:
         import FreeCAD as App
         import os
-        return os.path.join(App.getUserCachePath(), "FreeWorksDarkIcons", "_names").replace("\\", "/")
+        return os.path.join(App.getUserCachePath(), "FreeWorksDarkIcons", _pack, "_names").replace("\\", "/")
     except Exception:
         return ""
 
@@ -561,7 +590,7 @@ def _builtin_names():
 
 
 def _queue_builtin(folder, run_all=False):
-    """FreeCAD's built-in icons that have no light copy yet: all now (run_all) or 60 per idle tick."""
+    """Queue missing dark icons for an idle timer, or generate them immediately when requested."""
     import os
     pack = _ROOT / "fc" if _ROOT is not None else None
     have_pack = set()
@@ -579,11 +608,16 @@ def _queue_builtin(folder, run_all=False):
 
 
 def _tick():
+    from time import monotonic
+
+    from . import docgen
+
+    if docgen.interacting():
+        return
     queue = _dark_names.get("queue") or []
+    deadline = monotonic() + .006
     folder = dark_names_folder()
-    for _ in range(60):
-        if not queue:
-            break
+    while queue and monotonic() < deadline:
         name, path = queue.pop()
         try:
             _write_dark(name, QtGui.QIcon(path).pixmap(DARK_NAMES_PX, DARK_NAMES_PX).toImage(), folder)
@@ -597,7 +631,12 @@ def _later_dark_names():
     """FreeCAD's own icons, in batches once the window is up; again when a workbench is activated
     (its icons are registered then)."""
     def start(*_args):
-        if not _dark():
+        if native_style() or _cmd_icons.get("classic") or not _dark():
+            return
+        from . import docgen
+
+        if docgen.interacting():
+            QtCore.QTimer.singleShot(400, start)
             return
         folder = dark_names_folder()
         if not folder or not _queue_builtin(folder):
@@ -619,7 +658,7 @@ def _later_dark_names():
         pass
 
 
-
+# icons-exact-1122b: our own commands (FreeWorks_*, SWStyle_*) are registered with a stock FreeCAD icon in places
 # (Insert Spline Point and other spline tools in drawsketchmore.py / sketch3d.py); once every command is there the picture
 # the catalog gives (pack, else FW_<key>, else our drawn one) is put on their actions, as drawings.drawn_command_icons does for Draw*.
 _cmd_icons = {"timer": False, "hooked": False, "ticks": 0, "logged": 0}
@@ -627,8 +666,8 @@ NATIVE_OWNER = {"Sketcher_BSplineInsertKnot": "InsertSplinePoint"}
 
 
 def _command_pictures():
-    ""
-
+    """{command name: QIcon}: the pack's picture for a catalog command, else its FW_<key>, else our drawn one. Our own
+    commands (FreeWorks_*, SWStyle_*) always; FreeCAD's own natives only for a command with no pack picture (first catalog entry wins)."""
     from . import catalog
     out = {}
     owners = {}
@@ -646,10 +685,12 @@ def _command_pictures():
                 continue
             names = [x for x in cmd.natives if x.startswith(("FreeWorks_", "SWStyle_"))]
             names += ["FreeWorks_" + cmd.key, "FreeWorks_Draw" + cmd.key, "FreeWorks_Sketch3D" + cmd.key]
+            if cmd.key == "AddonManager":
+                names.extend(("SWStyle_AddIns", "Std_AddonMgr"))
             # icons-exact-1122f: FreeCAD's own command (menus) shows this command's picture, pack first. A native that several
             # catalog commands list (Sketcher_BSplineInsertKnot) goes to the owner named in NATIVE_OWNER, else it is left alone.
             for x in cmd.natives:
-                if x in names or x.startswith(("FreeWorks_", "SWStyle_")):
+                if native_style() or x in names or x.startswith(("FreeWorks_", "SWStyle_")):
                     continue
                 boss = NATIVE_OWNER.get(x)
                 if (boss == cmd.key) or (boss is None and len(owners.get(x, ())) == 1):
@@ -683,11 +724,11 @@ def _label_pictures():
 
 
 def _menu_icons_once():
-    ""
-
-
+    """icons-exact-1122h: Tools > Spline Tools / Sketch Tools / Sketch Entities keep FreeCAD's picture on their entries. Walks the menu
+    bar's own menus (reachable from the window, no findChildren, no signal hooks, nothing kept) a single time and gives each entry named
+    like a catalog command that command's picture. Set FREEWORKS_NO_MENUICONS=1 to skip it. Returns the number of entries changed."""
     import os
-    if os.environ.get("FREEWORKS_NO_MENUICONS") or _cmd_icons.get("menus_busy"):
+    if native_style() or os.environ.get("FREEWORKS_NO_MENUICONS") or _cmd_icons.get("menus_busy"):
         return 0
     _cmd_icons["menus_busy"] = True
     n = 0
@@ -711,6 +752,7 @@ def _menu_icons_once():
                 elif inside:
                     pic = labels.get(text)
                     if pic is not None:
+                        _keep_action(a.objectName(), a)
                         a.setIcon(pic)
                         n += 1
     except Exception:
@@ -753,6 +795,7 @@ def apply_command_icons():
                 continue
             found += 1
             for a in acts:
+                _keep_action(name, a)
                 a.setIcon(pic)
                 n += 1
         except Exception:
@@ -789,7 +832,6 @@ def _cmd_tick():
     # this (a full apply every 30 ms, for ever, in Dark) and the dark FreeCAD icons were never written.
     _cmd_icons["ticks"] += 1
     if not _cmd_icons.get("classic"):
-        _capture_originals()
         apply_command_icons()
     if _cmd_icons["ticks"] < 12:
         QtCore.QTimer.singleShot(5000, _cmd_tick)
@@ -810,6 +852,13 @@ def _pointer(action):
             return shiboken2.getCppPointer(action)[0]
         except Exception:
             return id(action)
+
+
+def _keep_action(name, action):
+    key = _pointer(action)
+    kept = _originals["by_ptr"]
+    if key not in kept or kept[key][1] is not action:
+        kept[key] = (name, action, action.icon())
 
 
 def _actions_for(names):
@@ -841,28 +890,20 @@ def _actions_for(names):
     return out
 
 
-def _capture_originals():
-    try:
-        kept = _originals["by_ptr"]
-        for name, a in _actions_for(list(_command_pictures().keys())):
-            key = _pointer(a)
-            if key not in kept:
-                kept[key] = (name, a, a.icon())
-    except Exception:
-        pass
-
-
 def _apply_later():
     if not _cmd_icons.get("classic"):
-        _capture_originals()
-        apply_command_icons()
+        refresh_command_icons()
 
 
 def refresh_command_icons():
-    """A live theme switch: our pictures again, in the new theme's ink (nothing new is scanned beyond the actions)."""
-    if _ROOT is None or not _cmd_icons["timer"] or _cmd_icons.get("classic"):
+    """Refresh the current actions after a theme, pack or workbench change."""
+    if not _cmd_icons["timer"] or _cmd_icons.get("classic"):
         return 0
-    _capture_originals()
+    if native_style():
+        _restore_actions()
+    if not stock():
+        _apply_named_icons()
+        _menu_icons_once()
     return apply_command_icons()
 
 
@@ -885,7 +926,7 @@ def classic_icons():
 def _override_names():
     """The FreeCAD icon names our 'icons' search-path folders replace."""
     names = set()
-    folders = [_ROOT / "fc", _ROOT / "dark" / "fc"]
+    folders = [_ROOT / "fc", _ROOT / "dark" / "fc"] if _ROOT is not None else []
     dark = _dark_dir_text()
     if dark:
         from pathlib import Path
@@ -945,20 +986,181 @@ def _named_back():
 def _stock_icon(name):
     """FreeCAD's built-in picture of one of its own commands (its resource, not the search path our override held when the
     action was first drawn), or None for our own commands and anything not found."""
-    if name.startswith(("FreeWorks_", "SWStyle_")):
+    return _native_command_icon(name, stock_only=True)
+
+
+def _native_command_icon(name, *, stock_only=False):
+    if not name or name.startswith(("FreeWorks_", "SWStyle_")):
         return None
     try:
         import FreeCADGui as Gui
         c = Gui.Command.get(name)
         pixmap = (c.getInfo() or {}).get("pixmap", "") if c is not None else ""
-        for path in (":/icons/%s.svg" % pixmap, ":/icons/%s.png" % pixmap, ":/icons/%s" % pixmap):
-            if pixmap and QtCore.QFile.exists(path):
-                icon = QtGui.QIcon(path)
-                if not icon.isNull():
-                    return icon
+        return native_resource(pixmap, stock_only=stock_only, use_v3=False)
     except Exception:
         pass
     return None
+
+
+@lru_cache(maxsize=1)
+def _recolored_palettes():
+    import json
+
+    source = iconpacks.RESOURCES / "icon-packs" / iconpacks.RECOLORED / "icons" / "COMMAND-MAP.json"
+    try:
+        matches = json.loads(source.read_text(encoding="utf-8"))["matched"]
+    except (OSError, ValueError, KeyError):
+        return {}
+    palettes = {}
+    for name, entry in matches.items():
+        palettes.setdefault(entry["palette"], name)
+    return palettes
+
+
+@lru_cache(maxsize=1)
+def _family_commands(_catalog_size):
+    from . import catalog
+
+    by_family = {}
+    for command in catalog.ALL:
+        by_family.setdefault(command.icon, []).extend(command.natives)
+    return by_family
+
+
+def _native_family(family):
+    from . import catalog
+
+    key = ("native family", family)
+    if key in _cache:
+        return _cache[key]
+    for name in _family_commands(len(catalog.ALL)).get(family, ()):
+        icon = _native_command_icon(name)
+        if icon is not None:
+            _cache[key] = icon
+            return icon
+    if _pack == iconpacks.RECOLORED:
+        icon = native_resource(_recolored_palettes().get(family))
+        if icon is not None:
+            _cache[key] = icon
+            return icon
+    return None
+
+
+_OBJECT_ICONS = {
+    "Sketcher::SketchObject": "Sketcher_Sketch",
+    "PartDesign::Plane": "PartDesign_Plane",
+    "PartDesign::Line": "PartDesign_Line",
+}
+
+
+def object_icon(obj):
+    """Selected artwork for a native object's named view-provider icon."""
+    kind = getattr(obj, "TypeId", "")
+    if kind.startswith(("PartDesign::", "Sketcher::", "Part::", "TechDraw::")):
+        return native_resource(_OBJECT_ICONS.get(kind, kind.replace("::", "_")))
+    return None
+
+
+def native_resource(name, *, stock_only=False, use_v3=True):
+    """Resolve the theme-selected file directly, bypassing FreeCAD's icon-name cache."""
+    if not name:
+        return None
+    key = ("native", name, stock_only, use_v3, _dark())
+    if key in _cache:
+        return _cache[key]
+    if name.startswith(":/icons/"):
+        name = name.removeprefix(":/icons/")
+    leaf = name.rsplit("/", 1)[-1]
+    stem = leaf.rsplit(".", 1)[0] if leaf.lower().endswith((".png", ".svg")) else leaf
+    filenames = (stem + ".svg", stem + ".png", stem)
+    candidates = []
+    if _ROOT is not None and not stock_only and not stock():
+        if _dark():
+            candidates += [str(_ROOT / "dark" / "fc" / file) for file in filenames]
+            folder = "" if native_style() else _dark_dir_text()
+            if folder:
+                candidates.append(f"{folder}/{stem}")
+        candidates += [str(_ROOT / "fc" / file) for file in filenames]
+    builtin = name.rsplit("/", 1)[0] + "/" if "/" in name else ""
+    candidates += [":/icons/" + builtin + file for file in filenames]
+    if native_style() and not stock_only and use_v3 and _FAMILY_ROOT is not None:
+        if _dark():
+            candidates += [str(_FAMILY_ROOT / "dark" / "fc" / file) for file in filenames]
+        candidates += [str(_FAMILY_ROOT / "fc" / file) for file in filenames]
+    for path in candidates:
+        if QtCore.QFile.exists(path):
+            icon = QtGui.QIcon(path)
+            if paints(icon):
+                if native_style() or (not stock_only and _dark() and not path.startswith(":/")):
+                    _authored.add(icon.cacheKey())
+                _cache[key] = icon
+                return icon
+    return None
+
+
+def _apply_named_icons():
+    import FreeCADGui as Gui
+    from PySide import QtWidgets
+
+    window = Gui.getMainWindow()
+    if window is None:
+        return
+    commands = set(Gui.listCommands())
+    action_type = getattr(QtGui, "QAction", None) or QtWidgets.QAction
+    replaced = _override_names()
+    images = {}
+    for action in window.findChildren(action_type):
+        try:
+            name = action.objectName()
+            if name not in commands or name.startswith(("FreeWorks_", "SWStyle_")):
+                continue
+            if name not in images:
+                command = Gui.Command.get(name)
+                pixmap = (command.getInfo() or {}).get("pixmap", "") if command else ""
+                leaf = Path(pixmap).stem
+                images[name] = native_resource(pixmap) if leaf in replaced else None
+            image = images[name]
+            if image is not None:
+                _keep_action(name, action)
+                action.setIcon(image)
+        except RuntimeError:
+            continue
+
+
+def _restore_actions():
+    for key, (name, action, original) in list(_originals["by_ptr"].items()):
+        try:
+            icon = _stock_icon(name)
+            action.setIcon(original if icon is None else icon)
+        except RuntimeError:
+            _originals["by_ptr"].pop(key, None)
+
+
+def _theme_icons(*_args):
+    global _generation
+    _generation += 1
+    _cache.clear()
+    _painted.clear()
+    _authored.clear()
+    QtGui.QPixmapCache.clear()
+    install_freecad_overrides()
+    refresh_command_icons()
+
+
+def switch_pack(pack):
+    global _pack, _ROOT, _DRAWN, _FAMILY_ROOT
+    if pack == _pack:
+        return
+    remove_freecad_overrides()
+    _pack = pack
+    _ROOT, _DRAWN = iconpacks.roots(pack)
+    _FAMILY_ROOT = iconpacks.roots(iconpacks.V3)[0] if pack == iconpacks.RECOLORED else _ROOT
+    _fwv2_map.clear()
+    _dark_names["queue"] = None
+    if _dark_names.get("timer") is not None:
+        _dark_names["timer"].stop()
+    _theme_icons()
+    signals.changed.emit()
 
 
 def freeworks_icons():
@@ -1002,10 +1204,7 @@ def _schedule_command_icons():
 
 
 def remove_freecad_overrides():
-    if _ROOT is None:
-        return
-    text = (_ROOT / "fc").as_posix()
-    dark = _dark_dir_text()
-    own = dark_fc_text()
-    current = [item for item in QtCore.QDir.searchPaths("icons") if item not in (text, dark, own)]
-    QtCore.QDir.setSearchPaths("icons", current)
+    if _installed_paths:
+        current = [item for item in QtCore.QDir.searchPaths("icons") if item not in _installed_paths]
+        QtCore.QDir.setSearchPaths("icons", current)
+        _installed_paths.clear()

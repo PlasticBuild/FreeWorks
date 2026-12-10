@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""SolidWorks' right-click menu on a dimension shown in the part (double-click a face, or
+Annotations > Show Feature Dimensions): the view items, then "Dimension (D1@Sketch1)" with Hide,
+Link Values, Reverse Direction, Driven, Mark For Drawing, Configure Dimension, Display Options >,
+Smart Dimension, Annotations > and "Selected Entity": Hide, Select Annotation View (SolidWorks 2024
+read R9 item 49, rcmenus pkg65); featuredimshow's dimension right-click opens it."""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtGui
 
 
 def _name(d):
-    if d.prop is not None:
+    if d.prop is not None:      # a feature's own dimensions are D1, D2... of the feature, as in SolidWorks
         from . import featuredimshow as fds
         own = [x for x in fds.SHOWN.dims if x.prop is not None and x.obj is d.obj] or [d]
         n = next((i for i, x in enumerate(own) if x.prop == d.prop), 0) + 1
@@ -137,12 +137,12 @@ def _short(item):
 
 
 def items(d):
-    ""
-
-
-
-
-
+    """SolidWorks 2024 read (rcmenus/sw-reads/r9-1111/49-*.md): [Select Other on a feature's own
+    dimension] [Contour Select Tool] Selection Tools > Zoom/Pan/Rotate > [Set Current View As... >]
+    Recent Commands > / "Dimension (D1@Sketch1(4.99))": Link Values, Reverse Direction and Driven
+    (sketch dimensions only), Mark For Drawing, Configure Dimension, Display Options >, Smart
+    Dimension, Annotations > / "Selected Entity (...)": Hide, Select Annotation View. No feature
+    section (the Dimension PM opens with it)."""
     from . import rcmenus, rcextras, equations, featuredimshow as fds
     obj, path = fds.path_of(d)
     linked = equations.linked_name(obj, path)
@@ -165,7 +165,7 @@ def items(d):
     if sketch:
         sk, i = d.obj, d.index
         out += [rcmenus.action("ReverseDirection", rcextras.T_REVERSE, lambda: rcextras.reverse_direction(sk, i))
-                if rcextras.can_reverse(sk, i) else None,
+                if rcextras.can_reverse(sk, i) else None,     # SW 2024: missing on radius/diameter, not greyed (pkg211)
                 rcmenus.action("Driven", rcmenus.T_DRIVEN, lambda: _toggle_driven(d), checked=not d.driving),
                 rcmenus.action("MarkForDrawing", rcmenus.T_MARK_FOR_DRAWING,
                                lambda: rcmenus.toggle_mark_for_drawing(sk, i), checked=rcmenus.marked_for_drawing(sk, i)),

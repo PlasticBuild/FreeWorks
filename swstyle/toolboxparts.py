@@ -1,29 +1,29 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The rest of SolidWorks' Toolbox browser: Bearings, Jig Bushings, Keys, O-Rings and Retaining Rings.
 
+Each metric standard of the Design Library's Toolbox folder (ANSI Metric, DIN, ISO) gets these folders, and
+the folders are listed A to Z as SolidWorks lists them (Bearings, Bolts and Screws, Jig Bushings, Keys, Nuts,
+O-Rings, Pins, Power Transmission, Retaining Rings, Washers):
 
+- Bearings: Ball Bearings (Deep Groove Ball Bearing, series 60, 62 and 63), Roller Bearings (Cylindrical
+  Roller Bearing, series NU 2) and Thrust Bearings (Thrust Ball Bearing, series 511);
+- Jig Bushings: Headless Drill Bushing (DIN 179 A), by drill size and length;
+- Keys: Parallel Key (DIN 6885 A, round ends), by shaft diameter and length;
+- O-Rings: O-Ring (ISO 3601-1), by inside diameter and cross section;
+- Retaining Rings: External Retaining Ring (DIN 471, for shafts) and Internal Retaining Ring (DIN 472, for
+  bores).
 
+Dragging one onto a round face of a component in an assembly sizes it from that face, as SolidWorks does: a
+bearing, an external ring or an O-ring on a shaft by the shaft; a bearing, an internal ring, an O-ring or a
+bushing in a bore by the bore. Its PropertyManager (Configure Component) opens with that size; OK makes the part
+(once per size, in the library's toolbox folder), puts it on the face at the drop point and mates it
+Concentric. Dropped in empty space it comes in at its default size, unmated; double-clicked with no assembly
+open it opens as a part of its own.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The sizes are the published tables (bore, outside diameter, width; the bearings' basic load ratings C and C0
+as catalogues list them, typical values). The shapes are simple solids, as SolidWorks' default Toolbox display:
+a bearing's rings with its balls or rollers (Display: Simplified leaves the rolling elements out).
+"""
 
 _FW_SEEN = set()
 
@@ -692,7 +692,7 @@ def install():
 # --------------------------------------------------------------------------- PropertyManager
 if Gui is not None:
     class Panel:
-        ""
+        """SolidWorks' Toolbox Configure Component PropertyManager for a bearing, ring, O-ring, key or bushing."""
 
         def __init__(self, spec, doc, point, target=None):
             self.spec, self.doc, self.point, self.target, self.made = dict(spec), doc, point, target, None

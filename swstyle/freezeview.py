@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Freeze bar drawn in the FeatureManager tree (freezebar.py has the model side).
 
-
-
-
-
-
-
-
+With Options > General > Enable Freeze bar on, a yellow bar sits at the top of each body's
+features, under the part's name. Drag it down with the hand pointer and every feature above it
+is frozen: it keeps its geometry and is not rebuilt. Frozen rows get a light-yellow background.
+The bar goes no lower than the rollback bar (SolidWorks stops it there too) and not while a
+feature or a sketch is being edited. It is drawn just above the gap it stands for, so that at
+the rollback bar the two lie one over the other and both can be taken.
+"""
 
 _FW_SEEN = set()
 
@@ -29,7 +29,7 @@ from .widgets import alive
 
 Qt = QtCore.Qt
 
-
+# SolidWorks' freeze bar: about #F5C400, 3 px across the tree
 BAR = QtGui.QColor(245, 196, 0)
 BAR_PX = 3
 ROW = QtGui.QColor(255, 226, 90, 70)     # frozen rows, over the tree's own background

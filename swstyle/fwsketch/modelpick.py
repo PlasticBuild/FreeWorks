@@ -1,15 +1,15 @@
-""
+"""Part edges and corners can be picked inside a sketch, as in SolidWorks (relations package 33):
+the edge or corner under the pointer lights up, and a click adds it to the selection (a second
+click takes it off), so Add Relations offers Collinear with a part edge, Coincident with a corner,
+Pierce, ... (relationspm.py then puts the relation on an automatic reference, references.py).
 
-
-
-
-
-
-
-
-
-
-
+Stock FreeCAD lets nothing but the sketch be picked while a sketch is edited. An application event
+filter on the 3D view does it while no FreeWorks tool runs and FreeCAD has nothing of the sketch
+under the pointer: Coin's pick (View3DInventor.getObjectsInfo) finds the part element, an overlay
+(SoAnnotation, unpickable) draws it in the preselection colour, and the press and release of a
+click on it are kept from FreeCAD (which would clear the selection on a click in empty space).
+Parameter Mod/Sketcher/General PickModelInSketch (default true) turns it off.
+"""
 
 _FW_SEEN = set()
 
@@ -46,8 +46,8 @@ def wanted():
 
 
 def page_takes_model_clicks():
-    ""
-
+    """The open PropertyManager takes model clicks itself (Intersection Curve: a click on a face or
+    body goes into its list, as in SolidWorks), so a click is not turned into a selection here."""
     try:
         from .. import sketchtoolpm
         page = sketchtoolpm.current()
@@ -77,8 +77,8 @@ def _is_seam(edge, face):
 
 
 def seam_vertex(obj, sub):
-    ""
-
+    """fix308: for the vertex a closed edge (a circle, a full ellipse) carries at its seam, that edge's
+    name ("EdgeN"), else None. SolidWorks' circular edges have no vertex there: a pick on it is the edge."""
     if not sub.startswith("Vertex"):
         return None
     try:
@@ -92,7 +92,7 @@ def seam_vertex(obj, sub):
         for e in edges:
             if e.isClosed():
                 continue
-
+            # a cylinder's or cone's seam line meets the circle there: no edge in SolidWorks either
             if not any(_is_seam(e, f) for f in shape.ancestorsOfType(e, Part.Face)):
                 return None
         for i, e in enumerate(shape.Edges):
@@ -103,14 +103,16 @@ def seam_vertex(obj, sub):
     return None
 
 
-def element_under(view, sketch, pos=None):
-    """(object, "EdgeN" / "VertexN") of the part under the pointer, or None. Anything of the
-    edited sketch under the pointer comes first (FreeCAD's own pick), so does a part face."""
+def element_under(view, sketch, pos=None, *, edges_only=False):
+    """Find visible model geometry, leaving the edited sketch to FreeCAD's own pick.
+
+    By default, also consider silhouettes and faces. Dimension tools require an edge or vertex.
+    """
     if sketch_preselected(sketch):
         return None
     try:
         trace.note("modelpick getObjectsInfo")
-        hits = view.getObjectsInfo(pos or view.getCursorPos()) or []
+        hits = view.getObjectsInfo(view.getCursorPos() if pos is None else pos) or []
     except Exception:
         return None
     doc = sketch.Document
@@ -124,6 +126,8 @@ def element_under(view, sketch, pos=None):
         if obj is None or not hasattr(obj, "Shape"):
             continue
         return obj, seam_vertex(obj, sub) or sub   # another sketch's edge counts too (Midpoint, Pierce on it)
+    if edges_only:
+        return None
     face_hit = None
     for hit in hits:
         if (hit.get("Component") or "").startswith("Face"):
@@ -141,7 +145,7 @@ def element_under(view, sketch, pos=None):
         src, face, side, _edge = found
         return src, "%s%d:%d" % (SILHOUETTE, face, side)
     if face_hit is not None:
-
+        # fix308: SolidWorks picks the part face itself in an open sketch (Convert Entities, Offset
         # Entities take it)
         obj = doc.getObject(face_hit.get("Object") or "")
         if obj is not None and hasattr(obj, "Shape") and getattr(obj, "Visibility", True):
@@ -285,7 +289,7 @@ class ModelPickWatcher(QtCore.QObject):
             return False
 
     def _context(self):
-        ""
+        """(view, sketch) while a sketch is edited and no FreeWorks tool runs."""
         if not wanted():
             return None
         from . import tool
@@ -393,7 +397,7 @@ class ModelPickWatcher(QtCore.QObject):
 
     def _toggle(self, doc, name, sub):
         if sub.startswith(SILHOUETTE):
-
+            # SolidWorks' Silhouette Edge: a hidden outline object stands in for it (silhouette.py)
             from . import silhouette
             gdoc = Gui.ActiveDocument
             vp = gdoc.getInEdit() if gdoc else None

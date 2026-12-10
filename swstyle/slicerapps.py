@@ -1,10 +1,10 @@
-""
+"""Slicer Apps: add another slicer (PrusaSlicer, Cura, SuperSlicer, ...) by dropping its installer or zip on a
+box. FreeWorks unpacks or installs it into its own folder under the user's data, remembers it, and opens it
+in a tab like Orca Slicer and Bambu Studio.
 
-
-
-
-
-
+A dropped installer is run silently only after the user has read who signed it and said yes. A zip is just
+unpacked. If silent install flags do not work the installer is started normally, for the user to finish, and
+the new program is looked for afterwards."""
 
 _FW_SEEN = set()
 

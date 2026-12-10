@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Auto-recover that follows Options at once, and SolidWorks' Document Recovery tab in the Task Pane.
 
+Auto-recover: FreeCAD's own saver reads its interval once, at startup, so a new "Save auto-recover
+information every N minutes" in Options did nothing until a restart. While the Options value differs
+from the one FreeCAD started with (or auto-recover was switched on after startup), this module writes
+the same recovery data FreeCAD's saver writes (fc_recovery_file.xml + fc_recovery_file.fcstd in the
+document's transient folder) on the new interval, for each document changed since the last write.
+FreeCAD's recovery at startup reads that data as its own.
 
-
-
-
-
-
-
-
-
-
-
-
-
+Document Recovery: recovery data left by a FreeWorks session that ended without closing its documents
+(a crash) lists in a Document Recovery tab at the bottom of the Task Pane, the way SolidWorks shows it
+after a crash. Open brings the work back as its document (named and filed as the original, with the
+changes to save); Remove deletes that recovery data. The tab only shows while there is something in it.
+FreeCAD's own recovery dialog at startup is left as it is.
+"""
 
 _FW_SEEN = set()
 
@@ -252,8 +252,8 @@ def candidates(temp=None):
 
 
 def _folder_candidates(found):
-    ""
-
+    """fh230: SolidWorks reads its Auto-recover folder after a crash. The copies there (folder/<document>/, written
+    by optionsextras2.copy_recovery) of sessions that are gone, when the temp folder no longer has that work."""
     out = []
     try:
         from . import optionsextras2
@@ -285,10 +285,10 @@ def _folder_candidates(found):
 
 
 def hold_for_task_pane(temp=None):
-    ""
-
-
-
+    """recover89: SolidWorks offers the documents to recover in the Task Pane's Document Recovery tab, with no box
+    in the way. FreeCAD's own Document Recovery box at start lists only data whose status is Created, so at the
+    add-on's start that data is marked HELD (the tab lists it the same). release_held() puts Created back on what
+    was not recovered when FreeCAD closes, so stock FreeCAD (the add-on removed) still offers it. Returns the count."""
     n = 0
     for c in candidates(temp):
         if c["status"] == "Recovered":
@@ -349,7 +349,7 @@ def recover(c):
         if c["label"]:
             doc.Label = c["label"]
         try:
-
+            # a document never saved has no file of its own: Save asks for a name (SolidWorks), and never writes
             # into the recovery copy in the temp folder (Reviewer 11-20 round 3)
             doc.FileName = c["file"] or ""
         except Exception as _fw_err:
@@ -517,9 +517,9 @@ DOCK = "SWDocumentRecoveryDock"
 
 
 def show_dock():
-    ""
-
-
+    """recover89: SolidWorks opens the Task Pane's Document Recovery page at start after a crash. With no document
+    open there is no view to hold the Task Pane, so the page shows in a panel at the right of the window (it goes
+    once nothing is left to recover). Returns the panel."""
     mw = Gui.getMainWindow()
     dock = mw.findChild(QtWidgets.QDockWidget, DOCK)
     if dock is None or not alive(dock):

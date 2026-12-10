@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Shell with Multi-thickness Settings: some walls get a thickness of their own.
 
+FreeCAD's PartDesign::Thickness has one wall thickness, so a shell with multi-thickness faces is
+a PartDesign::FeaturePython of its own (same tree place, icon and page as Shell1):
 
+- the solid is hollowed at the thinnest of all the thicknesses (FreeCAD's makeThickness),
+- every wall that should be thicker gets the slab between its face and that face moved inward
+  by its thickness, kept inside the original solid, fused on.
 
-
-
-
-
-
-
-
-
+The Shell page (filletpm.ShellPanel) makes this feature when its Multi-thickness Faces box has
+faces, and FreeCAD's own Thickness when it has none.
+"""
 
 _FW_SEEN = set()
 
@@ -244,8 +244,8 @@ def _wall_hollow(solid, removed, t):
 
 
 def closed_hollow(solid, t, outward=False):
-    ""
-
+    """SolidWorks' Shell with no faces to remove: a closed hollow part, walls t thick (outward: the
+    walls grow outside the part, its own shape becomes the hollow)."""
     import Part
     piece = solid.Solids[0] if solid.Solids else solid
     if outward:
@@ -295,10 +295,10 @@ def _round_radius(face):
 
 
 def _sharp_hollow(solid, removed, t):
-    ""
-
-
-
+    """features-481: SolidWorks shells a part whose wall is as thick as an outside round, or thicker (SW read
+    040b: a 10 mm Shell after a 10 mm fillet). Inside such a round the wall's inner side has a sharp corner:
+    the inside is the inward offset of the part with those rounds taken off (OCC defeaturing extends the
+    faces next to them). The outside keeps its rounds. None when that cannot be made."""
     rounds = []
     for f in solid.Solids[0].Faces:
         if any(_same(f, r) for r in removed):
@@ -333,9 +333,9 @@ def _sharp_hollow(solid, removed, t):
 
 
 def too_thick(solid, removed, t):
-    ""
-
-
+    """features-479: SolidWorks refuses a Shell whose walls are at least as thick as the radius of a round face
+    that stays (Shell1: the thickness is more than the face's radius of curvature). FreeCAD's offsets fail there
+    and the face-by-face way below then works for minutes with FreeCAD frozen: refuse at once instead."""
     try:
         for f in solid.Faces:
             if any(_same(f, r) for r in removed):
@@ -370,8 +370,8 @@ def hollow(solid, removed, t, outward=False):
 
 
 def multi_shell(solid, removed, d1, multi, outward=False):
-    ""
-
+    """solid hollowed with removed faces open, walls d1 thick, (face, t) walls t thick
+    (outward: the walls grow outside the solid, which stays hollow inside, as SolidWorks' Shell outward)."""
     import Part
     thick = [t for f, t in multi]
     if min([d1] + thick) <= 0:
@@ -422,7 +422,7 @@ class MultiShellFeature:
             obj.addProperty("App::PropertyLength", "Value", "Shell", "Wall thickness")
             obj.Value = 1.0
         if "Reversed" not in props:
-
+            # FreeCAD's Thickness: Reversed = the walls go inward (SolidWorks' Shell outward off)
             obj.addProperty("App::PropertyBool", "Reversed", "Shell", "Walls go inward")
             obj.Reversed = True
         if "MultiFaces" not in props:
@@ -527,7 +527,7 @@ def new(body, name="Shell"):
     label = None
     try:
         from . import naming
-
+        # Shell1, as SolidWorks names it; counted before the object exists (its own FreeCAD
         # label "Shell001" read as Shell1 and made it Shell2)
         label = naming.next_label(body.Document, "Shell")
     except Exception as _fw_err:

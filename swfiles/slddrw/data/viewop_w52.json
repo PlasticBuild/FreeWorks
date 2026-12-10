@@ -1,0 +1,1786 @@
+{
+"kind": "?",
+"part_title": "RtPlate",
+"ref": 37,
+"source": "W52-break-vertical-front.SLDDRW",
+"Definition": {
+"blocks": [
+{
+"name": "s0",
+"where": [
+"next_feature_id",
+[
+"moHeader_c",
+-1,
+0,
+0,
+1
+]
+],
+"block": "0a8001000c800000000000009dea126bfffeff07430072006500610074006500640027000000fffeff0750006c0061006e006500310030000a8001000c800000000000009dea126bfffeff07430072006500610074006500640028000000fffeff0853006b006500740063006800310030000a8001000c800000000000009dea126bfffeff07430072006500610074006500640029000000fffeff0750006c0061006e006500310031000a8001000c800000000000009dea126bfffeff0743007200650061007400650064002a000000fffeff0853006b006500740063006800310031000a8001000c800000000000009dea126bfffeff0743007200650061007400650064002b000000fffeff0750006c0061006e006500310032000a8001000c800000000000009dea126bfffeff0743007200650061007400650064002c000000fffeff0853006b006500740063006800310032000a8001000c800000000000009dea126bfffeff0743007200650061007400650064002d000000fffeff0750006c0061006e006500310033000a8001000c800000000000009dea126bfffeff0743007200650061007400650064002e000000fffeff0853006b00650074006300680031003300",
+"sites": [
+[
+0,
+"class:moLogs_c"
+],
+[
+4,
+"class:moStamp_c"
+],
+[
+56,
+"class:moLogs_c"
+],
+[
+60,
+"class:moStamp_c"
+],
+[
+114,
+"class:moLogs_c"
+],
+[
+118,
+"class:moStamp_c"
+],
+[
+170,
+"class:moLogs_c"
+],
+[
+174,
+"class:moStamp_c"
+],
+[
+228,
+"class:moLogs_c"
+],
+[
+232,
+"class:moStamp_c"
+],
+[
+284,
+"class:moLogs_c"
+],
+[
+288,
+"class:moStamp_c"
+],
+[
+342,
+"class:moLogs_c"
+],
+[
+346,
+"class:moStamp_c"
+],
+[
+398,
+"class:moLogs_c"
+],
+[
+402,
+"class:moStamp_c"
+]
+],
+"ids": [
+[
+34,
+2
+],
+[
+90,
+3
+],
+[
+148,
+4
+],
+[
+204,
+5
+],
+[
+262,
+6
+],
+[
+318,
+7
+],
+[
+376,
+8
+],
+[
+432,
+9
+]
+],
+"strings": []
+},
+{
+"name": "s1",
+"where": [
+"view_features_end",
+[
+"moAbsoluteView",
+0,
+0,
+0,
+1
+]
+],
+"block": "00006980fffeff0b42007200650061006b0020004c0069006e006500310000000000000000402500000000000000fffeff00000000000000000000000000000000000000000065000000000000000000000000000000006842000000000000000000005ae31e000000fffeff0000ffff000003ffffffffffffffff000080bf000000000000000000000000000005000000000000000000ffffffff0c84dd01b97d82c102009c57050001000000000000000001003f7c865d0172d7bf3f7c865d0172d73fe010aad4ec8196bf00000000000000000000000000000000e010aad4ec81963f0000000000000000000000000000000001e010aad4ec8196bfb81e85eb51b89e3f0000000000000000e010aad4ec8196bfb81e85eb51b89ebf0000000000000000e010aad4ec81963fb81e85eb51b89e3f0000000000000000e010aad4ec81963fb81e85eb51b89ebf000000000000000000000000ffff00000000000001000000010000000000000001000000040000000300000002000000000000000000f03f00000000000000000000000065000000000000000068420000000000006842000000000000000000005ae31e000000fffeff0000ffff000003ffffffffffffffff000080bf0000000000000000000000",
+"sites": [
+[
+0,
+"class:moBreakLine_c"
+],
+[
+2,
+"class:moNodeName_c"
+]
+],
+"ids": [
+[
+28,
+12
+],
+[
+38,
+0
+],
+[
+88,
+29
+],
+[
+227,
+26
+],
+[
+260,
+26
+],
+[
+308,
+26
+],
+[
+388,
+26
+],
+[
+411,
+29
+],
+[
+419,
+29
+]
+],
+"strings": []
+},
+{
+"name": "s2",
+"where": [
+"after",
+[
+"suObArray",
+3,
+0,
+0,
+1
+]
+],
+"block": "de8001000000000000000400000000030000000000007dc39425ad49b2547dc39425ad49b2540000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a00000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a0700000000000000000000006842000000000000fffeff077200740070006c0061007400650013000000de8001000000000000000400000000030000000000007dc39425ad49b2547dc39425ad49b2540000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a01000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a0700000000000000000000006842000000000000fffeff077200740070006c0061007400650014000000de8001000000000000000400000000030000000000007dc39425ad49b2547dc39425ad49b2540000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a02000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a0700000000000000000000006842000000000000fffeff077200740070006c0061007400650015000000de8001000000000000000400000000030000000000007dc39425ad49b2547dc39425ad49b2540000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a03000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a0700000000000000000000006842000000000000fffeff077200740070006c0061007400650016000000de8001000000000000000400000000030000000000007dc39425ad49b2547dc39425ad49b2540000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a06000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a09000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a0400000000000000000000006842000000000000fffeff077200740070006c0061007400650017000000de8001000000000000000400000000030000000000007dc39425ad49b2547dc39425ad49b2540000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a04000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a08000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a0600000000000000000000006842000000000000fffeff077200740070006c0061007400650019000000de8001000000000000000400000000030000000000007dc39425ad49b2547dc39425ad49b2540000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a08000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a09000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a0400000000000000000000006842000000000000fffeff077200740070006c006100740065001e000000de8001000000000000000400000000030000000000007dc39425ad49b2547dc39425ad49b2540000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a09000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a07000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a08000000e0800000e2806080630064000200001062ef6afffeff00fffeff00fffeff000008000000000000000000000000fffffffffffeff07440065006600610075006c007400000000000000000000000000000000001a0000001162ef6a060000000000000000000000684200000000000000000000000001000000000000000000",
+"sites": [
+[
+0,
+"class:moEdgeRef_c"
+],
+[
+40,
+"class:moSimpleSurfIdRep_c"
+],
+[
+44,
+"class:moFR_c"
+],
+[
+46,
+"class:moExtObject_c"
+],
+[
+48,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+50,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+135,
+"class:moSimpleSurfIdRep_c"
+],
+[
+139,
+"class:moFR_c"
+],
+[
+141,
+"class:moExtObject_c"
+],
+[
+143,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+145,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+230,
+"class:moSimpleSurfIdRep_c"
+],
+[
+234,
+"class:moFR_c"
+],
+[
+236,
+"class:moExtObject_c"
+],
+[
+238,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+240,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+325,
+"class:moSimpleSurfIdRep_c"
+],
+[
+329,
+"class:moFR_c"
+],
+[
+331,
+"class:moExtObject_c"
+],
+[
+333,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+335,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+458,
+"class:moEdgeRef_c"
+],
+[
+498,
+"class:moSimpleSurfIdRep_c"
+],
+[
+502,
+"class:moFR_c"
+],
+[
+504,
+"class:moExtObject_c"
+],
+[
+506,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+508,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+593,
+"class:moSimpleSurfIdRep_c"
+],
+[
+597,
+"class:moFR_c"
+],
+[
+599,
+"class:moExtObject_c"
+],
+[
+601,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+603,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+688,
+"class:moSimpleSurfIdRep_c"
+],
+[
+692,
+"class:moFR_c"
+],
+[
+694,
+"class:moExtObject_c"
+],
+[
+696,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+698,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+783,
+"class:moSimpleSurfIdRep_c"
+],
+[
+787,
+"class:moFR_c"
+],
+[
+789,
+"class:moExtObject_c"
+],
+[
+791,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+793,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+916,
+"class:moEdgeRef_c"
+],
+[
+956,
+"class:moSimpleSurfIdRep_c"
+],
+[
+960,
+"class:moFR_c"
+],
+[
+962,
+"class:moExtObject_c"
+],
+[
+964,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+966,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+1051,
+"class:moSimpleSurfIdRep_c"
+],
+[
+1055,
+"class:moFR_c"
+],
+[
+1057,
+"class:moExtObject_c"
+],
+[
+1059,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+1061,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+1146,
+"class:moSimpleSurfIdRep_c"
+],
+[
+1150,
+"class:moFR_c"
+],
+[
+1152,
+"class:moExtObject_c"
+],
+[
+1154,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+1156,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+1241,
+"class:moSimpleSurfIdRep_c"
+],
+[
+1245,
+"class:moFR_c"
+],
+[
+1247,
+"class:moExtObject_c"
+],
+[
+1249,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+1251,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+1374,
+"class:moEdgeRef_c"
+],
+[
+1414,
+"class:moSimpleSurfIdRep_c"
+],
+[
+1418,
+"class:moFR_c"
+],
+[
+1420,
+"class:moExtObject_c"
+],
+[
+1422,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+1424,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+1509,
+"class:moSimpleSurfIdRep_c"
+],
+[
+1513,
+"class:moFR_c"
+],
+[
+1515,
+"class:moExtObject_c"
+],
+[
+1517,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+1519,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+1604,
+"class:moSimpleSurfIdRep_c"
+],
+[
+1608,
+"class:moFR_c"
+],
+[
+1610,
+"class:moExtObject_c"
+],
+[
+1612,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+1614,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+1699,
+"class:moSimpleSurfIdRep_c"
+],
+[
+1703,
+"class:moFR_c"
+],
+[
+1705,
+"class:moExtObject_c"
+],
+[
+1707,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+1709,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+1832,
+"class:moEdgeRef_c"
+],
+[
+1872,
+"class:moSimpleSurfIdRep_c"
+],
+[
+1876,
+"class:moFR_c"
+],
+[
+1878,
+"class:moExtObject_c"
+],
+[
+1880,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+1882,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+1967,
+"class:moSimpleSurfIdRep_c"
+],
+[
+1971,
+"class:moFR_c"
+],
+[
+1973,
+"class:moExtObject_c"
+],
+[
+1975,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+1977,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+2062,
+"class:moSimpleSurfIdRep_c"
+],
+[
+2066,
+"class:moFR_c"
+],
+[
+2068,
+"class:moExtObject_c"
+],
+[
+2070,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+2072,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+2157,
+"class:moSimpleSurfIdRep_c"
+],
+[
+2161,
+"class:moFR_c"
+],
+[
+2163,
+"class:moExtObject_c"
+],
+[
+2165,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+2167,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+2290,
+"class:moEdgeRef_c"
+],
+[
+2330,
+"class:moSimpleSurfIdRep_c"
+],
+[
+2334,
+"class:moFR_c"
+],
+[
+2336,
+"class:moExtObject_c"
+],
+[
+2338,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+2340,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+2425,
+"class:moSimpleSurfIdRep_c"
+],
+[
+2429,
+"class:moFR_c"
+],
+[
+2431,
+"class:moExtObject_c"
+],
+[
+2433,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+2435,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+2520,
+"class:moSimpleSurfIdRep_c"
+],
+[
+2524,
+"class:moFR_c"
+],
+[
+2526,
+"class:moExtObject_c"
+],
+[
+2528,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+2530,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+2615,
+"class:moSimpleSurfIdRep_c"
+],
+[
+2619,
+"class:moFR_c"
+],
+[
+2621,
+"class:moExtObject_c"
+],
+[
+2623,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+2625,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+2748,
+"class:moEdgeRef_c"
+],
+[
+2788,
+"class:moSimpleSurfIdRep_c"
+],
+[
+2792,
+"class:moFR_c"
+],
+[
+2794,
+"class:moExtObject_c"
+],
+[
+2796,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+2798,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+2883,
+"class:moSimpleSurfIdRep_c"
+],
+[
+2887,
+"class:moFR_c"
+],
+[
+2889,
+"class:moExtObject_c"
+],
+[
+2891,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+2893,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+2978,
+"class:moSimpleSurfIdRep_c"
+],
+[
+2982,
+"class:moFR_c"
+],
+[
+2984,
+"class:moExtObject_c"
+],
+[
+2986,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+2988,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+3073,
+"class:moSimpleSurfIdRep_c"
+],
+[
+3077,
+"class:moFR_c"
+],
+[
+3079,
+"class:moExtObject_c"
+],
+[
+3081,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+3083,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+3206,
+"class:moEdgeRef_c"
+],
+[
+3246,
+"class:moSimpleSurfIdRep_c"
+],
+[
+3250,
+"class:moFR_c"
+],
+[
+3252,
+"class:moExtObject_c"
+],
+[
+3254,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+3256,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+3341,
+"class:moSimpleSurfIdRep_c"
+],
+[
+3345,
+"class:moFR_c"
+],
+[
+3347,
+"class:moExtObject_c"
+],
+[
+3349,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+3351,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+3436,
+"class:moSimpleSurfIdRep_c"
+],
+[
+3440,
+"class:moFR_c"
+],
+[
+3442,
+"class:moExtObject_c"
+],
+[
+3444,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+3446,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+],
+[
+3531,
+"class:moSimpleSurfIdRep_c"
+],
+[
+3535,
+"class:moFR_c"
+],
+[
+3537,
+"class:moExtObject_c"
+],
+[
+3539,
+"obj:loc:[\"moCStringHandle_c\",-1,0,3,4]"
+],
+[
+3541,
+"obj:loc:[\"moCStringHandle_c\",-1,1,2,4]"
+]
+],
+"ids": [
+[
+429,
+29
+],
+[
+887,
+29
+],
+[
+1345,
+29
+],
+[
+1803,
+29
+],
+[
+2261,
+29
+],
+[
+2719,
+29
+],
+[
+3177,
+29
+],
+[
+3635,
+29
+]
+],
+"strings": [
+[
+436,
+"pl:{p}"
+],
+[
+894,
+"pl:{p}"
+],
+[
+1352,
+"pl:{p}"
+],
+[
+1810,
+"pl:{p}"
+],
+[
+2268,
+"pl:{p}"
+],
+[
+2726,
+"pl:{p}"
+],
+[
+3184,
+"pl:{p}"
+]
+]
+}
+],
+"edits": [
+{
+"obj": [
+"suObList",
+-1,
+0,
+3,
+4
+],
+"op": "set",
+"rel": 0,
+"value": "29"
+},
+{
+"obj": [
+"moStamp_c",
+-1,
+32,
+0,
+33
+],
+"op": "add",
+"rel_end": 4,
+"delta": 10
+},
+{
+"obj": [
+"moCStringHandle_c",
+-1,
+3,
+0,
+4
+],
+"op": "add",
+"rel": 83,
+"delta": 18,
+"vary": [
+18,
+null,
+null,
+3
+]
+},
+{
+"obj": [
+"suObList",
+-1,
+1,
+2,
+4
+],
+"op": "add",
+"rel": 94,
+"delta": -4,
+"vary": [
+-4,
+null,
+null,
+null
+]
+},
+{
+"obj": [
+"moUnitComponent_c",
+-1,
+1,
+0,
+2
+],
+"op": "add",
+"rel": 145,
+"delta": 2
+},
+{
+"obj": [
+"moNodeName_c",
+0,
+0,
+10,
+11
+],
+"op": "set",
+"rel": 56,
+"value": "06"
+},
+{
+"obj": [
+"moNodeName_c",
+0,
+2,
+8,
+11
+],
+"op": "add",
+"rel": 435,
+"delta": 39,
+"vary": [
+39,
+null,
+null,
+39
+]
+},
+{
+"obj": [
+"moParametricPoint_c",
+0,
+0,
+3,
+4
+],
+"op": "set",
+"rel": 24,
+"value": "660c3d18a522c13f",
+"double": true,
+"was": 0.15084977847594322,
+"now": 0.13386977847594322,
+"vary": [
+"660c3d18a522c13f",
+"225364a2332dbb3f",
+"1873103aba1dbb3f",
+"b7aa23110508bd3f"
+]
+},
+{
+"obj": [
+"moEdgeRef_c",
+0,
+0,
+3,
+4
+],
+"op": "add",
+"rel": 16,
+"delta": 908,
+"vary": [
+908,
+366,
+360,
+722
+]
+},
+{
+"obj": [
+"moFR_c",
+0,
+3,
+12,
+16
+],
+"op": "set",
+"rel": 394,
+"value": "660c3d18a522c13f",
+"double": true,
+"was": 0.15084977847594322,
+"now": 0.13386977847594322,
+"vary": [
+"660c3d18a522c13f",
+"225364a2332dbb3f",
+"1873103aba1dbb3f",
+"b7aa23110508bd3f"
+]
+},
+{
+"obj": [
+"moAttachPointData_c",
+0,
+0,
+3,
+4
+],
+"op": "set",
+"rel": 0,
+"value": "660c3d18a522c13f",
+"double": true,
+"was": 0.15084977847594322,
+"now": 0.13386977847594322,
+"vary": [
+"660c3d18a522c13f",
+"225364a2332dbb3f",
+"1873103aba1dbb3f",
+"b7aa23110508bd3f"
+]
+},
+{
+"obj": [
+"moEdgeRef_c",
+0,
+1,
+2,
+4
+],
+"op": "add",
+"rel": 16,
+"delta": 908,
+"vary": [
+908,
+null,
+null,
+null
+]
+},
+{
+"obj": [
+"moFR_c",
+0,
+7,
+8,
+16
+],
+"op": "add",
+"rel": 391,
+"delta": 2,
+"vary": [
+2,
+null,
+null,
+null
+]
+},
+{
+"obj": [
+"moEdgeRef_c",
+0,
+2,
+1,
+4
+],
+"op": "add",
+"rel": 16,
+"delta": 908,
+"vary": [
+908,
+null,
+null,
+null
+]
+},
+{
+"obj": [
+"moFR_c",
+0,
+11,
+4,
+16
+],
+"op": "add",
+"rel": 391,
+"delta": 2,
+"vary": [
+2,
+null,
+null,
+null
+]
+},
+{
+"obj": [
+"moParametricPoint_c",
+0,
+3,
+0,
+4
+],
+"op": "set",
+"rel": 24,
+"value": "782ba63eb1c3b73f",
+"double": true,
+"was": 0.07584977847594321,
+"now": 0.0928297784759432,
+"vary": [
+"782ba63eb1c3b73f",
+"225364a2332dbb3f",
+"1873103aba1dbb3f",
+"b7aa23110508bd3f"
+]
+},
+{
+"obj": [
+"moEdgeRef_c",
+0,
+3,
+0,
+4
+],
+"op": "add",
+"rel": 16,
+"delta": 908,
+"vary": [
+908,
+366,
+360,
+722
+]
+},
+{
+"obj": [
+"moFR_c",
+0,
+15,
+0,
+16
+],
+"op": "set",
+"rel": 394,
+"value": "782ba63eb1c3b73f",
+"double": true,
+"was": 0.07584977847594321,
+"now": 0.0928297784759432,
+"vary": [
+"782ba63eb1c3b73f",
+"225364a2332dbb3f",
+"1873103aba1dbb3f",
+"b7aa23110508bd3f"
+]
+},
+{
+"obj": [
+"moAttachPointData_c",
+0,
+3,
+0,
+4
+],
+"op": "set",
+"rel": 0,
+"value": "782ba63eb1c3b73f",
+"double": true,
+"was": 0.07584977847594321,
+"now": 0.0928297784759432,
+"vary": [
+"782ba63eb1c3b73f",
+"225364a2332dbb3f",
+"1873103aba1dbb3f",
+"b7aa23110508bd3f"
+]
+},
+{
+"obj": [
+"moUnitComponent_c",
+0,
+0,
+1,
+2
+],
+"op": "add",
+"rel": 145,
+"delta": 4
+},
+{
+"obj": [
+"moUnitComponent_c",
+0,
+1,
+0,
+2
+],
+"op": "set",
+"rel_end": 902,
+"len": 80,
+"value": "",
+"note": "tail"
+},
+{
+"obj": [
+"moUnitComponent_c",
+0,
+1,
+0,
+2
+],
+"op": "set",
+"rel_end": 681,
+"len": 7,
+"value": "6e8b321b6492b1",
+"note": "tail",
+"vary": [
+"6e8b321b6492b1",
+"dbd12509af4a",
+"cf52",
+"b8af03"
+]
+},
+{
+"obj": [
+"moUnitComponent_c",
+0,
+1,
+0,
+2
+],
+"op": "set",
+"rel_end": 665,
+"len": 7,
+"value": "6f2f698cd651c5",
+"note": "tail",
+"vary": [
+"6f2f698cd651c5",
+"398c6f15b175",
+"be4ba94bc631c2",
+"4a9d8026c286"
+]
+},
+{
+"obj": [
+"moUnitComponent_c",
+0,
+1,
+0,
+2
+],
+"op": "set",
+"rel_end": 649,
+"len": 7,
+"value": "ba88efc4ac17b3",
+"note": "tail",
+"vary": [
+"ba88efc4ac17b3",
+"27cfe2b2f7cf",
+"1b506f46cd57b9",
+"04adc090d5ad"
+]
+},
+{
+"obj": [
+"moUnitComponent_c",
+0,
+1,
+0,
+2
+],
+"op": "set",
+"rel_end": 633,
+"len": 7,
+"value": "c9b08a37328fc4",
+"note": "tail",
+"vary": [
+"c9b08a37328fc4",
+"930d91c00cb3",
+"18cdcaf6216fc1",
+"a41ea2d11dc4"
+]
+},
+{
+"obj": [
+"moUnitComponent_c",
+0,
+1,
+0,
+2
+],
+"op": "set",
+"rel_end": 445,
+"len": 1,
+"value": "91",
+"note": "tail"
+},
+{
+"obj": [
+"moUnitComponent_c",
+0,
+1,
+0,
+2
+],
+"op": "set",
+"rel_end": 350,
+"len": 0,
+"value": "02000000be8bbe823463913f00000000000000000000000000000000c48bbe82346391bf000000000000000000000000",
+"note": "tail",
+"vary": [
+"02000000be8bbe823463913f00000000000000000000000000000000c48bbe82346391bf000000000000000000000000",
+"020000005870109a4a2c46bf000000000000000000000000000000005870109a4a2c463f000000000000000000000000",
+"020000008c2650c422866dbf00000000000000000000000000000000842650c422866d3f000000000000000000000000",
+"0200000024e3df675c38503f0000000000000000000000000000000034e3df675c3850bf000000000000000000000000"
+]
+},
+{
+"obj": [
+"moUnitComponent_c",
+0,
+1,
+0,
+2
+],
+"op": "set",
+"rel_end": 290,
+"len": 0,
+"value": "94cb7f48bf7dad3f42b28009dcbac33f4182e2c798bbc63ff0f96184f068cb3f",
+"note": "tail",
+"vary": [
+"94cb7f48bf7dad3f42b28009dcbac33f4182e2c798bbc63ff0f96184f068cb3f",
+"07f0164850fcb83f8a93fb1d8a02c53f22fdf675e09cc13fa818e76f4221ca3f",
+"4fd1915cfe43ba3f2e04392861a6c53f7e8cb96b09f9c03f04a8a9656b7dc93f",
+"782d211ff46cb63f42b28009dcbac33f6ade718a8ee4c23ff0f96184f068cb3f"
+]
+},
+{
+"obj": [
+"moUnitComponent_c",
+0,
+1,
+0,
+2
+],
+"op": "set",
+"rel_end": 201,
+"len": 1,
+"value": "10",
+"note": "tail"
+},
+{
+"obj": [
+"moNodeName_c",
+1,
+2,
+4,
+7
+],
+"op": "add",
+"rel": 435,
+"delta": 20,
+"vary": [
+20,
+null,
+null,
+20
+]
+},
+{
+"obj": [
+"moUnitComponent_c",
+1,
+0,
+1,
+2
+],
+"op": "add",
+"rel": 145,
+"delta": 2
+},
+{
+"obj": [
+"moNodeName_c",
+2,
+2,
+4,
+7
+],
+"op": "add",
+"rel": 435,
+"delta": 20,
+"vary": [
+20,
+null,
+null,
+20
+]
+},
+{
+"obj": [
+"moUnitComponent_c",
+2,
+0,
+1,
+2
+],
+"op": "add",
+"rel": 145,
+"delta": 2
+},
+{
+"obj": [
+"moNodeName_c",
+3,
+2,
+4,
+7
+],
+"op": "add",
+"rel": 435,
+"delta": 20,
+"vary": [
+20,
+null,
+null,
+20
+]
+},
+{
+"obj": [
+"moSketchBlockMgr_c",
+3,
+0,
+0,
+1
+],
+"op": "add",
+"rel": 165,
+"delta": 19
+},
+{
+"obj": [
+"suObArray",
+3,
+0,
+0,
+1
+],
+"op": "body",
+"value": "00000000000001000000fffeff0a5200740050006c0061007400650024002400300008000000fffeff077200740070006c0061007400650012000000",
+"note": "length 54 -> 60",
+"vary": [
+"00000000000001000000fffeff0a5200740050006c0061007400650024002400300008000000fffeff077200740070006c0061007400650012000000",
+"00000000000001000000fffeff21460072006500650057006f0072006b0073002d00440072006100770069006e0067002d00430079006c0069006e006400650072002d0052003100300024002400300001000000fffeff1e660072006500650077006f0072006b0073002d00640072006100770069006e0067002d00630079006c0069006e006400650072002d0072003100300004000000",
+"00000000000001000000fffeff084d006b00500069006e0024002400300001000000fffeff056d006b00700069006e0005000000",
+"00000000000001000000fffeff0a5200740042006c006f0063006b0024002400300005000000fffeff077200740062006c006f0063006b000c000000"
+]
+},
+{
+"obj": [
+"uoSketch",
+3,
+0,
+0,
+1
+],
+"op": "add",
+"rel": 0,
+"delta": 7
+},
+{
+"obj": [
+"uoSketch",
+3,
+0,
+0,
+1
+],
+"op": "set",
+"rel": 5,
+"value": "2675029a081bbe3f1956f146e691c73f"
+}
+],
+"schemas": {
+"moBreakLine_c": 1,
+"moEdgeRef_c": 1,
+"moExtObject_c": 1,
+"moFR_c": 1,
+"moLogs_c": 1,
+"moNodeName_c": 1,
+"moSimpleSurfIdRep_c": 1,
+"moStamp_c": 1
+},
+"value_rules": {}
+},
+"Header2": {
+"blocks": [
+{
+"name": "s0",
+"where": [
+"next_feature_id",
+[
+"moHeader_c",
+-1,
+0,
+0,
+1
+]
+],
+"block": "088001000a800000000000009dea126bfffeff07430072006500610074006500640027000000fffeff0750006c0061006e00650031003000088001000a800000000000009dea126bfffeff07430072006500610074006500640028000000fffeff0853006b00650074006300680031003000088001000a800000000000009dea126bfffeff07430072006500610074006500640029000000fffeff0750006c0061006e00650031003100088001000a800000000000009dea126bfffeff0743007200650061007400650064002a000000fffeff0853006b00650074006300680031003100088001000a800000000000009dea126bfffeff0743007200650061007400650064002b000000fffeff0750006c0061006e00650031003200088001000a800000000000009dea126bfffeff0743007200650061007400650064002c000000fffeff0853006b00650074006300680031003200088001000a800000000000009dea126bfffeff0743007200650061007400650064002d000000fffeff0750006c0061006e00650031003300088001000a800000000000009dea126bfffeff0743007200650061007400650064002e000000fffeff0853006b00650074006300680031003300",
+"sites": [
+[
+0,
+"class:moLogs_c"
+],
+[
+4,
+"class:moStamp_c"
+],
+[
+56,
+"class:moLogs_c"
+],
+[
+60,
+"class:moStamp_c"
+],
+[
+114,
+"class:moLogs_c"
+],
+[
+118,
+"class:moStamp_c"
+],
+[
+170,
+"class:moLogs_c"
+],
+[
+174,
+"class:moStamp_c"
+],
+[
+228,
+"class:moLogs_c"
+],
+[
+232,
+"class:moStamp_c"
+],
+[
+284,
+"class:moLogs_c"
+],
+[
+288,
+"class:moStamp_c"
+],
+[
+342,
+"class:moLogs_c"
+],
+[
+346,
+"class:moStamp_c"
+],
+[
+398,
+"class:moLogs_c"
+],
+[
+402,
+"class:moStamp_c"
+]
+],
+"ids": [
+[
+34,
+2
+],
+[
+90,
+3
+],
+[
+148,
+4
+],
+[
+204,
+5
+],
+[
+262,
+6
+],
+[
+318,
+7
+],
+[
+376,
+8
+],
+[
+432,
+9
+]
+],
+"strings": []
+}
+],
+"edits": [
+{
+"obj": [
+"suObList",
+-1,
+0,
+1,
+2
+],
+"op": "set",
+"rel": 0,
+"value": "29"
+},
+{
+"obj": [
+"moStamp_c",
+-1,
+32,
+0,
+33
+],
+"op": "add",
+"rel_end": 4,
+"delta": 10
+},
+{
+"obj": [
+"moCStringHandle_c",
+-1,
+3,
+0,
+4
+],
+"op": "add",
+"rel": 83,
+"delta": 18,
+"vary": [
+18,
+null,
+null,
+3
+]
+},
+{
+"obj": [
+"suObList",
+-1,
+1,
+0,
+2
+],
+"op": "add",
+"rel": 94,
+"delta": -4,
+"vary": [
+-4,
+null,
+null,
+-1
+]
+}
+],
+"schemas": {
+"moLogs_c": 1,
+"moStamp_c": 1
+}
+},
+"view_streams": [],
+"new_views": [],
+"template_names": {
+"author": "?"
+},
+"learned_from": 4
+}

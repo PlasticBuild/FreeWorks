@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Large Design Review from saved graphics, as SolidWorks opens an assembly in that mode.
 
+SolidWorks' Large Design Review does not load the component models: it shows the graphics saved in
+their files. FreeWorks does the same when every part the assembly uses was saved with Document
+Properties > Image Quality > Save tessellation with part document (tessave.py): the assembly file and
+the subassembly files it uses are read as text (their Document.xml), no part document is opened, and a
+review window shows each component's saved mesh at its place, under the component's name, subassemblies
+as folders. Rotate, zoom, measure, section, hide/show and snapshots work on it as in review.
 
+Edit Assembly and Selective Open load the real assembly then (FreeCAD needs the parts loaded to mate or
+move them): Edit Assembly opens it resolved with Edit Assembly on; Selective Open opens it and keeps only
+the chosen components resolved, as asmldr.selective_open does.
 
-
-
-
-
-
-
-
-
-
-
-
+An assembly that uses a part without saved tessellation, a part linked from inside the assembly file, or
+a link array opens the old way (the whole assembly loaded, then review)."""
 
 _FW_SEEN = set()
 
@@ -214,7 +214,7 @@ def open_review(path, items=None):
         return None
     from . import asmldr
     base = os.path.splitext(os.path.basename(path))[0]
-
+    # a document of its own, listed in the FeatureManager tree as SolidWorks lists the components in
     # Large Design Review (FreeCAD leaves a temporary document out of the tree); never asks to be saved
     try:
         doc = App.newDocument(base, base, False, False)

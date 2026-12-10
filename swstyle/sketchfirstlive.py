@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
+"""Sketch tab tools live with no sketch open, SolidWorks' way (features thread's CommandManager
+audit: Text, Convert, Offset, the 3 point rectangles, ellipses, point... were grey). Each is wrapped
+in a FreeWorks command SWStyle_SF_<native>: inside a sketch it runs the native command; with no
+sketch it asks for a plane or flat face (fwsketch.sketchfirst), opens a sketch there and starts the
+tool. catalog.SKETCH_FIRST lists them and puts the wrapper first for those buttons."""
 
 _FW_SEEN = set()
 

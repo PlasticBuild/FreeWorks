@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' "exit sketch without saving": the red X under Exit Sketch in the confirmation corner.
 
-
-
-
-
-
-
+When a sketch opens for editing, Watcher saves its content: geometry, relations and external
+references, exactly as FreeCAD stores them. discard() closes the sketch and puts that content
+back in one step that Undo can take back, so the changes are never lost by accident. A sketch
+that was empty when it opened (a new sketch) is deleted instead, as SolidWorks drops it.
+FreeCAD has no such command: its sketch only closes keeping every change.
+"""
 
 _FW_SEEN = set()
 
@@ -86,9 +86,9 @@ REBUILD = "Sketch recompute"
 
 
 def _drop_idle_rebuild(snap, count):
-    ""
-
-
+    """fix296: FreeCAD records the part's rebuild as an undo step ("Sketch recompute") whenever a sketch
+    closes, also when nothing in it changed. SolidWorks adds nothing to undo then: that step is undone
+    at once (it changed nothing). Only when it is the one step added since the sketch opened."""
     doc = snap.doc
     try:
         obj = snap.sketch()
@@ -154,7 +154,7 @@ class Watcher:
 
 
 def ask(parent, label):
-    ""
+    """SolidWorks asks before it throws sketch changes away."""
     box = QtWidgets.QMessageBox(parent)
     box.setObjectName("SWDiscardSketch")
     box.setIcon(QtWidgets.QMessageBox.Warning)
@@ -177,7 +177,7 @@ def _delete(doc, name):
     if obj is None:
         return
     # fix292: an empty sketch whose own creation is the last undo step goes by undoing that step, so
-
+    # nothing is left to undo (SolidWorks: Esc out of a new sketch; Ctrl+Z brought the empty sketch back)
     try:
         names = list(doc.UndoNames)
     except Exception:
@@ -205,6 +205,19 @@ def _delete(doc, name):
         App.Console.PrintWarning("FreeCAD: could not delete sketch %s: %s\n" % (name, error))
 
 
+NATIVE_CANCEL = "NativeSketchCancel"       # Mod/FreeWorks: off until checked on 26.3
+
+
+def native_cancel_on():
+    """The red X uses FreeCAD's own Cancel Editing (26.3+, switch on)."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(NATIVE_CANCEL, False):
+            return False
+        return "Sketcher_CancelSketch" in Gui.listCommands()
+    except Exception:
+        return False
+
+
 def discard(watcher, parent=None, confirm=True):
     """Exits the sketch being edited without keeping its changes. Returns True when it closed."""
     snap = watcher.ready() if watcher is not None else None
@@ -220,6 +233,15 @@ def discard(watcher, parent=None, confirm=True):
         holewizard.forget(name)
     except Exception as _fw_err:
         _fw_log("sketchexit.py:156", _fw_err)
+    if native_cancel_on():
+        # FreeCAD 26.3: Cancel Editing puts the whole sketch back as it was at Edit (attachment, placement and
+        # relation equations too, not only the entities and relations) in one undo step
+        Gui.runCommand("Sketcher_CancelSketch", 0)
+        if sketch_in_edit() is not None:
+            return False
+        if snap.empty:
+            _delete(doc, name)
+        return True
     Gui.runCommand("Sketcher_LeaveSketch", 0)
     if sketch_in_edit() is not None:
         return False                 # the sketch refused to close: leave everything as it is

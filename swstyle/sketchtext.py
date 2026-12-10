@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks Sketch Text and Dissolve Sketch Text.
 
+Text (Sketch tab) puts the outlines of a text into the sketch being edited, so Extruded
+Boss/Cut uses them like any closed contour. As in SolidWorks the text stays one unit: its
+entities are held still (Block relations) and picking any of them and clicking Text again edits
+the text, font, height, spacing, angle and position. Dissolve Sketch Text turns a text into plain
+sketch entities: the unit is forgotten, the Block relations go, and the pieces of each letter are
+tied together with Coincident relations so a dragged letter stays closed.
 
-
-
-
-
-
-
-
-
-
-
+A text is recorded on the sketch (hidden SWTextBlocks property, one JSON entry per text) by the
+Tags of its geometry, which do not change when other geometry is added or deleted.
+FreeCAD 1.1 has no sketch text of its own (Sketcher_CreateText does not exist).
+"""
 
 _FW_SEEN = set()
 
@@ -189,8 +189,8 @@ def place_text(sketch, text, font, height, spacing=0.0, angle=0.0, x=0.0, y=0.0,
     if curves:
         sketch.addGeometry(curves, False)
     ids = list(range(first, first + len(curves)))
-
-
+    # held still as one unit, as SolidWorks text is; the Block glyphs go to the sketch's
+    # virtual space, as SolidWorks shows no relations on text
     if ids:
         first_con = len(sketch.Constraints)
         sketch.addConstraint([Sketcher.Constraint("Block", i) for i in ids])
@@ -303,8 +303,8 @@ def _picked_point(sketch):
 
 
 def _text_picks(sketch):
-    ""
-
+    """fix309: geometry indexes of the picked edges AND points: a text's glyphs are short segments, so a click
+    on the text mostly picks a point (Interface ed10); SolidWorks takes the whole text on any click on it."""
     out = list(picked_geo_ids(sketch))
     for sel in Gui.Selection.getSelectionEx():
         if sel.Object != sketch:
@@ -326,7 +326,7 @@ def sketch_text():
         return None
     picked = [block_of(sketch, i) for i in _text_picks(sketch) if i < len(sketch.Geometry)]
     block = next((b for b in picked if b is not None), None)
-
+    # SolidWorks' Sketch Text PropertyManager: curves, alignment, flips, width factor, live preview
     try:
         from . import sketchtextpm
         return sketchtextpm.open_page(sketch, block, None if block else _picked_point(sketch))
@@ -413,7 +413,7 @@ class _Cmd:
         return _in_sketch()
 
 
-
+# SolidWorks draws splines (font outlines included) without curvature combs, degree, weights,
 # knot numbers or control polygon until asked (Show Curvature Combs, picking the spline); FreeCAD
 # 1.1 shows them all. Set only where the user has not chosen.
 SPLINE_INFO = ("BSplineCombVisible", "BSplineDegreeVisible", "BSplinePoleWeightVisible",

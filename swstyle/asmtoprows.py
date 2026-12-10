@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
+"""asmtop-1127 (Menus): the top assembly row's Speedpak Options >, Unload Hidden Components and Edit Component
+References..., in SolidWorks 2024's places (read 11-19: ... Tree Display > | Speedpak Options > | Configuration
+Publisher... | Show Hierarchy Only | Set Resolved to Lightweight | Unload Hidden Components | Show Update Holders |
+Edit Component References... | Show with Dependents ...). asmmenu.top_items adds items(asm).
+Show Update Holders is left out: FreeCAD has no update holder to show (Assemblies, 11-27).
+Each row is left out when there is nothing for it to do (no dead rows)."""
 
 _FW_SEEN = set()
 

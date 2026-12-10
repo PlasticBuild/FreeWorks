@@ -115,6 +115,17 @@ def _base_shape(feat):
     return base.Shape if base is not None and hasattr(base, "Shape") else None
 
 
+def _rev_side(f):
+    # A Revolve / Groove's sides: FreeCAD 1.1 Type "TwoAngles" / Midplane, FreeCAD 26.3 SideType (26.3 moves the
+    # old ones over when a file opens). Same rule as swstyle/revside.py.
+    if str(getattr(f, "Type", "")).lstrip("?") == "TwoAngles":
+        return "Two sides"
+    st = str(getattr(f, "SideType", "") or "")
+    if st in ("Two sides", "Symmetric"):
+        return st
+    return "Symmetric" if getattr(f, "Midplane", False) else "One side"
+
+
 def feature_data(f):
     t = f.TypeId
     d = {"name": f.Label, "type": t.split("::")[-1]}
@@ -126,7 +137,7 @@ def feature_data(f):
     elif t in ("PartDesign::Revolution", "PartDesign::Groove"):
         axis = f.ReferenceAxis
         d.update(kind="revolve", cut=t.endswith("Groove"), profile=f.Profile[0].Label if f.Profile else None,
-                 angle=float(f.Angle), reversed=bool(f.Reversed), midplane=bool(f.Midplane),
+                 angle=float(f.Angle), reversed=bool(f.Reversed), midplane=_rev_side(f) == "Symmetric",
                  axis=[axis[0].Label, list(axis[1])] if axis else None,
                  axis_line=_axis_line(f))
     elif t in ("PartDesign::Fillet", "PartDesign::Chamfer"):
@@ -393,7 +404,7 @@ def _plane(f):
     return None
 
 
-def body_data(body):
+def body_data(body, *, stop_at_tip=True):
     feats, done = [], set()
     for obj in body.Group:
 
@@ -432,6 +443,6 @@ def body_data(body):
             except Exception:
                 pass
             feats.append(row)
-        if obj == body.Tip:
+        if stop_at_tip and obj == body.Tip:
             break
     return {"name": body.Label, "features": feats}

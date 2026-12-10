@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Freeshape menu, as rough matches on FreeCAD solids.
 
-
-
-
-
-
-
-
-
+SolidWorks' Freeshape models a smooth body from a coarse cage (subdivision surfaces). FreeCAD has no
+subdivision kernel, so each entry here is a body feature of the part (its own PropertyManager, tool
+first, live preview, Undo) that gives the closest solid: the cage shapes are made as solids, Smoothing
+rounds their edges as the subdivision levels would, Subdivide / Crease round or keep edges, Merge fuses
+bodies, Symmetry mirrors the body and joins the halves, Extrude Face pulls faces out, Fill Hole and
+Delete Loops / Faces take faces out and heal the body, Insert Loop splits faces with extra edge loops,
+Align moves the body onto a face.
+"""
 
 _FW_SEEN = set()
 
@@ -375,7 +375,7 @@ ORDER = ("Extrude", "Revolve", "Sweep", "Box", "QuadBall", "Cylinder", "Torus", 
 
 
 def menu():
-    ""
+    """Insert > Freeshape, in SolidWorks' order."""
     from .swmenus import C
     labels = {"Extrude": "Extrude...", "Revolve": "Revolve...", "Sweep": "Sweep...", "Box": "Box...",
               "QuadBall": "QuadBall...", "Cylinder": "Cylinder...", "Torus": "Torus...", "Rectangle": "Rectangle...",
@@ -419,7 +419,7 @@ class _EditMerge:
 
 if Gui is not None:
     class _Command(sf.Command):
-        ""
+        """A Freeshape cage needs no solid yet: a part with no body gets one, as SolidWorks starts one."""
 
         def IsActive(self):
             doc = App.ActiveDocument

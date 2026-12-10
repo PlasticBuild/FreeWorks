@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
-
-
-
-
-
-
+"""SolidWorks' SelectionManager (pkg102): while a Sweep, Loft or Boundary page waits for a profile,
+path or guide, right-click in the graphics area > SelectionManager puts a small bar at the top
+left of the graphics area: OK, Cancel, Clear All, Select Closed Loop, Select Open Loop, Select
+Group, Select Region, Standard Selection, Propagate. A click on a model edge then takes the whole
+loop (closed or open, following tangent edges while Propagate is in) or adds the edge to a group; a
+click on a face takes its region (the face's outer loop). OK hands the picks to the box that was
+waiting, as the box's own picks (FreeCAD's Sweep takes edges of one object as its path, a face or
+an edge loop as a profile; Loft takes a face or loop as a profile or section).
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -173,8 +173,8 @@ def loop_from(shape, index, propagate=True, closed=True):
 
 
 def _face_loops(shape, index):
-    ""
-
+    """The outer loops of the faces the edge index bounds, [(face index, [edge indexes])],
+    the larger face first (SolidWorks shows both and lets the user pick; a face click picks)."""
     edge = shape.Edges[index - 1]
     out = []
     for fi, face in enumerate(shape.Faces, 1):
@@ -213,7 +213,7 @@ def region_of(shape, face_index):
 
 # --------------------------------------------------------------------------- the bar
 class _Bar(QtWidgets.QFrame):
-    ""
+    """SolidWorks' SelectionManager bar at the top left of the graphics area."""
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -534,16 +534,26 @@ def _open_task_view():
     return None
 
 
+def _shown_page(view):
+    """taskpagesscope050: on FreeCAD 26.3 the task view is a stack of pages, one per document; search only
+    the page on show (propertymanager._scope, taskpages263050-r2). The view itself on 1.1.4, or before that lands."""
+    try:
+        from .propertymanager import _scope
+        return _scope(view)
+    except Exception:
+        return view
+
+
 def _page_widgets(cls, names):
-    ""
-
-
+    """pkg458-v3: FreeCAD's own controls of the open task page only, searched under the showing task view:
+    of each name the shown ones, else the single hidden one (FreeWorks' boxes hide FreeCAD's Loft
+    buttons), never one of several hidden ones."""
     view = _open_task_view()
     if view is None:
         return []
     out = []
     for name in names:
-        found = view.findChildren(cls, name)
+        found = _shown_page(view).findChildren(cls, name)
         shown = [w for w in found if w.isVisible()]
         out += shown or (found if len(found) == 1 else [])
     # loftcancel-1127: a PartDesign page whose feature Cancel already took out has no view provider left, and
@@ -573,7 +583,7 @@ def _suspend_native(bar):
     picks; Cancel presses them again."""
     try:
         for b in _page_widgets(QtWidgets.QAbstractButton, NATIVE_BUTTONS):
-
+            # pkg458-v3: FreeWorks' own boxes hide FreeCAD's buttons (Loft): a hidden pressed button of the
             # open task page still takes the click
             if b.isChecked():
                 b.setChecked(False)

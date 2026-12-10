@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The 3D sketch's PropertyManager pages, in the look of the sketch tools' pages (sketchtoolpm):
 
+- while a tool runs: Insert Line / Spline / Point / Smart Dimension with SolidWorks' Message
+  (what to click, the active sketch plane and that Tab changes it) and Options (For construction);
+- with sketch entities picked and no tool: Line Properties, Point Properties, Spline Properties or
+  Properties (several picks), with Existing Relations (the sketch's state under it, Delete takes a
+  relation out), Add Relations (only those that fit the picks: Along X/Y/Z, Fix, Coincident,
+  Midpoint, Parallel, Perpendicular, Equal, Merge), Options and Parameters (a point's X Y Z, a
+  line's length; typed values move the geometry, its relations kept);
+- the Modify box of a 3D dimension (Smart Dimension, a double-click on the value).
 
-
-
-
-
-
-
-
-
-
+Without the add-on's left pane (a bare FreeCAD) a page shows as a small tool window."""
 
 _FW_SEEN = set()
 
@@ -41,7 +41,7 @@ TOOL_ICONS = {"Line": "SKETCH_LINE", "Centerline": "SKETCH_CENTERLINE", "Spline"
               "Point": "SKETCH_POINT", "Smart Dimension": "LAYOUT_SMART_DIM", "Circle": "SKETCH_CIRCLE",
               "Centerpoint Arc": "SKETCH_CPRPT_ARC", "3 Point Arc": "SKETCH_3PT_ARC",
               "Corner Rectangle": "SKETCH_CORNER_RECT", "Center Rectangle": "SKETCH_CTR_RECT"}
-
+# SolidWorks' type buttons at the top of the shape pages: (type, 3D tool, icon); a click switches the tool
 TYPE_GROUPS = {
     "Circle": (("Circle", "circle", "SKETCH_CIRCLE"), ("Perimeter Circle", "perimetercircle", "SKETCH_CTRPT_CIRCLE")),
     "Arc": (("Centerpoint Arc", "centerarc", "SKETCH_CPRPT_ARC"), ("Tangent Arc", "tangentarc", "SKETCH_TANGET_ARC"),
@@ -362,7 +362,7 @@ def relation_icon(kind):
 
 
 def entity_name(s, item):
-    ""
+    """SolidWorks' names: Line1, Spline1, Point3, D1 for the dimensions."""
     kind, i = item
     if kind == "P":
         return "Point%d" % (i + 1)
@@ -370,7 +370,7 @@ def entity_name(s, item):
         n = sum(1 for r in s.rels[:i + 1] if r.kind in S.DIMENSIONS)
         return "D%d" % n
     e = s.ents[i]
-
+    # SolidWorks calls circles and arcs both ArcN
     word = {"L": "Line", "S": "Spline", "P": "Point", "C": "Arc", "A": "Arc", "Q": "Plane"}[e.kind]
     same = ("C", "A") if e.kind in ("C", "A") else (e.kind,)
     n = sum(1 for x in s.ents[:i + 1] if x.kind in same)
@@ -410,6 +410,8 @@ def relation_text(s, k):
     if r.kind == "SymPlane":
         what = r.ref[1] if r.ref and r.ref[1] not in ("", "-") else ""
         return "Symmetric (%s)" % (_label(s.doc, r.ref[0]) + (" " + what if what else ""))
+    if r.kind == "AtRef" and r.ref and "#Q" in r.ref[1]:
+        return "Coincident (quadrant of %s of %s)" % (r.ref[1].split("#Q")[0], _label(s.doc, r.ref[0]))
     if r.kind == "AtRef" and r.ref and r.ref[1].endswith("#Mid"):
         return "Midpoint (%s of %s)" % (r.ref[1][:-4], _label(s.doc, r.ref[0]))
     if r.kind == "AtRef" and r.ref and r.ref[1].startswith("Edge"):
@@ -510,7 +512,7 @@ def make_tool_page(session, tool):
                 self._plane_references()
             line = self.tool.title() in ("Line", "Centerline")
             if line:
-
+                # SolidWorks' Insert Line in a 3D sketch: only As sketched (the plane's axes give Along X/Y/Z)
                 g = self.group("Orientation")
                 # fix311: no greyed rows (NO DEAD CONTROLS): Horizontal / Vertical / Angle are 2D only, so not shown
                 for text in ("As sketched",):
@@ -697,8 +699,8 @@ def make_tool_page(session, tool):
             self.tool.move(*self.s.cursor())
 
         def _equation_options(self):
-
-
+            # SolidWorks' 3D sketch has the Parametric type only: x(t), y(t), z(t), then t1 and t2
+            # (SolidWorks: no Explicit / Parametric choice in a 3D sketch, Parameters holds Equation x_t y_t z_t
             # and Parameters t_1 t_2)
             t = self.tool
             g = self.group("Parameters")
@@ -722,7 +724,7 @@ def make_tool_page(session, tool):
                 e.setObjectName("SW3DEquationT%d" % (k + 1))
                 e.editingFinished.connect(lambda k=k, e=e: self._eq_range(k, e.text()))
                 row.addWidget(e)
-
+                # SolidWorks' lock button right of t_1 and t_2: locked, that end stays where the equation puts
                 # it; unlocked, the end is free to drag
                 lock = QtWidgets.QToolButton(g.body)
                 lock.setObjectName("SW3DEquationLockT%d" % (k + 1))
@@ -848,7 +850,7 @@ def make_tool_page(session, tool):
             self.picks_changed()
 
         def _chamfer_options(self):
-
+            # SolidWorks' Sketch Chamfer: Entities to Chamfer, then Chamfer Parameters (Angle-distance /
             # Distance-distance, Equal distance, Distance 1, Direction 1 Angle, Distance 2)
             g = self.group("Entities to Chamfer")
             self.fillet_list = QtWidgets.QListWidget(g.body)
@@ -883,7 +885,7 @@ def make_tool_page(session, tool):
             self.picks_changed()
 
         def _segment_options(self):
-
+            # SolidWorks' Segment: Segment Parameters (the entity, Sketch points / Sketch segments, Number of
             # Instances)
             g = self.group("Segment Parameters")
             self.segment_list = QtWidgets.QListWidget(g.body)
@@ -906,7 +908,7 @@ def make_tool_page(session, tool):
             self.picks_changed()
 
         def _fit_spline_options(self):
-
+            # SolidWorks' Fit Spline: Parameters (Delete geometry, Constrained / Unconstrained / Fixed, Closed
             # spline), Tolerance
             g = self.group("Parameters")
             self.fit_delete = QtWidgets.QCheckBox("Delete geometry", g.body)
@@ -940,7 +942,7 @@ def make_tool_page(session, tool):
             self.fit_delete.setEnabled(how != "Constrained")
 
         def _simplify_options(self):
-
+            # SolidWorks' Simplify Spline: Simplify Spline group with the number of points and the Tolerance
             g = self.group("Simplify Spline")
             self.simplify_count = QtWidgets.QLabel("", g.body)
             self.simplify_count.setObjectName("SW3DSimplifyPoints")
@@ -1054,7 +1056,7 @@ def make_tool_page(session, tool):
             self._move_mode(self.tool.mode)
 
         def _rotate_options(self):
-
+            # SolidWorks' 3D Rotate: Entities to Rotate (list, Keep relations), Rotate (Rotation Reference, Angle)
             t = self.tool
             g = self.group("Entities to Rotate")
             self.move_list = QtWidgets.QListWidget(g.body)
@@ -1087,7 +1089,7 @@ def make_tool_page(session, tool):
             self.tool.draw(None)
 
         def _rotate_box(self, which):
-            ""
+            """A click in a box makes it the one the next pick goes to (SolidWorks' pink box)."""
             self.tool.active = which
             self.picks_changed()
 
@@ -1107,9 +1109,9 @@ def make_tool_page(session, tool):
             self.picks_changed()
 
         def _plane_references(self):
-            ""
-
-
+            """SolidWorks' Plane page in a 3D sketch: each reference's box, then its relation buttons
+            (Coincident, Parallel, Perpendicular, Distance, Angle: the ones its kind takes), the distance or
+            angle and Flip."""
             from . import sketch3d as K
             self.plane_refs, self.plane_buttons, self.plane_values, self.plane_flips = [], [], [], []
             for n, title in enumerate(REFERENCES):
@@ -1503,7 +1505,7 @@ def make_properties_page(session):
                     self.coords.append(w)
                 g.content.addLayout(form)
             elif kind == "E" and s.ents[i].kind == "L":
-
+                # SolidWorks' 3D Line Properties: Parameters (Length), Additional Parameters (start, end, deltas)
                 g = self.group("Parameters")
                 ia, ib = s.ents[i].points
                 a, b = s.pts[ia], s.pts[ib]
@@ -1533,12 +1535,12 @@ def make_properties_page(session):
                     form.addRow("Delta " + axis, w)
                     self.deltas.append(w)
                 g.content.addLayout(form)
-
+                # SolidWorks shows Additional Parameters folded (toggle() reads isVisible, false before showing)
                 g.body.setVisible(False)
                 g._update_fold()
                 self.line_more = g
             elif kind == "E" and s.ents[i].kind in ("C", "A"):
-
+                # SolidWorks' Circle / Arc Parameters: Center X Y Z, (Start, End,) Radius (, Angle)
                 g = self.group("Parameters")
                 ent = s.ents[i]
                 form = QtWidgets.QFormLayout()
@@ -1566,7 +1568,7 @@ def make_properties_page(session):
                     form.addRow("Angle", self.sweep)
                 g.content.addLayout(form)
             elif kind == "E" and s.ents[i].kind == "S":
-
+                # SolidWorks' Spline Parameters: the spline point number, its X Y Z, Tangent Driving at an end
                 g = self.group("Parameters")
                 ent = s.ents[i]
                 form = QtWidgets.QFormLayout()
@@ -1584,7 +1586,7 @@ def make_properties_page(session):
                     form.addRow(axis + " Coordinate", w)
                     self.spline_xyz.append(w)
                 g.content.addLayout(form)
-
+                # the handle at the spline point: weight and direction (radial in XY, polar from Z), as SolidWorks
                 form = QtWidgets.QFormLayout()
                 self.handle_weight = QtWidgets.QDoubleSpinBox(g.body)
                 self.handle_weight.setObjectName("SW3DSplineTangentWeight")
@@ -1593,7 +1595,7 @@ def make_properties_page(session):
                 self.handle_weight.setKeyboardTracking(False)
                 self.handle_weight.editingFinished.connect(self._handle_typed)
                 form.addRow("Tangent Weighting 1", self.handle_weight)
-
+                # SolidWorks' second weight: the side arriving at the point (Alt-drag of that diamond)
                 self.handle_weight2 = QtWidgets.QDoubleSpinBox(g.body)
                 self.handle_weight2.setObjectName("SW3DSplineTangentWeight2")
                 self.handle_weight2.setRange(0.05, 100.0)
@@ -1665,7 +1667,7 @@ def make_properties_page(session):
             if max(abs(x - y) for x, y in zip(target, now)) < 1e-7:
                 return
             if word == "Center":
-
+                # the centre takes the circle or arc with it, as in SolidWorks
                 d = [t - n for t, n in zip(target, now)]
                 why = s.move_points({i: [s.pts[i][c] + d[c] for c in range(3)] for i in dict.fromkeys(ent.points)})
             else:
@@ -1795,7 +1797,7 @@ def make_properties_page(session):
             k = self._tangent_relation(no)
             e = self.items[0][1]
             if on:
-
+                # SolidWorks: Tangent Driving on holds the tangent as it is now (the handle turns blue)
                 d, w, own = self._handle_now(no)
                 if not own:
                     QtCore.QTimer.singleShot(0, lambda: self.s.set_handle(e, no - 1, d, w, name="Tangent Driving"))
@@ -1837,8 +1839,8 @@ def _fmt3(v):
 
 # ------------------------------------------------------------------ relations that fit the picks
 def addable(s, items):
-    ""
-
+    """[(kind, label, Relation, [Relation] or a _FixAll / 'merge')] SolidWorks offers for the picked 3D
+    sketch items (Add Relations): points, lines, circles and arcs, splines, the sketch's planes."""
     if any(k == "R" for k, _ in items):
         return []
     model = model_picks(s)
@@ -1911,7 +1913,7 @@ def addable(s, items):
         for kind in S.ALONG:
             out.append((kind, S.NAMES[kind], S.Relation(kind, [a, b])))
         if s.on_sketch_plane() is not None or s.on_custom():
-
+            # Horizontal / Vertical on the sketch plane drawn on (SolidWorks' 3D sketch on a plane)
             for kind in (("PlaneH", "PlaneV") if s.on_sketch_plane() is not None else ("AlongDirH", "AlongDirV")):
                 out.append((kind, S.NAMES[kind], s.axis_relation(kind, a, b)))
         out.append(("Fix", "Fix", _FixAll([a, b])))
@@ -2021,7 +2023,7 @@ def spline_tangent(s, sp, other):
         if other.kind == "A" and e in other.points[1:]:
             return S.Relation("SplineTangentArc", [e, n, other.points[0], e], list(K.arc_normal(other, s.rels)))
         if other.kind == "S" and e in (other.points[0], other.points[-1]) and other.points[0] != other.points[-1]:
-
+            # the first spline picked follows the second as it arrives (SolidWorks: the picked first one bends)
             return S.Relation("SplineTangentSpline", [e, n] + list(other.points))
     return None
 
@@ -2048,7 +2050,7 @@ def plane_axes(doc, name, element, n):
 
 
 class _FixAll:
-    ""
+    """Fix on an entity: all its points stay (SolidWorks' Fix of a sketch line, arc, spline or plane)."""
     kind = "FixAll"
 
     def __init__(self, points):
@@ -2071,7 +2073,7 @@ def merge(s, items):
 
 # ------------------------------------------------------------------ Modify box
 class ModifyBox(QtWidgets.QFrame):
-    ""
+    """SolidWorks' Modify box for a 3D dimension: the value, the green check (Enter), the red cross."""
 
     def __init__(self, session, k):
         super().__init__(Gui.getMainWindow(), Qt.Tool | Qt.FramelessWindowHint)

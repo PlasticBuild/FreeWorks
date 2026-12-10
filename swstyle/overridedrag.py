@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Override Dims on Drag/Move (Tools > Sketch Settings): dragging a sketch entity
+changes the dimensions that would hold it.
 
-
-
-
-
-
-
-
-
+With the setting on, a drag of a sketch point or segment (no drawing tool running) frees the
+driving dimensions of the entities tied to it (lengths, distances, radii, diameters,
+angles), moves it with the pointer, and drives the dimensions again at their new
+values when the button comes up: one "Drag with Dimensions" Undo step. A plain click still
+picks. Off by default, as in SolidWorks; the parameter is
+Mod/FreeWorks/SketchSettings OverrideDimsOnDrag.
+"""
 
 _FW_SEEN = set()
 
@@ -24,6 +24,7 @@ def _fw_log(site, err):
 
 import FreeCAD as App
 import FreeCADGui as Gui
+import Sketcher
 from PySide import QtCore, QtWidgets
 from .widgets import alive
 
@@ -75,9 +76,9 @@ def _points(sketch, geo, pos):
 
 
 def dimensions(sketch, geo, pos=0):
-    ""
-
-
+    """The driving dimensions that hold what is dragged, as SolidWorks changes them: those on the
+    dragged point (and the points joined to it), and the size of the dragged entity (its length,
+    radius, angle). The other dimensions keep holding the rest of the sketch where it is."""
     pts = _points(sketch, geo, pos)
     geos = {g for g, _p in pts}
     out = []
@@ -99,6 +100,40 @@ def free(sketch, indices):
     sketch.solve()
 
 
+def hold(sketch, geo, pos):
+    """While a point is dragged with its dimensions freed, the dragged entity's other points stay
+    where they are, as in SolidWorks (FreeCAD's drag solve would spread the move over the free
+    end too). Each held point gets a temporary DistanceX/DistanceY pair, kept only where it adds
+    no conflict or redundancy. Returns the added constraint indices."""
+    if not pos:
+        return []
+    moving = _points(sketch, geo, pos)
+    added = []
+    for p in (1, 2, 3):
+        if (geo, p) in moving:
+            continue
+        try:
+            at = sketch.getPoint(geo, p)
+        except Exception:
+            continue
+        pair = []
+        try:
+            for kind, value in (("DistanceX", at.x), ("DistanceY", at.y)):
+                pair.append(sketch.addConstraint(Sketcher.Constraint(kind, geo, p, value)))
+                if sketch.solve() != 0:
+                    raise ValueError("held point adds a conflict")
+            added += pair
+        except Exception:
+            for i in sorted(pair, reverse=True):
+                sketch.delConstraint(i)
+            sketch.solve()
+    return added
+def release(sketch, added):
+    for i in sorted(added, reverse=True):
+        try:
+            sketch.delConstraint(i)
+        except Exception:
+            pass
 def drive(sketch, indices):
     """The freed dimensions drive again, at the values they measure now."""
     for i in indices:
@@ -202,6 +237,7 @@ class _Filter(QtCore.QObject):
     def _start(self, widget, pos):
         _w, _p, sketch, geo, gpos = self.held
         self.held = None
+        self._held = []
         freed = dimensions(sketch, geo, gpos)
         sketch.Document.openTransaction(TRANSACTION)
         try:
@@ -213,9 +249,11 @@ class _Filter(QtCore.QObject):
             except Exception as _fw_err:
                 _fw_log("overridedrag.py:212", _fw_err)
             free(sketch, freed)
+            self._held = hold(sketch, geo, gpos) if freed else []
             self._widget = widget
             self.drag = (sketch, geo, gpos, freed, local(sketch, widget, _p))
         except BaseException:
+            self._held = []     # the undo takes the held points' temporary constraints too
             try:
                 sketch.Document.abortTransaction()
             except Exception:
@@ -241,7 +279,7 @@ class _Filter(QtCore.QObject):
         self.drag = None
         if gpos != 0:
             # FreeCAD's drag solve moves a point only part of the way when the pointer runs ahead:
-
+            # let go, the point goes where the pointer is, as in SolidWorks
             for _k in range(8):
                 try:
                     if (sketch.getPoint(geo, gpos) - last).Length < 1e-6:
@@ -250,6 +288,8 @@ class _Filter(QtCore.QObject):
                 except Exception:
                     break
         try:
+            release(sketch, getattr(self, "_held", []))
+            self._held = []
             drive(sketch, freed)
             sketch.recompute()
         finally:
@@ -330,7 +370,7 @@ class _Toggle:
                 blocked = action.blockSignals(True)
                 action.setChecked(state)
                 action.blockSignals(blocked)
-        return App.ActiveDocument is not None
+        return App.ActiveDocument is not None     # SolidWorks greys it with no document open
 
 
 def register():

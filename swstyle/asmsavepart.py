@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""SolidWorks' Save Part (in External File) on a virtual component: the Save As list of the
+virtual parts picked (File Name, Path), Same As Assembly puts them beside the assembly file, and
+OK saves each part to its own file. The component then shows that file, no longer virtual."""
 
 _FW_SEEN = set()
 

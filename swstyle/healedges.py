@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Heal Edges (Insert > Face > Heal Edges): short edges on faces of an imported body
+merged into longer ones.
 
-
-
-
-
-
-
-
+Edges along one face boundary that meet at less than the Angle tolerance are merged into one: an
+edge split into pieces along the same line, circle or curve becomes one edge again, and lines
+that bend by less than the tolerance become one straight edge. Edges shorter than the Edge
+length tolerance are merged with a neighbour whatever the angle. Only the vertices that lie
+wholly on the picked faces go; no pick heals the whole body.
+"""
 import math
 
 import FreeCAD as App

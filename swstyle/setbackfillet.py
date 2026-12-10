@@ -1,32 +1,32 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Setback Parameters (Fillet): at a corner where three or more filleted edges
+meet, the fillets stop a setback distance from the corner along each edge, and a smooth blend
+patch joins them there instead of FreeCAD's own corner.
 
+FreeCAD's Fillet has no setbacks, so this is a PartDesign::FeaturePython of its own (same tree
+place, icon and page as Fillet1):
 
+1. the edges are filleted as FreeCAD does (one radius, or one per item: Multi Radius Fillet),
+2. at every setback vertex the corner is cut away by one plane per edge, square to the edge, at
+   that edge's setback distance from the vertex,
+3. the hole is closed by a surface tangent (G1) to every face round it (FreeCAD's Surface
+   Filling, made in the hidden scratch document), and sewn into the solid.
 
+Setback distances must be larger than the fillet radius. The blend is a rough match of
+SolidWorks' setback corner: same stops along the edges, same tangency, its own curvature.
 
+It also makes SolidWorks' Round corners (Fillet Options): where two picked edges meet at a
+corner and FreeCAD's fillets meet in a sharp mitre, that corner is cut back one and a half
+radii along every edge there and blended the same way, so the fillets run round it.
 
+FilletXpert's Corner tab (filletxpert.py) uses it too: a corner's alternatives are the corner
+made with one of its edges filleted before the others (OpenCascade blends the rest over it,
+another shape each time) or run round (the blend above); CornerFirst keeps the choice.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The same feature makes SolidWorks' Keep features off (Fillet Options): the features (bosses,
+cuts, holes) a fillet would run over, inside its radius of the picked edges, are taken out of
+the part first (OpenCascade's defeaturing), and the fillet rolls over where they were.
+"""
 
 _FW_SEEN = set()
 
@@ -43,7 +43,7 @@ def _fw_log(site, err):
 import FreeCAD as App
 
 TYPE = "PartDesign::FeaturePython"
-PARTIAL_CONDITIONS = ("None", "Distance", "Percentage", "Reference")
+PARTIAL_CONDITIONS = ("None", "Distance", "Percentage", "Reference")   # features-481: SW's Reference Offset
 ICON = "FEATURES_FILLET"
 SEP = "/"
 
@@ -498,7 +498,7 @@ class SetbackFilletFeature:
             obj.addProperty("App::PropertyBool", "PartialFlip", "Partial Edge Parameters",
                             "Measure from the edge's other end")
         if "PartialStartRef" not in props:
-
+            # features-481: SolidWorks' Reference Offset (SW read 040b, FE-10): the end is where a vertex, a point,
             # a plane or a flat face meets the edge
             for end in ("Start", "End"):
                 kept = str(getattr(obj, "Partial" + end, "None") or "None")
@@ -623,10 +623,10 @@ def _list_names(obj):
 
 
 def follow_names(obj):
-    ""
-
-
-
+    """SetbackVertices, SetbackEdges and CornerFirst name vertices and edges of the part as plain
+    text (Vertex4, Edge7), which an edit before the fillet renumbers: the setback then went to
+    another corner or the fillet failed, where SolidWorks keeps its setbacks. The same names are
+    kept in SetbackRefs, a link FreeCAD renames with the part; here the lists take its new names."""
     source = obj.Base[0] if obj.Base else obj.BaseFeature
     if source is None:
         return
@@ -727,10 +727,10 @@ def _fraction(edge, kind, value):
 
 
 def partial_edge(base, whole, pairs, start, end, flip):
-    ""
-
-
-
+    """SolidWorks' Partial Edge Parameters: the fillet of the one picked edge runs only between
+    the start and end offsets along it (from the edge's start vertex, or its other end with flip),
+    the rest of the edge left sharp. The whole fillet is made, and the part's material it took off
+    outside that stretch is put back. Several edges, or no condition: the fillet as it is."""
     if (start[0] == "None" and end[0] == "None") or len(pairs) != 1:
         return whole
     import Part
@@ -774,9 +774,9 @@ def partial_edge(base, whole, pairs, start, end, flip):
 
 
 def keep_features(base, pairs, setbacks, round_corners, corners, obj):
-    ""
-
-
+    """Keep features on where FreeCAD's fillet runs into a boss or cut inside its radius: the
+    edge is rounded as if the feature were not there, then the feature goes back on (its
+    material added, its cut taken out), as SolidWorks does. None when there is no such feature."""
     clean, new_pairs, new_setbacks = _clean(base, pairs, setbacks)
     if clean is base:
         return None

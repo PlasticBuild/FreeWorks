@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Delete/Keep Body in a part of surface bodies (no Part Design body).
 
-
-
-
-
-
-
-
+SolidWorks' Delete/Keep Body lists and removes surface bodies as well as solid ones. The solid
+version (multibody.DeleteKeep) is a feature inside a Part Design body; a part made only of surface
+bodies (Surface-Extrude, Planar Surface, Knit ...) has no such body, so here the feature sits in the
+document: Body-Delete/Keep<n>, with the bodies it takes out of the part as its children (hidden).
+Delete Bodies takes out the bodies listed; Keep Bodies takes out every other surface body. Deleting
+the feature (or Undo) gives the bodies back.
+"""
 
 import FreeCAD as App
 
@@ -175,7 +175,7 @@ def start(doc):
 
 
 class Panel:
-    ""
+    """SolidWorks' Delete/Keep Body page: Type (Delete Bodies / Keep Bodies), Bodies to Delete/Keep."""
 
     def __init__(self, obj, new):
         self.doc = obj.Document

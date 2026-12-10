@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The physics of SolidWorks' Basic Motion and Motion Analysis studies, in Python.
 
-
-
-
-
-
-
+A component that turns on a mate (Hinge, Concentric) or slides on one (locked Concentric) to a
+fixed component is a free body: gravity turns or slides it, with the mass and the moment of
+inertia of its part (steel unless the part says otherwise). A motor on it drives it instead.
+Each body is integrated (Runge-Kutta, ten steps a frame) and the frames are the placements, so
+the study plays like an Animation. The results (displacement, velocity and acceleration of each
+body against time) are kept for Results and Plots."""
 
 _FW_SEEN = set()
 
@@ -27,7 +27,7 @@ import FreeCAD as App
 from . import asmcore as ac
 
 V = App.Vector
-GRAVITY = 9806.65
+GRAVITY = 9806.65                  # mm/s^2, SolidWorks' default
 DENSITY = 7.85e-6                  # kg/mm^3 (steel), when the part has no density
 ANALYSIS_PROP = "FwMateAnalysis"   # json from the Mate PM's Analysis tab
 # Dynamic friction coefficients (common engineering values) for the Analysis tab's materials
@@ -162,8 +162,8 @@ def _rotate(v, axis, angle):
 
 
 def free_bodies(asm, found, g):
-    ""
-
+    """asmpkg360: SolidWorks' Basic Motion moves a component with no mate at all under gravity (dropped onto
+    a part with Contact, hung on a Spring). Such a component falls along gravity here (no turning)."""
     fixed = set(ac.grounded(asm))
     taken = {b["comp"].Name for b in found}
     mated = set()
@@ -229,7 +229,7 @@ def simulate(asm, duration, fps, gravity, motors=(), loads=(), sub=10):
             linear.add(joint.Name)
     g = V(gravity[0]).normalize() * float(gravity[1]) if gravity and gravity[1] else V()
     # asmpkg360: a Linear Motor (Actuator) on a Concentric (Cylindrical) mate slides its component along the
-
+    # axis, as in SolidWorks (it was turned about the axis by the motor's millimetres)
     found = [dict(b, kind="slide") if b["joint"] is not None and b["joint"].Name in linear else b for b in found]
     if g.Length > 0:
         found += free_bodies(asm, found, g)

@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' assembly PropertyManagers: Begin Assembly / Insert Component, and Mate.
 
+Insert Component lists the open parts and has Browse...; the part picked follows the pointer
+in the graphics area (Graphics preview) and a click drops it there. OK with nothing placed puts
+it at the assembly origin. A new assembly opens on Begin Assembly (Options > Start command when
+creating new assembly); its first component goes to the origin and is fixed.
 
-
-
-
-
-
-
-
-
-
-
+Mate: pick two faces, edges or points of two components. The mate SolidWorks would choose is
+applied at once, as a preview, and a small mate toolbar opens beside the pointer with the mates
+that fit the picks; the PropertyManager offers the same. The toolbar's check (or Enter, or the
+PropertyManager's check) keeps the mate; the PropertyManager stays open for the next pair until
+its own check or X. Everything one mate does is one Undo step.
+"""
 
 _FW_SEEN = set()
 
@@ -38,6 +38,7 @@ from . import asmcam
 from . import asmcoupler
 from . import asmpath
 from . import paths
+from . import linkmat     # FreeCAD 26.3: a link's ShapeMaterial is ShapeAppearance
 
 Qt = QtCore.Qt
 PICK_STYLE = ("QListWidget { background: #cfe6fb; color: #000000; border: 1px solid #5a9bd5;"
@@ -48,15 +49,28 @@ BEGIN_MESSAGE = ("Select a component to insert, then place it in the graphics ar
                  "locate it at the origin.")
 INSERT_MESSAGE = ("Select a part or assembly to insert and then place the component in the graphics "
                   "area. Use the push pin to insert multiple copies of the same or different components.\n\n"
-                  "Hit OK button to insert a component at the origin.")
+                  "Hit OK button to insert a component at the origin.")   # SW's text (Four-Cylinder engine video 33:50)
 START_PARAM = "AssemblyStartInsert"
+CREATE_LAYOUT_PARAM = "BeginAssemblyCreateLayout"    # SolidWorks' Create Layout button on Begin Assembly (off by default)
+MATE_GUARD_PARAM = "MateCoaxialGuard"   # RC1 crash guard (on by default; False = old behaviour)
+
+
+def mate_guard_on():
+    try:
+        return paths.params().GetBool(MATE_GUARD_PARAM, True)
+    except Exception:
+        return True
+
+
+def create_layout_on():
+    return paths.params().GetBool(CREATE_LAYOUT_PARAM, False)
 PREVIEW_PARAM = "AssemblyGraphicsPreview"
 ROTATE_BAR_PARAM = "AssemblyInsertRotateBar"
 POPUP_PARAM = "MateShowPopup"
-MATE_PREVIEW_PARAM = "MateShowPreview"
-FADE_PARAM = "MateFadeFirstOn"
+MATE_PREVIEW_PARAM = "MateShowPreview"   # SolidWorks' Show preview: off, the parts move on the check only
+FADE_PARAM = "MateFadeFirstOn"   # new name: the default became on (SolidWorks)
 FADE_LEVEL = 0.6
-ICONS = {
+ICONS = {   # SolidWorks icon family, FreeCAD's icon for the same mate
     "Coincident": ("ASSEMBLIES_MATE_COINCIDENT", "Assembly_CreateJointDistance"),
     "Parallel": ("ASSEMBLIES_MATE_PARALLEL", "Assembly_CreateJointParallel"),
     "Perpendicular": ("ASSEMBLIES_MATE_PERPENDICULAR", "Assembly_CreateJointPerpendicular"),
@@ -82,7 +96,7 @@ ICONS = {
     "InPlace": ("ASSEMBLIES_MATE_INPLACE", "Assembly_CreateJointFixed"),
 }
 WIDTH_MODES = (("Centered", "centered"), ("Free", "free"), ("Dimension", "dimension"), ("Percent", "percent"))
-
+# SolidWorks' Rack Pinion and Screw fields: (mode, label, unit) for the two choices, the first chosen
 COUPLER_MODES = {
     "Rack Pinion": (("diameter", "Pinion pitch diameter:", "mm"), ("travel", "Rack travel/revolution:", "mm")),
     "Screw": (("revs", "Revolutions/mm:", ""), ("distance", "Distance/revolution:", "mm")),
@@ -98,7 +112,7 @@ def _load_icons():
 
 
 def drawn_mate_icon(kind):
-    ""
+    """FreeWorks' own drawn mate picture (resources/icons-drawn/FW_Mate<Kind>.svg), else None."""
     try:
         from . import icons
         icon = icons.drawn("Mate" + "".join(ch for ch in (kind or "") if ch.isalnum()))
@@ -183,8 +197,8 @@ def _check(text, param=None, default=True, enabled=True):
 
 
 def fold(*widgets):
-    ""
-
+    """Closes the PropertyManager groups holding widgets, as SolidWorks shows Advanced and
+    Mechanical Mates closed (the group's own fold, FreeCAD's ActionGroup.showHide slot)."""
     for widget in widgets:
         box = widget.parentWidget()
         while box is not None and not box.metaObject().className().endswith("ActionGroup") \
@@ -198,8 +212,8 @@ OPEN = None     # the assembly PropertyManager on screen, if it is one of these
 
 
 def _track(panel):
-    ""
-
+    """Remember panel as the open assembly PropertyManager until its check or X, so another
+    assembly command can close it and start, as SolidWorks does (its buttons stay live)."""
     global OPEN
     OPEN = panel
     for name in ("accept", "reject"):
@@ -360,8 +374,8 @@ def set_fix_mode(mode):
 
 
 def apply_fix_mode(asm, comp, mode):
-    ""
-
+    """Insert Component's Fix / Float (SolidWorks 2024): Fix fixes every component inserted, Float
+    leaves even the first one floating; Only fix first component is FreeCAD's insert as it is."""
     try:
         fixed = comp in ac.grounded(asm)
         if mode == "fix" and not fixed:
@@ -383,11 +397,11 @@ def config_text(doc, name):
 
 
 def _tree_rows_again():
-    ""
-
-
-
-
+    """asmpkg365: the FeatureManager tree builds its rows when FreeCAD's own tree adds or removes one. The Insert
+    Components preview got its row while it still followed the pointer, and was left out then (SolidWorks lists a
+    component once it is placed); placing it adds no row, so unless something else changed the rows the component
+    was missing from the tree (Interface usability run 11-27: the second part inserted had no row). The rows are
+    built again once it is placed."""
     try:
         for view in Gui.getMainWindow().findChildren(QtWidgets.QAbstractItemView, "SWFeatureTree"):
             model = view.model()
@@ -420,6 +434,16 @@ class InsertComponentPanel:
         self.error.setStyleSheet("color: #c00000;")
         self.error.hide()
         lay.addWidget(self.error)
+        self.create_layout = None
+        if begin and create_layout_on():
+            # SolidWorks: Begin Assembly's Create Layout leaves the PropertyManager and opens the
+            # assembly's layout sketch, where blocks are drawn and parts made from them
+            self.create_layout = QtWidgets.QPushButton("Create Layout")
+            self.create_layout.setObjectName("FW_BeginCreateLayout")
+            self.create_layout.setToolTip("Starts a layout sketch in the assembly: draw blocks there, "
+                                          "then make parts from them (Make Part from Block).")
+            self.create_layout.clicked.connect(lambda *_: self.start_layout())
+            lay.addWidget(self.create_layout, 0, Qt.AlignHCenter)
 
         parts, lay = _box("Part/Assembly to Insert")
         lay.addWidget(QtWidgets.QLabel("Open documents:"))
@@ -427,7 +451,7 @@ class InsertComponentPanel:
         self.list.setObjectName("FW_OpenDocuments")
         self.list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.list.setMinimumHeight(90)
-
+        # pkg311: SolidWorks' Open documents is a plain list in the theme's colours (blue only on the
         # picked row), not a blue selection box
         lay.addWidget(self.list)
         self.config_row = QtWidgets.QWidget()
@@ -471,7 +495,7 @@ class InsertComponentPanel:
         self.rotate_bar_on.toggled.connect(lambda on: self._bar(on and self.preview is not None))
         for w in (self.virtual, self.envelope, self.rotate_bar_on):
             lay.addWidget(w)
-
+        # SolidWorks 2024: Only fix first component / Fix / Float, kept for the next Insert Component
         self.fix_buttons = {}
         group = QtWidgets.QButtonGroup(lay.parentWidget() if lay.parentWidget() else None)
         self._fix_group = group
@@ -503,8 +527,8 @@ class InsertComponentPanel:
             self._browse()
 
     def _header(self):
-        ""
-
+        """SolidWorks' Insert Component row: check, X and the pushpin (in: the PropertyManager
+        stays open and the component can be placed again)."""
         if self.pin is not None or self.closed:
             return              # the page closed before its header came: no pushpin for the next page
         try:
@@ -565,9 +589,9 @@ class InsertComponentPanel:
         return App.Vector(self.offset)
 
     def turn_view(self, key):
-        ""
-
-
+        """Alt+arrow keys while the component follows the pointer (SolidWorks): Alt+Left / Alt+Right turn
+        it about the screen's up direction, Alt+Up / Alt+Down about the screen's across direction, by the
+        Rotate context toolbar's angle (90 degrees)."""
         if self.preview is None:
             return False
         try:
@@ -617,7 +641,7 @@ class InsertComponentPanel:
         blocked = self.config.blockSignals(True)
         try:
             self.config.clear()
-            for name in names:
+            for name in names:          # SolidWorks 2024: each configuration with its description
                 self.config.addItem(config_text(doc, name), name)
             if names:
                 active = asmreplacecomp.active_configuration(doc)
@@ -678,8 +702,8 @@ class InsertComponentPanel:
 
     # ------------------------------------------------------------ preview and placing
     def _saved(self, target):
-        ""
-
+        """FreeCAD links a part from another file only once both files are saved. A new assembly is kept in
+        a holding file until its first Save (SolidWorks asks nothing here); an unsaved part is asked for."""
         if not self.asm.Document.FileName:
             hold(self.asm.Document)
         for doc, what in ((self.asm.Document, "assembly"), (target.Document, "part")):
@@ -706,7 +730,7 @@ class InsertComponentPanel:
             return
         if self.begin and not ac.components(self.asm):
             # the first component of a new assembly waits for OK, at the origin; a click in the
-
+            # graphics area does the same (SolidWorks: "place it in the graphics area or hit OK")
             self._watch()
             return
         if self.graphics.isChecked():
@@ -933,6 +957,20 @@ class InsertComponentPanel:
         Gui.Control.closeDialog()
         return True
 
+    def start_layout(self):
+        """Create Layout: Begin Assembly closes, the layout sketch opens (made the first time)."""
+        asm = self.asm
+        self.reject()
+
+        def go():
+            try:
+                from . import asmtabs
+                asmtabs.toggle_layout(asm)
+            except Exception as error:
+                App.Console.PrintWarning("FreeCAD: Create Layout: %s\n" % error)
+        QtCore.QTimer.singleShot(0, go)
+        return True
+
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
 
@@ -941,9 +979,9 @@ class InsertComponentPanel:
 DISTANCE_KINDS = ("Center to Center", "Minimum Distance", "Maximum Distance", "Custom Distance")
 SIDE_KINDS = ("Center", "Minimum", "Maximum")
 SIDE_SIGN = {"Center": 0.0, "Minimum": 1.0, "Maximum": -1.0}
-MATE_BLUE = "#2b7ea8"
+MATE_BLUE = "#2b7ea8"      # the line colour of SolidWorks' mate glyphs
 STANDARD = ("Coincident", "Parallel", "Perpendicular", "Tangent", "Concentric", "Lock")
-
+# chosen on the Mechanical or Advanced tab before the picks: made of the two picks (SolidWorks)
 LATER_KINDS = ("Gear", "Hinge", "Rack Pinion", "Screw", "Distance Range", "Angle Range")
 # pressed before the picks too (nothing greyed): made of the picks when they fit
 PRE_PICK = LATER_KINDS + ("Profile Center", "Linear/Linear Coupler", "Cam", "Slot", "Universal Joint")
@@ -952,8 +990,8 @@ POPUP_ORDER = ("Coincident", "Parallel", "Perpendicular", "Tangent", "Concentric
 POPUP_MORE = ("Profile Center", "Symmetric", "Width", "Path Mate", "Linear/Linear Coupler", "Distance Range",
               "Angle Range", "Cam", "Slot", "Hinge", "Gear", "Rack Pinion", "Screw", "Universal Joint")
 POPUP_OPEN = [False]
-
-ANALYSIS_MESSAGE = "Select a mate on the Mates tab to add Motion Analysis properties."
+# asmpkg348: the Analysis tab's Message with no mate yet (SW read pending for the exact SolidWorks text)
+ANALYSIS_MESSAGE = "Select a mate on the Mates tab to add Motion Analysis properties."        # the pop-up's expanded state, kept between pop-ups as SolidWorks does
 
 
 def _tokens():
@@ -968,7 +1006,7 @@ def _tokens():
 
 
 def _glyph(kind, size=20):
-    ""
+    """Line drawings in the manner of SolidWorks' mate icons (drawn here: nothing of theirs ships)."""
     pm = QtGui.QPixmap(size * 2, size * 2)
     pm.fill(Qt.transparent)
     p = QtGui.QPainter(pm)
@@ -1073,7 +1111,7 @@ def _glyph(kind, size=20):
 
 
 def sw_icon(kind):
-    ""
+    """The look's own SolidWorks icon when the icon set has it, else the drawn glyph."""
     family = ICONS.get(kind, (None,))[0]
     if family:
         try:
@@ -1109,7 +1147,7 @@ def _square_qss(size=22):
 
 
 def reverse_button(name):
-    ""
+    """SolidWorks' Reverse Direction: the two-arrow button left of a direction box (checked = reversed)."""
     from . import pmvalues
     b = QtWidgets.QToolButton()
     b.setObjectName(name)
@@ -1121,8 +1159,8 @@ def reverse_button(name):
     return b
 
 
-
-
+# asmpkg348: SolidWorks' Advanced tab names its limit mates "Distance" and "Angle" (minimum/maximum), as
+# its own Distance and Angle; FreeWorks keeps "Distance Range" / "Angle Range" as the kind inside.
 SHOWN = {"Distance Range": "Distance", "Angle Range": "Angle"}
 
 
@@ -1144,7 +1182,7 @@ def _square(kind, name=None, tip=None, size=22):
 
 
 class _Label(QtWidgets.QLabel):
-    ""
+    """A mate's name beside its button: clicking it clicks the button, as in SolidWorks."""
 
     def __init__(self, text, button):
         super().__init__(text)
@@ -1166,8 +1204,8 @@ class _Label(QtWidgets.QLabel):
 
 
 class MatePopup(QtWidgets.QFrame):
-    ""
-
+    """SolidWorks' mate pop-up toolbar beside the pointer: one framed square per mate that fits
+    the picks (the one applied pressed in), Flip Mate Alignment, Undo, and Add/Finish Mate."""
 
     def __init__(self, panel, kinds, current):
         super().__init__(Gui.getMainWindow(), Qt.Tool | Qt.FramelessWindowHint)
@@ -1191,7 +1229,7 @@ class MatePopup(QtWidgets.QFrame):
             b.clicked.connect(lambda _=False, k=kind: panel.choose(k))
             lay.addWidget(b)
             self.buttons[kind] = b
-
+        # Distance / Angle: the value box beside the buttons, as SolidWorks' pop-up has it
         self.value = QtWidgets.QDoubleSpinBox()
         self.value.setObjectName("FW_PopValue")
         self.value.setDecimals(2)
@@ -1200,7 +1238,7 @@ class MatePopup(QtWidgets.QFrame):
         self.value.valueChanged.connect(self._value_typed)
         self.value.valueChanged.connect(self._fit_value)
         lay.addWidget(self.value)
-
+        # Concentric: Lock rotation under the buttons, as SolidWorks' pop-up has it
         self.lock = QtWidgets.QCheckBox("Lock rotation")
         self.lock.setObjectName("FW_PopLockRotation")
         own = getattr(panel, "lock_rotation", None)
@@ -1233,7 +1271,7 @@ class MatePopup(QtWidgets.QFrame):
         ok.clicked.connect(panel.keep)
         lay.addWidget(ok)
         outer.addWidget(self.lock)
-
+        # SolidWorks' pop-up expands (the chevron at its end) to the Advanced and Mechanical
         # mates that fit the picks; it remembers whether it was open.
         extra = [k for k in POPUP_MORE if k in kinds]
         self.more = QtWidgets.QWidget()
@@ -1269,8 +1307,8 @@ class MatePopup(QtWidgets.QFrame):
         self.adjustSize()
 
     def _choose_more(self, kind):
-        ""
-
+        """An Advanced/Mechanical mate from the pop-up: the PropertyManager takes over (their
+        fields live there), as SolidWorks does."""
         panel = self.panel
         panel.choose(kind)
         QtCore.QTimer.singleShot(0, panel._close_popup)     # not from inside its own click
@@ -1337,9 +1375,9 @@ class MatePopup(QtWidgets.QFrame):
 
 
 def keep_on_screen(w, opening=True):
-    ""
-
-
+    """pkg300: a pop-up beside the pointer but always whole on the screen, as SolidWorks keeps it
+    (on a 1366x768 screen a pick near the right or bottom edge put it half off): on the pointer's
+    other side when there is no room, else pushed in from the edge."""
     try:
         app = QtGui.QGuiApplication
         scr = app.screenAt(w.pos()) or app.screenAt(QtGui.QCursor.pos()) \
@@ -1403,7 +1441,7 @@ def _row(lay, button, label, indent=0):
 
 
 def instance_name(label):
-    ""
+    """SolidWorks names a component in a pick as Plate-1 (the tree shows Plate<1>)."""
     import re
     return re.sub(r"<(\d+)>$", r"-\1", label)
 
@@ -1421,16 +1459,16 @@ def _midpoint_pick(doc, root, sub):
 
 
 def _pick_name(label):
-    ""
-
+    """SolidWorks 2026's Mate PropertyManager names a component in a pick as the tree does:
+    Face<1>@Bracket<1> (other PropertyManagers keep instance_name's Plate-1)."""
     return label
 
 
 
 class _TabBlock(QtWidgets.QWidget):
-    ""
-
-
+    """SolidWorks 2025/2026 Mate PM: ONE block of four tabs wrapped in two rows, "Advanced | Analysis"
+    over "Standard | Mechanical"; the row with the selected tab is the one touching the page.
+    Drives the panel's type tabs (FW_MateTypeTabs) and its Mates / Analysis pages (FW_MateTabs)."""
     PAIRS = (("Advanced", "Analysis"), ("Standard", "Mechanical"))
     ICONS = {"Standard": "Coincident", "Advanced": "Width", "Mechanical": "Gear", "Analysis": "Multiple"}
     QSS = ("QTabBar::tab { padding: 3px 6px; border: 1px solid palette(mid); background: palette(button);"
@@ -1494,7 +1532,7 @@ class _TabBlock(QtWidgets.QWidget):
             else:
                 bar.setProperty("fw_active", False)
             bar.blockSignals(False)
-
+            # SolidWorks draws bordered tabs; only the row holding the selected tab shows a selected
             # tab, in the page's colour and open at the bottom (joined to the page under it)
             bar.setStyleSheet(self.QSS + (self.QSS_ON if cur in titles else self.QSS_OFF))
         # the selected tab's row sits on the page (the lower row)
@@ -1530,7 +1568,7 @@ class MatePanel:
         self.kept_batches = []  # committed batch sizes, parallel to kept
         self.popup = None
         self.kind = None
-        self.counts = {}
+        self.counts = {}         # Face<n>, Edge<n>: SolidWorks numbers the picks as they come
         self.names = {}
         self.faded = None
         self.picked = []         # (root object name, sub-element) of each pick, to keep them lit
@@ -1554,7 +1592,7 @@ class MatePanel:
         row.addLayout(side)
         self.list = QtWidgets.QListWidget()
         self.list.setObjectName("FW_MateSelections")
-        self.list.setFixedHeight(_rows(self.list, 3))
+        self.list.setFixedHeight(_rows(self.list, 3))     # SolidWorks shows three rows
         self.list.setStyleSheet(PICK_STYLE)
         self.list.setToolTip("Entities to Mate")
         self.list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
@@ -1564,7 +1602,7 @@ class MatePanel:
         row.addWidget(self.list, 1)
         lay.addLayout(row)
         # asmpkg362: Entities to Mate is the box the picks go into (pmboxes' active mark, own colours kept), so a
-
+        # Mate PM opened with nothing picked leaves the keyboard with the view, as SW does (PM thread 11-27:
         # the Distance field took the keys with "1.00" selected, and a typed key went into it)
         _mark_active(self.list)
         # Multiple mate mode: one common reference, many component references, a mate each
@@ -1605,7 +1643,7 @@ class MatePanel:
         alay.addWidget(self.angle_ref)
         self.angle_ref_box.hide()
         lay.addWidget(self.angle_ref_box)
-
+        # SolidWorks names the two picks for some mates: Cam (Cam Path, the follower) and Rack Pinion
         # (Rack, Pinion/Gear), each in its own box
         self.role_box = QtWidgets.QWidget()
         self.role_box.setObjectName("FW_MateRoles")
@@ -1623,6 +1661,15 @@ class MatePanel:
             rl.addWidget(w)
             self.role_labels.append(label)
             self.role_lists.append(w)
+            if i == 0:
+                # Cam: SOLIDWORKS's Select Tangency on the cam path (off until ticked): every face joined to
+                # the picked one through tangent edges is part of the cam path
+                self.cam_tangency = QtWidgets.QCheckBox("Select tangency")
+                self.cam_tangency.setObjectName("FW_CamTangency")
+                self.cam_tangency.setChecked(False)
+                self.cam_tangency.toggled.connect(self._cam_tangency)
+                self.cam_tangency.hide()
+                rl.addWidget(self.cam_tangency)
         self.role_box.hide()
         lay.addWidget(self.role_box)
         self.message = QtWidgets.QLabel("")
@@ -1631,7 +1678,7 @@ class MatePanel:
         self.message.setStyleSheet("color: #e03030;")
         self.message.hide()
         lay.addWidget(self.message)
-
+        # SolidWorks 2024: Standard, Advanced and Mechanical mates are tabs under Mate Selections
         self.type_tabs = QtWidgets.QTabBar()
         self.type_tabs.setObjectName("FW_MateTypeTabs")
         self.type_tabs.setDocumentMode(True)
@@ -1641,14 +1688,14 @@ class MatePanel:
         self.type_tabs.setStyleSheet("QTabBar::tab { padding: 3px 8px; }")     # all three in a 300 px pane
         for title in ("Standard", "Advanced", "Mechanical"):
             self.type_tabs.addTab(title)
-
+        # SolidWorks 2025/2026: the tabs are the top row of the Mates page, above Mate Selections
         tabs_box = QtWidgets.QWidget()
         tabs_box.setObjectName("FW_MateTypeTabsBox")
         tabs_box.setWindowTitle("Mate Types")
         tl = QtWidgets.QVBoxLayout(tabs_box)
         tl.setContentsMargins(0, 0, 0, 0)
         tl.addWidget(self.type_tabs)
-        self.type_tabs.hide()
+        self.type_tabs.hide()         # SolidWorks 2025/2026: one block of four tabs in two rows (_TabBlock)
         self.tab_block = _TabBlock(self)
         tl.addWidget(self.tab_block)
         for prop in ("swstyle_pm_title", "swstyle_pm_icon"):     # the page's title moves to the first group
@@ -1693,7 +1740,7 @@ class MatePanel:
         self.flip_dimension.toggled.connect(self._flip_toggled)
         self.flip_dimension.hide()
         _row(lay, self.flip_dimension, None, indent=28)
-
+        # two cylinders: SolidWorks measures centre to centre, or from their surfaces
         self.dist_kinds = QtWidgets.QWidget()
         self.dist_kinds.setObjectName("FW_DistanceKinds")
         dk = QtWidgets.QVBoxLayout(self.dist_kinds)
@@ -1849,10 +1896,15 @@ class MatePanel:
         if joint is not None:
             self._load(joint)
         Gui.Selection.addObserver(self, 0)   # unresolved: the pick as the assembly sees it
+        try:      # Alt hides the face under the pointer (option MateAltHideFace, off by default)
+            from . import asmaltface
+            self._alt_hider = asmaltface.start(self)
+        except Exception as _fw_err:
+            _fw_log("asmpm.py:alt face", _fw_err)
         QtCore.QTimer.singleShot(0, self._preselected)
 
     def _gear_fields(self, lay):
-        ""
+        """SolidWorks' Gear mate: Ratio (the picked diameters, first : second) and Reverse."""
         self.gear_row = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(self.gear_row)
         row.setContentsMargins(28, 0, 0, 0)
@@ -1880,7 +1932,7 @@ class MatePanel:
         self.gear_reverse.hide()
 
     def _profile_fields(self, lay):
-        ""
+        """SolidWorks' Profile Center: Lock rotation, the offset distance and Flip dimension."""
         self.profile_box = QtWidgets.QWidget()
         col = QtWidgets.QVBoxLayout(self.profile_box)
         col.setContentsMargins(28, 0, 0, 0)
@@ -1907,7 +1959,7 @@ class MatePanel:
         self.profile_flip.toggled.connect(self._value_changed)
 
     def _limit_fields(self, lay, kind):
-        ""
+        """SolidWorks' Distance and Angle range: Maximum and Minimum between the two picks."""
         if not hasattr(self, "limits"):
             self.limits = {}
         key = kind.replace(" ", "")
@@ -1916,7 +1968,7 @@ class MatePanel:
         form = QtWidgets.QFormLayout(box)
         form.setContentsMargins(28, 0, 0, 0)
         fields = {}
-
+        # SolidWorks: the value the two are put at, Flip dimension, then Maximum and Minimum
         value = QtWidgets.QDoubleSpinBox()
         value.setObjectName("FW_%sValue" % key)
         value.setDecimals(2)
@@ -1939,15 +1991,15 @@ class MatePanel:
             w.valueChanged.connect(lambda *_a, k=kind: self._limit_changed(k))
             form.addRow(label, w)
             fields[end] = w
-
+        # asmpkg353: no note under the fields (SolidWorks has none)
         lay.addWidget(box)
         box.hide()
         self.limits[kind] = {"box": box, "max": fields["Max"], "min": fields["Min"], "value": value, "flip": flip,
                              "sign": 1.0}
 
     def _ujoint_fields(self, lay):
-        ""
-
+        """SolidWorks' Universal Joint: Define joint point, and the point (a vertex, or a round
+        edge's centre) both shafts' axes go through."""
         self.uj_ref = None
         self.uj_box = QtWidgets.QWidget()
         self.uj_box.setObjectName("FW_UniversalJointFields")
@@ -1993,8 +2045,8 @@ class MatePanel:
             self._error_text("" if ok else ac.OVER_MESSAGE)
 
     def _slot_fields(self, lay):
-        ""
-
+        """SolidWorks' Slot: Constraint (Free, Center in Slot, Distance Along Slot, Percent
+        Along Slot) and its value."""
         self.slot_box = QtWidgets.QWidget()
         self.slot_box.setObjectName("FW_SlotFields")
         col = QtWidgets.QVBoxLayout(self.slot_box)
@@ -2086,8 +2138,8 @@ class MatePanel:
             w.blockSignals(False)
 
     def _limit_value_changed(self, kind):
-        ""
-
+        """The Limit value (or Flip dimension) changed: the two are moved there; Maximum and
+        Minimum widen to take it in, as SolidWorks keeps the value inside them."""
         joint = self.pending or self.editing
         if self.kind != kind or joint is None or ac.mate_type(joint) != kind:
             return
@@ -2146,7 +2198,7 @@ class MatePanel:
         _j, problem = ac.make_limit(self.asm, kind, refs, f["min"].value(), f["max"].value(), joint=joint)
         v = f["value"].value()
         if f["min"].value() - 1e-9 <= v <= f["max"].value() + 1e-9:
-
+            # pkg309: SolidWorks keeps the two at the Value inside the new range (a narrower range that
             # clamped them on the way does not leave them at its end)
             sign = f["sign"] * (-1.0 if f["flip"].isChecked() else 1.0)
             ac.limit_move(self.asm, joint, kind, sign * v)
@@ -2154,7 +2206,7 @@ class MatePanel:
         self._error_text(problem or "")
 
     def _symmetric_fields(self, lay):
-        ""
+        """SolidWorks' Symmetric: the two entities, then the Symmetry plane."""
         self.sym_entities, self.sym_plane = [], None
         self.sym_box = QtWidgets.QWidget()
         col = QtWidgets.QVBoxLayout(self.sym_box)
@@ -2224,15 +2276,15 @@ class MatePanel:
         self._error(self.pending)
 
     def _width_fields(self, lay):
-        ""
-
+        """SolidWorks' Width: Width selections (the groove's two faces), Tab selections (the
+        tab's two faces) and Constraint: Centered, Free, Dimension or Percent."""
         self.width_sel, self.tab_sel = [], []
         self.width_box = QtWidgets.QWidget()
         col = QtWidgets.QVBoxLayout(self.width_box)
         col.setContentsMargins(28, 0, 0, 0)
         col.setSpacing(2)
         lists = []
-        for label, name in (("Width selections 1:", "FW_WidthSelections"), ("Width selections 2:", "FW_TabSelections")):
+        for label, name in (("Width selections 1:", "FW_WidthSelections"), ("Width selections 2:", "FW_TabSelections")):   # SolidWorks 2024 names
             col.addWidget(QtWidgets.QLabel(label))
             w = QtWidgets.QListWidget()
             w.setObjectName(name)
@@ -2303,14 +2355,14 @@ class MatePanel:
         if g is None or ref in self.width_sel + self.tab_sel:
             return
         if len(self.tab_sel) >= 2:
-
+            # the tab is complete but did not make a mate: a new pick starts the tab again (SolidWorks
             # replaces the selection rather than taking a third tab entity)
             self.tab_sel = []
             self.tab_list.clear()
         if g[0] == "axis" and getattr(el, "ShapeType", "Face") != "Face":
-            return
+            return          # a circular edge is not a tab (SolidWorks takes the cylindrical face)
         target, view = (self.width_sel, self.width_list) if len(self.width_sel) < 2 else (self.tab_sel, self.tab_list)
-
+        # SolidWorks: the tab may be one cylindrical face (a pin in a groove)
         if g[0] != "plane" and not (g[0] == "axis" and target is self.tab_sel and not self.tab_sel):
             return
         if target and target[0][0] is not ref[0]:
@@ -2322,7 +2374,7 @@ class MatePanel:
             target.append(ref)      # one cylindrical face fills the Tab selections
         try:
             from . import asmwidthtags
-            asmwidthtags.show(self)
+            asmwidthtags.show(self)     # SolidWorks' Width Reference / Tab Reference tags on the model
         except Exception as error:
             App.Console.PrintLog("FreeCAD: width tags: %s\n" % error)
         kind = "".join(ch for ch in ref[1].split(".")[-1] if ch.isalpha()) or "Face"
@@ -2368,8 +2420,8 @@ class MatePanel:
 
     # ------------------------------------------------------------------------- Linear/Linear Coupler
     def _linear_fields(self, lay):
-        ""
-
+        """SolidWorks' Linear/Linear Coupler: Reference component for each entity, Ratio
+        (first : second) and Reverse."""
         self.linear_refs = ["", ""]
         self.linear_box = QtWidgets.QWidget()
         self.linear_box.setObjectName("FW_LinearFields")
@@ -2466,10 +2518,10 @@ class MatePanel:
 
     # ------------------------------------------------------------------------- Path Mate
     def _path_fields(self, lay):
-        ""
-
-
-
+        """SolidWorks' Path Mate: Component vertex, Path selection (SelectionManager), Up vector,
+        Path Constraint (Free, Distance Along Path, Percent Along Path, Flip dimension),
+        Pitch/Yaw Control (Free, Follow Path: X/Y/Z, Flip) and Roll Control (Free, Up Vector,
+        Along Path: X/Y/Z, Flip)."""
         self.path_vertex, self.path_edges, self.path_upref = None, [], None
         self.path_box = QtWidgets.QWidget()
         self.path_box.setObjectName("FW_PathFields")
@@ -2575,11 +2627,11 @@ class MatePanel:
             self.path_value.setValue(50.0 if mode == "Along Path Percent" else 0.0)
         self.path_value.blockSignals(False)
         follow = self.path_axes["pitch"]["combo"].currentData() == "Follow Path"
-
+        # no greyed controls: each row shows when it applies (SolidWorks greys them)
         for b in list(self.path_axes["pitch"]["axes"].values()) + [self.path_axes["pitch"]["flip"]]:
             b.setVisible(follow)
         roll = self.path_axes["roll"]
-        roll["combo"].setVisible(follow)
+        roll["combo"].setVisible(follow)        # SolidWorks: roll control comes with Follow Path
         roll["label"].setVisible(follow)
         up = follow and roll["combo"].currentData() in ("Up Vector", "Along Path")
         for b in list(roll["axes"].values()) + [roll["flip"]]:
@@ -2742,8 +2794,8 @@ class MatePanel:
             w.blockSignals(False)
 
     def _coupler_fields(self, lay, kind):
-        ""
-
+        """SolidWorks' Rack Pinion (Pinion pitch diameter / Rack travel/revolution) and Screw
+        (Revolutions/mm / Distance/revolution): two choices, the value, and Reverse."""
         if not hasattr(self, "couplers"):
             self.couplers = {}
         key = kind.replace(" ", "")
@@ -2790,7 +2842,7 @@ class MatePanel:
         c["value"].setSuffix(unit)
 
     def _coupler_mode(self, kind):
-        ""
+        """The other choice: the same motion given the other way (SolidWorks converts the value)."""
         c = self.couplers[kind]
         old = c.get("mode", COUPLER_FIRST[kind])
         new = self._coupler_mode_of(kind)
@@ -2843,8 +2895,8 @@ class MatePanel:
             w.blockSignals(False)
 
     def _hinge_fields(self, lay):
-        ""
-
+        """SolidWorks' Hinge: Concentric Selections (the two round picks), Coincident Selections
+        (a flat face on each component) and Specify angle limits with Maximum and Minimum."""
         self.hinge_planes = []
         self.hinge_box = QtWidgets.QWidget()
         col = QtWidgets.QVBoxLayout(self.hinge_box)
@@ -2917,11 +2969,11 @@ class MatePanel:
             ac.hinge_limits(joint, self._hinge_limit_values(), self.hinge_angle_refs or None)
             if on and not self.hinge_angle_refs:
                 return  # typed before the Angle Selections: nothing turns yet (the values are their angle)
-            ac.solve(self.asm)
+            ac.solve(self.asm)      # outside the new limits: turned onto the nearer one (SolidWorks)
 
     def _hinge_angle_pick(self, ref):
-        ""
-
+        """Angle Selections: a face on each component; Maximum and Minimum are the angle
+        between them (SolidWorks), not FreeCAD's own zero."""
         comps = [r[0] for r in self.refs]
         g = ac.geometry(ac.element(*ref))
         if ref[0] not in comps or g is None or g[0] != "plane" \
@@ -2955,7 +3007,7 @@ class MatePanel:
             self._error(joint)
 
     def _type_tab(self, index):
-        ""
+        """Standard / Advanced / Mechanical: the tab's mate types show (SolidWorks 2024)."""
         self._tab(1 if getattr(self, "analysis_tab", False) else 0)
         if getattr(self, "tab_block", None) is not None:
             self.tab_block.sync()
@@ -3031,8 +3083,8 @@ class MatePanel:
         self.gear_reverse.blockSignals(False)
 
     def _header(self):
-        ""
-
+        """SolidWorks' Mate row is check, X, Undo and the pushpin (in: the PropertyManager stays
+        open for the next pair after the pop-up's check)."""
         try:
             view = self.list.window().findChild(QtWidgets.QWidget, "SWStyle_PMHeader")
         except RuntimeError:
@@ -3090,12 +3142,12 @@ class MatePanel:
 
     # ------------------------------------------------------------ the Analysis tab
     def _analysis_boxes(self):
-        ""
-
+        """SolidWorks' Analysis tab of a mate: Load Bearing Faces, Friction and Bushing. Kept on
+        the mate (FwMateAnalysis); Basic Motion and Motion Analysis use the friction and the bushing."""
         from . import asmphysics as ph
         out = []
-
-
+        # asmpkg348: SolidWorks shows only a Message group on the Analysis tab until there is a mate to
+        # give Motion Analysis properties (wording: SW-READ-LIST, Mate PM Analysis tab message)
         mb, lay = _box("Message")
         self.analysis_message = QtWidgets.QLabel(ANALYSIS_MESSAGE)
         self.analysis_message.setObjectName("FW_MateAnalysisMessage")
@@ -3139,7 +3191,7 @@ class MatePanel:
         self.mu.setSingleStep(0.01)
         self.mu.setValue(ph.friction(ph.MATERIALS[0], ph.MATERIALS[0]))
         lay.addWidget(self.mu)
-        row = QtWidgets.QHBoxLayout()
+        row = QtWidgets.QHBoxLayout()      # SolidWorks: the coefficient's slider, Slippery to Sticky
         self.mu_ends = (QtWidgets.QLabel("Slippery"), QtWidgets.QLabel("Sticky"))
         row.addWidget(self.mu_ends[0])
         self.mu_slider = QtWidgets.QSlider(Qt.Horizontal)
@@ -3164,7 +3216,7 @@ class MatePanel:
         self.bush_form = form
         self.bush_heads = []
         self.bush = {}
-
+        # SolidWorks' bushing: Translational and Torsional, each stiffness, damping and preload
         for key, label, suffix, value in (("k", "Translational stiffness:", " N/mm", 100.0),
                                           ("c", "Translational damping:", " N/(mm/s)", 1.0),
                                           ("p", "Preload force:", " N", 0.0),
@@ -3204,7 +3256,7 @@ class MatePanel:
 
     def _analysis_enable(self):
         self._mu_slider_sync()
-
+        # no greyed fields: each shows (with its caption) where it applies, as SolidWorks' options open
         on = self.friction_on.isChecked()
         for w in (self.fric_materials, self.fric_coef):
             w.setVisible(on)
@@ -3234,7 +3286,7 @@ class MatePanel:
             if w is getattr(self, "tabs_box", None):
                 show = True               # the four-tab block stays on the Analysis tab too
             # pkg312: the title bars too (Mate Selections, Mates, Options showed as empty folded boxes
-
+            # on the Analysis tab; SolidWorks shows only Load Bearing Faces, Friction and Bushing there)
             box = self._task_box(w)
             if box is not None:
                 boxes[box] = boxes.get(box, False) or show
@@ -3373,7 +3425,7 @@ class MatePanel:
 
     def clearSelection(self, doc):
         # FreeCAD clears the whole selection when a selected entity is clicked again (no Ctrl):
-
+        # the entity under the pointer is the one clicked; empty space keeps Mate Selections (SW)
         if doc not in ("", self.doc.Name) or getattr(self, "_unpicking", False) or self._gone() or not (self.refs or getattr(self, "width_sel", None) or getattr(self, "tab_sel", None)):
             return
         import time
@@ -3394,8 +3446,8 @@ class MatePanel:
         QtCore.QTimer.singleShot(0, lambda: selguard.quiet(lambda: self._unpick(obj, sub)))
 
     def _reclick_whole(self, root, sub):
-        ""
-
+        """FreeCAD's plain click on a picked face selects its whole component instead (clear, then
+        the component): SolidWorks takes the pick back out of Mate Selections. True when handled."""
         import time
         if time.monotonic() - getattr(self, "_cleared", -10.0) >= 0.3 or self.multi:
             return False
@@ -3421,14 +3473,14 @@ class MatePanel:
         return True
 
     def _unpick(self, root, sub):
-        ""
+        """SolidWorks: an entity clicked again leaves Mate Selections (the mate it made goes with it)."""
         if root is None or not sub or self.multi or self.editing is not None or getattr(self, "analysis_tab", False):
             return
         if self.kind == "Width":
             ref = ac.reference(self.asm, root, sub)
             if ref is not None and ref in self.width_sel + self.tab_sel:
                 if self.pending is not None:
-
+                    # the Width being shown goes with the entity (SW); the other picks stay
                     import UtilsAssembly
                     start = getattr(self, "start", None)
                     self.pending = None
@@ -3542,7 +3594,7 @@ class MatePanel:
         if len(self.refs) >= 2:
             return
         if self.refs and self.refs[0][0] == ref[0]:
-
+            # SolidWorks mates two different components. pkg303: the pick leaves the view too (it
             # stayed highlighted while Mate Selections did not list it), and the status bar says why
             doc_name, obj_name = self.doc.Name, root.Name
             QtCore.QTimer.singleShot(0, lambda: Gui.Selection.removeSelection(doc_name, obj_name, sub))
@@ -3596,8 +3648,8 @@ class MatePanel:
         return "%s<%d>@%s" % (kind, self.counts[kind], _pick_name(ref[0].Label))
 
     def _multi_pick(self, root, sub, ref):
-        ""
-
+        """SolidWorks: the first pick is the common reference; each later pick on another
+        component gets a mate to it, of the type chosen for all."""
         if self.common is None:
             self.common = ref
             self.multi_common.addItem(self._multi_name(ref))
@@ -3666,7 +3718,7 @@ class MatePanel:
         return made
 
     def _hold(self):
-        ""
+        """SolidWorks keeps every pick of the pair lit; FreeCAD's plain click drops the first."""
         lit = {(s.Object.Name, n) for s in Gui.Selection.getSelectionEx(self.doc.Name, 0)
                for n in s.SubElementNames}
         held = getattr(self, "_held", None)
@@ -3688,27 +3740,27 @@ class MatePanel:
                 name = self.names[ref] = "%s<%d>@%s" % (kind, self.counts[kind], _pick_name(comp.Label))
             item = QtWidgets.QListWidgetItem(name)
             self.list.addItem(item)
-            item.setSelected(True)
+            item.setSelected(True)     # SolidWorks shows the picks highlighted in the box
 
     def _fade(self, comp, element=""):
-        ""
-
-
-
-
-
+        """Options > Make first selection transparent (on, as in SolidWorks): the first pick's
+        component goes see-through until the mate is kept or dropped. Done with the component's
+        (App::Link's) own override material: the part file's look is never touched. A see-through
+        face shows the dark viewport through FreeCAD's selection blue, so the picked face gets a
+        solid copy drawn on top, lit the way FreeCAD lights a selection (the face's colour plus
+        the selection colour): the same light blue as the second pick's."""
         self._unfade()
         vobj = getattr(comp, "ViewObject", None)
         if vobj is None or not hasattr(vobj, "OverrideMaterial"):
             return
-        old = (vobj.OverrideMaterial, vobj.ShapeMaterial)
+        old = (vobj.OverrideMaterial, linkmat.get(vobj))
         try:
             source = getattr(getattr(comp, "LinkedObject", None), "ViewObject", None)
             colour = tuple((getattr(source, "ShapeColor", None) or (0.8, 0.8, 0.8))[:3])
             material = App.Material()
             material.DiffuseColor = colour
             material.Transparency = FADE_LEVEL
-            vobj.ShapeMaterial = material
+            linkmat.put(vobj, material)
             vobj.OverrideMaterial = True
             self.faded = (comp, old, self._solid_pick(comp, element, colour))
         except Exception as error:
@@ -3753,7 +3805,7 @@ class MatePanel:
         comp, old, node = self.faded
         if node is not None:
             try:
-                Gui.ActiveDocument.ActiveView.getSceneGraph().removeChild(node)
+                from . import scenedetach; scenedetach.detach_later(Gui.ActiveDocument.ActiveView.getSceneGraph(), node)
             except Exception as _fw_err:
                 _fw_log("asmpm.py:3433", _fw_err)
         source = getattr(getattr(comp, "LinkedObject", None), "ViewObject", None)
@@ -3769,13 +3821,13 @@ class MatePanel:
             comp, (override, material), node = self.faded
             self.faded = None
             try:
-                comp.ViewObject.ShapeMaterial = material
+                linkmat.put(comp.ViewObject, material)
                 comp.ViewObject.OverrideMaterial = override
             except Exception as _fw_err:
                 _fw_log("asmpm.py:3450", _fw_err)
             if node is not None:
                 try:
-                    Gui.ActiveDocument.ActiveView.getSceneGraph().removeChild(node)
+                    from . import scenedetach; scenedetach.detach_later(Gui.ActiveDocument.ActiveView.getSceneGraph(), node)
                 except Exception as _fw_err:
                     _fw_log("asmpm.py:3455", _fw_err)
 
@@ -3795,9 +3847,9 @@ class MatePanel:
             return p
 
     def _mid_mode(self):
-        ""
-
-
+        """With a Select Midpoint pick (SolidWorks: the edge's middle is a point): "points" with a
+        vertex or another midpoint, "plane" with a flat face, "axis" with a round face or edge; None
+        otherwise (the edge's line mates)."""
         mids = getattr(self, "mids", None) or {}
         if len(self.refs) != 2 or not any(tuple(r) in mids for r in self.refs):
             return None
@@ -3852,9 +3904,9 @@ class MatePanel:
         return out[0], out[1], {"offsets": offsets}
 
     def _point_pair(self):
-        ""
-
-
+        """Two points, one at least a Select Midpoint edge: SolidWorks offers the point mates. (FreeCAD
+        puts a straight edge's joint frame at its middle; a midpoint with a plane or an axis stays the
+        edge's line mates: FreeCAD's solver reads an edge as its line.)"""
         mids = getattr(self, "mids", None) or {}
         if len(self.refs) != 2 or not any(tuple(r) in mids for r in self.refs):
             return False
@@ -3872,7 +3924,7 @@ class MatePanel:
     def _enable(self, kinds):
         picks = bool(getattr(self, "refs", None))
         if not picks and getattr(self, "pending", None) is None:
-
+            # chosen first, then their picks: SolidWorks keeps the standard mates live before a pick
             kinds = tuple(kinds) + STANDARD + ("Distance", "Angle", "Width", "Symmetric", "Path Mate")
         # nothing greyed: a type that does not fit the picks says why when pressed (choose)
         self.allowed_kinds = tuple(kinds) if picks else None
@@ -3883,7 +3935,7 @@ class MatePanel:
                 self.group.setExclusive(False)
                 b.setChecked(False)
                 self.group.setExclusive(True)
-
+            # SolidWorks lists only the standard mates the picks allow (two flat faces: no Tangent, no Concentric)
             b.setVisible(fits)
             if kind in self.type_labels:
                 self.type_labels[kind].setEnabled(True)
@@ -3898,7 +3950,7 @@ class MatePanel:
     def _preview(self):
         s1, s2 = self.shapes()
         kinds = ac.allowed(s1, s2, self.refs)
-        kinds = self._mid_kinds(kinds)
+        kinds = self._mid_kinds(kinds)      # a Select Midpoint pick: SolidWorks' point mates
         self._enable(kinds)
         first, self.first_kind = getattr(self, "first_kind", None), None
         later = first if first in PRE_PICK else None
@@ -3912,7 +3964,7 @@ class MatePanel:
         elif self.kind == "Gear":
             self._gear_defaults()
         if first not in ("Distance", "Angle"):
-            self._measured()
+            self._measured()        # SolidWorks fills the distance and angle boxes with the picks' measure
         import UtilsAssembly
         self.start = UtilsAssembly.saveAssemblyPartsPlacements(self.asm)    # before the suggested mate moved them
         self.doc.openTransaction("Mate")
@@ -4029,7 +4081,7 @@ class MatePanel:
         for w in (self.alignment_label, self.aligned, self.anti):
             w.setEnabled(self.kind not in ac.MECHANICAL + ac.LIMITS + ("Symmetric", "Path Mate", asmcoupler.KIND) and bool(self.refs))  # no alignment for these
         self._follow_fade()
-
+        # both boxes live with the picks' measure, as SolidWorks: typing in one chooses its mate (_typed)
         self.distance.setEnabled(True)
         self.angle.setEnabled(True)
         joint = self.pending or self.editing
@@ -4041,7 +4093,7 @@ class MatePanel:
     ROLES = {"Cam": ("Cam Path:", "Cam Follower:"), "Rack Pinion": ("Rack:", "Pinion/Gear:")}
 
     def _roles(self):
-        ""
+        """Cam and Rack Pinion: which pick is which, as SolidWorks' Mate Selections shows them."""
         names = self.ROLES.get(self.kind)
         joint = self.pending or self.editing
         if names is None or len(self.refs) < 2 and joint is None:
@@ -4066,7 +4118,36 @@ class MatePanel:
             k = order[i]
             if k < len(texts):
                 w.addItem(texts[k])
+        cam = self.kind == "Cam"
+        self.cam_tangency.setVisible(cam)
+        extra = list(asmcam.path_of(joint)) if cam and joint is not None and ac.mate_type(joint) == "Cam" else []
+        if extra:
+            cam_ref = asmcam.refs_of(joint)[0]
+            for n, sub in enumerate(extra, 2):
+                self.role_lists[0].addItem("Tangent face %d@%s" % (n, _pick_name(cam_ref[0].Label)))
+        if cam:
+            self.cam_tangency.blockSignals(True)
+            self.cam_tangency.setChecked(bool(extra))
+            self.cam_tangency.blockSignals(False)
+        self.role_lists[0].setFixedHeight(_rows(self.role_lists[0], min(4, 1 + len(extra))))
         self.role_box.show()
+
+    def _cam_tangency(self, on):
+        """Select Tangency ticked: the cam path takes every face joined to the picked one through tangent
+        edges; unticked: the picked face only. The follower is put back on the cam."""
+        joint = self.pending or self.editing
+        if joint is None or ac.mate_type(joint) != "Cam":
+            return
+        cam = asmcam.refs_of(joint)[0]
+        names = asmcam.tangent_chain(cam[0], cam[1])[1:] if on else []
+        if list(asmcam.path_of(joint)) == names:
+            self._roles()
+            return
+        asmcam.set_path(joint, names)       # inside the PM's own Mate / Edit Mate step, as its other options
+        ac._mark(joint, ac.solve(self.asm))
+        if on and not names:
+            self._error_text("No face is joined to the cam path's face through a tangent edge.")
+        self._roles()
 
     def _popup(self, kinds):
         self._close_popup()
@@ -4099,9 +4180,18 @@ class MatePanel:
             self._title("Multiple mate")
             return
         joint = self.pending or self.editing
+        if kind == "Tangent" and self._coaxial_round(joint):
+            # RC1 crash guard: two round faces held on one axis (the suggested Concentric) crash
+            # FreeCAD's assembly solver when turned into a Tangent
+            self._error_text("%s cannot be made from two round faces on one axis. "
+                             "Pick other faces, or move a component off the axis first." % shown(kind))
+            b = self.type_buttons.get(self.kind)
+            if b is not None:
+                b.setChecked(True)
+            return
         allowed = getattr(self, "allowed_kinds", None)
         if allowed is not None and joint is not None and kind not in allowed and kind not in ("Width", "Path Mate", "Symmetric"):
-
+            # SolidWorks greys the types the picks cannot take; here the type says so when pressed
             self._error_text("%s cannot be made from these selections." % shown(kind))
             b = self.type_buttons.get(self.kind)
             if b is not None:
@@ -4158,7 +4248,7 @@ class MatePanel:
             joint = self.pending
         if joint is None:
             if kind in STANDARD + ("Distance", "Angle") + PRE_PICK and not getattr(self, "refs", None):
-
+                # SolidWorks: a mate type pressed before the picks is the one made from them
                 self.first_kind = kind
                 self.distance.setEnabled(kind == "Distance")
                 self.angle.setEnabled(kind == "Angle")
@@ -4180,7 +4270,7 @@ class MatePanel:
                 UtilsAssembly.restoreAssemblyPartsPlacements(self.asm, self.start)
         if kind == "Hinge":
             if ac.mate_type(joint) != "Hinge":
-
+                # SolidWorks' Hinge: the two round picks are its Concentric Selections; the
                 # flat faces come next (Coincident Selections). Shown as Concentric till then.
                 if ac.mate_type(joint) != "Concentric":
                     ac.change_mate(self.asm, joint, "Concentric", None, False, editing=joint is self.editing)
@@ -4193,7 +4283,8 @@ class MatePanel:
             self._error(joint)
             return
         if joint is self.pending and getattr(self, "start", None) and kind != self.kind \
-                and kind in ("Distance", "Angle", "Perpendicular") and ac.mate_type(joint) in ("Concentric", "Coincident"):
+                and (kind in ("Distance", "Angle", "Perpendicular") or mate_guard_on()) \
+                and ac.mate_type(joint) in ("Concentric", "Coincident"):
             # the suggested Concentric/Coincident put the picks on each other: from there a Distance
             # or Angle is degenerate (FreeCAD's solver can crash on it), so start from where they were
             import UtilsAssembly
@@ -4263,6 +4354,23 @@ class MatePanel:
         else:
             self._value_changed()
 
+    def _coaxial_round(self, joint):
+        """The mate holds two cylindrical faces on one axis (a Concentric)."""
+        if joint is None or not mate_guard_on():
+            return False
+        try:
+            if ac.mate_type(joint) != "Concentric":
+                return False
+            for r in (joint.Reference1, joint.Reference2):
+                el = ac.element(r[0], r[1][0])
+                g = ac.geometry(el)
+                if g is None or g[0] != "axis" or getattr(el, "ShapeType", "Face") != "Face":
+                    return False
+            return True
+        except Exception as _fw_err:
+            _fw_log("asmpm.py:coaxial guard", _fw_err)
+            return False
+
     def _value_changed(self, *args):
         if self.kind in ("Distance", "Angle", "Gear", "Rack Pinion", "Screw", "Profile Center"):
             self.choose(self.kind)
@@ -4283,7 +4391,7 @@ class MatePanel:
             self._mark_alignment()
 
     def _title(self, text):
-        ""
+        """SolidWorks titles the PropertyManager with the mate being made: Coincident1."""
         box = getattr(self, "tabs_box", None) or self.sel_box     # the first group holds the page's title
         box.setProperty("swstyle_pm_title", text)
         box.setProperty("swstyle_pm_icon", ICONS.get(self.kind, ("ASSEMBLIES_MATE",))[0]
@@ -4297,9 +4405,9 @@ class MatePanel:
             _fw_log("asmpm.py:_title", _fw_err)
 
     def _measured(self):
-        ""
-
-
+        """The two picks' measure in the Distance and Angle boxes, as SolidWorks shows them
+        (21.32mm, 0.00deg) before a Distance or Angle mate is chosen: parallel planes their normal
+        gap, anything else the closest distance; the angle between their normals or axes (acute)."""
         try:
             s1, s2 = ac.element(*self.refs[0]), ac.element(*self.refs[1])
             if s1 is None or s2 is None:
@@ -4416,7 +4524,7 @@ class MatePanel:
             ac.solve(self.asm)
 
     def _sel_menu(self, pos):
-        ""
+        """SolidWorks' right-click on Entities to Mate: Delete (the row), Clear Selections."""
         menu = QtWidgets.QMenu(self.list)
         menu.setObjectName("FW_MateSelectionsMenu")
         item = self.list.itemAt(pos)
@@ -4635,6 +4743,11 @@ class MatePanel:
             _fw_log("asmpm.py:4140", _fw_err)
         self._close_popup()
         self._unfade()
+        try:
+            from . import asmaltface
+            asmaltface.stop(self)
+        except Exception as _fw_err:
+            _fw_log("asmpm.py:alt face off", _fw_err)
         self._header_off()
 
     def _header_off(self):
@@ -4679,8 +4792,8 @@ ROTATE_MODES = ("Free Drag", "About Entity", "By Delta XYZ")
 
 
 def smart_mate(asm, first, ref):
-    ""
-
+    """SmartMates: the mate SolidWorks picks for the two entities (Concentric for round faces,
+    else Coincident...); first's component goes to ref's, which stays put."""
     if first is None or ref is None or ref[0] is first[0]:
         return None
     s1, s2 = ac.element(*first), ac.element(*ref)
@@ -4698,13 +4811,13 @@ def smart_mate(asm, first, ref):
         if temp:
             ac.fix(asm, ref[0])
         if peg is not None:
-
+            # SolidWorks' peg-in-hole: two circular edges get Concentric and Coincident (the flat
             # faces the edges bound)
             joint = ac.add_mate(asm, "Concentric", first, ref)
             second = ac.add_mate(asm, "Coincident", (first[0], peg[0]), (ref[0], peg[1]))
             if joint is not None and second is not None:
                 PEG[joint.Name] = (second.Name, (first[0], peg[0]), (ref[0], peg[1]))
-
+                # SolidWorks' circular pattern SmartMate (a flange): with the same hole pattern
                 # round both rims, a third mate (Concentric) lines up a pair of the holes
                 pair = pattern_holes(first, ref)
                 if pair is not None:
@@ -4932,10 +5045,10 @@ def about(start, now, frame, centre):
 
 
 class MoveComponentPanel:
-    ""
-
-
-
+    """SolidWorks' Move Component and Rotate Component. Free Drag: drag a component in the
+    graphics area (FreeCAD's active assembly moves it within what its mates leave). By Delta XYZ
+    and To XYZ Position move the picked components by typed values; the mates are solved
+    again afterwards, as SolidWorks' Standard Drag keeps them."""
 
     def __init__(self, asm, rotate=False):
         _track(self)
@@ -5051,7 +5164,7 @@ class MoveComponentPanel:
             box.setObjectName(name)
             box.setChecked(True)
             clay.addWidget(box)
-
+        # SolidWorks' Advanced Options group (shown with Collision Detection)
         self.highlight = QtWidgets.QCheckBox("Highlight faces")
         self.sound = QtWidgets.QCheckBox("Sound")
         self.ignore_complex = QtWidgets.QCheckBox("Ignore complex surfaces")
@@ -5078,7 +5191,7 @@ class MoveComponentPanel:
         self.adv.setObjectName("FW_MoveAdvanced")
         for box in (self.highlight, self.sound, self.ignore_complex, self.this_config):
             alay.addWidget(box)
-
+        # SolidWorks' Dynamic Clearance group: the clearance between the components picked shows
         # while dragging, and the drag can stop at a set clearance
         self.clear_group, clay2 = _box("Dynamic Clearance")
         self.clear_group.setObjectName("FW_DynClearance")
@@ -5104,7 +5217,7 @@ class MoveComponentPanel:
         self.clear_value.setDecimals(2)
         self.clear_value.setSuffix("mm")
         self.clear_value.setValue(10.0)
-        clay2.addWidget(self.clear_stop)
+        clay2.addWidget(self.clear_stop)        # SolidWorks: the clearance value on its own row below
         row.addSpacing(20)
         row.addWidget(self.clear_value, 1)
         clay2.addLayout(row)
@@ -5119,7 +5232,7 @@ class MoveComponentPanel:
         self.watch = asmcollide.install(self)
         self._option_changed()
         self.form = ([rot, move, opts] if rotate else [move, rot, opts]) + [self.adv, self.clear_group]
-        self.rotating = rotate
+        self.rotating = rotate      # SolidWorks' Rotate Component opens on Free Drag: a drag turns the component
         self._modes()
         self.comps = []
         Gui.Selection.addObserver(self, 0)
@@ -5133,7 +5246,7 @@ class MoveComponentPanel:
         if not hasattr(self, "dyn_box"):
             return          # still being built
         mode = self.option()
-
+        # SolidWorks: Check between (These / All components) under both Collision Detection and
         # Physical Dynamics; Stop at collision and Dragged part only under Collision Detection
         self.collide_box.setVisible(mode in ("Collision Detection", "Physical Dynamics"))
         for w in (self.stop_at, self.dragged_only):
@@ -5161,6 +5274,9 @@ class MoveComponentPanel:
                 _takes_over(w, self.clear_on, True)     # live: using one turns Dynamic Clearance on
         if not on:
             self.clear_now.setText("")
+            if getattr(self, "_fw_dynclear", None) is not None:
+                from . import dynclear
+                dynclear.clear(self)
 
     def _clearance_resume(self):
         """Components for Collision Check: the components picked so far; drag on."""
@@ -5171,11 +5287,25 @@ class MoveComponentPanel:
         self.clearance()
 
     def clearance(self):
-        ""
-
+        """The least distance between the first component checked and the others (None if fewer
+        than two), shown under the list as SolidWorks shows it beside the drag."""
         comps = [c for c in self.clear_comps if c in ac.components(self.asm)]
         if not self.clear_on.isChecked() or len(comps) < 2:
+            try:
+                from . import dynclear
+                dynclear.clear(self)
+            except Exception as _fw_err:
+                _fw_log("asmpm:dynclear", _fw_err)
             return None
+        try:
+            from . import dynclear              # the clearance as a dimension in the view (off by default)
+            if dynclear.enabled():
+                best = dynclear.show(self, comps)
+                if best is not None:
+                    self.clear_now.setText("Clearance: %.2fmm" % best)
+                return best
+        except Exception as _fw_err:
+            _fw_log("asmpm:dynclear", _fw_err)
         best = None
         for i, a in enumerate(comps):
             for b in comps[i + 1:]:
@@ -5214,10 +5344,10 @@ class MoveComponentPanel:
         return None
 
     def _free_turn(self, comp, start, now):
-        ""
-
-
-
+        """Rotate Component, Free Drag: the drag turns the component about its centre, as a trackball
+        (the axis square to the drag and to the view, one radian per half the component's size
+        dragged). It turns a step at a time from where its mates let the last step put it, so a
+        component mated flat on a face turns on that face, as SolidWorks'."""
         import math
         d = now.Base - start.Base
         key = (comp.Name, tuple(start.Base), tuple(start.Rotation.Q))
@@ -5310,9 +5440,9 @@ class MoveComponentPanel:
             _fw_log("asmpm.py:4658", _fw_err)
 
     def smart_pick(self, root, sub):
-        ""
-
-
+        """SmartMates: the first pick is on the component to move, the second the entity it mates
+        to; the mate SolidWorks would pick (Concentric for round faces, else Coincident) is added
+        and the mate pop-up's choices stay open in the Mate PM later."""
         ref = ac.reference(self.asm, root, sub)
         if ref is None:
             return None
@@ -5347,7 +5477,7 @@ class MoveComponentPanel:
         for spin in self.rot_spins:
             spin.setEnabled(rdelta)
         self.apply_rot.setEnabled(rdelta)
-
+        # SolidWorks shows the X/Y/Z fields and Apply only in the modes that use them
         to_xyz = self.move_mode.currentText() == "To XYZ Position"
         for grid, spins, button, on in ((getattr(self, "move_grid", None), self.move_spins, self.apply_move, delta),
                                         (getattr(self, "rot_grid", None), self.rot_spins, self.apply_rot, rdelta)):
@@ -5380,7 +5510,7 @@ class MoveComponentPanel:
                 comp = ref[0] if ref else (sel.Object if sel.Object in ac.components(self.asm) else None)
                 if comp is None and sub:
                     # a component picked in the tree (the flyout too): its row gives "Comp." with no
-
+                    # element, which ac.reference does not resolve (SolidWorks takes it into the list)
                     head = sel.Object.getSubObject(sub, retType=1) if hasattr(sel.Object, "getSubObject") else None
                     for c in ac.components(self.asm):
                         if c is head or c.Name == sub.split(".")[0] or (sub.endswith(".") and c.Name == sub.rstrip(".").split(".")[-1]):
@@ -5389,7 +5519,7 @@ class MoveComponentPanel:
                 if comp is not None and comp not in comps:
                     comps.append(comp)
                 if comp is not None and ref and ref[1].split(".")[-1].startswith("Vertex"):
-                    try:
+                    try:        # To XYZ Position: the picked point goes to X, Y, Z (SolidWorks)
                         v = ac.element(*ref[:2])
                         if v is not None and hasattr(v, "Point"):
                             points[comp.Name] = App.Vector(v.Point) - comp.Placement.Base
@@ -5529,6 +5659,12 @@ class MoveComponentPanel:
 
     def _finish(self):
         Gui.Selection.removeObserver(self)
+        if getattr(self, "_fw_dynclear", None) is not None:
+            try:
+                from . import dynclear
+                dynclear.clear(self)
+            except Exception as _fw_err:
+                _fw_log("asmpm:dynclear", _fw_err)
         from . import asmcollide
         asmcollide.remove(getattr(self, "watch", None))
         self.watch = None

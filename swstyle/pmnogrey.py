@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""NO DEAD CONTROLS on every PropertyManager page (PM thread):
 
+A control on the open page that is greyed out (setEnabled(False), or under an unchecked group) is hidden instead,
+with its row label, and comes back as soon as it can be used again. This covers the add-on's own pages and
+FreeCAD's own task panels shown as PropertyManagers alike, so a page never shows a box or button that does nothing.
 
+Left alone: the OK / Cancel buttons (a page that is not ready greys OK, as SolidWorks does), scroll bars, tab
+scroll arrows, the editor inside a spin box or drop-down, and anything a page marks with the Qt property
+"fw_keep_grey" (on the control or a parent).
 
-
-
-
-
-
-
-
-
-
-
+A form row's label whose field the page itself has hidden ("Up to:" while the end condition is Blind, "Distance 2:"
+for an equal-distance chamfer) is hidden with it too, and comes back with the field: a caption with nothing beside it
+is dead as well.
+"""
 
 _FW_SEEN = set()
 
@@ -85,7 +85,7 @@ def _skipped(w, view):
                 and not isinstance(p, QtWidgets.QScrollArea):
             return True
         if p.objectName() in HEADERS:
-            return True
+            return True     # the page header's OK / Cancel / pushpin: OK greyed until ready, as SolidWorks
         if p.property(KEEP):
             return True
         p = p.parentWidget()

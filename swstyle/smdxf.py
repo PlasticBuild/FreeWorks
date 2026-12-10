@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Export to DXF/DWG of a sheet metal flat pattern.
 
+Right-click Flat-Pattern > Export to DXF/DWG (or the Sheet Metal tab's button) asks for the file name,
+then opens the DXF / DWG Output PropertyManager, as SolidWorks does:
+- Export: Sheet metal (the flat pattern of the part), Faces/loops/edges (the outlines of the faces you
+  pick), Annotation views (the part's views on its TechDraw drawings, at full size: tick the ones to
+  export).
+- Entities To Export: Geometry and Bend lines (on), Hidden edges, Sketches, Bounding box, Library features
+  (the outlines of the part's stamps, FreeWorks' library punches) and Forming tools (the outlines of its
+  formed features), each on its own layer. The outlines are those on the flat face, where the flat
+  pattern keeps the part's place.
+- Output Alignment: a vertex for the origin and edges for the X and Y axes (optional).
+- Export Options: Single file or Separate files (one file per picked face).
+OK opens the DXF/DWG Cleanup window: the drawing on black, zoom buttons, Remove Entities with undo and
+redo, Save and Cancel. Save writes the file.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The part shows flat while the PropertyManager is open. The file is an ASCII DXF in millimetres, one layer per
+kind of entity: AutoCAD R2000-2002 with splines and ellipses kept as splines and ellipses (SolidWorks' default
+export options; parameters DXFVersion "R12" and DXFSplinesAsSplines false give R12 or polylines). DWG is not
+offered (no free DWG writer).
+"""
 
 _FW_SEEN = set()
 
@@ -58,7 +58,7 @@ LAYERS = {   # layer -> (DXF colour, line type)
     "LIBRARY_FEATURES": (6, "CONTINUOUS"),
     "FORMING_TOOLS": (4, "CONTINUOUS"),
 }
-
+# ticked by default: Geometry and Bend lines only (as SolidWorks opens the box). Hidden edges, Sketches
 # and Bounding box drew a cut's outline a second time (its sketch on top of its edges) and a frame round it
 ENTITIES = (("Geometry", "GEOMETRY", True, True), ("Hidden edges", "HIDDEN", False, True),
             ("Bend lines", "BEND_LINES", True, True), ("Sketches", "SKETCHES", False, True),
@@ -309,7 +309,7 @@ def drawing_views(body):
     return out
 
 
-
+# dxf90: SolidWorks' Annotation views of a part: its standard views (*Front, *Top, ...) and the current one,
 # drawn straight from the model (no drawing needed). name -> (direction to the viewer, X direction of the view)
 STANDARD_VIEWS = (("*Front", (0, -1, 0), (1, 0, 0)), ("*Back", (0, 1, 0), (-1, 0, 0)),
                   ("*Left", (-1, 0, 0), (0, -1, 0)), ("*Right", (1, 0, 0), (0, 1, 0)),
@@ -414,7 +414,7 @@ def face_entities(faces, origin=None, xaxis=None, yaxis=None):
 
 
 # ---------------------------------------------------------------- DXF (ASCII)
-
+# SolidWorks' Export Options > DXF/DWG: Version (AutoCAD R2000-2002 by default) and Splines (Export all splines as
 # splines, by default). R12 has no splines or ellipses: they go out as polylines.
 VERSIONS = ("R12", "R2000-2002")
 SPLINES = ("Export all splines as splines", "Export all splines as polylines")
@@ -423,8 +423,8 @@ LTYPES = (("CONTINUOUS", "Solid line", ()), ("DASHED", "Dashed __ __ __", (5.0, 
 
 
 def shared_options():
-    ""
-
+    """dxfopts91: SolidWorks keeps one Export > DXF/DWG page for parts, sheet metal and drawings: the drawings'
+    export options (drawexport) are the ones used here too. None when they cannot be read."""
     try:
         from . import drawexport
         return drawexport.options()
@@ -747,7 +747,7 @@ class Cleanup(QtWidgets.QDialog):
         self._draw()
 
     def set_pan(self, pan):
-        ""
+        """Select (rubber band) or Pan (drag), one of the two pressed as in SolidWorks."""
         self.view.setDragMode(QtWidgets.QGraphicsView.ScrollHandDrag if pan else QtWidgets.QGraphicsView.RubberBandDrag)
         self.buttons["select"].setChecked(not pan)
         self.buttons["pan"].setChecked(pan)
@@ -827,7 +827,7 @@ class Panel:
         global _LAST
         _LAST = self
         self.body, self.path = body, path
-
+        # dxf90: Save As DXF of any part (SolidWorks' DXF/DWG Output for a part that is not sheet metal:
         # Faces/loops/edges and Annotation views only)
         self.sheet = body is not None and body.TypeId == "PartDesign::Body" and smflatten.root(body) is not None
         self.shape = shape if shape is not None else body.Shape
@@ -932,7 +932,7 @@ class Panel:
         Gui.Selection.addObserver(self)
 
     def _preselected_faces(self):
-        ""
+        """Flat faces picked before Save As (SolidWorks starts Faces/loops/edges with them)."""
         out = []
         try:
             for sel in Gui.Selection.getSelectionEx(self.body.Document.Name):
@@ -1110,8 +1110,8 @@ def start(path=None):
 
 
 def start_part(doc, path, objs):
-    ""
-
+    """dxf90: Save As > Dxf of a part: SolidWorks' DXF / DWG Output PropertyManager (a sheet metal part
+    also offers its flat pattern), then the Cleanup window and Save."""
     try:
         if Gui.Control.activeDialog():
             Gui.Control.closeDialog()

@@ -1,10 +1,10 @@
-
-""
-
-
-
-
-
+# FreeWorks: the rest of SolidWorks' drawing Tools > Sketch Entities / Sketch Tools / Relations / Spline Tools.
+"""Drawing sketch entities and tools SolidWorks has in a drawing that drawsketch / drawsketchedit did not:
+3 Point Corner / Center Rectangle, Parallelogram, Centerpoint Straight Slot, 3 Point / Centerpoint Arc Slot,
+Tangent Arc, Partial Ellipse, Parabola, Conic, Style Spline; Segment, Extend, Split Entities, Jog Line,
+Construction Geometry, Make Path, Dissolve, Dynamic Mirror, Stretch Entities, Edit Polygon; Insert Spline Point;
+Scan Equal, Constrain All; Section Properties. They work on the same drawing sketch (a view's cosmetic lines,
+listed in SWSketchEntities) as the other drawing sketch tools."""
 
 _FW_SEEN = set()
 
@@ -155,7 +155,7 @@ def partial_ellipse(c, major, start, end, n=48):
 
 
 def parabola(focus, apex, start, end, n=40):
-    ""
+    """SolidWorks' Parabola: focus, apex, then the two ends (their offsets across the axis set its extent)."""
     p = _d(focus, apex)
     if p < EPS:
         return None
@@ -169,7 +169,7 @@ def parabola(focus, apex, start, end, n=40):
 
 
 def conic(a, c, b, rho=0.5, n=40):
-    ""
+    """SolidWorks' Conic: from a to c with its shoulder towards b; rho 0..1 (0.5 a parabola)."""
     rho = min(max(float(rho), 0.01), 0.99)
     wt = rho / (1.0 - rho)
     out = []
@@ -182,7 +182,7 @@ def conic(a, c, b, rho=0.5, n=40):
 
 
 def style_spline(ctrl, n=48):
-    ""
+    """A Bezier-style spline on its control polygon (SolidWorks' Style Spline: one span, the points pull it)."""
     if len(ctrl) < 2:
         return None
     m = len(ctrl) - 1
@@ -668,7 +668,7 @@ class SplitPanel(_PickPanel):
         parts = split_at(kind, pts, g)
         if parts:
             SE.replace(v, i, parts)
-            SE.add(v, "Point", [parts[0][1][-1]])
+            SE.add(v, "Point", [parts[0][1][-1]])       # SolidWorks marks the split with a point
 
 
 class JogLinePanel(SE._EditPanel):
@@ -932,8 +932,8 @@ def scan_equal(page):
 
 
 def show_section_properties(page):
-    ""
-
+    """Section Properties of the picked closed sketch outline (else the view's last one): area, perimeter and
+    centroid, in a box as SolidWorks shows them."""
     v, picks = _focus_or_sketch_view(page)
     poly = None
     if picks:
@@ -1035,7 +1035,7 @@ class _Command(SK._Command):
         if self.name == "FreeWorks_DrawDynamicMirror":
             return bool(DYNAMIC) or bool(SE.selected())
         if self.name in NEEDS_SKETCH:
-            return bool(SE.views_with_sketch(page))
+            return bool(SE.views_with_sketch(page))   # SolidWorks greys them until there is something to work on
         return True
 
     def Activated(self, *args):

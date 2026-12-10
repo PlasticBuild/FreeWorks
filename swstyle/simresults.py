@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-""
-
-
+"""The Results folder's and a result plot's right-click tools that SolidWorks has and the plot PMs do not cover:
+Solver Messages..., List Stress, Displacement, Strain..., Save All Plots as JPEG Files, and on a shown plot Print...,
+Save As... and Copy (the graphics area as a picture)."""
 import csv
 import os
 import tempfile

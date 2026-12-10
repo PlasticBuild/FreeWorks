@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Mass Properties report in the SolidWorks layout, computed from Part shapes.
 
+FreeCAD keeps lengths in millimetres and its inertia matrices per unit
+density about each solid's own centre of mass, so the totals here combine
+solids with the parallel axis theorem and scale by one density.
 
-
-
-
-
-
-
-
-
+While the box is open the graphics area shows the principal axes of inertia (Ix, Iy, Iz) at the
+centre of mass, with a purple ball for the centre, as SolidWorks does. Options... has SolidWorks'
+Use custom settings: Length, Mass and Per unit volume one by one, decimals, scientific notation, and
+the Accuracy level (the highest measures the exact shapes, lower ones a faceted copy, faster).
+"""
 
 _FW_SEEN = set()
 
@@ -32,14 +32,14 @@ from PySide import QtCore, QtGui, QtWidgets
 from . import paths
 from .widgets import ui_font
 
-DEFAULT_DENSITY = 1000.0
+DEFAULT_DENSITY = 1000.0   # kg/m^3, SolidWorks' density when no material is set
 INCLUDE_HIDDEN = False     # Include hidden bodies/components (the dialog's check box)
 DECIMALS = 2               # Options...: decimal places of the report
 SCIENTIFIC = False         # Options...: scientific notation
 NEGATIVE = False           # Options...: Inertia Tensor, Negative Tensor Notation (massprops-1119)
 OVERRIDE_META = "SWMassOverride"
 
-
+# SolidWorks unit systems: (length unit, its size in mm, plural name, mass unit, its size in g, plural name)
 SYSTEMS = {
     "MMGS": ("mm", 1.0, "millimeters", "g", 1.0, "grams"),
     "CGS": ("cm", 10.0, "centimeters", "g", 1.0, "grams"),
@@ -48,7 +48,7 @@ SYSTEMS = {
 }
 SINGULAR = {"millimeters": "millimeter", "centimeters": "centimeter", "meters": "meter", "inches": "inch",
             "feet": "foot", "grams": "gram", "kilograms": "kilogram", "pounds": "pound"}
-
+# Options > Use custom settings: Length, Mass and Per unit volume one by one, as in SolidWorks
 LENGTHS = {"Millimeters": ("mm", 1.0, "millimeters"), "Centimeters": ("cm", 10.0, "centimeters"),
            "Meters": ("m", 1000.0, "meters"), "Inches": ("in", 25.4, "inches"), "Feet": ("ft", 304.8, "feet")}
 MASSES = {"Grams": ("g", 1.0, "grams"), "Kilograms": ("kg", 1000.0, "kilograms"), "Pounds": ("lb", 453.59237, "pounds")}
@@ -78,7 +78,7 @@ def per_volume():
 
 
 def unit_system():
-    ""
+    """The document's unit system the SolidWorks way (MMGS, IPS...), from FreeCAD's schema."""
     try:
         from . import chrome
         names = chrome.schemas()
@@ -158,7 +158,7 @@ def _targets():
         except Exception:
             continue
         if getattr(obj, "FwWeldBead", "") or type(getattr(obj, "Proxy", None)).__name__ == "WeldBead":
-            continue
+            continue        # weld beads are counted only with Show weld bead mass, as in SolidWorks
         if _solids_of(obj):
             objs.append(obj)
     return objs, doc.Label
@@ -192,7 +192,7 @@ def _jacobi(m):
     return pairs
 
 
-
+# ---- materials assigned to bodies (SolidWorks: right-click a solid body > Material)
 BODY_MATERIAL, BODY_DENSITY = "FwBodyMaterial", "FwBodyDensity"
 
 
@@ -234,8 +234,8 @@ def assigned(objs, density, part_name=None):
 
 
 def edit_body_material(obj):
-    ""
-
+    """SolidWorks' body Material > Edit Material: the Material dialog, applying to this body (every library
+    and the user's custom materials). The quick list below stays as the fallback."""
     try:
         from . import materialdlg
         dlg = materialdlg.edit(body=obj)
@@ -255,7 +255,7 @@ def edit_body_material(obj):
 
 # Options > Accuracy level: Lower (faster) ... Higher (slower). The highest level measures the exact
 # shapes; the lower ones measure a faceted copy (deflection = this fraction of the solid's size),
-
+# so curved parts read a little less, quicker, as in SolidWorks.
 ACCURACY_LEVELS = 5
 DEFLECTION = {1: 0.03, 2: 0.01, 3: 0.003, 4: 0.0008}
 ANGLE = {1: 0.6, 2: 0.3, 3: 0.12, 4: 0.05}     # radians between facets
@@ -362,7 +362,7 @@ def overrides(doc, config=None):
         out = json.loads(meta.get(key, meta.get(OVERRIDE_META, "")) or "{}")
     except Exception:
         return {}
-
+    # SolidWorks: a centre of mass typed "As defined in" a coordinate system stays at those values in it, so it
     # follows when that coordinate system moves (mpcs-fix01); the global point is the fallback when it is gone
     # the coordinate system by its object name (a rename keeps it, mpcs-fix02), by label for files saved before
     local, label = out.get("center_local"), out.get("center_frame")
@@ -375,7 +375,7 @@ def overrides(doc, config=None):
 
 
 def _override_key(doc, config=None):
-    ""
+    """SolidWorks keeps Override Mass Properties for each configuration."""
     from . import fileprops
     return OVERRIDE_META + "@" + (config or fileprops.active_configuration(doc))
 
@@ -410,9 +410,9 @@ def set_overrides(doc, values, configs=None):
 
 
 def adjust(r, over=None, frame=None):
-    ""
+    """Applies SolidWorks' Override Mass Properties and 'Report coordinate values relative to'.
 
-
+    frame: the output coordinate system's global Placement, or None for the part origin."""
     if r is None:
         return None
     r = dict(r)
@@ -503,15 +503,15 @@ def _notation():
 
 
 def _positive(tensor):
-    ""
-
+    """Inertia tensor (negative products, as OCC returns it) in SolidWorks' positive notation; Options... >
+    Inertia Tensor > Negative Tensor Notation keeps OCC's signs."""
     if NEGATIVE:
         return [[tensor[i][j] for j in range(3)] for i in range(3)]
     return [[tensor[i][j] if i == j else -tensor[i][j] for j in range(3)] for i in range(3)]
 
 
 def _fmt(value):
-    ""
+    """The number as the report prints it; a value that rounds to zero prints 0.00, never -0.00 (SolidWorks)."""
     out = _fmt_raw(value)
     if out.startswith("-") and not any(c in "123456789" for c in out.split("e")[0]):
         out = out[1:]
@@ -534,8 +534,8 @@ def _fmt_raw(value):
 
 
 def _dens(value):
-    ""
-
+    """The density as SolidWorks prints it: at the document's decimals like every other value of the report
+    ("Density = 0.00 grams per cubic millimeter" for 0.001 g/mm^3; the unit words say which)."""
     return _fmt(value)
 
 
@@ -582,7 +582,7 @@ def weld_mass(doc, density):
 
 
 def _configuration(objs):
-    ""
+    """The configuration measured: the part's active one (SolidWorks), Default without a table."""
     try:
         from . import fileprops
         return fileprops.active_configuration(objs[0].Document) or "Default"
@@ -606,7 +606,7 @@ def report(objs, label, density, system=None, over=None, frame=None, frame_label
     lines.append("")
     mats = assigned(objs, density, part_name)
     if len(set((m[1], m[2]) for m in mats)) > 1:
-
+        # SolidWorks: bodies with different materials list each body's material and density
         lines.append("Assigned materials:")
         for body, name, value, vol in mats:
             lines.append("\t%s: %s, density = %s %s per cubic %s, mass = %s %s"
@@ -658,8 +658,8 @@ def report(objs, label, density, system=None, over=None, frame=None, frame_label
 
 
 class OptionsBox(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Mass/Section Property Options (massprops-1119): Units, Material Properties (Density), Accuracy level,
+    Inertia Tensor (Crossproduct Convention), Show output coordinate system in corner of window."""
 
     def __init__(self, parent=None, axis=True):
         super().__init__(parent)
@@ -701,7 +701,7 @@ class OptionsBox(QtWidgets.QDialog):
         form.addRow("Per unit volume:", self.volume)
         layout.addWidget(box)
         # Material Properties: the part's material gives the density (shown, nothing to edit); with no material the
-
+        # density is the one thing the report needs from here, so the box is live (SolidWorks greys it: no dead controls)
         try:
             from . import material
             value, name = material.current(App.ActiveDocument)
@@ -796,8 +796,8 @@ class OptionsBox(QtWidgets.QDialog):
 
 
 class OverrideBox(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' Override Mass Properties: mass, centre of mass (relative to a coordinate system you
+    pick) and moments of inertia, in the units the report uses (stored in g and mm)."""
 
     def __init__(self, doc, parent=None):
         super().__init__(parent)
@@ -829,7 +829,7 @@ class OverrideBox(QtWidgets.QDialog):
         self.center_on = QtWidgets.QCheckBox("Override center of mass (%s):" % length, self)
         self.center_on.setChecked(bool(old.get("center")))
         layout.addWidget(self.center_on)
-
+        # SolidWorks: the centre of mass is typed relative to the coordinate system picked here
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("As defined in:"))
         self.center_frame = QtWidgets.QComboBox(self)
@@ -887,9 +887,9 @@ class OverrideBox(QtWidgets.QDialog):
         self.center_frame.activated.connect(lambda *a: self.center_on.setChecked(True))
 
     def _scope_group(self, layout):
-        ""
-
-
+        """SolidWorks 2024 (read 44b): with two or more configurations, "Apply changes to:" This configuration
+        (default) / All configurations / Specify configurations, the configurations listed (the shown one picked), and
+        All / Reset for the list (shown with Specify configurations: no greyed buttons)."""
         self.scope = None
         names, active = [], None
         try:
@@ -1008,8 +1008,8 @@ COM_COLOUR = (0.75, 0.2, 0.75)
 
 
 class Triad:
-    ""
-
+    """SolidWorks draws the principal axes of inertia (Ix, Iy, Iz) as a triad at the centre of mass,
+    with a purple ball for the centre itself."""
 
     def __init__(self):
         self.view = None
@@ -1041,7 +1041,7 @@ class Triad:
         light = coin.SoLightModel()
         light.model = coin.SoLightModel.BASE_COLOR
         sep.addChild(light)
-        depth = coin.SoDepthBuffer()
+        depth = coin.SoDepthBuffer()      # drawn over the model, as SolidWorks does
         depth.test = False
         sep.addChild(depth)
         axes = []
@@ -1105,7 +1105,7 @@ class MassPropertiesDialog(QtWidgets.QDialog):
         self._axis_before = None
         self.triad = Triad()
         layout = QtWidgets.QVBoxLayout(self)
-
+        # SolidWorks 2024 (read live): the selection list with Options... at its right, then Override Mass Properties...
         # and Recalculate side by side, the check boxes, the frame, the report, and Help / Print... / Copy to Clipboard
         head = QtWidgets.QHBoxLayout()
         self.items = QtWidgets.QListWidget()
@@ -1324,7 +1324,7 @@ class MassPropertiesDialog(QtWidgets.QDialog):
         return getattr(self, "_mat", None) or part or paths.params().GetFloat("Density", DEFAULT_DENSITY)
 
     def _material(self):
-        ""
+        """The part's Material (tree row) sets the density, as in SolidWorks; with none, Options... > Density does."""
         try:
             from . import material
             value, name = material.current(App.ActiveDocument)
@@ -1357,10 +1357,10 @@ class MassPropertiesDialog(QtWidgets.QDialog):
                     row.setData(QtCore.Qt.UserRole, True)         # a picked item: right-click > Delete drops it
                     self.items.addItem(row)
             else:
-                self.items.addItem(title)
+                self.items.addItem(title)                         # nothing picked: the part, as SolidWorks lists it
             doc = App.ActiveDocument
             beads = bool(weld_beads(doc))
-            self.weld.setVisible(beads)
+            self.weld.setVisible(beads)         # SolidWorks shows the switch when there are weld beads
             weld = weld_mass(doc, self._stored()) if beads and self.weld.isChecked() else None
             try:
                 from . import material

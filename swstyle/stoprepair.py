@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Stop and Repair prompt (1000-hour recording fa6cc213).
 
+When a rebuild leaves a sketch with an error or a warning and other features are built on it,
+SolidWorks asks first: "Feature Sketch2 has a warning, which may cause subsequent features to
+fail. Would you like to repair Sketch2 before SOLIDWORKS rebuilds the subsequent features?",
+with Continue (Ignore Error) and Stop and Repair. Stop and Repair rolls the part back to the
+feature with the error and opens What's Wrong; the rollback bar's tooltip then says how to get
+back ("...right-click this bar and choose 'Roll To End'...").
 
+FreeCAD has already rebuilt the later features when it finishes a recompute, so here the
+question comes right after it, about the sketches that recompute rebuilt. Continue leaves the
+part as it is; Stop and Repair moves the rollback bar above the first feature built on the
+sketch, so the later features drop out until the sketch is fixed, and opens What's Wrong.
+Asked only while What's Wrong's "Display What's Wrong during rebuild" is on, as SolidWorks.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Features ask the same way: a feature that was changed and now fails ("Feature Fillet1 has an
+error...") with features built after it. Stop and Repair rolls back above the first of them, so the
+rebuild stops at the first error, as SolidWorks' does.
+"""
 
 _FW_SEEN = set()
 
@@ -54,7 +54,7 @@ def problem(sketch):
         if sketch.ConflictingConstraints or sketch.MalformedConstraints:
             return "an error"
         if sketch.RedundantConstraints:
-            return "a warning"
+            return "a warning"      # FreeCAD calls the sketch Invalid too; SolidWorks warns
         if "Invalid" in sketch.State:
             return "an error"
     except Exception as _fw_err:
@@ -158,7 +158,7 @@ def stop_and_repair(sketch):
 
 
 def _rolled_back(obj):
-    ""
+    """Under the rollback bar: SolidWorks does not rebuild it, so it does not ask about it."""
     try:
         from . import editguard
         return editguard.rolled_back(obj)
@@ -167,9 +167,9 @@ def _rolled_back(obj):
 
 
 def _mend(doc, obj):
-    ""
-
-
+    """A feature that only lost an element name (FreeCAD renames edges when a feature is put in
+    above it): the edge is found again before asking, as SolidWorks never shows that error.
+    True when it tried."""
     try:
         from . import rebuildretry, persistrefs
         lost = rebuildretry.lost_names(doc)
@@ -192,7 +192,7 @@ def _mend(doc, obj):
 
 
 _told = {}       # (document, feature) -> the trouble the question was last asked about
-
+# properties FreeWorks writes itself while it mends a rebuild (picks found again, the stand-in shape
 # of a failed feature): no edit by the user, so no reason to ask the same question once more
 OWN = frozenset(("Base", "Profile", "AttachmentSupport", "Support", "AddSubShape", "SuppressedShape", "PreviewShape"))
 
@@ -224,7 +224,7 @@ def after_recompute(doc, names):
     try:
         gdoc = Gui.getDocument(doc.Name)
         if gdoc is not None and gdoc.getInEdit() is not None:
-            return None
+            return None        # still editing: SolidWorks asks once the sketch is closed
     except Exception as _fw_err:
         _fw_log("stoprepair.py:207", _fw_err)
     _still_wrong(doc)
@@ -237,7 +237,7 @@ def after_recompute(doc, names):
         if kind and _mend(doc, sketch):
             kind = feature_problem(sketch)
         if kind and built_on(sketch):
-
+            # SolidWorks asks when the error comes up, not again on every later rebuild while the
             # feature stays as it is (What's Wrong still lists it). A change of the feature itself
             # that leaves it failing asks again (the observer forgets it then).
             trouble = _trouble(sketch, kind)

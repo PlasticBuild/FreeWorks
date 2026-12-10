@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' feature tip: hovering the model names the feature that made what is under the pointer.
 
-
-
-
-
-
-
-
-
-
-
-
-
+In a sketch, SolidWorks turns a hovered model edge or vertex orange (FreeCAD's own preselection
+colour does that here) and shows a small tooltip with the name of the feature that made it,
+such as "Base-Flange1" (1000-hour video study 04), and for a hovered face too ("Boss-Extrude1"
+on a bore while sketching, recording 89dcda7d). Outside a sketch it does the same after the pointer
+rests a moment ("Revolve1" on a bore face, "Boss-Extrude4" on a flange edge, recording 8f5e70cb).
+With "Display temporary axes upon hover over cylindrical faces" on, a round face also shows its
+axis as a blue dash-dot line, in a sketch or not.
+Here the tooltip follows FreeCAD's preselection: the feature is the first one in its body whose
+shape has that face, edge or corner, so an edge a Pad made still names the Pad after later
+features. Off with the FeatureTip parameter; the axis with TempAxisHover (default off, as
+SolidWorks).
+"""
 
 _FW_SEEN = set()
 
@@ -33,7 +33,7 @@ from PySide import QtCore, QtGui, QtWidgets
 from . import contextbar, paths
 
 PARAM = "FeatureTip"           # addon parameter (default on)
-AXIS_PARAM = "TempAxisHover"
+AXIS_PARAM = "TempAxisHover"   # addon parameter (default off, as SolidWorks)
 DWELL_MS = 400                 # outside a sketch the tip waits for the pointer to rest
 AXIS_COLOUR = (0.1, 0.2, 0.85)
 TOL = 1e-6
@@ -200,7 +200,7 @@ def feature_of(obj, sub):
     except Exception as _fw_err:
         _fw_log("edgetip.py:search", _fw_err)
         return named or owner
-
+    # changed by a later feature (a plate's top face with holes cut through it): SW names the earliest feature
     # it is what is left of; only items whose cached box holds it get the costly check
     if kind != "Vertex":
         try:
@@ -232,9 +232,9 @@ def _samples(shape):
 
 
 def _part_of(shape, item):
-    ""
-
-
+    """`shape` is what a later cut left of `item` (same kind of surface or curve, smaller or the
+    same, all on it): a plate's top face with a hole cut through it is still the plate's face, the
+    way SW names the feature that made it."""
     try:
         kind = "Surface" if shape.ShapeType == "Face" else "Curve"
         if type(getattr(shape, kind)).__name__ != type(getattr(item, kind)).__name__:
@@ -315,7 +315,7 @@ class _Axis:
     def hide(self):
         if self.root is not None:
             try:
-                self.view.getSceneGraph().removeChild(self.root)
+                from . import scenedetach; scenedetach.detach_later(self.view.getSceneGraph(), self.root)   # issue #17
             except Exception as _fw_err:
                 _fw_log("edgetip.py:169", _fw_err)
         self.root = self.view = None
@@ -400,7 +400,7 @@ class FeatureTip(QtCore.QObject):
 
     def show(self, doc, obj, sub):
         if _handle_busy():
-            self.hide()
+            self.hide()             # on a drag arrow or dragging one: SW shows no feature tip
             return
         sketch = contextbar.sketch_in_edit()
         try:

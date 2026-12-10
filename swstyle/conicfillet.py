@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Asymmetric fillet and its fillet profiles (Conic Rho, Conic Radius, Curvature
+Continuous), which FreeCAD's Fillet (circular, one radius) does not have.
 
+Each picked edge (a face: its edges) is rounded by a profile that runs from a point on one of
+its faces to a point on the other, tangent to both:
 
+- Circular: the arc (Asymmetric: the ellipse through the two distances, which is the circle
+  stretched along each face).
+- Conic Rho: the conic with that rho (0.5 a parabola, less flatter, more fuller).
+- Conic Radius: the conic whose radius of curvature at its middle is the given radius.
+- Curvature Continuous: a curve whose curvature is zero where it meets the faces, so the blend
+  has no curvature jump (smoother than an arc).
 
+Symmetric: the profile meets each face at R / tan(half the angle between the faces), where a
+circular fillet of radius R would. Asymmetric: at Distance 1 on the edge's first face and
+Distance 2 on the other (Reverse swaps them).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The profile is swept along the edge and the piece between it and the edge is cut away (or
+added, on an inside edge). Straight edges between flat faces only; corners where two of these
+meet are mitred, not blended.
+"""
 
 _FW_SEEN = set()
 
@@ -149,8 +149,8 @@ def supported(shape, edges):
 
 
 def tangent_continued(shape, edges):
-    ""
-
+    """True when a picked edge runs on, tangentially, into a sharp edge that is not picked:
+    FreeCAD's fillet would follow it, SolidWorks with Tangent propagation off stops."""
     for e in edges:
         for v in e.Vertexes:
             d = _direction_at(e, v)
@@ -303,7 +303,7 @@ def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_rad
         if len(faces) != 2:
             raise RuntimeError("A fillet edge must be between two faces.")
         if reverse and chamfer_angle:
-
+            # Angle Distance: Flip direction measures the distance on the other face (SolidWorks);
             # swapping the distances does nothing there, the second one comes from the angle
             faces = [faces[1], faces[0]]
             first, second = d1, d2
@@ -443,8 +443,8 @@ def _angle_reach(d, angle):
 
 
 def _without_features(base, edges, reach):
-    ""
-
+    """Keep features off (SolidWorks' Chamfer Options): the bosses and cuts inside the chamfer's
+    reach are taken out first (setbackfillet's defeaturing), and the edges found again."""
     from . import setbackfillet
     pairs = [(i, reach) for i, b in enumerate(base.Edges, 1) if any(b.isSame(e) for e in edges)]
     clean, new_pairs = setbackfillet.without_features(base, pairs)
@@ -454,8 +454,8 @@ def _without_features(base, edges, reach):
 
 
 def _put_back(base, clean, done):
-    ""
-
+    """Keep features on: the chamfer made as if the bosses and cuts were not there, then they go
+    back on (SolidWorks), as setbackfillet.keep_features does for fillets."""
     out = done
     added, taken = base.cut(clean), clean.cut(base)
     if added.Volume > 1e-9:

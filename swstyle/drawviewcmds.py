@@ -1,4 +1,4 @@
-
+# FreeWorks: the commands of SolidWorks' drawing view right-click menu (stock FreeCAD TechDraw).
 """Lock View Position, Alignment (Align Horizontal/Vertical to Origin or by Center, Break and Default Alignment),
 Tangent Edge (Visible / With Font / Removed), Hide / Show, Open the model, and the view's Properties dialog.
 They act on the views picked on the sheet; the right-click thread puts them in the menu."""
@@ -83,7 +83,7 @@ def align(view, target, axis, by="Center"):
 
 
 def default_parent(view):
-    ""
+    """The view a projected/section/auxiliary view was made from (SolidWorks' default alignment)."""
     for o in view.InList:
         if o.TypeId == "TechDraw::DrawProjGroup":
             anchor = getattr(o, "Anchor", None)
@@ -100,10 +100,52 @@ def default_parent(view):
     return None
 
 
+# SolidWorks keeps a section view cut by an angled line (and an auxiliary view) in line with its parent along the
+# arrows: it slides only that way and follows the parent; Default Alignment puts it back on that line. On: so here.
+# Off (as shipped): an angled section view is free, and Default Alignment lines such views up across or down.
+ALIGN_ALONG_ARROWS = False
+SECTION_TYPES = ("TechDraw::DrawViewSection", "TechDraw::DrawComplexSection")
+
+
+def _along_arrows(view, parent):
+    """ALIGN_ALONG_ARROWS: True when view's default alignment with parent is along its arrows (an auxiliary view, or
+    a section view cut by a line that is neither across nor down)."""
+    if not ALIGN_ALONG_ARROWS or parent is None:
+        return False
+    if not (getattr(view, "SWAuxiliary", "") or view.TypeId in SECTION_TYPES):
+        return False
+    return _along(view, parent) is not None and _axis_of(view, parent) is None
+
+
+def _axis_of(view, parent):
+    """Horizontal / Vertical when view looks straight across / down parent, else None."""
+    try:
+        dv = App.Vector(view.Direction)
+        dv.normalize()
+        pd, px, py = D.view_frame(parent)
+        if abs(dv.dot(px)) > 0.999:
+            return "Horizontal"
+        if abs(dv.dot(py)) > 0.999:
+            return "Vertical"
+    except Exception as _fw_err:
+        _fw_log("drawviewcmds.py:axis of", _fw_err)
+    return None
+
+
 def default_alignment(view):
     parent = default_parent(view)
     if parent is None:
         return False
+    if _along_arrows(view, parent):
+        for name in ("SWAlignedTo", "SWAlignment"):
+            if name in view.PropertiesList:
+                setattr(view, name, "")
+        if "SWAlignmentBroken" in view.PropertiesList:
+            view.SWAlignmentBroken = False
+        install_alignment()
+        keep_aligned(view)
+        view.Document.recompute()
+        return True
     px, py = D.view_position(parent)
     x, y = D.view_position(view)
     axis = "Horizontal" if abs(x - px) >= abs(y - py) else "Vertical"
@@ -119,7 +161,7 @@ def break_alignment(view):
     view.SWAlignmentBroken = True
 
 
-
+# SolidWorks keeps aligned views in line: a projected view (or one aligned with Align Horizontal / Vertical)
 # follows the view it is aligned with, and dragging it slides it along the alignment only, until Break Alignment.
 def alignment_of(view):
     """(target, axis, by) the view is kept in line with, else None: an Align command's own alignment, else the
@@ -139,8 +181,10 @@ def alignment_of(view):
     parent = default_parent(view)
     if parent is None or not parent.isDerivedFrom("TechDraw::DrawViewPart"):
         return None
+    if ALIGN_ALONG_ARROWS and view.TypeId in SECTION_TYPES and _along_arrows(view, parent):
+        return parent, "Along", "Origin"        # an angled section: in line along its arrows, as an auxiliary view
     if getattr(view, "SWAuxiliary", ""):
-
+        # SolidWorks: an auxiliary view stays in line with its parent along its arrow (square to the reference
         # edge), slides only that way, and follows the parent
         return (parent, "Along", "Origin") if _along(view, parent) is not None else None
     try:
@@ -245,6 +289,9 @@ class _AlignObserver:
     pending = {}            # doc name -> view names moved
 
     def slotChangedObject(self, obj, prop):
+        if prop == "SWParent" and TANGENT_FOLLOWS_PARENT:
+            _tangents_later(obj)            # a view just made from another: its parent's tangent edges
+            return
         if prop not in ("X", "Y") or _AlignObserver.busy:
             return
         try:
@@ -268,6 +315,25 @@ class _AlignObserver:
         if not _AlignObserver.scheduled:
             _AlignObserver.scheduled = True
             QtCore.QTimer.singleShot(0, _flush_alignment)
+
+
+def _tangents_later(obj):
+    """After the view is finished (its style applied, still in the PM's Undo step): inherit_tangents."""
+    try:
+        key = (obj.Document.Name, obj.Name)
+        if getattr(obj.Document, "Restoring", False) or getattr(obj.Document, "Transacting", False):
+            return
+    except Exception:
+        return
+
+    def run():
+        try:
+            v = App.getDocument(key[0]).getObject(key[1])
+            if v is not None and inherit_tangents(v):
+                v.Document.recompute()
+        except Exception as _fw_err:
+            _fw_log("drawviewcmds.py:inherit tangents", _fw_err)
+    QtCore.QTimer.singleShot(0, run)
 
 
 def _flush_alignment():
@@ -363,10 +429,75 @@ def tangent_mode(v):
     return mode
 
 
+# SolidWorks: tangent edge display is part of a view's display style, so a projected, auxiliary or section view
+# that uses its parent's style shows its parent's tangent edges: it takes them when it is made, and changing the
+# parent's tangent edges changes theirs (and their children's in turn). A view whose style was set on its own keeps
+# its own. Off: a new view takes System Options' tangent edges and a parent's change stays on the parent.
+TANGENT_FOLLOWS_PARENT = False
+_TANGENT_BUSY = []
+
+
+def uses_parent_style(v):
+    return getattr(v, "SWStyleFromParent", "1") == "1"
+
+
+def style_children(v):
+    """The views made from v (projected, auxiliary, section, a projection group's views) that use its style."""
+    out = []
+    for o in getattr(v, "Document", None).Objects if getattr(v, "Document", None) is not None else []:
+        try:
+            if o is v or not o.isDerivedFrom("TechDraw::DrawViewPart"):
+                continue
+        except Exception:
+            continue
+        if default_parent(o) is v and uses_parent_style(o):
+            out.append(o)
+    return out
+
+
+def tangent_followers(v, children=None):
+    """v's children that use its style, their children in turn (each once, v left out)."""
+    children = children or style_children
+    out, seen, todo = [], {id(v)}, [v]
+    while todo:
+        for c in children(todo.pop(0)):
+            if id(c) not in seen:
+                seen.add(id(c))
+                out.append(c)
+                todo.append(c)
+    return out
+
+
+def inherit_tangents(v):
+    """A new child view takes its parent's tangent edges (when it uses the parent's style). True when changed."""
+    parent = default_parent(v)
+    if parent is None or not uses_parent_style(v):
+        return False
+    mode = tangent_mode(parent)
+    if tangent_mode(v) == mode:
+        return False
+    set_tangent_edges(v, mode)
+    return True
+
+
 def set_tangent_edges(v, mode):
-    ""
+    """SolidWorks' Tangent Edge setting of a view: Visible (solid lines), With Font (the tangent edge line font,
+    phantom and thin, as drawn here) or Removed. TANGENT_FOLLOWS_PARENT: the views using its style follow."""
+    _set_tangent_edges(v, mode)
+    if TANGENT_FOLLOWS_PARENT and not _TANGENT_BUSY:
+        _TANGENT_BUSY.append(v)
+        try:
+            for c in tangent_followers(v):
+                if tangent_mode(c) != mode:
+                    _set_tangent_edges(c, mode)
+        except Exception as _fw_err:
+            _fw_log("drawviewcmds.py:tangent followers", _fw_err)
+        finally:
+            _TANGENT_BUSY.pop()
 
 
+def _set_tangent_edges(v, mode):
+    # SolidWorks' fourth row, Tangent Edges With Hidden Ends: visible tangent edges cut back at their ends (the
     # Hide Ends setting); the other three rows turn Hide Ends off (drawings-land285)
     ends = mode == "With Hidden Ends"
     if ends:
@@ -385,7 +516,7 @@ def set_tangent_edges(v, mode):
     v.recompute()
 
 
-TANGENT_STYLE = 5
+TANGENT_STYLE = 5          # TechDraw line style: dash-dot-dot (SolidWorks' tangent edge font is Phantom)
 TANGENT_WEIGHT = 0.18
 
 
@@ -425,9 +556,33 @@ def _tangent_lines(v):
     return out
 
 
+def _doc_font():
+    try:
+        from . import drawdocprops as DP
+        return bool(getattr(DP, "LINE_FONT_TANGENT", False))
+    except Exception:
+        return False
+
+
+def tangent_font(v):
+    """(TechDraw line style, weight mm) of the With Font tangent lines: Document Properties > Line Font > Tangent
+    Edges With Font while drawdocprops.LINE_FONT_TANGENT is on, else phantom 0.18 mm, as before."""
+    try:
+        from . import drawdocprops as DP
+        if getattr(DP, "LINE_FONT_TANGENT", False):
+            return DP.tangent_font(v.Document)
+    except Exception as _fw_err:
+        _fw_log("drawviewcmds.py:tangent font", _fw_err)
+    return TANGENT_STYLE, TANGENT_WEIGHT
+
+
 def font_tangents(v, on=True):
     """Tangent Edges With Font: the view's tangent edges as phantom cosmetic lines (kept in SWTangentCosmetics)."""
     from . import drawannot as DA
+    style, weight = tangent_font(v)
+    if _doc_font() or "SWTangentFont" in getattr(v, "PropertiesList", ()):
+        _prop(v, "SWTangentFont", doc="the Line Font the tangent lines were drawn in (style|weight)")
+        v.SWTangentFont = "%d|%g" % (int(style), float(weight))
     _prop(v, "SWTangentCosmetics", "App::PropertyStringList", "the tangent edge lines (With Font)")
     for tag in list(v.SWTangentCosmetics or []):
         try:
@@ -435,18 +590,18 @@ def font_tangents(v, on=True):
         except Exception as _fw_err:
             _fw_log("drawviewcmds.py:360", _fw_err)
     tags = []
-    if on:
+    if on and style:                         # Line Font NoLine: no tangent lines
         for pts in _tangent_lines(v):
             for a, b in zip(pts[:-1], pts[1:]):
                 if (b - a).Length < 1e-6:
                     continue
                 try:
-                    tag = DA._styled(v, v.makeCosmeticLine(a, b), TANGENT_STYLE)
+                    tag = DA._styled(v, v.makeCosmeticLine(a, b), style)
                     ce = v.getCosmeticEdge(tag)
                     fmt = ce.Format
                     if isinstance(fmt, dict):
                         fmt = dict(fmt)
-                        fmt["weight"] = TANGENT_WEIGHT
+                        fmt["weight"] = weight
                         ce.Format = fmt
                         if hasattr(v, "replaceCosmeticEdge"):
                             v.replaceCosmeticEdge(ce)
@@ -466,7 +621,7 @@ def refresh_tangents(v):
 
 
 def open_model(v):
-    ""
+    """Brings the model's window forward (SolidWorks: Open <part>)."""
     srcs = DV.source_shapes(v)
     if not srcs:
         return None
@@ -496,7 +651,7 @@ def open_model(v):
     return doc
 
 
-HIDDEN_STYLE = 2
+HIDDEN_STYLE = 2           # TechDraw line style: dashed (SolidWorks' hidden line font)
 
 
 def _frame_shape(v, shapes):
@@ -515,8 +670,8 @@ def _frame_shape(v, shapes):
 
 
 def hidden_lines_of(v, names):
-    ""
-
+    """The hidden lines of the view's components named (SolidWorks' Show Hidden Edges): the whole view's hidden
+    lines that lie on those components, in the view's 2D frame (unscaled, centred, Y up): [[points]]."""
     import Part
     import TechDraw
     comps = DV.components(DV.source_shapes(v))
@@ -590,8 +745,241 @@ def show_hidden_edges(v, names):
     return v.SWHiddenOfCosmetics
 
 
+# SolidWorks' Drawing View Properties > Hide/Show Components (assembly views): every component of the assembly, the
+# ticked ones hidden in this view and the views drawn from it (the assembly itself is not changed). Off (as shipped):
+# no tab; components are hidden with the view right-click as before.
+VIEW_HIDE_COMPONENTS = False
+
+
+def hide_show_rows(v):
+    """(rows [(name, label)], hidden names) of an assembly view's Hide/Show Components tab; None for a part view."""
+    from . import asmdrawing as AD
+    asm = AD.assembly_of_view(v)
+    if asm is None:
+        return None
+    try:
+        comps = DV.components([asm])
+    except Exception as _fw_err:
+        _fw_log("drawviewcmds.py:hide show rows", _fw_err)
+        comps = []
+    rows, seen = [], set()
+    for c in comps:
+        if c["name"] not in seen:
+            seen.add(c["name"])
+            rows.append((c["name"], c.get("label") or c["name"]))
+    vm = AD.model_of(v)
+    hidden = [n for n in (list(getattr(vm, "HiddenComponents", []) or []) if vm is not None else [])]
+    for n in hidden:                    # a hidden component the list does not show (no shape now): still listed
+        if n not in seen:
+            o = asm.Document.getObject(n) if hasattr(asm.Document, "getObject") else None
+            rows.append((n, getattr(o, "Label", n)))
+            seen.add(n)
+    return rows, hidden
+
+
+def set_hidden_components(v, names):
+    """The components named hidden in the assembly view v and the views drawn from it, inside the caller's undo
+    step (the view model's parts are made or dropped now, as the right-click Hide Component does). False when
+    nothing changes."""
+    from . import asmdrawing as AD
+    got = hide_show_rows(v)
+    if got is None or set(names) == set(got[1]):
+        return False
+    AD.apply_view(AD._top(v), hidden=list(names))
+    doc = v.Document
+    doc.recompute()
+    try:
+        for vm in [o for o in doc.Objects if getattr(o, "FwKind", "") == "FwDrawingViewModel"]:
+            if DV.splits(vm):
+                DV.sync_parts(doc, vm)
+        doc.recompute()
+    except Exception as error:
+        App.Console.PrintLog("FreeCAD: view model parts: %s\n" % error)
+    return True
+
+
+# SolidWorks' Hide Behind Plane (assembly drawing views): the components behind a plane (a model plane, or the
+# view's own plane through the model's centre), moved by Distance and turned by Flip direction, are hidden in the view
+# and the views drawn from it; "Partially behind" also hides the ones the plane cuts. Reached from Hide/Show
+# Components (Hide Behind Plane...) and the FreeWorks_DrawHideBehindPlane command. Off (as shipped): neither.
+HIDE_BEHIND_PLANE = False
+VIEW_PLANE = "View plane"
+
+
+def _xyz(p):
+    return (float(p.x), float(p.y), float(p.z))
+
+
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _unit(a):
+    n = _dot(a, a) ** 0.5
+    return (a[0] / n, a[1] / n, a[2] / n) if n > 1e-12 else None
+
+
+def plane_choices(v):
+    """[(name, (point, normal))] the Hide Behind Plane box offers for view v: the view's own plane (normal toward the
+    viewer, through the model's centre), then the assembly's origin and datum planes (global placement)."""
+    from . import asmdrawing as AD
+    out = []
+    try:
+        d = _unit(_xyz(D.view_frame(v)[0]))
+        c = _xyz(DV.model_centre(v))
+        if d is not None:
+            out.append((VIEW_PLANE, (c, d)))
+    except Exception as _fw_err:
+        _fw_log("drawviewcmds.py:view plane", _fw_err)
+    asm = AD.assembly_of_view(v)
+    doc = getattr(asm, "Document", None)
+    for o in (list(getattr(doc, "Objects", []) or []) if doc is not None else []):
+        if getattr(o, "TypeId", "") not in ("App::Plane", "PartDesign::Plane", "Part::DatumPlane"):
+            continue
+        try:
+            pl = o.getGlobalPlacement() if hasattr(o, "getGlobalPlacement") else o.Placement
+            n = _unit(_xyz(pl.Rotation.multVec(App.Vector(0, 0, 1))))
+            if n is not None:
+                out.append((o.Label, (_xyz(pl.Base), n)))
+        except Exception as _fw_err:
+            _fw_log("drawviewcmds.py:plane %s" % getattr(o, "Name", ""), _fw_err)
+    return out
+
+
+def _corners(box):
+    return [(x, y, z) for x in (box.XMin, box.XMax) for y in (box.YMin, box.YMax) for z in (box.ZMin, box.ZMax)]
+
+
+def behind_plane(comps, plane, distance=0.0, flip=False, partly=False, tol=1e-6):
+    """The names of the components behind the plane (point, normal): on the side the normal points away from, the
+    plane moved by distance along its normal (Flip direction turns both). Fully behind: every corner of the
+    component's box is behind; partly: any corner is."""
+    (p, n) = plane
+    if flip:
+        n = (-n[0], -n[1], -n[2])
+    q = (p[0] + n[0] * distance, p[1] + n[1] * distance, p[2] + n[2] * distance)
+    out = []
+    for c in comps:
+        sh = c.get("shape")
+        try:
+            ds = [_dot((x - q[0], y - q[1], z - q[2]), n) for x, y, z in _corners(sh.BoundBox)]
+        except Exception as _fw_err:
+            _fw_log("drawviewcmds.py:behind", _fw_err)
+            continue
+        if (min(ds) < -tol) if partly else (max(ds) < tol):
+            if c["name"] not in out:
+                out.append(c["name"])
+    return out
+
+
+def hide_behind_plane(v, plane, distance=0.0, flip=False, partly=False):
+    """Hide Behind Plane on assembly view v: the components behind the plane join the ones already hidden, in one
+    undo step. Returns the names newly hidden ([] when none, None for a part view)."""
+    from . import asmdrawing as AD
+    got = hide_show_rows(v)
+    if got is None:
+        return None
+    asm = AD.assembly_of_view(v)
+    comps = DV.components([asm])
+    new = [n for n in behind_plane(comps, plane, distance, flip, partly) if n not in got[1]]
+    if not new:
+        return []
+    doc = v.Document
+    doc.openTransaction("Hide Behind Plane")
+    try:
+        set_hidden_components(v, list(got[1]) + new)
+    except BaseException:
+        try:
+            doc.abortTransaction()
+        except Exception:
+            pass
+        raise
+    doc.commitTransaction()
+    doc.recompute()
+    return new
+
+
+def tick_names(lst, names):
+    """Tick the rows of a Hide/Show Components list whose component is named (the others stay as they are)."""
+    n = 0
+    for i in range(lst.count()):
+        it = lst.item(i)
+        if it.data(QtCore.Qt.UserRole) in names and it.checkState() != QtCore.Qt.Checked:
+            it.setCheckState(QtCore.Qt.Checked)
+            n += 1
+    return n
+
+
+class HideBehindPlaneDialog(QtWidgets.QDialog):
+    """Hide Behind Plane: Plane, Distance, Flip direction, Fully / Partially behind plane."""
+
+    def __init__(self, view, parent=None, apply=True):
+        super().__init__(parent or Gui.getMainWindow())
+        self.view = view
+        self.apply = apply          # False (from the Hide/Show Components tab): only work out self.names
+        self.names = []
+        self.setObjectName("SWHideBehindPlane")
+        self.setWindowTitle("Hide Behind Plane")
+        self.planes = plane_choices(view)
+        lay = QtWidgets.QFormLayout(self)
+        self.plane = QtWidgets.QComboBox(self)
+        self.plane.setObjectName("SWHideBehindPlanePlane")
+        self.plane.addItems([n for n, _p in self.planes])
+        self.distance = QtWidgets.QDoubleSpinBox(self)
+        self.distance.setObjectName("SWHideBehindPlaneDistance")
+        self.distance.setRange(-1e6, 1e6)
+        self.distance.setDecimals(2)
+        self.distance.setSuffix(" mm")
+        self.flip = QtWidgets.QCheckBox("Flip direction", self)
+        self.flip.setObjectName("SWHideBehindPlaneFlip")
+        self.fully = QtWidgets.QRadioButton("Fully behind plane", self)
+        self.fully.setObjectName("SWHideBehindPlaneFully")
+        self.fully.setChecked(True)
+        self.partly = QtWidgets.QRadioButton("Partially behind plane", self)
+        self.partly.setObjectName("SWHideBehindPlanePartly")
+        lay.addRow("Plane:", self.plane)
+        lay.addRow("Distance:", self.distance)
+        lay.addRow(self.flip)
+        lay.addRow(self.fully)
+        lay.addRow(self.partly)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, self)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addRow(bb)
+
+    def accept(self):
+        i = self.plane.currentIndex()
+        if 0 <= i < len(self.planes):
+            try:
+                args = (self.planes[i][1], self.distance.value(), self.flip.isChecked(), self.partly.isChecked())
+                if self.apply:
+                    self.names = hide_behind_plane(self.view, *args) or []
+                else:
+                    from . import asmdrawing as AD
+                    self.names = behind_plane(DV.components([AD.assembly_of_view(self.view)]), *args)
+            except Exception as error:
+                App.Console.PrintWarning("FreeCAD: Hide Behind Plane: %s\n" % error)
+        super().accept()
+
+
+# SolidWorks' Drawing View Properties of an assembly view: Configuration information (the in-use or a named
+# configuration), Display State and Show in exploded or model break state, as in the Drawing View PM. On: the dialog
+# has them for assembly views and OK puts the view (and the views drawn from it) on them. Off (as shipped): an
+# assembly view's dialog has none of them (the PM does).
+ASM_VIEW_PROPERTIES = False
+
+
+def asm_choice(start, named, config, active, state, exploded_on, exploded_name):
+    """What OK changes for an assembly view: {config, state, exploded} or None when nothing changed. start is the
+    view's (configuration, display state, exploded view name)."""
+    want = (config if named and config else active, state or start[1], exploded_name if exploded_on else "")
+    if tuple(want) == (start[0] or active, start[1], start[2] or ""):
+        return None
+    return {"config": want[0], "state": want[1], "exploded": want[2]}
+
+
 class ViewPropertiesDialog(QtWidgets.QDialog):
-    ""
+    """SolidWorks' Drawing View Properties: view name, model, scale, display style, tangent edges, hide/show."""
 
     def __init__(self, view, parent=None):
         super().__init__(parent or Gui.getMainWindow())
@@ -647,15 +1035,60 @@ class ViewPropertiesDialog(QtWidgets.QDialog):
             it.setCheckState(QtCore.Qt.Checked if c["name"] in on else QtCore.Qt.Unchecked)
             self.hidden_list.addItem(it)
         hl.addWidget(self.hidden_list)
+        self.hide_list = None
+        if VIEW_HIDE_COMPONENTS:
+            self.hide_tab(tabs)
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, self)
         bb.setObjectName("SWViewPropertiesButtons")
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
-    def config_group(self, page, g, row):
-        ""
+    def hide_tab(self, tabs):
+        """Hide/Show Components (assembly views only, as in SolidWorks): ticked = hidden in this view."""
+        try:
+            got = hide_show_rows(self.view)
+        except Exception as _fw_err:
+            _fw_log("drawviewcmds.py:hide tab", _fw_err)
+            got = None
+        if got is None:
+            return None
+        rows, hidden = got
+        cp = QtWidgets.QWidget()
+        tabs.addTab(cp, "Hide/Show Components")
+        cl = QtWidgets.QVBoxLayout(cp)
+        cl.addWidget(QtWidgets.QLabel("Hide these components in this view:", cp))
+        self.hide_list = QtWidgets.QListWidget(cp)
+        self.hide_list.setObjectName("SWViewHideShowComponents")
+        for name, label in rows:
+            it = QtWidgets.QListWidgetItem(label)
+            it.setData(QtCore.Qt.UserRole, name)
+            it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
+            it.setCheckState(QtCore.Qt.Checked if name in hidden else QtCore.Qt.Unchecked)
+            self.hide_list.addItem(it)
+        cl.addWidget(self.hide_list)
+        if HIDE_BEHIND_PLANE:
+            b = QtWidgets.QPushButton("Hide Behind Plane...", cp)
+            b.setObjectName("SWViewHideBehindPlane")
+            b.clicked.connect(self.hide_behind)
+            cl.addWidget(b)
+        return self.hide_list
 
+    def hide_behind(self):
+        """Hide Behind Plane from the tab: the components it hides get ticked (OK hides them, Cancel does not)."""
+        dlg = HideBehindPlaneDialog(self.view, self, apply=False)
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return None
+        return tick_names(self.hide_list, dlg.names)
+
+    def hidden_ticked(self):
+        lst = self.hide_list
+        return [lst.item(i).data(QtCore.Qt.UserRole) for i in range(lst.count())
+                if lst.item(i).checkState() == QtCore.Qt.Checked]
+
+    def config_group(self, page, g, row):
+        """SolidWorks' Configuration information: the model's in-use configuration, or a named one (parts; an
+        assembly's is the Drawing View PM's Reference Configuration)."""
         self.cfg_names, self.cfg_doc = [], None
         try:
             from . import drawpartcfg as PC
@@ -664,6 +1097,11 @@ class ViewPropertiesDialog(QtWidgets.QDialog):
         except Exception:
             doc, cur, names, active = None, "", [], None
         if not names:
+            if ASM_VIEW_PROPERTIES:
+                try:
+                    self.asm_group(page, g, row)
+                except Exception as _fw_err:
+                    _fw_log("drawviewcmds.py:asm view props", _fw_err)
             return
         self.cfg_names, self.cfg_doc = names, doc
         box = QtWidgets.QGroupBox("Configuration information", page)
@@ -685,12 +1123,93 @@ class ViewPropertiesDialog(QtWidgets.QDialog):
             bl.addWidget(w)
         g.addWidget(box, row, 0, 1, 2)
 
+    def asm_group(self, page, g, row):
+        """ASM_VIEW_PROPERTIES: an assembly view's Configuration information, Display State and Show in exploded
+        state."""
+        from . import asmdrawing as AD
+        from . import drawlive as DL
+        asm = AD.assembly_of_view(self.view)
+        if asm is None:
+            return None
+        adoc = asm.Document
+        c, s, e, _h = AD.view_state(self.view)
+        names, active = AD.configurations(adoc)
+        self.asm_doc, self.asm_active, self.asm_start = adoc, active, (c, s, e)
+        box = QtWidgets.QGroupBox("Configuration information", page)
+        box.setObjectName("SWViewAsmConfigInfo")
+        bl = QtWidgets.QVBoxLayout(box)
+        self.asm_in_use = QtWidgets.QRadioButton('Use model\'s "in-use" or last saved configuration', box)
+        self.asm_in_use.setObjectName("SWViewAsmConfigInUse")
+        self.asm_named = QtWidgets.QRadioButton("Use named configuration:", box)
+        self.asm_named.setObjectName("SWViewAsmConfigNamed")
+        self.asm_cfg = QtWidgets.QComboBox(box)
+        self.asm_cfg.setObjectName("SWViewAsmConfigList")
+        self.asm_cfg.addItems(names)
+        named = bool(c) and c != active
+        self.asm_cfg.setCurrentText(c if named else active)
+        (self.asm_named if named else self.asm_in_use).setChecked(True)
+        DL.sets(self.asm_named, True, self.asm_cfg)
+        for w in (self.asm_in_use, self.asm_named, self.asm_cfg):
+            bl.addWidget(w)
+        bl.addWidget(QtWidgets.QLabel("Display State:", box))
+        self.asm_state = QtWidgets.QComboBox(box)
+        self.asm_state.setObjectName("SWViewAsmDisplayState")
+        snames, _sact = AD.display_states(adoc, c)
+        self.asm_state.addItems(snames)
+        self.asm_state.setCurrentText(s if s in snames else _sact)
+        bl.addWidget(self.asm_state)
+
+        def config_picked(name):            # another configuration shows its own display state (SolidWorks)
+            got, act = AD.display_states(adoc, name)
+            self.asm_state.blockSignals(True)
+            self.asm_state.clear()
+            self.asm_state.addItems(got)
+            self.asm_state.setCurrentText(act)
+            self.asm_state.blockSignals(False)
+        self.asm_cfg.currentTextChanged.connect(config_picked)
+        self.asm_views = AD.exploded_views(asm)
+        self.asm_exploded = self.asm_exploded_view = None
+        if self.asm_views:                  # only an assembly with an exploded view has the box (no dead control)
+            self.asm_exploded = QtWidgets.QCheckBox(AD.EXPLODED_TEXT, box)
+            self.asm_exploded.setObjectName("SWViewAsmExploded")
+            self.asm_exploded.setChecked(bool(e))
+            bl.addWidget(self.asm_exploded)
+            if len(self.asm_views) > 1:
+                self.asm_exploded_view = QtWidgets.QComboBox(box)
+                self.asm_exploded_view.setObjectName("SWViewAsmExplodedView")
+                self.asm_exploded_view.addItems([x.Label for x in self.asm_views])
+                self.asm_exploded_view.setCurrentText(
+                    next((x.Label for x in self.asm_views if x.Name == e), self.asm_views[0].Label))
+                DL.sets(self.asm_exploded, True, self.asm_exploded_view)
+                bl.addWidget(self.asm_exploded_view)
+        g.addWidget(box, row, 0, 1, 2)
+        self.asm_box = box
+        return box
+
+    def asm_wanted(self):
+        """asm_choice for the dialog as it is now."""
+        views = getattr(self, "asm_views", []) or []
+        on = self.asm_exploded is not None and self.asm_exploded.isChecked()
+        name = ""
+        if on:
+            label = self.asm_exploded_view.currentText() if self.asm_exploded_view is not None else views[0].Label
+            name = next((x.Name for x in views if x.Label == label), views[0].Name)
+        elif self.asm_exploded is None:
+            name, on = self.asm_start[2], bool(self.asm_start[2])      # no box: kept as it is
+        return asm_choice(self.asm_start, self.asm_named.isChecked(), self.asm_cfg.currentText(), self.asm_active,
+                          self.asm_state.currentText(), on, name)
+
     def accept(self):
         v = self.view
         doc = v.Document
         doc.openTransaction("Drawing View Properties")
         try:
             try:
+                if getattr(self, "asm_box", None) is not None:
+                    change = self.asm_wanted()
+                    if change is not None:
+                        from . import asmdrawing as AD
+                        AD.apply_view(v, **change)
                 if self.cfg_names:
                     from . import drawpartcfg as PC
                     want = self.cfg_list.currentText() if self.cfg_named.isChecked() else ""
@@ -715,6 +1234,8 @@ class ViewPropertiesDialog(QtWidgets.QDialog):
                          if self.hidden_list.item(i).checkState() == QtCore.Qt.Checked]
                 if names or getattr(v, "SWShowHiddenOf", []):
                     show_hidden_edges(v, names)
+                if VIEW_HIDE_COMPONENTS and getattr(self, "hide_list", None) is not None:
+                    set_hidden_components(v, self.hidden_ticked())
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: View Properties: %s\n" % error)
         except BaseException:
@@ -751,6 +1272,9 @@ COMMANDS = {
     "FreeWorks_DrawOpenModel": ("Open Model", "TechDraw_View", "Opens the model the picked view shows."),
     "FreeWorks_DrawViewProperties": ("Properties...", "TechDraw_View", "The picked view's properties."),
 }
+if HIDE_BEHIND_PLANE:
+    COMMANDS["FreeWorks_DrawHideBehindPlane"] = ("Hide Behind Plane...", "TechDraw_View",
+                                                 "Hides the components behind a plane in the picked assembly view.")
 for _n, (_t, _a, _b) in ALIGN.items():
     COMMANDS[_n] = (_t, "TechDraw_View", "Click a view to line the picked view up with.")
 
@@ -777,6 +1301,12 @@ class _Command:
             return any(default_parent(v) is not None for v in views)
         return True
 
+    def _hide_behind(self, v):
+        if hide_show_rows(v) is None:
+            _status("Hide Behind Plane: pick an assembly view.")
+            return None
+        return HideBehindPlaneDialog(v).exec_()
+
     def Activated(self):
         page = D.active_page()
         views = picked_views()
@@ -798,6 +1328,9 @@ class _Command:
             return
         if n == "FreeWorks_DrawViewProperties":
             ViewPropertiesDialog(views[0]).exec_()
+            return
+        if n == "FreeWorks_DrawHideBehindPlane":
+            self._hide_behind(views[0])
             return
         doc.openTransaction(self.text)
         try:
@@ -834,7 +1367,7 @@ def hidden_edges(v):
 
 
 def set_edge_hidden(v, index, hidden=True):
-    ""
+    """Hides (or shows again) model edge index of view v (SolidWorks' Hide/Show Edges)."""
     if "SWHiddenEdges" not in v.PropertiesList:
         v.addProperty("App::PropertyIntegerList", "SWHiddenEdges", "FreeCAD", "Hide/Show Edges: hidden edges")
     keep = [i for i in hidden_edges(v) if i != index]

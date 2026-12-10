@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""notready-1126: NO DEAD CONTROLS for the CommandManager buttons whose command cannot act yet.
 
-
-
-
-
-
+A button used to sit greyed when its FreeCAD command was inactive (a mesh tool with no mesh, a joint with no assembly, a
+drawing view tool on an empty sheet...). Greyed is a dead control. widgets.Binding now keeps such a button on, and a click
+that finds the command still inactive opens a Message page: what the command works on and what to do first. When the
+command can act at the click, it simply runs. SolidWorks' own greying (widgets.sw_greyed: the 3D-sketch tools in a 2D
+sketch...) and the buttons that hide themselves are not touched."""
 
 _FW_SEEN = set()
 
@@ -212,7 +212,7 @@ def label_icon(key):
 
 
 class NotReadyPage:
-    ""
+    """SolidWorks-style Message page: what this button works on and what to do first."""
 
     def __init__(self, key, text=None, title=None):
         from PySide import QtWidgets

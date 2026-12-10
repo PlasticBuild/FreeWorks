@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""Tools > Options > System Options > Sketch rows that FreeWorks keeps itself (optionspages
+Later rows), read by the sketch code (fix57). Each reads the stored value every time, so a
+change in Options shows the next time the sketch is drawn."""
 
 PAGE = "Sketch"
 ARC_CENTERPOINTS = ("Display arc centerpoints in part/assembly sketches", True)
@@ -33,7 +33,7 @@ def snap_points_per_minor():
     minor grid line spacing (1: on the minor lines only)."""
     try:
         from .. import optionspages
-
+        # a Document Properties row in SolidWorks: the document's own value, else the default
         import FreeCAD as App
         n = int(optionspages.doc_value(App.ActiveDocument, "Grid/Snap", "Snap points per minor", 1)) \
             if hasattr(optionspages, "doc_value") else int(optionspages.stored("Grid/Snap", "Snap points per minor", 1))

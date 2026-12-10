@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""A conflicting or redundant relation no longer turns the whole sketch yellow.
 
+FreeCAD 1.1.4 paints EVERY curve and point of a sketch in InvalidSketchColor while the sketch has a
+conflicting, redundant or malformed constraint, so the under-defined blue, the fully defined black and
+the construction lines all go the same yellow (View/display sketch pass 11-27, gap G1). SolidWorks
+keeps the colours of the geometry the clash does not touch; only the clashing items change.
 
+While a sketch is open, a sensor on each of its curve and point colour lists puts each entry FreeCAD
+painted InvalidSketchColor back to the colour it has without the clash: fully defined
+(FullyConstraintElementColor, from the solver's own list of free parameters), construction
+(ConstructionColor) or under defined (EditedEdgeColor). Selected and pre-selected items, and the
+relations drawn red, are left as FreeCAD paints them. Only the colours in the scene change; nothing in
+the document or the settings. Mod/<look> SketchKeepColoursOnConflict false turns it off.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Cost (Reviewer 11-27, vdp195): FreeCAD writes the colour lists many times per solve, so a sensor call must be
+cheap. The colour and point lists are found once when the sensors are attached, each sensor looks only at
+its own list and stops at once when nothing in it is yellow (no clash: one short scan), and the sketch's
+own facts (free geometry, layers, fixed points, colours) are read once per event-loop turn.
+"""
 
 _FW_SEEN = set()
 
@@ -43,6 +43,48 @@ POLL_MS = 400
 
 _state = {"timer": None, "sketch": None, "sensors": [], "busy": False, "mats": {}, "fields": {}, "coords": {},
           "turn": None}
+
+
+ENTITY_SETTING = "SketchClashEntityColours"    # off by default (r1 sketch relations UI, 12-04)
+
+
+def _entity_colours_on():
+    """SOLIDWORKS draws the sketch entities of an over-defining relation in the over-defined colour and
+    those of a relation it cannot solve in the not-solved colour; the rest keep blue / black. Off by
+    default until a side-by-side SOLIDWORKS read confirms it: then only the clash glyphs are coloured
+    and every entity keeps its own state colour (as before)."""
+    try:
+        from . import paths
+        return paths.params().GetBool(ENTITY_SETTING, False)
+    except Exception:
+        return False
+
+
+def _clash_geometry(sketch):
+    """{geometry id: (r, g, b)} for the sketch's own geometry in a clashing relation: not solvable
+    (FreeCAD's ConflictingConstraints) wins over over-defining (RedundantConstraints). Empty when off."""
+    if not _entity_colours_on():
+        return {}
+    try:
+        from .fwsketch import scene
+        over, unsolved = scene.conflict_color(), scene.unsolvable_color()
+        conflicting = set(sketch.ConflictingConstraints)        # FreeCAD counts from 1 there
+        redundant = set(sketch.RedundantConstraints)
+        constraints = sketch.Constraints
+    except Exception as _fw_err:
+        _fw_log("sketchconflict.py:clash_geometry", _fw_err)
+        return {}
+    out = {}
+    for colour, numbers in ((over, redundant - conflicting), (unsolved, conflicting)):
+        for number in numbers:
+            if not 1 <= number <= len(constraints):
+                continue
+            c = constraints[number - 1]
+            for attr in ("First", "Second", "Third"):
+                g = getattr(c, attr, -2000)
+                if isinstance(g, int) and g >= 0:
+                    out[g] = colour
+    return out
 
 
 def _enabled():
@@ -213,6 +255,7 @@ def recolour(sketch=None, mats=None):
     if not any(_has_invalid(m, invalid) for m in mats.values()):
         return 0                    # no clash: nothing yellow, nothing more to read
     under, full, con, free = facts["under"], facts["full"], facts["con"], facts["free"]()
+    clash = _clash_geometry(sketch)
     changed = 0
     layers = {"CurvesMaterials0": (facts["ids"](False), under),
               "CurvesMaterials1": (facts["ids"](True), con)}
@@ -239,7 +282,9 @@ def recolour(sketch=None, mats=None):
                 if not _same(c, invalid):
                     continue
                 colour = plain
-                if ids is not None and len(ids) == n and free is not None and name == "CurvesMaterials0":
+                if clash and ids is not None and len(ids) == n and ids[k] in clash:
+                    colour = clash[ids[k]]      # SketchClashEntityColours: the clashing entity keeps a clash colour
+                elif ids is not None and len(ids) == n and free is not None and name == "CurvesMaterials0":
                     colour = under if ids[k] in free else full
                 elif fixed is not None:
                     x, y = fixed[0][k][0], fixed[0][k][1]
@@ -285,6 +330,26 @@ def _detach():
     _state["turn"] = None
 
 
+RESCAN_EVERY = 25          # polls between whole-scene checks while the watched lists stay (10 s)
+
+
+def _still_there(root):
+    """True when every colour list watched is still in the scene (a search for each node: no path lists to wrap)."""
+    from pivy import coin
+    try:
+        for mat in _state["mats"].values():
+            sa = coin.SoSearchAction()
+            sa.setNode(mat)
+            sa.setInterest(coin.SoSearchAction.FIRST)
+            sa.setSearchingAll(True)
+            sa.apply(root)
+            if sa.getPath() is None:
+                return False
+        return bool(_state["mats"])
+    except Exception:
+        return False
+
+
 def _poll():
     try:
         sketch = _editing() if _enabled() else None
@@ -293,7 +358,15 @@ def _poll():
                 _detach()
             return
         from pivy import coin
-        mats = _materials(Gui.ActiveDocument.ActiveView.getSceneGraph())
+        root = Gui.ActiveDocument.ActiveView.getSceneGraph()
+        if _state["sketch"] is sketch and _state["sensors"] and _still_there(root):
+            # perf051: the lists watched are still drawn; the whole-scene search for every material (about 30 ms a
+            # poll in a 500-entity sketch, a hitch in the pointer every 0.4 s) runs only when they went, and now and
+            # then in case FreeCAD added a list next to them
+            _state["polls"] = _state.get("polls", 0) + 1
+            if _state["polls"] % RESCAN_EVERY:
+                return
+        mats = _materials(root)
         key = sorted((name, int(m.this) if hasattr(m, "this") else id(m)) for name, m in mats.items())
         if _state["sketch"] is sketch and _state["sensors"] and key == _state.get("key"):
             return                  # the same lists watched already

@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menus in two panes that had none:
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+- Display Pane (the >> beside the FeatureManager), on a cell: what that column does.
+  Hide/Show: Hide or Show. Display Mode: Wireframe, Shaded With Edges, Shaded, Default (ticked).
+  Appearance: Appearance... (the Appearances PM at that level), Remove Appearance.
+  Transparency: Change Transparency (ticked when see-through).
+  Each entry runs the pane's own function (displaypane, or asmdisplay's take on it in an assembly).
+- SketchXpert's Conflicting Relations/Dimensions list: Delete, Delete All (its own buttons).
+- Design Checker results: on a check row, Correct Selected, Correct All, Run Again, Save Report...;
+  on a failing item under it, Select (picks it in the model) first.
+- What's Wrong rows: Edit Feature (Edit Sketch on a sketch), Go To Feature.
+- MateXpert results (Not Satisfied Mates, Satisfied Mates): Suppress (the PM's own button).
+- Assembly Visualization rows: the component's menu (Edit Part, Hide Components, Isolate, Open Part...).
+- FeatureManager tree (install_tree): What's Wrong? on a feature that failed to rebuild or warns,
+  MateXpert... on the Mates folder and on a mate that does not hold.
+"""
 
 _FW_SEEN = set()
 
@@ -372,9 +372,9 @@ def _in_flyout(w):
 
 
 def _flyout_tree_menu(obj, event):
-    ""
-
-
+    """SolidWorks: a row of the flyout FeatureManager tree (shown over the view while a PropertyManager is
+    open) gives the row's own shortcut menu, as in the tree. The flyout borrows FreeCAD's tree, whose own
+    menu is FreeCAD's (Properties, Expression Actions...): ours goes up instead. True when shown."""
     tree = obj if isinstance(obj, QtWidgets.QTreeWidget) else obj.parentWidget()
     if not isinstance(tree, QtWidgets.QTreeWidget) or not _in_flyout(tree):
         return False
@@ -461,8 +461,8 @@ def _lit(obj, sub):
 
 
 def _toggle_out(box, rows):
-    ""
-
+    """Takes rows out of a box: a PickBox's own list, else the same pick again (the PM's own
+    toggle, as SolidWorks takes an item out on a second pick). True when the box got shorter."""
     before = box.count()
     if _pickbox(box):
         for r in sorted(rows, reverse=True):
@@ -546,8 +546,8 @@ def _after_heading(out, add):
 
 
 def _form_new_subassembly(out, target):
-    ""
-
+    """The tree's component menu has Form New Subassembly too (SolidWorks' way to make one from the
+    components picked); asmmenu has it on the graphics area's menu only."""
     from . import asmmenu
     if asmmenu.kind(target) != "component" or any(e[0] == "FormNewSubassembly" for e in out):
         return out
@@ -562,8 +562,8 @@ def _form_new_subassembly(out, target):
 
 
 def _assembly_feature_rows(out, target):
-    ""
-
+    """In an assembly: a component pattern row gets Dissolve Pattern (SolidWorks, and what the pattern's
+    own FreeCAD menu had); FeatureWorks... goes (SolidWorks has it on imported part features only)."""
     doc = getattr(target, "Document", None)
     if doc is None or not any(o.TypeId == "Assembly::AssemblyObject" for o in doc.Objects):
         return out
@@ -606,7 +606,7 @@ def tree_additions(target):
     return add
 
 
-EDIT_PLANE = "SWStyle_EditSketchPlane"
+EDIT_PLANE = "SWStyle_EditSketchPlane"     # sketchplane.py: SolidWorks' Edit Sketch Plane PM
 
 
 def _plane_command():
@@ -682,7 +682,7 @@ def install_tree():
             first = [e for e in add if e[0] == "WhatsWrong"]
             rest = [e for e in add if e[0] != "WhatsWrong"]
             out2 = _after_heading(list(out), rest)
-            if first:
+            if first:       # SolidWorks: first in the menu of a row with an error mark, a line after it
                 out2 = first + [("-", None, None, False)] + out2
             try:
                 out2 = _form_new_subassembly(out2, target)
@@ -721,7 +721,7 @@ class _Filter(QtCore.QObject):
                     pos = event.pos() if obj is tree.viewport() else tree.viewport().mapFrom(obj, event.pos())
                     menu = handler(tree, pos)
                     if menu is None:
-                        return True
+                        return True     # a blank spot: nothing, as in SolidWorks
                 elif isinstance(tree, QtWidgets.QTreeWidget) and tree.objectName() == "SWDesignCheckerTree":
                     pos = event.pos() if obj is tree.viewport() else tree.viewport().mapFrom(obj, event.pos())
                     menu = checker_menu(tree, pos)
@@ -754,7 +754,7 @@ class _Filter(QtCore.QObject):
                     if menu is None:
                         return False
             if menu is None:
-                return True
+                return True         # a Display Pane spot with no cell: nothing, as in SolidWorks
             LAST[0] = menu
             menu.popup(event.globalPos())
             return True
@@ -767,8 +767,8 @@ _FILTER = []
 
 
 def install_tree_long():
-    ""
-
+    """SolidWorks keeps the long form after one chevron until a new document (screen read 2): the tree
+    menu's chevron sets it, and tree menus open full while it is set, as the graphics menus do."""
     from . import fmmenu, rcmenus
     if getattr(fmmenu.build, "_fw_long", False):
         return

@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""The design table's own window, as SolidWorks opens the table to edit it.
 
-
-
-
-
-
-
-
-
-
+Edit Table (the ConfigurationManager's table row, Edit > Excel Design Table, Insert > Tables >
+Excel Design Table on OK) shows the table in SolidWorks' layout: row 1 the title, row 2 the
+parameters (D1@Sketch1, D1@Boss-Extrude1, $STATE@Cut-Extrude1, $DESCRIPTION, $PRP@Material ...),
+column A the configurations, one per row. A spare row and column take a new configuration or a
+new parameter; right-click a parameter cell for the part's dimensions and features. OK writes the
+table into the part (cmflows.apply_table) and names the configurations it made; Cancel leaves
+everything as it was. With Options > Enable cell drop-down lists on, the state cells pick from a
+list. FreeCAD's own sheet (double-click it in the tree) stays as it is.
+"""
 
 _FW_SEEN = set()
 
@@ -152,6 +152,11 @@ class Editor(QtWidgets.QDialog):
         except Exception as _fw_err:
             _fw_log("dtedit.py:lists", _fw_err)
         self.load()
+        try:
+            from . import dtexcel       # dtexcel-050: formulas, block copy/paste, fill (switch on)
+            dtexcel.install(self)
+        except Exception as _fw_err:
+            _fw_log("dtedit.py:excel", _fw_err)
         self._place(new_window)
 
     # ------------------------------------------------------------------ cells
@@ -255,6 +260,11 @@ class Editor(QtWidgets.QDialog):
     # ------------------------------------------------------------------ OK / Cancel
     def accept(self):
         rows = self.rows()
+        try:
+            from . import dtexcel       # dtexcel-050: each formula's result goes into the part
+            rows = dtexcel.on_accept(self, rows)
+        except Exception as _fw_err:
+            _fw_log("dtedit.py:excel-values", _fw_err)
         heads = rows[HEAD] if len(rows) > HEAD else []
         bad = [h for h in heads[1:] if h and not cmflows.parse_header(self.doc, h)]
         if bad:
@@ -270,6 +280,11 @@ class Editor(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "Design Table", str(error))
             return
         self.made = [n for n in out["configurations"] if n not in before]
+        try:
+            from . import dtexcel       # the formulas kept with the part
+            dtexcel.after_accept(self)
+        except Exception as _fw_err:
+            _fw_log("dtedit.py:excel-keep", _fw_err)
         if out.get("equations"):
             QtWidgets.QMessageBox.information(self, "Design Table",
                                               "An equation drives these dimensions, so the design table's values for them "
@@ -289,8 +304,8 @@ class Editor(QtWidgets.QDialog):
         super().reject()
 
     def _place(self, new_window):
-        ""
-
+        """Edit Table: over the graphics area, where SolidWorks shows the table. In New Window: a
+        window of its own, beside it."""
         mw = Gui.getMainWindow()
         area = mw.findChild(QtWidgets.QMdiArea)
         g = area.geometry() if area is not None else mw.geometry()

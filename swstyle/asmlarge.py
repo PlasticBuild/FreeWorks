@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Large Assembly Settings (the Assembly tab's last button, a drop-down): Large
+Assembly Mode, and the settings it turns on with a check each. Turning the mode on applies the
+checked settings to the open assembly; turning it off puts everything back as it was. A setting
+changed while the mode is on is applied (or put back) at once.
 
-
-
-
-
-
+What FreeCAD can carry: hiding the planes, axes, points and sketches; no edges in shaded mode
+(Shaded With Edges shows Shaded); no auto recover info (FreeCAD's recovery saves stop)."""
 
 _FW_SEEN = set()
 
@@ -40,7 +40,7 @@ from . import checkstate
 
 PARAM = "User parameter:BaseApp/Preferences/Mod/SWStyle/LargeAssembly"
 DOC_PARAM = "User parameter:BaseApp/Preferences/Document"
-SETTINGS = (
+SETTINGS = (   # key, menu text, default (SolidWorks' order and checks in Options > Assemblies, read 2026-11-05)
     ("NoAutoRecover", "Do not save auto recover info", False),
     ("NoRebuildSwitch", "Do not rebuild when switching to assembly window", False),
     ("HideRefs", "Hide all planes, axes, sketches, curves, annotations, etc.", True),
@@ -51,8 +51,8 @@ SETTINGS = (
     ("Suspend", "Suspend automatic rebuild", False),
 )
 CHECK_PARAM = "User parameter:BaseApp/Preferences/Mod/Part/Boolean"
-FAST_DEVIATION = 2.0
-FAST_ANGULAR = 28.5
+FAST_DEVIATION = 2.0        # % : coarser tessellation, as SolidWorks drops image quality
+FAST_ANGULAR = 28.5         # degrees: FreeCAD's own angular deviation (FreeWorks draws curves at 8°, matte.py),
                             # which is most of what a curved part costs to draw (bench, 144 parts: 37 -> 30 ms a frame)
 REF_TYPES = ("App::Origin", "App::Line", "App::Plane", "App::Point", "App::DatumLine", "App::DatumPlane",
              "App::DatumPoint", "PartDesign::Plane", "PartDesign::Line", "PartDesign::Point",
@@ -115,9 +115,9 @@ def hide_refs(on):
 
 
 def draw_style():
-    ""
-
-
+    """The display style as SolidWorks names it: SolidWorks' Shaded is FreeCAD's Flat lines with the edges
+    unseen (hlv "shd", edges kept pickable), so that counts as SHADED (pkg306: before, Large Assembly Mode
+    read it as Shaded With Edges and turning the mode off did not bring the edges back)."""
     try:
         for i, act in enumerate(Gui.Command.get("Std_DrawStyle").getAction()):
             if act.isChecked():
@@ -197,8 +197,8 @@ SWITCH = {}     # assembly document name -> _stamp when its window was left
 
 
 def switch_to(doc):
-    ""
-
+    """SolidWorks rebuilds an assembly when its window comes back after a part changed in its own
+    window; with Do not rebuild when switching to assembly window (and the mode on) it waits."""
     from . import asmcore as ac
     asm = ac.assembly_of(doc) if doc is not None else None
     if asm is None:

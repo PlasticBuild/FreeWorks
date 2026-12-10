@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Section View and Detail View on TechDraw, with their PropertyManagers.
 
+- Section View: Cutting Line Vertical, Horizontal or Auxiliary (two clicks: a point and the line's angle); a click in a
+  view puts the cutting line there, and with Auto-start section view on the next click places the section on that
+  side. Then Flip Direction, the Label (the sheet's Next view label, A, B, ...), Display Style and Scale.
+- Detail View: a click in a view sets the circle's centre, the next its size, the next places the detail view.
+  Label, Full outline (the circle around the detail), Pin position, Scale (twice the parent's, as SolidWorks starts).
 
-
-
-
-
-
-
-
-
+A click on the sheet maps into the view's model: view geometry = (sheet - view centre) / scale, with the model's
+bounding-box centre at the geometry origin.
+"""
 
 _FW_SEEN = set()
 
@@ -118,10 +118,10 @@ def _same_body(model, entry):
 
 
 def relink_weldment_views(doc):
-    ""
-
-
-
+    """A weldment's frame edited makes its member bodies again, and the drawing views lost them (PC/bench 11-13:
+    the frame view showed only the weld bead). Each view keeps the slots of the members it shows ("slot=name");
+    a member whose body is gone is replaced by the slot's new body, and a view of the whole frame takes new
+    members too, as SolidWorks' views follow the model. Returns the views linked again."""
     done = []
     try:
         from . import wemember, wetrim
@@ -415,10 +415,10 @@ def model_centre(v):
         return box.Center
 
 
-SECTION_MESSAGE = ("Select Cutting Line and place it on a view.\n\nOptions: Use the Section View popup to add offsets to the Cutting Line.\nOR\nSelect Auto-start section view for immediate preview and placement of the section view.")
+SECTION_MESSAGE = ("Select Cutting Line and place it on a view.\n\nOptions: Use the Section View popup to add offsets to the Cutting Line.\nOR\nSelect Auto-start section view for immediate preview and placement of the section view.")    # SW text (Drawing Basics 7:36)
 
-
-
+# SolidWorks' Section View Assist message once the cutting line is placed (SW read 3d)
+# SolidWorks' Detail View page 1 message (SW read 3e): the circle tool starts by itself
 DETAIL_MESSAGE = ("Please sketch a circle to continue view creation. If you do not want a circular profile, please "
                   "create the profile before selecting the detail view command.")
 SECTION_OK_MESSAGE = ("Select OK to place section view.\nOR\nContinue to modify cutting line by selecting another "
@@ -528,8 +528,8 @@ def _view_box(v):
 
 
 def view_at(page, p, margin=3.0):
-    ""
-
+    """The part view under sheet point p, else None. Where view boxes overlap, the view with an edge under the
+    pointer wins (SolidWorks picks the geometry you click), then the smallest box."""
     vs = views_at(page, p, margin)
     return vs[0] if vs else None
 
@@ -599,7 +599,7 @@ def to_model(v, p):
 
 
 def _next_letter(text):
-    ""
+    """A -> B, Z -> AA (SolidWorks' next view label), leaving letters SolidWorks skips (I, O, Q) out."""
     s = (text or "A").upper()
     chars = list(s)
     i = len(chars) - 1
@@ -680,7 +680,7 @@ def section_frame(base, kind, line, side, third_angle=True):
     if nx * side[0] + ny * side[1] < 0:
         nx, ny = -nx, -ny
     # a section is seen from where it is placed, looking at the cutting line (its arrows point away from it), in
-
+    # first angle drawings too (SolidWorks); third_angle is kept for callers
     nd = D._unit(x * nx + y * ny)
     along = D._unit(x * ex + y * ey)
     if kind == "Horizontal":
@@ -1007,7 +1007,7 @@ def make_half_section(page, base, points, at, shape, label=None, style=None, sca
 
 
 def section_options(s, only_cut=False, scale_hatch=False, emphasize=False, hatch_scale=1.0, hatch_angle=0.0):
-    ""
+    """SolidWorks' Section View options on a TechDraw section (a half section, made on the model, has no hatch)."""
     for name, val in (("SWOnlyCutFaces", only_cut), ("SWScaleHatch", scale_hatch), ("SWEmphasizeOutline", emphasize)):
         if name not in s.PropertiesList:
             s.addProperty("App::PropertyBool", name, "FreeCAD", "Section View option")
@@ -1022,9 +1022,14 @@ def section_options(s, only_cut=False, scale_hatch=False, emphasize=False, hatch
         if "SWBaseLineWidth" not in s.PropertiesList:
             s.addProperty("App::PropertyFloat", "SWBaseLineWidth", "FreeCAD", "line width before Emphasize outline")
             s.SWBaseLineWidth = float(vo.LineWidth)
-        vo.LineWidth = s.SWBaseLineWidth * (1.8 if emphasize else 1.0)
+        vo.LineWidth = s.SWBaseLineWidth * (1.8 if emphasize and not EMPHASIZE_CUT_OUTLINE else 1.0)
     except Exception as _fw_err:
         _fw_log("drawviews.py:963", _fw_err)
+    if EMPHASIZE_CUT_OUTLINE:
+        try:
+            emphasize_cut_outline(s)
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: Emphasize outline: %s\n" % error)
 
 
 def hide_shoulders(s, on=True):
@@ -1076,11 +1081,11 @@ class SectionViewPanel(D._Panel):
     TITLE = "Section View"
     PIXMAP = "TechDraw_SectionView"
     GROUP_ORDER = ("Display State", "Display Style", "Scale", "Dimension Type", "Cosmetic Thread Display",
-                   "Automatic View Update")
+                   "Automatic View Update")      # as the Drawing View PM and SolidWorks'
     KINDS = ("Vertical", "Horizontal", "Auxiliary", "Aligned")
 
     def build(self):
-        self.say(SECTION_MESSAGE)
+        self.say(SECTION_MESSAGE)   # SW text (Drawing Basics 7:36)
         self.tabs = QtWidgets.QTabBar(self.form)
         self.tabs.setObjectName("SWSectionTabs")
         self.tabs.addTab("Section")
@@ -1113,11 +1118,11 @@ class SectionViewPanel(D._Panel):
         self.tabs.currentChanged.connect(self.tab_changed)
         self.auto = QtWidgets.QCheckBox("Auto-start section view", box)
         self.auto.setObjectName("SWSectionAutoStart")
-        self.auto.setChecked(False)
+        self.auto.setChecked(False)          # SolidWorks' default (SW read 3d): the pop-up waits for OK
         lay.addWidget(self.auto)
         self.lay.addWidget(box)
         box, lay = D._group("Section Line", self.form)
-        self.line_box = box
+        self.line_box = box                  # titled Cutting Line on page 2, as SolidWorks' Section View A-A
         self.flip = QtWidgets.QPushButton("Flip Direction", box)
         self.flip.setObjectName("SWSectionFlip")
         self.flip.clicked.connect(self.flip_direction)
@@ -1143,7 +1148,7 @@ class SectionViewPanel(D._Panel):
         self.partial.hide()               # drawings-land274: shown once the cutting line is short (never greyed)
         self.partial.toggled.connect(self.repartial)
         lay.addWidget(self.partial)
-        self.only_cut = QtWidgets.QCheckBox("Slice section", box)
+        self.only_cut = QtWidgets.QCheckBox("Slice section", box)        # SolidWorks: only the cut faces
         self.only_cut.setObjectName("SWSectionOnlyCut")
         self.auto_hatch_main = QtWidgets.QCheckBox("Auto hatching", box)
         self.auto_hatch_main.setObjectName("SWSectionAutoHatching")
@@ -1212,7 +1217,7 @@ class SectionViewPanel(D._Panel):
         lay.addWidget(self.depth_on)
         lay.addWidget(self.depth)
         self.lay.addWidget(box)
-
+        # SolidWorks' Section View dialog of an assembly (Section Scope): shown once a section of an assembly is placed
         box, lay = D._group("Section Scope", self.form)
         box.setObjectName("SWSectionScopeGroup")
         lay.addWidget(QtWidgets.QLabel("Excluded components:", box))
@@ -1246,7 +1251,7 @@ class SectionViewPanel(D._Panel):
         self.scope_auto_hatch.toggled.connect(lambda on: self._sync_hatch(on))
         self.lay.addWidget(box)
         box.hide()
-
+        # SolidWorks' Section View dialog of a part with ribs: the ribs the cut leaves unhatched
         box, lay = D._group("Excluded Ribs", self.form)
         box.setObjectName("SWSectionRibGroup")
         lay.addWidget(QtWidgets.QLabel("Rib features not cut:", box))
@@ -1267,7 +1272,7 @@ class SectionViewPanel(D._Panel):
         D.extra_groups(self, "Projected", "Draft quality", lay, "SWSection")
         DL.sets(self.parent_style, False, *self.style.buttons.values())   # a style clicked turns Use parent style off
         self.parent_style.toggled.connect(self.parent_style_changed)
-
+        # SolidWorks' Section View A-A page: Scale (o) Use parent scale ( ) Use sheet scale ( ) Use custom scale
         box, lay = D._group("Scale", self.form)
         self.use_parent = QtWidgets.QRadioButton("Use parent scale", box)
         self.use_parent.setObjectName("SWSectionParentScale")
@@ -1377,8 +1382,8 @@ class SectionViewPanel(D._Panel):
         return cur or "A"
 
     def set_page(self, n):
-        ""
-
+        """SolidWorks' two pages: Section View Assist (Section | Half Section tabs, Cutting Line) until the cutting
+        line is done, then Section View A-A (Cutting Line: Flip Direction, label; Section View; Scale...)."""
         self.page_no = n
         first = n == 1
         keep = ("SWDrawGroup_Message", "SWSectionScopeGroup", "SWSectionRibGroup", "SWDrawGroup_HalfSection",
@@ -1475,7 +1480,7 @@ class SectionViewPanel(D._Panel):
                 self.line = (self.first, p)
                 self.first = None
             if self.auto.isChecked():
-                self.placing()
+                self.placing()               # SolidWorks: Auto-start section view places it at once, no pop-up
                 return True
             self.show_assist(p)
             self.say(SECTION_OK_MESSAGE)
@@ -1549,7 +1554,7 @@ class SectionViewPanel(D._Panel):
         for r in ribs:
             it = QtWidgets.QListWidgetItem(r.Label, self.rib_list)
             it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
-            it.setCheckState(QtCore.Qt.Unchecked)
+            it.setCheckState(QtCore.Qt.Unchecked)      # SolidWorks: the ribs picked here are left unhatched
             it.setData(QtCore.Qt.UserRole, r.Name)
         self.rib_list.blockSignals(False)
         self.rib_box.show()
@@ -1819,8 +1824,8 @@ DETAIL_STYLES = ("Per Standard", "Broken", "With Leader", "No Leader", "Connecte
 
 
 def detail_style(page, dt, style):
-    ""
-
+    """SolidWorks' detail circle Style: Broken draws the circle open (break line), With Leader / Connected add a
+    leader from the circle to its label / to the detail view."""
     from . import drawannot as DA
     if "SWDetailStyle" not in dt.PropertiesList:
         dt.addProperty("App::PropertyString", "SWDetailStyle", "FreeCAD", "detail circle style")
@@ -1855,6 +1860,107 @@ def detail_style(page, dt, style):
     s.SWDetailLeaderOf = dt.Name
 
 
+# SolidWorks: right-click a detail circle > Edit Sketch edits the circle: its centre and size change and the detail view
+# follows. On: Edit Sketch on a detail circle opens a short PM (click the new centre, then a point on the circle, or
+# type the Radius), in one undo step. Off (as shipped): Edit Sketch opens the view's PM, as before.
+DETAIL_CIRCLE_EDIT = False
+
+
+def set_detail_circle(dt, centre=None, radius=None):
+    """The detail view dt's circle moved to sheet point centre and/or sized to sheet radius radius (on its parent);
+    the detail view follows, its circle style (leader) and auto hatch with it. False for a profile detail (its
+    profile is its own sketch) or a radius too small."""
+    if getattr(dt, "SWDetailProfile", ""):
+        return False
+    base = dt.BaseView
+    k = view_scale(base)
+    if radius is not None:
+        if radius < 0.1:
+            return False
+        dt.Radius = radius / k
+    if centre is not None:
+        u, w = to_geometry(base, centre)
+        dt.AnchorPoint = V(u, w, 0)
+    page = next((p for p in dt.InList if p.TypeId == "TechDraw::DrawPage"), None)
+    style = getattr(dt, "SWDetailStyle", "") or "Per Standard"
+    if page is not None and style in ("With Leader", "Connected"):
+        detail_style(page, dt, style)          # the leader from the circle where it is now
+    dt.Document.recompute()
+    if getattr(base, "SWAutoHatch", False):
+        try:
+            auto_hatch(base)
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: detail hatch: %s\n" % error)
+    return True
+
+
+def detail_circle_on_sheet(dt):
+    """((cx, cy), r) of dt's circle on the sheet."""
+    base = dt.BaseView
+    bx, by = D.view_position(base)
+    k = view_scale(base)
+    return (bx + float(dt.AnchorPoint.x) * k, by + float(dt.AnchorPoint.y) * k), float(dt.Radius) * k
+
+
+class EditDetailCirclePanel(D._Panel):
+    TITLE = "Detail Circle"
+    PIXMAP = "TechDraw_DetailView"
+
+    def build(self):
+        self.say("Click the new center of the detail circle, then a point on the circle. Or type the Radius.")
+        box, lay = D._group("Detail Circle", self.form)
+        self.radius = QtWidgets.QDoubleSpinBox(box)
+        self.radius.setObjectName("SWDetailCircleRadius")
+        self.radius.setRange(0.1, 100000)
+        self.radius.setSuffix("mm")
+        self.radius.setPrefix("Radius: ")
+        lay.addWidget(self.radius)
+        self.lay.addWidget(box)
+        self.dt = None
+        self.centre = None
+
+    def start(self, dt):
+        self.dt = dt
+        _c, r = detail_circle_on_sheet(dt)
+        self.radius.setValue(r)
+        self.radius.valueChanged.connect(self.typed)
+
+    def typed(self, r):
+        if self.dt is not None:
+            set_detail_circle(self.dt, radius=r)
+
+    def sheet_click(self, p):
+        if self.dt is None:
+            return False
+        if self.centre is None:
+            self.centre = p
+            set_detail_circle(self.dt, centre=p)
+            self.say("Click a point on the circle (sets its size), or OK.")
+            return True
+        r = math.hypot(p[0] - self.centre[0], p[1] - self.centre[1])
+        if r < 0.1:
+            return True
+        self.radius.blockSignals(True)
+        self.radius.setValue(r)
+        self.radius.blockSignals(False)
+        set_detail_circle(self.dt, radius=r)
+        QtCore.QTimer.singleShot(0, self.accept)
+        return True
+
+
+def edit_detail_circle(dt):
+    """Right-click a detail circle > Edit Sketch (DETAIL_CIRCLE_EDIT); None for a profile detail."""
+    if not DETAIL_CIRCLE_EDIT or dt is None or getattr(dt, "SWDetailProfile", ""):
+        return None
+    page = next((p for p in dt.InList if p.TypeId == "TechDraw::DrawPage"), None) or D.active_page()
+    if page is None:
+        return None
+    pn = EditDetailCirclePanel(page)
+    pn.start(dt)
+    D._show(pn)
+    return pn
+
+
 def detail_profile(page, dt, points):
     """The detail's Profile on its parent: the closed profile (sheet points) drawn in place of TechDraw's circle."""
     from . import drawannot as DA
@@ -1885,8 +1991,8 @@ def detail_profile(page, dt, points):
 
 
 def detail_jagged(page, dt, intensity):
-    ""
-
+    """SolidWorks' Jagged outline: a zig-zag ring round the detail view (intensity 1..5 = tooth depth), drawn as a
+    symbol that follows the view; intensity 0 removes it."""
     from . import drawannot as DA
     for o in list(page.Views):
         if getattr(o, "SWDetailJaggedOf", "") == dt.Name:
@@ -2059,11 +2165,22 @@ def sync_graphic(dt, over=None, twin=None):
         _fw_log("drawviews.py:1914", _fw_err)
 
 
+# SolidWorks' Detail View PM, Detail View group: "Scale hatch pattern" (the detail of a section view draws its hatch
+# at the detail's scale instead of the parent's). Shown only when the detail has a hatch to scale. Off until checked.
+DETAIL_SCALE_HATCH = False
+
+
+def detail_has_hatch(base, dt):
+    """True when the detail's parent is a hatched section view and TechDraw gives the detail a hatch scale."""
+    return (base is not None and base.TypeId == "TechDraw::DrawViewSection"
+            and dt is not None and hasattr(dt, "HatchScale"))
+
+
 class DetailViewPanel(D._Panel):
     TITLE = "Detail View"
     PIXMAP = "TechDraw_DetailView"
     GROUP_ORDER = ("Display State", "Display Style", "Scale", "Dimension Type", "Cosmetic Thread Display",
-                   "Automatic View Update")
+                   "Automatic View Update")      # as the Drawing View PM and SolidWorks'
 
     def build(self):
         self.say(DETAIL_MESSAGE)
@@ -2111,7 +2228,7 @@ class DetailViewPanel(D._Panel):
         self.jag_shape.setRange(1, 5)
         self.jag_shape.setValue(3)
         self.jag_shape.setPrefix("Shape intensity: ")
-
+        # SolidWorks: the three are exclusive, and all off by default (the outline per the standard)
         trio = (self.no_outline, self.outline, self.jagged)
         for w in trio:
             w.toggled.connect(lambda on, w=w: on and [o.setChecked(False) for o in trio if o is not w])
@@ -2127,6 +2244,11 @@ class DetailViewPanel(D._Panel):
         lay.addWidget(self.jagged)
         lay.addWidget(self.jag_shape)
         lay.addWidget(self.pin)
+        self.scale_hatch = QtWidgets.QCheckBox("Scale hatch pattern", box)
+        self.scale_hatch.setObjectName("SWDetailScaleHatch")
+        self.scale_hatch.setVisible(False)       # shown once the detail has a hatch to scale (no dead control)
+        self.scale_hatch.toggled.connect(self.update_detail)
+        lay.addWidget(self.scale_hatch)
         self.lay.addWidget(box)
         D._import_group(self, "Options", "SWDetail")
         box, lay = D._group("Display Style", self.form)
@@ -2172,9 +2294,9 @@ class DetailViewPanel(D._Panel):
         self.scale_set = False
 
     def set_page(self, n):
-        ""
-
-
+        """SolidWorks' Detail View page 1 (sketch the circle: Display Style, Cosmetic Thread Display) and, once the
+        circle is drawn, Detail View B (Detail Circle, Detail View, Options, Scale...). The Detail Circle group stays
+        on page 1 here: its Profile choice is how a non-round profile is drawn (SolidWorks wants it sketched first)."""
         keep = ("SWDrawGroup_Message", "SWDrawGroup_DetailCircle", "SWDrawGroup_DisplayStyle",
                 "SWDrawGroup_CosmeticThreadDisplay")
         for box in self.form.findChildren(QtWidgets.QGroupBox):
@@ -2274,7 +2396,9 @@ class DetailViewPanel(D._Panel):
         if dt is None:
             return
         dt.Scale = self.chosen_scale()
-        scale_hatch = False      # no Scale hatch pattern on a detail: TechDraw's detail has no hatch scale of its own
+        has_hatch = DETAIL_SCALE_HATCH and detail_has_hatch(self.base, dt)
+        self.scale_hatch.setVisible(has_hatch)
+        scale_hatch = has_hatch and self.scale_hatch.isChecked()   # off: the hatch keeps the parent's pattern size
         if "SWScaleHatch" not in dt.PropertiesList:
             dt.addProperty("App::PropertyBool", "SWScaleHatch", "FreeCAD", "Detail View option")
         dt.SWScaleHatch = scale_hatch
@@ -2313,12 +2437,21 @@ _BREAK_TYPE = {"Straight Cut": "Simple", "Curve Cut": "Simple", "Zig Zag Cut": "
                "Small Zig Zag Cut": "ZigZag", "Jagged Cut": "ZigZag"}
 
 
-_DRAWN = ("Curve Cut", "Small Zig Zag Cut", "Jagged Cut")
+_DRAWN = ("Curve Cut", "Small Zig Zag Cut", "Jagged Cut")      # TechDraw has no such lines: FreeWorks draws them
 
 
 def set_break_style(bv, style):
-    ""
-
+    """SolidWorks' break line style on a broken view. Straight and Zig Zag are TechDraw's own; Curve, Small Zig
+    Zag and Jagged are drawn as cosmetic lines at the two sides of the gap (once the view's lines are made)."""
+    if BREAK_ADDS and len(list(getattr(bv, "Breaks", []) or [])) > 1 and style in _DRAWN:
+        try:                            # several breaks: the drawn styles know one gap; TechDraw's own lines
+            bv.ViewObject.BreakLineType = _BREAK_TYPE.get(style, "ZigZag")
+        except Exception as _fw_err:
+            _fw_log("drawviews.py:break type", _fw_err)
+        if _clear_break_lines(bv):
+            bv.touch()
+            bv.Document.recompute()
+        return
     try:
         if style in _DRAWN:
             bv.ViewObject.BreakLineType = "None"
@@ -2331,6 +2464,71 @@ def set_break_style(bv, style):
         bv.Document.recompute()
     if style in _DRAWN:
         _break_lines_when_ready(bv)
+
+
+# SolidWorks' Un-Break View / Break View (broken view right-click): the whole view shown again with its breaks
+# kept, and broken again later. Off (as shipped): no menu row; a broken view stays broken.
+UNBREAK_VIEW = False
+
+
+def is_broken_view(v):
+    return getattr(v, "TypeId", "") == "TechDraw::DrawBrokenView"
+
+
+def is_unbroken(v):
+    return bool(list(getattr(v, "SWUnbrokenBreaks", []) or []))
+
+
+def unbreak_view(bv):
+    """Un-Break View: the broken view shows the whole model; its break sketches are kept (SWUnbrokenBreaks)."""
+    if not is_broken_view(bv) or is_unbroken(bv) or not list(bv.Breaks or []):
+        return False
+    if "SWUnbrokenBreaks" not in bv.PropertiesList:
+        bv.addProperty("App::PropertyLinkListHidden", "SWUnbrokenBreaks", "FreeCAD", "Un-Break View: the breaks kept")
+    bv.SWUnbrokenBreaks = list(bv.Breaks)
+    _clear_break_lines(bv)
+    bv.Breaks = []
+    bv.touch()
+    _rehatch_broken(bv)
+    return True
+
+
+def rebreak_view(bv):
+    """Break View: the breaks Un-Break View kept go back on, with their break line style."""
+    if not is_broken_view(bv) or not is_unbroken(bv):
+        return False
+    bv.Breaks = list(bv.SWUnbrokenBreaks)
+    bv.SWUnbrokenBreaks = []
+    bv.touch()
+    set_break_style(bv, getattr(bv, "SWBreakStyle", "") or "Zig Zag Cut")
+    _rehatch_broken(bv)
+    return True
+
+
+def _rehatch_broken(bv):
+    if getattr(bv, "SWBrokenSection", ""):
+        page = next((o for o in bv.InList if getattr(o, "TypeId", "") == "TechDraw::DrawPage"), None)
+        if page is not None:
+            bv.Document.recompute()
+            hatch_broken_section_later(page, bv)
+
+
+def toggle_break(bv):
+    """The right-click row: Un-Break View on a broken view, Break View on one shown whole. One undo step."""
+    doc = bv.Document
+    unbroken = is_unbroken(bv)
+    doc.openTransaction("Break View" if unbroken else "Un-Break View")
+    try:
+        done = rebreak_view(bv) if unbroken else unbreak_view(bv)
+    except BaseException:
+        try:
+            doc.abortTransaction()
+        except Exception:
+            pass
+        raise
+    doc.commitTransaction()
+    doc.recompute()
+    return done
 
 
 def _clear_break_lines(bv):
@@ -2471,9 +2669,75 @@ def _across(base, axis):
     return min(vals), max(vals)
 
 
+# SolidWorks: Break View on a view already broken adds the new break to that view (several breaks, either
+# direction). Off (as shipped): a second break makes a new broken view of the whole model, as before.
+BREAK_ADDS = False
+
+
+def _axis_index(v):
+    c = (abs(v.x), abs(v.y), abs(v.z))
+    return c.index(max(c))
+
+
+def unbroken_point(bv, u, w):
+    """The model point under the broken view bv's 2D point (u, w) (unscaled, from the view's centre): TechDraw's
+    mapPoint2dFromView gives the expanded coordinates along the view's X and Y basis axes; the rest is the
+    compressed view's own point."""
+    c = bv.getCompressedCenter()
+    d, x, y = D.view_frame(bv)
+    p = c + x * u + y * w
+    m = bv.mapPoint2dFromView(V(u, w, 0))
+    comps = [p.x, p.y, p.z]
+    comps[_axis_index(x)] = m.x
+    comps[_axis_index(y)] = m.y
+    return V(*comps)
+
+
+def add_break(page, bv, vertical, a, b):
+    """Break View on a broken view: two more break lines (at sheet points a and b) in the same view."""
+    import Part
+    doc = page.Document
+    d, x, y = D.view_frame(bv)
+    ga, gb = to_geometry(bv, a), to_geometry(bv, b)
+    o = model_centre(bv)
+    pa, pb = unbroken_point(bv, *ga), unbroken_point(bv, *gb)
+    ua, wa = (pa - o).dot(x), (pa - o).dot(y)
+    ub, wb = (pb - o).dot(x), (pb - o).dot(y)
+    if abs((ub - ua) if vertical else (wb - wa)) < 1e-6:
+        raise ValueError("the two break lines are in one place")
+    m = App.Matrix(x.x, y.x, d.x, 0, x.y, y.y, d.y, 0, x.z, y.z, d.z, 0, 0, 0, 0, 1)
+    cut = doc.addObject("Sketcher::SketchObject", "Break")
+    cut.Placement = App.Placement(o, App.Rotation(m))
+    lo, hi = _across(bv, y if vertical else x)
+    k0 = view_scale(bv) or 1.0
+    lo, hi = lo - 3.0 / k0, hi + 3.0 / k0
+    for u, w in ((ua, wa), (ub, wb)):
+        if vertical:
+            cut.addGeometry(Part.LineSegment(V(u, lo, 0), V(u, hi, 0)))
+        else:
+            cut.addGeometry(Part.LineSegment(V(lo, w, 0), V(hi, w, 0)))
+    cut.Label = "Break%d" % (1 + len([q for q in doc.Objects if q.Label.startswith("Break")]))
+    try:
+        cut.ViewObject.Visibility = False
+    except Exception as _fw_err:
+        _fw_log("drawviews.py:add break", _fw_err)
+    cut.recompute()
+    bv.Breaks = list(bv.Breaks) + [cut]
+    if "SWBreakAt" in bv.PropertiesList:
+        bv.SWBreakAt = sorted(list(bv.SWBreakAt) + ([ua, ub] if vertical else [wa, wb]))
+    bv.touch()
+    set_break_style(bv, getattr(bv, "SWBreakStyle", "") or "Zig Zag Cut")
+    doc.recompute()
+    if getattr(bv, "SWBrokenSection", ""):
+        hatch_broken_section_later(page, bv)
+    return bv
+
+
 def make_break(page, base, vertical, a, b, gap=10.0, style="Zig Zag Cut"):
     """Break base between sheet points a and b (vertical break lines at a.x and b.x, else horizontal ones at a.y
     and b.y): the view becomes a broken view, gap mm between the pieces on the sheet."""
+    if BREAK_ADDS and is_broken_view(base) and not is_unbroken(base):
+        return add_break(page, base, vertical, a, b)
     doc = page.Document
     from . import newdoc
     newdoc._serial_projections()
@@ -2488,7 +2752,7 @@ def make_break(page, base, vertical, a, b, gap=10.0, style="Zig Zag Cut"):
     m = App.Matrix(x.x, y.x, d.x, 0, x.y, y.y, d.y, 0, x.z, y.z, d.z, 0, 0, 0, 0, 1)
     cut = doc.addObject("Sketcher::SketchObject", "Break")
     cut.Placement = App.Placement(model_centre(base), App.Rotation(m))
-
+    # the break lines run across the part and a little past it (SolidWorks), not the part's whole diagonal both
     # ways: TechDraw draws them as long as these sketch lines
     lo, hi = _across(base, y if vertical else x)
     k0 = view_scale(base) or 1.0
@@ -2509,7 +2773,7 @@ def make_break(page, base, vertical, a, b, gap=10.0, style="Zig Zag Cut"):
     replace = base.TypeId == "TechDraw::DrawViewPart" and not users
     bv = doc.addObject("TechDraw::DrawBrokenView", "BrokenView")
     if replace:
-
+        # the view keeps its name, as SolidWorks breaks the view itself (named before the breaks go on: a
         # rename of a broken view throws in TechDraw)
         base.Label = label + " (unbroken)"
         bv.Label = label
@@ -2517,7 +2781,7 @@ def make_break(page, base, vertical, a, b, gap=10.0, style="Zig Zag Cut"):
         bv.Label = label + " (broken)"
     section = base.isDerivedFrom("TechDraw::DrawViewSection")
     if section:
-
+        # SolidWorks breaks a section view as cut, hatched: the broken view shows the section's cut model
         base.Label = label + " (unbroken)"
         bv.Label = label
     page.addView(bv)
@@ -2569,7 +2833,7 @@ def make_break(page, base, vertical, a, b, gap=10.0, style="Zig Zag Cut"):
 
 
 def ribs_of(objs):
-    ""
+    """The Rib features (FreeWorks' SolidWorks Rib) of the bodies a view shows."""
     out = []
     for o in objs or []:
         group = list(getattr(o, "Group", []) or []) if o.TypeId == "PartDesign::Body" else [o]
@@ -2588,8 +2852,8 @@ def _rib_material(rib):
 
 
 def set_excluded_ribs(s, names):
-    ""
-
+    """Section View > Excluded ribs, as SolidWorks: a rib the cutting plane runs along is drawn unhatched (its cut
+    shown white with its outline over the section's hatch). Returns the masks made."""
     import Part
     from . import drawannot as DA
     doc = s.Document
@@ -2780,7 +3044,7 @@ class BreakPanel(D._Panel):
         self.style.setCurrentText("Zig Zag Cut")
         self.style.currentTextChanged.connect(self.update_break)
         lay.addWidget(self.style)
-
+        # SolidWorks: Jagged cut shape intensity (1..5)
         self.jagged = QtWidgets.QSpinBox(box)
         self.jagged.setObjectName("SWBreakJagged")
         self.jagged.setRange(1, 5)
@@ -2836,6 +3100,594 @@ class BreakPanel(D._Panel):
         set_break_style(bv, self.style.currentText())
 
 
+# SolidWorks: a broken view's Broken View PM opens again (click a break line) to change the Gap size and the Break
+# line style after the break is made. On: the broken view's right-click menu has Edit Broken View...: the same PM
+# with the view's own Gap, style and shape intensity, live, one undo step. Off (as shipped): set only while breaking.
+BREAK_EDIT = False
+
+
+def break_settings(bv):
+    """(gap on the sheet mm, style, jagged intensity) of broken view bv."""
+    k = view_scale(bv) or 1.0
+    return (float(bv.Gap) * k, getattr(bv, "SWBreakStyle", "") or "Zig Zag Cut",
+            int(getattr(bv, "SWBreakJagged", 3) or 3))
+
+
+class EditBreakPanel(BreakPanel):
+    """The Broken View PM on a view already broken: Gap size and Break line style (no new break lines)."""
+
+    def build(self):
+        BreakPanel.build(self)
+        for b in self.dir.buttons():             # the break lines are there: no direction to choose
+            b.setVisible(False)
+        self.say("Change the gap or the line style, then OK.")
+
+    def start(self, bv):
+        gap, style, jag = break_settings(bv)
+        self.gap.setValue(gap)                   # (no view yet: these do not touch it)
+        self.style.setCurrentText(style)
+        self.jagged.setValue(jag)
+        self.broken = bv
+
+    def sheet_click(self, p):
+        return False
+
+    def finish(self):
+        if self.broken is not None and getattr(self.broken, "SWBrokenSection", ""):
+            try:
+                hatch_broken_section_later(self.page, self.broken)    # the cut hatched across the new gap
+            except Exception as _fw_err:
+                _fw_log("drawviews.py:edit break hatch", _fw_err)
+
+
+def edit_break(bv):
+    """Right-click a broken view > Edit Broken View... (BREAK_EDIT)."""
+    if not BREAK_EDIT or not is_broken_view(bv) or is_unbroken(bv):
+        return None
+    page = next((p for p in bv.InList if p.TypeId == "TechDraw::DrawPage"), None) or D.active_page()
+    if page is None:
+        return None
+    pn = EditBreakPanel(page)
+    pn.start(bv)
+    D._show(pn)
+    return pn
+
+
+# SolidWorks: an Auxiliary View's PM on the placed view still has Flip direction, and its reference edge can be
+# picked again; the view turns to look square to it and its arrow follows. On: the auxiliary view's right-click menu
+# has Edit Auxiliary View...: Flip direction (live) and a click on another straight edge of the parent, one undo
+# step. Off (as shipped): both are fixed once the view is placed (Arrow and label stay in the view's PM).
+AUX_EDIT = False
+
+
+def aux_parent(v):
+    name = getattr(v, "SWParent", "") or ""
+    return v.Document.getObject(name) if name else None
+
+
+def is_auxiliary(v):
+    return bool(getattr(v, "SWAuxiliary", "")) and hasattr(v, "SWAuxEdge") and aux_parent(v) is not None
+
+
+def set_aux_frame(v, edge=None, flip=None):
+    """The auxiliary view v square to its parent's straight edge edge (else its own) seen from the other side when
+    flip (else as it is); its turn, arrow and alignment follow. The caller holds the undo step."""
+    parent = aux_parent(v)
+    if parent is None:
+        return False
+    edge = int(v.SWAuxEdge if edge is None else edge)
+    flip = bool(getattr(v, "SWAuxFlip", False) if flip is None else flip)
+    px, py = D.view_position(parent)
+    vx, vy = D.view_position(v)
+    d, x = D.auxiliary_frame(parent, edge, vx - px, vy - py)
+    if flip:
+        d, x = -d, -x
+    turn, x = D.aux_turn(parent, edge, d, x)
+    v.Direction, v.XDirection = d, x
+    v.Rotation = turn
+    v.SWAuxEdge, v.SWAuxFlip = edge, flip
+    page = next((p for p in v.InList if p.TypeId == "TechDraw::DrawPage"), None)
+    if page is not None:
+        arrows = [o for o in page.Views if getattr(o, "SWArrowOf", "") == v.Name]
+        if arrows:
+            letter = str(arrows[0].Label).replace("View Arrow ", "") or v.SWAuxiliary
+            for o in arrows:
+                v.Document.removeObject(o.Name)
+            D.view_arrow(page, parent, v, letter, D.aux_arrow_at(v, parent))
+    v.Document.recompute()
+    try:
+        from . import drawviewcmds as VC
+        if VC.keep_aligned(v):
+            v.Document.recompute()
+    except Exception as _fw_err:
+        _fw_log("drawviews.py:aux edit aligned", _fw_err)
+    return True
+
+
+class EditAuxiliaryPanel(D._Panel):
+    TITLE = "Auxiliary View"
+    PIXMAP = "TechDraw_ProjectionGroup"
+
+    def build(self):
+        self.say("Flip the direction, or click another straight edge of the parent view for the reference edge.")
+        box, lay = D._group("Arrow", self.form)
+        self.flip = QtWidgets.QCheckBox("Flip direction", box)
+        self.flip.setObjectName("SWAuxEditFlip")
+        lay.addWidget(self.flip)
+        self.lay.addWidget(box)
+        self.view = None
+
+    def start(self, v):
+        self.view = v
+        self.flip.setChecked(bool(getattr(v, "SWAuxFlip", False)))
+        self.flip.toggled.connect(lambda on: set_aux_frame(self.view, flip=on))
+
+    def sheet_click(self, p):
+        from . import drawannot as DA
+        parent = aux_parent(self.view) if self.view is not None else None
+        if parent is None or view_at(self.page, p) is not parent:
+            return False
+        hit = DA.edge_at(parent, to_geometry(parent, p), 3.0 / (view_scale(parent) or 1.0))
+        if hit is None or type(getattr(hit[1], "Curve", None)).__name__ not in ("Line", "LineSegment"):
+            self.say("Click a straight edge of the parent view.")
+            return True
+        set_aux_frame(self.view, edge=hit[0])
+        self.say("Reference edge: Edge%d. OK when done." % hit[0])
+        return True
+
+
+def edit_auxiliary(v):
+    """Right-click an auxiliary view > Edit Auxiliary View... (AUX_EDIT)."""
+    if not AUX_EDIT or not is_auxiliary(v):
+        return None
+    page = next((p for p in v.InList if p.TypeId == "TechDraw::DrawPage"), None) or D.active_page()
+    if page is None:
+        return None
+    pn = EditAuxiliaryPanel(page)
+    pn.start(v)
+    D._show(pn)
+    return pn
+
+
+# SolidWorks: a new Orientation picked for a parent view (Drawing View PM) turns its projected views with it, so
+# they stay its Top / Right / ... views. On: the views projected from it (and theirs) turn the same way, where they
+# are, in the same undo step. Off (as shipped): only the picked view turns; its projected views keep their old
+# direction. Auxiliary, section, detail and flat pattern views are left as they are.
+PROJECTED_FOLLOW = False
+
+
+def _projected_children(v):
+    doc = v.Document
+    out = []
+    for o in doc.Objects:
+        if o is v or getattr(o, "TypeId", "") != "TechDraw::DrawViewPart" or getattr(o, "SWParent", "") != v.Name:
+            continue
+        if getattr(o, "SWAuxiliary", "") or getattr(o, "SWFlatPattern", False) or getattr(o, "SWCutListItem", ""):
+            continue
+        out.append(o)
+    return out
+
+
+def projected_descendants(v):
+    """The plain projected views made from v, theirs, and so on (each once)."""
+    out, todo = [], [v]
+    while todo:
+        for c in _projected_children(todo.pop(0)):
+            if c not in out and c is not v:
+                out.append(c)
+                todo.append(c)
+    return out
+
+
+def _orientation_name(d, x):
+    for name, (od, ox) in D.ORIENTATIONS.items():
+        od, ox = D._unit(od), D._unit(ox)
+        if (od - d).Length < 1e-6 and (ox - x).Length < 1e-6:
+            return name
+    return ""
+
+
+def follow_orientation(parent, old):
+    """The views projected from parent turned as parent turned from frame old (D.view_frame before the change):
+    each keeps the same direction relative to it. Returns the views turned. The caller holds the undo step."""
+    d0, x0, y0 = old
+    d1, x1, y1 = D.view_frame(parent)
+
+    def turn(w):
+        return D._unit(d1 * w.dot(d0) + x1 * w.dot(x0) + y1 * w.dot(y0))
+    out = []
+    for c in projected_descendants(parent):
+        cd, cx, _ = D.view_frame(c)
+        nd, nx = turn(cd), turn(cx)
+        if (nd - cd).Length < 1e-9 and (nx - cx).Length < 1e-9:
+            continue
+        c.Direction, c.XDirection = nd, nx
+        if "SWOrientation" in c.PropertiesList:
+            c.SWOrientation = _orientation_name(nd, nx)
+        out.append(c)
+    return out
+
+
+def _follows_parent(orient0):
+    def set_orientation(v, name):
+        if not PROJECTED_FOLLOW:
+            return orient0(v, name)
+        old = D.view_frame(v)
+        out = orient0(v, name)
+        try:
+            follow_orientation(v, old)
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: projected views: %s\n" % error)
+        return out
+    set_orientation.__wrapped__ = orient0
+    set_orientation._fw_follow = True
+    return set_orientation
+
+
+def install_follow_orientation():
+    """The Drawing View PM's Orientation (drawselect.set_orientation) turns the projected views too, while
+    PROJECTED_FOLLOW is on."""
+    try:
+        from . import drawselect as DS
+        if not getattr(DS.set_orientation, "_fw_follow", False):
+            DS.set_orientation = _follows_parent(DS.set_orientation)
+    except Exception as _fw_err:
+        _fw_log("drawviews.py:projected follow", _fw_err)
+
+
+# SolidWorks: right-click a section view > Isometric Section View shows the cut model in isometric, in the section
+# view's place (again to go back). On: that checked row on a section view (one cutting plane) and on its isometric
+# view; the model, cut where the section cuts it, is drawn isometric (from the side the section looks at) at the
+# section's scale and place, the section view hidden under it; it follows the cutting plane and the model, and a
+# drag moves both. One undo step each way. Off (as shipped): no row, nothing changes. Hatch on the cut faces of the
+# isometric view: ISO_HATCH below.
+ISO_SECTION = False
+ISO_DEFAULT = (1.0, -1.0, 1.0)          # SolidWorks' isometric: from front right, above
+
+
+def is_plain_section(v):
+    return getattr(v, "TypeId", "") == "TechDraw::DrawViewSection" and getattr(v, "BaseView", None) is not None
+
+
+def iso_direction(n):
+    """The isometric direction (to the viewer) that sees the cut face of a section with normal n: each axis takes
+    n's side where n leans that way, else the standard isometric's."""
+    sx, sy, sz = [(1.0 if c > 0 else -1.0) if abs(c) > 1e-6 else dflt
+                  for c, dflt in zip((n.x, n.y, n.z), ISO_DEFAULT)]
+    d = App.Vector(sx, sy, sz)
+    return d * (1.0 / d.Length)
+
+
+def iso_xdirection(d):
+    """View X of direction d kept level (square to the model's Z), as SolidWorks' isometric."""
+    x = App.Vector(0, 0, 1).cross(d)
+    if x.Length < 1e-9:
+        x = App.Vector(1, 0, 0)
+    return x * (1.0 / x.Length)
+
+
+def iso_of(s):
+    """The isometric view shown for section s, else None."""
+    for o in s.Document.Objects:
+        if getattr(o, "SWIsoSectionOf", "") == s.Name:
+            return o
+    return None
+
+
+def section_of_iso(v):
+    name = getattr(v, "SWIsoSectionOf", "") or ""
+    return v.Document.getObject(name) if name else None
+
+
+def _iso_sig(s):
+    o, n = s.SectionOrigin, s.SectionNormal
+    parts = [("%.6g,%.6g,%.6g|%.6g,%.6g,%.6g" % (o.x, o.y, o.z, n.x, n.y, n.z))]
+    for src in source_shapes(s.BaseView):
+        try:
+            sh = src.Shape
+            b = sh.BoundBox
+            parts.append("%s:%.6g:%.6g,%.6g,%.6g,%.6g" % (src.Name, sh.Volume, b.XMin, b.XMax, b.YMin, b.ZMax))
+        except Exception:
+            parts.append(src.Name)
+    if ISO_HATCH and ISO_HATCH_SECTION_STYLE:
+        parts.append("hatch %r" % (iso_hatch_style(s),))     # the section's hatch changed: hatched again
+    return ";".join(parts)
+
+
+def iso_cut_shape(s):
+    """The section's model with what lies in front of its cutting plane (the side its normal points to) taken
+    away, as the section view shows it."""
+    import Part
+    shapes = []
+    for src in source_shapes(s.BaseView):
+        try:
+            shapes.append(Part.getShape(src) if hasattr(Part, "getShape") else src.Shape)
+        except Exception as _fw_err:
+            _fw_log("drawviews.py:iso shape", _fw_err)
+    shapes = [sh for sh in shapes if sh is not None and not sh.isNull()]
+    if not shapes:
+        raise ValueError("the section has no model")
+    whole = Part.makeCompound(shapes)
+    o, n = App.Vector(s.SectionOrigin), App.Vector(s.SectionNormal)
+    n = n * (1.0 / (n.Length or 1.0))
+    r = whole.BoundBox.DiagonalLength + (whole.BoundBox.Center - o).Length + 10.0
+    u = n.cross(App.Vector(0, 0, 1) if abs(n.z) < 0.9 else App.Vector(1, 0, 0))
+    u = u * (1.0 / u.Length)
+    w = n.cross(u)
+    corner = o - u * r - w * r                      # a 2r square on the plane, pushed out the front side
+    face = Part.Face(Part.makePolygon([corner, corner + u * 2 * r, corner + u * 2 * r + w * 2 * r,
+                                       corner + w * 2 * r, corner]))
+    tool = face.extrude(n * 2 * r)
+    return whole.cut(tool)
+
+
+def _iso_body(s, shape):
+    doc = s.Document
+    for o in doc.Objects:
+        if getattr(o, "SWIsoBodyOf", "") == s.Name:
+            o.Shape = shape
+            return o
+    b = doc.addObject("Part::Feature", "IsoSectionBody")
+    b.Shape = shape
+    b.addProperty("App::PropertyString", "SWIsoBodyOf", "FreeCAD", "the section view it is cut for")
+    b.SWIsoBodyOf = s.Name
+    b.Label = s.Label + " (cut model)"
+    try:
+        b.Visibility = False
+    except Exception as _fw_err:
+        _fw_log("drawviews.py:iso body hide", _fw_err)
+    return b
+
+
+def _set_shown(v, on):
+    try:
+        v.ViewObject.Visibility = bool(on)
+    except Exception as _fw_err:
+        _fw_log("drawviews.py:iso show", _fw_err)
+
+
+def set_isometric_section(s, on):
+    """Isometric Section View on (the cut model isometric in s's place, s hidden) or off (s again). One undo step.
+    Returns the isometric view (on) or None."""
+    if not is_plain_section(s):
+        return None
+    doc = s.Document
+    page = next((p for p in s.InList if p.TypeId == "TechDraw::DrawPage"), None)
+    doc.openTransaction("Isometric Section View")
+    try:
+        iso = iso_of(s)
+        if not on:
+            drop_iso_hatch(s)
+            for o in [iso] + [b for b in doc.Objects if getattr(b, "SWIsoBodyOf", "") == s.Name]:
+                if o is not None and doc.getObject(o.Name) is not None:
+                    doc.removeObject(o.Name)
+            _set_shown(s, True)
+            return None
+        if iso is None:
+            body = _iso_body(s, iso_cut_shape(s))
+            d = iso_direction(App.Vector(s.SectionNormal))
+            iso = D.new_view(page, [body], d, iso_xdirection(d), D.view_position(s), view_scale(s),
+                             getattr(s, "SWDisplayStyle", "") or None, label=s.Label)
+            iso.addProperty("App::PropertyString", "SWIsoSectionOf", "FreeCAD", "the section view shown isometric")
+            iso.SWIsoSectionOf = s.Name
+            iso.addProperty("App::PropertyString", "SWIsoSig", "FreeCAD", "what the cut model was made from")
+            iso.SWIsoSig = _iso_sig(s)
+            if ISO_HATCH:
+                hatch_isometric(page, s, iso)
+        _set_shown(s, False)
+        _set_shown(iso, True)
+        return iso
+    finally:
+        doc.commitTransaction()
+        doc.recompute()
+
+
+def refresh_isometric(s):
+    """The isometric view of s cut again when its cutting plane or model changed. True when it was."""
+    iso = iso_of(s)
+    if iso is None:
+        return False
+    sig = _iso_sig(s)
+    if getattr(iso, "SWIsoSig", "") == sig:
+        return False
+    _iso_body(s, iso_cut_shape(s))
+    d = iso_direction(App.Vector(s.SectionNormal))
+    iso.Direction, iso.XDirection = d, iso_xdirection(d)
+    iso.SWIsoSig = sig
+    if ISO_HATCH:
+        page = next((p for p in s.InList if p.TypeId == "TechDraw::DrawPage"), None)
+        hatch_isometric(page, s, iso)
+    return True
+
+
+# SolidWorks hatches the cut faces of an isometric section view, as the section view shows them. On (with
+# ISO_SECTION): an area hatch on each cut face, made in the same undo step as the isometric view, made again when it
+# is cut again, moved with it (and scaled with it), deleted with it. Off (as shipped): no hatch, as before.
+ISO_HATCH = False
+ISO_HATCH_PATTERN = "ANSI31 (Iron BrickStone)"
+
+# SolidWorks hatches the isometric view's cut faces as its section view is hatched: the same pattern, scale and
+# angle, a solid fill for a solid one and none when the section has none. On (with ISO_HATCH): taken from the
+# section (Cut Surface Display, pattern name, Hatch Scale, Hatch Rotation). Off (as shipped): ANSI31 at the standard
+# spacing whatever the section shows. Auto hatching and SVG patterns keep ANSI31 (not yet).
+ISO_HATCH_SECTION_STYLE = False
+ISO_HATCH_SPACING = 2.5                 # drawannot.hatch_svg's spacing at Hatch Scale 1
+ISO_HATCH_ANGLE = 45.0                  # ANSI31's lines at Hatch Rotation 0
+
+
+def iso_hatch_style(s):
+    """(pattern, spacing, angle) for the hatch on s's isometric view; pattern None: no hatch."""
+    dflt = (ISO_HATCH_PATTERN, ISO_HATCH_SPACING, ISO_HATCH_ANGLE)
+    if not ISO_HATCH_SECTION_STYLE or getattr(s, "SWAutoHatch", False):
+        return dflt
+    shown = str(getattr(s, "CutSurfaceDisplay", "PatHatch") or "PatHatch")
+    if shown in ("Hide", "None"):
+        return (None, ISO_HATCH_SPACING, ISO_HATCH_ANGLE)
+    try:
+        k = float(getattr(s, "HatchScale", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        k = 1.0
+    try:
+        turn = float(getattr(s, "HatchRotation", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        turn = 0.0
+    spacing, angle = ISO_HATCH_SPACING * (k if k > 0 else 1.0), ISO_HATCH_ANGLE + turn
+    if shown == "Color":
+        return ("Solid", spacing, angle)
+    if shown != "PatHatch":
+        return dflt
+    from . import drawannot as DA
+    name = str(getattr(s, "NameGeomPattern", "") or "").strip().lower()
+    pattern = next((p for p in DA.HATCHES if p.split(" ")[0].lower() == name), None)
+    return (pattern or ISO_HATCH_PATTERN, spacing, angle)
+
+
+def iso_cut_faces(shape, s):
+    """The faces section s's cutting plane leaves on shape: flat, on the plane, square to its normal."""
+    o = App.Vector(s.SectionOrigin)
+    n = App.Vector(s.SectionNormal)
+    n = n * (1.0 / (n.Length or 1.0))
+    out = []
+    for f in list(getattr(shape, "Faces", None) or []):
+        try:
+            if f.Surface.__class__.__name__ != "Plane":
+                continue
+            if abs(abs(f.normalAt(0, 0).dot(n)) - 1) < 1e-6 and abs((f.CenterOfMass - o).dot(n)) < 1e-6:
+                out.append(f)
+        except Exception as _fw_err:
+            _fw_log("drawviews.py:iso cut faces", _fw_err)
+    return out
+
+
+def _iso_ring(iso, c, w):
+    """Wire w as the isometric view draws it: its points in the view's own geometry, closed once."""
+    from . import drawannot as DA
+    pts = []
+    for q in DA._wire_points(w):
+        p = iso.projectPoint(q)
+        pts.append(App.Vector(p.x - c.x, p.y - c.y, 0))
+    if len(pts) > 1 and (pts[-1] - pts[0]).Length < 1e-9:
+        pts = pts[:-1]
+    return pts
+
+
+def iso_hatch_regions(iso, faces):
+    """The cut faces as iso draws them, as flat faces in its own geometry (centred as TechDraw centres it). The
+    model in front of a cut face was cut away and the view looks at the cut side, so each is seen whole: no
+    projection lines needed."""
+    import Part
+    c = iso.projectPoint(model_centre(iso))
+    out = []
+    for f in faces:
+        try:
+            outer = f.OuterWire
+            ring = _iso_ring(iso, c, outer)
+            if len(ring) < 3:
+                continue
+            r = Part.Face(Part.makePolygon(ring + [ring[0]]))
+            for w in f.Wires:
+                if w.isSame(outer):
+                    continue
+                hole = _iso_ring(iso, c, w)
+                if len(hole) >= 3:
+                    r = r.cut(Part.Face(Part.makePolygon(hole + [hole[0]])))
+            out.extend(r.Faces)
+        except Exception as _fw_err:
+            _fw_log("drawviews.py:iso hatch region", _fw_err)
+    return out
+
+
+def iso_hatches(s):
+    return [o for o in s.Document.Objects if getattr(o, "SWIsoHatchOf", "") == s.Name]
+
+
+def drop_iso_hatch(s):
+    doc = s.Document
+    for o in iso_hatches(s):
+        if doc.getObject(o.Name) is not None:
+            doc.removeObject(o.Name)
+
+
+def hatch_isometric(page, s, iso):
+    """The section hatch on the cut faces of s's isometric view iso (made again: the old ones go). Returns them."""
+    from . import drawannot as DA
+    drop_iso_hatch(s)
+    body = next((o for o in s.Document.Objects if getattr(o, "SWIsoBodyOf", "") == s.Name), None)
+    if page is None or body is None:
+        return []
+    pattern, spacing, angle = iso_hatch_style(s)
+    if pattern is None:
+        return []
+    made = []
+    for region in iso_hatch_regions(iso, iso_cut_faces(body.Shape, s)):
+        try:
+            if ISO_HATCH_SECTION_STYLE:
+                svg, R, where = DA.hatch_svg(region, iso, spacing=spacing, angle=angle, pattern=pattern)
+            else:
+                svg, R, where = DA.hatch_svg(region, iso, pattern=ISO_HATCH_PATTERN)
+            h = DA.svg_symbol(page, "AreaHatch", svg, R, where, "%s hatch" % iso.Label, "AreaHatch")
+        except Exception as _fw_err:
+            _fw_log("drawviews.py:iso hatch", _fw_err)
+            continue
+        for name, kind, val in (("SWHatchArea", "App::PropertyFloat", region.Area),
+                                ("SWHatchPattern", "App::PropertyString", pattern),
+                                ("SWHatchView", "App::PropertyString", iso.Name),
+                                ("SWHatchCentre", "App::PropertyVector", region.CenterOfMass),
+                                ("SWIsoHatchOf", "App::PropertyString", s.Name)):
+            h.addProperty(kind, name, "FreeCAD", "isometric section hatch")
+            setattr(h, name, val)
+        try:
+            from . import drawattach as DT
+            DT.attach(h, iso)                   # moves with the view
+        except Exception as _fw_err:
+            _fw_log("drawviews.py:iso hatch attach", _fw_err)
+        made.append(h)
+    return made
+
+
+_ISO_WATCH = []
+
+
+class _IsoWatch:
+    """A recomputed section cuts its isometric view again; a dragged isometric view takes its section along."""
+
+    def slotRecomputedObject(self, obj):
+        try:
+            if obj.TypeId != "TechDraw::DrawViewSection" or iso_of(obj) is None:
+                return
+            dname, name = obj.Document.Name, obj.Name
+        except Exception:
+            return
+
+        def later():
+            doc = App.listDocuments().get(dname)
+            s = doc.getObject(name) if doc is not None else None
+            if s is not None:
+                try:
+                    if refresh_isometric(s):
+                        doc.recompute()
+                except Exception as error:
+                    App.Console.PrintWarning("FreeCAD: isometric section: %s\n" % error)
+        QtCore.QTimer.singleShot(0, later)
+
+    def slotChangedObject(self, obj, prop):
+        if prop not in ("X", "Y"):
+            return
+        try:
+            s = section_of_iso(obj)
+            if s is not None and (abs(s.X - obj.X) > 1e-9 or abs(s.Y - obj.Y) > 1e-9):
+                s.X, s.Y = obj.X, obj.Y
+        except Exception as _fw_err:
+            _fw_log("drawviews.py:iso drag", _fw_err)
+
+
+def install_iso_watch():
+    if not ISO_SECTION or _ISO_WATCH:
+        return
+    _ISO_WATCH.append(_IsoWatch())
+    App.addDocumentObserver(_ISO_WATCH[0])
+
+
 # --------------------------------------------------------------------------- Crop
 def make_crop(page, base, a, b):
     """Crop base to the sheet rectangle between corners a and b (a TechDraw clip frame round it)."""
@@ -2849,7 +3701,7 @@ def make_crop(page, base, a, b):
     page.addView(clip)
     clip.X, clip.Y = cx, cy
     clip.Width, clip.Height = w, h
-    clip.ShowFrame = False
+    clip.ShowFrame = False                # SolidWorks shows the cropped view with no frame
     clip.Label = base.Label + " Crop"
     clip.addView(base)                    # (the view stays on the sheet's list too, as TechDraw keeps it)
     base.X, base.Y = x0 - cx, y0 - cy     # the view stays where it was on the sheet
@@ -2866,9 +3718,9 @@ def _is_rectangle(ring):
 
 
 def crop_mask(page, clip, ring):
-    ""
-
-
+    """Crop to a closed profile that is not an upright rectangle (SolidWorks crops to any closed profile):
+    TechDraw clips to the profile's box; outside the profile, inside the box, a paper-white mask covers the view,
+    so only what is inside the profile shows. ring: the profile's sheet points. Remove Crop takes it away."""
     import json
     if "SWCropProfile" not in clip.PropertiesList:
         clip.addProperty("App::PropertyString", "SWCropProfile", "FreeCAD", "the closed profile it crops to")
@@ -2904,12 +3756,73 @@ def crop_mask(page, clip, ring):
     return mask
 
 
+# SolidWorks' Crop View PropertyManager (2020 and later): Crop View Options, "No outline" (the default) or
+# "Jagged outline" with a Shape intensity (1..5), as for detail views. Off until checked on the PC.
+CROP_OUTLINE_OPTIONS = False
+
+
+def crop_ring(clip):
+    """The crop's outline as sheet points (its frame rectangle, counter-clockwise)."""
+    cx, cy = float(clip.X), float(clip.Y)
+    w, h = float(clip.Width) / 2.0, float(clip.Height) / 2.0
+    return [(cx - w, cy - h), (cx + w, cy - h), (cx + w, cy + h), (cx - w, cy + h)]
+
+
+def jagged_ring(ring, intensity, step=1.25):
+    """A zig-zag ring round the closed polygon ring (sheet points): teeth every `step` mm along each side, every
+    other point pushed outward by 0.4 mm x intensity (the depth detail_jagged uses)."""
+    area = sum(ring[i - 1][0] * ring[i][1] - ring[i][0] * ring[i - 1][1] for i in range(len(ring))) / 2.0
+    sign = 1.0 if area > 0 else -1.0                # counter-clockwise: the outward normal is (dy, -dx)
+    depth = 0.4 * intensity
+    out, k = [], 0
+    for i in range(len(ring)):
+        (x0, y0), (x1, y1) = ring[i], ring[(i + 1) % len(ring)]
+        L = math.hypot(x1 - x0, y1 - y0)
+        if L <= 1e-9:
+            continue
+        nx, ny = sign * (y1 - y0) / L, -sign * (x1 - x0) / L
+        n = max(1, int(round(L / step)))
+        for j in range(n):
+            t = j / float(n)
+            d = depth if k % 2 else 0.0
+            out.append((x0 + t * (x1 - x0) + d * nx, y0 + t * (y1 - y0) + d * ny))
+            k += 1
+    return out
+
+
+def crop_jagged(page, clip, intensity):
+    """Jagged outline round a crop view (intensity 1..5); 0 = No outline (removes it). Drawn as a symbol."""
+    from . import drawannot as DA
+    for o in list(page.Views):
+        if getattr(o, "SWCropJaggedOf", "") == clip.Name:
+            page.Document.removeObject(o.Name)
+    if "SWCropJagged" not in clip.PropertiesList:
+        clip.addProperty("App::PropertyInteger", "SWCropJagged", "FreeCAD", "jagged outline intensity (0 = no outline)")
+    clip.SWCropJagged = int(intensity)
+    if not intensity:
+        return None
+    cx, cy = float(clip.X), float(clip.Y)
+    pts = jagged_ring(crop_ring(clip), int(intensity))
+    body = '<polygon points="%s" fill="none" stroke="#000" stroke-width="0.35"/>' % " ".join(
+        "%g,%g" % (x - cx, -(y - cy)) for x, y in pts)
+    reach = max(max(abs(x - cx), abs(y - cy)) for x, y in pts)
+    s = DA.svg_symbol(page, "CropJagged", body, reach, (cx, cy), "Jagged Outline %s" % clip.Label, "CropJagged")
+    s.addProperty("App::PropertyString", "SWCropJaggedOf", "FreeCAD", "its crop view")
+    s.SWCropJaggedOf = clip.Name
+    for prop in ("X", "Y"):                         # it follows the crop when the view is dragged
+        try:
+            s.setExpression(prop, "%s.%s" % (clip.Name, prop))
+        except Exception as _fw_err:
+            _fw_log("drawviews.py:crop_jagged", _fw_err)
+    return s
+
+
 def remove_crop(clip):
     """Crop View > Remove Crop: the view back on the sheet, whole."""
     page = clip.findParentPage()
     doc = clip.Document
     for o in list(page.Views):
-        if getattr(o, "SWCropMaskOf", "") == clip.Name:
+        if getattr(o, "SWCropMaskOf", "") == clip.Name or getattr(o, "SWCropJaggedOf", "") == clip.Name:
             doc.removeObject(o.Name)
     cx, cy = float(clip.X), float(clip.Y)
     for v in list(clip.Views):
@@ -2932,6 +3845,34 @@ class CropPanel(D._Panel):
         self.first = None
         self.base = None
         self.clip = None
+        self.jagged = None
+        if not CROP_OUTLINE_OPTIONS:
+            return
+        box, lay = D._group("Crop View", self.form)          # SolidWorks: Crop View Options
+        self.no_outline = QtWidgets.QRadioButton("No outline", box)
+        self.no_outline.setObjectName("SWCropNoOutline")
+        self.no_outline.setChecked(True)
+        self.jagged = QtWidgets.QRadioButton("Jagged outline", box)
+        self.jagged.setObjectName("SWCropJagged")
+        self.jag_shape = QtWidgets.QSpinBox(box)
+        self.jag_shape.setObjectName("SWCropJaggedShape")
+        self.jag_shape.setRange(1, 5)
+        self.jag_shape.setValue(3)
+        self.jag_shape.setPrefix("Shape intensity: ")
+        DL.sets(self.jagged, True, self.jag_shape)        # a shape intensity typed turns Jagged outline on
+        for w in (self.no_outline, self.jagged):
+            w.toggled.connect(self.update_crop)
+        self.jag_shape.valueChanged.connect(self.update_crop)
+        lay.addWidget(self.no_outline)
+        lay.addWidget(self.jagged)
+        lay.addWidget(self.jag_shape)
+        self.lay.addWidget(box)
+
+    def update_crop(self, *_):
+        if self.clip is None or self.jagged is None:
+            return
+        crop_jagged(self.page, self.clip, self.jag_shape.value() if self.jagged.isChecked() else 0)
+        self.doc.recompute()
 
     def sheet_click(self, p):
         if self.clip is not None:
@@ -2951,8 +3892,87 @@ class CropPanel(D._Panel):
             self.say("%s. Click a first corner again." % str(error).capitalize())
             return True
         self.made.append(self.clip)
+        if self.jagged is None:                   # no options shown: done at the second corner, as before
+            QtCore.QTimer.singleShot(0, self.accept)
+            return True
+        self.update_crop()                        # (Cancel aborts the whole transaction, outline included)
+        self.say("The view is cropped. Choose the outline, then OK.")
+        return True
+
+
+# SolidWorks' Crop View > Edit Crop: a cropped view's crop area is picked again (two corners, as Crop View) and the view
+# is cropped to it, in one undo step; the view stays where it is on the sheet and keeps its outline choice. On: the
+# Crop View right-click submenu has Edit Crop. Off (as shipped): only Remove Crop, as before.
+EDIT_CROP = False
+
+
+def edit_crop(clip, a, b):
+    """The crop clip cropped again to the sheet rectangle between corners a and b; the view keeps its place on the
+    sheet. A profile mask (a crop to a non-rectangular profile) gives way to the new rectangle."""
+    import json
+    w, h = abs(b[0] - a[0]), abs(b[1] - a[1])
+    if w < 1 or h < 1:
+        raise ValueError("the crop area has no size")
+    page = clip.findParentPage()
+    doc = clip.Document
+    cx0, cy0 = float(clip.X), float(clip.Y)
+    cx, cy = (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0
+    for v in list(clip.Views):                  # each view stays where it was on the sheet
+        v.X, v.Y = float(v.X) + cx0 - cx, float(v.Y) + cy0 - cy
+    clip.X, clip.Y = cx, cy
+    clip.Width, clip.Height = w, h
+    for o in list(page.Views if page is not None else []):
+        if getattr(o, "SWCropMaskOf", "") == clip.Name:
+            doc.removeObject(o.Name)
+    if "SWCropProfile" in clip.PropertiesList:
+        x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
+        clip.SWCropProfile = json.dumps([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+    k = int(getattr(clip, "SWCropJagged", 0) or 0)
+    if k and page is not None:
+        crop_jagged(page, clip, k)              # the jagged outline round the new area
+    doc.recompute()
+    return clip
+
+
+class EditCropPanel(D._Panel):
+    TITLE = "Edit Crop"
+    PIXMAP = "TechDraw_ClipGroup"
+
+    def build(self):
+        self.say("Click one corner of the new area of the view to keep, then the opposite corner.")
+        self.clip = None
+        self.first = None
+        self.done = False
+
+    def sheet_click(self, p):
+        if self.done or self.clip is None:
+            return False
+        if self.first is None:
+            self.first = p
+            self.say("Click the opposite corner.")
+            return True
+        try:
+            edit_crop(self.clip, self.first, p)
+        except ValueError as error:
+            self.first = None
+            self.say("%s. Click a first corner again." % str(error).capitalize())
+            return True
+        self.done = True
         QtCore.QTimer.singleShot(0, self.accept)
         return True
+
+
+def edit_crop_start(clip):
+    """Right-click Crop View > Edit Crop (EDIT_CROP)."""
+    if not EDIT_CROP or clip is None:
+        return None
+    page = clip.findParentPage() or D.active_page()
+    if page is None:
+        return None
+    pn = EditCropPanel(page)
+    pn.clip = clip
+    D._show(pn)
+    return pn
 
 
 def picked_crop():
@@ -3059,6 +4079,77 @@ def insert_model(view, source):
     view.Document.recompute()
 
 
+# A predefined view left empty (from a drawing template, or placed with no model) gets its model later, as in
+# SolidWorks: its right-click Insert Model... picks an open part or assembly (or Browse), and the drawing's other
+# empty predefined views take the same model with it, in one undo step. Off (as shipped): no Insert Model entry; an
+# empty predefined view could only be filled by Make Drawing from Part/Assembly, as before.
+PREDEFINED_INSERT = False
+
+
+def is_empty_predefined(v):
+    """A predefined view with no model in it yet."""
+    return bool(getattr(v, "SWPredefined", False)) and not list(getattr(v, "XSource", []) or []) and \
+        not list(getattr(v, "Source", []) or [])
+
+
+def empty_predefined(doc):
+    return [o for o in doc.Objects if is_empty_predefined(o)]
+
+
+def fill_predefined(view, source, every=True, undo=True):
+    """The model source into the empty predefined view (and, with every, the drawing's other empty predefined
+    views). The views filled."""
+    doc = view.Document
+    views = [view] + ([o for o in empty_predefined(doc) if o is not view] if every else [])
+    shapes = D.model_shapes(source)
+    if not shapes:
+        return []
+    if undo:
+        doc.openTransaction("Insert Model")
+    try:
+        for v in views:
+            D.link_source(v, shapes)
+    finally:
+        if undo:
+            doc.commitTransaction()
+    doc.recompute()
+    try:
+        D.set_made_from(doc, source)         # the drawing's model (View Palette, custom properties)
+    except Exception as _fw_err:
+        _fw_log("drawviews.py:fill_predefined", _fw_err)
+    return views
+
+
+class InsertModelPanel(D._SourcePick, D._Panel):
+    """Insert Model on an empty predefined view: an open part or assembly (or Browse); OK puts it in."""
+    TITLE = "Insert Model"
+    PIXMAP = "TechDraw_View"
+
+    def build(self):
+        self.say("Select a part or assembly from the list or Browse; OK puts it in the predefined view.")
+        self.source_group()
+        self.view = None
+
+    def finish(self):
+        src = self.source()
+        if self.view is None or src is None or not D.saved_source(src, self.doc):
+            return
+        self.made += fill_predefined(self.view, src, undo=False)
+
+
+def insert_model_into(v):
+    """Right-click Insert Model... on an empty predefined view (PREDEFINED_INSERT)."""
+    if not PREDEFINED_INSERT or not is_empty_predefined(v):
+        return None
+    page = next((p for p in v.InList if p.TypeId == "TechDraw::DrawPage"), None) or D.active_page()
+    if page is None:
+        return None
+    pn = InsertModelPanel(page)
+    pn.view = v
+    D._show(pn)
+    return pn
+
+
 FACE_ORIENTS = ("Front", "Back", "Top", "Bottom", "Left", "Right")
 
 
@@ -3130,14 +4221,14 @@ class RelativeViewPanel(D._SourcePick, D._Panel):
         grid.addWidget(self.face2, 3, 0, 1, 2)
         lay.addLayout(grid)
         self.lay.addWidget(box)
-
+        # SolidWorks' Bodies: in a multibody part (a weldment's cut list body) the view can show picked bodies only
         bbox, blay = D._group("Bodies", self.form)
         self.only_bodies = QtWidgets.QCheckBox("Selected bodies only", bbox)
         self.only_bodies.setObjectName("SWRelativeOnlyBodies")
         self.only_bodies.setToolTip("The view shows only the bodies the picked faces are on")
         self.bodies = QtWidgets.QListWidget(bbox)
         self.bodies.setObjectName("SWRelativeBodies")
-        self.bodies.setProperty("swpickbox", True)
+        self.bodies.setProperty("swpickbox", True)     # a selection box: its SolidWorks colour strip (every-PM pass)
         self.bodies.setMaximumHeight(60)
         blay.addWidget(self.only_bodies)
         blay.addWidget(self.bodies)
@@ -3148,7 +4239,7 @@ class RelativeViewPanel(D._SourcePick, D._Panel):
         QtCore.QTimer.singleShot(200, self.show_model)
 
     def show_model(self):
-        ""
+        """SolidWorks goes to the model's window for the face picks."""
         src = self.source()
         if src is None:
             return
@@ -3204,7 +4295,7 @@ class RelativeViewPanel(D._SourcePick, D._Panel):
     def reject(self):
         self._stop()
         out = super().reject()
-        try:
+        try:                                     # SolidWorks goes back to the drawing when the PM is cancelled
             from . import drawsheet
             drawsheet.show_page(self.page)
         except Exception as _fw_err:
@@ -3224,8 +4315,8 @@ class RelativeViewPanel(D._SourcePick, D._Panel):
 
 
 class _Placer:
-    ""
-
+    """After a PropertyManager closes: the next click on the sheet places the view (SolidWorks' view on the
+    pointer)."""
     me = None
 
     @classmethod
@@ -3278,9 +4369,9 @@ def _is_container(o):
 
 
 def components(objs):
-    ""
-
-
+    """The components a view shows, as SolidWorks lists them for Section Scope: the assembly's own components
+    (each instance; its sub-assemblies whole), else each body or part shown. [{name, label, part, shape}],
+    shapes where the view sees them; part is what an instance is a copy of (for all instances)."""
     import Part
     out = []
     for o in objs:
@@ -3624,10 +4715,10 @@ def section_scope(s):
 
 
 def set_section_scope(s, excluded, hidden=()):
-    ""
-
-
-
+    """SolidWorks' Section Scope (assembly section views): the excluded components are not cut; they are drawn
+    whole in the section (those in hidden not at all, as Show excluded fasteners off). TechDraw cuts its base
+    view's model, so the section is cut from a hidden twin of the base view without them, the excluded ones are
+    drawn by an overlay view that follows the section, and the cutting line is drawn on the real base view."""
     for name, tip in (("SWSectionScope", "Section Scope: components excluded from the section"),
                       ("SWSectionScopeHidden", "excluded components not shown (Show excluded fasteners off)")):
         if name not in s.PropertiesList:
@@ -3664,6 +4755,94 @@ def _cut_piece_centre(shape, origin, normal):
     except Exception as _fw_err:
         _fw_log("drawviews.py:3454", _fw_err)
     return bb.Center
+
+
+# SolidWorks: a section's cutting line can be moved after the section is made (drag it, or edit its sketch), and the
+# section view follows. On: the cutting line's right-click menu has Move Cutting Line: click where the line goes, or
+# type the Offset; the line keeps its direction, one undo step. Off (as shipped): no way to move it, as before.
+SECTION_LINE_MOVE = False
+
+
+def section_real_base(s):
+    """The view a section's cutting line is drawn on (not the hidden twin of Section Depth / Scope)."""
+    b = getattr(s, "BaseView", None)
+    name = getattr(b, "SWDepthTwinOf", "") if b is not None else ""
+    return s.Document.getObject(name) if name else b
+
+
+def section_line_movable(s):
+    """True for a straight section (one plane): an aligned or stepped (complex) section keeps its own sketch."""
+    return getattr(s, "TypeId", "") == "TechDraw::DrawViewSection" and section_real_base(s) is not None
+
+
+def section_offset_of(s, p):
+    """How far (model mm, along the section's normal) sheet point p lies from the cutting line."""
+    base = section_real_base(s)
+    n = D._unit(V(s.SectionNormal))
+    return n.dot(to_model(base, p) - V(s.SectionOrigin))
+
+
+def move_section_line(s, offset):
+    """The section's cutting plane moved offset model mm along its normal; the section view (depth, scope, hatch)
+    follows. The caller holds the undo step."""
+    if not section_line_movable(s) or abs(offset) < 1e-9:
+        return False
+    n = D._unit(V(s.SectionNormal))
+    s.SectionOrigin = V(s.SectionOrigin) + n * offset
+    _rebuild_twin(s)
+    return True
+
+
+class MoveCuttingLinePanel(D._Panel):
+    TITLE = "Cutting Line"
+    PIXMAP = "TechDraw_SectionView"
+
+    def build(self):
+        self.say("Click where the cutting line goes, or type the Offset, then OK.")
+        box, lay = D._group("Cutting Line", self.form)
+        self.offset = QtWidgets.QDoubleSpinBox(box)
+        self.offset.setObjectName("SWCuttingLineOffset")
+        self.offset.setRange(-100000, 100000)
+        self.offset.setSuffix("mm")
+        self.offset.setPrefix("Offset: ")
+        lay.addWidget(self.offset)
+        self.lay.addWidget(box)
+        self.section = None
+        self.moved = 0.0
+
+    def start(self, s):
+        self.section = s
+        self.offset.valueChanged.connect(self.typed)
+
+    def typed(self, value):
+        if self.section is not None and move_section_line(self.section, value - self.moved):
+            self.moved = value
+
+    def sheet_click(self, p):
+        if self.section is None:
+            return False
+        d = section_offset_of(self.section, p)
+        if move_section_line(self.section, d):
+            self.moved += d
+            self.offset.blockSignals(True)
+            self.offset.setValue(self.moved)
+            self.offset.blockSignals(False)
+        QtCore.QTimer.singleShot(0, self.accept)
+        return True
+
+
+def move_cutting_line(s):
+    """Right-click a cutting line > Move Cutting Line (SECTION_LINE_MOVE)."""
+    if not SECTION_LINE_MOVE or not section_line_movable(s):
+        return None
+    base = section_real_base(s)
+    page = next((p for p in base.InList if p.TypeId == "TechDraw::DrawPage"), None) or D.active_page()
+    if page is None:
+        return None
+    pn = MoveCuttingLinePanel(page)
+    pn.start(s)
+    D._show(pn)
+    return pn
 
 
 def _rebuild_twin(s):
@@ -3808,7 +4987,7 @@ def _rebuild_twin(s):
     auto_hatch(s)
 
 
-
+# SolidWorks' Auto hatching: each component's cut faces hatched its own way (45°, 135°, then closer lines)
 AUTO_HATCH_STEPS = ((45.0, 1.0), (135.0, 1.0), (45.0, 0.5), (135.0, 0.5), (45.0, 0.25), (135.0, 0.25),
                     (45.0, 2.0), (135.0, 2.0))
 AUTO_HATCH_GAP = 2.5          # mm between hatch lines on the sheet at step scale 1
@@ -3901,11 +5080,82 @@ def _keep_hatch_off(dname, name):
         s.Document.recompute()
 
 
+# SolidWorks' Emphasize outline thickens only the outline of the section's cut faces. FreeWorks thickened every
+# line of the view (LineWidth x 1.8). With EMPHASIZE_CUT_OUTLINE on, the view keeps its line width and the cut
+# faces' outlines are drawn thick over it (one sheet symbol per section, following the section like Auto hatching's).
+EMPHASIZE_CUT_OUTLINE = False
+EMPHASIZE_WIDTH = 0.7          # sheet mm (SolidWorks draws it about twice the visible line)
+
+
+def emphasis_of(s):
+    doc = s.Document
+    return [o for o in doc.Objects if getattr(o, "SWEmphasisOf", "") == s.Name]
+
+
+def cut_outline_paths(faces, centre, vx, vy, k):
+    """[[(x, y)]] of the cut faces' wires in the section's sheet coordinates (from centre, scale k, y up)."""
+    out = []
+    for f in faces:
+        for w in f.Wires:
+            out.append([((q - centre).dot(vx) * k, (q - centre).dot(vy) * k) for q in w.discretize(Deflection=0.02)])
+    return out
+
+
+def emphasize_cut_outline(s):
+    """The thick outline of section s's cut faces (SWEmphasizeOutline on), else none. Returns the symbol or None."""
+    doc = s.Document
+    for o in emphasis_of(s):
+        doc.removeObject(o.Name)
+    if not bool(getattr(s, "SWEmphasizeOutline", False)):
+        return None
+    page = next((o for o in s.InList if o.TypeId == "TechDraw::DrawPage"), None)
+    twin = s.BaseView if getattr(s.BaseView, "SWDepthTwinOf", "") else None
+    real = doc.getObject(twin.SWDepthTwinOf) if twin is not None else s.BaseView
+    if page is None or real is None:
+        return None
+    import Part
+    excluded = set(section_scope(s)[0])
+    comps = [c for c in components(source_shapes(real)) if c["name"] not in excluded]
+    if not comps:
+        return None
+    origin, n = V(s.SectionOrigin), D._unit(V(s.SectionNormal))
+    whole = twin.Source[0].Shape if twin is not None and twin.Source else Part.makeCompound([c["shape"] for c in comps])
+    centre = _cut_piece_centre(whole, origin, n)
+    vd, vx = D._unit(V(s.Direction)), D._unit(V(s.XDirection))
+    vy = vd.cross(vx)
+    k = float(s.Scale)
+    faces = []
+    for c in comps:
+        faces += _cut_faces(c["shape"], origin, n)
+    paths = cut_outline_paths(faces, centre, vx, vy, k)
+    if not paths:
+        return None
+    xs = [p[0] for q in paths for p in q]
+    ys = [p[1] for q in paths for p in q]
+    cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    R = max(max(xs) - min(xs), max(ys) - min(ys)) / 2 * 1.5 + 1
+    from . import drawannot as DA
+    body = ('<path d="%s" stroke="#000" stroke-width="%g" stroke-linejoin="round" fill="none"/>' % (" ".join(
+        "M" + " L".join("%g %g" % (x - cx, -(y - cy)) for x, y in q) + " Z" for q in paths), EMPHASIZE_WIDTH))
+    h = DA.svg_symbol(page, "Emphasis", body, R, (float(s.X) + cx, float(s.Y) + cy),
+                      "%s outline" % s.Label, "EmphasizeOutline")
+    h.addProperty("App::PropertyString", "SWEmphasisOf", "FreeCAD", "its section view")
+    h.SWEmphasisOf = s.Name
+    h.setExpression("X", "%s.X + %r mm" % (s.Name, round(cx, 6)))
+    h.setExpression("Y", "%s.Y + %r mm" % (s.Name, round(cy, 6)))
+    return h
+
+
 def auto_hatch(s):
     """Auto hatching on a section: the section's own hatch is turned off and each cut component gets a hatch of
     its own (by component order: 45°, 135°, then closer lines), drawn on the sheet where TechDraw draws the cut
     and following the section (X/Y expressions). Off: the section's own hatch again."""
     doc = s.Document
+    if EMPHASIZE_CUT_OUTLINE and getattr(s, "SWEmphasizeOutline", False):
+        try:
+            emphasize_cut_outline(s)          # the cut moved or changed: its outline with it
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: Emphasize outline: %s\n" % error)
     for o in auto_hatch_of(s):
         doc.removeObject(o.Name)
     on = bool(getattr(s, "SWAutoHatch", False))
@@ -3979,9 +5229,9 @@ def auto_hatch(s):
 
 
 def _hatch_detail(dt, s, comps, origin, n, centre, vx, vy, page):
-    ""
-
-
+    """A detail view of an auto-hatched section: its cut faces hatched as in the section, inside the detail
+    circle (SolidWorks; TechDraw's detail had no hatch, the section's own being off for Auto hatching)
+    (drawings-land281)."""
     import Part
     from . import drawannot as DA
     doc = s.Document
@@ -4082,9 +5332,9 @@ def make_removed_section(page, base, line, at, label=None):
 
 
 class RemovedSectionPanel(D._Panel):
-    ""
-
-
+    """SolidWorks' Removed Section: an edge and its opposite edge; Cutting Line Placement Auto (the line runs
+    square to the first edge at the click, across to the opposite edge) or Manual (the two clicks are the line's
+    ends); then a click places the section."""
     TITLE = "Removed Section"
     PIXMAP = "TechDraw_SectionView"
 
@@ -4257,8 +5507,8 @@ def make_broken_out(page, base, a, b, depth):
 
 
 def hatch_broken_out(page, base, bo):
-    ""
-
+    """SolidWorks hatches a Broken-out Section's cut: an area hatch on each piece of the face the cut leaves at its
+    depth (TechDraw hatches only section views). Returns the hatch symbols made."""
     from . import drawannot as DA
     doc = page.Document
     for o in [o for o in doc.Objects if getattr(o, "SWHatchView", "") == base.Name and
@@ -4326,8 +5576,8 @@ def broken_out_scope(bo):
 
 
 def set_broken_out_scope(bo, excluded, hidden=()):
-    ""
-
+    """SolidWorks' Section Scope on an assembly's Broken-out Section: the excluded components are not cut, drawn
+    whole (those in hidden not at all: Show excluded fasteners off)."""
     bo.Names = list(excluded or [])
     bo.Hidden = [n for n in (hidden or ()) if n in (excluded or [])]
     bo.recompute()
@@ -4338,6 +5588,119 @@ def set_broken_out_scope(bo, excluded, hidden=()):
     else:
         bo.Document.recompute()
     return bo
+
+
+# SolidWorks: a Broken-out Section stays editable: right-click > Edit Definition opens its PM (Depth) again, Delete
+# takes it out and the view shows the model whole again (other break-outs of the view stay). On: the view's
+# right-click menu has a Broken-out Section submenu with both. Off (as shipped): neither, as before.
+EDIT_BROKEN_OUT = False
+
+
+def is_broken_out(o):
+    return getattr(o, "Kind", "") == "BrokenOut" and hasattr(o, "Base")
+
+
+def broken_outs_of(v):
+    """The Broken-out Sections view v shows, newest first (each later one is made from the one before)."""
+    out, todo, seen = [], list(getattr(v, "Source", []) or []) + xsource(v), set()
+    while todo:
+        o = todo.pop(0)
+        if o is None or id(o) in seen:
+            continue
+        seen.add(id(o))
+        if is_broken_out(o):
+            out.append(o)
+            todo += list(o.Base or [])
+    return out
+
+
+def delete_broken_out(v, bo):
+    """Delete of a Broken-out Section of view v: whatever showed it (the view, or a later break-out) shows what it
+    was made from again; its hatch goes with it. The caller holds the undo step."""
+    doc = v.Document
+    under = list(bo.Base or [])
+    for o in doc.Objects:                           # a later break-out made from this one: made from its base now
+        if o is not bo and is_broken_out(o) and bo in list(o.Base or []):
+            o.Base = [x for b in o.Base for x in (under if b is bo else [b])]
+            o.recompute()
+    if bo in list(getattr(v, "Source", []) or []) or bo in xsource(v):
+        _shape_swapped(v)
+        v.Source = []
+        D.link_source(v, under)
+    for o in [o for o in doc.Objects if getattr(o, "SWBrokenOutHatch", "") == bo.Name]:
+        doc.removeObject(o.Name)
+    doc.removeObject(bo.Name)
+    if not broken_outs_of(v) and "SWOriginalSource" in getattr(v, "PropertiesList", []):
+        v.removeProperty("SWOriginalSource")    # the view is whole again: a new break-out starts afresh
+    doc.recompute()
+    return under
+
+
+class EditBrokenOutPanel(D._Panel):
+    """Edit Definition of a Broken-out Section: its Depth (live), the cut hatched again at OK."""
+    TITLE = "Broken-out Section"
+    PIXMAP = "TechDraw_SectionView"
+
+    def build(self):
+        self.say("Set the Depth, then OK.")
+        box, lay = D._group("Depth", self.form)
+        self.depth = QtWidgets.QDoubleSpinBox(box)
+        self.depth.setObjectName("SWBrokenOutEditDepth")
+        self.depth.setRange(0.01, 100000)
+        self.depth.setSuffix("mm")
+        lay.addWidget(self.depth)
+        self.lay.addWidget(box)
+        self.shape = None
+        self.base = None
+
+    def start(self, base, bo):
+        self.base, self.shape = base, bo
+        self.depth.setValue(float(bo.Depth))
+        self.depth.valueChanged.connect(self.update_depth)
+
+    def update_depth(self, *_):
+        if self.shape is not None:
+            self.shape.Depth = self.depth.value()
+            self.shape.recompute()
+            self.doc.recompute()
+
+    def finish(self):
+        if self.shape is not None and self.base is not None:
+            hatch_broken_out_later(self.page, self.base, self.shape)
+
+
+def edit_broken_out(v, bo):
+    """Right-click Broken-out Section > Edit Definition (EDIT_BROKEN_OUT)."""
+    if not EDIT_BROKEN_OUT:
+        return None
+    page = next((p for p in v.InList if p.TypeId == "TechDraw::DrawPage"), None) or D.active_page()
+    if page is None:
+        return None
+    pn = EditBrokenOutPanel(page)
+    pn.start(v, bo)
+    D._show(pn)
+    return pn
+
+
+def delete_broken_out_cmd(v, bo):
+    """Right-click Broken-out Section > Delete (EDIT_BROKEN_OUT), one undo step."""
+    if not EDIT_BROKEN_OUT:
+        return None
+    doc = v.Document
+    doc.openTransaction("Delete Broken-out Section")
+    try:
+        delete_broken_out(v, bo)
+    except BaseException:
+        try:
+            doc.abortTransaction()
+        except Exception:
+            pass
+        raise
+    doc.commitTransaction()
+    page = next((p for p in v.InList if p.TypeId == "TechDraw::DrawPage"), None)
+    if page is not None:
+        project_now(page, [v], doc)
+    return True
 
 
 class BrokenOutPanel(D._Panel):
@@ -4366,7 +5729,7 @@ class BrokenOutPanel(D._Panel):
         self.preview.toggled.connect(self.show_preview)
         lay.addWidget(self.preview)
         self.lay.addWidget(box)
-
+        # SolidWorks' Section Scope of an assembly: shown once the area of an assembly view is picked
         box, lay = D._group("Section Scope", self.form)
         box.setObjectName("SWBrokenOutScopeGroup")
         lay.addWidget(QtWidgets.QLabel("Excluded components:", box))
@@ -4397,7 +5760,7 @@ class BrokenOutPanel(D._Panel):
         self.shape = None
 
     def show_preview(self, *_):
-        ""
+        """Preview on: the view shows the broken-out model now; off: the whole model until OK (SolidWorks)."""
         if self.shape is None or self.base is None:
             return
         _shape_swapped(self.base)
@@ -4456,7 +5819,7 @@ class BrokenOutPanel(D._Panel):
         if self.shape is not None:
             return self.depth_reference(p)
         if self.first is None:
-
+            # SolidWorks sketches the profile across the part's edge (to break the whole edge out): a corner just
             # outside the part, inside the view's frame, starts on that view
             v = view_at(self.page, p, 8.0)
             if v is None:
@@ -4549,7 +5912,7 @@ class _Command:
             return picked_crop() is not None
         if self.name in ("FreeWorks_DrawEmptyView", "FreeWorks_DrawPredefinedView", "FreeWorks_DrawRelativeView",
                          "FreeWorks_DrawBreak", "FreeWorks_DrawCrop"):
-            return True
+            return True          # SolidWorks: live on an empty sheet too; they then ask for a view
         return bool(D.views_of(page))
 
     def Activated(self):
@@ -4576,7 +5939,7 @@ class _Command:
             D._status("%s: the sheet has no drawing view yet. Add a view first." % COMMANDS[self.name][0])
             return
         if self.name in ("FreeWorks_DrawCrop", "FreeWorks_DrawBrokenOut"):
-
+            # SolidWorks: a closed sketch in the view picked first is used as the outline
             try:
                 from . import drawsketch
                 hit = drawsketch.picked_closed_profile()
@@ -4622,7 +5985,7 @@ class _Command:
         D._show(panel(page))
 
 
-
+# The ANSI hatch patterns SolidWorks' sections use (ANSI31 Iron BrickStone is its default). Stock FreeCAD's
 # FCPAT.pat has none of them, so a section set to ansi31 drew no hatch at all (first-hour pass, 11-20). Written
 # once, in mm (the standard inch definitions times 25.4), into the user's FreeCAD folder.
 ANSI_PAT = """;; ANSI hatch patterns (mm), written by FreeCAD drawings
@@ -4724,8 +6087,8 @@ def material_hatch_of(s):
 
 
 def material_hatch(s):
-    ""
-
+    """SolidWorks: a section of a part with a material is hatched with the material's crosshatch (once, when the
+    section is made: a hatch the user sets after that stays). Returns True when the section changed."""
     if s is None or s.TypeId not in SECTION_TYPES or getattr(s, "SWAutoHatch", False):
         return False
     if "SWMaterialHatch" in s.PropertiesList:
@@ -4795,7 +6158,7 @@ def register():
         from . import drawdocprops         # Document Properties, Virtual Sharp, Detailing Mode
         drawdocprops.register()
         drawsketch.register()
-        from . import drawkeys
+        from . import drawkeys             # SolidWorks' keys on a sheet
         drawkeys.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: drawing sketch tools not added: %s\n" % error)
@@ -4819,7 +6182,7 @@ def register():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: blocks / markup commands not added: %s\n" % error)
     try:
-        from . import drawtdtools
+        from . import drawtdtools          # the Drawing Tools tab and menu (FreeCAD drawing tools SW has no button for)
         drawtdtools.register()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Drawing Tools not added: %s\n" % error)
@@ -4847,7 +6210,7 @@ def register():
         App.Console.PrintWarning("FreeCAD: drawing menu commands not added: %s\n" % error)
 
 
-
+# A new view is always drawn in SolidWorks, also with Automatically update views off. TechDraw skips the
 # projection of every view on a page that is not kept updated (the PC's held sheets), so a new section, detail,
 # break, crop or model view came out empty there until the next Update. Each view maker projects the views it
 # made once (project_now), and leaves the page as it was.
@@ -4938,3 +6301,5 @@ for _name in ("make_section", "make_offset_section", "make_complex_section", "ma
 if not hasattr(D.new_view, "__wrapped__"):
     D.new_view = _projects_new(D.new_view)
 del _name
+install_follow_orientation()
+install_iso_watch()

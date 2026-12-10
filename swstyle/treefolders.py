@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' FeatureManager folders: Add to New Folder, Create New Folder, Rename, Delete.
 
+A folder groups features in the tree only; the model does not change. In FreeCAD it is an
+App::DocumentObjectGroup at the document's level whose own Group stays empty (a PartDesign
+feature belongs to its body and nowhere else). It keeps the names of its features (Items) and, while
+empty, the feature it sits above (Before). The SolidWorks-ordered tree (fmtree) shows the folder
+where its first feature is, with its features under it; the rollback bar sees inside it.
 
-
-
-
-
-
-
-
+Deleting a folder keeps its features: they move back up into the tree, as in SolidWorks.
+"""
 
 _FW_SEEN = set()
 
@@ -128,8 +128,8 @@ def _next_name(doc):
 
 
 def can_group(objs):
-    ""
-
+    """Features SolidWorks puts into one new folder: one body, next to each other in the tree,
+    none in a folder yet."""
     objs = [o for o in objs if o is not None]
     if not objs:
         return False
@@ -144,8 +144,8 @@ def can_group(objs):
 
 
 class _NewAtBar:
-    ""
-
+    """SolidWorks: with the rollback bar inside a folder, a new feature goes into that folder (it is
+    made at the bar, between two of the folder's features)."""
 
     def slotCreatedObject(self, obj):
         try:
@@ -201,7 +201,7 @@ def _make(doc, label):
 
 
 def add_to_new_folder(objs):
-    ""
+    """SolidWorks' Add to New Folder: a new folder holding the picked features."""
     if not can_group(objs):
         return None
     body = _body_of(objs[0])
@@ -223,7 +223,7 @@ def add_to_new_folder(objs):
 
 
 def create_new_folder(obj):
-    ""
+    """SolidWorks' Create New Folder: an empty folder right above the feature."""
     if obj is None or _body_of(obj) is None:
         return None
     doc = obj.Document

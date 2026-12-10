@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' right-click menu in a PropertyManager selection box: Clear Selections (all of them) and
+Delete (the one under the pointer), for the boxes that had no menu of their own.
 
-
-
-
-
-
-
-
-
-
+Fillet, Chamfer, Shell, Draft faces, Boolean and Multi-Transform already have it (filletpm,
+selectionbox). This adds it to Mirror (plane, second plane, features, faces, bodies), Linear and
+Circular Pattern (directions, up-to references, features, faces, bodies, instances to skip), the
+Draft neutral plane, Loft profiles, Sweep profile and path and the Revolve axis. Each box's
+PropertyManager keeps its own state, so each entry here changes that state and lets the panel
+update the feature the way a pick does. Without it, a right-click in those boxes fell through to the
+main window's toolbar menu.
+"""
 
 _FW_SEEN = set()
 
@@ -132,7 +132,7 @@ def _loft_edit(box, row):
             loft.removing = True
             loft._remove(o.Document.Name, o.Name, "")
     if row is None:
-
+        # Clear Selections empties the whole box, as in SolidWorks: the first profile (FreeCAD's base) too; the
         # box then waits for a first profile again. Before, only the later profiles went and a one-profile box
         # stayed as it was.
         def base_out():
@@ -151,7 +151,7 @@ def _sweep_edit(box, which):
     sweep = _owner(box, "SweepBoxes")
     if sweep is None:
         return False
-
+    # SolidWorks: Delete empties the box, which then waits for a new pick
     if hasattr(sweep, "take_out"):
         sweep.take_out(which)
     else:
@@ -378,8 +378,8 @@ def key_delete(box, row):
 
 
 def _pm_handles(box):
-    ""
-
+    """True when the PM thread's pmboxes can empty this box (a page bound it, or FreeCAD's Remove action): our menu
+    is shown there too, so every selection box has the one SolidWorks menu (pmboxes keeps its own only as a fallback)."""
     try:
         from . import pmboxes
         return bool(pmboxes.handles(box))
@@ -410,9 +410,9 @@ BOX_MENU = "SelectionBox"       # Customize Menu key: RC.SelectionBox
 
 
 def finish(menu, box, on_item):
-    ""
-
-
+    """SolidWorks' selection-box menu (FINDINGS 221-222): Clear Selections, Delete (only on an item),
+    Save Selection > New Selection Set (+ the sets the document has), Customize Menu. Entries the user
+    unticked in Customize Menu stay hidden."""
     for a in list(menu.actions()):
         if a.text() == T_DELETE and not on_item:
             menu.removeAction(a)

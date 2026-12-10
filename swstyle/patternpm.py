@@ -73,6 +73,51 @@ def _params():
     return App.ParamGet(PARAMS)
 
 
+# --------------------------------------------------------------------------- FreeCAD 26.3: its own Instances to Skip
+NATIVE_SKIP = "NativePatternSkip"
+
+
+def native_skip_on():
+    """FreeCAD 26.3+: Instances to Skip stays on FreeCAD's own Linear / Polar Pattern (its
+    SuppressedPositions / SuppressedIndices) instead of turning it into FreeWorks' own pattern.
+    Mod/FreeWorks NativePatternSkip, off until the PC check shows the same solids."""
+    try:
+        if tuple(int(x) for x in App.Version()[:2]) < (26, 3):
+            return False
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(NATIVE_SKIP, False)
+    except Exception:
+        return False
+
+
+def write_native_skip(p, skip, circular):
+    """SolidWorks' 1-based instances (the seed is (1, 1)) as FreeCAD 26.3's 0-based ones (0: the seed)."""
+    if circular:
+        if "SuppressedIndices" in p.PropertiesList:
+            want = sorted(k - 1 for k, j in skip if k > 1 and j == 1)
+            if list(p.SuppressedIndices) != want:
+                p.SuppressedIndices = want
+        return
+    if "SuppressedPositions" in p.PropertiesList:
+        want = sorted((i - 1, j - 1) for i, j in skip if i > 0 and j > 0 and (i, j) != (1, 1))
+        if sorted(tuple(x) for x in p.SuppressedPositions) != want:
+            p.SuppressedPositions = want
+    elif "SuppressedIndices" in p.PropertiesList:
+        stride = max(int(getattr(p, "Occurrences2", 1) or 1), 1)
+        want = sorted((i - 1) * stride + (j - 1) for i, j in skip if i > 0 and j > 0 and (i, j) != (1, 1))
+        if list(p.SuppressedIndices) != want:
+            p.SuppressedIndices = want
+
+
+def read_native_skip(p, circular):
+    """FreeCAD 26.3's skipped instances as SolidWorks' 1-based (i, j)."""
+    if circular:
+        return {(int(k) + 1, 1) for k in getattr(p, "SuppressedIndices", []) if int(k) > 0}
+    if "SuppressedPositions" in p.PropertiesList:
+        return {(int(a) + 1, int(b) + 1) for a, b in p.SuppressedPositions if (int(a), int(b)) != (0, 0)}
+    stride = max(int(getattr(p, "Occurrences2", 1) or 1), 1)
+    return {(int(k) // stride + 1, int(k) % stride + 1) for k in getattr(p, "SuppressedIndices", []) if int(k) > 0}
+
+
 # --------------------------------------------------------------------------- directions
 def own_edge(body, obj, sub):
     """An edge as (the feature that made it, its edge there), so a direction picked on the
@@ -261,9 +306,10 @@ class SkipDots(QtCore.QObject):
     RADIUS = 9          # px around a dot that a click takes
     PINK = (0.9, 0.1, 0.9)
 
-    def __init__(self, sites, toggle):
+    def __init__(self, sites, toggle, menu=None):
         super().__init__()
         self.sites, self.toggle = sites, toggle
+        self.menu = menu        # menu(key, global point) -> True when it showed a menu (Modify Instance)
         self.root = self.view = None
         self.widgets, self.shown, self._eat = [], [], False
         coin = getattr(mirrorpm, "coin", None)
@@ -285,7 +331,7 @@ class SkipDots(QtCore.QObject):
             self.widgets.append(w)
         except Exception as _fw_err:
             _fw_log("patternpm.py:SkipDots", _fw_err)
-            # the view could not take the clicks: the node already in the scene goes too (Codex review b9)
+            # the view could not take the clicks: the node already in the scene goes too (review b9)
             for w in self.widgets:
                 try:
                     w.removeEventFilter(self)
@@ -356,6 +402,15 @@ class SkipDots(QtCore.QObject):
                 self._eat = True
                 QtCore.QTimer.singleShot(0, lambda: self.toggle(key))
                 return True
+        elif t == QtCore.QEvent.MouseButtonPress and self.shown and event.button() == QtCore.Qt.RightButton \
+                and self.menu is not None:
+            pos = event.position() if hasattr(event, "position") else event.pos()
+            key = self.at(watched, pos.x(), pos.y())
+            if key is not None and self.menu(key, None, True):
+                self._eat = True
+                where = watched.mapToGlobal(QtCore.QPoint(int(pos.x()), int(pos.y())))
+                QtCore.QTimer.singleShot(0, lambda: self.menu(key, where, False))
+                return True
         elif t in (QtCore.QEvent.MouseButtonRelease, QtCore.QEvent.MouseButtonDblClick) and self._eat:
             if t == QtCore.QEvent.MouseButtonRelease:
                 self._eat = False
@@ -371,7 +426,7 @@ class SkipDots(QtCore.QObject):
         self.widgets, self.shown = [], []
         if self.root is not None:
             try:
-                self.view.getSceneGraph().removeChild(self.root)
+                from . import scenedetach; scenedetach.detach_later(self.view.getSceneGraph(), self.root)   # issue #17: not mid-traversal
             except Exception as _fw_err:
                 _fw_log("patternpm.py:SkipDots.remove2", _fw_err)
             self.root = None
@@ -753,7 +808,7 @@ class PatternPanel:
         lay.addWidget(self.full_preview)
         lay.addWidget(self.partial_preview)
         self.ghost = mirrorpm._Ghost()
-        self.dots = SkipDots(self._dot_sites, self._skip_toggle)
+        self.dots = SkipDots(self._dot_sites, self._skip_toggle, getattr(self, "_dot_menu", None))
         self.form = [self.boxes[k] for k in self.boxes] + [self.features_box, self.bodies_box, skip, options]
         self.scope_page = self._scope_page()       # Feature Scope, in a multibody part only (as Mirror, pkg310)
         if self.scope_page is not None:
@@ -1216,8 +1271,10 @@ class PatternPanel:
 
     def needs_own(self):
         ""
-        if self.skip or self.vary or getattr(self, "instances_vary", {}).get("on"):
+        if self.vary or getattr(self, "instances_vary", {}).get("on"):
             return True
+        if self.skip and not native_skip_on():
+            return True             # FreeCAD 26.3 skips on its own pattern (write_native_skip)
         if getattr(self, "stock_failed", False):
             return True             # FreeCAD's pattern failed on these seeds (a lofted blade: "Null shape")
         if not self.seeds() and not self.whole and self._ref_seeds():
@@ -1289,9 +1346,22 @@ class PatternPanel:
                 except Exception as _fw_err:
                     _fw_log("patternpm.py:920", _fw_err)
 
+    def _native_skip_load(self):
+        """Edit Feature on FreeCAD 26.3's own pattern: its skipped instances come back (once)."""
+        e = getattr(self, "edited", None)
+        if e is None or getattr(self, "_native_skip_loaded", False):
+            return
+        self._native_skip_loaded = True
+        if native_skip_on() and e.TypeId == self.TYPE and not self.skip:
+            self.skip = read_native_skip(e, self.CIRCULAR)
+
     def update(self):
         if self._gone():
             return
+        try:
+            self._native_skip_load()
+        except Exception as _fw_err:
+            _fw_log("patternpm.py:native skip load", _fw_err)
         missing = self.missing()
         if missing:
             self._drop()
@@ -1326,6 +1396,8 @@ class PatternPanel:
                     p.Originals = mirrorpm.originals(seeds)
                 if p.TypeId != self.OWN.type:
                     self.set_pattern(p)
+                    if native_skip_on():
+                        write_native_skip(p, self.skip, self.CIRCULAR)
                 from . import refpattern
                 if self._ref_seeds() or refpattern.SEEDS in p.PropertiesList:
                     refpattern.set_seeds(p, self._ref_seeds())
@@ -1526,6 +1598,14 @@ class PatternPanel:
                 if helper is not None and self.body.Tip is helper:      # Feature Scope: its step shows the part
                     self.pattern.ViewObject.Visibility = False
                     helper.ViewObject.Visibility = True
+                from swfiles.native_pattern_mirror import is_pattern_mirror
+                tip = self.body.Tip
+                if (getattr(self, "edited", None) == self.pattern and is_pattern_mirror(tip)
+                        and tip.BaseFeature == self.pattern):
+                    # End editing at the downstream Mirror. Leaving its source displayed
+                    # hides the mirrored cuts and persists the wrong feature visibility.
+                    self.pattern.ViewObject.Visibility = False
+                    tip.ViewObject.Visibility = True
         except Exception as _fw_err:
             _fw_log("patternpm.py:1125", _fw_err)
         for w in self._views:
@@ -1583,6 +1663,21 @@ def _direction(value, count, use=True):
             "offset": 0.0, "reverse_offset": False, "ref_from": False, "seed_ref": None, "set_by": "spacing"}
 
 
+class _Keys(QtCore.QObject):
+    """An event filter calling fn(obj, event)."""
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def eventFilter(self, obj, event):
+        try:
+            return bool(self.fn(obj, event))
+        except Exception as _fw_err:
+            _fw_log("patternpm.py:_Keys", _fw_err)
+            return False
+
+
 class _VaryMixin:
     ""
 
@@ -1591,6 +1686,7 @@ class _VaryMixin:
     def _vary_setup(self, doc, body, picks):
         self.instances_vary = {"on": False, "VarySpacing1": 0.0, "VaryDepth1": 0.0, "VaryScale1": 0.0,
                                "VarySpacing2": 0.0, "VaryDepth2": 0.0, "VaryScale2": 0.0}
+        self.modified = {}      # Modify Instance: {(i, j): {"offset1", "offset2", "depth", "size"}} (linear)
         super().__init__(doc, body, picks)
         self.form.append(self._vary_page())
 
@@ -1599,6 +1695,112 @@ class _VaryMixin:
         p.VaryInstances = bool(iv["on"])
         for key in ("VarySpacing1", "VaryDepth1", "VaryScale1", "VarySpacing2", "VaryDepth2", "VaryScale2"):
             setattr(p, key, float(iv[key]))
+        if "Modified" in p.PropertiesList:
+            text = patterns.format_modified(self.modified)
+            if p.Modified != text:
+                p.Modified = text
+
+    def _mod(self, ij):
+        """Instance ij's Modify Instance values while Instances to Vary is on, else None."""
+        if not self.instances_vary.get("on"):
+            return None
+        return self.modified.get(ij)
+
+    def _dot_menu(self, ij, where, ask):
+        """Right-click on an instance's marker with Instances to Vary on (SolidWorks): Modify Instance...,
+        Reset Instance (when modified) and Skip Instance / Restore Instance. ask: only whether it applies."""
+        if not self.instances_vary.get("on") or not patterns.modify_instance_on():
+            return False
+        if ask:
+            return True
+        if self._gone():
+            return False
+        menu = QtWidgets.QMenu()
+        menu.setObjectName("SWPatternInstanceMenu")
+        menu.addAction("Modify Instance...", lambda: self.modify_instance(ij))
+        if ij in self.modified:
+            menu.addAction("Reset Instance", lambda: self.set_modified(ij, None))
+        menu.addAction("Restore Instance" if ij in self.skip else "Skip Instance", lambda: self._skip_toggle(ij))
+        self._instance_menu = menu
+        menu.popup(where or QtWidgets.QCursor.pos())
+        return True
+
+    def modify_instance(self, ij):
+        """The Modify Instance box for instance ij: its own offsets along Direction 1 and 2, depth and
+        size change, on top of the increments."""
+        mod = dict(self.modified.get(ij) or {k: 0.0 for k in patterns.MOD_KEYS})
+        box = QtWidgets.QDialog(Gui.getMainWindow())
+        box.setObjectName("SWPatternModifyInstance")
+        box.setWindowTitle("Modify Instance %s" % self.skip_name(ij))
+        lay = QtWidgets.QFormLayout(box)
+        spins = {}
+        two = bool(self.dirs.get("dir2", {}).get("use")) and not self.CIRCULAR
+        first = ("offset1", "Angle offset", " \u00b0") if self.CIRCULAR else ("offset1", "Direction 1 offset", " mm")
+        for key, label, suffix in (first, ("offset2", "Direction 2 offset", " mm"),
+                                   ("depth", "Depth change", " mm"), ("size", "Size change", " %")):
+            if key == "offset2" and not two:
+                continue
+            spin = QtWidgets.QDoubleSpinBox(box)
+            spin.setObjectName("SWPatternModify_" + key)
+            spin.setRange(-99.0 if key == "size" else -1e4, 1e4)
+            spin.setDecimals(2)
+            spin.setSuffix(suffix)
+            spin.setValue(float(mod.get(key, 0.0)))
+            lay.addRow(label, spin)
+            spins[key] = spin
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel, box)
+        buttons.accepted.connect(box.accept)
+        buttons.rejected.connect(box.reject)
+        lay.addRow(buttons)
+        self._modify_box = box
+
+        def done(result):
+            if result == QtWidgets.QDialog.Accepted:
+                self.set_modified(ij, {k: (spins[k].value() if k in spins else 0.0) for k in patterns.MOD_KEYS})
+        box.finished.connect(done)
+        box.open()
+        return box
+
+    def set_modified(self, ij, values):
+        """Instance ij's Modify Instance values (None or all zero: back to the increments alone)."""
+        if values and any(abs(float(values.get(k, 0.0))) > 1e-12 for k in patterns.MOD_KEYS):
+            self.modified[ij] = {k: float(values.get(k, 0.0)) for k in patterns.MOD_KEYS}
+        else:
+            self.modified.pop(ij, None)
+        self._fill_modified()
+        self.update()
+
+    def _fill_modified(self):
+        lst = getattr(self, "modified_list", None)
+        if lst is None:
+            return
+        lst.clear()
+        for ij in sorted(self.modified):
+            m = self.modified[ij]
+            bits = []
+            if m["offset1"]:
+                bits.append(("angle %+g\u00b0" if self.CIRCULAR else "D1 %+g mm") % m["offset1"])
+            if m["offset2"]:
+                bits.append("D2 %+g mm" % m["offset2"])
+            if m["depth"]:
+                bits.append("depth %+g mm" % m["depth"])
+            if m["size"]:
+                bits.append("size %+g %%" % m["size"])
+            item = QtWidgets.QListWidgetItem("%s  %s" % (self.skip_name(ij), ", ".join(bits)))
+            item.setData(QtCore.Qt.UserRole, ij)
+            lst.addItem(item)
+        show = bool(self.modified) and bool(self.instances_vary.get("on"))
+        lst.setVisible(show)
+        self.modified_label.setVisible(show)
+
+    def _modified_keys(self, obj, event):
+        """Delete on a row of Modified instances resets that instance."""
+        if event.type() == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Delete:
+            item = self.modified_list.currentItem()
+            if item is not None:
+                self.set_modified(tuple(item.data(QtCore.Qt.UserRole)), None)
+                return True
+        return False
 
     def _vary_spacing(self, spacing, k, direction):
         """How far instance k sits from the seed with the spacing increment (as patterns._spaced)."""
@@ -1639,6 +1841,23 @@ class _VaryMixin:
         shown(False)
         on.toggled.connect(lambda flag: (shown(flag), self._vary_value("on", flag)))
         self.vary_on, self.vary_spins = on, {spin.objectName()[9:]: spin for _t, spin in rows}
+        self.modified_label = self.modified_list = None
+        if patterns.modify_instance_on():
+            # SolidWorks' Modified instances list: right-click an instance's marker > Modify Instance...
+            self.modified_label = QtWidgets.QLabel("Modified instances:", page)
+            self.modified_list = QtWidgets.QListWidget(page)
+            self.modified_list.setObjectName("SWPatternModifiedInstances")
+            self.modified_list.setMaximumHeight(90)
+            self.modified_list.setToolTip("Right-click an instance's marker > Modify Instance... to add one; "
+                                          "Delete resets the picked one")
+            self.modified_list.itemDoubleClicked.connect(
+                lambda item: self.modify_instance(tuple(item.data(QtCore.Qt.UserRole))))
+            self._mod_filter = _Keys(self._modified_keys)
+            self.modified_list.installEventFilter(self._mod_filter)
+            lay.addRow(self.modified_label)
+            lay.addRow(self.modified_list)
+            on.toggled.connect(lambda flag: self._fill_modified())
+            self._fill_modified()
         return page
 
     def load_vary(self, f):
@@ -1658,6 +1877,8 @@ class _VaryMixin:
             spin.setVisible(values["on"])
         for text in self.vary_on.parentWidget().findChildren(QtWidgets.QLabel):
             text.setVisible(values["on"])
+        self.modified = patterns.parse_modified(getattr(f, "Modified", "") or "")
+        self._fill_modified()
 
     def _vary_value(self, key, value):
         self.instances_vary[key] = value
@@ -1749,6 +1970,7 @@ class LinearPanel(_VaryMixin, PatternPanel):
                 if (i == 0 and j == 0) or (i + 1, j + 1) in self.skip or (d2.get("seed") and i > 0 and j > 0):
                     continue
                 move = v1 * (s1 * i) + (v2 * (s2 * j) if v2 is not None else App.Vector())
+                move = move + self._mod_move((i + 1, j + 1), v1, v2)
                 out.append(App.Placement(move, App.Rotation()))
         return out
 
@@ -1768,6 +1990,7 @@ class LinearPanel(_VaryMixin, PatternPanel):
                 if (i == 0 and j == 0) or (d2.get("seed") and i > 0 and j > 0):
                     continue
                 move = v1 * (s1 * i) + (v2 * (s2 * j) if v2 is not None else App.Vector())
+                move = move + self._mod_move((i + 1, j + 1), v1, v2)
                 out.append(((i + 1, j + 1), App.Placement(move, App.Rotation())))
         return out
 
@@ -1788,6 +2011,12 @@ class LinearPanel(_VaryMixin, PatternPanel):
 
     def skip_name(self, ij):
         return "(%d, %d)" % ij
+
+    def _mod_move(self, ij, v1, v2):
+        mod = self._mod(ij)
+        if not mod:
+            return App.Vector()
+        return v1 * mod["offset1"] + (v2 * mod["offset2"] if v2 is not None else App.Vector())
 
     def make_dirs(self):
         p = _params()
@@ -1898,13 +2127,15 @@ class CircularPanel(_VaryMixin, PatternPanel):
         out = []
         for k in range(1, d["count"]):
             if (k + 1, 1) not in self.skip:
-                out.append(App.Placement(App.Vector(), App.Rotation(axis, self._vary_spacing(step, k, 1)), point))
+                out.append(App.Placement(App.Vector(), App.Rotation(axis, self._vary_spacing(step, k, 1)
+                                                                    + self._mod_turn((k + 1, 1))), point))
         if d2["use"]:
             n2 = d["count"] if d2.get("symmetric") else d2["count"]
             step2 = step if d2.get("symmetric") else self._step(d2)
             for k in range(1, n2):
                 if (-k - 1, 1) not in self.skip:
-                    out.append(App.Placement(App.Vector(), App.Rotation(axis, -self._vary_spacing(step2, k, 2)), point))
+                    out.append(App.Placement(App.Vector(), App.Rotation(axis, -self._vary_spacing(step2, k, 2)
+                                                                        - self._mod_turn((-k - 1, 1))), point))
         return out
 
     def sites(self):
@@ -1915,12 +2146,14 @@ class CircularPanel(_VaryMixin, PatternPanel):
         if d["reverse"]:
             axis = axis * -1
         step = self._step()
-        out = [((k + 1, 1), App.Placement(App.Vector(), App.Rotation(axis, self._vary_spacing(step, k, 1)), point))
+        out = [((k + 1, 1), App.Placement(App.Vector(), App.Rotation(axis, self._vary_spacing(step, k, 1)
+                                                                     + self._mod_turn((k + 1, 1))), point))
                for k in range(1, d["count"])]
         if d2["use"]:
             n2 = d["count"] if d2.get("symmetric") else d2["count"]
             step2 = step if d2.get("symmetric") else self._step(d2)
-            out += [((-k - 1, 1), App.Placement(App.Vector(), App.Rotation(axis, -self._vary_spacing(step2, k, 2)), point))
+            out += [((-k - 1, 1), App.Placement(App.Vector(), App.Rotation(axis, -self._vary_spacing(step2, k, 2)
+                                                                          - self._mod_turn((-k - 1, 1))), point))
                     for k in range(1, n2)]
         return out
 
@@ -1952,6 +2185,11 @@ class CircularPanel(_VaryMixin, PatternPanel):
     def skip_name(self, ij):
         k = ij[0]
         return "(%d)" % k if k > 0 else "(%d, Direction 2)" % (-k)
+
+    def _mod_turn(self, ij):
+        """Modify Instance: instance ij's extra angle (degrees, along its own direction)."""
+        mod = self._mod(ij)
+        return float(mod["offset1"]) if mod else 0.0
 
     def direction_of(self, obj, sub):
         return circular_axis(self.body, obj, sub)

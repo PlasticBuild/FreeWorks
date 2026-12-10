@@ -720,7 +720,12 @@ def _active_analysis(doc):
         for parent in o.InList:
             if parent.isDerivedFrom("Fem::FemAnalysis"):
                 return parent
-    found = [o for o in doc.Objects if o.isDerivedFrom("Fem::FemAnalysis")]
+    try:
+        from . import docgen         # polled by the simulation tabs: kept for the documents' generation
+        found = docgen.cached(("fem_analyses", doc.Name),
+                              lambda: [o for o in doc.Objects if o.isDerivedFrom("Fem::FemAnalysis")])
+    except Exception:
+        found = [o for o in doc.Objects if o.isDerivedFrom("Fem::FemAnalysis")]
     return found[-1] if found else None
 
 
@@ -1399,7 +1404,7 @@ def excessive(a, share=0.02):
         if simtypes.study_type(a) != "static":
             return False
         s = _solver(a)
-        if s is None or getattr(s, "GeometricalNonlinearity", "linear") == "nonlinear":
+        if s is None or simtypes.is_nonlinear(s):
             return False
         r = simplots.result(a)
         if r is None or not getattr(r, "DisplacementLengths", None):
@@ -1422,7 +1427,7 @@ def _large_displacement(a, text):
     if answer == box.Yes:
         from . import simtypes
         s = _solver(a)
-        s.GeometricalNonlinearity = "nonlinear"
+        simtypes.set_nonlinear(s, True)
         try:                                    # the study's Properties follow (Use large displacement formulation)
             if hasattr(simtypes, "set_large_displacement"):
                 simtypes.set_large_displacement(a, True)
@@ -2040,6 +2045,10 @@ def warm_fem_meshes():
     """Makes one of each FEM mesh object in a hidden scratch document and closes it. Once a session has opened its
     first sketch, FreeCAD 1.1 can no longer make a first mesh object ("Cannot add static property"), so New Study
     left a study without a mesh and no study tree; a mesh object made before then keeps it working."""
+    # Closing a scratch document that joined an active transaction commits that transaction
+    # in other documents too. Startup already warms these mesh types before editing begins.
+    if App.getActiveTransaction() is not None:
+        return
     doc = None
     try:
         try:

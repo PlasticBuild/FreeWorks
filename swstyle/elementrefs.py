@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Element names kept as plain text follow the part, as SolidWorks' references do.
 
-
-
-
-
-
-
-
-
+Some features keep the faces, edges or vertices they use as plain text (Face7, "Pad:Vertex3"):
+a multi-thickness face of a shell, a parting edge whose other face is drafted, a hole's Up To
+Vertex or Up To Surface target. An edit before the feature renumbers the part, and the text
+then names another face (or none). FreeCAD renames the element names in its link properties
+when the part changes, so the same names are kept in a hidden link as well (FWElementRefs, with
+FWElementNames: the names as they were written); follow() reads FreeCAD's new names off the link
+and gives them to the feature's text, then writes the link again from the text.
+"""
 
 _FW_SEEN = set()
 

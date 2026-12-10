@@ -1,29 +1,29 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Convert Entities.
 
+Model edges, faces and vertices, and the entities of other sketches, become
+sketch entities of the open sketch, tied to what they came from (SolidWorks'
+On Edge relation): they follow when the model changes, and they are ordinary
+sketch entities, so they can be trimmed and extruded.
 
+With entities picked first, the command converts at once (one Undo), as in
+SolidWorks. Otherwise its PropertyManager opens:
+- Entities to Convert: picks in the graphics area. While a sketch is open a
+  plain click only reaches the sketch, so the page reads what is under the
+  pointer itself.
+- Select chain: a picked edge brings the whole loop it closes on a face
+  square to the sketch (or the whole chain of another sketch).
+- Inner loops one by one: a picked face brings its outer loop only; pick the
+  inner loops one by one, or press Select all inner loops. Without it a face
+  brings all its loops.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+FreeCAD keeps a reference to each model edge (external geometry, drawn in
+its own colour). The converted entity lies on it, held there by relations:
+a line's ends sit on the reference's ends, an arc's ends sit on its ends
+with an Equal radius, a circle shares its centre with an Equal radius, a
+point sits on the reference point. A curve FreeCAD cannot copy that way
+(ellipse, spline) stays a defining reference, which profiles also use.
+"""
 
 _FW_SEEN = set()
 
@@ -237,8 +237,8 @@ def _flat_geometry(edge):
 
 
 def add_plain(sketch, edges, construction=False):
-    ""
-
+    """SolidWorks converts from anything in the part; FreeCAD will not link a sketch in a Body
+    to an object outside it, so those edges come in as plain entities (no On Edge). New indexes."""
     new = []
     for e in _local_edges(sketch, edges):
         g = _flat_geometry(e)
@@ -259,9 +259,9 @@ def linkable(sketch, obj):
 
 
 def binder_for(sketch, obj):
-    ""
-
-
+    """SolidWorks keeps a converted edge tied to the model wherever it comes from. FreeCAD will not
+    link a Body's sketch to an object outside the Body, so the Body gets a hidden SubShapeBinder of
+    that object ("<label> ExtRef"), kept in step with it, and the sketch links to the binder."""
     body = sketch.getParentGeoFeatureGroup()
     if body is None or not body.isDerivedFrom("PartDesign::Body"):
         return None
@@ -321,12 +321,12 @@ def add_external_linked(sketch, obj, name, *flags):
         return None
 
 
-ON_EDGE_PREFIX = "FWOnEdge_"
+ON_EDGE_PREFIX = "FWOnEdge_"    # the relations that hold one converted entity: one SolidWorks On Edge row
 
 
 def _name_on_edge(sketch, held):
-    ""
-
+    """Names the relations holding one converted entity FWOnEdge_<k>_<j>, so that Existing
+    Relations shows them as SolidWorks' single "On Edge" relation (relationspm)."""
     indices = list(held) if isinstance(held, (list, tuple)) else [held]
     names = {c.Name for c in sketch.Constraints}
     k = 0
@@ -340,7 +340,7 @@ def _name_on_edge(sketch, held):
 
 
 def convert(sketch, items, origin=None, construction=False):
-
+    # construction: the new entities are construction geometry (SolidWorks 2025)
     """Converts [(object, element)]; returns the new geometry indexes. `origin`, a dict, gets
     {new geometry index: (object, element)}."""
     new = []
@@ -456,12 +456,12 @@ def under_pointer(sketch, view, pos=None):
         if sub.startswith("Vertex"):
             try:
                 from .fwsketch import modelpick as _mp
-                sub = _mp.seam_vertex(obj, sub) or sub
+                sub = _mp.seam_vertex(obj, sub) or sub      # fix308: a circle's seam vertex: SolidWorks picks the circle
             except Exception as _fw_err:
                 _fw_log("convertentities.py:seam", _fw_err)
         if getattr(obj, "Visibility", True):
             hits.append((obj, sub))
-
+    # near an edge or a vertex the pick is that, as in SolidWorks, not the face beside it
     for prefix in ("Vertex", "Edge", "Face"):
         for hit in hits:
             if hit[1].startswith(prefix):
@@ -609,7 +609,7 @@ class ConvertPage(sketchtoolpm.ToolPage):
         self.all_inner = QtWidgets.QPushButton("Select all inner loops", g.body)
         self.all_inner.setObjectName("SWConvertAllInnerLoops")
         self.all_inner.setFlat(True)
-
+        # SolidWorks 2025: the converted entities can be construction geometry
         self.construction = QtWidgets.QCheckBox("Construction geometry", g.body)
         self.construction.setObjectName("SWConvertConstruction")
         self.construction.setChecked(p.GetBool("Construction", False))
@@ -667,7 +667,7 @@ class ConvertPage(sketchtoolpm.ToolPage):
 
     def picked_model(self, obj, sub):
         if (obj, sub) in self.picks:
-            self.picks.remove((obj, sub))
+            self.picks.remove((obj, sub))       # a second pick takes it out, as in SolidWorks
         else:
             self.picks.append((obj, sub))
         self._fill()

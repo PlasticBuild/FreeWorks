@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Replace Components PropertyManager (Tools > Component > Replace, a component's
+right-click Replace Components).
 
-
-
-
-
-
-
-
-
+Selection: Replace these component(s) (picked in the tree or graphics area), With this one (an
+open document from the list, or Browse...), All instances. Options: Configuration Match name /
+Manually select, Re-attach mates. OK replaces them; with Re-attach mates each mate entity that
+is gone or changed kind is put on the nearest entity of the same kind on the new part (SolidWorks
+matches the mate entities the same way); a mate that cannot be put back opens Mate Entities
+(Replace Mate Entities) for it. Without Re-attach mates the mates of the replaced components
+are suppressed."""
 
 _FW_SEEN = set()
 
@@ -84,9 +84,91 @@ def _same_way(a, b, axis):
     return abs(d) > 0.99 if axis else d > 0.99
 
 
+# replcfg-050: Configuration Match name / Manually select per instance, as SolidWorks does: each replaced component
+# shows the new part's configuration of the same name as the one IT showed (Match name; the new part's active one
+# when it has none), or the one picked (Manually select), on that instance only (asmcfginst), without switching the
+# new part's own active configuration. Off by default: Mod/FreeWorks bool "ReplaceConfigPerInstance".
+CFG_PARAM = "ReplaceConfigPerInstance"
+
+
+def cfg_per_instance():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(CFG_PARAM, False)
+    except Exception:
+        return False
+
+
+def _instance_configs(comps):
+    """{component: the configuration it shows} (asmcfginst), before it is replaced."""
+    out = {}
+    try:
+        from . import asmcfginst
+        for c in comps:
+            try:
+                out[c] = asmcfginst.configuration(c)
+            except Exception as _fw_err:
+                _fw_log("asmreplacecomp.py:instcfg", _fw_err)
+    except Exception as _fw_err:
+        _fw_log("asmreplacecomp.py:instcfg", _fw_err)
+    return out
+
+
+def _apply_instance_configs(comps, target, before, configuration=None):
+    """Each replaced component shows its configuration of the new part; returns {component: name shown}."""
+    from . import asmcfginst
+    have = set(configurations(target.Document) or [])
+    shown = {}
+    for c in comps:
+        name = configuration if configuration else before.get(c)
+        if name and name in have:
+            asmcfginst.set_configuration(c, name, recompute=False)
+        try:
+            shown[c] = asmcfginst.configuration(c)
+        except Exception:
+            shown[c] = None
+    return shown
+
+
+MATEREF_PARAM = "ReplaceByMateReferences"     # SolidWorks: re-attach through matching mate reference names (off by default)
+
+
+def materef_on():
+    try:
+        from . import paths
+        return paths.params().GetBool(MATEREF_PARAM, False)
+    except Exception:
+        return False
+
+
+def _ref_role(comp, sub):
+    """(mate reference name, row) when the component's element sub is an entity of one of its
+    part's mate references, else None."""
+    try:
+        from . import asmrefgeom
+        for name, rows in asmrefgeom.component_refs(comp).items():
+            for k, (element, _t, _a) in enumerate(rows):
+                if element == sub:
+                    return name, k
+    except Exception as _fw_err:
+        _fw_log("asmreplacecomp.py:ref-role", _fw_err)
+    return None
+
+
+def _ref_element(comp, role):
+    """The new part's element for (mate reference name, row), else None."""
+    try:
+        from . import asmrefgeom
+        rows = asmrefgeom.component_refs(comp).get(role[0]) or []
+        return rows[role[1]][0] if role[1] < len(rows) else None
+    except Exception as _fw_err:
+        _fw_log("asmreplacecomp.py:ref-element", _fw_err)
+        return None
+
+
 def remember(asm, comps):
     """{(mate name, index): (kind, where)} of the mate entities on the components to replace."""
     out = {}
+    roles = materef_on()
     for j in ac.mates(asm):
         for i, prop in enumerate(("Reference1", "Reference2")):
             ref = getattr(j, prop, None)
@@ -95,7 +177,7 @@ def remember(asm, comps):
             sub = ref[1][0] if ref[1] else ""
             s = ac.element(ref[0], sub) if sub else None
             if s is not None:
-                out[(j.Name, i)] = (_kind(s), _where(s), _dir(s))
+                out[(j.Name, i)] = (_kind(s), _where(s), _dir(s), _ref_role(ref[0], sub) if roles else None)
     return out
 
 
@@ -111,9 +193,9 @@ def _elements(comp, kind):
 
 
 def match(comp, kind, where, way=None):
-    ""
-
-
+    """The entity of the new part the mate goes back on: the same kind, facing the same way (a
+    plane) or parallel (an axis), nearest the old one. None when there is none: the mate is lost
+    and Mated Entities asks for it, as SolidWorks does."""
     best = None
     axis = not (kind[0] == "Face" and "Plane" in str(kind[1]))
     for sub, s in _elements(comp, kind):
@@ -133,6 +215,7 @@ def reattach(asm, before):
     joints = {j.Name: j for j in ac.mates(asm)}
     for (name, i), (kind, where, *more) in before.items():
         way = more[0] if more else None
+        role = more[1] if len(more) > 1 else None
         j = joints.get(name)
         if j is None:
             continue
@@ -143,6 +226,11 @@ def reattach(asm, before):
             s = ac.element(comp, sub) if sub else None
         except Exception:
             s = None
+        new = _ref_element(comp, role) if role else None      # the new part's mate reference of that name
+        if new is not None:
+            if new != sub:
+                setattr(j, prop, (comp, [new, new]))
+            continue
         if s is not None and _kind(s) == kind and (_where(s) - where).Length < 1e-6:
             continue
         new = match(comp, kind, where, way)
@@ -201,9 +289,9 @@ def active_configuration(doc):
 
 
 def _pattern_instances(asm, seeds):
-    ""
-
-
+    """rv32: the component pattern instances of these seeds that show the seed's part: they follow
+    the seed's part when it is replaced, as SolidWorks' pattern instances do (an opposite-hand
+    mirror copy, a part of its own, is left alone)."""
     out = []
     try:
         from . import asmcpattern as cp
@@ -236,17 +324,33 @@ def replace(asm, comps, target, all_instances=False, reattach_mates=True, config
     from . import asmrefopts
     rename = asmrefopts.on(asmrefopts.REPLACE_NAMES)    # Update component names when documents are replaced
     todo += _pattern_instances(asm, todo)
+    per_instance = cfg_per_instance()
+    inst_cfgs = _instance_configs(todo) if per_instance else {}
     for c in todo:
+        if per_instance:
+            try:
+                from . import asmcfginst
+                if asmcfginst.is_copy(c):
+                    asmcfginst._revert(c)       # links the old part itself again before it takes the new one
+            except Exception as _fw_err:
+                _fw_log("asmreplacecomp.py:revert", _fw_err)
         c.LinkedObject = target
+        if per_instance and getattr(c, "LinkCopyOnChangeSource", None) not in (None, target):
+            try:
+                c.LinkCopyOnChangeSource = None     # the old part's copy source would come back with a configuration
+            except Exception as _fw_err:
+                _fw_log("asmreplacecomp.py:copysource", _fw_err)
         if rename:
-
+            # asmpkg352: SolidWorks numbers the replacement as a new instance of the new part: Plate<1>
             # replaced by Bracket, with Bracket<1> and <2> there, is Bracket<3> (the old number gave
             # "Bracket<1>001")
             base, _, inst = c.Label.rpartition("<")
             c.Label = "FwReplacing"
             c.Label = ac._instance(asm, ac.part_name(c)) if base else ac.part_name(c)
     want = configuration if configuration else old_config        # Manually select / Match name
-    if want:
+    if per_instance:
+        _apply_instance_configs(todo, target, inst_cfgs, configuration)
+    elif want:
         set_configuration(target, want)
     lost = []
     if reattach_mates:
@@ -420,7 +524,7 @@ class ReplacePanel:
         finally:
             self.doc.commitTransaction()
         self._close()
-        if self.lost:
+        if self.lost:       # SolidWorks opens Mated Entities: every mate of the replaced parts, the lost ones marked
             from . import asmreplace
             QtCore.QTimer.singleShot(0, lambda: asmreplace.mated_entities(self.asm, list(self.replaced), list(self.lost)))
         return True

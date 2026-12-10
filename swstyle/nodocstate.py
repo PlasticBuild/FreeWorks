@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-""
+"""The window with no document open, as SolidWorks shows it.
 
+SolidWorks 2024 with nothing open shows no CommandManager tabs or buttons, no Manager Pane, no
+Model / 3D Views tabs and no units in the status bar. The quick access row keeps only what works
+without a document (Home, New, Open, Options); Save, Print, Undo, Redo, Select, Rebuild and File
+Properties do nothing until a document opens. FreeCAD showed all of these greyed, and greyed counts
+as dead here. They are hidden while nothing is open, and come back as they were when a document opens.
 
-
-
-
-
-
-
-
+shell.refresh calls sync(shell) every third tick (about every 1.2 s, sooner while busy).
+"""
 import FreeCAD as App
 from PySide import QtWidgets
 

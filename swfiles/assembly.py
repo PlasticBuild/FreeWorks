@@ -1,23 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""Opens a SolidWorks assembly (.sldasm) as a FreeWorks assembly.
 
+The component tree and placements come from the file (sw2fc.assembly, no SolidWorks needed).
+Each part used becomes a body in a hidden "Parts" folder of the assembly document, opened with
+its feature tree when SolidWorks is installed (part.py); each component is an App::Link to that
+body inside FreeCAD's Assembly object, named the SolidWorks way ("crank<1>"), placed where
+SolidWorks has it. Editing a part's body changes every instance, as in SolidWorks.
 
-
-
-
-
-
-
-
-
-
+Mates are read through the SolidWorks API when available. The standalone trial
+also reads the measured origin-plane mate layout directly from the assembly.
+"""
 import os
 
 import FreeCAD as App
 
 from . import doc_name, msg, params, warn
+from . import native_datum_assembly
 from . import part as partmod
 from . import swapp
+from .djb_import import _asm
 
 
 def _placement(matrix):
@@ -26,60 +27,233 @@ def _placement(matrix):
 
 
 def read_tree(path):
-    from . import djb_import
-    return djb_import._asm.read_tree(path)
+    return _asm.read_tree(path)
 
 
 def resolve(leaves, path):
     from . import djb_import
-    return djb_import._resolve_components(leaves, path)
+    directory = os.path.dirname(os.path.abspath(path))
+    siblings = {}
+    other_leaves = []
+    for component, matrix in leaves:
+        stored = component.path
+        relative = stored.replace("\\", "/")
+        if (relative.startswith("./") and relative.count("/") == 1 and ":" not in relative
+                and relative.lower().endswith(".sldprt")):
+            candidate = os.path.join(directory, relative[2:])
+            siblings[stored] = candidate if os.path.isfile(candidate) else None
+        else:
+            other_leaves.append((component, matrix))
+    return {**djb_import._resolve_components(other_leaves, path), **siblings}
 
 
-def open_assembly(path, doc=None, read_tree_api=None):
+def _complex_bundle_siblings(root, leaves, path):
+    """Bind the complete measured native kit to its adjacent companion files."""
+    from pathlib import Path, PureWindowsPath
+    from struct import error as StructError
+    from . import native_mates
+
+    components = [component for component, _matrix in leaves]
+    names = {"FreeWorks-Mate-Fixed-R10", "FreeWorks-Complex-Component"}
+    if (len(root.children) != 2 or len(components) != 2
+            or {item.name for item in components} != names
+            or any(item.children or item.instance != 1 for item in components)):
+        return None, None
+    stored = [PureWindowsPath(item.path) for item in components]
+    if (stored[0].parent != stored[1].parent
+            or any(member.name.casefold() != (item.name + ".sldprt").casefold()
+                   for item, member in zip(components, stored, strict=True))):
+        return None, None
+    folder = Path(path).resolve().parent
+    adjacent = [(folder / member.name).resolve() for member in stored]
+    if any(candidate.parent != folder or not candidate.is_file() for candidate in adjacent):
+        return None, None
+    try:
+        rows = native_mates.read_plane_mates(path)
+    except (OSError, ValueError, StructError):
+        return None, None
+    owners = {name + "-1" for name in names}
+    if (not rows or {(row.kind, row.plane) for row in rows} != {
+            ("Coincident", "Right Plane"), ("Angle", "Front Plane")}
+            or any(set(row.components) != owners for row in rows)):
+        return None, None
+    return {item.path: str(candidate) for item, candidate in zip(components, adjacent, strict=True)}, rows
+
+
+def _nested_child_siblings(root, leaves, path):
+    """Prefer local copies for the independently opened, verified nested child."""
+    from pathlib import Path, PureWindowsPath
+    from struct import error as StructError
+    from xml.etree.ElementTree import ParseError
+    from .native_nested_records import discover
+
+    source = Path(path).resolve()
+    names = {"FreeWorks-Mate-Fixed-R10", "FreeWorks-Mate-Moving-R12"}
+    components = [item for item, _matrix in leaves]
+    if (source.name.casefold() != "freeworks-nested-inner.sldasm"
+            or len(root.children) != 2 or len(components) != 2
+            or {item.name for item in components} != names
+            or any(item.children or item.instance != 1 or item.config_name != "Default"
+                   for item in components)):
+        return None, None
+    try:
+        bundle = discover(source.with_name("FreeWorks-Nested-Carrier.SLDASM"))
+    except (AttributeError, KeyError, OSError, ValueError, StructError, ParseError):
+        return None, None
+    if bundle.nested.leaf != source.name:
+        return None, None
+    expected = {entry.alias: entry.leaf for entry in (bundle.fixed, bundle.moving)}
+    resolved = {}
+    for item in components:
+        leaf = PureWindowsPath(item.path).name
+        if expected.get(f"{item.name}-{item.instance}") != leaf:
+            return None, None
+        candidate = source.with_name(leaf)
+        if candidate.resolve() != candidate or not candidate.is_file():
+            return None, None
+        resolved[item.path] = str(candidate)
+    return resolved, bundle.mates
+
+
+def open_assembly(path, doc=None, read_tree_api=None, *, configuration=None):
     if read_tree_api is not False:
-        try:
+        try:                    # the whole tree through SolidWorks: subassemblies, patterns, folders...
             from . import asmrt
             if asmrt.available():
                 return asmrt.open_assembly(path, doc, read_tree_api)
         except Exception as exc:
             warn("assembly tree not read through the other CAD program (%s); opening its components only" % exc)
-    return open_components(path, doc, read_tree_api)
+    return open_components(path, doc, read_tree_api, configuration=configuration)
 
 
-def open_components(path, doc=None, read_tree_api=None):
-    root = read_tree(path)
+def open_assembly_template(path, *, document=None, new_name=None):
+    layout = native_datum_assembly.read_template(path)
+    if document is None:
+        label = new_name or os.path.splitext(os.path.basename(path))[0]
+        document = App.newDocument(doc_name(label))
+        document.Label = label
+    source = None if new_name is not None else path
+    return native_datum_assembly.open_into(_make_assembly(document, document.Label), source, layout)
+
+
+def open_components(path, doc=None, read_tree_api=None, *, configuration=None):
+    copied = None
+    if doc is None and read_tree_api is not False and not swapp.use_solidworks():
+        from pathlib import Path
+        from . import native_linear_assembly, native_named_assembly
+        from .native_nested_copy_refs import component_tree, discover_copy
+        from .native_nested_saved_refs import discover_saved
+
+        source = Path(path).resolve()
+        pattern = native_linear_assembly.try_open(source)
+        if pattern is not None:
+            return pattern
+        measured = native_named_assembly.measured_layout(source)
+        if measured is not None:
+            return native_named_assembly.open_layout(source, measured, configuration=configuration)
+        copied = discover_copy(source)
+        if copied is None:
+            copied = discover_saved(source)
     base = os.path.splitext(os.path.basename(path))[0]
-    if doc is None:
+    root = None
+    try:
+        root = component_tree(copied) if copied is not None else read_tree(path)
+    except _asm.AssemblyError as exc:
+        if doc is not None or str(exc) != "no component tree found in the assembly":
+            raise
+        layout = native_datum_assembly.read_layout(path)
+        if layout is None:
+            raise
+    else:
+        layout = native_datum_assembly.read_layout(path) if doc is None and not root.children else None
+    created = doc is None
+    if created:
         doc = App.newDocument(doc_name(base))
         doc.Label = base
+    if layout is not None:
+        return native_datum_assembly.open_into(_make_assembly(doc, base), path, layout)
+    if (created and copied is None and read_tree_api is not False and not swapp.use_solidworks()
+            and params().GetBool("NativeAssemblyTree", True)):
+        from .sldasm import fcbridge
+        if fcbridge.handles(path, root):
+            try:            # the whole tree without the other CAD program: mates, grounding, subassemblies
+                return fcbridge.open_native(path, doc, read_tree_api)
+            except Exception as exc:
+                warn("assembly tree not read from the file (%s); opening its components only" % exc)
+                App.closeDocument(doc.Name)
+                doc = App.newDocument(doc_name(base))
+                doc.Label = base
+    if created:
+        from . import native_nested_assembly
+        if copied is not None or native_nested_assembly.has_subassembly(root):
+            try:
+                return native_nested_assembly.open_tree(doc, root, path, read_tree_api, copied=copied)
+            except Exception:
+                App.closeDocument(doc.Name)
+                raise
     leaves = [(c, m) for c, m in root.walk() if c.doc_type == "PART"]
-    files = resolve(leaves, path)
+    files, cached_rows = (None, None)
+    concentric = None
+    mixed = None
+    restored_mates = None
+    nested_child = False
+    if created and read_tree_api is not False and not swapp.use_solidworks():
+        files, cached_rows = _complex_bundle_siblings(root, leaves, path)
+        if files is None:
+            files, cached_rows = _nested_child_siblings(root, leaves, path)
+            nested_child = files is not None
+        if files is None and params().GetBool("ReadMates", True):
+            from . import native_assembly_mate_restore, native_concentric_mates, native_mixed_mate_records
+
+            try:
+                restored_mates = native_assembly_mate_restore.read(path, root)
+            except ValueError as exc:
+                warn("mates not read: %s" % exc)
+            try:
+                if restored_mates is None:
+                    mixed, files = native_mixed_mate_records.read_bundle(path, root, leaves)
+            except ValueError:
+                App.closeDocument(doc.Name)
+                raise
+            try:
+                if mixed is None and restored_mates is None:
+                    concentric, files = native_concentric_mates.read_bundle(path, root, leaves)
+            except ValueError as exc:
+                warn("mates not read: %s" % exc)
+    if files is None:
+        if restored_mates:
+            from .native_nested_assembly import _resolve_local
+            files = _resolve_local(resolve, leaves, path)
+        else:
+            files = resolve(leaves, path)
 
     asm = _make_assembly(doc, base)
     folder = doc.addObject("App::DocumentObjectGroup", "Parts")
     folder.Label = "Parts"
-    bodies = {}                 # local file -> body
+    bodies = {}                 # (local file, configuration) -> body
     trees = {}
     for comp, _m in leaves:
         local = files.get(comp.path)
-        if not local or local in bodies:
+        key = (local, _wanted_configuration(comp, restored_mates))
+        if not local or key in bodies:
             continue
         try:
-            body, how = _part_body(doc, local, read_tree_api)
+            body, how = _configured_part_body(doc, local, read_tree_api, key[1], comp.name)
         except Exception as exc:
             warn("component %s: %s" % (comp.name, exc))
-            bodies[local] = None
+            bodies[key] = None
             continue
+        _label_configuration(body, local, key[1], bodies)
         folder.addObject(body)
         body.Visibility = False
-        bodies[local] = body
-        trees[local] = how
+        bodies[key] = body
+        trees[key] = how
 
     placed = missing = 0
     first = True
-    links = {}
+    links = {}                  # SolidWorks component name ("crank-1") -> link
     for comp, matrix in leaves:
-        body = bodies.get(files.get(comp.path))
+        body = bodies.get((files.get(comp.path), _wanted_configuration(comp, restored_mates)))
         if body is None:
             missing += 1
             continue
@@ -89,6 +263,8 @@ def open_components(path, doc=None, read_tree_api=None):
         link.Placement = _placement(matrix)
         if comp.hidden:
             link.Visibility = False
+        if nested_child or restored_mates:
+            native_nested_assembly._set_configuration(link, comp)
         links["%s-%d" % (comp.name, comp.instance)] = link
         if first:
             _fix(asm, link)
@@ -99,16 +275,52 @@ def open_components(path, doc=None, read_tree_api=None):
     doc.Meta = meta
     doc.recompute()
     mated = ""
-    if links and read_tree_api is not False and params().GetBool("ReadMates", True) \
-            and swapp.use_solidworks():
-        from . import mates
+    native_rows = None
+    if links and read_tree_api is not False and params().GetBool("ReadMates", True):
         try:
-            made, total, notes = mates.read(asm, links, path)
+            if swapp.use_solidworks():
+                from . import mates
+                made, total, notes = mates.read(asm, links, path)
+            elif restored_mates:
+                rows, fixed = restored_mates
+                made, notes = native_assembly_mate_restore.restore(asm, tuple(links.values()), rows, fixed=fixed)
+                total = len(rows)
+                if created and made == total == 1:
+                    from . import native_grid_assembly
+
+                    native_grid_assembly.remember(doc, asm, path, rows, root)
+                elif created and made == total == 2:
+                    from . import native_bore_assembly
+
+                    native_bore_assembly.remember(doc, asm, path, rows, fixed)
+            elif mixed is not None:
+                from . import native_mixed_mate_assembly
+
+                made, total, notes = native_mixed_mate_assembly.restore(doc, asm, path, links, mixed), 2, []
+            elif concentric is not None:
+                made, total, notes = native_concentric_mates.make(asm, links, concentric), 1, []
+                if created:
+                    from . import native_concentric_assembly
+
+                    native_concentric_assembly.remember(doc, path, links, concentric)
+            else:
+                from . import native_mates
+                native_rows = cached_rows if cached_rows is not None else native_mates.read_plane_mates(path)
+                total = len(native_rows) if native_rows else 0
+                made = native_mates.make_plane_mates(asm, links, native_rows) if total else 0
+                notes = []
             mated = ", %d of %d mates" % (made, total) if total else ""
             for note in notes:
                 warn(note)
         except Exception as exc:
+            if mixed is not None:
+                App.closeDocument(doc.Name)
+                raise
             warn("mates not read: %s" % exc)
+    if created and native_rows:
+        from . import native_complex_assembly
+
+        native_complex_assembly.restore(doc, path, native_rows)
     with_tree = sum(1 for h in trees.values() if h == "tree")
     msg("%s: %d components placed, %d parts (%d with their feature tree)%s%s" % (
         base, placed, len([b for b in bodies.values() if b]), with_tree, mated,
@@ -116,11 +328,50 @@ def open_components(path, doc=None, read_tree_api=None):
     return doc
 
 
-def _part_body(doc, path, read_tree_api):
+def _wanted_configuration(comp, restored_mates=None):
+    """The part configuration an assembly component uses: the measured configuration id where the
+    mate restore read it, else the configuration name stored with the component (None: the part's own)."""
+    if restored_mates:
+        return comp.config_id
+    name = getattr(comp, "config_name", None)
+    return name or None
+
+
+def _configured_part_body(doc, path, read_tree_api, configuration, component="", notes=None):
+    """_part_body for the configuration the assembly asks for. When that configuration cannot be read
+    from the part file (no such name, or its solid was not saved), the part opens in its saved active
+    configuration, with a note, as it did before configurations were honoured."""
+    if configuration is None:
+        return _part_body(doc, path, read_tree_api)
+    before = set(o.Name for o in doc.Objects)
+    try:
+        return _part_body(doc, path, read_tree_api, configuration=configuration)
+    except Exception as exc:
+        for name in [o.Name for o in doc.Objects if o.Name not in before]:
+            try:
+                doc.removeObject(name)
+            except Exception:
+                pass
+        note = ("%s: configuration %s of %s not read (%s); opened its saved configuration" % (
+            component or "component", configuration, os.path.basename(path), exc))
+        (notes.append if notes is not None else warn)(note)
+        return _part_body(doc, path, read_tree_api)
+
+
+def _label_configuration(body, path, configuration, bodies):
+    """Name a second configuration of the same part file after its configuration, as SolidWorks'
+    tree shows "pin (SHORT)"."""
+    if body is None or configuration is None:
+        return
+    if any(k[0] == path and k[1] != configuration and v is not None for k, v in bodies.items()):
+        body.Label = "%s (%s)" % (os.path.splitext(os.path.basename(path))[0], configuration)
+
+
+def _part_body(doc, path, read_tree_api, *, configuration=None):
     """Opens a part file into doc and returns its single body (several solids: a Part holding
     them)."""
     before = set(o.Name for o in doc.Objects)
-    _doc, how = partmod.open_part(path, doc, read_tree_api)
+    _doc, how = partmod.open_part(path, doc, read_tree_api, configuration=configuration, assembly_context=True)
     new = [o for o in doc.Objects if o.Name not in before]
     bodies = [o for o in new if o.TypeId == "PartDesign::Body"]
     name = os.path.splitext(os.path.basename(path))[0]
@@ -137,7 +388,7 @@ def _part_body(doc, path, read_tree_api):
 
 def _make_assembly(doc, label):
     try:
-        from swstyle import asmcore
+        from swstyle import asmcore             # FreeWorks' own assemblies, when present
         asm = asmcore.make_assembly(doc)
     except Exception:
         asm = doc.addObject("Assembly::AssemblyObject", "Assembly")

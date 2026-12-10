@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Conic sketch tool.
 
+Click the start point, the end point and the top vertex (where the end tangents meet), then move
+the pointer to set Rho and click again; or type Rho in the PropertyManager and press Enter.
+Rho 0.5 gives a parabola, less an ellipse, more a hyperbola. The tool stays on for the next
+conic; Esc or the cross ends it.
 
-
-
-
-
-
-
-
-
-
-
+A conic is drawn exactly as a rational quadratic B-spline: its three poles are the start, the top
+vertex and the end, and the middle weight is w = Rho / (1 - Rho). The middle pole's Weight
+constraint holds it, so the conic keeps its shape when the sketch moves; the pole weights are
+kept out of sight (virtual space). A click on an existing sketch point ties the conic to it with
+a Coincident relation.
+"""
 
 _FW_SEEN = set()
 
@@ -57,8 +57,8 @@ def curve(start, top, end, rho):
 
 
 def rho_from_pointer(start, top, end, point):
-    ""
-
+    """SolidWorks: the conic's shoulder follows the pointer along the line from the chord's middle
+    to the top vertex; Rho is how far along it is."""
     mid = (start + end) * 0.5
     axis = top - mid
     if axis.Length < 1e-9:
@@ -97,7 +97,7 @@ def add_conic(sketch, start, top, end, rho, ties=(None, None, None)):
             cons.append(Sketcher.Constraint("Coincident", mine[0], mine[1], tie[0], tie[1]))
     if cons:
         sketch.addConstraint(cons)
-
+    # The pole weights are bookkeeping, not dimensions a SolidWorks user sees: out of the way.
     circles = set(poles.values())
     for i, c in enumerate(sketch.Constraints):
         if c.Type in ("Weight", "Equal") and c.First in circles:
@@ -164,14 +164,14 @@ class Preview:
 
 # --------------------------------------------------------------------------- the PropertyManager
 class ConicPage(sketchtoolpm.ToolPage):
-    OK_ONLY = True
+    OK_ONLY = True      # SolidWorks 2024: only the green check
     TITLE = "Conic"
     ICON = "SKETCH_CONIC"
     PIXMAP = "Sketcher_CreateHyperbolic_Arc"
     TRANSACTION = "Conic"
 
     def build(self):
-
+        # SolidWorks' Conic PropertyManager: Options > For construction, then Parameters
         g = self.group("Options")
         self.construction = QtWidgets.QCheckBox("For construction", g.body)
         self.construction.setObjectName("SWConicForConstruction")

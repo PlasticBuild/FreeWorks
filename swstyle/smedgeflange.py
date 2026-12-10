@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Edge Flange on the SheetMetal add-on's wall (SheetMetalCmd.SMBendWall).
 
-
-
-
-
-
-
-
+Pick edges of the sheet metal part before or after starting it. The Edge Flange PropertyManager
+follows SolidWorks' groups: Flange Parameters (edges, default radius, gap), Angle, Flange Length
+(Blind, Reverse Direction, Outer Virtual Sharp / Inner Virtual Sharp / Tangent Bend), Flange
+Position (Material Inside / Material Outside / Bend Outside, Offset), Custom Bend Allowance and
+Custom Relief Type. Radius, K-Factor and relief start from the Base Flange's sheet metal values.
+Edges picked on the preview are taken as the matching edges of the part it is built on.
+"""
 
 _FW_SEEN = set()
 
@@ -46,14 +46,14 @@ TITLE = "Edge-Flange"
 LABEL = "Edge-Flange"
 LENGTH_SPECS = (("Outer Virtual Sharp", "Outer Sharp"), ("Inner Virtual Sharp", "Inner Sharp"),
                 ("Tangent Bend", "Tangential"))
-
+# SolidWorks position -> the wall's BendType. The wall's "Thickness Outside" keeps the flange's inside on
 # the edge (Material Outside); its "Material Outside" puts the whole bend outside (Bend Outside).
 POSITIONS = (("Material Inside", "Material Inside"), ("Material Outside", "Thickness Outside"),
              ("Bend Outside", "Material Outside"), ("Bend from Virtual Sharp", None), ("Tangent to Bend", None))
 # (None: an Offset wall at the offset smedgegeom works out)
 ANGLE_MODES = ("Perpendicular to face", "Parallel to face")
 VERTEX_MODES = ("Perpendicular to flange plane", "Parallel to base flange")
-
+# SolidWorks relief name -> SheetMetal's
 RELIEF_TYPES = {"Rectangular": "Rectangle", "Obround": "Round", "Tear": None}
 
 
@@ -68,8 +68,8 @@ def is_edge_flange(obj):
 
 
 def _root(obj):
-    ""
-
+    """The Base Flange (or Convert to Sheet Metal / Insert Bends) this part started from (its
+    SolidWorks sheet metal values)."""
     for item in [obj] + list(getattr(obj, "OutListRecursive", [])):
         if type(getattr(item, "Proxy", None)).__name__ in ("SWConvertSolid", "SWInsertBends"):
             return item
@@ -145,7 +145,7 @@ AUTO_DIMS = "Automatically add Flange Length dimensions to flange profiles"
 
 
 def auto_length_dims(doc):
-    ""
+    """Document Properties > Sheet Metal > Edge Flange Options (SolidWorks 2025)."""
     try:
         from . import optionspages
         return bool(optionspages.doc_value(doc, "Sheet Metal", AUTO_DIMS, False))
@@ -165,7 +165,7 @@ def add_profile_dims(sk, x0, y0, x1, y1):
 
 
 def edge_list(owner):
-    ""
+    """The Edges selection box, light blue as SolidWorks' active selection box."""
     edges = QtWidgets.QListWidget()
     edges.setObjectName("SWSMEdges")
     edges.setMaximumHeight(64)
@@ -197,7 +197,7 @@ def _radio(name, text, enabled=True):
 
 
 def _gap_pixmap():
-    ""
+    """SolidWorks' gap picture: two plates end to end with the gap between them marked."""
     from PySide import QtCore as C, QtGui as G
     from . import pmlayout
     dark = pmlayout._dark()
@@ -217,7 +217,7 @@ def _gap_pixmap():
 
 
 def _glyph_label(name, tip):
-    ""
+    """A field's picture in SolidWorks' icon column (the words go to the tool tip)."""
     label = QtWidgets.QLabel()
     try:
         from . import pmlayout
@@ -287,7 +287,7 @@ class EdgePicks:
             return
         if sub.startswith("Face"):
             # an edge of a thin wall is hard to hit square on: a click that lands on a face near one of its
-
+            # edges takes that edge, as SolidWorks' edge-only selection in these PropertyManagers does
             sub = _near_edge(doc, name, sub, point) or ""
         if not sub.startswith("Edge"):
             return
@@ -413,7 +413,7 @@ class Panel(EdgePicks):
         f.addRow(self.edges)
         f.addRow(self.profile)
         f.addRow(self.default_radius)
-        f.addRow(_glyph_label("radius", "Bend radius"), self.radius)
+        f.addRow(_glyph_label("radius", "Bend radius"), self.radius)      # SolidWorks' R and gap pictures
         f.addRow(_glyph_label("gap", "Gap distance"), self.gap)
 
         angle = _box("Angle")
@@ -466,7 +466,7 @@ class Panel(EdgePicks):
             self.vertex_modes.append(b)
         self.invert = QtWidgets.QCheckBox("Reverse Direction")
         from . import pmvalues
-        self.invert.setIcon(pmvalues.reverse_icon())
+        self.invert.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         self.invert.setObjectName("SWSMLengthReverse")
         self.invert.setChecked(bool(obj.invert) if obj else False)
         self.length = _spin("SWSMLength", obj.length.Value if obj else 10.0, 0.01, 100000.0)
@@ -474,7 +474,7 @@ class Panel(EdgePicks):
         f.addRow(self.end)
         f.addRow(self.invert)
         f.addRow(self.length)
-
+        # SolidWorks 2025: Multi-length flange, each picked edge its own length
         self.multi = QtWidgets.QCheckBox("Multi-length flange")
         self.multi.setObjectName("SWSMMultiLength")
         self.multi.setToolTip("Give each picked edge its own flange length")
@@ -492,7 +492,7 @@ class Panel(EdgePicks):
         self.specs = QtWidgets.QButtonGroup(length)
         current = obj.LengthSpec if obj else "Outer Sharp"
         from . import pmpics
-        row = QtWidgets.QHBoxLayout()
+        row = QtWidgets.QHBoxLayout()               # SolidWorks: a row of three pictures (T5)
         for i, (text, value) in enumerate(LENGTH_SPECS):
             b = pmpics.button("SWSMLength" + text.replace(" ", ""), "flange_length", text, value == current)
             self.specs.addButton(b, i)
@@ -507,7 +507,7 @@ class Panel(EdgePicks):
         self.positions = QtWidgets.QButtonGroup(position)
         current = obj.BendType if obj else "Material Inside"
         ours = getattr(obj, "SWPosition", "") if obj is not None else ""
-        row = QtWidgets.QHBoxLayout()
+        row = QtWidgets.QHBoxLayout()               # SolidWorks: a row of five pictures (T5)
         for i, (text, value) in enumerate(POSITIONS):
             b = pmpics.button("SWSMPosition" + text.replace(" ", ""), "flange_position", text,
                               text == ours if ours else (value is not None and value == current))
@@ -520,7 +520,7 @@ class Panel(EdgePicks):
         self.trim = QtWidgets.QCheckBox("Trim side bends")
         self.trim.setObjectName("SWSMTrimSideBends")
         self.trim.setToolTip("Removes the material of the bends beside the flange")
-
+        # a new flange starts with Trim side bends on, as in SolidWorks 2024
         self.trim.setChecked(bool(getattr(obj, "SWTrimSideBends", False)) if obj is not None else True)
         self.offset_on = QtWidgets.QCheckBox("Offset")
         self.offset_on.setObjectName("SWSMOffsetOn")
@@ -582,7 +582,7 @@ class Panel(EdgePicks):
 
         self.error = error_label()
         params.layout().addRow(self.error)
-
+        # SolidWorks titles the page with the flange's name, "Edge-Flange1" (lookups strip the number)
         try:
             title = obj.Label if obj is not None else naming.next_label(self.base.Document if self.base is not None
                                                                        else App.ActiveDocument, LABEL)
@@ -620,7 +620,7 @@ class Panel(EdgePicks):
         Gui.Selection.clearSelection()
         Gui.Selection.addObserver(self)
         self._click = None
-        try:
+        try:                        # a left-click in empty space sets the flange height (as SolidWorks)
             view = Gui.ActiveDocument.ActiveView
             self._click = (view, view.addEventCallback("SoMouseButtonEvent", self._mouse))
         except Exception:
@@ -628,8 +628,8 @@ class Panel(EdgePicks):
 
     # ---------------------------------------------------------------- flange height from a click
     def height_at(self, p):
-        ""
-
+        """SolidWorks: "Please click a location in empty space or a vertex to set the flange height". The height
+        is measured along the flange, from its (first) edge, to the point p."""
         obj, base = self.obj, self.base
         if obj is None or base is None or self.edges.count() == 0 or obj.Shape.isNull():
             return None
@@ -743,7 +743,7 @@ class Panel(EdgePicks):
             b.setVisible(face)
         tangent = POSITIONS[max(0, self.positions.checkedId())][0] == "Tangent to Bend" and not self.offset_on.isChecked()
         self.angle.blockSignals(True)
-        self.angle.setMinimum(90.0 if tangent else 0.01)
+        self.angle.setMinimum(90.0 if tangent else 0.01)      # SolidWorks: Tangent to Bend needs 90 or more
         self.angle.blockSignals(False)
         profile = obj is not None and getattr(obj, "SWProfile", None) is not None
         self.profile.setVisible(obj is not None and self.edges.count() == 1)
@@ -773,7 +773,7 @@ class Panel(EdgePicks):
             check.setChecked(on)
 
     def _live(self):
-        ""
+        """Every box stays live: using one switches on what it belongs to, as SolidWorks does when you pick there."""
         self.radius.valueChanged.connect(
             lambda *_: self.root_radius is not None and abs(self.radius.value() - self.root_radius) > 1e-9 and
             self._turn_on(self.default_radius, False))
@@ -1023,7 +1023,7 @@ class Panel(EdgePicks):
             sk.Label = naming.next_label(doc, "Sketch")
             obj.SWProfile = sk
             doc.recompute()
-
+        # pkg460: SolidWorks keeps the Edge Flange open while its profile is sketched: a small "Profile
         # Sketch" dialog (Back / Finish / Cancel), the flange following the sketch live; Finish makes it.
         # The page's own step stays open across the sketch (leaving the sketch commits it: one Undo).
         self._changed()
@@ -1040,8 +1040,8 @@ class Panel(EdgePicks):
         ProfileSketch(obj, sk, getattr(self, "back_new", self.new))
 
 class ProfileSketch(QtWidgets.QDialog):
-    ""
-
+    """SolidWorks' "Profile Sketch" dialog while Edit Flange Profile's sketch is open: Back returns to the Edge
+    Flange PropertyManager, Finish makes the flange, Cancel drops it (a new flange) and its sketch."""
     current = None
 
     def __init__(self, obj, sketch, new):
@@ -1081,7 +1081,7 @@ class ProfileSketch(QtWidgets.QDialog):
             return None
 
     def _follow(self):
-        ""
+        """The flange follows the sketch while it is edited (SolidWorks' live preview)."""
         try:
             gdoc = Gui.ActiveDocument
             if gdoc is None or gdoc.getInEdit() is None:
@@ -1110,7 +1110,7 @@ class ProfileSketch(QtWidgets.QDialog):
         if ProfileSketch.current is self:
             ProfileSketch.current = None
         try:
-            self.sketch.ViewObject.Visibility = False
+            self.sketch.ViewObject.Visibility = False      # SolidWorks: the profile sketch sits hidden under its flange
         except Exception as _fw_err:
             _fw_log("smedgeflange.py:profile-hide", _fw_err)
         try:
@@ -1244,7 +1244,7 @@ def register():
         _patched["claimChildren"] = view.claimChildren
 
         def claimChildren(self, original=_patched["claimChildren"]):
-
+            # the Edit Flange Profile sketch sits under its flange, as in SolidWorks
             kids = [k for k in original(self) if k is not None]
             profile = getattr(self.Object, "SWProfile", None)
             return kids + [profile] if profile is not None and profile not in kids else kids

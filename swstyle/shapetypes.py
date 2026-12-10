@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' rectangle and slot types as commands of their own.
 
+SolidWorks' Rectangle flyout has five types and its Slot flyout four. FreeCAD has one tool for
+each with a list of construction methods, and the Rectangle and Slot pages (nativepms) already
+offer every type as a button. These commands start the tool on a given type, so the flyouts,
+the menus and the command search can name each type as SolidWorks does:
 
+    3 Point Corner Rectangle, 3 Point Center Rectangle, Parallelogram,
+    Centerpoint Straight Slot, 3 Point Arc Slot.
 
-
-
-
-
-
-
-
-
+The two slot types need the relations thread's Sketcher package 30 and are greyed without it.
+"""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore
@@ -18,7 +18,7 @@ from PySide import QtCore
 from . import contextbar, nativepms, sketchtoolpm
 from .widgets import alive
 
-
+# command -> (page kind, SolidWorks type, tooltip)
 TYPES = {
     "SWStyle_3PointCornerRectangle": ("Rectangle", "3 Point Corner Rectangle",
                                       "Sketches a rectangle at an angle: two corners, then the width."),

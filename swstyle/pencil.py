@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' pencil pointer while a sketch tool runs.
 
-
-
-
-
-
-
-
-
+FreeCAD's sketch tools put a crosshair on the 3D view with the tool's picture at its
+lower right, and the relation about to be added to the right of that. SolidWorks
+shows a pencil, its tip at the point, the tool's picture in a small box under the
+pencil and the relation beside it. The pencil is drawn here; the tool's picture and
+the relation symbols are lifted from FreeCAD's own pointer the moment it is set, so
+every tool keeps its picture and nothing else changes. Only inside a sketch, as in
+SolidWorks. Mod/FreeWorks PencilCursor false gives FreeCAD's crosshair back.
+"""
 
 _FW_SEEN = set()
 
@@ -30,7 +30,7 @@ from .widgets import alive
 
 Qt = QtCore.Qt
 
-PARAM = "PencilCursor"
+PARAM = "PencilCursor"       # addon parameter: SolidWorks' pencil pointer (default on)
 POINTER = 32                 # FreeCAD's tool pointer: 32 px square, the crosshair at (8, 8)
 HOT = 8
 PICTURE = 10                 # the tool's picture fills the pointer from here on
@@ -98,8 +98,8 @@ def _pencil(dpr):
 
 
 def pencil_pointer(pixmap):
-    ""
-
+    """SolidWorks' pencil with FreeCAD's tool picture and relation symbols from pixmap,
+    FreeCAD's own pointer; the tip is the hotspot."""
     dpr = pixmap.devicePixelRatio() or 1.0
     unit = round(TAIL * dpr)
     tail = pixmap.width() // unit - 2

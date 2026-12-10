@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' What's Wrong box.
 
-
-
-
-
-
-
-
-
-
-
+After a rebuild (Ctrl+B, Ctrl+Q, the traffic light) SolidWorks lists the features that failed,
+one row each with the kind of trouble, the feature and a description, a FeatureXpert note,
+the checkboxes Show errors, Show warnings and Display What's Wrong during rebuild (the last decides
+whether the box opens by itself), and FeatureXpert, Close and Help (1000-hour recordings). Here the rows are FreeCAD's features whose
+last recompute failed, with FreeCAD's reason, and the setting is the addon's own
+ShowErrorsEveryRebuild (on by default, as SolidWorks'). Warnings are sketches with redundant
+relations. FeatureXpert (featurexpert.py) makes failed fillets, chamfers and drafts smaller until
+they rebuild: the highlighted rows, or every error row when none is highlighted. A double-click
+on a row picks the feature in the tree. The box also opens from the What's Wrong command (Search Commands).
+"""
 
 _FW_SEEN = set()
 
@@ -61,11 +61,11 @@ def errors(doc):
         except Exception:
             continue
         if _all_suppressed(obj):
-            continue
+            continue        # SolidWorks: a part with every feature suppressed is empty, not in error
         if _rolled_back(obj):
-            continue
+            continue        # under the rollback bar: SolidWorks does not rebuild it, so it has no error
         if _failed_inside(obj):
-            continue
+            continue        # the feature that failed has the row (SolidWorks lists no "Error" for the part)
         found.append((obj, row_text(obj, text)))
     return found
 
@@ -133,9 +133,9 @@ def python_reason(obj):
 
 
 def _python_reason(obj):
-    ""
-
-
+    """What a FreeWorks (Python) feature said when it failed. FreeCAD keeps only "Error" for
+    those (the message goes to the Report view), and SolidWorks always says what is wrong: the
+    feature is asked once more, its shape left as it was."""
     proxy = getattr(obj, "Proxy", None)
     if proxy is None or not hasattr(proxy, "execute"):
         return ""
@@ -184,8 +184,8 @@ def _all_suppressed(obj):
 
 
 def describe(text):
-    ""
-
+    """FreeCAD's reason on one line and in SolidWorks' words ('relations', not 'constraints'):
+    'Sketch with redundant relations. Remove the following redundant relation: 3'."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return text
@@ -196,8 +196,8 @@ def describe(text):
 
 
 def _redundant_only(obj):
-    ""
-
+    """fh256: a sketch whose only trouble is redundant relations. FreeCAD 1.1 calls it Invalid; SolidWorks
+    warns (yellow), and Stop and Repair already asks about "a warning". What's Wrong listed it as an Error."""
     try:
         return obj.TypeId == "Sketcher::SketchObject" and bool(obj.RedundantConstraints) and \
             not obj.ConflictingConstraints and not obj.MalformedConstraints
@@ -235,7 +235,7 @@ def _page_open():
         return False
     try:
         # the Fillet / Chamfer / Shell / Draft page builds its first preview before it shows: a preview
-
+        # too big for the part (Fillet's 10 mm on a 2 mm shell rim) is that page's message, as in SolidWorks
         from . import filletpm
         page = filletpm.current()
         return page is not None and not getattr(page, "closing", False)
@@ -278,7 +278,7 @@ def _after_page(name, auto=False):
 _known = {}      # document -> the errors the box was last asked about: (feature, its words)
 _touched = {}    # document -> when the box was last opened or closed (time.monotonic)
 _auto = [False]
-QUIET = 1.0
+QUIET = 1.0      # seconds: FreeWorks' own follow-up recomputes after one edit do not open the box again
 OPENED = [0]     # how often the box opened by itself (for the checks)
 
 
@@ -288,11 +288,11 @@ def forget(name):
 
 
 def after_recompute(doc):
-    ""
-
-
-
-
+    """after_rebuild for FreeCAD's own recomputes (rebuildretry calls this after each one that left a
+    failed feature). FreeCAD recomputes far more often than SolidWorks rebuilds: while the mouse is
+    dragging, and two or three times after one edit (the retry, the picks found again). So here the
+    box waits for the end of a drag, an open box is filled again without taking the keyboard, and a
+    box that was just closed stays closed until the next edit, unless there is a new error."""
     _auto[0] = True
     try:
         return after_rebuild(doc)
@@ -301,12 +301,12 @@ def after_recompute(doc):
 
 
 def after_rebuild(doc):
-    ""
-
-
+    """Opens the box when a rebuild left errors: always for an error that was not there before
+    (SolidWorks: the first time an error occurs), and for the same errors again on every rebuild
+    when Display What's Wrong during rebuild is ticked."""
     auto = _auto[0]
     if _page_open() or (auto and _hands_busy()):
-
+        # SolidWorks: while a PropertyManager is open, its own message says what is missing (Up To
         # Vertex before the vertex is picked...); the box waits for OK or Cancel. Opening it here took
         # the keyboard from the page, so typed values never reached the feature.
         _after_page(doc.Name, auto)
@@ -319,8 +319,8 @@ def after_rebuild(doc):
     if not found or not (new or show_every_rebuild()):
         return None
     if all(_lost_pick(obj) or _lost_link_text(text) for obj, text in found) and not getattr(after_rebuild, "_waited", False):
-
-
+        # a lost edge or face pick: FreeWorks finds it again by its geometry right after this rebuild
+        # (persistrefs, refrepair), as SolidWorks never loses it. Look again once that ran.
         name = doc.Name
         _known[name] = before       # not shown yet: still new when looked at again
 
@@ -375,7 +375,7 @@ def dialog():
 
 
 def error_icon(size=16):
-    ""
+    """SolidWorks' error mark: a red disc with a white cross."""
     dpr = 2
     pm = QtGui.QPixmap(size * dpr, size * dpr)
     pm.setDevicePixelRatio(dpr)
@@ -396,7 +396,7 @@ def error_icon(size=16):
 
 
 def warning_icon(size=16):
-    ""
+    """SolidWorks' warning mark: a yellow triangle with a dark exclamation mark."""
     dpr = 2
     pm = QtGui.QPixmap(size * dpr, size * dpr)
     pm.setDevicePixelRatio(dpr)
@@ -404,7 +404,7 @@ def warning_icon(size=16):
     p = QtGui.QPainter(pm)
     p.setRenderHint(QtGui.QPainter.Antialiasing)
     # strokes scale with the mark: at the tree's 9 px corner mark fixed 1 px edge and 1.8 px "!" covered the
-
+    # yellow, and the triangle read dark brown instead of SolidWorks' yellow
     p.setPen(QtGui.QPen(QtGui.QColor("#8a6a00"), min(1.0, size / 16.0)))
     p.setBrush(QtGui.QColor(WARNING_YELLOW))
     p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(size / 2, 0.5), QtCore.QPointF(size - 0.5, size - 0.5),
@@ -634,8 +634,8 @@ class WhatsWrongDialog(QtWidgets.QDialog):
             self.help(item)
 
     def preview(self, item):
-        ""
-
+        """SolidWorks' Preview column: the feature and the faces or edges it was given are
+        highlighted in the graphics area (a second click puts the selection back)."""
         name = item.data(0, Qt.UserRole)
         if not name or self.doc_name not in App.listDocuments():
             return None

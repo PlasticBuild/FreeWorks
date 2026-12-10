@@ -1,32 +1,32 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Connection Elements (Structure System tab): Define, Insert and Pattern Connection Element.
 
+Define Connection Element, in the element's own part (a plate, a bracket): Connection Definition1 in the
+tree. Two tabs:
+- References: Placement Type, Generic Connection or End Connection.
+  - Generic Connection: Primary Reference (a flat face or plane: it decides the element's orientation),
+    Secondary Reference and Tertiary Reference, each with its mate: Coincident, Concentric (a cylindrical
+    face, a circular edge or an axis) or Parallel. Three planes must meet at one point: the element's
+    origin.
+  - End Connection: one flat face, which sits on a member's end face.
+  - Feature Propagation: the part's cuts and holes that also cut the members the element sits on.
+- Dimensions: Dimension Groups (New Dimension Group): the dimensions that can be edited when the element
+  is inserted.
+A part with links to other documents can't hold a definition (as in SolidWorks). The part is saved in the
+Structure System - Connection Elements folder: a folder per standard, the parts in it.
 
+Insert Connection Element, in a part with a Structure System: Connection Element1 in the tree. Tabs:
+- Connection: Standard (the folders), Type (the parts), Size (the part's configurations: the values of a
+  spreadsheet's configuration table, else Default);
+- Placement: the Dimension Groups' dimensions, then the target of each reference (member faces or planes),
+  with Flip alignment and an Offset, and Cut Scope: the members the propagated features cut.
+The element follows the members when they change; the members it cuts get the cut as their newest shape.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Pattern Connection Element: copies an element inserted at a corner to the system's similar corners (same
+kind of corner, the same profiles placed the same way). Selected Connection Element, Identified Similar
+Corners (right-click: Skip Instance), Ignore corners that have connection elements, Instances to Skip
+(pick a corner in the graphics area; right-click: Unskip Instance). Connection Element Pattern1 in the tree.
+"""
 
 _FW_SEEN = set()
 
@@ -1196,7 +1196,7 @@ def _list(name, colour, tip, height=26):
     w.setToolTip(tip)
     w.setMaximumHeight(height)
     if colour == "#d6ecff":
-        pmboxes.mark(w, True)
+        pmboxes.mark(w, True)        # the active box: SolidWorks 2024's light blue (pmboxes)
     else:
         w.setStyleSheet("QListWidget { background: %s; }" % colour)
     return w
@@ -1629,7 +1629,7 @@ class InsertPanel(_Closing):
             self._load_element(keep=True)
             self.tabs.setCurrentIndex(1)
         elif not standards() or not any(types(s) for s in standards()):
-
+            # look audit WE-1: SolidWorks says it in one short line; the folder goes in the tooltip, not the message
             self.show_error(NONE_FOUND)
             self.error.setToolTip("Connection elements are saved in %s" % library())
         self._show()

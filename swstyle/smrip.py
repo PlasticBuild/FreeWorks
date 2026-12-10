@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Rip (Sheet Metal tab).
 
+Cuts a gap along the edges where two flat walls of a thin part meet (a shelled box, before Insert Bends),
+as in SolidWorks:
+- Rip Parameters: Edges to rip (inside or outside corner edges), Change Direction (for the selected edge:
+  both walls give way, the slot on the corner's diagonal / the first wall keeps the corner / the second
+  does), Rip gap (0.10 mm).
+Any part's last feature can be ripped; it does not have to be sheet metal yet.
 
-
-
-
-
-
-
-
-
-
-
-
+SolidWorks 2024: cylindrical and conical parts too (a tube, a cone or a cup made thin). Pick an edge of
+the round wall (an end circle); the rip runs the length of the round wall through the wall, on the side
+of a Rip Position point (a vertex or sketch point picked next; without one, where the edge was picked),
+turned about the axis by Angle and moved round the wall by Offset (arc length).
+"""
 
 _FW_SEEN = set()
 
@@ -128,7 +128,7 @@ def rip(shape, edges, gap, directions, rounds=()):
     return out.removeSplitter()
 
 
-
+# ---------------------------------------------------------------- round walls (SolidWorks 2024)
 ROUND = ("Part::GeomCylinder", "Part::GeomCone")
 
 
@@ -372,7 +372,7 @@ class Panel:
         self.gap = _spin("SWSMRipGap", float(obj.Gap), 0.001, 100.0, step=0.1)
         self.gap.setToolTip("Rip gap")
         f.addRow("Rip gap:", self.gap)
-
+        # SolidWorks 2024: a rip on a cylindrical or conical wall, at a Rip Position
         self.round_box = QtWidgets.QGroupBox("Rip Position")
         self.round_box.setObjectName("SWSMRipPositionBox")
         rf = QtWidgets.QFormLayout(self.round_box)

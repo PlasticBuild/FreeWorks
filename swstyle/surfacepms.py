@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' surface features, each with its PropertyManager: Extruded Surface (Surface-Extrude),
+Revolved Surface (Surface-Revolve), Swept Surface (Surface-Sweep), Lofted Surface (Surface-Loft),
+Knit Surface (Surface-Knit), Offset Surface (Surface-Offset) and Ruled Surface.
 
-
-
-
-
-
-
-
-
+FreeCAD's Part Extrude / Revolve / Sweep / Loft / Shape builder / 3D Offset panels list objects with Add
+buttons; these PMs work as SolidWorks': the tool opens with its first box active, picks go straight in
+(a second click takes one out, Delete removes the highlighted row), clicking another box makes it the
+active one, and picks made before the tool go in too. The surface shows as it will be made while the PM
+is open. Each feature rebuilds from its links (Part::FeaturePython); double-click edits it in the same PM.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -184,8 +184,8 @@ def start_at(wire, point, tol=1e-6):
 
 
 def connect(ps, links):
-    ""
-
+    """SolidWorks' Loft connectors: each picked vertex says where its profile starts (the vertices
+    picked on all the profiles are joined by one loft edge). A pick goes to the nearest profile."""
     points = []
     for obj, sub in items(links):
         try:
@@ -223,6 +223,163 @@ def _edge_points(wire, k, m):
     if (pts[0] - start).Length > (pts[-1] - start).Length:
         pts.reverse()
     return pts
+
+
+CONNECTOR_CHAINS = "FwLoftConnectorChains"
+
+
+def connector_chains_on():
+    """More than one connector per profile (SolidWorks' Add Connector): off by default, FreeWorks
+    parameter FwLoftConnectorChains."""
+    try:
+        from . import paths
+        return paths.params().GetBool(CONNECTOR_CHAINS, False)
+    except Exception:
+        return False
+
+
+def connector_chains(ps, links, tol=1e-3):
+    """The picked connector points as chains, [[point on profile 0, on profile 1, ...], ...]: each
+    point goes to the profile it lies on, and the k-th point picked on every profile makes chain k.
+    None unless every profile has the same number of them, two or more (one each is the start
+    alignment connect() does)."""
+    points = []
+    for obj, sub in items(links):
+        try:
+            v = _shape(obj, sub)
+            if isinstance(v, Part.Vertex):
+                points.append(v.Point)
+        except Exception:
+            continue
+    ws = list(ps)
+    if len(ws) < 2 or any(isinstance(w, Part.Vertex) or not w.isClosed() for w in ws):
+        return None
+    per = [[] for _ in ws]
+    for pt in points:
+        d, i = min((w.distToShape(Part.Vertex(pt))[0], i) for i, w in enumerate(ws))
+        if d > tol:
+            return None
+        per[i].append(V(pt))
+    counts = set(len(x) for x in per)
+    if len(counts) != 1 or counts.pop() < 2:
+        return None
+    return [[per[i][k] for i in range(len(ws))] for k in range(len(per[0]))]
+
+
+class _Loop:
+    """A closed wire as a polyline measured by length, through its corners exactly (where along it a
+    point is, the point a length along it, where its corners are), walked either way round."""
+
+    def __init__(self, wire, per=200):
+        pts = []
+        corners = []
+        edges = list(wire.OrderedEdges)
+        verts = list(wire.OrderedVertexes)
+        for k, e in enumerate(edges):
+            start = verts[k].Point if k < len(verts) else None
+            seg = [V(p) for p in e.discretize(Number=max(2, per))]
+            if start is not None and (seg[0] - start).Length > (seg[-1] - start).Length:
+                seg.reverse()
+            if pts and (pts[-1] - seg[0]).Length < 1e-9:
+                seg = seg[1:]
+                corners.append(len(pts) - 1)      # the corner is the point already there
+            else:
+                corners.append(len(pts))
+            pts += seg
+        if (pts[0] - pts[-1]).Length > 1e-9:
+            pts.append(V(pts[0]))
+        self.pts = pts
+        self.acc = [0.0]
+        for p, q in zip(pts, pts[1:]):
+            self.acc.append(self.acc[-1] + (q - p).Length)
+        self.length = self.acc[-1]
+        self._corners = [self.acc[i] for i in corners]
+        self.flip = False
+
+    def corners(self):
+        """Arc-length positions of the wire's corners, as walked."""
+        return [((self.length - c) % self.length) if self.flip else c for c in self._corners]
+
+    def where(self, p):
+        best = None
+        for i, (a, b) in enumerate(zip(self.pts, self.pts[1:])):
+            ab = b - a
+            t = 0.0 if ab.Length < 1e-15 else max(0.0, min(1.0, (p - a).dot(ab) / ab.dot(ab)))
+            d = (a + ab * t - p).Length
+            if best is None or d < best[0]:
+                best = (d, self.acc[i] + t * ab.Length)
+        s = best[1]
+        return (self.length - s) % self.length if self.flip else s
+
+    def at(self, s):
+        s %= self.length
+        if self.flip:
+            s = (self.length - s) % self.length
+        import bisect
+        i = min(max(bisect.bisect_right(self.acc, s) - 1, 0), len(self.pts) - 2)
+        span = self.acc[i + 1] - self.acc[i]
+        t = 0.0 if span < 1e-15 else (s - self.acc[i]) / span
+        return self.pts[i] + (self.pts[i + 1] - self.pts[i]) * t
+
+    def normal(self):
+        n = V()
+        for a, b in zip(self.pts, self.pts[1:]):
+            n += a.cross(b)
+        return n
+
+
+def chain_loft(sections, chains, closed=False, m=12):
+    """SolidWorks' loft with more than one connector: each profile is cut at its connector points,
+    piece k of every profile (from chain k to chain k + 1, the same way round) lofts into strip k, so
+    profiles with different numbers of edges match where the connectors say. A strip is cut again
+    wherever any profile has a corner inside it (at the same fraction on the others), so every
+    profile edge stays exact. A shell, or None when the connectors do not fit; ValueError when they
+    cross (not in the same order round every profile)."""
+    if not chains or len(chains[0]) != len(sections):
+        return None
+    loops = [_Loop(w) for w in sections]
+    n0 = loops[0].normal()
+    for lp in loops[1:]:
+        if lp.normal().dot(n0) < 0:
+            lp.flip = True
+    starts = []
+    for i, lp in enumerate(loops):
+        s = [lp.where(chain[i]) for chain in chains]
+        rel = [(x - s[0]) % lp.length for x in s]
+        if sorted(range(len(rel)), key=lambda k: rel[k]) != list(range(len(rel))):
+            raise ValueError("The connectors cross: put them in the same order round every profile.")
+        starts.append(s)
+    rows = list(range(len(loops))) + ([0] if closed else [])
+    faces = []
+    for k in range(len(chains)):
+        spans = []
+        for i, lp in enumerate(loops):
+            a = starts[i][k]
+            b = starts[i][(k + 1) % len(chains)]
+            spans.append((a, (b - a) % lp.length or lp.length))
+        cuts = {0.0, 1.0}
+        for i, lp in enumerate(loops):
+            a, span = spans[i]
+            for c in lp.corners():
+                t = ((c - a) % lp.length) / span
+                if 1e-6 < t < 1 - 1e-6:
+                    cuts.add(round(t, 9))
+        cuts = sorted(cuts)
+        for t0, t1 in zip(cuts, cuts[1:]):
+            grid = []
+            for i in rows:
+                a, span = spans[i]
+                grid.append([loops[i].at(a + span * (t0 + (t1 - t0) * j / (m - 1))) for j in range(m)])
+            surf = Part.BSplineSurface()
+            surf.interpolate(grid)
+            faces.append(surf.toShape())
+    try:
+        from . import sewtol
+        shell = sewtol.sewn(faces, 1e-3)
+        return shell.Shells[0] if shell.Shells else shell
+    except Exception as _fw_err:
+        _fw_log("surfacepms.py:chain_loft", _fw_err)
+        return Part.makeShell(faces)
 
 
 def connected_loft(sections, closed=False, m=24):
@@ -269,10 +426,10 @@ def _bent(points):
 
 
 def centerline_loft(ps, path, n=12, m=24):
-    ""
-
-
-
+    """SolidWorks' Loft with a centerline (PATCH-MERGE Features thread, pkg 371): between the
+    profiles the loft's sections stand square to the centerline, each one the profiles' shape
+    blended along the way, so the loft bends with the line. The profiles keep their own places.
+    None when this cannot be done (open or unlike profiles): the caller falls back."""
     ws = [w for w in ps if not isinstance(w, Part.Vertex)]
     if len(ws) != len(ps) or len(ws) < 2 or not all(w.isClosed() for w in ws):
         return None
@@ -489,7 +646,7 @@ def _enum(obj, name, values, doc, default=None):
         obj.addProperty("App::PropertyEnumeration", name, GROUP, doc)
         setattr(obj, name, list(values))
         setattr(obj, name, default or values[0])
-    elif list(obj.getEnumerationsOfProperty(name)) != list(values):
+    elif list(obj.getEnumerationsOfProperty(name)) != list(values):     # a file from before SolidWorks' full list
         now = getattr(obj, name)
         setattr(obj, name, list(values))
         setattr(obj, name, now if now in values else default or values[0])
@@ -674,7 +831,7 @@ class SurfaceExtrude(_Feature):
         faces = []
         for w in ws:
             if not w.isClosed():
-
+                # SolidWorks drafts an open profile too: the far end is the profile offset to one side
                 # in its plane (Draft outward takes the other side)
                 try:
                     top = w.makeOffset2D(-grow, 0, False, True)
@@ -804,7 +961,7 @@ class SurfaceRevolve(_Feature):
 
 
 def centerline(links):
-    ""
+    """The axis SolidWorks takes when the profile sketch has one centerline (a construction line)."""
     for obj, sub in items(links):
         if not _is_sketch(obj):
             continue
@@ -907,7 +1064,7 @@ class SurfaceSweep(_Feature):
                     raise ValueError("Tangent to Adjacent Faces needs a path made of edges of the part's faces.")
                 maker.setSpineSupport(support)  # the profile keeps its angle to the faces along the path
             # Start/End tangency Path Tangent: the profile is turned square to the path where it starts
-
+            # (and so leaves the end square to it), SolidWorks' Path Tangent
             square = "Path Tangent" in (obj.StartTangency, obj.EndTangency)
             if _sharp_corner(edges):
                 maker.setTransitionMode(1)      # right corner: a mitred turn, not a self-crossing twist
@@ -1002,8 +1159,8 @@ def _guide_point(guide, p, t, near):
 
 
 def _joints(path, guides, samples):
-    ""
-
+    """Sample indices where the path or a guide has a joint between edges (a corner, or a change of
+    curvature): SolidWorks segments the sweep there with Merge smooth faces off."""
     out = set()
     for w in [path] + list(guides):
         edges = w.OrderedEdges
@@ -1107,7 +1264,7 @@ def _plane_map(local, target, turn=True):
     det = a.x * b.y - b.x * a.y
     if abs(det) < 1e-9 * max(1.0, (a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y)):
         # the two guides on a line through the centre (either side of a circle): the section is moved,
-
+        # turned and scaled evenly so its two guide points land on the guides (SolidWorks lofts these)
         za, zb, zc, zd = complex(a.x, a.y), complex(b.x, b.y), complex(c.x, c.y), complex(d.x, d.y)
         if abs(za - zb) < 1e-9:
             raise ValueError("The two guide curves cross the profile at the same point: pick other guides.")
@@ -1175,9 +1332,9 @@ def merge_tangent_chains(wire, angle=1e-3):
 
 
 def held_closed_ok(a, b, kinds):
-    ""
-
-
+    """The held build for closed profiles: for To Face, Normal To Profile and Direction Vector (the
+    helper-section build leaves a closed profile a few degrees off the direction: SolidWorks holds it
+    exactly), only round smooth profiles (the build rounds a corner off)."""
     if any(k not in ("None", "Default", "Tangency To Face", "Curvature To Face", "Normal To Profile",
                      "Direction Vector") for k in kinds):
         return False
@@ -1264,7 +1421,7 @@ class SurfaceLoft(_Feature):
 
     def __init__(self, obj):
         super().__init__(obj)
-        obj.GuideInfluence = "To Next Guide"
+        obj.GuideInfluence = "To Next Guide"        # SolidWorks' default; lofts from before keep Global
 
     def setup(self, obj):
         _enum(obj, "GuideInfluence", GUIDE_INFLUENCE, "Guide curves influence: how far along the profile each "
@@ -1281,6 +1438,10 @@ class SurfaceLoft(_Feature):
         _prop(obj, "App::PropertyLinkSubList", "Connectors", "Connectors: a vertex on each profile; the loft joins "
               "them with one edge (which corners line up)")
         _prop(obj, "App::PropertyBool", "MicroTolerance", "Micro tolerance: a finer tolerance for very small geometry", False)
+        for k in range(1, GUIDE_SLOTS + 1):
+            _enum(obj, "Guide%dTangency" % k, GUIDE_TANGENCY, "Guide %d tangency type: how the loft leaves that "
+                  "guide curve" % k, "None")
+        _prop(obj, "App::PropertyLinkSubList", "GuideVector", "Guide direction vector (Direction Vector guide tangency)")
         for end in ("Start", "End"):
             _enum(obj, end + "Constraint", LOFT_CONSTRAINTS, "%s constraint" % end)
             _prop(obj, "App::PropertyLinkSubList", end + "Vector", "%s direction vector: a line, edge, face or plane" % end)
@@ -1288,6 +1449,10 @@ class SurfaceLoft(_Feature):
             _prop(obj, "App::PropertyAngle", end + "Draft", "Draft angle at the %s" % end.lower(), 0.0)
             _prop(obj, "App::PropertyBool", end + "DraftReverse", "Reverse the %s draft angle" % end.lower(), False)
             _prop(obj, "App::PropertyFloat", end + "Length", "%s tangent length" % end, 1.0)
+            _prop(obj, "App::PropertyBool", end + "ApplyAll", "Apply to all: one tangent length for the whole %s "
+                  "profile; off, each segment of it has its own" % end.lower(), True)
+            _prop(obj, "App::PropertyFloatList", end + "Lengths", "%s tangent length of each profile segment, in "
+                  "order (Apply to all off)" % end)
 
     def execute(self, obj):
         ps = profiles(obj.Profiles, getattr(obj, "ProfileGroups", None))
@@ -1308,9 +1473,10 @@ class SurfaceLoft(_Feature):
                 maker.build()
                 shape = maker.shape()
         elif guides:
-            shape = guided_loft(ps, guides, bool(obj.Close), influence=getattr(obj, "GuideInfluence", "Global"))
+            shape = guided_loft(ps, guides, bool(obj.Close), influence=getattr(obj, "GuideInfluence", "Global"),
+                                tangency=guide_rules(obj, guides))
         else:
-            if obj.MergeTangent:
+            if obj.MergeTangent:        # SolidWorks: tangent profile segments loft as one face
                 ps = [merge_tangent_chains(p) for p in ps]
             shape = self._held_loft(obj, ps)
             if shape is not None:
@@ -1325,7 +1491,11 @@ class SurfaceLoft(_Feature):
             end = self._constraint(obj, "End", ps[-1], ps[-2])
             sections = ps[:1] + ([start] if start else []) + ps[1:-1] + ([end] if end else []) + ps[-1:]
             shape = None
-            if getattr(obj, "Connectors", None):
+            if getattr(obj, "Connectors", None) and not start and not end and connector_chains_on():
+                chains = connector_chains(sections, obj.Connectors)
+                if chains is not None:
+                    shape = chain_loft(sections, chains, bool(obj.Close))
+            if shape is None and getattr(obj, "Connectors", None):
                 shape = connected_loft(sections, bool(obj.Close))
             if shape is None:
                 shape = Part.makeLoft(sections, False, False, bool(obj.Close))
@@ -1374,10 +1544,10 @@ class SurfaceLoft(_Feature):
     HANDLE = {"Tangency To Face": 0.4, "Curvature To Face": 0.6, "Normal To Profile": 0.4, "Direction Vector": 0.4}
 
     def _held_loft(self, obj, ps, m=40):
-        ""
-
-
-
+        """Two profiles (both open or both closed) with a Start/End constraint: a surface that leaves each constrained profile
+        exactly along the constraint (SolidWorks: Tangency To Face is tangent to the face all along the
+        edge), built as a cubic across the profiles whose second and third rows of poles are the profile
+        points pushed along the direction at each point. None: not this case (the helper section does it)."""
         if len(ps) != 2 or obj.Close or getattr(obj, "Connectors", None):
             return None
         kinds = [getattr(obj, e + "Constraint") for e in ("Start", "End")]
@@ -1433,8 +1603,9 @@ class SurfaceLoft(_Feature):
                 ways = [flat[end]] * len(pts) if end in flat else self._ways(obj, end, kind, pts, here, there)
                 ways = self._drafted(obj, end, kind, ways, pts, here)
                 sign = -1.0 if getattr(obj, end + "Reverse") else 1.0
-                handle = gap * self.HANDLE.get(kind, 0.4) * max(getattr(obj, end + "Length"), 1e-6)
-                rows.append([p + w * (sign * handle) for p, w in zip(pts, ways)])
+                handle = gap * self.HANDLE.get(kind, 0.4)
+                each = point_lengths(obj, end, a if end == "Start" else b, pts)
+                rows.append([p + w * (sign * handle * max(k, 1e-6)) for p, w, k in zip(pts, ways, each)])
             faces.append(held_surface(ea, rows[0], rows[1], eb, False).Faces[0])
         shell = Part.Shell(faces)
         try:
@@ -1455,8 +1626,9 @@ class SurfaceLoft(_Feature):
             here, there = (ca, cb) if end == "Start" else (cb, ca)
             ways = self._drafted(obj, end, kind, self._ways(obj, end, kind, pts, here, there), pts, here)
             sign = -1.0 if getattr(obj, end + "Reverse") else 1.0
-            handle = gap * self.HANDLE.get(kind, 0.4) * max(getattr(obj, end + "Length"), 1e-6)
-            out.extend(p + w * (sign * handle) for p, w in zip(pts, ways))
+            handle = gap * self.HANDLE.get(kind, 0.4)
+            each = point_lengths(obj, end, a if end == "Start" else b, pts)
+            out.extend(p + w * (sign * handle * max(k, 1e-6)) for p, w, k in zip(pts, ways, each))
         return held_surface(pa, rows1, rows2, pb, shut)
 
     def _drafted(self, obj, end, kind, ways, pts, centre):
@@ -1576,7 +1748,91 @@ class SurfaceLoft(_Feature):
         if draft and p.isClosed():
             grow = step * math.tan(math.radians(draft)) * (-1 if getattr(obj, end + "DraftReverse") else 1)
             helper = helper.makeOffset2D(grow, 2, False, False)   # corners stay corners, so the edges still pair up
+        own = segment_lengths(obj, end, p)
+        if own is not None:
+            # Apply to all off (SolidWorks): each segment leaves the profile as far as its own tangent length;
+            # the helper's corners take the mean of the two segments they join, so it stays one wire
+            unit = (cn - c).Length * 0.2 * (2.0 if kind == "Curvature To Face" else 1.0)
+            base = helper.translated(n * -step)
+            helper = _sheared(base, n, unit, own)
         return helper
+
+
+def _segments(profile):
+    """The profile's segments in the order the Apply to all table numbers them."""
+    try:
+        return Part.Wire(profile.Edges).OrderedEdges
+    except Exception:
+        return list(getattr(profile, "Edges", []))
+
+
+def point_lengths(obj, end, profile, pts):
+    """The tangent length at each point of the end profile: the end's one length (Apply to all), or the
+    length of the segment the point lies on, the mean of the two at a corner."""
+    whole = float(getattr(obj, end + "Length"))
+    own = segment_lengths(obj, end, profile)
+    if own is None:
+        return [whole] * len(pts)
+    segs = _segments(profile)
+    out = []
+    for p in pts:
+        v = Part.Vertex(p)
+        near = []
+        for i, e in enumerate(segs):
+            try:
+                if e.distToShape(v)[0] < 1e-4:
+                    near.append(own[i])
+            except Exception as _fw_err:
+                _fw_log("surfacepms.py:point_lengths", _fw_err)
+        out.append(sum(near) / len(near) if near else whole)
+    return out
+
+
+def segment_lengths(obj, end, profile):
+    """The end's tangent length per segment of its profile when Apply to all is off (missing ones take
+    the end's tangent length); None when Apply to all is on or the profile has one segment."""
+    if getattr(obj, end + "ApplyAll", True):
+        return None
+    count = len(_segments(profile)) if not isinstance(profile, Part.Vertex) else 0
+    if count < 2:
+        return None
+    given = list(getattr(obj, end + "Lengths", []) or [])
+    whole = float(getattr(obj, end + "Length"))
+    return [float(given[i]) if i < len(given) else whole for i in range(count)]
+
+
+def _sheared(wire, n, unit, lengths):
+    """wire moved along n, each segment by its own length (x unit), corners by the mean of the two
+    segments that meet there; curved segments are resampled so they bend from one corner's move to the
+    other's."""
+    w = Part.Wire(Part.__sortEdges__(wire.Edges)) if hasattr(Part, "__sortEdges__") else Part.Wire(wire.Edges)
+    edges, verts = w.OrderedEdges, [v.Point for v in w.OrderedVertexes]
+    k, closed = len(edges), w.isClosed()
+    if closed and len(verts) == k:
+        verts = verts + [verts[0]]
+    corner = []
+    for i in range(k + 1):
+        before = lengths[(i - 1) % k] if (i > 0 or closed) else lengths[0]
+        after = lengths[i % k] if (i < k or closed) else lengths[k - 1]
+        corner.append(0.5 * (before + after) * unit)
+    out = []
+    for i, e in enumerate(edges):
+        p0, p1, a, b = verts[i], verts[i + 1], corner[i], corner[i + 1]
+        if isinstance(e.Curve, Part.Line):
+            out.append(Part.LineSegment(p0 + n * a, p1 + n * b).toShape())
+            continue
+        f0, f1 = e.FirstParameter, e.LastParameter
+        forward = (e.valueAt(f0) - p0).Length <= (e.valueAt(f1) - p0).Length
+        pts = []
+        for j in range(25):
+            t = j / 24.0
+            at = e.valueAt(f0 + (f1 - f0) * (t if forward else 1.0 - t))
+            pts.append(at + n * (a * (1 - t) + b * t))
+        pts[0], pts[-1] = p0 + n * a, p1 + n * b
+        bs = Part.BSplineCurve()
+        bs.interpolate(pts)
+        out.append(bs.toShape())
+    return Part.Wire(out)
 
 
 def _resample(wire, start, m):
@@ -1594,10 +1850,141 @@ def _winding(pts, c, t):
     return sum((a - c).cross(b - c).dot(t) for a, b in zip(pts, pts[1:] + pts[:1]))
 
 
-def _interp(pts, closed):
+def _interp(pts, closed, tans=None):
     bs = Part.BSplineCurve()
-    bs.interpolate(pts, PeriodicFlag=closed)
+    if tans:
+        bs.interpolate(Points=pts, PeriodicFlag=closed, Tangents=[tans.get(i, V()) for i in range(len(pts))],
+                       TangentFlags=[i in tans for i in range(len(pts))])
+    else:
+        bs.interpolate(pts, PeriodicFlag=closed)
     return Part.Wire(bs.toShape())
+
+
+GUIDE_TANGENCY = ("None", "Normal To Profile", "Direction Vector", "Tangency To Face")
+GUIDE_TANGENCY_OPTION = "FwLoftGuideTangency"
+
+
+def guide_tangency_on():
+    """Loft Guide tangency type per guide curve (SolidWorks). Off by default: FreeWorks parameter
+    FwLoftGuideTangency."""
+    try:
+        from . import paths
+        return paths.params().GetBool(GUIDE_TANGENCY_OPTION, False)
+    except Exception:
+        return False
+
+
+def guide_plane_normal(guide):
+    """The normal of the plane a guide curve lies in (Normal To Profile), or None when it is not flat."""
+    try:
+        plane = guide.findPlane()
+    except Exception:
+        plane = None
+    if plane is None:
+        return None
+    return V(plane.Axis)
+
+
+def guide_faces(guide, links):
+    """The model faces a guide curve is an edge of (Tangency To Face): the faces beside the picked edges
+    that lie along this guide."""
+    out = []
+    for obj, sub in items(links):
+        if _kind(sub) != "Edge":
+            continue
+        try:
+            shape = obj.Shape
+            edge = shape.getElement(sub)
+        except Exception:
+            continue
+        if guide.distToShape(Part.Vertex(edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2.0)))[0] > 1e-6:
+            continue
+        for f in shape.ancestorsOfType(edge, Part.Face):
+            if not any(f.isSame(g) for g in out):
+                out.append(f)
+    return out
+
+
+GUIDE_SLOTS = 4
+
+
+def guide_rules(obj, guides):
+    """[rule or None per guide] from a loft's Guide k tangency type properties (Lofted Surface), None
+    when the option is off or no guide asks for one."""
+    if not guide_tangency_on():
+        return None
+    rules, vector = [], None
+    for k, g in enumerate(guides, 1):
+        kind = getattr(obj, "Guide%dTangency" % k, "None") if k <= GUIDE_SLOTS else "None"
+        if kind == "Normal To Profile":
+            n = guide_plane_normal(g)
+            if n is None:
+                raise ValueError("Guide %d is not flat: Normal To Profile needs a guide curve in a plane." % k)
+            rules.append(("vector", n))
+        elif kind == "Direction Vector":
+            if vector is None:
+                shapes = [_shape(o, s) for o, s in items(getattr(obj, "GuideVector", None))]
+                if shapes and shapes[0].Faces:
+                    f = shapes[0].Faces[0]
+                    vector = V(f.normalAt(*f.Surface.parameter(f.CenterOfMass)))
+                elif shapes and shapes[0].Edges:
+                    e = shapes[0].Edges[0]
+                    vector = V(e.tangentAt(e.FirstParameter))
+                else:
+                    raise ValueError("Pick the direction vector for the guide tangency (an edge or a flat face).")
+            rules.append(("vector", vector))
+        elif kind == "Tangency To Face":
+            faces = guide_faces(g, obj.Guides)
+            if not faces:
+                raise ValueError("Guide %d is not an edge of a face: Tangency To Face needs a model edge as the guide." % k)
+            rules.append(("faces", faces))
+        else:
+            rules.append(None)
+    return rules if any(r is not None for r in rules) else None
+
+
+def _section_tangent(rule, q, t, approx):
+    """The way a section crossing a guide at q (its plane square to t) must run there, for a guide
+    tangency rule: ("vector", v) the projection of v (Direction Vector, Normal To Profile), ("faces",
+    [faces]) along the face beside the guide (Tangency To Face). Signed as approx (the section's own
+    way there); None when the rule gives no way."""
+    kind, data = rule
+    if kind == "vector":
+        w = V(data) - t * V(data).dot(t)
+    else:
+        best = None
+        a = V(approx)
+        if a.Length > 1e-12:
+            a.normalize()
+        for f in data:
+            try:
+                u, v = f.Surface.parameter(q)
+                n = V(f.normalAt(u, v))
+            except Exception:
+                continue
+            w0 = t.cross(n)
+            if w0.Length < 1e-9:
+                continue
+            w0.normalize()
+            score = abs(w0.dot(a))
+            if best is None or score > best[0]:
+                best = (score, w0)
+        w = best[1] if best else V()
+    if w.Length < 1e-9:
+        return None
+    w.normalize()
+    return w * -1 if w.dot(approx) < 0 else w
+
+
+def _way_at(pc, i):
+    """The way a point list runs at index i (from its neighbours)."""
+    if len(pc) < 2:
+        return V()
+    if i <= 0:
+        return pc[1] - pc[0]
+    if i >= len(pc) - 1:
+        return pc[-1] - pc[-2]
+    return pc[i + 1] - pc[i - 1]
 
 
 def _stops(profile, pts, marks, influence):
@@ -1641,14 +2028,14 @@ def _weights(n, marks, stops, closed):
     return w
 
 
-def guided_loft(ps, guides, close=False, per=12, m=48, influence="Global"):
+def guided_loft(ps, guides, close=False, per=12, m=48, influence="Global", tangency=None):
     """A loft held to guide curves (see _guided_loft). OCC's loft can fail when the resampled points land
     exactly on a profile's corners (a square with a guide at an edge's middle, 48 points: "BRep_API: command
     not done"): it is tried again with a few other point counts before giving up (features/166)."""
     error = None
     for count in (m, m + 1, m + 3, 2 * m + 1):
         try:
-            return _guided_loft(ps, guides, close, per, count, influence)
+            return _guided_loft(ps, guides, close, per, count, influence, tangency)
         except ValueError:
             raise
         except Exception as e:
@@ -1752,7 +2139,7 @@ def _straight(piece):
     return type(piece[0].Curve).__name__ in ("Line", "LineSegment")
 
 
-def _guided_loft_pieces(ps, guides, close, per, m, influence="Global"):
+def _guided_loft_pieces(ps, guides, close, per, m, influence="Global", tangency=None):
     """_guided_loft keeping each profile's edges: corresponding edges of the profiles (split where the guides
     cross them) are blended and mapped piece by piece, so the sections keep the profile's corners and straight
     sides, and the loft has one face per edge, its edges along the guides. One closed BSpline per section
@@ -1854,11 +2241,44 @@ def _guided_loft_pieces(ps, guides, close, per, m, influence="Global"):
             for j in range(1, n):
                 pieces[j][0] = pieces[j - 1][-1]       # the very same corner point
             pieces[0][0] = pieces[-1][-1]
+            # guide tangency: the section's way at each guide's crossing ({group: {point index: way}})
+            held = {}
+            for j, idx in enumerate(marks):
+                rule = tangency[j] if tangency and j < len(tangency) else None
+                if rule is None:
+                    continue
+                gi = next(g_i for g_i, g in enumerate(groups) if idx in g)
+                g = groups[gi]
+                at = sum(len(pieces[x]) - 1 for x in g[:g.index(idx)])
+                pc = pieces[g[0]][:]
+                for x in g[1:]:
+                    pc += pieces[x][1:]
+                q = pc[at]
+                if at > 0:
+                    w = _section_tangent(rule, q, t, _way_at(pc, at))
+                    if w is not None:
+                        held.setdefault(gi, {})[at] = w
+                else:
+                    # the guide on a profile corner: both edges leave that way
+                    w = _section_tangent(rule, q, t, _way_at(pc, 0))
+                    if w is not None:
+                        held.setdefault(gi, {})[0] = w
+                        prev = (gi - 1) % len(groups)
+                        pp = pieces[groups[prev][0]][:]
+                        for x in groups[prev][1:]:
+                            pp += pieces[x][1:]
+                        held.setdefault(prev, {})[len(pp) - 1] = w
             edges = []
             for gi, g in enumerate(groups):
                 pc = pieces[g[0]][:]
                 for j in g[1:]:
                     pc += pieces[j][1:]
+                if gi in held:
+                    bs = Part.BSplineCurve()
+                    bs.interpolate(Points=pc, Tangents=[held[gi].get(x, V()) for x in range(len(pc))],
+                                   TangentFlags=[x in held[gi] for x in range(len(pc))])
+                    edges.append(bs.toShape())
+                    continue
                 if gstraight[gi] and len(g) == 1:
                     edges.append(Part.LineSegment(pc[0], pc[-1]).toShape())
                 else:
@@ -1870,15 +2290,15 @@ def _guided_loft_pieces(ps, guides, close, per, m, influence="Global"):
     return Part.makeLoft(sections, False, False, close)
 
 
-def _guided_loft(ps, guides, close=False, per=12, m=48, influence="Global"):
-    ""
-
-
+def _guided_loft(ps, guides, close=False, per=12, m=48, influence="Global", tangency=None):
+    """A loft held to guide curves: between each pair of profiles, sections blended from the two are turned and
+    scaled (one guide) or mapped (two guides) in their own plane so that they cross the guides. influence (SW's
+    Guide curves influence) limits how far along the profile each guide pulls: Global moves it all."""
     if any(isinstance(p, Part.Vertex) for p in ps):
         raise ValueError("Guide curves need profiles at both ends, not points.")
     if all(p.isClosed() for p in ps) and all(len(p.Edges) > 1 for p in ps):
         try:
-            skin = _guided_loft_pieces(ps, guides, close, per, m, influence)
+            skin = _guided_loft_pieces(ps, guides, close, per, m, influence, tangency)
             if skin is not None and not skin.isNull() and skin.isValid() and skin.Faces:
                 return skin
         except ValueError:
@@ -1932,7 +2352,14 @@ def _guided_loft(ps, guides, close=False, per=12, m=48, influence="Global"):
                 if weights is not None:
                     out = [q + (o - q) * wt for q, o, wt in zip(pts, out, weights)]
                 pts = out
-            sections.append(_interp(pts, closed))
+            tans = {}
+            for j, idx in enumerate(marks):
+                rule = tangency[j] if tangency and j < len(tangency) else None
+                if rule is not None:
+                    w = _section_tangent(rule, pts[idx], t, _way_at(pts, idx))
+                    if w is not None:
+                        tans[idx] = w
+            sections.append(_interp(pts, closed, tans))
         sections.append(ps[i + 1])
     return Part.makeLoft(sections, False, False, close)
 
@@ -1961,7 +2388,7 @@ class SurfaceKnit(_Feature):
         for o, sub in items(obj.Surfaces):
             picked = _shape(o, sub)
             if sub and sub.startswith("Face") and not o.Shape.Solids:
-                picked = o.Shape
+                picked = o.Shape        # SolidWorks: a face clicked on a surface body knits that whole surface
             for f in picked.Faces:
                 # each face is knit once: a surface picked twice, or one a Fill Surface with Merge result
                 # already took in (the fill's body holds its own copy of the surface around it), would
@@ -2017,8 +2444,8 @@ def _same_face(a, b):
 
 
 def _gaps(shape, lo, hi):
-    ""
-
+    """[(size, edge, edge, name)] of the pairs of open edges that run side by side at most hi apart (and at least
+    lo), smallest first: the gaps SolidWorks lists under Gap Control."""
     free = _free_edges(shape)
     index = {e.hashCode(): i for i, e in enumerate(shape.Edges, 1)}
     out = []
@@ -2073,7 +2500,7 @@ class SurfaceOffset(_Feature):
         dist = obj.Distance.Value * (-1 if obj.Flip else 1)
         obj.FailedFaces = 0
         if abs(dist) < 1e-9:
-            obj.Shape = shell
+            obj.Shape = shell       # SolidWorks makes a copy at 0
             return
         # oriented as in the sewn shell, so each face's own offset goes the shell's way
         own = list(shell.Faces) if len(shell.Faces) == len(faces) else [f.copy() for f in faces]
@@ -2093,10 +2520,10 @@ class SurfaceOffset(_Feature):
 
 
 def _offset_parts(shape, dist):
-    ""
-
-
-
+    """shape offset by dist, each shell (and each loose face) on its own, as SolidWorks offsets each
+    surface body: OpenCascade refuses a compound of two shells outright ("BRepOffsetAPI_MakeOffsetShape
+    not done"; a knit whose halves did not close). A shell that still will not offset whole is offset
+    face by face and the faces sewn again."""
     shells = list(shape.Shells)
     parts = shells + [f for f in shape.Faces if not any(f.isSame(g) for s in shells for g in s.Faces)]
     out = []
@@ -2125,8 +2552,8 @@ def offset_ok(face, dist):
 
 
 class SurfaceRuled(_Feature):
-    ""
-
+    """SolidWorks' Ruled Surface: a strip of the given width out from model edges, tangent or normal to the
+    face beside each edge, or set by a reference vector."""
     NAME = "Ruled Surface"
 
     def setup(self, obj):
@@ -2292,7 +2719,7 @@ for _cls in FEATURES.values():
         _cls.execute = _waiting_execute(_cls.execute)
 ICONS = {"SurfaceRuled": "Part_RuledSurface", "SurfaceExtrude": "Part_Extrude", "SurfaceRevolve": "Part_Revolve", "SurfaceSweep": "Part_Sweep",
          "SurfaceLoft": "Part_Loft", "SurfaceKnit": "Part_Shapebuilder", "SurfaceOffset": "Part_Offset"}
-
+# surfpmicon-1126: the PropertyManager header shows the picture the ribbon button has (the pack's, else FreeWorks' drawn
 # FW_<key>), not FreeCAD's command icon: with no pack Part_Loft and the like resolve to nothing and the header fell back
 # to a lettered tile ("SL")
 PM_ICONS = {"SurfaceRuled": "FW_RuledSurface", "SurfaceExtrude": "FW_ExtrudedSurface", "SurfaceRevolve": "FW_RevolvedSurface",
@@ -2442,8 +2869,8 @@ def _name(obj, sub):
 
 
 class Panel:
-    ""
-
+    """The PM frame: pages (SolidWorks' group boxes), pick boxes bound to LinkSubList properties (one
+    active at a time), fields bound to properties, live rebuild, OK / Cancel."""
     TITLE = ""
     KIND = ""
 
@@ -2459,10 +2886,10 @@ class Panel:
         self.build()
         for p in self.pages:
             # boxes have a fixed height: without a stretch at the foot a page shares its spare height out
-
+            # as blank bands between its rows (look audit AA1/AA2); SolidWorks packs each group to the top
             p.layout().addStretch(1)
             # and its list boxes (vertically Expanding) must not make the whole group grow into the spare
-
+            # height of the task pane: the group is as tall as its rows, as in SolidWorks
             p.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
         first = self.pages[0]
         first.setProperty("swstyle_pm_title", self.TITLE)
@@ -2568,7 +2995,7 @@ class Panel:
         b = QtWidgets.QToolButton()
         b.setObjectName("SWSurf" + prop)
         from . import pmvalues
-        b.setIcon(pmvalues.reverse_icon())
+        b.setIcon(pmvalues.reverse_icon())     # SolidWorks' Reverse Direction picture (PM thread, pkg83)
         b.setToolTip(tip)
         b.setCheckable(True)
         b.setChecked(bool(getattr(self.obj, prop)))
@@ -2606,7 +3033,7 @@ class Panel:
             for o, sub in keep:
                 lst.addItem(_name(o, sub))
         shown = [p for p in self.order if p not in before and not self.boxes[p].isHidden() and not getattr(self.obj, p)]
-        if shown:
+        if shown:       # a box that a choice just brought up is the one to fill next, as in SolidWorks
             self.activate(shown[0])
         elif self.active in self.boxes and self.boxes[self.active].isHidden():
             self.activate(next(p for p in self.order if not self.boxes[p].isHidden()))
@@ -2639,7 +3066,7 @@ class Panel:
             except Exception:
                 message = "The surface cannot be made with these settings."
             if not on_ok and message.startswith("Pick "):
-
+                # a pick still to make: SolidWorks' pink box asks for it, with no message in the page (a red
                 # line above the Axis of Revolution box left a blank band, look audit AA1); OK says it
                 message = ""
         else:
@@ -2695,7 +3122,7 @@ class Panel:
         else:
             now.append((obj, sub))
         self._store(prop, now)
-        if lst.single and now and prop == self.active:
+        if lst.single and now and prop == self.active:       # on to the next empty box, as SolidWorks does
             nxt = next((p for p in self.order if p != prop and not getattr(self.obj, p)
                         and not self.boxes[p].isHidden()), None)
             if nxt:
@@ -2767,7 +3194,7 @@ class Panel:
             _fw_log("surfacepms.py:2279", _fw_err)
         for prop in CONSUMED.get(self.KIND, ()):
             for o, sub in items(getattr(self.obj, prop)):
-
+                # Knit absorbs whole surfaces even when they were picked as faces (SolidWorks: only the knit shows)
                 if (not sub or self.KIND == "SurfaceKnit") and o.ViewObject is not None:
                     o.ViewObject.Visibility = False     # the sketch or surface is used up by the feature
         if self.KIND == "SurfaceKnit" and getattr(self.obj, "CreateSolid", False):
@@ -2867,7 +3294,7 @@ class ExtrudePanel(Panel):
         f["DraftAngle"].setVisible(o.Draft)
         f["DraftOutward"].setVisible(o.Draft)
         closed = bool(o.Profile) and all(w.isClosed() for w in _safe(wires, o.Profile))
-        f["Draft"].setEnabled(True)
+        f["Draft"].setEnabled(True)            # open profiles draft too (SolidWorks)
         f["CapEnd"].setVisible(closed or o.CapEnd)     # only a closed profile can be capped (no greyed box)
         on2 = o.Direction2 and o.Condition != "Mid Plane"
         f["Direction2"].setVisible(o.Condition != "Mid Plane")
@@ -2901,7 +3328,7 @@ class RevolvePanel(Panel):
     def build(self):
         lay = self.page("Axis of Revolution")
         self.box(lay, "Axis", "Axis of Revolution: a centerline, line, edge or axis", ("Line",), single=True, height=26)
-        lay = self.page("Direction1")
+        lay = self.page("Direction1")      # SolidWorks' Surface-Revolve writes Direction1 / Direction2 (no space), as Revolve
         c = QtWidgets.QVBoxLayout()
         self.row(lay, self.flip("Reverse", "Reverse Direction"), self.combo(c, "Condition", REVOLVE_ENDS, "Revolve Type"))
         self.box(lay, "UpTo", "The vertex, face or plane the revolve goes up to", ("Vertex",), single=True, height=26)
@@ -3015,7 +3442,7 @@ class SweepPanel(Panel):
         Panel.set(self, prop, value)
 
     def twists(self):
-        ""
+        """The Profile twist choices SolidWorks offers for this orientation and these guide curves."""
         o = self.obj
         out = ["None", "Specify Twist Value"]
         if o.Orientation == "Follow Path":
@@ -3087,7 +3514,7 @@ class LoftPanel(SweepPanel):
         down.setObjectName("SWSurfDown")
         up.clicked.connect(lambda: self.move("Profiles", -1))
         down.clicked.connect(lambda: self.move("Profiles", 1))
-
+        # look-audit surflook-1120: no SelectionManager button in this row (SolidWorks has none; it made the page
         # 348 px wide and cut its right side off); SelectionManager is in the Profiles box's right-click menu
         self.row(lay, up, down)
         self.group_bar = QtWidgets.QFrame()
@@ -3114,6 +3541,12 @@ class LoftPanel(SweepPanel):
             bar.addWidget(button)
         lay.addWidget(self.group_bar)
         self.group_bar.hide()
+        if connector_chains_on():
+            # SolidWorks' Connectors (a corner on each profile; with more than one each, the loft is cut there)
+            self.fields["ConnectorsLabel"] = QtWidgets.QLabel("Connectors:")
+            lay.addWidget(self.fields["ConnectorsLabel"])
+            self.box(lay, "Connectors", "Connectors: a corner on each profile, then another on each; the loft "
+                     "joins the corners picked k-th on every profile", ("Vertex",), height=60)
         lay = self.page("Start/End Constraints")
         self.ends_note = QtWidgets.QLabel("The guide curves, the centerline or Close loft set the ends.")
         self.ends_note.setObjectName("SWSurfLoftEndsNote")
@@ -3132,6 +3565,18 @@ class LoftPanel(SweepPanel):
             holder = QtWidgets.QVBoxLayout()
             self.row(lay, self.flip(end + "Reverse", "Reverse Direction"),
                      self.number(holder, end + "Length", "%s Tangent Length" % end, suffix="", hi=10.0, step=0.1))
+            # SolidWorks' Apply to all under the tangent length: off, each segment of the profile has its own
+            self.check(lay, end + "ApplyAll", "Apply to all", "One tangent length for the whole profile; clear it to "
+                       "give each segment its own")
+            table = QtWidgets.QTableWidget(0, 2)
+            table.setObjectName("SWSurf%sLengths" % end)
+            table.setHorizontalHeaderLabels(["Segment", "Tangent length"])
+            table.verticalHeader().hide()
+            table.horizontalHeader().setStretchLastSection(True)
+            table.setMaximumHeight(110)
+            table.itemChanged.connect(lambda item, e=end: self._segment_length(e, item))
+            lay.addWidget(table)
+            self.fields[end + "Lengths"] = table
         lay = self.page("Guide Curves")
         lay.addWidget(QtWidgets.QLabel("Guide curves influence:"))
         self.combo(lay, "GuideInfluence", GUIDE_INFLUENCE, "How far along the profile each guide curve pulls it")
@@ -3142,10 +3587,19 @@ class LoftPanel(SweepPanel):
         up.clicked.connect(lambda: self.move("Guides", -1))
         down.clicked.connect(lambda: self.move("Guides", 1))
         self.row(lay, up, down)
+        if guide_tangency_on():
+            for k in range(1, GUIDE_SLOTS + 1):
+                self.fields["Guide%dTangencyLabel" % k] = QtWidgets.QLabel("Guide %d tangency type:" % k)
+                lay.addWidget(self.fields["Guide%dTangencyLabel" % k])
+                self.combo(lay, "Guide%dTangency" % k, GUIDE_TANGENCY,
+                           "How the loft leaves guide curve %d: square to the guide's plane, along a direction "
+                           "vector, or tangent to the face the guide is an edge of" % k)
+            self.box(lay, "GuideVector", "Guide direction vector: a line, edge or flat face", ("Line", "Edge", "Face"),
+                     single=True, height=26)
         lay = self.page("Centerline Parameters")
         self.box(lay, "Centerline", "Centerline: a sketch or edges the sections stay square to", ("Sketch", "Edge"),
                  single=True, height=26)
-
+        # SolidWorks: Number of sections under the centerline (shown once a centerline is picked)
         label = QtWidgets.QLabel("Number of sections:")
         lay.addWidget(label)
         spin = QtWidgets.QSpinBox()
@@ -3157,7 +3611,7 @@ class LoftPanel(SweepPanel):
         spin.valueChanged.connect(lambda v: self.set("Sections", int(v)))
         lay.addWidget(spin)
         self.fields["Sections"], self.fields["SectionsLabel"] = spin, label
-
+        # look-audit AA4: SolidWorks' Surface-Loft has the Sketch Tools group as the solid Loft does (Drag Sketch,
         # Undo sketch drag), between Centerline Parameters and Options
         lay = self.page("Sketch Tools")
         try:
@@ -3169,7 +3623,7 @@ class LoftPanel(SweepPanel):
         self.check(lay, "MergeTangent", "Merge tangent faces")
         self.check(lay, "Close", "Close loft")
         self._preview(lay)
-        self.check(lay, "MicroTolerance", "Micro tolerance")
+        self.check(lay, "MicroTolerance", "Micro tolerance")     # after Show preview, as SolidWorks lists them
 
     def _profile_entries(self):
         """The Profiles box's rows: [[(obj, sub)], ...], a SelectionManager group as one row."""
@@ -3300,6 +3754,17 @@ class LoftPanel(SweepPanel):
         for name in ("Sections", "SectionsLabel"):
             if name in f:
                 f[name].setVisible(bool(o.Centerline))
+        if "Guide1Tangency" in f:
+            try:
+                count = len(wires(o.Guides))
+            except Exception:
+                count = 0
+            for k in range(1, GUIDE_SLOTS + 1):
+                f["Guide%dTangency" % k].setVisible(count >= k)
+                f["Guide%dTangencyLabel" % k].setVisible(count >= k)
+            if "GuideVector" in self.boxes:
+                self.boxes["GuideVector"].setVisible(any(getattr(o, "Guide%dTangency" % k, "None") == "Direction Vector"
+                                                         for k in range(1, min(count, GUIDE_SLOTS) + 1)))
         if getattr(self, "ends_note", None) is not None:
             self.ends_note.setVisible(not free)
         for end in ("Start", "End"):
@@ -3316,10 +3781,62 @@ class LoftPanel(SweepPanel):
             for name in ("Draft", "DraftReverse", "Length", "Reverse"):
                 f[end + name].setVisible(kind not in ("None", "Default") and
                                          not (name in ("Draft", "DraftReverse") and kind.endswith("To Face")))
+            if end + "ApplyAll" in f:
+                f[end + "ApplyAll"].setVisible(kind not in ("None", "Default"))
+                self._fill_lengths(end, kind)
+
+    def _end_segments(self, end):
+        """How many segments the end's profile has (0 when it cannot be told)."""
+        try:
+            ps = profiles(self.obj.Profiles, getattr(self.obj, "ProfileGroups", None))
+            p = ps[0] if end == "Start" else ps[-1]
+            return 0 if isinstance(p, Part.Vertex) else len(p.Edges)
+        except Exception:
+            return 0
+
+    def _fill_lengths(self, end, kind):
+        """The per-segment table: shown with Apply to all off, one row per segment of the end profile."""
+        o, table = self.obj, self.fields.get(end + "Lengths")
+        if table is None:
+            return
+        count = self._end_segments(end)
+        show = kind not in ("None", "Default") and not getattr(o, end + "ApplyAll", True) and count > 0
+        table.setVisible(show)
+        if not show:
+            return
+        given = list(getattr(o, end + "Lengths", []) or [])
+        whole = float(getattr(o, end + "Length"))
+        values = [float(given[i]) if i < len(given) else whole for i in range(count)]
+        if values != given:
+            o.__setattr__(end + "Lengths", values)
+        table.blockSignals(True)
+        table.setRowCount(count)
+        for i, v in enumerate(values):
+            name = QtWidgets.QTableWidgetItem("Segment<%d>" % (i + 1))
+            name.setFlags(name.flags() & ~QtCore.Qt.ItemIsEditable)
+            table.setItem(i, 0, name)
+            table.setItem(i, 1, QtWidgets.QTableWidgetItem("%g" % v))
+        table.blockSignals(False)
+
+    def _segment_length(self, end, item):
+        """A tangent length typed for one segment."""
+        if self.busy or item.column() != 1:
+            return
+        try:
+            v = max(0.0, min(10.0, float(item.text().replace(",", "."))))
+        except ValueError:
+            self.sync()
+            return
+        values = list(getattr(self.obj, end + "Lengths", []) or [])
+        while len(values) <= item.row():
+            values.append(float(getattr(self.obj, end + "Length")))
+        values[item.row()] = v
+        setattr(self.obj, end + "Lengths", values)
+        self.rebuild()
 
 
 class KnitPanel(Panel):
-    TITLE = "Knit Surface"
+    TITLE = "Knit Surface"        # the PropertyManager's title (SW read 11-20); the feature is Surface-Knit1
     KIND = "SurfaceKnit"
 
     def build(self):
@@ -3341,7 +3858,7 @@ class KnitPanel(Panel):
         self.number(lay, "GapMin", "Smallest gap shown", decimals=4, step=0.001)
         self.number(lay, "GapMax", "Largest gap shown", decimals=4, step=0.01)
         for name in ("Tolerance", "GapMin", "GapMax"):
-
+            # SolidWorks shows the knitting tolerance finer than the part's decimals (0.0025mm): the
             # page-wide unit pass would round it to 0.00
             self.fields[name].setProperty("fw_keep_mm", True)
         self.gaplist = QtWidgets.QListWidget()
@@ -3357,8 +3874,8 @@ class KnitPanel(Panel):
         lay.addWidget(self.gaps)
 
     def take(self, obj, sub):
-        ""
-
+        """A click on a surface body's face knits the whole surface (its Selections row is the surface, as
+        SolidWorks lists it); a face of a solid stays one face."""
         if sub and _kind(sub) == "Face" and not _is_sketch(obj):
             try:
                 whole = Part.getShape(obj)
@@ -3454,9 +3971,9 @@ class KnitPanel(Panel):
     _fields_before = update_fields
 
     def update_fields(self):
-        ""
-
-
+        """SolidWorks: Create solid is always there and can be ticked; when the knit does not close a
+        volume the page says so (the box was greyed or hidden until the surfaces closed: a dead
+        control). With Gap Control off its headings go with its fields."""
         self._fields_before()
         o = self.obj
         for label in getattr(self, "gap_labels", []):
@@ -3514,7 +4031,7 @@ def _layout_holding(widget):
 
 
 class OffsetPanel(Panel):
-    TITLE = "Offset Surface"
+    TITLE = "Offset Surface"      # the PropertyManager's title (SW read 11-20); the feature is Surface-Offset1
     KIND = "SurfaceOffset"
 
     def build(self):
@@ -3525,7 +4042,7 @@ class OffsetPanel(Panel):
                        "Faces that cannot be offset by the distance are left out instead of failing the feature")
         _wrap_check(c)
         lay.setSpacing(4)
-        lay.addStretch(1)
+        lay.addStretch(1)        # SolidWorks packs the box, the Reverse + distance row and the check box
 
     def _dist(self):
         holder = QtWidgets.QVBoxLayout()
@@ -3614,10 +4131,10 @@ def _hide_row(obj):
 
 
 def solid_into_body(obj):
-    ""
-
-
-
+    """Knit with Create solid: SolidWorks' knitted solid is the part's solid body, so later features
+    (Variable Size Fillet, Extruded Cut, Shell ...) work on it. Here the part's Body takes the knit
+    as its base feature when the Body has no solid feature yet (a new part: a Body is made); with a
+    solid already there the knit stays a body of its own, as SolidWorks' second solid body."""
     shape = obj.Shape
     if shape.isNull() or not shape.Solids:
         return None
@@ -3639,7 +4156,7 @@ def solid_into_body(obj):
     try:
         body.BaseFeature = obj
         doc.recompute()
-
+        # FreeCAD lists the body's base as a "BaseFeature" row; SolidWorks shows only Surface-Knit1, and the
         # solid in Solid Bodies is named after it (surface run 11-27). The base row takes the knit's
         # name (invisible spaces keep it unique) and leaves the tree.
         for base in [o for o in body.Group if o.TypeId == "PartDesign::FeatureBase"]:
@@ -3700,7 +4217,7 @@ def start(kind):
     for o, sub in picks:
         if o is not obj:
             panel.take(o, sub)
-
+    # SolidWorks: with the profile picked before the tool, the next empty box (Axis of Revolution, Path,
     # Direction) is the active one, so the next pick goes there (Alloy Wheel 2026, 5:10)
     if picks and panel.active == "Profile" and getattr(obj, "Profile", None):
         empty = next((p for p in panel.order if p != "Profile" and not panel.boxes[p].isHidden()
@@ -3733,7 +4250,7 @@ class _Cmd:
         kind = COMMANDS[self.name][0]
         sketch = _open_sketch() if kind in FROM_SKETCH else None
         if sketch is None and kind == "SurfaceExtrude" and not Gui.Selection.getSelectionEx():
-
+            # SolidWorks (read 11-20): Extruded Surface with nothing picked opens "Extrude" with a message
             # and waits for a sketch, or a plane or flat face to sketch on, as Extruded Boss/Base does
             from . import sketchstart
             body = sketchstart._body()
@@ -3744,7 +4261,7 @@ class _Cmd:
         if sketch is None:
             start(kind)
             return
-
+        # SolidWorks: the tool clicked in an open sketch closes it and takes it as the profile
         doc = sketch.Document
         Gui.getDocument(doc.Name).resetEdit()
         doc.recompute()

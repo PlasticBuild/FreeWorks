@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""More of SolidWorks' Insert > Surface: Extend, Filled Surface, Chamfer, Flatten and Surface From Mesh.
 
-
-
-
+Surfaces are not in a Body: each is a Part::FeaturePython at the top of the tree that rebuilds from its
+links, with a PropertyManager made by simplefeature from the Spec's fields (tool first; double-click edits).
+"""
 
 _FW_SEEN = set()
 
@@ -427,7 +427,7 @@ def _extend(obj, base):
     by_face = {}
     for _, edge in picked:
         if edge.ShapeType == "Face":
-
+            # SolidWorks: a picked face extends across all its outer edges
             index = next((i for i, f in enumerate(faces) if f.isSame(edge) or (
                 abs(f.Area - edge.Area) < 1e-7 and f.CenterOfMass.distanceToPoint(edge.CenterOfMass) < 1e-7)), None)
             if index is None:
@@ -461,7 +461,7 @@ def _extend(obj, base):
             d = _reach(obj, face, edge) if condition != "Distance" else distance
             strips.extend(edge.extrude(_outward(face, edge) * d).Faces)
         if obj.Type == "Same surface" and isinstance(face.Surface, Part.Plane) and strips:
-
+            # a plane grows on its own plane: one face, as SolidWorks gives
             try:
                 if condition == "Distance":
                     strips = strips + _plane_corners(face, edges, distance)
@@ -483,7 +483,7 @@ def _extend(obj, base):
 EXTEND = sf.Spec(
     "SWStyle_ExtendSurface", "Extend Surface", "Surface-Extend", "Makes a surface bigger past its edges.",
     "SURFACES_EXTEND_SURFACE", "Surface_ExtendFace",
-
+    # SolidWorks 2024: three groups, Edges/Faces to Extend, End Condition and Extension Type
     [Field("Edges", "pick", "Edges/Faces to Extend", tip="Edges or faces of a surface", what=("Edge", "Face"), many=True,
            box="Edges/Faces to Extend"),
      Field("EndCondition", "radio", "End Condition", "Distance", tip="End Condition",
@@ -533,8 +533,8 @@ def _carry_on_points(edges, owners, size):
 
 
 def _whole_loop(edges, faces):
-    ""
-
+    """A picked part of a face's loop (a round hole a trim split into two edges) stands for the whole loop, as
+    SolidWorks' Patch Boundary takes the hole's edge: the loop's edges in order. Else the edges as picked."""
     try:
         if Part.Wire(Part.__sortEdges__(list(edges))).isClosed():
             return edges
@@ -577,7 +577,7 @@ def _close_gaps(edges, tol=1e-6):
 LEVELS = {"Contact": 0, "Tangent": 1, "Curvature": 2}
 
 
-
+# SolidWorks' Resolution control slider (Filled Surface > Options): coarse .. fine patch
 RESOLUTION = {1: (3, 6, 1), 2: (3, 10, 2), 3: (3, 15, 3), 4: (3, 20, 3), 5: (3, 25, 4)}   # (Degree, NbPtsOnCur, NbIter)
 
 
@@ -627,9 +627,9 @@ def _bulge_point(edges, owners, levels, face):
 
 
 def plate_face(edges, points=(), owners=None, order="Contact", optimize=False, curves=(), resolution=3):
-    ""
-
-
+    """SolidWorks' Filled Surface: an N-sided patch through the boundary (and the constraint
+    curves and points). Tangent and Curvature hold G1 / G2 to the face beside each edge; order is
+    one control for every edge or a list, one per edge."""
     orders = list(order) if isinstance(order, (list, tuple)) else [order] * len(edges)
     levels = [LEVELS.get(o, 0) for o in orders] + [0] * max(0, len(edges) - len(orders))
     level = max(levels) if levels else 0
@@ -667,7 +667,7 @@ def plate_face(edges, points=(), owners=None, order="Contact", optimize=False, c
             if guide is not None:
                 # OpenCascade's plate gives up the tangency where the faces round the opening carry on
                 # steeply (a loft that leaves its end square, a cylinder's end): it comes back flat. A
-
+                # point a little way on, where SolidWorks' patch domes out, lets it hold the tangency
                 return plate_face(edges, [guide], owners, orders, optimize, curves, resolution)
         if face.isValid() and face.Area > 0:
             return face
@@ -675,7 +675,7 @@ def plate_face(edges, points=(), owners=None, order="Contact", optimize=False, c
         _fw_log("surfacefeatures.py:407", _fw_err)
     if curves and points:
         # OpenCascade's plate can refuse a free constraint curve together with points (BRep_API: command not
-
+        # done); SolidWorks takes both. The curve goes in as points along it, so the patch still passes through
         # the curve and the points
         along = [e.valueAt(e.FirstParameter + (e.LastParameter - e.FirstParameter) * i / 12.0)
                  for e in curves for i in range(13)]
@@ -687,8 +687,8 @@ def plate_face(edges, points=(), owners=None, order="Contact", optimize=False, c
 
 
 def _hole_loops(edges, faces):
-    ""
-
+    """A hole cut by Trim Surface can come out as two or three edges where SolidWorks gives one:
+    a pick on part of a hole loop (and nothing that closes it) takes the whole loop."""
     try:
         if Part.Wire(Part.__sortEdges__(list(edges))).isClosed():
             return edges
@@ -723,7 +723,7 @@ def _filled(obj, base):
         if s.ShapeType == "Vertex":
             points.append(s.Point)
         else:
-
+            # a sketch can hold a spline and points together: SolidWorks takes both. A point is a vertex that
             # is not on any of the sketch's edges
             curves.extend(s.Edges)
             for v in s.Vertexes:
@@ -800,14 +800,14 @@ FILLED = sf.Spec(
      Field("Optimize", "bool", "Optimize surface", True, box="Patch Boundary"),
      Field("ShowPreview", "bool", "Show preview", True, box="Patch Boundary",
            tip="Show the patch while the PropertyManager is open"),
-
-
+     # SolidWorks' boxes: Patch Boundary, Constraint Curves, Options, Resolution Control
+     # look-audit AA4: SolidWorks has one Constraint Curves box, which takes sketched points as well as curves;
      # the separate Constraint Points box shows only for a part saved with points in it
      Field("Curves", "pick", "Constraint Curves", what=("Edge", "Vertex", ""), many=True, optional=True,
            box="Constraint Curves", tip="Curves or points the patch must pass through (sketched points or splines)"),
      Field("Points", "pick", "Constraint Points", what=("Vertex",), many=True, optional=True,
            box="Constraint Curves", shown=lambda o: bool(getattr(o, "Points", None))),
-
+     # SolidWorks 2024 (Surfaces basics video, 16:30 to 19:00): Fix up boundary and Merge result start unticked;
      # each Filled Surface is its own body until Knit (or Merge result) joins it
      Field("FixUp", "bool", "Fix up boundary", False, box="Options"),
      Field("Merge", "bool", "Merge result", False, box="Options"),
@@ -822,15 +822,15 @@ if Gui is not None:
     from PySide import QtWidgets as _Qw
 
     class FilledPanel(sf.Panel):
-        ""
-
-
+        """Filled Surface's PropertyManager: with Apply to all edges off, the edge picked in Patch
+        Boundary takes its own Contact / Tangent / Curvature, and Alternate Face flips which face
+        beside that edge the patch follows (SolidWorks). Each row shows its control."""
 
         def __init__(self, obj):
             self.row = None
             super().__init__(obj)
             form = self.form[0] if isinstance(self.form, list) else self.form
-            form.setProperty("swstyle_pm_title", "Fill Surface")
+            form.setProperty("swstyle_pm_title", "Fill Surface")     # the PropertyManager's title (SW read 11-20)
             box = self.lists.get("Boundary")
             if box is not None:
                 box.currentRowChanged.connect(self._row)
@@ -1106,7 +1106,7 @@ def _flatten(obj, base):
         shape = group[0] if len(group) == 1 else Part.makeCompound(group)
         first, first_place = laid[0][0], laid[0][1]
         if n_face == 0:
-
+            # SolidWorks lays the flat surface tangent to the face at the vertex (or point on an edge)
             # it flattens from, with that point staying where it is
             p3 = here if first.distToShape(Part.Vertex(here))[0] < 1e-4 else first.Vertexes[0].Point
             n3, t3 = _frame(first, p3)

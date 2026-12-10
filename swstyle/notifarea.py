@@ -1,9 +1,9 @@
-""
+"""FreeCAD's notification counter, brought in line with SolidWorks (job 95).
 
-
-
-
-
+SolidWorks' status bar has no notification count button, so FreeCAD's own button (the number at the
+right of the status bar) is kept out of sight by default. Nothing of FreeCAD is lost: View > User
+Interface > Notification Area, or a right click on the status bar, brings it back, and the choice
+is remembered between sessions."""
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets

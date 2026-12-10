@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Insert > Features > Create Assembly.
 
-
-
-
-
-
-
+The solid bodies of a multibody part (the rows of its Solid Bodies folder) are each saved to a
+part file of their own, and an assembly is made with every one of them inserted where it sits in
+the part, the first one fixed. The PropertyManager lists the bodies with a check box and a file
+name each, and the assembly's file, as SolidWorks' Save Bodies PropertyManager does in its
+Create Assembly mode.
+"""
 
 _FW_SEEN = set()
 
@@ -69,8 +69,8 @@ def solid_bodies(doc):
 
 
 def body_sources(doc):
-    ""
-
+    """[(PartDesign Body, solid name, index)] in the order solid_bodies lists them, or [] when it listed other
+    objects: what each saved part follows (SolidWorks' Save Bodies makes derived parts, linked to the original)."""
     out = []
     try:
         from . import multibody
@@ -215,9 +215,9 @@ def linked_stocks():
 
 
 class _SourceWatch:
-    ""
-
-
+    """A rebuild of the source part marks the linked new parts for rebuild (SolidWorks' "needs
+    rebuild" on an out-of-date external reference); a save of the source part makes the link a real
+    external link."""
 
     def slotRecomputedDocument(self, doc):
         for st in linked_stocks():
@@ -344,8 +344,8 @@ def create_assembly(doc, chosen, folder, assembly_path, sources=None):
 if Gui is not None:
     class CreateAssemblyPanel:
         def __init__(self, doc, save_only=False, only=None):
-            ""
-
+            """save_only: SolidWorks' Save Bodies (from the Solid Bodies folder): the assembly is a
+            choice (Create Assembly off at first). only: the body names checked at first."""
             self.doc = doc
             self.save_only = save_only
             self.bodies = solid_bodies(doc)
@@ -422,7 +422,7 @@ if Gui is not None:
             return out
 
         def chosen_sources(self):
-            ""
+            """{index in chosen(): (body, solid name, index)}: each saved part follows its body (SolidWorks)."""
             found = body_sources(self.doc)
             if len(found) != len(self.bodies):
                 return {}

@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Flex, which FreeCAD does not have: bends, twists, tapers or stretches the part
+between two trim planes.
 
+SolidWorks' Flex works in the frame of its triad. The trim planes are square to the triad's Z
+axis and start at the body's two ends. Between them the body is bent (about an axis parallel to
+the triad's X, by an angle or a radius), twisted (about Z), tapered (X and Y scaled towards the
+second plane) or stretched (along Z). Beyond the trim planes the body moves rigidly with the
+deformed region.
 
+Here the triad sits at the part's centre, with its Z along the chosen part axis. "Triad rotation"
+turns it about that axis, which sets the direction of the bend. The trim planes are distances
+along the axis from the part's ends.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+The geometry is reshaped exactly where it can be. Every face is converted to a NURBS surface with
+closely spaced control points, which are moved through the flex. Every edge is converted the same
+way and moved once, so the two faces either side of it share it, and each face is rebuilt on its
+new surface inside its moved edges. The faces are then sewn back into a solid. Round faces (holes,
+shafts) are cut in two first so no face keeps a seam. On the bench a 10 × 10 × 100 bar with a hole,
+bent through 90°, keeps its volume within 0.2 %, and a tube within 0.01 %.
+"""
 from . import editobj
 
 _FW_SEEN = set()
@@ -335,9 +335,9 @@ AXES = {"X": V(1, 0, 0), "Y": V(0, 1, 0), "Z": V(0, 0, 1)}
 
 
 def frame(base, axis, turn, shift=None, tilt=(0.0, 0.0), centre=None):
-    ""
-
-
+    """The triad: origin at the part's centre or at centre (moved by shift, SolidWorks' triad
+    X/Y/Z), Z along axis, turned about Z by turn and then about its own Y and X by tilt (degrees:
+    SolidWorks' Z, Y and X rotation angles)."""
     z = AXES[axis]
     x = {"X": V(0, 1, 0), "Y": V(0, 0, 1), "Z": V(1, 0, 0)}[axis]
     y = z.cross(x)
@@ -415,7 +415,7 @@ def _finish_unedited(doc_name, name):
 
 
 # --------------------------------------------------------------------------- in the view
-
+# SolidWorks draws Trim Plane 1 red and Trim Plane 2 green (see-through, square to the triad's Z),
 # the triad at the part's centre and, for Bending, the bend axis as a blue dash-dot line.
 PLANE_COLOURS = ((0.9, 0.15, 0.15), (0.15, 0.75, 0.2))
 AXIS_COLOURS = ((0.9, 0.1, 0.1), (0.1, 0.7, 0.1), (0.1, 0.2, 0.9))
@@ -578,7 +578,7 @@ class Overlay:
     def _remove(self):
         if self.node is not None:
             try:
-                self.node[0].removeChild(self.node[1])
+                from . import scenedetach; scenedetach.detach_later(self.node[0], self.node[1])   # issue #17: not mid-traversal
             except Exception as _fw_err:
                 _fw_log("flex.py:539", _fw_err)
             self.node = None
@@ -611,9 +611,9 @@ def on_trim_plane(widget, event):
 
 
 class PlaneDrag:
-    ""
-
-
+    """SolidWorks: drag Trim Plane 1 (red) or Trim Plane 2 (green) in the view along the triad's Z
+    to change where the flex starts or stops; the part bends live while dragging (the preview is
+    rebuilt a few times a second) and the Trim plane offset boxes follow."""
 
     def __init__(self, panel):
         self.panel = panel
@@ -893,8 +893,8 @@ class FlexPanel(sf.Panel):
         self.drag = PlaneDrag(self)
 
     def _changed(self, *args):
-        ""
-
+        """Angle or Radius typed: it drives the bend, and the other shows the same bend
+        (radius = flexed length / angle), as SolidWorks keeps both."""
         if self.busy:
             return super()._changed(*args)
         obj = self.obj
@@ -980,8 +980,8 @@ class FlexPanel(sf.Panel):
 
 
 def trim_ref_ok(shape):
-    ""
-
+    """A trim plane goes on a vertex, a face or a plane; a body picked whole (the part picked before
+    Flex, which SolidWorks takes as the body to flex) is not a trim plane."""
     try:
         if shape is None or shape.isNull():
             return False
@@ -993,8 +993,8 @@ def trim_ref_ok(shape):
 
 
 def _drop_whole_bodies(obj):
-    ""
-
+    """Trim plane boxes that took a whole body (picked before the tool) are emptied: the flex works on
+    the part's body, as SolidWorks' Flex Input takes the picked body."""
     changed = False
     for name in ("TrimRef1", "TrimRef2"):
         if name not in obj.PropertiesList:
@@ -1021,7 +1021,7 @@ def _drop_whole_bodies(obj):
 
 
 def triad_shift(obj):
-    ""
+    """SolidWorks' Triad box X, Y, Z: how far the triad sits from the part's centre."""
     try:
         return V(*(float(getattr(obj, n, 0.0)) for n in ("TriadX", "TriadY", "TriadZ")))
     except Exception:
@@ -1029,8 +1029,8 @@ def triad_shift(obj):
 
 
 def triad_centre(obj):
-    ""
-
+    """SolidWorks' Selection for triad: the picked vertex, or the centre of the picked edge or
+    face; None (the part's centre) with nothing picked."""
     if "TriadRef" not in obj.PropertiesList:
         return None
     for _o, shape in sf.elements(obj, "TriadRef"):
@@ -1045,7 +1045,7 @@ def triad_centre(obj):
 
 
 def triad_tilt(obj):
-    ""
+    """SolidWorks' X and Y rotation angles of the triad (degrees)."""
     def deg(name):
         v = getattr(obj, name, 0.0)
         return float(getattr(v, "Value", v))
@@ -1162,7 +1162,7 @@ def _compute(obj, base):
         return to_global.multVec(deform(to_local.multVec(p)))
     solids = base.Solids or [base]
     if getattr(obj, "HardEdges", True):
-
+        # SolidWorks' Hard edges: the faces are split where the trim planes cross them, and keep
         # those edges through the flex (off: smooth faces right across)
         solids = [_split_at(s, triad, (start, end)) for s in solids]
     # Flex accuracy: 1 (coarse, fast) to 10 (fine): the control point spacing
@@ -1195,10 +1195,10 @@ SPEC = sf.Spec(
     "FEATURES_FLEX", "Part_Shapebuilder",
     [Field("FlexType", "radio", "Flex type", "Bending", values=["Bending", "Twisting", "Tapering", "Stretching"],
            box="Flex Input"),
-
+     # SolidWorks shows Angle and Radius together, each following the other: the one typed last
      # drives (BendBy, kept off the page)
      Field("BendBy", "enum", "Bend by", "Angle", values=["Angle", "Radius"], shown=lambda o: False, box="Flex Input"),
-     Field("BendAngle", "angle", "Angle", 0.0,
+     Field("BendAngle", "angle", "Angle", 0.0,      # SolidWorks opens Flex unbent: 0deg, 1000000mm (Loft Features video)
            low=-360.0, high=360.0, shown=_is("Bending"), box="Flex Input"),
      Field("BendRadius", "length", "Radius", 1000000.0, high=1e7, shown=_is("Bending"), box="Flex Input"),
      Field("TwistAngle", "angle", "Angle", 0.0, low=-3600.0, high=3600.0, shown=_is("Twisting"), box="Flex Input"),
@@ -1220,7 +1220,7 @@ SPEC = sf.Spec(
      Field("TriadX", "distance", "X", 0.0, tip="Moves the triad along X from where it sits", box="Triad"),
      Field("TriadY", "distance", "Y", 0.0, tip="Moves the triad along Y from where it sits", box="Triad"),
      Field("TriadZ", "distance", "Z", 0.0, tip="Moves the triad along Z from where it sits", box="Triad"),
-
+     # SolidWorks' triad starts square with the part's axes, its Z along the model Z: the normal of the
      # Front Plane, which is FreeCAD's Y (a loft out from the Front Plane flexes along its length)
      Field("FlexAxis", "enum", "Flex axis", "Y", tip="The triad's Z axis", values=["X", "Y", "Z"], box="Triad"),
      Field("TriadRotX", "angle", "X rotation angle", 0.0, low=-360.0, high=360.0,

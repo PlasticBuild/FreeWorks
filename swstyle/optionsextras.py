@@ -154,8 +154,29 @@ def _focus_changed(_old, now):
     QtCore.QTimer.singleShot(100, lambda: _apply_quietly(box))
 
 
+def _commit_d_profile_on_enter(box):
+    # A typed "25" publishes a transient "2" when native keyboard tracking is
+    # on. Validate the completed number in the two source-bound sketch datums.
+    viewport = box.parentWidget()
+    view = viewport.parentWidget() if viewport is not None else None
+    if not isinstance(view, QtWidgets.QTreeView) or view.objectName() != "propertyEditorData":
+        return
+    selected = Gui.Selection.getSelection()
+    if len(selected) != 1 or not getattr(selected[0], "FreeWorksNativeDProfile", False):
+        return
+    # The delegate receives focus before Qt lays it out in the viewport. The
+    # view's current index already identifies the field being edited.
+    index = view.currentIndex()
+    if not index.isValid():
+        return
+    label = str(index.siblingAtColumn(0).data() or "").replace(" ", "")
+    if any(c.Name and label == c.Name.replace(" ", "") for c in selected[0].Constraints):
+        box.setKeyboardTracking(False)
+
+
 def _apply_quietly(box):
     try:
+        _commit_d_profile_on_enter(box)
         apply_step(box)
     except (RuntimeError, AttributeError, TypeError) as _fw_err:
         _fw_log("optionsextras.py:139", _fw_err)

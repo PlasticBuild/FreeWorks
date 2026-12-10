@@ -1,15 +1,15 @@
-""
+"""The slicers' mouse in the 3D view while the build plate shows, as in Orca Slicer and Bambu Studio:
+the view turns about the plate (a turntable: the bed stays level), not about the model.
 
+  left drag on empty space   turn about the point the view looks at: the plate's middle at first
+  right or middle drag       pan (the turning point moves with the view)
+  wheel                      zoom towards the pointer
+  left click / drag on an object, a handle, a right click without a drag: the plate's and FreeCAD's
 
-
-
-
-
-
-
-
-
-
+The point the view looks at starts at the middle of the plate on show and follows pans; after a
+standard view or Zoom to Fit it is the middle of what shows. The SolidWorks mouse (middle-drag turn,
+gestures, wheel) comes back when the plate closes. The add-on's Slicer parameter Navigation = false
+keeps the SolidWorks mouse in the slicer too."""
 
 _FW_SEEN = set()
 
@@ -153,8 +153,8 @@ class Camera:
 
 
 class SlicerNavigation(QtCore.QObject):
-    ""
-
+    """Application-wide filter while the plate shows: it sees the view's mouse ahead of the
+    SolidWorks mouse filters on the view itself, and takes only what the slicers do differently."""
 
     def __init__(self, plate):
         super().__init__(QtWidgets.QApplication.instance())

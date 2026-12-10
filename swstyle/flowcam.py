@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-""
+"""Flow Simulation and CAM tab commands laid out as SolidWorks 2024 has them (swreads/tabs-1106.md):
 
+Flow Simulation: Wizard / New / Clone Project, General Settings, Computational Domain, Project.
+CAM: Define Machine first, Sort Operations where SolidWorks has it.
 
-
-
-
-
-
+Each one works on FreeCAD's own objects: the Elmer flow project (solver, flow and heat equations, fluid, mesh)
+and the CAM job (post processor, operations).
+"""
 import FreeCAD as App
 
 try:
@@ -171,8 +171,8 @@ META = "FwMachine"
 
 
 def machine(doc):
-    ""
-
+    """The machine the part is set up for (SolidWorks keeps it with the part): post processor, its arguments and the
+    output file. Its first job's (jobs follow Undo), else the part's own, else FreeCAD's CAM defaults."""
     import Path
     jobs = _jobs(doc)
     m = _kept(doc)

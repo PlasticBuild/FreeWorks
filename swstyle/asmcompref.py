@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""asmtop-1127 (Menus): Edit Component References..., on the top assembly row (SolidWorks 2024, read 11-19).
 
-
-
-
-
-
-
+A box lists the files the assembly's components reference: one row per file, with its components, the
+file name and its folder. Pick a row and Browse... to point those components at another file (Enter or
+a double-click on the row does the same). OK replaces them in one undo step, as Replace Components with
+All instances and Re-attach mates does (asmreplacecomp.replace, the Assemblies thread's); Cancel changes
+nothing. A file that cannot be found is listed as such, so it can be pointed somewhere else.
+PROVISIONAL until an SW read of the box itself (columns, buttons): SW-READ-LIST CR1."""
 
 _FW_SEEN = set()
 

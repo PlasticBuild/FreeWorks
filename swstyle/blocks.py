@@ -1,44 +1,44 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' sketch blocks: Tools > Blocks > Make, Edit, Insert, Add/Remove Entities, Rebuild,
+Save and Explode.
 
+A block is a group of sketch entities that keeps its shape and moves as one, by its insertion
+point. FreeCAD's Sketcher has no blocks, so a block here is:
 
+- its entities and an insertion point (a construction point), remembered on the sketch by their
+  stable geometry ids (the sketch's SWBlocks property, so a file keeps its blocks);
+- hidden relations that keep the block rigid about its insertion point: distances from the
+  insertion point and two points of the block (the block's frame) to every point, the radius of a
+  circle. So a block moves and turns as one body, as in SolidWorks: relations to other blocks or to
+  the sketch can slide it and turn it (layout sketches, linkages). They sit in the sketch's hidden
+  constraint space and are named SWBlock:<block>:<n>. Relations the block already has are left
+  as they are; only what still moves is held. The block's own Horizontal and Vertical are in its
+  own frame: they go into its record while it is held and come back for Edit Block and Explode.
+  (A block whose points all lie on one line through its insertion point cannot have a frame: it
+  is held by horizontal and vertical distances and only slides.)
 
+Dragging any entity of a block drags the whole block. Edit Block lets go of the hidden
+relations until its check, and picks add or remove entities there (Add/Remove Entities).
+Explode Block takes the hidden relations and the insertion point away and leaves plain
+entities. Save Block writes a .fwblock file (the entities relative to the insertion point and
+the relations between them); Insert Block places a block of this document or of a file at each
+click, with an angle and a scale; Link to file keeps the block tied to its file, so Rebuild (and
+the Block PropertyManager) brings in the file's changes. Picking a block's entity opens the Block
+PropertyManager: the insertion point, angle and scale of that block, and its link to a file.
+Each command is one Undo step.
 
+Block names follow SolidWorks: the first block made from a definition is Block1-1, the next
+insert of it Block1-2. The instances of a definition share it: Edit Block of one changes them all,
+each at its own insertion point, angle and scale. Dimensions inside a block go with it (Save Block,
+Insert Block, Edit Block).
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+Blocks nest (SolidWorks 2024): Make Block of entities that take in a whole block makes that block
+an instance inside the new one (its record names the outer block as its "parent"). The inner block
+keeps its own hidden relations, so it stays rigid and keeps its own insertion point, name and
+definition; the outer block holds it with the rest. A pick picks the outermost block; Explode
+Block of the outer one leaves the inner blocks as blocks; Save Block and Insert Block carry the
+inner blocks with it; the feature tree shows them under their block.
+"""
 
 _FW_SEEN = set()
 
@@ -229,8 +229,8 @@ def _next_definition(sketch, stem="Block"):
 
 
 def make_belt(sketch, geos, member, transaction=False):
-    ""
-
+    """SolidWorks' Belt/Chain makes a block (Belt1): the belt's entities as one block, its insertion
+    point on the first member's centre. It keeps no hidden relations, so it follows the pulleys."""
     import Sketcher
     geos = sorted(set(geos))
     g = sketch.Geometry[member]
@@ -542,7 +542,7 @@ def explode(sketch, name):
 
     def change():
         release(sketch, rec)
-        _unparent(sketch, name)
+        _unparent(sketch, name)              # SolidWorks: the blocks inside stay blocks
         _geos, base = indices(sketch, rec)
         if base is not None:
             sketch.delGeometries([base])
@@ -998,9 +998,9 @@ def _relations(sketch, data, new, angle=0.0, scale=1.0):
 
 
 def sync_definition(sketch, name):
-    ""
-
-
+    """SolidWorks: a block's instances share one definition, so after Edit Block of one the others
+    take its entities, relations and dimensions, each at its own insertion point, angle and scale.
+    Returns the names of the blocks changed."""
     rec = _find(sketch, name)
     if rec is None or rec.get("kind") == "belt":
         return []
@@ -1140,7 +1140,7 @@ class _EntityList:
         g = self.group(title)
         self.list = QtWidgets.QListWidget(g.body)
         self.list.setObjectName("SWBlockEntities")
-        self.list.setProperty("swpickbox", True)
+        self.list.setProperty("swpickbox", True)     # a selection box: its SolidWorks colour strip (every-PM pass)
         self.list.setFixedHeight(100)
         g.content.addWidget(self.list)
         self.geos = list(dict.fromkeys(geos))
@@ -1208,7 +1208,7 @@ def _make_page_class():
 
         def build(self):
             self.setProperty("swstyle_pm_title", self.TITLE)
-
+            # pkg438: SW 2024 Make Block has no Message group (SOLIDWORKS read: make block message)
             picked = []
             for i in _picked_indices(self.sketch):
                 if self._nestable(i):
@@ -1227,7 +1227,7 @@ def _make_page_class():
                 box.setSuffix(" mm")
                 row.addRow("%s:" % name, box)
             g.content.addLayout(row)
-            g.body.setHidden(True)
+            g.body.setHidden(True)      # pkg438: SW 2024 opens Insertion Point folded, and a pick leaves it folded
             g._update_fold()
             self.moved = False
             self.x.valueChanged.connect(self._typed)
@@ -1346,7 +1346,7 @@ def _edit_page_class():
             Base.accept(self)
 
         def reject(self):
-
+            # SolidWorks' cross keeps the block's entities as they were before Add/Remove
             geos, _base = indices(self.sketch, self.rec)
             self._hold(geos)
             Base.reject(self)
@@ -1372,8 +1372,8 @@ def _insert_page_class():
         def build(self):
             self.setProperty("swstyle_pm_title", self.TITLE)
             self.sources = {}       # list text -> block data
-
-            # (codex-receipts sw-reads/insert-and-edit-block-1.md); the placing hint is in the status bar
+            # pkg438: SW 2024 Insert Block: Blocks to Insert and Parameters only, "Open Blocks" over the list
+            # (SOLIDWORKS read: insert-and-edit block); the placing hint is in the status bar
             g = self.group("Blocks to Insert")
             g.content.addWidget(QtWidgets.QLabel("Open Blocks", g.body))
             self.list = QtWidgets.QListWidget(g.body)
@@ -1407,7 +1407,7 @@ def _insert_page_class():
             self.scale.setRange(0.001, 1000)
             self.scale.setDecimals(3)
             self.scale.setValue(1.0)
-            form.addRow("Block Scale", self.scale)
+            form.addRow("Block Scale", self.scale)          # pkg438: SW order and names, Scale above Rotation
             form.addRow("Block Rotation", self.angle)
             g.content.addLayout(form)
             self.inserted = []
@@ -1492,7 +1492,7 @@ def _insert_page_class():
             self.place(App.Vector(local.x, local.y, 0))
 
         def reject(self):
-
+            # SolidWorks' cross takes back the blocks this page placed
             for name in reversed(self.inserted):
                 try:
                     self.doc.undo()
@@ -1515,8 +1515,8 @@ def _block_page_class():
     Base = _page_base()
 
     class BlockPage(Base):
-        ""
-
+        """SolidWorks' Block PropertyManager, shown when a block is picked: Parameters (the insertion
+        point, Angle, Scale) and Link to file. Changes show as typed; the check keeps them."""
         TITLE = "Block"
         ICON = "BLOCK_EDIT"
         PIXMAP = "Sketcher_Clone"
@@ -1545,6 +1545,29 @@ def _block_page_class():
             self.path.setWordWrap(True)
             g.content.addWidget(self.path)
             self.link.toggled.connect(self._link)
+            extras = App.ParamGet(PARAMS).GetBool("BlockPMExtras", False)     # SolidWorks' Definition rows (off by default)
+            if extras:
+                row = QtWidgets.QHBoxLayout()
+                self.edit_btn = QtWidgets.QPushButton("Edit", g.body)
+                self.edit_btn.setObjectName("SWBlockEdit")
+                self.edit_btn.setToolTip("Edit the block (Edit Block)")
+                self.edit_btn.clicked.connect(self._edit)
+                self.browse_btn = QtWidgets.QPushButton("Browse", g.body)
+                self.browse_btn.setObjectName("SWBlockBrowse")
+                self.browse_btn.setToolTip("Insert another instance of this block or a different block linked to a file (Link to file)")
+                self.browse_btn.setEnabled(bool(rec.get("file")))
+                self.browse_btn.clicked.connect(self._browse)
+                self.link.toggled.connect(lambda on: self.browse_btn.setEnabled(bool(on)))
+                row.addWidget(self.edit_btn)
+                row.addWidget(self.browse_btn)
+                g.content.addLayout(row)
+                self.construction = QtWidgets.QCheckBox("For construction", g.body)
+                self.construction.setObjectName("SWBlockForConstruction")
+                _g, _b = indices(self.sketch, rec)
+                self.construction.setChecked(bool(_g) and all(bool(self.sketch.getConstruction(i)) for i in _g))
+                self.construction.toggled.connect(self._construction)
+                g.content.addWidget(self.construction)
+                self._relation_rows()
             g = self.group("Parameters")
             form = QtWidgets.QFormLayout()
             _geos, base = indices(self.sketch, rec)
@@ -1566,8 +1589,104 @@ def _block_page_class():
                 form.addRow(label, box)
                 self.fields[key] = box
             g.content.addLayout(form)
+            if extras:
+                # SolidWorks: Lock angle fixes the block's orientation, so the Angle field cannot turn it
+                self.lock = QtWidgets.QCheckBox("Lock angle", g.body)
+                self.lock.setObjectName("SWBlockLockAngle")
+                self.lock.setChecked(bool(rec.get("lock_angle")))
+                self.fields["Angle"].setEnabled(not self.lock.isChecked())
+                self.lock.toggled.connect(self._lock_angle)
+                g.content.addWidget(self.lock)
             self.observer = sketchtoolpm.PickObserver(self)
             Gui.Selection.addObserver(self.observer)
+
+        def _anchor(self):
+            """The block's insertion point as a relations item: the block's relations live on it."""
+            from . import relationspm
+            _geos, base = indices(self.sketch, self.rec)
+            if base is None:
+                return None
+            return relationspm.Item("", "point", base, 1, "Insertion point", cls="Point")
+
+        def _relation_rows(self):
+            """Existing Relations and Add Relations (SolidWorks' Block PM): the relations on the block's
+            insertion point, and the ones that can be added to it (a click adds one)."""
+            self.rel_existing = None
+            self.rel_add = None
+            try:
+                if self._anchor() is None:
+                    return
+                box = self.group("Existing Relations")
+                self.rel_existing = QtWidgets.QListWidget(box.body)
+                self.rel_existing.setObjectName("SWBlockExistingRelations")
+                self.rel_existing.setFixedHeight(70)
+                box.content.addWidget(self.rel_existing)
+                box = self.group("Add Relations")
+                self.rel_add = QtWidgets.QListWidget(box.body)
+                self.rel_add.setObjectName("SWBlockAddRelations")
+                self.rel_add.setFixedHeight(70)
+                self.rel_add.itemClicked.connect(self._add_relation)
+                box.content.addWidget(self.rel_add)
+                self._fill_relations()
+            except Exception as _fw_err:
+                _fw_log("blocks.py:block pm relations", _fw_err)
+
+        def _fill_relations(self):
+            from . import relationspm
+            item = self._anchor()
+            if item is None or self.rel_existing is None:
+                return
+            self.rel_existing.clear()
+            for _idx, name in relationspm.existing_relations(self.sketch, [item], any_of=True):
+                self.rel_existing.addItem(name)
+            self.rel_add.clear()
+            for key in relationspm.relations_for([item]):
+                self.rel_add.addItem(key)
+
+        def _add_relation(self, row):
+            from . import relationspm
+            item = self._anchor()
+            if item is None:
+                return
+            self.begin()
+            added, message = relationspm.add_relation(self.sketch, row.text(), [item])
+            self.show_note("" if added else message, not added)
+            self._refresh()
+            self._fill_relations()
+
+        def _edit(self):
+            """Edit: the block's own Edit Block page (SolidWorks' Edit button)."""
+            sketch, rec = self.sketch, self.rec
+            self.accept()
+            _open(page_class("edit")(sketch, rec, "Edit Block"))
+
+        def _browse(self):
+            """Browse (Link to file): the Insert Block page, which has the file Browse."""
+            self.accept()
+            insert_block()
+
+        def _construction(self, on):
+            """For construction: every entity of the block turns construction geometry, or back."""
+            if self._filling:
+                return
+            self.begin()
+            geos, _base = indices(self.sketch, self.rec)
+            for i in geos:
+                if bool(self.sketch.getConstruction(i)) != bool(on):
+                    self.sketch.setConstruction(i, bool(on))
+            self.sketch.solve()
+            self._refresh()
+
+        def _lock_angle(self, on):
+            """Lock angle: kept on the block's record; the Angle field is greyed while it is on."""
+            if self._filling:
+                return
+            self.begin()
+            rec = dict(_find(self.sketch, self.rec["name"]) or self.rec)
+            rec["lock_angle"] = bool(on)
+            _replace(self.sketch, rec)
+            self.rec = rec
+            self.fields["Angle"].setEnabled(not on)
 
         def _link(self, on):
             if self._filling:
@@ -1613,7 +1732,7 @@ def _block_page_class():
             sketchtoolpm._refresh(self.sketch)
 
         def picked(self, sub):
-            ""
+            """A pick outside the block hands the pane back (SolidWorks: the Block PM goes)."""
             from . import sketchtoolpm
             item = sketchtoolpm.item_of(self.sketch, sub)
             rec = block_of(self.sketch, item.geo) if item is not None and item.geo >= 0 else None
@@ -1652,8 +1771,8 @@ def picked_only_block(sketch, items):
 
 
 def show_block_pm(sketch, items):
-    ""
-
+    """The relations pane's hook: a pick of a block's entities opens the Block PropertyManager
+    instead (SolidWorks). True when it does."""
     if not items or not records(sketch):
         return False
     rec = picked_only_block(sketch, items)
@@ -1693,8 +1812,8 @@ def _vertex_of(sketch, geo, pos):
 
 
 def _select_whole(sketch, rec):
-    ""
-
+    """SolidWorks: a click on one entity of a block picks the block: all its entities light up
+    (fix67)."""
     try:
         geos, _base = indices(sketch, rec)
         have = set()
@@ -1796,7 +1915,7 @@ def _has_blocks():
     return sketch is not None and bool(records(sketch))
 
 
-
+# ---------------------------------------------------------------- SolidWorks 2024: hide a block, its status
 HIDDEN_LAYER = 2     # ViewProviderSketch's hidden visual layer (the Elements list's eye)
 
 
@@ -1816,8 +1935,8 @@ def _block_geos(sketch, rec, recs):
 
 
 def set_hidden(sketch, name, hidden=True, transaction=True):
-    ""
-
+    """SolidWorks 2024 Hide / Show a sketch block: its entities (and the blocks inside it) go on the
+    sketch's hidden layer, or come back. True when done."""
     try:
         import SketcherGui
     except ImportError:
@@ -1850,8 +1969,8 @@ def set_hidden(sketch, name, hidden=True, transaction=True):
 
 
 def under_defined(sketch, rec):
-    ""
-
+    """SolidWorks 2024's block status: True when an entity of the block can still move (under
+    defined), False when the block is fully defined, None when the solver cannot tell."""
     try:
         dep = sketch.getGeometryWithDependentParameters()
     except Exception:

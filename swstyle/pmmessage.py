@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' PropertyManager messages, in our own words.
 
+- Message box: a group titled "Message" (or a page's own *Message label) is the pale yellow box
+  SolidWorks puts at the top of a page to say what to pick; it folds with the group's chevron like
+  any other group. A message that says why the feature cannot be made is the pink warning box.
+- Invalid input: a field whose text cannot be read (pmvalues) turns pink, a pink banner at the top
+  of the page says what is wrong, and OK stays grey until the field reads again.
+- Tooltips: every control of the feature pages has a short tip of its own (TIPS, by object name;
+  TEXT_TIPS for the unnamed radio buttons), set where the page gave none.
 
-
-
-
-
-
-
-
-
-
+install(view) is idempotent; propertymanager runs it on every refresh of the panel.
+"""
 
 _FW_SEEN = set()
 
@@ -169,7 +169,7 @@ def tips(view):
             continue
         try:
             if isinstance(w, QtWidgets.QToolButton) and w.property("class") == "header":
-
+                # pkg452 (Menus 11-27): a group's title bar has no tooltip in SolidWorks; one renamed by the
                 # page kept FreeCAD's old title as its tip (Extrude's From bar said "Direction 1")
                 if w.toolTip() and w.toolTip().replace("&", "") != w.text().replace("&", ""):
                     w.setToolTip("")
@@ -221,8 +221,8 @@ def _mark(w, kind):
 
 
 def _flush_left(frame):
-    ""
-
+    """SolidWorks' message text starts under the group title (Plane, 2024 capture), not one icon
+    column in: the box's own padding is the only indent."""
     lays = [frame.layout()] + [c.layout() for c in frame.children() if isinstance(c, QtWidgets.QWidget)]
     for lay in lays:
         if lay is None or lay.property("swFlush"):
@@ -236,9 +236,9 @@ _RED = ("c00000", "a00000", "#ff0000", "color: red")
 
 
 def _state(box):
-    ""
-
-
+    """pkg452: SolidWorks' Message box is yellow while it tells what to do and turns red with an error.
+    A page shows its error as red text (its own label colour), so a box holding red text is an error box;
+    the colour we gave a label ourselves (swMessageText) is not the page's."""
     for label in box.findChildren(QtWidgets.QLabel):
         try:
             if label.property("swMessageText") or not label.isVisibleTo(box) or not label.text().strip():
@@ -252,7 +252,7 @@ def _state(box):
 
 
 def messages(view):
-    ""
+    """The Message groups and the pages' own message labels get SolidWorks' boxes."""
     for group in view.findChildren(QtWidgets.QWidget):
         try:
             if group.inherits("QSint::ActionGroup") and _group_title(group) == "Message":
@@ -363,8 +363,8 @@ def valid(box):
 
 
 def notice(window, text, msecs=4000):
-    ""
-
+    """SolidWorks' way with an OK the page cannot take yet: the reason in the page's warning box
+    for a moment (pkg99); the invalid-input banner, when one is up, keeps its own text."""
     view = None
     try:
         for v in window.findChildren(QtWidgets.QWidget):

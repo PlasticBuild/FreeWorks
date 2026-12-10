@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""FreeWorks drawings: Flag Notes, as in SolidWorks' drawings.
 
-
-
-
-
-
+A flag note bank is one note on the sheet that lists the drawing's flag notes, each numbered beside its flag
+(a triangle by default). Flags placed on the sheet (with or without a leader) carry the number of the bank entry
+they point to. The numbers follow the bank: adding, deleting or moving an entry renumbers the flags; a flag whose
+entry was deleted is drawn in the dangling colour. The bank keeps its entries by id (SWFlagNotes, JSON), a flag
+keeps the id of its entry (SWFlagId) and its bank (SWFlagBank)."""
 
 _FW_SEEN = set()
 
@@ -65,7 +65,7 @@ def flag_shape(shape, cx, cy, r, colour="#000"):
     if shape == "Hexagon":
         pts = " ".join("%g,%g" % (cx + r * math.cos(math.radians(a)), cy + r * math.sin(math.radians(a)))
                        for a in range(0, 360, 60))
-    else:
+    else:                                       # Triangle, point up (SolidWorks' default flag)
         pts = "%g,%g %g,%g %g,%g" % (cx, cy - r * 1.15, cx + r, cy + r * 0.6, cx - r, cy + r * 0.6)
     return '<polygon points="%s" fill="none" stroke="%s" stroke-width="%g"/>' % (pts, colour, STROKE)
 

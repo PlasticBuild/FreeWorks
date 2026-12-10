@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
+"""SolidWorks' Design Study (Evaluation mode): try the part over a set of values for some of its
+sizes and compare the results.
 
+Add Variable picks one of the part's sizes (a feature's size or angle, or a sketch dimension, as
+Find/Modify lists them) and gives it values: a list ("10, 20, 30") or a range (from, to, step).
+Run builds every combination of the values (up to 200 scenarios), rebuilds the part for each and
+records its volume, surface area and whether it rebuilt; the part is then put back exactly as it
+was. Each scenario is a row of the results; Apply Scenario keeps the picked row's values, one
+"Design Study" Undo step.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
+Constraints and Goals (SolidWorks' sensors): Mass, Volume, and each simulation study's result (max von
+Mises stress, max displacement, first frequency, first buckling factor, max temperature). A constraint
+keeps a sensor below, above or between values; a goal minimizes or maximizes one. Each scenario runs the
+studies the sensors need; the scenario that meets every constraint and is best on the goals is marked
+Optimal. The studies are run again on the part as it was afterwards.
+"""
 import itertools
 
 import FreeCAD as App

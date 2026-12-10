@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-""
-
-
+"""The tool pointer: FreeCAD's crosshair for the tool, with SolidWorks-style relation glyphs in a
+tail behind it: a yellow tile per relation about to be added, a white one for an alignment that
+only places the point (RelationGlyphs.h, ToolHandler::addCursorTail)."""
 
 _FW_SEEN = set()
 
@@ -42,12 +42,12 @@ SYMBOLS = {
     PARALLEL: '<path d="M4 12.5L8.5 3.5M7.5 12.5L12 3.5"/>',
     PERPENDICULAR: '<path d="M8 3.5V12M3.5 12H12.5"/>',
 }
-
+# 3D sketch: SolidWorks' Along X / Y / Z and On Plane glyphs (the axis letter on the tile)
 for _axis in "XYZ":
     SYMBOLS["Along" + _axis] = ('<text x="8" y="12.3" font-family="Arial" font-size="10.5" font-weight="bold" '
                                 'text-anchor="middle" fill="#141414" stroke="none">%s</text>' % _axis)
 SYMBOLS["OnPlane"] = '<path d="M2.5 11.5L6 5H13.5L10 11.5Z" stroke-width="1.2"/>'
-
+# SolidWorks' other pointer glyphs: Merge (a point dropped on a point), Concentric, Equal, Collinear,
 # Symmetric and Fix
 MERGE, CONCENTRIC, EQUAL, COLLINEAR, SYMMETRIC, FIX = "Merge", "Concentric", "Equal", "Collinear", "Symmetric", "Fix"
 SYMBOLS.update({
@@ -84,7 +84,7 @@ def glyphs_for(suggestions):
     for s in suggestions:
         g = table.get(s.type)
         if s.type == "PointOnObject" and getattr(s, "pos", 0) not in (0, None) and not intersection:
-            g = COINCIDENT
+            g = COINCIDENT      # an existing point onto the new curve (Perimeter Circle on an end): Coincident in SW
         if g is not None and g not in out:
             out.append(g)
     return out
@@ -108,8 +108,8 @@ def crosshair_color():
 
 
 def pencil_tool(icon_name):
-    ""
-
+    """The tools that draw sketch entities: SolidWorks shows the pencil for them (16-min 2025 video
+    3:50-4:40, Beginners-1); trim, extend, split and dimensions keep their own pointers."""
     name = icon_name or ""
     return "_Create_" in name or name in ("Sketcher_Pointer_Regular_Polygon", "Sketcher_Pointer_Slot")
 
@@ -120,7 +120,7 @@ BADGE_BLUE = (20, 90, 220)
 
 
 def _line_badge(w, h):
-    ""
+    """SolidWorks' Line badge: one blue line with its two end points, in the icon's 32 x 32 frame."""
     img = QtGui.QImage(w, h, QtGui.QImage.Format_ARGB32_Premultiplied)
     img.fill(0)
     p = QtGui.QPainter(img)
@@ -178,8 +178,8 @@ def arrow_with_badge(ratio, draw_badge):
 
 
 def drag_cursor(ratio):
-    ""
-
+    """The arrow with SolidWorks' small grey round drag badge at its lower right, shown while a
+    drag runs (package 35, ViewProviderSketch::showDragLook)."""
     key = round(ratio, 3)
     if key in _drag_cursors:
         return _drag_cursors[key]
@@ -217,7 +217,7 @@ class ToolCursor:
         self.icon_name = icon_name
         self.ratio = ratio
         if badge in ARROW_BADGES:
-
+            # SolidWorks' Smart Dimension pointer: the normal arrow with a small blue dimension
             # badge, not a crosshair (fix233, look audit U1)
             self.base = arrow_with_badge(ratio, ARROW_BADGES[badge])
             self.hot = QtCore.QPoint(1, 1)
@@ -256,8 +256,8 @@ class ToolCursor:
         return pm
 
     def _pencil(self, pm):
-        ""
-
+        """SolidWorks' sketch pointer: a pencil whose tip is the hot spot, the tool's picture small
+        at its lower right (FreeCAD's red picture without its crosshair)."""
         ratio = self.ratio
         src = pm.toImage().convertToFormat(QtGui.QImage.Format_ARGB32)
         w, h = src.width(), src.height()
@@ -267,14 +267,14 @@ class ToolCursor:
                 c = src.pixelColor(x, y)
                 if c.alpha() and not (c.red() > 120 and c.red() > c.green() + 50 and c.red() > c.blue() + 50):
                     src.setPixelColor(x, y, QtGui.QColor(0, 0, 0, 0))
-
+        # fix233 (look audit U1): SolidWorks' tool badge beside the pencil is blue, not FreeCAD's red
         for y in range(h):
             for x in range(w):
                 c = src.pixelColor(x, y)
                 if c.alpha() and c.red() > 120 and c.red() > c.green() + 50 and c.red() > c.blue() + 50:
                     src.setPixelColor(x, y, QtGui.QColor(BADGE_BLUE[0], BADGE_BLUE[1], BADGE_BLUE[2], c.alpha()))
         if self.icon_name == "Sketcher_Pointer_Create_Line":
-            src = _line_badge(w, h)
+            src = _line_badge(w, h)     # FreeCAD's line picture reads as a polyline: SolidWorks' one line
         size = int(round(32 * ratio))
         out = QtGui.QImage(size, size, QtGui.QImage.Format_ARGB32_Premultiplied)
         out.fill(0)
@@ -407,11 +407,24 @@ def drag_tool_cursor(ratio):
     return tc
 
 
+TAIL_WINDOW = "FwGlyphTailWindow"
+
+
+def tail_window_on():
+    """On (default; User parameter:BaseApp/Preferences/Mod/Sketcher/Snap FwGlyphTailWindow): the relation
+    glyphs beside the pointer go in a small window of their own, not in a child widget of the 3D view
+    (PC 12-05: 0 view repaints for 10 moves on 1.1.4 and 26.3, against 10). False = the old child widget."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(TAIL_WINDOW, True)
+    except Exception:
+        return False
+
+
 class Tail:
-    ""
-
-
-
+    """The relation glyphs beside the pointer, as a small see-through label over the view that
+    follows the pointer (SolidWorks' yellow H, V, Coincident... by the cursor). Windows shows a
+    cursor only at its own cursor size, so a pointer pixmap wider than that lost its glyphs on the
+    PC (11-08 sketch verify, steps 1-2); a label shows them the same everywhere."""
 
     GAP = 4     # logical pixels between the crosshair's hot spot area and the first tile
 
@@ -419,11 +432,23 @@ class Tail:
         self.viewport = viewport
         self.tc = tool_cursor
         self.label = None
+        self.glow = None
         self.key = None
+        self.floating = False
 
     def _make(self):
         from PySide import QtWidgets
-        lab = QtWidgets.QLabel(self.viewport)
+        self.floating = tail_window_on()
+        if self.floating:
+            # its own small window over the view: moving it does not make the 3D view repaint (a child
+            # widget of the GL view did, a full scene redraw per pointer move: ~26 ms at 1500 lines)
+            lab = QtWidgets.QLabel(self.viewport.window())
+            lab.setWindowFlags(QtCore.Qt.ToolTip | QtCore.Qt.FramelessWindowHint
+                               | QtCore.Qt.WindowTransparentForInput | QtCore.Qt.WindowDoesNotAcceptFocus
+                               | QtCore.Qt.NoDropShadowWindowHint)
+            lab.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
+        else:
+            lab = QtWidgets.QLabel(self.viewport)
         lab.setObjectName("FwRelationGlyphTail")
         lab.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
         lab.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
@@ -431,6 +456,64 @@ class Tail:
         lab.setStyleSheet("background: transparent; border: none;")
         lab.setFocusPolicy(QtCore.Qt.NoFocus)
         self.label = lab
+        try:
+            self._make_glow()
+        except Exception as _fw_err:
+            _fw_log("fwsketch/cursor.py:glow make", _fw_err)
+            self.glow = None
+
+    # --- SolidWorks' blue glow round the pointer while a relation is inferred (option SnapCursorGlow, off by default) ---
+    GLOW = 44       # logical pixels across
+
+    def _glow_on(self):
+        try:
+            import FreeCAD as App
+            return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchTools").GetBool("SnapCursorGlow", False)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/cursor.py:glow param", _fw_err)
+            return False
+
+    def _make_glow(self):
+        from PySide import QtWidgets
+        g = QtWidgets.QLabel(self.viewport)
+        g.setObjectName("FwSnapGlow")
+        g.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        g.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+        g.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
+        g.setStyleSheet("background: transparent; border: none;")
+        g.setFocusPolicy(QtCore.Qt.NoFocus)
+        ratio = self.tc.ratio
+        n = int(round(self.GLOW * ratio))
+        pm = QtGui.QPixmap(n, n)
+        pm.setDevicePixelRatio(ratio)
+        pm.fill(QtCore.Qt.transparent)
+        p = QtGui.QPainter(pm)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        grad = QtGui.QRadialGradient(self.GLOW / 2.0, self.GLOW / 2.0, self.GLOW / 2.0)
+        grad.setColorAt(0.0, QtGui.QColor(70, 140, 255, 150))      # SolidWorks 2024: a soft blue halo, brightest at the pointer
+        grad.setColorAt(0.45, QtGui.QColor(70, 140, 255, 80))
+        grad.setColorAt(1.0, QtGui.QColor(70, 140, 255, 0))
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QBrush(grad))
+        p.drawEllipse(QtCore.QRectF(0, 0, self.GLOW, self.GLOW))
+        p.end()
+        g.setPixmap(pm)
+        g.resize(self.GLOW, self.GLOW)
+        self.glow = g
+
+    def _glow_at(self, at):
+        try:
+            if self.glow is None:
+                return
+            if not self._glow_on():
+                self.glow.hide()
+                return
+            self.glow.move(int(round(at.x() - self.GLOW / 2.0)), int(round(at.y() - self.GLOW / 2.0)))
+            self.glow.show()
+            if not self.floating:       # the floating tail is its own window, above the view anyway
+                self.glow.stackUnder(self.label)
+        except RuntimeError:
+            self.glow = None
 
     def show(self, glyphs=(), white=()):
         key = (tuple(glyphs), tuple(white))
@@ -456,14 +539,24 @@ class Tail:
                 p.end()
                 self.label.setPixmap(pm)
                 self.label.resize(int(round(w)), int(round(h)))
+                if self.floating:
+                    # a window without a compositor (X11) shows no transparency: cut it to the tiles
+                    small = pm.toImage().scaled(int(round(w)), int(round(h)))
+                    self.label.setMask(QtGui.QBitmap.fromImage(small.createAlphaMask()))
                 self.key = key
             at = self.viewport.mapFromGlobal(QtGui.QCursor.pos())
             bw = self.tc.base.width() / self.tc.base.devicePixelRatio()
             bh = self.tc.base.height() / self.tc.base.devicePixelRatio()
             # the tiles sit where the old pointer tail had them: right of the crosshair, along its bottom
-            self.label.move(int(round(at.x() - 8 + bw)), int(round(at.y() - 8 + bh - self.label.height())))
-            self.label.show()
-            self.label.raise_()
+            where = self.viewport.mapToGlobal(at) if self.floating else at
+            to = QtCore.QPoint(int(round(where.x() - 8 + bw)), int(round(where.y() - 8 + bh - self.label.height())))
+            if to != self.label.pos():
+                self.label.move(to)
+            if not self.label.isVisible():
+                self.label.show()
+                if not self.floating:
+                    self.label.raise_()
+            self._glow_at(at)
         except RuntimeError:
             self.label = None
 
@@ -471,15 +564,22 @@ class Tail:
         try:
             if self.label is not None:
                 self.label.hide()
+            if self.glow is not None:
+                self.glow.hide()
         except RuntimeError:
             self.label = None
+            self.glow = None
 
     def close(self):
         try:
             if self.label is not None:
                 self.label.hide()
                 self.label.deleteLater()
+            if self.glow is not None:
+                self.glow.hide()
+                self.glow.deleteLater()
         except RuntimeError as _fw_err:
             _fw_log("fwsketch/cursor.py:381", _fw_err)
         self.label = None
+        self.glow = None
         self.key = None
