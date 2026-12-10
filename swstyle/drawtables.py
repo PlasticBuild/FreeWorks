@@ -5401,3 +5401,9 @@ try:    # SolidWorks: table templates keep the table's look; every table PM offe
     _fw_tabletmpl.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawtables.py:tabletmpl install", _fw_err)
+
+_FW_TABLES_LOADED = True    # keep last: add-ons drawannot queued while this file was half loaded install now
+try:
+    DA._fw_run_after_tables()
+except Exception as _fw_err:
+    _fw_log("drawtables.py:after-tables installs", _fw_err)

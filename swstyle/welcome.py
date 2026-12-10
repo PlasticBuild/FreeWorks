@@ -964,9 +964,10 @@ class WelcomeDialog(QtWidgets.QDialog):
     def _grow_to_home(self):
         """welcomefit-1121: SolidWorks' Welcome opens with all of Home in view (tips at the bottom, no scroll bar)."""
         height = self._home_height()
-        try:    # welcomecap-1121: at most 85 % of the screen (the first-start settings then scroll a little)
+        try:    # welcomecap-1121: at most 85 % of the screen (the first-start settings then scroll a little),
+            # and never taller than MAX_HEIGHT on a tall screen: the Home page scrolls inside the dialog
             room = (self.screen() or QtGui.QGuiApplication.primaryScreen()).availableGeometry().height()
-            height = min(height, int(room * 0.85))
+            height = min(height, int(room * 0.85), MAX_HEIGHT)
         except Exception as _fw_err:
             _fw_log("welcome.py:welcomecap-1121", _fw_err)
         if height > self.height():
@@ -1420,6 +1421,7 @@ def show_at_startup():
 
 
 START_CLOSE_DELAY = 3000
+MAX_HEIGHT = 860           # the Welcome's tallest opening height (the first-start box made it 1030 px)
 
 
 def _close_start_if_welcome():

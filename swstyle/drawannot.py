@@ -24,6 +24,41 @@ def _fw_log(site, err):
     except Exception:
         return
 
+
+# Add-ons below that patch drawtables must wait for it to finish loading. drawtables imports this module at its
+# top, so when drawtables is imported first, this file runs while drawtables is only half built (a circular
+# import): those add-ons are queued here and drawtables runs them on its last line (_fw_run_after_tables).
+_FW_AFTER_TABLES = []
+
+
+def _fw_tables_ready():
+    import sys
+    mod = sys.modules.get(__name__.rsplit(".", 1)[0] + ".drawtables")
+    return mod is None or getattr(mod, "_FW_TABLES_LOADED", False)
+
+
+def _fw_install_after_tables(site, modname):
+    """Install add-on `modname` now, or once drawtables has finished loading."""
+    if _fw_tables_ready():
+        _fw_install_addon(site, modname)
+    else:
+        _FW_AFTER_TABLES.append((site, modname))
+
+
+def _fw_install_addon(site, modname):
+    import importlib
+    import sys
+    try:
+        mod = importlib.import_module("." + modname, __name__.rsplit(".", 1)[0])
+        mod.install(sys.modules[__name__])
+    except Exception as err:
+        _fw_log(site, err)
+
+
+def _fw_run_after_tables():
+    while _FW_AFTER_TABLES:
+        _fw_install_addon(*_FW_AFTER_TABLES.pop(0))
+
 import math
 import re
 
@@ -10209,12 +10244,8 @@ try:    # SolidWorks: the feature control frame's full composite / stacked secon
     _fw_gtoledit.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:gtoledit install", _fw_err)
-try:    # SolidWorks: a picked revision symbol or stacked balloon opens its PM; one weld edit path (drawsymedit, off)
-    from . import drawsymedit as _fw_symedit
-    import sys as _fw_sys
-    _fw_symedit.install(_fw_sys.modules[__name__])
-except Exception as _fw_err:
-    _fw_log("drawannot.py:symedit install", _fw_err)
+# SolidWorks: a picked revision symbol or stacked balloon opens its PM; one weld edit path (drawsymedit, off)
+_fw_install_after_tables("drawannot.py:symedit install", "drawsymedit")
 try:    # SolidWorks: a picked caterpillar or end treatment opens its PM to edit it (drawbeadedit, off by default)
     from . import drawbeadedit as _fw_beadedit
     import sys as _fw_sys
@@ -10371,12 +10402,8 @@ try:    # SolidWorks: Model Items brings in the sketches' angles (drawmiangle, o
     _fw_miangle.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:miangle install", _fw_err)
-try:    # SolidWorks: Hole Tables list holes and slots, not fillets (drawholeslots, off by default)
-    from . import drawholeslots as _fw_holeslots
-    import sys as _fw_sys
-    _fw_holeslots.install(_fw_sys.modules[__name__])
-except Exception as _fw_err:
-    _fw_log("drawannot.py:holeslots install", _fw_err)
+# SolidWorks: Hole Tables list holes and slots, not fillets (drawholeslots, off by default)
+_fw_install_after_tables("drawannot.py:holeslots install", "drawholeslots")
 try:    # SolidWorks: the revision table's ZONE follows the revision symbols (drawrevzone, off by default)
     from . import drawrevzone as _fw_revzone
     import sys as _fw_sys
@@ -10395,12 +10422,8 @@ try:    # SolidWorks: table cells linked to properties (drawtablelink, off by de
     _fw_tablelink.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:tablelink install", _fw_err)
-try:    # SolidWorks: Child component display when used as subassembly (drawbomchild, off by default)
-    from . import drawbomchild as _fw_bomchild
-    import sys as _fw_sys
-    _fw_bomchild.install(_fw_sys.modules[__name__])
-except Exception as _fw_err:
-    _fw_log("drawannot.py:bomchild install", _fw_err)
+# SolidWorks: Child component display when used as subassembly (drawbomchild, off by default)
+_fw_install_after_tables("drawannot.py:bomchild install", "drawbomchild")
 try:    # SolidWorks: table equations and links follow Insert / Delete / Move / Sort (drawtableshift, off by default)
     from . import drawtableshift as _fw_tableshift
     import sys as _fw_sys
@@ -10413,9 +10436,5 @@ try:    # SolidWorks: a hole callout on a slot (drawslotcallout, off by default)
     _fw_slotcallout.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:slotcallout install", _fw_err)
-try:    # SolidWorks: an Equation column in a Bill of Materials (drawbomeqcol, off by default)
-    from . import drawbomeqcol as _fw_bomeqcol
-    import sys as _fw_sys
-    _fw_bomeqcol.install(_fw_sys.modules[__name__])
-except Exception as _fw_err:
-    _fw_log("drawannot.py:bomeqcol install", _fw_err)
+# SolidWorks: an Equation column in a Bill of Materials (drawbomeqcol, off by default)
+_fw_install_after_tables("drawannot.py:bomeqcol install", "drawbomeqcol")
