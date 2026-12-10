@@ -2,13 +2,17 @@
 
 [![Donate on Ko-fi](https://img.shields.io/badge/Donate-Ko--fi-FF5E5B?style=for-the-badge)](https://ko-fi.com/plasticbuild)
 
-## FreeWorks 0.5.0 Release Candidate 1
+## FreeWorks 0.5.1
+
+0.5.1 is 0.5.0 RC1 plus a Windows install script (`install-freeworks.ps1`) that finds your FreeCAD `Mod` folder by itself and does not need any particular drive letter. See the [installation guide](docs/INSTALL.md#install-script-windows).
+
+### 0.5.0 Release Candidate 1
 
 FreeWorks 0.5.0 RC1 is out, made for [FreeCAD 26.3](https://www.freecad.org/downloads.php). **Please update to FreeCAD 26.3 first.** The main news is opening and saving SOLIDWORKS parts, assemblies and drawings without SOLIDWORKS installed. This is a test release: read the [release notes](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.5.0-rc1) and the [known limitations](KNOWN-LIMITATIONS-0.5.0-RC1.md) before you use it, and keep your original files. Release Candidate 2 aims at full SOLIDWORKS file compatibility.
 
 If you need to stay on FreeCAD 1.1.4, keep using [FreeWorks 0.4.1-alpha](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.4.1-alpha).
 
-**0.5.0 RC1 · FreeCAD 26.3 · Windows**
+**0.5.1 · FreeCAD 26.3 · Windows**
 
 **Like the SOLIDWORKS interface and want to work in FreeCAD?** FreeWorks brings a familiar commercial-CAD workflow to stock FreeCAD 26.3, from the first sketch through parts, assemblies, and drawings.
 
