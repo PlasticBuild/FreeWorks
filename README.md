@@ -1,5 +1,8 @@
 # FreeWorks — FreeCAD add-on
 
+> [!IMPORTANT]
+> **Development update:** Due to life changes and personal issues, FreeWorks updates will slow down. The remaining 0.5.x releases will focus on stability and bug fixes. New feature development will resume with version 0.6 and later. Thank you for your patience and support.
+
 [![Donate on Ko-fi](https://img.shields.io/badge/Donate-Ko--fi-FF5E5B?style=for-the-badge)](https://ko-fi.com/plasticbuild)
 
 ## FreeWorks 0.5.1
