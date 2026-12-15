@@ -352,6 +352,11 @@ def edit_symbol(obj, page=None):
             QtCore.QTimer.singleShot(0, changed)
 
     for _k, w in controls:
+        if kind == "RevisionSymbol" and w is pn.rev:
+            # Apply the letter inside the current edit transaction. A queued
+            # editingFinished could run after OK or Cancel had closed it.
+            w.textChanged.connect(lambda _text: changed())
+            continue
         for sig in _changed_signals(w):
             sig.connect(later)
     pn.say(message)

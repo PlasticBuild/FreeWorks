@@ -15,7 +15,7 @@ the document or the settings. Mod/<look> SketchKeepColoursOnConflict false turns
 
 Cost (Reviewer 11-27, vdp195): FreeCAD writes the colour lists many times per solve, so a sensor call must be
 cheap. The colour and point lists are found once when the sensors are attached, each sensor looks only at
-its own list and stops at once when nothing in it is yellow (no clash: one short scan), and the sketch's
+the solver status before scanning its list for yellow, and the sketch's
 own facts (free geometry, layers, fixed points, colours) are read once per event-loop turn.
 """
 
@@ -200,7 +200,14 @@ def _has_invalid(mat, invalid, field=None):
     attach: pivy's field lookup by name costs more than the scan)."""
     try:
         values = (field if field is not None else mat.diffuseColor).getValues()
-        return any(_same(c.getValue(), invalid) for c in values)
+        # Coin rewrites these arrays even on hover. Test RGB directly
+        # without a generator, zip and Python call for every vertex.
+        r, g, b = invalid
+        for color in values:
+            x, y, z = color.getValue()
+            if abs(x - r) <= TOL and abs(y - g) <= TOL and abs(z - b) <= TOL:
+                return True
+        return False
     except Exception:
         return False
 
@@ -299,8 +306,100 @@ def recolour(sketch=None, mats=None):
     return changed
 
 
+def _clean_solve(sketch):
+    """Avoid unpacking every point and curve on ordinary hover notifications.
+
+    Keep the colour scan for any solver problem, including a failed solve
+    with no constraint numbers, and on versions missing a status property.
+    """
+    try:
+        return not (sketch.RedundantConstraints or sketch.ConflictingConstraints
+                    or sketch.MalformedConstraints or "Invalid" in sketch.State)
+    except Exception:
+        return False
+
+
+def _arc_slots(sketch):
+    """Normal layer slots for arcs whose circle is fixed by origin and size.
+
+    The solver still reports free parameters when just the angles can move.
+    The arc takes the fully defined colour but both endpoints keep their own
+    solver colours. Never infer a fixed centre merely from its coordinates.
+    """
+    if sketch.ConstraintCount < 2 or sketch.FullyConstrained:
+        return ()
+    sized, centred = set(), set()
+    for c in sketch.Constraints:
+        if not c.IsActive or not c.Driving:
+            continue
+        if c.Type in ("Radius", "Diameter") and c.First >= 0:
+            sized.add(c.First)
+        elif c.Type == "Coincident":
+            if c.FirstPos == 3 and c.Second == -1 and c.SecondPos == 1:
+                centred.add(c.First)
+            elif c.SecondPos == 3 and c.First == -1 and c.FirstPos == 1:
+                centred.add(c.Second)
+    arcs = sized & centred
+    if not arcs:
+        return ()
+    indices = []
+    count = 0
+    for i, g in enumerate(sketch.Geometry):
+        if g.TypeId == "Part::GeomPoint" or sketch.getConstruction(i):
+            continue
+        if i in arcs and g.TypeId == "Part::GeomArcOfCircle":
+            indices.append(count)
+        count += 1
+    return (count, tuple(indices)) if indices else ()
+
+
+def _paint_arcs(sketch, field):
+    from pivy import coin
+    count, indices = _state["arcs"]
+    if field.getNum() != count:
+        return
+    facts = _turn_facts(sketch)
+    under, full = facts["under"], facts["full"]
+    if _same(under, full):
+        return
+    _state["busy"] = True
+    try:
+        for i in indices:
+            if _same(field[i].getValue(), under):
+                field.set1Value(i, coin.SbColor(*full))
+    finally:
+        _state["busy"] = False
+
+
+def _refresh_arcs():
+    _state["pending_arcs"] = False
+    sketch = _state["sketch"]
+    if sketch is None or sketch is not _editing():
+        return
+    try:
+        _state["arcs"] = _arc_slots(sketch)
+        if _state["arcs"]:
+            _on_change("CurvesMaterials0")
+    except Exception as err:
+        _fw_log("sketchconflict.py:arc slots", err)
+
+
+class _ArcWatch:
+    """Rebuild the slot map once after an edit, never on mouse movement."""
+    def slotChangedObject(self, obj, prop):
+        if prop not in ("Geometry", "Constraints") or obj is not _state["sketch"]:
+            return
+        _state["arcs"] = ()
+        if not _state.get("pending_arcs"):
+            _state["pending_arcs"] = True
+            QtCore.QTimer.singleShot(0, _refresh_arcs)
+
+
+_arc_watch = _ArcWatch()
+
+
 def _on_change(name):
-    """One colour list changed: fix that list only, and only when something in it is yellow."""
+    """One colour list changed: keep native selection and other layers intact."""
     if _state["busy"]:
         return
     mat = _state["mats"].get(name)
@@ -308,7 +407,14 @@ def _on_change(name):
     if mat is None or sketch is None:
         return
     try:
-        if not _has_invalid(mat, _turn_facts(sketch)["invalid"], _state["fields"].get(name)):
+        field = _state["fields"].get(name)
+        if field is not None and not field.getNum():
+            return
+        if _clean_solve(sketch):
+            if name == "CurvesMaterials0" and _state.get("arcs"):
+                _paint_arcs(sketch, field)
+            return
+        if not _has_invalid(mat, _turn_facts(sketch)["invalid"], field):
             return
         recolour(sketch, {name: mat})
     except Exception as _fw_err:
@@ -323,6 +429,7 @@ def _detach():
             _fw_log("sketchconflict.py:detach", _fw_err)
     _state["sensors"] = []
     _state["sketch"] = None
+    _state["arcs"] = ()
     _state["key"] = None
     _state["mats"] = {}
     _state["fields"] = {}
@@ -383,6 +490,7 @@ def _poll():
             sensor.attach(mat.diffuseColor)
             _state["sensors"].append(sensor)
         recolour(sketch, mats)
+        _refresh_arcs()
     except Exception as _fw_err:
         _fw_log("sketchconflict.py:poll", _fw_err)
 
@@ -395,10 +503,12 @@ def install():
     t.timeout.connect(_poll)
     t.start()
     _state["timer"] = t
+    App.addDocumentObserver(_arc_watch)
 
 
 def remove():
     if _state["timer"] is not None:
+        App.removeDocumentObserver(_arc_watch)
         _state["timer"].stop()
         _state["timer"] = None
     _detach()

@@ -1718,8 +1718,15 @@ def body_of(doc):
 
 def has_solid(body):
     try:
-        tip = body.Tip if body.Tip is not None else getattr(body, "BaseFeature", None)
-        return tip is not None and not tip.Shape.isNull() and bool(tip.Shape.Solids)
+        tip = body.Tip
+        if tip is None:
+            tip = getattr(body, "BaseFeature", None)
+        if tip is None:
+            return False
+        # The Features tab asks on every refresh. Avoid wrapping all the
+        # solids of a compound just to decide whether this command is live.
+        shape = tip.Shape
+        return not shape.isNull() and shape.countElement("Solid") > 0
     except Exception:
         return False
 

@@ -46,7 +46,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import contextbar, middlemouse, wheelzoom
-from .widgets import alive
+from .widgets import alive, watch_target
 
 Qt = QtCore.Qt
 
@@ -427,6 +427,8 @@ class ViewKeys(QtCore.QObject):
                         if w not in sheets:
                             sheets.append(w)
         for widget in widgets:
+            if not watch_target(widget, self):
+                continue
             widget.installEventFilter(self)
             if widget not in self._watched:
                 self._watched.append(widget)

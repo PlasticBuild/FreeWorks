@@ -68,9 +68,13 @@ class _Occluders:
                         ys.append(c.y)
             self.faces.append((face, z, min(xs), max(xs), min(ys), max(ys)))
 
+        self.top = max((item[1] for item in self.faces), default=-math.inf)
+
     def hides(self, p):
         """p in sketch coordinates with its own z."""
         t = self.tol
+        if p.z >= self.top - t:
+            return False
         for face, z, xmin, xmax, ymin, ymax in self.faces:
             if p.z >= z - t or p.x < xmin - t or p.x > xmax + t or p.y < ymin - t or p.y > ymax + t:
                 continue
@@ -152,6 +156,45 @@ def same_geometry(a, b):
         except Exception:
             return False
     return False
+
+
+class _GeometryIndex:
+    """Narrow duplicate checks by location without changing geometric equality."""
+
+    def __init__(self):
+        self.buckets = {}
+
+    @staticmethod
+    def _key(g):
+        kind = type(g)
+        if kind is Part.LineSegment:
+            # A reversed segment has the same midpoint.
+            p = (g.StartPoint + g.EndPoint) * 0.5
+            x, y = p.x, p.y
+        elif kind is Part.Point:
+            x, y = g.X, g.Y
+        elif kind in (Part.Circle, Part.ArcOfCircle):
+            p = g.Center
+            x, y = p.x, p.y
+        else:
+            return kind, None, None
+        cell = 4 * CONFUSION
+        return kind, math.floor(x / cell), math.floor(y / cell)
+
+    def add(self, g):
+        self.buckets.setdefault(self._key(g), []).append(g)
+
+    def contains(self, g):
+        kind, x, y = self._key(g)
+        if x is None:
+            return any(same_geometry(other, g) for other in self.buckets.get((kind, x, y), ()))
+        # Equal locations can fall on opposite sides of a cell boundary.
+        for i in (x, x - 1, x + 1):
+            for j in (y, y - 1, y + 1):
+                for other in self.buckets.get((kind, i, j), ()):
+                    if same_geometry(other, g):
+                        return True
+        return False
 
 
 CURVES_OPTION = "FwSnapModelCurves"
@@ -308,6 +351,8 @@ def model_elements(shape, placement):
     vertex_on_edge = set()
     points = []
 
+    seen = _GeometryIndex()
+
     def accept(cand):
         el, samples, first, last = cand
         for v in (first, last):
@@ -315,9 +360,7 @@ def model_elements(shape, placement):
                 vertex_on_edge.add(vindex.get(v.hashCode(), 0))
         _append_points(el.geometry, points)
         elements.append(el)
-
-    def repeats(g):
-        return any(same_geometry(e.geometry, g) for e in elements)
+        seen.add(el.geometry)
 
     n = len(edges)
     cands = [candidate_of(i) for i in range(1, n + 1)]
@@ -331,15 +374,16 @@ def model_elements(shape, placement):
             projections.append((z, c))
     projections.sort(key=lambda zc: -zc[0])
     for z, c in projections:
-        if not occluders.hides_any(c[1]) and not repeats(c[0].geometry):
+        if not seen.contains(c[0].geometry) and not occluders.hides_any(c[1]):
             accept(c)
 
     # SolidWorks infers the silhouette edges too: the outline of a cylinder lying along the
     # sketch plane, of a sphere (fix58). FreeCAD has no element for them: a point placed there
     # is related through a hidden Silhouette Edge object (silhouette.py, snap.py; fix226).
     for sil, samples in _silhouettes(shape, local, rot, tolerance):
-        if not occluders.hides_any(samples) and not repeats(sil.geometry):
+        if not seen.contains(sil.geometry) and not occluders.hides_any(samples):
             elements.append(sil)
+            seen.add(sil.geometry)
             _append_points(sil.geometry, points)
 
     for i, v in enumerate(vertexes, 1):

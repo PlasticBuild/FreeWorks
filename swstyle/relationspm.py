@@ -546,9 +546,10 @@ def _in_plane(normal, half):
     return rotation.multVec(App.Vector(half, half, 0))
 
 
-def items_of(sketch, subs):
+def items_of(sketch, subs, *, geometry=None, edge_names=True):
     """[Item] for the picked sketch geometry; constraints and anything else are left out."""
-    geometry = sketch.Geometry
+    if geometry is None:
+        geometry = sketch.Geometry
     names = None
     out = []
     models = 0
@@ -561,11 +562,11 @@ def items_of(sketch, subs):
                     models += 1
             elif sub.startswith("Edge"):
                 g = int(sub[4:]) - 1
-                if names is None:
+                if edge_names and names is None:
                     names = _entity_names(geometry)
                 cls = _class(geometry[g])
                 kind = _TYPES.get(cls, ("", "curve"))[1]
-                out.append(Item(sub, kind, g, NONE, names[g], cls,
+                out.append(Item(sub, kind, g, NONE, names[g] if edge_names else sub, cls,
                                 construction=bool(sketch.getConstruction(g))))
             elif sub.startswith("ExternalEdge"):
                 k = int(sub[12:]) - 1
@@ -835,14 +836,14 @@ def _is_round(sketch, g):
         return False
 
 
-def constraint_keys(sketch, c):
+def constraint_keys(sketch, c, helpers=None):
     """The SolidWorks entities a constraint relates (Item.key form); None hides it."""
     t = c.Type
     f, fp, s, sp, th, tp = c.First, int(c.FirstPos), c.Second, int(c.SecondPos), c.Third, int(c.ThirdPos)
     same_line_ends = f == s and f != UNDEF and {fp, sp} == {START, END}
     if t == "InternalAlignment":
         return None
-    if _fw_helpers is not None and _fw_helpers.refers_to_helper(sketch, c):
+    if _fw_helpers is not None and _fw_helpers.refers_to_helper(sketch, c, helpers):
         return None         # a hidden helper's relation (review 1119)
     if t in ("Horizontal", "Vertical"):
         if s == UNDEF or same_line_ends:
@@ -889,6 +890,14 @@ def relation_name(sketch, c):
     if t == "PointOnObject":
         return "Coincident"
     if t == "Tangent":
+        if (fp in (START, END) and sp in (START, END) and f >= 0 and s >= 0 and f != s
+                and _is_round(sketch, f) and _is_round(sketch, s)
+                and all(sketch.Geometry[g].TypeId == "Part::GeomArcOfCircle" for g in (f, s))):
+            # Split circle: tangency at one end plus a shared opposite endpoint.
+            far = {(f, 3 - fp), (s, 3 - sp)}
+            if any(r.Type == "Coincident" and {(r.First, r.FirstPos), (r.Second, r.SecondPos)} == far
+                   for r in sketch.Constraints):
+                return "Coradial"
         return "Collinear" if _is_line(sketch, f) and _is_line(sketch, s) else "Tangent"
     if t == "Equal" and _is_line(sketch, f) != _is_line(sketch, s):
         return "Equal Curve Length"
@@ -905,11 +914,11 @@ DIMENSIONS = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle
 _DIMENSION_NAMES = {"DistanceX": "Distance", "DistanceY": "Distance"}     # SolidWorks' names in the lists
 
 
-def _locks(sketch):
+def _locks(sketch, constraints=None):
     """FreeCAD's Lock on a point: a driving DistanceX and DistanceY from the origin.
     {index of the first of the two: (both indices, the point's key)}."""
     found = {}
-    for i, c in enumerate(sketch.Constraints):
+    for i, c in enumerate(sketch.Constraints if constraints is None else constraints):
         if c.Type in ("DistanceX", "DistanceY") and c.Second == UNDEF and int(c.FirstPos) != NONE \
                 and getattr(c, "Driving", True):
             found.setdefault((c.First, int(c.FirstPos)), {}).setdefault(c.Type, i)
@@ -1009,22 +1018,29 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
     dimensions: the picked items' dimensions are listed too, as SolidWorks' Existing Relations
     does (Distance1, Angle8: each kind numbered through the sketch from 0)."""
     covered = where or ((lambda keys: True) if everything else _covering(sketch, items, any_of))
-    locks = _locks(sketch)
+    # One snapshot per refresh. Renames and same-count edits are visible on the next tick.
+    constraints = sketch.Constraints
+    helpers = _fw_helpers.helper_ids(sketch) if _fw_helpers is not None and constraints else None
+    locks = _locks(sketch, constraints)
     in_locks = {j for indices, _ in locks.values() for j in indices}
     counts = {}
     out = []
-    patterns = _patterns(sketch)
-    for i, c in enumerate(sketch.Constraints):
+    groups = {i: _pattern_of(c) for i, c in enumerate(constraints) if c.Name}
+    patterns = {}
+    for i, group in groups.items():
+        if group is not None:
+            patterns.setdefault(group, []).append(i)
+    for i, c in enumerate(constraints):
         if i in in_locks and i not in locks:
             continue        # the second distance of a Lock: listed with the first, as Fix
-        group = _pattern_of(c)
+        group = groups.get(i)
         if group is not None and group in patterns and c.Type != "Tangent":
             # fix275: each side's Tangent to the circle is also its own row, Tangent0.. beside
             # Patterned0 (SolidWorks 2025 Line Properties, 16-min guide 5:20)
-            indices = patterns[group]
-            if i != indices[0]:
+            if i != patterns[group][0]:
                 continue        # one Patterned relation for the polygon, at its first member
-            base, keys = "Patterned", _pattern_keys(sketch, indices)
+            indices = tuple(patterns[group])
+            base, keys = "Patterned", _pattern_keys(sketch, indices, constraints, helpers)
         elif i in locks:
             indices, point = locks[i]
             base, keys = "Fix", [point]
@@ -1034,16 +1050,16 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
                 continue        # the arc's half: listed with the line's
             line, arc = _fw_curvelength.pair_of(sketch, i)
             indices, base, keys = _fw_curvelength.members(sketch, i), "Equal Curve Length", [("e", line), ("e", arc)]
-        elif _held_group(c.Name) is not None:
+        elif c.Name and _held_group(c.Name) is not None:
             prefix, base = _held_group(c.Name)
-            indices = tuple(j for j, o in enumerate(sketch.Constraints) if o.Name.startswith(prefix))
+            indices = tuple(j for j, o in enumerate(constraints) if o.Name.startswith(prefix))
             if base is None:            # a relation group: named as its relation
                 base = "Coradial" if prefix.startswith(GROUP_PREFIX + "C") else relation_name(sketch, c)
             if i != indices[0]:
                 continue        # one row for the whole group, at its first member
             keys = []
             for j in indices:
-                for k in constraint_keys(sketch, sketch.Constraints[j]) or ():
+                for k in constraint_keys(sketch, constraints[j], helpers) or ():
                     if k not in keys:
                         keys.append(k)
             if not keys and prefix.startswith(("FWMidLnC_", "FWMidLnM_")):
@@ -1061,12 +1077,12 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
         elif c.Type in DIMENSIONS:
             if not dimensions or c.Type == "Weight":
                 continue
-            keys = constraint_keys(sketch, c)
+            keys = constraint_keys(sketch, c, helpers)
             if keys is None:
                 continue
             indices, base = (i,), _DIMENSION_NAMES.get(c.Type, c.Type)
         else:
-            keys = constraint_keys(sketch, c)
+            keys = constraint_keys(sketch, c, helpers)
             if keys is None:
                 continue
             indices, base = (i,), relation_name(sketch, c)
@@ -1130,10 +1146,12 @@ def _patterns(sketch):
     return {k: tuple(v) for k, v in out.items()}
 
 
-def _pattern_keys(sketch, indices):
+def _pattern_keys(sketch, indices, constraints=None, helpers=None):
     keys = []
+    if constraints is None:
+        constraints = sketch.Constraints
     for j in indices:
-        for key in constraint_keys(sketch, sketch.Constraints[j]) or []:
+        for key in constraint_keys(sketch, constraints[j], helpers) or []:
             if key not in keys:
                 keys.append(key)
     return keys
@@ -1550,6 +1568,13 @@ def _relation_kind(name):
     return {"Merged": "Merge"}.get(base, base)
 
 
+def _free_geometry(sketch, constraints):
+    # Sketcher lists dependent parameters even for an immovable arc
+    # after Fix. Respect live blocks, including toggles and Undo.
+    fixed = {c.First for c in constraints if c.Type == "Block" and c.IsActive and c.Driving}
+    return {g for g, _ in sketch.getGeometryWithDependentParameters() if g not in fixed}
+
+
 def defined_state(sketch, items):
     """Under Defined, Fully Defined, Over Defined, Not Solved or Invalid, for the picked geometry.
     Not Solved: a relation on it contradicts the others (FreeCAD: conflicting), SolidWorks'
@@ -1564,18 +1589,22 @@ def defined_state(sketch, items):
         bad = conflicting | set(sketch.RedundantConstraints)
     except Exception:
         conflicting, bad = set(), set()
-    covered = _covering(sketch, items)
-    state = None
-    for i, c in enumerate(sketch.Constraints):
-        keys = constraint_keys(sketch, c) if i + 1 in bad else None   # FreeCAD counts from 1 there
-        if keys and covered(keys):
-            if i + 1 in conflicting:
-                return "Not Solved"
-            state = "Over Defined"
-    if state:
-        return state
+    constraints = sketch.Constraints
+    if bad:
+        covered = _covering(sketch, items)
+        state = None
+        for i, c in enumerate(constraints, 1):  # FreeCAD counts from 1 here
+            if i not in bad:
+                continue
+            keys = constraint_keys(sketch, c)
+            if keys and covered(keys):
+                if i in conflicting:
+                    return "Not Solved"
+                state = "Over Defined"
+        if state:
+            return state
     try:
-        free = {g for g, _ in sketch.getGeometryWithDependentParameters()}
+        free = _free_geometry(sketch, constraints)
     except Exception as _fw_err:
         _fw_log("relationspm.py:1376", _fw_err)
         return ""
@@ -1827,10 +1856,41 @@ def _mirror_pairs(sketch, a, b, mirror):
     return [(START, START), (END, END)] if near_start else [(START, END), (END, START)]
 
 
+def _preplace_parallel(sketch, first, second):
+    """Swing a free newer line around its start before adding Parallel.
+    This keeps its length and avoids disturbing the older line and its
+    neighbours. Let the solver handle linked, external and grouped lines.
+    """
+    anchor, moving = sorted((first, second))
+    if anchor < 0 or moving == anchor:
+        return
+    for c in sketch.Constraints:
+        if c.Type in ("Group", "Text") or moving in (c.First, c.Second, c.Third):
+            return
+    geos = sketch.Geometry
+    line, base = geos[moving], geos[anchor]
+    if _class(line) != "LineSegment" or _class(base) != "LineSegment":
+        return
+    along = base.EndPoint - base.StartPoint
+    old = line.EndPoint - line.StartPoint
+    if min(along.Length, old.Length) < 1e-9:
+        return
+    sign = -1 if along.dot(old) < 0 else 1
+    target = line.StartPoint + along * (sign * old.Length / along.Length)
+    if (target - line.EndPoint).Length > 1e-9:
+        sketch.moveGeometry(moving, 2, target, False)
+
+
 def _preplace(sketch, t, args):
     """Horizontal or Vertical on a line: the line is turned level (or upright) first, its start
     kept, so the solver starts beside the answer. From far off (a 45 degree line held Parallel to
     another) FreeCAD's solver could collapse the line to a point instead (PC diag150b V6)."""
+    if t == "Parallel" and len(args) == 2:
+        try:
+            _preplace_parallel(sketch, *args)
+        except Exception as err:
+            _fw_log("relationspm.py:parallel", err)
+        return
     if t not in ("Horizontal", "Vertical") or len(args) != 1:
         return
     try:
@@ -2426,12 +2486,11 @@ def set_construction(sketch, items, on):
 INFINITE_REACH = 5000.0     # fwsketch.line: how far an infinite line runs past its clicks
 
 
-def is_infinite(sketch, geo):
-    """A line FreeWorks made infinite (SolidWorks' Infinite length): one far longer than any
-    sketch needs."""
+def is_infinite(sketch, geo, geometry=None):
+    """Only explicit infinite segments have a saved finite span."""
     try:
-        g = sketch.Geometry[geo]
-        return type(g).__name__ == "LineSegment" and g.length() >= 2 * INFINITE_REACH * 0.99
+        g = (sketch.Geometry if geometry is None else geometry)[geo]
+        return type(g).__name__ == "LineSegment" and geomkeep.finite_span(g) is not None
     except Exception as _fw_err:
         _fw_log("relationspm.py:1987", _fw_err)
         return False
@@ -2439,12 +2498,51 @@ def is_infinite(sketch, geo):
 
 def set_infinite(sketch, geo, on):
     """Line Properties > Infinite length: on runs the line on far past both ends; off brings it
-    back to the span of the points that sit on it (its clicks), else 50 mm round its middle."""
+    back to its reference points or saved span, else 50 mm around its middle."""
     import Part
     import Sketcher
     g = sketch.Geometry[geo]
-    if type(g).__name__ != "LineSegment" or is_infinite(sketch, geo) == bool(on):
+    if type(g).__name__ != "LineSegment":
         return False
+    restore = geomkeep.finite_span(g)
+    if (restore is not None) == bool(on):
+        return False
+    # A converted line has a real finite span to restore. Only a line
+    # drawn infinite from the outset needs the 50 mm fallback.
+    use_clicks = restore == geomkeep.DRAWN_INFINITE
+    if on:
+        restore = g.length()
+    elif use_clicks:
+        restore = 50.
+    constraints = sketch.Constraints
+    # A midpoint relation constrains the center, leaving the endpoints
+    # free to move together. A length dimension or actual endpoint
+    # attachment must still prevent the conversion.
+    active = [c for c in constraints if c.IsActive and c.Driving
+              and geo in (c.First, c.Second, c.Third)]
+    if any(c.Type == "Symmetric" and c.First == c.Second == geo and c.Third != geo
+           and {c.FirstPos, c.SecondPos} == {1, 2} and c.ThirdPos in (1, 2, 3) for c in active):
+        if any(c.Type not in ("Symmetric", "PointOnObject", "Horizontal", "Vertical", "Angle")
+               for c in active):
+            return False
+        from . import currententity, paramedit
+        if not paramedit.document_ready(sketch):
+            return False
+        size = g.length() + 2. * INFINITE_REACH if on else restore
+        try:
+            result = currententity._midline_edit(sketch, geo, "length", size,
+                                                 infinite_span=restore if on else 0.)
+            return bool(result and result[0])
+        except Exception as error:
+            _fw_log("relationspm.py:midpoint infinite length", error)
+            return False
+    # Extending a constrained end by metres can drag an entire profile
+    # while the solver still reports success. Preserve endpoint relations.
+    for c in active:
+        refs = ((c.First, c.FirstPos), (c.Second, c.SecondPos), (c.Third, c.ThirdPos))
+        if any(i == geo and (pos in (1, 2) or c.Type in
+               ("Block", "Equal", "Distance", "DistanceX", "DistanceY")) for i, pos in refs):
+            return False
     a, b = App.Vector(g.StartPoint), App.Vector(g.EndPoint)
     d = b - a
     if d.Length < 1e-9:
@@ -2454,21 +2552,33 @@ def set_infinite(sketch, geo, on):
         a, b = a - d * INFINITE_REACH, b + d * INFINITE_REACH
     else:
         ts = []
-        for c in sketch.Constraints:
-            if c.Type == "PointOnObject" and c.Second == geo and c.First is not None and c.First != geo:
+        # Only a line drawn infinite lacks its original span. On a
+        # converted segment these may simply be two interior points.
+        for c in constraints if use_clicks else ():
+            if c.IsActive and c.Type == "PointOnObject" and c.Second == geo and c.First is not None and c.First != geo:
                 try:
                     ts.append((App.Vector(sketch.getPoint(c.First, c.FirstPos)) - a).dot(d))
                 except Exception as _fw_err:
                     _fw_log("relationspm.py:2005", _fw_err)
         mid = (g.length() / 2.0)
-        lo, hi = (min(ts), max(ts)) if len(ts) >= 2 and max(ts) - min(ts) > 1e-6 else (mid - 25.0, mid + 25.0)
+        lo, hi = (min(ts), max(ts)) if len(ts) >= 2 and max(ts) - min(ts) > 1e-6 else (mid - restore*.5, mid + restore*.5)
         a, b = a + d * lo, a + d * hi
     doc = sketch.Document
     doc.openTransaction("Infinite Length")
     try:
-        sketch.moveGeometry(geo, 1, a, False)
-        sketch.moveGeometry(geo, 2, b, False)
-        sketch.solve()
+        geometry = geomkeep.read(sketch)
+        segment = geometry[geo]
+        segment.translate(a - segment.StartPoint)
+        segment.EndPoint = b
+        if on:
+            geomkeep.mark_infinite(segment, restore)
+        else:
+            geomkeep.clear_infinite(segment)
+        sketch.Geometry = geometry
+        if (sketch.solve() or is_infinite(sketch, geo) != bool(on)
+                or (sketch.getPoint(geo, 1) - a).Length > 1e-5
+                or (sketch.getPoint(geo, 2) - b).Length > 1e-5):
+            raise ValueError("The line is held by its relations.")
     except Exception as error:
         doc.abortTransaction()
         App.Console.PrintWarning("FreeCAD: Infinite length not changed: %s\n" % error)
@@ -2498,14 +2608,14 @@ _LENGTH_TOLERANCE = 1e-6        # mm
 _ANGLE_TOLERANCE = 1e-6         # degrees
 
 
-def parameter_keys(sketch, items):
+def parameter_keys(sketch, items, *, geometry=None):
     """(Parameters, Additional Parameters) keys for the pick, or None: one element of the
     sketch's own lines, circles, arcs or points."""
     if len(items) != 1 or not items[0].own:
         return None
     item = items[0]
     try:
-        cls = _class(sketch.Geometry[item.geo])
+        cls = _class((sketch.Geometry if geometry is None else geometry)[item.geo])
     except IndexError:
         return None
     if item.kind == "point":
@@ -2518,14 +2628,14 @@ def _degrees(vector):
     return 0.0 if angle > 360.0 - 1e-9 else angle
 
 
-def parameter_values(sketch, item):
+def parameter_values(sketch, item, *, geometry=None):
     """{key: value} of the element's parameters; lines measure the angle from the start to the
     end, counterclockwise from the sketch's X axis, as SolidWorks does (0 to 360)."""
     g = item.geo
     if item.kind == "point":
         p = sketch.getPoint(g, item.pos)
         return {"x": p.x, "y": p.y}
-    geo = sketch.Geometry[g]
+    geo = (sketch.Geometry if geometry is None else geometry)[g]
     cls = _class(geo)
     if cls == "LineSegment":
         s, e = geo.StartPoint, geo.EndPoint
@@ -2561,7 +2671,19 @@ def _round(c, r, angle):
     return c + App.Vector(math.cos(angle), math.sin(angle), 0) * r
 
 
-def _plans(sketch, item, key, value):
+def _independent_line_dimensions(sketch, g):
+    locked = set()
+    for c in sketch.Constraints:
+        if g not in (c.First, c.Second, c.Third) or not c.IsActive or not c.Driving:
+            continue
+        if (c.First != g or c.FirstPos != 0 or c.Second not in (-2000, None)
+                or c.Type not in ("Horizontal", "Vertical", "Distance", "Angle")):
+            return set()
+        locked.add(c.Type)
+    return locked
+
+
+def _plans(sketch, item, key, value, *, geometry=None):
     """Ways to give the parameter its value, best first. A plan is a list of frames; a frame
     lists (geo, pos, point) the solver drags those points to, all held at once. The frames go
     there in steps, the way the pointer would drag, and the rest of the sketch follows as its
@@ -2569,16 +2691,18 @@ def _plans(sketch, item, key, value):
     when that is held, the other end is the second choice. pos 0 on a circle is its top point."""
     V = App.Vector
     g = item.geo
-    geo = sketch.Geometry[g]
+    if geometry is None:
+        geometry = sketch.Geometry
+    geo = geometry[g]
     cls = _class(geo)
     if item.kind == "point":
         p = sketch.getPoint(g, item.pos)
         to = V(value, p.y, 0) if key == "x" else V(p.x, value, 0)
         whole = Item(item.sub, "line" if cls == "LineSegment" else "arc", g, NONE, item.name, cls)
         if item.pos == MID and cls in ("Circle", "ArcOfCircle"):    # the centre: the whole curve moves
-            return _plans(sketch, whole, "c" + key, value)
+            return _plans(sketch, whole, "c" + key, value, geometry=geometry)
         if item.pos in (START, END) and cls in ("LineSegment", "ArcOfCircle"):
-            return _plans(sketch, whole, key + ("1" if item.pos == START else "2"), value)
+            return _plans(sketch, whole, key + ("1" if item.pos == START else "2"), value, geometry=geometry)
         n = _steps((to - p).Length, 10.0)
         return [[[(g, item.pos, _towards(p, to, i, n))] for i in range(1, n + 1)]]
     if cls == "LineSegment":
@@ -2589,10 +2713,36 @@ def _plans(sketch, item, key, value):
             here, other, fixed = (START, END, e) if key[1] == "1" else (END, START, s)
             p = s if key[1] == "1" else e
             to = V(value, p.y, 0) if key[0] == "x" else V(p.x, value, 0)
+            # Holding the opposite endpoint sends a horizontal line's Y
+            # straight back to its old value (likewise vertical X). For an
+            # independent line, move both ends when its orientation or
+            # driving length requires the other endpoint to move too.
+            locked = _independent_line_dimensions(sketch, g)
+            if locked:
+                axis = "Horizontal" if key[0] == "y" else "Vertical"
+                if axis in locked or "Distance" in locked:
+                    delta = to - p
+                    return [[[(g, here, to), (g, other, fixed + delta)]]]
             n = _steps((to - p).Length, max(length, 1.0))
             return [[[(g, here, _towards(p, to, i, n)), (g, other, fixed)] for i in range(1, n + 1)]]
         if length <= _LENGTH_TOLERANCE:
             return []
+        if key in ("dx", "dy"):
+            # A driving length couples the two components. Rotate to the
+            # requested projection, keeping the other component's sign.
+            # A driving angle instead allows scaling along its direction.
+            locked = _independent_line_dimensions(sketch, g)
+            if locked:
+                along, across = (d.x, d.y) if key == "dx" else (d.y, d.x)
+                if locked == {"Distance"} and abs(value) <= length:
+                    other = math.copysign(math.sqrt(max(0., length * length - value * value)), across)
+                    x, y = (value, other) if key == "dx" else (other, value)
+                    key, value = "angle", math.degrees(math.atan2(y, x))
+                elif locked == {"Angle"} and abs(along) > 1e-9 and value / along > 0:
+                    scaled = length * value / along
+                    if not math.isfinite(scaled) or scaled > 1e7:
+                        return []
+                    key, value = "length", scaled
         if key == "angle":      # round the start, the shorter way; second choice round the end
             a0 = math.atan2(d.y, d.x)
             turn = math.radians((value - math.degrees(a0) + 180.0) % 360.0 - 180.0)
@@ -2693,32 +2843,388 @@ def _settle(sketch, frame, tolerance, rounds):
     return False
 
 
+def _infinite_component(sketch, item, key, value, segment):
+    from . import currententity
+    if item.kind == "point":
+        key += str(item.pos)
+    delta = segment.EndPoint - segment.StartPoint
+    center = (segment.StartPoint + segment.EndPoint) * .5
+    along, origin = (delta.x, center.x) if "x" in key else (delta.y, center.y)
+    if abs(along) < 1.e-9 * delta.Length:
+        # On a horizontal line either Y box sets its height, and
+        # likewise X on a vertical line. Keep the line infinite.
+        if key[0] != "d" and abs(along) < _LENGTH_TOLERANCE:
+            if any(c.IsActive and c.Driving and item.geo in (c.First, c.Second, c.Third)
+                   and (c.Type not in ("Angle", "Horizontal", "Vertical") or c.First != item.geo
+                        or c.FirstPos != 0 or c.Second not in (-2000, None)) for c in sketch.Constraints):
+                return False, "A relation holds this line in place."
+            offset = value - origin
+            if not math.isfinite(offset):
+                return False, "Enter a finite coordinate."
+            shift = App.Vector(offset, 0, 0) if "x" in key else App.Vector(0, offset, 0)
+            return currententity._apply_line_span(
+                sketch, item.geo, geomkeep.read(sketch), segment.StartPoint + shift,
+                segment.EndPoint + shift, key, value, None, infinite_span=geomkeep.finite_span(segment))
+        return False, "Change the angle or clear Infinite length to edit this component."
+    projection = value if key in ("dx", "dy") else (
+        2. * (value - origin) * (-1. if key.endswith("1") else 1.))
+    span = delta.Length * (projection / along)
+    if not math.isfinite(span) or not _LENGTH_TOLERANCE < abs(span) <= 1.e7:
+        return False, "Enter a nonzero span within range or clear Infinite length first."
+    result = currententity._midline_edit(sketch, item.geo, "length", abs(span),
+                                         infinite_span=0., reverse=span < 0.)
+    return result or (False, "Check the line's endpoint relations.")
+
+
+def _relation_pick(sketch, items):
+    """Identify the pick shown, including a new edge at the same index."""
+    try:
+        return tuple((e.sub, e.key, e.model, sketch.getGeometryId(e.geo) if e.own else None)
+                     for e in items)
+    except (AttributeError, ReferenceError, RuntimeError, IndexError, ValueError):
+        return None
+
+
+def _relation_rows(sketch, listed, constraints=None, *, dangling=None):
+    """Indices and labels can both survive replacement. Keep the actual entities, too."""
+    if not listed:
+        return {}
+    if constraints is None:
+        constraints = sketch.Constraints
+    refs = None
+
+    def entity(g):
+        nonlocal refs
+        if g >= 0:
+            try:
+                return g, sketch.getGeometryId(g)
+            except (ValueError, IndexError, RuntimeError):
+                return g, None  # malformed reference
+        if g <= -3 and g != UNDEF:
+            if refs is None:
+                refs = external_references(sketch)
+            return g, refs.get(g)
+        return g
+
+    rows = {}
+    for indices, _ in listed:
+        for i in indices:
+            c = constraints[i]
+            target = (c.Type, c.Name, entity(c.First), c.FirstPos, entity(c.Second), c.SecondPos,
+                      entity(c.Third), c.ThirdPos)
+            rows[i] = target, c.IsActive, c.Driving, c.Value
+            # Only external entities can dangle. Reuse this pass's references
+            # and keep the same exclusions as relation_status (hidden helpers).
+            if dangling is not None and refs is not None and any(
+                    g <= -3 and g != UNDEF for g in (c.First, c.Second, c.Third)):
+                try:
+                    keys = constraint_keys(sketch, c) or []
+                except Exception:
+                    keys = []
+                if any(k[1] <= -3 and (k[1] not in refs or not refs[k[1]][2]) for k in keys):
+                    dangling.add(i)
+    return rows
+
+
+def _same_rows(panel, indices):
+    if not indices or not all(i in panel._relation_rows for i in indices):
+        return False
+    listed = listed_relations(panel.sketch, panel.items, panel.dd)
+    return listed == panel._listed and _relation_rows(panel.sketch, listed) == panel._relation_rows
+
+
+def _relation_selection(owner, indices=None):
+    """Selection changes queue a refresh. A click may arrive first."""
+    from . import paramedit
+    sketch, items = owner.wanted()
+    panel = owner.panel
+    if (sketch is not None and panel is not None and panel.sketch is sketch
+            and paramedit.document_ready(sketch) and panel._relation_pick is not None
+            and panel._relation_pick == _relation_pick(sketch, items)
+            and (indices is None or _same_rows(panel, indices))):
+        return sketch, items
+    owner.update()
+    return None, []
+
+
+def _parameter_target(sketch, items):
+    """A delayed editingFinished must still refer to the same element."""
+    if sketch is None or len(items) != 1 or not items[0].own:
+        return None
+    item = items[0]
+    try:
+        return sketch, item.key, sketch.getGeometryId(item.geo)
+    except (AttributeError, ReferenceError, RuntimeError, IndexError, ValueError):
+        return None
+
+
+def _span_order(c, g):
+    """A dimension on this edge or its two endpoints, with their sign."""
+    if c.First == g:
+        if c.FirstPos == NONE and c.Second == UNDEF:
+            return 1
+        if c.Second == g:
+            if (c.FirstPos, c.SecondPos) == (START, END):
+                return 1
+            if (c.FirstPos, c.SecondPos) == (END, START):
+                return -1
+    return 0
+
+
+def _edit_axis_span(sketch, g, key, value, constraints):
+    """Smart Dimension can store a horizontal/vertical length as a
+    signed projection. Only equate them when the relation enforces it.
+    """
+    active = [(i, c) for i, c in enumerate(constraints)
+              if c.IsActive and c.Driving and g in (c.First, c.Second, c.Third)]
+    axis = next((c.Type for _, c in active
+                 if c.Type in ("Horizontal", "Vertical") and _span_order(c, g)), None)
+    if not axis:
+        return None
+    component, projection = ("dx", "DistanceX") if axis == "Horizontal" else ("dy", "DistanceY")
+    # Impossible drags can take dozens of solves and erase an unrelated
+    # Redo even if abortTransaction restores the original line afterwards.
+    if key in ("dx", "dy") and key != component:
+        return False, "The %s relation keeps this offset at zero." % axis
+    sizes = [(i, c) for i, c in active if c.Type in (projection, "Distance") and _span_order(c, g)]
+    if key == "angle":
+        allowed = (0, 180) if axis == "Horizontal" else (90, 270)
+        if not any(_same_value(key, value, angle) for angle in allowed):
+            return False, "The %s relation permits only %d° or %d°." % (axis, *allowed)
+        if any(c.Type == projection for _, c in sizes):
+            return False, "The signed %s dimension fixes the direction." % axis.lower()
+        if any(c.Type not in (axis, "Distance") or not _span_order(c, g) for _, c in active):
+            return None  # keep the existing solver path for linked endpoints
+        # The unchanged direction returned earlier. Reverse an independent
+        # line in one step without touching its length or any equation.
+        if sketch.solve():
+            return False, "Resolve the sketch conflicts before changing the angle."
+        from . import currententity
+        start, end = sketch.getPoint(g, START), sketch.getPoint(g, END)
+        geometry = geomkeep.read(sketch)
+        saved = None if sketch.Document.UndoMode else geomkeep.read(sketch)
+        try:
+            return currententity._apply_line_span(sketch, g, geometry, start, start + (start - end),
+                                                  "angle", value, None)
+        except Exception:
+            if saved is not None:
+                sketch.Geometry = saved
+            sketch.solve()
+            raise
+    if not sizes:
+        return None
+    if len(sizes) != 1:
+        return False, "Resolve the conflicting dimensions before changing the size."
+    index, c = sizes[0]
+    if c.Type == "Distance" and key == "length" and c.FirstPos == NONE:
+        return None  # the existing length handler also handles attached lines
+    targets = {"Constraints[%d]" % index, "Constraints." + c.Name}
+    if any(path.lstrip(".") in targets for path, _ in sketch.ExpressionEngine):
+        return False, "Edit the equation that controls this dimension."
+    if sketch.solve():
+        return False, "Resolve the sketch conflicts before changing this dimension."
+
+    start, end = sketch.getPoint(g, START), sketch.getPoint(g, END)
+    span = (end - start).x if component == "dx" else (end - start).y
+    signed = math.copysign(value, span) if key == "length" else value
+    datum = abs(signed) if c.Type == "Distance" else signed * _span_order(c, g)
+    delta = App.Vector(signed, 0) if component == "dx" else App.Vector(0, signed)
+
+    # Preserve a joined or dimensioned endpoint. A bare setDatum can
+    # move the start by most of the requested change on a free line.
+    held = set()
+    for i, other in active:
+        if i == index or (other.Type == axis and _span_order(other, g)):
+            continue
+        if other.Type in ("Coincident", "DistanceX", "DistanceY", "PointOnObject"):
+            held.update(pos for geo, pos in ((other.First, other.FirstPos), (other.Second, other.SecondPos))
+                        if geo == g and pos in (START, END))
+        else:
+            return False, "Edit the dimension directly to resize this connected line."
+    if len(held) > 1:
+        return False, "Edit the dimension directly to resize this connected line."
+    if END in held:
+        start = end - delta
+    else:
+        end = start + delta
+    from . import currententity
+    import Sketcher
+    pins = []
+    geometry = None
+    if held or (c.Type == "Distance" and signed * span < 0):
+        geometry = geomkeep.read(sketch)
+    else:
+        pins = [Sketcher.Constraint("DistanceX", g, START, start.x),
+                Sketcher.Constraint("DistanceY", g, START, start.y)]
+    saved = None if sketch.Document.UndoMode else geomkeep.read(sketch)
+    prior = sketch.getDatum(index) if saved is not None else None
+    try:
+        return currententity._apply_line_span(sketch, g, geometry, start, end, "length", datum, index, pins)
+    except Exception:
+        if saved is not None:
+            sketch.setDatum(index, prior)
+            sketch.Geometry = saved
+        sketch.solve()
+        raise
+
+
+def _edit_size_dimension(sketch, item, key, value, geometry, constraints):
+    """The tool that created the entity can resize its own dimension.
+    A later pick of the same entity should update that dimension too.
+    Only a matching axis lock makes a projection equivalent to length.
+    """
+    g = item.geo
+    if item.kind == "point" or g < 0:
+        return None
+    kind = _class(geometry[g])
+    if kind == "LineSegment" and key in ("length", "angle", "dx", "dy"):
+        result = _edit_axis_span(sketch, g, key, value, constraints)
+        if result is not None:
+            return result
+    if kind == "LineSegment" and key in ("length", "angle"):
+        kinds = ("Distance",) if key == "length" else ("Angle",)
+    elif kind in ("Circle", "ArcOfCircle") and key == "radius":
+        kinds = ("Radius", "Diameter")
+    elif kind == "ArcOfCircle" and key in ("sweep", "cx", "cy"):
+        kinds = ("Angle",) if key == "sweep" else ()
+    else:
+        return None
+    found = [(i, c) for i, c in enumerate(constraints)
+             if c.First == g and c.FirstPos == NONE and c.Second == UNDEF and c.Type in kinds
+             and c.IsActive and c.Driving]
+    if len(found) > 1:
+        return False, "Resolve the conflicting dimensions before changing the size."
+    if found:
+        index, c = found[0]
+        targets = {"Constraints[%d]" % index, "Constraints." + c.Name}
+        if any(path.lstrip(".") in targets for path, _ in sketch.ExpressionEngine):
+            return False, "Edit the equation that controls this dimension."
+    elif kind != "ArcOfCircle" or any(rel.IsActive and rel.Driving and g in (rel.First, rel.Second, rel.Third)
+                                      for rel in constraints):
+        return None
+    if sketch.solve():
+        return False, "Resolve the sketch conflicts before changing this dimension."
+    if kind == "LineSegment":
+        from . import currententity
+        edit = currententity._line_size if key == "length" else currententity._line_angle
+        return edit(sketch, g, value) or (False, "Edit the dimension directly to change this line.")
+
+    doc = sketch.Document
+    if kind == "ArcOfCircle":
+        # Dragging can fail even on a free arc as the target radius
+        # approaches zero or far exceeds the initial radius. Use the
+        # Arc tool's exact construction and joint checks after re-pick.
+        from . import paramedit
+        size = "angle" if key == "sweep" else key
+        if paramedit._blocked(sketch, g, geometry[g]):
+            return False, "The selected geometry is fixed."
+        if size in ("radius", "angle"):
+            paramedit._arc_joint(constraints, g, size)
+        # FreeCAD cannot roll back an aborted edit with Undo disabled.
+        saved = None if doc.UndoMode else geomkeep.read(sketch)
+        prior = sketch.getDatum(index) if saved is not None and found else None
+        doc.openTransaction("Change arc %s" % size)
+        try:
+            paramedit._arc_size(sketch, geomkeep.read(sketch), g, size, value)
+        except Exception:
+            doc.abortTransaction()
+            if saved is not None:
+                if prior is not None:
+                    sketch.setDatum(index, prior)
+                sketch.Geometry = saved
+            sketch.solve()
+            raise
+        doc.commitTransaction()
+        _auto_recompute(sketch)
+        return True, ""
+
+    doc.openTransaction("Change circle radius")
+    try:
+        datum = value * 2 if c.Type == "Diameter" else value
+        sketch.setDatum(index, App.Units.Quantity("%.15g mm" % datum))
+        if sketch.solve() or not _same_value(key, sketch.Geometry[g].Radius, value):
+            raise ValueError("The circle is held by its relations.")
+    except Exception:
+        doc.abortTransaction()
+        raise
+    doc.commitTransaction()
+    _auto_recompute(sketch)
+    return True, ""
+
+
 def set_parameter(sketch, item, key, value):
     """Give one of the Parameters a typed value as one undo step. (changed, message): a value
     the sketch's relations or dimensions hold is not changed, and the message says so."""
     try:
-        before = parameter_values(sketch, item)
-        plans = _plans(sketch, item, key, value) if key in before else []
+        geometry = sketch.Geometry
+        before = parameter_values(sketch, item, geometry=geometry)
+        if key in before and _same_value(key, before[key], value):
+            return False, ""
+        direct = arc_size = False
+        constraints = ()
+        if key in before and item.geo >= 0:
+            # Failed solver drags discard Redo even when the transaction aborts.
+            # The geometry extension can stay Blocked after deactivation.
+            # Consult the live constraint state for every geometry type.
+            constraints = sketch.Constraints
+            if any(c.Type == "Block" and c.First == item.geo and c.IsActive and c.Driving
+                   for c in constraints):
+                return False, "The selected geometry is fixed."
+            # An independent line or circle does not need to follow a drag
+            # through every intermediate position. Try an independent
+            # arc's final frame before rebuilding sketch geometry too.
+            kind = _class(geometry[item.geo])
+            arc_size = kind == "ArcOfCircle" and item.kind != "point" and key in ("radius", "sweep", "cx", "cy")
+            direct = (kind in ("LineSegment", "Circle") or arc_size) and not any(
+                item.geo in (c.First, c.Second, c.Third) and (not arc_size or c.IsActive and c.Driving)
+                for c in constraints)
+        if (key in before and item.geo >= 0 and item.kind in ("line", "point")
+                and is_infinite(sketch, item.geo, geometry)):
+            # Never pivot around the simulated endpoint five metres away.
+            # A component or endpoint on an infinite line specifies a
+            # finite span along its direction, just like entering Length.
+            from . import currententity, paramedit
+            if not paramedit.document_ready(sketch):
+                return False, "Finish the current edit before changing this line."
+            if key not in ("length", "angle"):
+                return _infinite_component(sketch, item, key, value, geometry[item.geo])
+            restore = geomkeep.finite_span(geometry[item.geo]) if key == "angle" else 0.
+            result = currententity._midline_edit(sketch, item.geo, key, value, infinite_span=restore)
+            return result or (False, "Check the line's endpoint relations.")
+        plans = _plans(sketch, item, key, value, geometry=geometry) if key in before else []
     except Exception as error:
         return False, "Not changed: %s" % error
     name = _NAMES.get(key, key)
-    if key in before and _same_value(key, before[key], value):
-        return False, ""
     if not plans:
         if key == "sweep":
             return False, "Not changed: an arc's angle is more than 0 and less than 360 degrees."
         if key in ("length", "radius", "dx", "dy", "angle"):
             return False, "Not changed: the %s would shrink the entity to a point." % name.lower()
         return False, ""
+    from . import paramedit
+    if not paramedit.document_ready(sketch):
+        return False, "Finish the current edit before changing sketch parameters."
+    if constraints and not direct:
+        try:
+            edited = _edit_size_dimension(sketch, item, key, value, geometry, constraints)
+            if edited is not None:
+                return edited
+        except Exception as error:
+            return False, "Not changed: %s" % error
     doc = sketch.Document
     saved = None if doc.UndoMode else geomkeep.read(sketch)
+    # Accept the shortcut only when every point settles. Keep the
+    # original incremental solver path as a fallback.
+    quick = plans[0][-1:] if direct and (arc_size or len(plans[0]) > 1) else None
+    if quick:
+        plans.insert(0, quick)
     for plan in plans:
         doc.openTransaction("Change %s" % name)
         try:
             for frame in plan[:-1]:
                 _settle(sketch, frame, 1e-6, 4)
-            _settle(sketch, plan[-1], 1e-9, 30)
-            done = _same_value(key, parameter_values(sketch, item)[key], value)
+            settled = _settle(sketch, plan[-1], 1e-9, 30)
+            done = (plan is not quick or settled) and _same_value(key, parameter_values(sketch, item)[key], value)
         except Exception:
             done = False
         if done:
@@ -2729,6 +3235,13 @@ def set_parameter(sketch, item, key, value):
         if saved is not None:       # no undo to take the try back with (FreeCAD without its GUI)
             sketch.Geometry = saved
         sketch.solve()
+        if plan is quick and arc_size:
+            try:
+                edited = _edit_size_dimension(sketch, item, key, value, geometry, constraints)
+                if edited is not None:
+                    return edited
+            except Exception as error:
+                return False, "Not changed: %s" % error
     return False, "Not changed: the sketch's relations or dimensions hold the %s." % name.lower()
 
 
@@ -2976,91 +3489,93 @@ def _line(p, x1, y1, x2, y2):
     p.drawLine(QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2))
 
 
-def _draw_relation(key, p):
+def _draw_relation(key, p, on_white=False):
+    ink = QtGui.QColor("#3c3c3c") if on_white else _ink()
+    blue = QtGui.QColor("#2f6db5") if on_white else _blue()
     if key == "Horizontal":
-        _pen(p, width=1.6)
+        _pen(p, ink, width=1.6)
         _line(p, 2.5, 8, 13.5, 8)
     elif key == "Vertical":
-        _pen(p, width=1.6)
+        _pen(p, ink, width=1.6)
         _line(p, 8, 2.5, 8, 13.5)
     elif key == "Collinear":
-        _pen(p)
+        _pen(p, ink)
         _line(p, 2, 14, 7, 9)
         _line(p, 9, 7, 14, 2)
     elif key == "Coradial":
-        _pen(p, _blue())
+        _pen(p, blue)
         p.drawEllipse(QtCore.QPointF(8, 8), 5.5, 5.5)
-        _pen(p)
+        _pen(p, ink)
         p.drawArc(QtCore.QRectF(2.5, 2.5, 11, 11), 30 * 16, 120 * 16)
-        _dot(p, 8, 8, 1.3)
+        _dot(p, 8, 8, 1.3, ink)
     elif key == "Perpendicular":
-        _pen(p)
+        _pen(p, ink)
         _line(p, 8, 2.5, 8, 13)
         _line(p, 2.5, 13, 13.5, 13)
     elif key == "Parallel":
-        _pen(p, _blue())
+        _pen(p, blue)
         _line(p, 2.5, 12, 9, 3)
         _line(p, 7, 13, 13.5, 4)
     elif key == "Tangent":
-        _pen(p, _blue())
+        _pen(p, blue)
         p.drawEllipse(QtCore.QPointF(7, 9.5), 4.5, 4.5)
-        _pen(p)
+        _pen(p, ink)
         _line(p, 1.5, 5, 14.5, 5)
     elif key == "Concentric":
-        _pen(p, _blue())
+        _pen(p, blue)
         p.drawEllipse(QtCore.QPointF(8, 8), 6, 6)
         p.drawEllipse(QtCore.QPointF(8, 8), 3, 3)
-        _dot(p, 8, 8, 1.1)
+        _dot(p, 8, 8, 1.1, ink)
     elif key == "Midpoint":
-        _pen(p)
+        _pen(p, ink)
         _line(p, 2, 13, 14, 3)
-        _dot(p, 8, 8, 2.0, _blue())
+        _dot(p, 8, 8, 2.0, blue)
     elif key == "Intersection":
-        _pen(p)
+        _pen(p, ink)
         _line(p, 2.5, 3, 13.5, 13)
         _line(p, 2.5, 13, 13.5, 3)
-        _dot(p, 8, 8, 2.0, _blue())
+        _dot(p, 8, 8, 2.0, blue)
     elif key == "Coincident":
-        _pen(p)
+        _pen(p, ink)
         p.drawArc(QtCore.QRectF(1.5, 5, 13, 16), 20 * 16, 140 * 16)
-        _dot(p, 8, 5.2, 2.0, _blue())
+        _dot(p, 8, 5.2, 2.0, blue)
     elif key == "Merge":
-        _pen(p)
+        _pen(p, ink)
         p.drawEllipse(QtCore.QPointF(6, 8), 3.2, 3.2)
         p.drawEllipse(QtCore.QPointF(10, 8), 3.2, 3.2)
-        _dot(p, 8, 8, 1.2, _blue())
+        _dot(p, 8, 8, 1.2, blue)
     elif key == "Equal":
-        _pen(p, width=1.6)
+        _pen(p, ink, width=1.6)
         _line(p, 3.5, 6, 12.5, 6)
         _line(p, 3.5, 10, 12.5, 10)
     elif key == "Equal Curvature":
-        _pen(p, _blue(), 1.4)
+        _pen(p, blue, 1.4)
         p.drawArc(QtCore.QRectF(1.5, 4, 10, 10), 90 * 16, 90 * 16)
         path = QtGui.QPainterPath(QtCore.QPointF(6.5, 4))
         path.cubicTo(QtCore.QPointF(10, 4), QtCore.QPointF(12, 6), QtCore.QPointF(14.5, 10))
         p.drawPath(path)
-        _pen(p, width=1.4)
+        _pen(p, ink, width=1.4)
         _line(p, 5.5, 11, 10.5, 11)
         _line(p, 5.5, 13.5, 10.5, 13.5)
     elif key == "Equal Curve Length":
-        _pen(p, width=1.4)
+        _pen(p, ink, width=1.4)
         _line(p, 2.5, 12.5, 13.5, 12.5)
         p.drawArc(QtCore.QRectF(2.5, 3, 11, 11), 20 * 16, 140 * 16)
         _line(p, 6.5, 10, 9.5, 10)
         _line(p, 6.5, 8, 9.5, 8)
     elif key == "Symmetric":
-        _pen(p, dash=True)
+        _pen(p, ink, dash=True)
         _line(p, 8, 1.5, 8, 14.5)
-        _dot(p, 3.5, 8, 1.8)
-        _dot(p, 12.5, 8, 1.8)
+        _dot(p, 3.5, 8, 1.8, ink)
+        _dot(p, 12.5, 8, 1.8, ink)
     elif key == "Pierce":
-        _pen(p, _blue())
+        _pen(p, blue)
         p.drawEllipse(QtCore.QPointF(8, 9.5), 6, 2.6)
-        _pen(p)
+        _pen(p, ink)
         _line(p, 8, 1.5, 8, 14.5)
-        _dot(p, 8, 9.5, 2.0, _blue())
+        _dot(p, 8, 9.5, 2.0, blue)
     elif key == "Fix":
-        _pen(p)
+        _pen(p, ink)
         _line(p, 8, 2.5, 8, 13)
         _line(p, 5, 5.5, 11, 5.5)
         p.drawArc(QtCore.QRectF(3, 7, 10, 7), 180 * 16, 180 * 16)
@@ -3070,10 +3585,14 @@ def _draw_relation(key, p):
 _icons = {}
 
 
-def relation_icon(key):
-    icon = _icons.get((key, _dark()))
+def relation_icon(key, *, field=False):
+    # Dark has a white list and a dark panel. Keep the list glyphs
+    # legible without darkening buttons in the panel or context bar.
+    cache_key = (key, _dark(), field)
+    icon = _icons.get(cache_key)
     if icon is None:
-        icon = _icons[(key, _dark())] = _icon(lambda p, k=key: _draw_relation(k, p))
+        on_white = field and _light_field()
+        icon = _icons[cache_key] = _icon(lambda p: _draw_relation(key, p, on_white))
     return icon
 
 
@@ -3234,7 +3753,7 @@ def _pack_or(family, draw, tint=None):
     if tint:
         try:
             from . import propertymanager
-            return propertymanager._tinted(icon, tint)
+            return propertymanager._tinted(icon, tint, family)
         except Exception as _fw_err:
             _fw_log("relationspm.py:2755", _fw_err)
     return icon
@@ -3248,6 +3767,12 @@ QWidget#SWRelationsPM QLabel { background: transparent; color: $text; }
 QWidget#SWRelationsPM QLabel#SWStyle_PMTitle { font-weight: bold; }
 QWidget#SWRelationsPM QWidget[swGroupHeader="true"] { border-top: 1px solid $line_light; background: transparent; }
 QWidget#SWRelationsPM QLabel[swGroupTitle="true"] { font-weight: bold; }
+QWidget#SWRelationsPM QTreeWidget#SWRelationEntitiesTable QHeaderView::section {
+    background: $field_head; color: $field_text; border: none; padding: 2px 4px;
+    border-right: 1px solid $field_line; border-bottom: 1px solid $field_line;
+}
+QWidget#SWRelationsPM QLineEdit#SWRelationsReplaceWith,
+QWidget#SWRelationsPM QTreeWidget#SWRelationEntitiesTable,
 QWidget#SWRelationsPM QListWidget {
     background: $field; color: $field_text; border: 1px solid $field_line;
     selection-background-color: $selection; selection-color: $field_text; outline: none;
@@ -3256,8 +3781,15 @@ QWidget#SWRelationsPM QListWidget#SWSelectedEntities { background: $entities; bo
 QWidget#SWRelationsPM QListWidget#SWSelectedEntities::item { border: 1px solid $entity_line; margin: 1px 1px 0px 1px; }
 QWidget#SWRelationsPM QToolButton { background: transparent; border: 1px solid transparent; border-radius: 2px; padding: 0px; }
 QWidget#SWRelationsPM QToolButton:hover { background: $hover; border-color: $hover_line; }
-QWidget#SWRelationsPM QToolButton:pressed { background: $down; border-color: $accent; }
-QWidget#SWRelationsPM QCheckBox { background: transparent; color: $text; }
+QWidget#SWRelationsPM QToolButton:pressed { background: $pressed; border-color: $accent; }
+QWidget#SWRelationsPM QCheckBox, QWidget#SWRelationsPM QRadioButton { background: transparent; color: $text; }
+QWidget#SWRelationsPM QRadioButton::indicator {
+    width: 13px; height: 13px; border: 1px solid $text; border-radius: 7px; background: $base;
+}
+QWidget#SWRelationsPM QRadioButton::indicator:hover { border-color: $accent; }
+QWidget#SWRelationsPM QRadioButton::indicator:checked {
+    width: 7px; height: 7px; border: 4px solid $accent; border-radius: 7px; background: $base;
+}
 QWidget#SWRelationsPM QLabel#SWRelationsNote, QWidget#SWRelationsPM QLabel#SWParametersNote { color: $note; }
 QWidget#SWRelationsPM QAbstractSpinBox {
     background: $field; color: $field_text; border: 1px solid $field_line; min-height: 20px; padding: 0px 3px;
@@ -3271,6 +3803,10 @@ QWidget#SWRelationsPM QLineEdit[swParamField="true"] {
 QWidget#SWRelationsPM QLineEdit[swParamField="true"]:focus { border: 1px solid $accent; }
 QWidget#SWRelationsPM QLineEdit[swParamField="true"]:disabled { background: $field_off; color: $field_off_text; }
 QWidget#SWRelationsPM QAbstractSpinBox:disabled { background: $field_off; color: $field_off_text; }
+QWidget#SWRelationsPM QToolButton#SWParamStep {
+    background: transparent; color: $field_text; border: none; margin: 0px; padding: 0px;
+}
+QWidget#SWRelationsPM QToolButton#SWParamStep:hover { background: $hover; color: $text; }
 QWidget#SWRelationsPM QAbstractSpinBox::up-button, QWidget#SWRelationsPM QAbstractSpinBox::down-button {
     background: transparent; border: none; width: 14px;
 }
@@ -3291,7 +3827,7 @@ def _qss():
                "base": ("base", "#ffffff"), "line_mid": ("line_mid", "#a9a9a9"),
                "selection": ("selection", "#cce4f7"), "entities": ("selection", "#cfe6fb"),
                "accent": ("accent", "#5a9bd5"), "entity_line": ("line_mid", "#9cc3e8"),
-               "hover": ("hover", "#e5f1fb"), "hover_line": ("line_mid", "#9cc8ee"), "down": ("down", "#cce4f7")}
+               "hover": ("hover", "#e5f1fb"), "hover_line": ("line_mid", "#9cc8ee"), "pressed": ("down", "#cce4f7")}
     values = {key: _tok(name, light).name() for key, (name, light) in colours.items()}
     values["note"] = "#ff6b6b" if _dark() else "#b00000"
     values.update(field=_field("field", "#ffffff").name(), field_text=_field("field_text", "#000000").name(),
@@ -3301,6 +3837,7 @@ def _qss():
                       field_off="#f0f0f0", field_off_text="#8a8a8a")
     else:
         values.update(field_off=values["pane"], field_off_text=_tok("text_dim", "#8a8a8a").name())
+    values["field_head"] = "#f0f0f0" if _light_field() else _tok("tab", "#202020").name()
     try:
         values.update(_arrow_images())
     except Exception:
@@ -3428,11 +3965,18 @@ class Group(QtWidgets.QWidget):
         return False
 
     def toggle(self):
-        self.body.setVisible(not self.body.isVisible())
+        # A page still being built hides all its children. Toggle the
+        # section's own state even when its parent isn't visible yet.
+        self.body.setVisible(self.body.isHidden())
         self._update_fold()
 
     def _update_fold(self):
-        self.fold.setIcon(_icon(_draw_fold(not self.body.isHidden())))
+        from .i18n import tr
+        opened = not self.body.isHidden()
+        self.fold.setIcon(_icon(_draw_fold(opened)))
+        action = tr("Collapse" if opened else "Expand")
+        self.fold.setToolTip(action)
+        self.fold.setAccessibleName(action + " " + self.title.text())
 
 
 class _Keys(QtCore.QObject):
@@ -3496,6 +4040,39 @@ class _FieldWheel(QtCore.QObject):
         return False
 
 
+class _OptionCheck(QtWidgets.QCheckBox):
+    """Keep the whole option clickable while its label wraps to the width of the pane."""
+
+    def __init__(self, text, parent):
+        super().__init__(parent)
+        self.setAccessibleName(text)
+        self.label = QtWidgets.QLabel(text, self)
+        self.label.setWordWrap(True)
+        self.label.setBuddy(self)
+        self.label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(22, 2, 0, 2)
+        row.addWidget(self.label)
+        policy = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def text(self):
+        return self.accessibleName()
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def minimumSizeHint(self):
+        return self.layout().minimumSize()
+
+    def sizeHint(self):
+        return self.layout().sizeHint()
+
+    def heightForWidth(self, width):
+        return self.layout().heightForWidth(width)
+
+
 class Panel(QtWidgets.QWidget):
     """The PropertyManager page; RelationsPM fills it."""
 
@@ -3507,12 +4084,15 @@ class Panel(QtWidgets.QWidget):
         self._apply_theme()
         self.setFont(ui_font())
         self.sketch = None
+        self._relation_pick = None
         self.items = []
         self.dd = None              # Display/Delete Relations: the list's filter, else None
         self._listed = []
+        self._relation_rows = {}
         self._keys = []
         self._parameter_keys = None     # (Parameters, Additional Parameters) the fields are for
         self._filling = False           # fill() writes the fields: not the user's input
+        self._failed_press = self._rejected_press = None
         self._typed = set()             # fields the user typed in and has not entered yet
         self.fields = {}                # key -> (row, picture, spin box)
         layout = QtWidgets.QVBoxLayout(self)
@@ -3569,11 +4149,45 @@ class Panel(QtWidgets.QWidget):
         """The look switched theme: style sheet, palette, pictures and list colours again."""
         _icons.clear()
         self._apply_theme()
+        self.refresh_icons()
+
+    def _help_picture(self):
+        try:
+            from . import propertymanager
+            help_icon = icons.family("PM_HELP")
+            if help_icon.isNull():
+                help_icon = propertymanager._drawn("PM_HELP")
+            self.help.setIcon(help_icon)
+        except Exception:
+            self.help.setText("?")
+
+    def _accept_picture(self):
+        try:
+            from . import propertymanager
+            green = propertymanager.OK_GREEN
+        except Exception:
+            green = "#74a257"
+        self.ok.setIcon(_pack_or("CHECK_MARK", _draw_check, green))
+
+    def _undo_picture(self):
+        undo_icon = icons.family("STANDARD_UNDO")
+        if undo_icon.isNull():
+            undo_icon = QtGui.QIcon(":/icons/edit-undo.svg")
+        if undo_icon.isNull():
+            self.dd_undo.setText("Undo")
+        else:
+            self.dd_undo.setIcon(undo_icon)
+
+    def refresh_icons(self):
+        """The shell calls this on a live icon-pack change as well as a theme change."""
+        self._help_picture()
+        self._accept_picture()
+        self._undo_picture()
         self.relations_picture.setPixmap(
             _pack_or("LAYOUT_DISPLAY_DEL_RELATION", _draw_relations_group).pixmap(16, 16))
         self.info_icon.setPixmap(_icon(_draw_info).pixmap(16, 16))
         for group in (self.entities_group, self.relations_group, self.add_group, self.options_group,
-                      self.parameters_group, self.more_group):
+                      self.parameters_group, self.more_group, self.dd_options):
             group._update_fold()
         for key, (row, picture, box) in self.fields.items():
             picture.setPixmap(_parameter_icon(key).pixmap(16, 16))
@@ -3581,7 +4195,9 @@ class Panel(QtWidgets.QWidget):
             b.setIcon(relation_icon(b.key))
         if self.sketch is not None:
             try:
-                self.fill(self.sketch, self.items)
+                self.fill(self.sketch, self._raw_items, self.dd)
+                for row, (_, name) in enumerate(self._listed):
+                    self._relation_picture(self.relations.item(row), name)
             except Exception as _fw_err:
                 _fw_log("relationspm.py:3095", _fw_err)
         self.update()
@@ -3609,14 +4225,7 @@ class Panel(QtWidgets.QWidget):
         self.help.setIconSize(QtCore.QSize(20, 20))
         self.help.setToolTip("Help")
         self.help.setFocusPolicy(Qt.NoFocus)
-        try:
-            from . import propertymanager
-            help_icon = icons.family("PM_HELP")
-            if help_icon.isNull():
-                help_icon = propertymanager._drawn("PM_HELP")
-            self.help.setIcon(help_icon)
-        except Exception:
-            self.help.setText("?")
+        self._help_picture()
         self.help.clicked.connect(self.show_help)
         top.addWidget(self.help, 0, Qt.AlignTop)
         outer.addLayout(top)
@@ -3629,12 +4238,8 @@ class Panel(QtWidgets.QWidget):
         self.ok.setFixedSize(24, 22)
         self.ok.setToolTip("OK")
         self.ok.setFocusPolicy(Qt.NoFocus)
-        try:
-            from . import propertymanager
-            green = propertymanager.OK_GREEN
-        except Exception:
-            green = "#74a257"
-        self.ok.setIcon(_pack_or("CHECK_MARK", _draw_check, green))
+        self._accept_picture()
+        self.ok.pressed.connect(self._ok_pressed)
         self.ok.clicked.connect(self._ok_clicked)
         row.addWidget(self.ok)
         row.addStretch(1)
@@ -3664,6 +4269,10 @@ class Panel(QtWidgets.QWidget):
         self.dd_table.setObjectName("SWRelationEntitiesTable")
         self.dd_table.setHeaderLabels(["Entity", "Status", "Defined In"])
         self.dd_table.setRootIsDecorated(False)
+        header = self.dd_table.header()
+        for section in (0, 1):
+            header.setSectionResizeMode(section, QtWidgets.QHeaderView.ResizeToContents)
+        header.resizeSection(2, header.minimumSectionSize())
         self.dd_table.setFixedHeight(84)
         self.dd_table.currentItemChanged.connect(lambda *a: self._replace_state())
         self.entities_group.content.addWidget(self.dd_table)
@@ -3674,6 +4283,7 @@ class Panel(QtWidgets.QWidget):
         self.dd_replace_with.setObjectName("SWRelationsReplaceWith")
         self.dd_replace_with.setReadOnly(True)
         self.dd_replace_with.setPlaceholderText("Entity to replace the one selected above")
+        self.dd_replace_with.setToolTip(self.dd_replace_with.placeholderText())
         # SolidWorks 2025: Find Replacement fills the box with the edge now in a dangling entity's place
         self.dd_find = QtWidgets.QPushButton("Find Replacement", self.entities_group.body)
         self.dd_find.setObjectName("SWRelationsFindReplacement")
@@ -3724,13 +4334,7 @@ class Panel(QtWidgets.QWidget):
         self.dd_undo.setToolTip("Undo last relation change")
         self.dd_undo.setFocusPolicy(Qt.NoFocus)
         self.dd_undo.setIconSize(QtCore.QSize(16, 16))
-        undo_icon = icons.family("STANDARD_UNDO")
-        if undo_icon.isNull():
-            undo_icon = QtGui.QIcon(":/icons/edit-undo.svg")
-        if undo_icon.isNull():
-            self.dd_undo.setText("Undo")
-        else:
-            self.dd_undo.setIcon(undo_icon)
+        self._undo_picture()
         self.dd_undo.clicked.connect(lambda: self.owner.undo_relation_change())
         row.addWidget(self.dd_undo)
         self.dd_delete = QtWidgets.QPushButton("Delete", self.dd_buttons)
@@ -3807,7 +4411,7 @@ class Panel(QtWidgets.QWidget):
 
         # Display/Delete Relations only: SW's "Show PropertyManager when the sketch becomes over defined or unsolvable" (off by default)
         self.dd_options = Group("Options", body)
-        self.dd_show_pm = QtWidgets.QCheckBox("Show PropertyManager when the sketch becomes over defined or unsolvable", self.dd_options.body)
+        self.dd_show_pm = _OptionCheck("Show PropertyManager when the sketch becomes over defined or unsolvable", self.dd_options.body)
         self.dd_show_pm.setObjectName("SWShowPMWhenOverDefined")
         self.dd_show_pm.setFocusPolicy(Qt.NoFocus)
         self.dd_show_pm.clicked.connect(self._dd_show_pm_clicked)
@@ -3854,27 +4458,41 @@ class Panel(QtWidgets.QWidget):
         picture.setAlignment(Qt.AlignCenter)
         picture.setPixmap(_parameter_icon(key).pixmap(16, 16))
         picture.setToolTip(_NAMES[key])
-        box = Gui.UiLoader().createWidget("Gui::QuantitySpinBox", row)
+        from . import pmlength, unitbox
+        box = unitbox.UnitSpinBox(row)
         box.setObjectName("SWParameter_" + key)
         box.setToolTip(_NAMES[key])
-        box.setFocusPolicy(Qt.StrongFocus)          # the wheel scrolls the pane, not the value
+        box.setFocusPolicy(Qt.StrongFocus)
+        box.setDecimals(8)
+        box.setKeyboardTracking(False)
         box.setProperty("unit", "deg" if key in ANGLES else "mm")
-        # bareunits-1121: a sketch entity's values read as SW writes them there: "53.06442274", "40.66173321°"
         box.setProperty("fw_bare_units", True)
-        box.setProperty("minimum", -1e7)
-        box.setProperty("maximum", 1e7)
-        # as wide as the pane gives (its size hint is the width of the range's longest number)
+        if key == "sweep":
+            box.setRange(_ANGLE_TOLERANCE, 360. - _ANGLE_TOLERANCE)
+        else:
+            box.setRange(_LENGTH_TOLERANCE if key in ("length", "radius") else -1e7, 1e7)
+        if key in ANGLES:
+            pmlength.convert_angle(box, self.sketch.Document, sketch=True)
+        else:
+            pmlength.sketch_length(box, self.sketch.Document)
         box.setMinimumWidth(60)
         box.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
         box.installEventFilter(self._wheel)
         box.installEventFilter(self._keyfilter)
         edit = box.findChild(QtWidgets.QLineEdit)
-        if edit is not None:        # textEdited: the user's typing only, never a value set by code
-            edit.textEdited.connect(lambda text, k=key: self._typed.add(k))
+        def current():
+            return key in self.fields and self.fields[key][2] is box
+
+        def typed(text):
+            if current() and not self._filling:
+                self._typed.add(key)
+                box._entry = text
+
+        if edit is not None:
+            edit.textEdited.connect(typed)
         QtCore.QObject.connect(box, QtCore.SIGNAL("valueChanged(double)"),
-                               lambda value, k=key: self._parameter_stepped(k))
-        box.editingFinished.connect(lambda k=key: self._parameter_typed(k))
-        QtCore.QObject.connect(box, QtCore.SIGNAL("returnPressed()"), lambda k=key: self._parameter_typed(k))
+                               lambda value: current() and self._parameter_stepped(key))
+        box.editingFinished.connect(lambda: current() and self._parameter_typed(key))
         line.addWidget(picture)
         line.addWidget(box, 1)
         group.content.insertWidget(group.content.count() - (1 if group is self.parameters_group else 0), row)
@@ -3884,11 +4502,11 @@ class Panel(QtWidgets.QWidget):
         """Fields for these (Parameters, Additional Parameters) keys; the old ones go."""
         if keys == self._parameter_keys:
             return
-        for row, picture, box in self.fields.values():
+        retired, self.fields = self.fields, {}
+        for row, picture, box in retired.values():
             row.hide()
             row.setParent(None)
             row.deleteLater()
-        self.fields = {}
         self._typed.clear()
         self._parameter_keys = keys
         if keys is None:
@@ -3898,117 +4516,177 @@ class Panel(QtWidgets.QWidget):
             for key in group_keys:
                 self.fields[key] = self._field(group, key)
 
-    def _fill_parameters(self, sketch, items):
-        keys = None if self.dd or not items else parameter_keys(sketch, items)
+    def _fill_parameters(self, sketch, items, *, geometry=None, definition=None):
+        keys = None
         values = {}
-        if keys is not None:
+        if not self.dd and len(items) == 1 and items[0].own:
             try:
-                values = parameter_values(sketch, items[0])
+                # Sketcher copies every curve when Python reads Geometry.
+                # Reuse one snapshot for the field layout and its values.
+                if geometry is None:
+                    geometry = sketch.Geometry
+                keys = parameter_keys(sketch, items, geometry=geometry)
+                if keys is not None:
+                    values = parameter_values(sketch, items[0], geometry=geometry)
             except Exception:
                 keys = None
+        target = _parameter_target(sketch, items) if keys is not None else None
+        previous = getattr(self, "_parameter_target", None)
+        if target != previous:
+            self.show_parameter_note("")
+            for key in self._typed:
+                if key in self.fields:
+                    box = self.fields[key][2]
+                    if box.property("swInvalid"):
+                        from . import pmmessage
+                        pmmessage.valid(box)
+                    box.lineEdit().setText(box.textFromValue(box.value()))
+            self._typed.clear()
+            if previous and target and previous[0] is not sketch:
+                # Length fields track the document they were created for.
+                self._layout_parameters(None)
+        self._parameter_target = target
         self._layout_parameters(keys)
         self.parameters_group.setVisible(keys is not None)
         self.more_group.setVisible(keys is not None and bool(keys[1]))
         if keys is None:
             return
-        try:
-            free = items[0].geo in {g for g, _ in sketch.getGeometryWithDependentParameters()}
-        except Exception:
-            free = True
+        if definition in ("Under Defined", "Fully Defined"):
+            # A single item's status came from this same display pass.
+            free = definition == "Under Defined"
+        else:
+            try:
+                free = items[0].geo in _free_geometry(sketch, sketch.Constraints)
+            except Exception:
+                free = True
+        from . import pmlength
+        doc = sketch.Document
+        units, precision = pmlength.unit(doc), {}
         self._filling = True
         try:
             for key, (row, picture, box) in self.fields.items():
                 box.setEnabled(free)        # SolidWorks greys the values of fully defined geometry
-                if key in self._typed and box.hasFocus():
-                    continue                # the user is typing there
-                self._typed.discard(key)
+                if key in self._typed:
+                    if free:
+                        continue            # keep a draft only while it can be corrected
+                    self._typed.discard(key)
+                    if box.property("swInvalid"):
+                        from . import pmmessage
+                        pmmessage.valid(box)
+                    box.lineEdit().setModified(False)
+                    box.lineEdit().setText(box.textFromValue(box.value()))
+                    self.show_parameter_note("")
                 value = values.get(key)
                 if value is not None:
-                    self._show_value(box, key, value)
+                    self._show_value(box, key, value, doc, units, precision)
         finally:
             self._filling = False
 
-    def _show_value(self, box, key, value):
-        """The value as SolidWorks shows it: up to eight decimals, no trailing zeros, at least the
-        user's own number of decimals. The solver's last few billionths do not show: a typed 270
-        reads 270.00, not 270.00000001."""
-        exact, value = value, round(value, 8) + 0.0
-        quantity = App.Units.Quantity(value, App.Units.Unit("deg" if key in ANGLES else "mm"))
-        try:
-            shown = value / quantity.getUserPreferred()[1]
-        except Exception:
-            shown = value
-        least = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
-        decimals = next((places for places in range(least, 7) if abs(shown - round(shown, places)) <= 2e-8), None)
-        if decimals is None:
-            text = ("%.8f" % shown).rstrip("0")
-            decimals = max(least, min(8, len(text.split(".")[1]) if "." in text else 0))
-        style = quantity.Format
-        style["Precision"] = decimals
-        quantity.Format = style
-        if box.property("rawValue") != value or box.property("swShown") != box.text():
-            box.setProperty("value", quantity)
-            box.setProperty("swShown", box.text())
-        box.setProperty("swValue", exact)
+    def _show_value(self, box, key, value, doc=None, units=None, precision=None):
+        box._refresh_document_units(doc, units, precision)
+        if box.value() != round(value, 10) or box.lineEdit().isModified():
+            box.setValue(value)
+        box.setProperty("swValue", value)
 
     def _parameter_typed(self, key):
-        """Enter, or the field lost the focus: a typed value goes to the sketch."""
+        """Enter, a focus change or the green check accepts the typed quantity."""
         field = self.fields.get(key)
         if self._filling or field is None or key not in self._typed:
             return
+        from . import unitbox
+        box = field[2]
+        # OK can precede Qt interpretation. On Tab Qt may already have
+        # restored its previous display after rejecting the input.
+        text = box.text()
+        if text == box.textFromValue(box.value()):
+            text = box._entry
+        if key in ANGLES:
+            value = unitbox.parse(text, unit="deg")
+            message = ("Enter a sweep greater than 0 and less than 360 degrees." if key == "sweep" else
+                       "Enter an angle, for example 45 deg.")
+        else:
+            value = unitbox.parse_length(text, box.property("fw_length_symbol"),
+                                         box.property("fw_length_factor"))
+            message = "Enter a length within the allowed range."
+        if (value is None or not box.minimum() <= value <= box.maximum()
+                or key in ("length", "radius") and value <= _LENGTH_TOLERANCE
+                or key == "sweep" and not _ANGLE_TOLERANCE < value < 360. - _ANGLE_TOLERANCE):
+            self.show_parameter_note(message)
+            box.lineEdit().setText(text)
+            box.lineEdit().setModified(True)
+            box.lineEdit().selectAll()
+            return False
+        box.lineEdit().setModified(False)
+        box._refresh_document_units()
+        box.lineEdit().setText(box.textFromValue(box.value()))
         self._typed.discard(key)
-        self.owner.parameter(key, field[2].property("rawValue"))
+        return self._commit_parameter(key, value)
 
     def _parameter_stepped(self, key):
-        """The spin arrows or the arrow keys changed the value: it goes to the sketch at once."""
+        """Keyboard tracking is off. A step or completed edit emits a value once."""
         field = self.fields.get(key)
-        if self._filling or field is None or key in self._typed:
-            return                  # typing: Enter or leaving the field applies it
-        box = field[2]
-        value, shown = box.property("rawValue"), box.property("swValue")
-        if value is None:
+        if self._filling or field is None:
             return
-        step = box.property("singleStep") or 1.0
-        if shown is not None and abs(value - shown) <= 1e-9 * (1.0 + abs(shown)):
-            # fix281: no step, the value shown: nothing to apply. The box re-sends its value when the
-            # page goes (taken off the pane after the sketch changed); applying it then gave the
-            # old entity's length to whatever entity has that number now
-            return
-        if shown is not None:
-            # FreeCAD's spin box steps from its text, rounded to the user's decimals: step from
-            # the exact value instead, as SolidWorks does
-            least = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
-            count = round((value - shown) / step)
-            if count and abs(value - (shown + count * step)) <= 0.5 * 10 ** -least + 1e-9:
-                value = shown + count * step
-        self.owner.parameter(key, value)
+        self._typed.discard(key)
+        self._commit_parameter(key, field[2].value())
+
+    def _commit_parameter(self, key, value):
+        self._failed_press = None
+        accepted = self.owner.parameter(key, value)
+        # Focus loss can commit a valid number before OK receives its
+        # mouse press. A solver rejection must cancel that same click.
+        if accepted is False and QtWidgets.QApplication.mouseButtons() & Qt.LeftButton:
+            self._failed_press = key
+            QtCore.QTimer.singleShot(0, self._clear_press)
+        return accepted
+
+    def _clear_press(self):
+        self._failed_press = None
+
+    def _ok_pressed(self):
+        # Release outside cancels a click. A new press starts fresh.
+        self._rejected_press = self._failed_press
+        self._failed_press = None
 
     def apply_typed(self):
         """A value typed but not entered yet (the check mark was clicked)."""
         for key in list(self._typed):
-            self._parameter_typed(key)
+            if self._parameter_typed(key) is False:
+                return False
+        return True
 
     def _ok_clicked(self):
-        self.apply_typed()
-        self.owner.close_and_clear()
+        failed = getattr(self, "_rejected_press", None)
+        self._rejected_press = None
+        if failed in self.fields and not self._typed and self.parameter_note.text():
+            box = self.fields[failed][2]
+            box.setFocus(Qt.OtherFocusReason)
+            box.selectAll()
+            return
+        if self.apply_typed():
+            self.owner.close_and_clear()
 
     def show_parameter_note(self, text):
         self.parameter_note.setText(text)
         self.parameter_note.setVisible(bool(text))
 
     # ------------------------------------------------------------------ fill
+    @staticmethod
+    def _relation_picture(entry, name):
+        kind = _relation_kind(name)
+        if kind not in DIMENSIONS and kind != "Distance":
+            try:
+                entry.setIcon(relation_icon(kind, field=True))     # each row with its relation's icon (fix66)
+            except Exception as _fw_err:
+                _fw_log("relationspm.py:3516", _fw_err)
+
     def _rebuild_relations(self, listed, previous, current):
         """The relations list anew from listed; the same row stays current when the names are unchanged."""
         self.relations.clear()
         for indices, name in listed:
             entry = QtWidgets.QListWidgetItem(name)
             entry.setData(Qt.UserRole, list(indices))
-            kind = _relation_kind(name)
-            if kind not in DIMENSIONS and kind != "Distance":
-                try:
-                    entry.setIcon(relation_icon(kind))     # each row with its relation's icon (fix66)
-                except Exception as _fw_err:
-                    _fw_log("relationspm.py:3516", _fw_err)
+            self._relation_picture(entry, name)
             self.relations.addItem(entry)
         if 0 <= current < self.relations.count() and [n for _, n in listed] == [n for _, n in previous]:
             self.relations.setCurrentRow(current)
@@ -4017,7 +4695,10 @@ class Panel(QtWidgets.QWidget):
         """Show the picked items, or with dd (a filter of DD_FILTERS) SolidWorks' Display/Delete
         Relations; only what changed is rebuilt, so a highlighted relation stays highlighted
         while the sketch is idle."""
+        switched = self.sketch is not sketch
         self.sketch = sketch
+        self._raw_items = list(items)
+        self._relation_pick = _relation_pick(sketch, items)
         if not dd:
             items = window_items(items)     # a box's corner points are not listed (tester 2026-10-30)
         self.items = items
@@ -4069,8 +4750,18 @@ class Panel(QtWidgets.QWidget):
             self._fit(self.entities, len(names), 2, 6)
 
         listed = listed_relations(sketch, items, dd)
-        if listed != self._listed:
-            current = self.relations.currentRow()
+        missing = set()
+        rows = _relation_rows(sketch, listed, dangling=missing if dd else None)
+        old_rows, self._relation_rows = self._relation_rows, rows
+        current = self.relations.currentRow()
+        # Horizontal0 may now belong to a different line. Do not carry
+        # the selection across a changed target, even if all names match.
+        moved = (0 <= current < len(self._listed) and (switched or any(
+            i not in rows or i not in old_rows or rows[i][0] != old_rows[i][0]
+            for i in self._listed[current][0])))
+        if listed != self._listed or moved:
+            if moved:
+                current = -1
             previous, self._listed = self._listed, listed
             # fw-snap-01d (FreeCAD 26.3): clearing the list fired its row signal, and a fill reached again
             # from there rebuilt the list again without end. The list is rebuilt with its signals held and
@@ -4095,24 +4786,21 @@ class Panel(QtWidgets.QWidget):
         except Exception:
             unsolvable_set, bad_set, not_applied = set(), set(), set()
         invalid = bad == "Invalid"
-        for row in range(self.relations.count()):
+        newest = max(unsolvable_set, default=0) - 1
+        last = sketch.ConstraintCount - 1 if invalid else -1
+        if listed:
+            plain, dim = QtGui.QBrush(_list_ink("text")), QtGui.QBrush(_list_ink("dim"))
+            ink, brown = QtGui.QBrush(QtGui.QColor("#000000")), QtGui.QBrush(DANGLING_BROWN)
+            empty, red, yellow = QtGui.QBrush(), QtGui.QBrush(UNSOLVABLE_RED), QtGui.QBrush(conflict_yellow())
+        for row, (indices, _) in enumerate(listed):
             entry = self.relations.item(row)
-            wrong = any(i + 1 in bad_set for i in entry.data(Qt.UserRole))
-            # FreeCAD names every relation of the clash; SolidWorks reds the one that broke it,
-            # the newest, and the others show as conflicting (yellow)
-            unsolvable = bool(unsolvable_set) and max(unsolvable_set) - 1 in entry.data(Qt.UserRole)
-            unsolvable = unsolvable or any(i + 1 in not_applied for i in entry.data(Qt.UserRole))
-            # Invalid Solution Found: SolidWorks yellows the newest relation, the one that broke it
-            wrong = wrong or (invalid and len(sketch.Constraints) - 1 in entry.data(Qt.UserRole))
-            off = suppressed(sketch, entry.data(Qt.UserRole))
-            # SolidWorks marks a relation that cannot be solved with a red row ("Not Solved")
-            # and one that only over-defines with a yellow row
-            entry.setBackground(QtGui.QBrush(UNSOLVABLE_RED) if unsolvable
-                                else QtGui.QBrush(conflict_yellow()) if wrong else QtGui.QBrush())
-            dangling = not wrong and not off and dd and relation_status(sketch, entry.data(Qt.UserRole)) == DANGLING
-            entry.setForeground(QtGui.QBrush(QtGui.QColor("#000000") if wrong
-                                             else DANGLING_BROWN if dangling
-                                             else _list_ink("dim" if off else "text")))
+            wrong = last in indices or any(i + 1 in bad_set for i in indices)
+            # The newest conflicting relation is red, the others yellow.
+            unsolvable = newest in indices or any(i + 1 in not_applied for i in indices)
+            off = suppressed(sketch, indices)
+            entry.setBackground(red if unsolvable else yellow if wrong else empty)
+            dangling = not unsolvable and not missing.isdisjoint(indices)
+            entry.setForeground(ink if wrong else dim if off else brown if dangling else plain)
         if dd:
             # Display/Delete Relations: the status of the relation picked in the list
             current = self.relations.currentItem()
@@ -4165,11 +4853,12 @@ class Panel(QtWidgets.QWidget):
                 self.construction.setCheckState(state)
         one_line = len(targets) == 1 and len(items) == 1 and targets[0].kind == "line"
         self.infinite.setVisible(one_line)
+        geometry = sketch.Geometry if one_line else None
         if one_line:
-            on = is_infinite(sketch, targets[0].geo)
+            on = is_infinite(sketch, targets[0].geo, geometry)
             if self.infinite.isChecked() != on:
                 self.infinite.setChecked(on)
-        self._fill_parameters(sketch, [] if adding else items)
+        self._fill_parameters(sketch, [] if adding else items, geometry=geometry, definition=bad)
         self._fill_spline(sketch, [] if adding else items)
 
     def _fill_spline(self, sketch, items):
@@ -4412,6 +5101,9 @@ class Panel(QtWidgets.QWidget):
         self.dd_replace.setEnabled(key is not None and self.dd_table.currentItem() is not None)
 
     def replace_current(self):
+        current = self.relations.currentItem()
+        if current is None or _relation_selection(self.owner, current.data(Qt.UserRole))[0] is None:
+            return False
         if self._found is not None and self._found[0] == self._dangling_row():
             k, found = self._found
             self._found = None
@@ -4465,10 +5157,20 @@ class Panel(QtWidgets.QWidget):
         delete.setEnabled(entry is not None)
         delete_all = menu.addAction("Delete All")
         delete_all.setEnabled(self.relations.count() > 0)
+        # The menu is non-blocking. Never retarget its actions after a refresh.
+        def context():
+            return self.sketch, self.dd, self._relation_pick, self._listed, self._relation_rows
+        opened = context()
+
+        def remove(indices):
+            if opened == context():
+                self.owner.delete(indices)
+
         if entry is not None:
             data = entry.data(Qt.UserRole)
-            delete.triggered.connect(lambda checked=False, d=data: self.owner.delete(d))
-        delete_all.triggered.connect(lambda checked=False: self.delete_all_listed())
+            delete.triggered.connect(lambda checked=False: remove(data))
+        all_indices = [i for indices, _ in self._listed for i in indices]
+        delete_all.triggered.connect(lambda checked=False: remove(all_indices))
         _popup(menu, self.relations.viewport().mapToGlobal(pos))
 
     def _entities_menu(self, pos):
@@ -4537,10 +5239,25 @@ class _DocumentObserver:
         if prop in ("Constraints", "Geometry", "ExternalGeometry"):
             self.owner.soon()
 
+    def _refresh_sketch(self, doc):
+        shading = self.owner._shading
+        if shading is not None:
+            shading.after_edit(doc)
+        # Reuse this observer. Do not load the dimension panel on a transaction.
+        import sys
+        labels = getattr(sys.modules.get(__package__ + ".dimensionpm"), "_labels", None)
+        if labels is not None:
+            labels.after_edit(doc)
+
+    def slotCommitTransaction(self, doc):
+        self._refresh_sketch(doc)
+
     def slotUndoDocument(self, doc):
+        self._refresh_sketch(doc)
         self.owner.soon()
 
     def slotRedoDocument(self, doc):
+        self._refresh_sketch(doc)
         self.owner.soon()
 
 
@@ -4706,11 +5423,11 @@ def _node_key(node):
 
 class SketchShading(QtCore.QObject):
     """SolidWorks' "Shaded sketch contours": every closed region of the sketch in edit is filled
-    grey blue under its lines (holes left open), never picked. Rebuilt when the geometry changes."""
+    grey blue under its lines, with overlaps darker, never picked. Rebuilt when the geometry changes."""
 
     def __init__(self):
         super().__init__(None)
-        self.node = self.graph = self.signature = None
+        self.node = self.graph = self.signature = self._material = None
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(300)
         self._timer.timeout.connect(self.refresh)
@@ -4723,6 +5440,15 @@ class SketchShading(QtCore.QObject):
             return paths.params().GetBool(SHADING_PARAM, True)
         except Exception:
             return True
+
+    @staticmethod
+    def _tint():
+        # One layer for each contour. Calibrate both single and overlapping
+        # fills against the Light scene. Keep the brighter tint on dark scenes.
+        from .style import scene_dark
+        if scene_dark():
+            return SHADING_COLOUR, 0.5
+        return (28/255, 25/255, 85/255), 0.64
 
     @staticmethod
     def _signature(sketch):
@@ -4740,7 +5466,12 @@ class SketchShading(QtCore.QObject):
 
     @staticmethod
     def _closed_groups(sketch):
-        """The closed wires of the sketch's normal geometry, in groups faced on their own."""
+        """Group wires for region queries, where inner loops are holes."""
+        return SketchShading._clusters(SketchShading._closed_wires(sketch))
+
+    @staticmethod
+    def _closed_wires(sketch):
+        """Collect closed loops without changing construction or model geometry."""
         import Part
         edges = []
         for i, g in enumerate(sketch.Geometry):
@@ -4760,42 +5491,54 @@ class SketchShading(QtCore.QObject):
                 continue
             if wire.isClosed():
                 wires.append(wire)
-        if not wires:
-            return []
-        return SketchShading._clusters(wires)
+        return wires
 
     @staticmethod
-    def _group_key(group):
-        """What a group of wires looks like (edge count, length, box and centre of each wire):
-        the same key, the same faces. Cheap on purpose: it runs for every wire on every change."""
-        def wire(w):
-            b, c = w.BoundBox, w.CenterOfMass
-            return (len(w.Edges), round(w.Length, 9), round(b.XMin, 9), round(b.YMin, 9),
-                    round(b.XMax, 9), round(b.YMax, 9), round(c.x, 9), round(c.y, 9))
-        return tuple(sorted(wire(w) for w in group))
+    def _wire_key(wire):
+        # Mirrored polygons can share a box, perimeter and centroid. Use
+        # the defining geometry of each edge so they never borrow a mesh.
+        def point(p):
+            return (p.x, p.y, p.z)
+
+        def edge_key(edge):
+            curve = edge.Curve
+            kind = curve.TypeId
+            a, b = edge.ParameterRange
+            if kind in ("Part::GeomLine", "Part::GeomLineSegment"):
+                return kind, point(edge.valueAt(a)), point(edge.valueAt(b))
+            if kind == "Part::GeomCircle":
+                if edge.isClosed():
+                    return kind, point(curve.Center), curve.Radius
+                return kind, point(edge.valueAt(a)), point(edge.valueAt((a+b)*.5)), point(edge.valueAt(b))
+            return kind, edge.exportBrepToString()
+
+        return tuple(edge_key(edge) for edge in wire.Edges)
 
     def _meshes(self, sketch):
-        """(points, triangles) of every closed region. A group of wires that did not change keeps
-        its mesh from the last rebuild: re-facing and re-meshing all of them on every change cost
-        about 90 ms a change in a 320-line sketch (review 1119 perf1)."""
+        """Draw one translucent layer per loop, even for nested contours.
+        Keep holes in faces() for geometry queries. Cache loops separately
+        so editing a surrounding contour need not remesh every inner one.
+        """
+        import Part
         old = getattr(self, "_mesh_cache", {})
         new = {}
         out = []
-        for group in self._closed_groups(sketch):
+        for wire in self._closed_wires(sketch):
             try:
-                key = self._group_key(group)
+                key = self._wire_key(wire)
             except Exception:
                 key = None
-            meshes = old.get(key) if key is not None else None
-            if meshes is None:
-                meshes = []
-                for face in self._bullseye(group):
-                    points, triangles = _tessellate(face)
-                    if triangles:
-                        meshes.append((points, triangles))
+            mesh = old.get(key) if key is not None else None
+            if mesh is None:
+                try:
+                    mesh = _tessellate(Part.Face(wire))
+                except Exception as err:
+                    _fw_log("relationspm.py:contour-mesh", err)
+                    continue
             if key is not None:
-                new[key] = meshes
-            out += meshes
+                new[key] = mesh
+            if mesh[1]:
+                out.append(mesh)
         self._mesh_cache = new
         return out
 
@@ -4847,14 +5590,26 @@ class SketchShading(QtCore.QObject):
             first.setdefault(root(i), i)
         return [groups[r] for r in sorted(groups, key=lambda r: first[r])]
 
+    def after_edit(self, doc):
+        """Bring the next check forward once, after the solver and transaction finish."""
+        if (self.node is None or not self.signature or not self.signature[0]
+                or self.signature[0][0] != doc.Name):
+            return
+        if self._timer.remainingTime() > 15:
+            self._timer.start(15)
+
     def refresh(self):
+        # Keep the normal idle interval. Never rebuild from a document callback.
+        if self._timer.interval() != 300:
+            self._timer.setInterval(300)
         sketch = contextbar.sketch_in_edit() if self.enabled() else None
         if sketch is None:
             self.clear()
             return
         if QtWidgets.QApplication.mouseButtons() & QtCore.Qt.LeftButton:
             return      # a drag: the shading follows when the button comes up (1000-entity drags lagged)
-        signature = self._signature(sketch)
+        tint = self._tint()
+        signature = (self._signature(sketch), tint)
         try:
             graph = Gui.getDocument(sketch.Document.Name).ActiveView.getSceneGraph()
         except Exception:
@@ -4868,6 +5623,10 @@ class SketchShading(QtCore.QObject):
             return
         if self.node is None and getattr(self, "_none_for", None) == (signature, _node_key(graph)):
             return      # no closed region last time and nothing changed: don't search again
+        # Removal must wait for Coin traversal to finish. Hide the previous
+        # fill now so the old and new triangles never darken each other.
+        if self.node is not None and self.graph == graph:
+            self._material.transparency = 1.0
         self.clear()
         self.signature = signature
         faces = self._meshes(sketch)
@@ -4883,8 +5642,8 @@ class SketchShading(QtCore.QObject):
         light = coin.SoLightModel()
         light.model = coin.SoLightModel.BASE_COLOR
         material = coin.SoMaterial()
-        material.diffuseColor = SHADING_COLOUR
-        material.transparency = 0.5
+        material.diffuseColor = tint[0]
+        material.transparency = tint[1]
         for node in (pick, light, material):
             root.addChild(node)
         lift = App.Vector(0, 0, 0.001)   # under FreeCAD's sketch lines (0.002 and up)
@@ -4902,7 +5661,7 @@ class SketchShading(QtCore.QObject):
             part.addChild(faceset)
             root.addChild(part)
         graph.insertChild(root, 0)
-        self.node, self.graph = root, graph
+        self.node, self.graph, self._material = root, graph, material
 
     def clear(self):
         if self.node is not None and self.graph is not None:
@@ -4911,7 +5670,7 @@ class SketchShading(QtCore.QObject):
                     from . import scenedetach; scenedetach.detach_later(self.graph, self.node)
             except Exception as _fw_err:
                 _fw_log("relationspm.py:4291", _fw_err)
-        self.node = self.graph = self.signature = None
+        self.node = self.graph = self.signature = self._material = None
 
     def remove(self):
         _stop(self._timer)
@@ -5253,7 +6012,7 @@ class RelationsPM(QtCore.QObject):
             view.setFocus(Qt.OtherFocusReason)
 
     def add(self, key):
-        sketch, items = self.wanted()
+        sketch, items = _relation_selection(self)
         if sketch is None:
             return
         if key == "Pierce" and any(getattr(e, "pierce", False) == MISSED for e in items):
@@ -5270,7 +6029,7 @@ class RelationsPM(QtCore.QObject):
         self.update()
 
     def delete(self, indices):
-        sketch, items = self.wanted()
+        sketch, items = _relation_selection(self, indices)
         if sketch is None:
             return
         delete_relations(sketch, indices)
@@ -5279,7 +6038,7 @@ class RelationsPM(QtCore.QObject):
     def undo_relation_change(self):
         """Display/Delete Relations' Undo last relation change: takes back the newest step when it
         is a relation step (add, delete, suppress, replace, repair), nothing else."""
-        sketch, items = self.wanted()
+        sketch, items = _relation_selection(self)
         if sketch is None or last_relation_change(sketch) is None:
             return False
         try:
@@ -5293,7 +6052,7 @@ class RelationsPM(QtCore.QObject):
 
     def repair_all(self):
         """Display/Delete Relations' Repair All Dangling (SolidWorks 2025), one Undo step."""
-        sketch, items = self.wanted()
+        sketch, items = _relation_selection(self)
         if sketch is None:
             return
         doc = sketch.Document
@@ -5399,14 +6158,14 @@ class RelationsPM(QtCore.QObject):
             _fw_log("relationspm.py:4749", _fw_err)
 
     def suppress(self, indices, on):
-        sketch, items = self.wanted()
+        sketch, items = _relation_selection(self, indices)
         if sketch is None:
             return
         set_suppressed(sketch, indices, on)
         self.update()
 
     def construction(self, on):
-        sketch, items = self.wanted()
+        sketch, items = _relation_selection(self)
         if sketch is None:
             return
         set_construction(sketch, items, on)
@@ -5414,7 +6173,7 @@ class RelationsPM(QtCore.QObject):
         self.update()
 
     def infinite(self, on):
-        sketch, items = self.wanted()
+        sketch, items = _relation_selection(self)
         if sketch is None or len(items) != 1 or not items[0].own:
             return
         set_infinite(sketch, items[0].geo, on)
@@ -5427,12 +6186,17 @@ class RelationsPM(QtCore.QObject):
         sketch, items = self.wanted()
         if sketch is None or len(items) != 1 or value is None:
             return
+        target = getattr(self.panel, "_parameter_target", None)
+        if target is None or target != _parameter_target(sketch, items):
+            self.update()
+            return
         changed, message = set_parameter(sketch, items[0], key, float(value))
         if self.panel is not None:
             self.panel.show_parameter_note(message)
         if message:
             self.shell.window.statusBar().showMessage(message, 8000)
         self.update()
+        return not message
 
     def unpick(self, item):
         sketch = contextbar.sketch_in_edit()

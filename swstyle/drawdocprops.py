@@ -1857,10 +1857,11 @@ def _restored(doc):
         name = doc.Name
     except Exception:
         return
-    QtCore.QTimer.singleShot(0, lambda: hold_on_open(name))
-    QtCore.QTimer.singleShot(500, lambda: _remake_pictures(name))
-    QtCore.QTimer.singleShot(900, lambda: warn_missing_models(name))
-    QtCore.QTimer.singleShot(400, lambda: _hatch_files(name))
+    from .restorehook import later_in_document
+    later_in_document(doc, 0, hold_on_open)
+    later_in_document(doc, 500, _remake_pictures)
+    later_in_document(doc, 900, warn_missing_models)
+    later_in_document(doc, 400, _hatch_files)
 
 
 def _hatch_files(name):

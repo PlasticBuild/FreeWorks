@@ -186,7 +186,7 @@ def circular_axis(body, obj, sub):
     if kind == "curve" and sub:
         edge = obj.Shape.getElement(sub)
         if type(edge.Curve).__name__ == "Circle":
-            return _origin_axis(body, edge.Curve.Center, edge.Curve.Axis) or own_edge(body, obj, sub)
+            return _origin_axis(body, edge.Curve.Location, edge.Curve.Axis) or own_edge(body, obj, sub)
         return None
     if kind == "cylinder" and sub:
         try:
@@ -223,9 +223,148 @@ def _origin_axis(body, point, direction):
     return None
 
 
+def _construction_label(binder, sub):
+    """Name a reference after the originating sketch instead of the binder."""
+    if not getattr(binder, "FwDatumRef", "") or getattr(binder, "MakeFace", True):
+        return None
+    from . import sketchcenterlines, relationspm
+    source = binder.Document.getObject(binder.FwDatumRef)
+    if not sketchcenterlines.is_companion(source):
+        return None
+    sketch = source.Sketch
+    if sub.startswith("Edge"):
+        geo = source.GeoIds[int(sub[4:]) - 1]
+        name = relationspm._entity_names(sketch.Geometry)[geo]
+        if name:
+            return "%s@%s" % (name, sketch.Label)
+    elif sub.startswith("Vertex"):
+        # The companion omits regular geometry. Use the sketch's own point
+        # numbering, keeping coincident endpoints on separate lines distinct.
+        vertex = source.Shape.getElement(sub)
+        for geo, edge in zip(source.GeoIds, source.Shape.Edges):
+            if not edge.isClosed():
+                for pos, end in enumerate(edge.Vertexes, 1):
+                    if end.isSame(vertex):
+                        for v in range(3 * sketch.GeometryCount):
+                            if tuple(sketch.getGeoVertexIndex(v)) == (geo, pos):
+                                return "Point%d@%s" % (v + 1, sketch.Label)
+                        return None
+    return None
+
+
 def _name(ref):
     obj, sub = ref
+    if obj.TypeId == "PartDesign::SubShapeBinder":
+        try:
+            label = _construction_label(obj, sub)
+            if label:
+                return label
+        except Exception as error:
+            _fw_log("patternpm.py:construction label", error)
     return "%s@%s" % (sub, obj.Label) if sub else obj.Label
+
+
+def _construction_endpoint(obj, sub, point):
+    """A click at the end of a displayed centerline can arrive as an edge."""
+    if point is None or not sub.startswith("Edge") or obj.TypeId != "Part::FeaturePython":
+        return sub
+    try:
+        from . import sketchcenterlines
+        if not sketchcenterlines.is_companion(obj):
+            return sub
+        shape = obj.Shape
+        edge = shape.getElement(sub)
+        ends = edge.Vertexes
+        if len(ends) != 2:
+            return sub
+        view = Gui.activeDocument().activeView()
+        x, y = view.getPointOnScreen(App.Vector(*point))
+        frame = refplane._frame_of(obj)
+        radius = 6.0 * Gui.getMainWindow().devicePixelRatioF()
+        near = []
+        for end in ends:
+            u, v = view.getPointOnScreen(frame.multVec(end.Point))
+            distance = (u - x) ** 2 + (v - y) ** 2
+            if distance <= radius ** 2:
+                near.append((distance, end))
+        if near:
+            closest = min(near, key=lambda item: item[0])[1]
+            for index, vertex in enumerate(shape.Vertexes, 1):
+                if vertex.isSame(closest):
+                    return "Vertex%d" % index
+    except Exception as error:
+        _fw_log("patternpm.py:construction endpoint", error)
+    return sub
+
+
+def _guide_lines(name, frame, paths, rgb, width=1.):
+    """Draw unpickable guide paths in world coordinates in a preview separator."""
+    from pivy import coin
+    node = coin.SoSeparator()
+    node.setName(name)
+    depth = coin.SoDepthBuffer()
+    depth.function.setValue(coin.SoDepthBuffer.ALWAYS)
+    depth.write = False
+    color = coin.SoBaseColor()
+    color.rgb.setValue(*rgb)
+    style = coin.SoDrawStyle()
+    style.lineWidth = width * Gui.getMainWindow().devicePixelRatioF()
+    coords = coin.SoCoordinate3()
+    points = [tuple(frame.multVec(v)) for path in paths for v in path]
+    coords.point.setValues(0, len(points), points)
+    lines = coin.SoLineSet()
+    lines.numVertices.setValues(0, len(paths), [len(path) for path in paths])
+    for child in (depth, color, style, coords, lines):
+        node.addChild(child)
+    return node
+
+
+def _turn_paths(center, arm, axis):
+    import math
+    across = axis.cross(arm)
+    loop = [center + arm * math.cos(i * math.pi / 48.) + across * math.sin(i * math.pi / 48.)
+            for i in range(97)]
+    head = center + arm
+    tail = head - across * .24
+    return [loop, [tail + arm * .11, head, tail - arm * .11],
+            [center - arm * .06, center + arm * .06], [center - across * .06, center + across * .06]]
+
+
+def circular_highlight(obj, names):
+    """Mark the seed, copy rims and sense of rotation without changing the face selection."""
+    if len(names) > 64:
+        return None
+    overlay = mirrorpm.source_highlight(obj, names)
+    if overlay is None:
+        return None
+    try:
+        from . import planes
+        native = obj.TypeId == "PartDesign::PolarPattern"
+        link = obj.Axis if native else obj.Axis[0]
+        subs = link[1]
+        sub = subs if isinstance(subs, str) else (subs[0] if subs else "")
+        point, axis = patterns.axis_of(link[0], sub)
+        reverse = obj.Reversed if native else obj.Reverse1
+        if reverse:
+            axis = -axis
+        profile = obj.BaseFeature.Profile
+        sketch = profile[0] if isinstance(profile, tuple) else profile
+        circles = [g for i, g in enumerate(sketch.Geometry)
+                   if not sketch.getConstruction(i) and g.TypeId == "Part::GeomCircle"]
+        if len(circles) != 1:
+            return overlay
+        seed = sketch.Placement.multVec(circles[0].Center)
+        center = point + axis * (seed - point).dot(axis)
+        arm = (seed - center) * .35
+        if arm.Length < 1.e-6:
+            return overlay
+        frame = obj.getParentGeoFeatureGroup().getGlobalPlacement()
+        color = (.34, .6, 1.) if planes._dark() else (.02, .08, .62)
+        paths = _turn_paths(center, arm, axis)
+        overlay.guides.addChild(_guide_lines("FWCircularTurn", frame, paths, color))
+    except Exception as error:
+        _fw_log("patternpm.py:turn marker", error)
+    return overlay
 
 
 def _picked_name(body, obj, sub):
@@ -289,6 +428,20 @@ class _Escape(QtCore.QObject):
         if not isinstance(event, QtCore.QEvent):
             return False        # a stale PySide wrapper (QLayoutItem etc.) can arrive here
         t = event.type()
+        if current() is self.panel and t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease):
+            try:
+                if event.button() == QtCore.Qt.LeftButton:
+                    if t == QtCore.QEvent.MouseButtonRelease:
+                        taken = getattr(self, "_dimension_press", False)
+                        self._dimension_press = False
+                        if taken:
+                            return True
+                    else:
+                        self._dimension_press = self.panel._guide_press(watched, event)
+                        if self._dimension_press:
+                            return True
+            except Exception as error:
+                _fw_log("patternpm.py:guide click", error)
         if t in (QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride) and event.key() == QtCore.Qt.Key_Escape \
                 and not (event.modifiers() & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier)):
             if t == QtCore.QEvent.KeyPress and current() is self.panel:
@@ -500,7 +653,7 @@ class _DirectionBox(QtWidgets.QWidget):
             self.instance_spacing.setObjectName("SWPatternInstanceSpacing" + n)
             self.equal = QtWidgets.QRadioButton("Equal spacing", self)
             self.equal.setObjectName("SWPatternEqualSpacing" + n)
-            self.equal.toggled.connect(lambda on: panel.set_value(key, "equal", on))
+            self.equal.toggled.connect(lambda on: panel.angle_mode(key, on))
             col = _indented(lay)
             col.addWidget(self.instance_spacing)
             col.addWidget(self.equal)
@@ -706,6 +859,308 @@ class _DirectionBox(QtWidgets.QWidget):
             self.symmetric.setEnabled(on)
 
 
+class _CalloutLine(QtWidgets.QWidget):
+    """A short leader. Nothing in its rectangle intercepts a pick."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(QtCore.Qt.WA_NoSystemBackground)
+        self.ends = None
+
+    def join(self, anchor, box):
+        tip = QtCore.QPoint(min(box.right(), max(box.left(), anchor.x())),
+                            min(box.bottom(), max(box.top(), anchor.y())))
+        if (tip - anchor).manhattanLength() < 4 or not self.parentWidget().rect().contains(anchor):
+            self.hide()
+            return
+        if self.ends != (anchor, tip):
+            self.ends = anchor, tip
+            self.setGeometry(QtCore.QRect(anchor, tip).normalized().adjusted(-2, -2, 2, 2))
+            self.update()
+        self.show()
+
+    def paintEvent(self, event):
+        if self.ends:
+            from PySide import QtGui
+            pen = QtGui.QPainter(self)
+            try:
+                pen.setRenderHint(QtGui.QPainter.Antialiasing)
+                pen.setPen(QtGui.QColor("#61666b"))
+                pen.drawLine(self.ends[0] - self.pos(), self.ends[1] - self.pos())
+            finally:
+                pen.end()
+
+
+class _DirectionCallout(QtWidgets.QFrame):
+    """Viewport controls linked to a pattern direction and its page fields."""
+
+    def __init__(self, panel, key, view):
+        from .pmspin import TrimSpin
+        parent = view.graphicsView().viewport()
+        super().__init__(parent)
+        self.panel, self.key, self.view = panel, key, view
+        self.leader = _CalloutLine(parent)
+        self.drag = self.anchor = self.reference = None
+        self._manual = False
+        self._layout_key = None
+        self.offset = QtCore.QPoint(-208, 2) if panel.CIRCULAR else QtCore.QPoint(16, 11)
+        self.setObjectName("SWPatternCallout" + key[-1])
+        from . import propertymanager
+        if not hasattr(panel, "_arrow_paths"):
+            panel._arrow_paths = propertymanager._images()
+        self.setProperty("fwPatternBox", True)
+        self.setStyleSheet("""
+            QFrame[fwPatternBox="true"] { background: #f6f6f6; border: 1px solid #777; }
+            QLabel { color: #181818; background: #f6f6f6; padding: 0 3px; border: none; }
+            QAbstractSpinBox { background: white; color: #141414; padding: 0 2px;
+                               border: none; border-left: 1px solid #909090; }
+            QAbstractSpinBox:read-only { background: #e7e7e7; color: #676767; }
+            QLineEdit { color: #141414; background: transparent; border: none; }
+            QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {
+                background: transparent; border: none; width: 14px;
+            }
+            QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover { background: #daecfc; }
+            QAbstractSpinBox::up-arrow { image: url(%(UP)s); width: 7px; height: 4px; }
+            QAbstractSpinBox::down-arrow { image: url(%(DOWN)s); width: 7px; height: 4px; }
+        """ % panel._arrow_paths)
+        grid = QtWidgets.QGridLayout(self)
+        grid.setContentsMargins(1, 1, 1, 1)
+        grid.setSpacing(0)
+        self.title = QtWidgets.QLabel("Direction " + key[-1], self)
+        self.title.setAlignment(QtCore.Qt.AlignCenter)
+        self.title.setFixedHeight(20)
+        self.title.setCursor(QtCore.Qt.SizeAllCursor)
+        self.title.setStyleSheet("border-bottom: 1px solid #909090;")
+        self.title.installEventFilter(self)
+        grid.addWidget(self.title, 0, 0, 1, 2)
+        self.value = TrimSpin(self)
+        self.count = QtWidgets.QSpinBox(self)
+        for i, (text, field, dest) in enumerate((
+                ("Spacing", self.value, panel.boxes[key].value),
+                ("Instances", self.count, panel.boxes[key].count)), 1):
+            label = QtWidgets.QLabel(text + ":", self)
+            field.setObjectName("SWPatternCallout" + text + key[-1])
+            if field is self.value:
+                field.setDecimals(dest.decimals())
+                from . import pmlength
+                pmlength.copy_units(dest, field)
+            field.setRange(dest.minimum(), dest.maximum())
+            field.setSingleStep(dest.singleStep())
+            field.setKeyboardTracking(False)
+            field.setFixedSize(103, 23)
+            field.installEventFilter(self)
+            field.valueChanged.connect(dest.setValue)
+            grid.addWidget(label, i, 0)
+            grid.addWidget(field, i, 1)
+        self.setFixedSize(self.sizeHint())
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.place)
+        panel.message.destroyed.connect(self.remove)
+        self.hide()
+
+    @staticmethod
+    def _pointer(event):
+        return event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+
+    def eventFilter(self, obj, event):
+        if not isinstance(event, QtCore.QEvent):
+            return False
+        t = event.type()
+        if obj is self.title:
+            if t == QtCore.QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
+                self.drag = self._pointer(event), self.pos()
+                return True
+            if t == QtCore.QEvent.MouseMove and self.drag is not None:
+                self._manual = True
+                self.offset = self.drag[1] + (self._pointer(event) - self.drag[0]) - self.origin
+                self.place()
+                return True
+            if t == QtCore.QEvent.MouseButtonRelease and self.drag is not None:
+                self.drag = None
+                return True
+        elif t == QtCore.QEvent.KeyPress:
+            if event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+                obj.interpretText()
+                obj.selectAll()
+                return True
+            if event.key() == QtCore.Qt.Key_Escape and _typing(obj):
+                obj.setValue(obj.value())
+                obj.selectAll()
+                return True
+        return False
+
+    def sync(self, d):
+        box = self.panel.boxes[self.key]
+        for field, src in ((self.value, box.value), (self.count, box.count)):
+            writable = not src.isReadOnly()
+            blocked = field.blockSignals(True)
+            try:
+                field.setReadOnly(not writable)
+                if not writable or not _typing(field):
+                    field.setValue(src.value())
+            finally:
+                field.blockSignals(blocked)
+        ref = d["ref"]
+        if self.reference != ref or self.anchor is None:
+            try:
+                self.anchor = self._anchor(d)
+            except Exception:
+                # A reference may be unavailable during rollback or rebuild.
+                # Stop projecting it until the next successful sync.
+                self.timer.stop()
+                self.reference = self.anchor = None
+                self.leader.hide()
+                self.hide()
+                raise
+            self.reference = ref
+        if not self.timer.isActive():
+            self.timer.start(100)
+        self.place()
+
+    def _disc_rim(self, ref):
+        # An origin axis survives a rebuild. Recover a display anchor only,
+        # without making the feature depend on an edge number.
+        import Part
+        stock = self.panel.before
+        if stock is None or not patterns._origin_line(*ref):
+            return None
+        point, axis = patterns.axis_of(*ref)
+        shape = stock.Shape
+        if shape.isNull() or shape.countElement("Edge") > 96:
+            return None
+        rims = []
+        for edge in shape.Edges:
+            if not edge.isClosed():
+                continue
+            c = edge.Curve
+            if (isinstance(c, Part.Circle) and c.Axis.cross(axis).Length < 1.e-7
+                    and (c.Location - point).cross(axis).Length < 1.e-6):
+                rims.append((ref, c.Location, axis, c.Radius))
+        return max(rims, key=lambda r: r[-1], default=None)
+
+    def _anchor(self, d):
+        panel = self.panel
+        obj, sub = d["ref"]
+        self.disc = None
+        if panel.CIRCULAR:
+            frame = panel.body.getGlobalPlacement()
+            ring = d.get("rim")
+            if not ring or ring[0] != d["ref"]:
+                ring = self._disc_rim(d["ref"])
+            if ring:
+                _, center, normal, radius = ring
+                self.disc = frame.multVec(center), frame.Rotation.multVec(normal), radius
+                return self.disc[0]
+            if not sub:
+                return frame.multVec(panel.seed_centre())
+        shown = getattr(panel, "_guide_dims", None)
+        if d.get("guide") == d["ref"] and shown is not None:
+            from . import featuredimshow as fd
+            for dim in shown.dims:
+                if fd.dim_name(dim) == d.get("shown"):
+                    return dim.point
+        frame = panel.body.getGlobalPlacement()
+        if sub:
+            try:
+                shape = refplane.shape_of(obj, sub)
+                return frame.multVec(shape.BoundBox.Center)
+            except Exception as error:
+                _fw_log("patternpm.py:callout anchor", error)
+        return frame.multVec(panel.seed_centre())
+
+    def _clear_preview(self, x, y, first, parent, ratio):
+        # Project at most four corners regardless of the instance count.
+        points = tuple(self.view.getPointOnViewport(p) for p in self.panel._span)
+        other = first.geometry() if self is not first and first and not first.isHidden() else QtCore.QRect()
+        key = (x, y, parent.size(), ratio, points, other)
+        if self._layout_key == key:
+            return self._layout_pos
+        w, h = self.width(), self.height()
+        left = round(min(p[0] for p in points) / ratio) - 10
+        right = round(max(p[0] for p in points) / ratio) + 10
+        top = parent.height() - round(max(p[1] for p in points) / ratio) - 10
+        bottom = parent.height() - round(min(p[1] for p in points) / ratio) + 10
+        preview = QtCore.QRect(left, top, right-left+1, bottom-top+1)
+        xs = [x, self.origin.x()-16-w, left-w-5, right+5]
+        ys = [y, self.origin.y()-11-h, top-h-5, bottom+5]
+        if not other.isEmpty():
+            xs.extend((other.left()-w-5, other.right()+5))
+            ys.extend((other.top()-h-5, other.bottom()+5))
+        if not other.intersects(QtCore.QRect(x, y, w, h)) and not preview.intersects(QtCore.QRect(x, y, w, h)):
+            self._layout_key, self._layout_pos = key, (x, y)
+            return self._layout_pos
+        best = None
+        for a in xs:
+            a = max(2, min(a, parent.width()-w-2))
+            for b in ys:
+                b = max(2, min(b, parent.height()-h-2))
+                rect = QtCore.QRect(a, b, w, h)
+                cut = rect.intersected(preview)
+                # Prefer a short leader so increasing the count does not push
+                # the field away from the mouse on each successive click.
+                dx = max(a-self.origin.x(), self.origin.x()-a-w, 0)
+                dy = max(b-self.origin.y(), self.origin.y()-b-h, 0)
+                score = (rect.intersects(other), cut.width()*cut.height(), dx*dx+dy*dy)
+                if best is None or score < best:
+                    best = score
+                    self._layout_pos = a, b
+        self._layout_key = key
+        return self._layout_pos
+
+    def place(self):
+        try:
+            if self.panel is None or current() is not self.panel or self.panel._gone():
+                self.remove()
+                return
+            parent = self.parentWidget()
+            if self.disc:
+                center, normal, radius = self.disc
+                right = self.view.getCameraOrientation().multVec(App.Vector(1, 0, 0))
+                lateral = right - normal * normal.dot(right)
+                self.anchor = center - lateral.normalize() * radius if lateral.Length > 1.e-6 else center
+            x, y = self.view.getPointOnViewport(self.anchor)
+            ratio = parent.devicePixelRatioF()
+            self.origin = QtCore.QPoint(round(x / ratio), parent.height() - round(y / ratio))
+            at = self.origin + self.offset
+            x = max(2, min(at.x(), parent.width() - self.width() - 2))
+            y = max(2, min(at.y(), parent.height() - self.height() - 2))
+            first = self.panel._callouts.get("dir1")
+            if not self._manual and getattr(self.panel, "_span", ()):
+                x, y = self._clear_preview(x, y, first, parent, ratio)
+            elif (self.key == "dir2" and first and not first.isHidden() and self.drag is None
+                    and first.geometry().intersects(QtCore.QRect(QtCore.QPoint(x, y), self.size()))):
+                below = first.geometry().bottom() + 5
+                y = below if below + self.height() < parent.height() else max(2, first.y() - self.height() - 5)
+            if self.x() != x or self.y() != y:
+                self.move(x, y)
+                if self is first and not self.panel.CIRCULAR:
+                    other = self.panel._callouts.get("dir2")
+                    if other and other.panel is self.panel and other.anchor is not None and not other._manual:
+                        other.place()  # do not wait for the second timer during a view turn
+            self.leader.join(self.origin, self.geometry())
+            if self.isHidden():
+                self.show()
+                self.raise_()
+        except RuntimeError:
+            self.remove()
+
+    def remove(self, *args):
+        if self.panel is None:
+            return
+        self.panel = None
+        try:
+            self.timer.stop()
+            for field in (self.value, self.count):
+                field.blockSignals(True)
+            self.leader.hide()
+            self.leader.deleteLater()
+            self.hide()
+            self.deleteLater()
+        except RuntimeError:
+            pass
+
+
 class PatternPanel:
     """What both pages share: the picks, the pattern object, the check and the cross."""
 
@@ -737,6 +1192,7 @@ class PatternPanel:
         first.setProperty("swstyle_pm_icon", self.ICON)
         self.message = QtWidgets.QLabel("", first)
         self.message.setObjectName("SWPatternMessage")
+        self.message.destroyed.connect(self._page_destroyed)
         self.message.setWordWrap(True)
         first.layout().insertWidget(0, self.message)
         self.faces = []                 # (obj, sub) of Faces to Pattern; their features join self.features
@@ -956,6 +1412,11 @@ class PatternPanel:
         return True
 
     def addSelection(self, doc, name, sub, pnt):
+        # A rebuild below the rollback bar freezes then thaws its dependents.
+        # Queuing a pick here would start another rebuild of the same pattern.
+        from . import freezebar
+        if freezebar.selecting():
+            return
         try:
             if current() is not self or doc != self.doc.Name:
                 return
@@ -967,6 +1428,8 @@ class PatternPanel:
         if obj is None:
             return
         obj, sub = refplane.resolve(obj, sub)
+        if self.active in ("upto1", "upto2", "seedref1", "seedref2"):
+            sub = _construction_endpoint(obj, sub, pnt)
         if self.active == "skip" and pnt is not None and (obj is self.pattern or obj is self.body or
                                                           _body_of(obj) is self.body):
             # a real click lands as Body + "LPattern.Face12" (ChatGPT C13-03): any instance of the
@@ -994,6 +1457,8 @@ class PatternPanel:
             return
         def go():
             try:
+                if current() is not self or self._gone():
+                    return
                 w = box.value if not box.value.isReadOnly() else box.count
                 if w.isVisible() and w.isEnabled():
                     w.setFocus(QtCore.Qt.OtherFocusReason)
@@ -1008,7 +1473,7 @@ class PatternPanel:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
             _fw_log("patternpm.py:667", _fw_err)
-        index = self.instance_at(point)
+        index = self.instance_at(self.body.getGlobalPlacement().inverse().multVec(point))
         if index is None or index == (1, 1):
             return
         self._skip_toggle(index)
@@ -1029,7 +1494,8 @@ class PatternPanel:
 
     def _dot_sites(self):
         centre = self.seed_centre()
-        return [(ij, pl.multVec(centre), ij in self.skip) for ij, pl in self.sites()]
+        frame = self.body.getGlobalPlacement()
+        return [(ij, frame.multVec(pl.multVec(centre)), ij in self.skip) for ij, pl in self.sites()]
 
     def set_option(self, what, on):
         setattr(self, what, on)
@@ -1086,8 +1552,27 @@ class PatternPanel:
             out.append(names[i] if i is not None and i < len(names) else "%s@%s" % (sub, o.Label))
         return out
 
+    def _begin_pattern(self, title=None):
+        if not self.opened:
+            title = title or self.TITLE
+            previous = App.getActiveTransaction()
+            self.doc.openTransaction(title)
+            self.opened = True
+            step = App.getActiveTransaction()
+            if step and step != previous and step[0] == title:
+                self._own_step = step
+
     def _add(self, obj, sub):
         obj, sub = refplane.resolve(obj, sub or "")
+        if sub and obj.TypeId == "Part::FeaturePython":
+            from . import sketchcenterlines
+            if sketchcenterlines.is_companion(obj) and (
+                    self.active in self.dirs or self.active in ("upto1", "upto2", "seedref1", "seedref2")
+                    or (sub.startswith("Edge") and self.dirs["dir1"]["ref"] is None)):
+                # Include the hidden reference in Cancel and Undo, and put
+                # endpoint picks in the same body coordinates as the line.
+                self._begin_pattern()
+                obj, sub = _in_frame(self.body, obj, sub)
         if self.active == "bodies" and sub and obj.TypeId != "PartDesign::Body":
             self._add_solid(obj, sub)
             return
@@ -1130,9 +1615,12 @@ class PatternPanel:
             ref = _usable(self.body, self.direction_of(obj, sub), self.pattern)
             if ref is not None:
                 d = self.dirs[self.active]
+                d.pop("rim", None)
                 d["ref"] = None if d["ref"] == ref else ref
                 d["shown"] = _picked_name(self.body, obj, sub) if d["ref"] is not None else None
                 if d["ref"] is not None:
+                    if self.CIRCULAR:
+                        self._orient_pick(d, obj, sub)
                     d["use"] = True
                     if self.active == "dir2" and d["count"] < 2:
                         d["count"] = 2
@@ -1155,6 +1643,8 @@ class PatternPanel:
             ref = _usable(self.body, self.direction_of(obj, sub), self.pattern)
             if ref is not None and self.dirs["dir1"]["ref"] is None:
                 self.dirs["dir1"]["ref"] = ref
+                if self.CIRCULAR:
+                    self._orient_pick(self.dirs["dir1"], obj, sub)
                 self.dirs["dir1"]["shown"] = _picked_name(self.body, obj, sub)
                 self._focus_value("dir1")
                 self.active = "features"
@@ -1180,6 +1670,7 @@ class PatternPanel:
         if key in self.dirs:
             self.dirs[key]["ref"] = None
             self.dirs[key]["shown"] = None
+            self.dirs[key].pop("rim", None)
             self.active = key
         elif key in ("upto1", "upto2"):
             self.dirs[key.replace("upto", "dir")]["upto_ref"] = None
@@ -1206,6 +1697,8 @@ class PatternPanel:
         """Clear Selections in a box."""
         if key in self.dirs:
             self.dirs[key]["ref"] = None
+            self.dirs[key]["shown"] = None
+            self.dirs[key].pop("rim", None)
             self.active = key
         elif key in ("upto1", "upto2"):
             self.dirs[key.replace("upto", "dir")]["upto_ref"] = None
@@ -1311,9 +1804,7 @@ class PatternPanel:
             else:
                 self._drop()
         if self.pattern is None:
-            if not self.opened:
-                self.doc.openTransaction(self.TITLE)
-                self.opened = True
+            self._begin_pattern()
             self.before = self.body.Tip
             self.pattern = self.body.newObject(wanted, self.NAME)
             if wanted == self.OWN.type:
@@ -1358,6 +1849,11 @@ class PatternPanel:
     def update(self):
         if self._gone():
             return
+        # A previous partial result cannot be accepted while Full preview
+        # is rebuilding, even if a nested event loop delivers a second click.
+        if getattr(self, "_pending_cut", False):
+            self.ok = False
+        self._pending_cut = False
         try:
             self._native_skip_load()
         except Exception as _fw_err:
@@ -1378,7 +1874,13 @@ class PatternPanel:
         else:
             p = self._make()
             try:
+                try:
+                    self._dimension_refs(p)
+                except Exception as error:
+                    _fw_log("patternpm.py:dimension labels", error)
                 self._up_to_spacing()
+                if self.CIRCULAR:
+                    self._validate_angles()
                 seeds = self.seeds()
                 if p.TypeId == self.OWN.type:
                     own = self.features if self.faces else seeds
@@ -1388,6 +1890,12 @@ class PatternPanel:
                         p.Bodies = [(o, [sub]) for o, sub in self.solids]
                     self.set_own(p)
                     self._read_reach(p)
+                    if self._partial_grid(p):
+                        self.message.clear()
+                        self.message.setStyleSheet("")
+                        self.ok = True
+                        self._show()
+                        return
                 elif self.whole:
                     p.Originals = []
                     p.TransformMode = "Whole shape"
@@ -1422,7 +1930,120 @@ class PatternPanel:
         self._show()
         self._preview()
 
+    def _dimension_refs(self, pattern):
+        """Store only the pick type. Resolve current names from the live sketch
+        when editing. Geometry always comes from the binder's selected edge.
+        """
+        if self.CIRCULAR:
+            return
+        prop = "FwDimensionDirections"
+        saved = list(getattr(pattern, prop, []))
+        if getattr(self, "edited", None) is pattern and not getattr(self, "_guides_loaded", False):
+            self._guides_loaded = True
+            from . import featuredimshow as fd, sketchcenterlines as sc
+            for key in saved:
+                d = self.dirs.get(key)
+                if not d or not d["ref"]:
+                    continue
+                binder, sub = d["ref"]
+                name = getattr(binder, "FwDatumRef", "")
+                source = self.doc.getObject(name) if name else None
+                if not sc.is_companion(source) or not sub.startswith("Edge"):
+                    continue
+                geo = source.GeoIds[int(sub[4:]) - 1]
+                for dim in fd.sketch_dims(source.Sketch):
+                    if fd.guide_line(dim) == geo:
+                        d["guide"] = d["ref"]
+                        d["shown"] = fd.dim_name(dim) or "D%d@%s" % (dim.index + 1, dim.obj.Label)
+                        break
+        keys = [k for k, d in self.dirs.items() if d["ref"] and d.get("guide") == d["ref"] and d.get("shown")]
+        if keys != saved:
+            if prop not in pattern.PropertiesList:
+                pattern.addProperty("App::PropertyStringList", prop, "Pattern", "Directions picked by dimension")
+                pattern.setEditorMode(prop, 2)
+            setattr(pattern, prop, keys)
+
+    def _guide_overlay(self):
+        """Keep the seed's dimensions in this panel after selection clears."""
+        from . import featuredimshow as fd
+        dims = getattr(self, "_guide_dims", None)
+        seed = self.features[0] if len(self.features) == 1 and not self.faces and not self.whole else None
+        if seed is not None and seed.TypeId != "PartDesign::Pocket":
+            seed = None
+        if dims is not None:
+            if seed is not None and dims.feature == seed.Name:
+                return
+            dims.hide()
+            self._guide_dims = None
+        if seed is None or not fd.enabled() or not fd._instant3d_on():
+            return
+        if getattr(self, "_no_guides", None) is seed:
+            return
+        if not any(sk.getConstruction(i) for sk in fd.profile_sketches(seed)
+                   for i in range(sk.GeometryCount)) or not any(
+                       fd.guide_line(dim) is not None for sk in fd.profile_sketches(seed)
+                       for dim in fd.sketch_dims(sk)):
+            self._no_guides = seed
+            return
+        self._guide_dims = fd._Shown()
+        self._guide_dims.show(seed)
+
+    def _guide_press(self, widget, event):
+        dims = getattr(self, "_guide_dims", None)
+        if dims is None or self.active not in self.dirs or self.doc is not App.ActiveDocument:
+            return False
+        from . import featuredimshow as fd
+        if widget is not dims.view.graphicsView().viewport():
+            return False
+        x, y, ratio = fd._coin_pos(widget, event)
+        dim = fd.dim_at(dims.view, x, y, ratio, dims.dims)
+        if dim is None or fd.guide_line(dim) is None:
+            return False
+        key = self.active
+        QtCore.QTimer.singleShot(0, lambda: self._pick_guide(key, dim))
+        return True
+
+    def _pick_guide(self, key, dim):
+        """The dimension and the underlying line drive the same native edge."""
+        if current() is not self or self._gone() or self.active != key:
+            return
+        try:
+            from . import featuredimshow as fd, sketchcenterlines as sc
+            dims = getattr(self, "_guide_dims", None)
+            if dims is None or dim not in dims.dims:
+                return
+            geo = fd.guide_line(dim)
+            if geo is None:
+                return
+            sk = dim.obj
+            self._begin_pattern()
+            helper = sc.companion(sk)
+            if helper is None:
+                helper = sc.make(sk)
+                helper.Visibility = bool(sk.Visibility)
+            elif "Touched" in helper.State:
+                helper.recompute()
+            sub = "Edge%d" % (list(helper.GeoIds).index(geo) + 1)
+            self._add(helper, sub)
+            d = self.dirs[key]
+            if d["ref"] is not None:
+                d["guide"] = d["ref"]
+                d["shown"] = fd.dim_name(dim) or "D%d@%s" % (dim.index + 1, sk.Label)
+            self.update()
+        except Exception as error:
+            _fw_log("patternpm.py:guide selection", error)
+
     def _show(self):
+        if self.CIRCULAR:
+            try:
+                self._rim_overlay()
+            except Exception as error:
+                _fw_log("patternpm.py:rim display", error)
+        else:
+            try:
+                self._guide_overlay()
+            except Exception as error:
+                _fw_log("patternpm.py:guide display", error)
         self.message.setVisible(bool(self.message.text()))
         for key, box in self.boxes.items():
             box.fill(self.dirs[key], self.active == key)
@@ -1443,9 +2064,33 @@ class PatternPanel:
             box.blockSignals(False)
         self.vary_box.setVisible(self.vary or self._vary_ok())     # not greyed: shown where it can work
         self._scope_shown()
+        try:
+            self._sync_callouts()
+        except Exception as error:
+            _fw_log("patternpm.py:direction callout", error)
         dots = getattr(self, "dots", None)
         if dots is not None:
             dots.show(self.active == "skip" and self.ok)
+
+    def _sync_callouts(self):
+        self._span = ()
+        if not self.CIRCULAR and self.active != "skip" and self.dirs["dir1"]["ref"]:
+            try:
+                self._span = self._linear_span()
+            except Exception as error:
+                _fw_log("patternpm.py:preview span", error)
+        if not hasattr(self, "_callouts"):
+            self._callouts = {}
+        for key, d in self.dirs.items():
+            c = self._callouts.get(key)
+            if not d["use"] or d["ref"] is None or d.get("symmetric") or self.active == "skip":
+                if c is not None:
+                    self._callouts.pop(key).remove()
+                continue
+            if c is None or c.panel is None:
+                view = Gui.getDocument(self.doc.Name).activeView()
+                self._callouts[key] = c = _DirectionCallout(self, key, view)
+            c.sync(d)
 
     def _vary_ok(self):
         ""
@@ -1463,14 +2108,21 @@ class PatternPanel:
             shape = f.AddSubShape.copy()
             shape.Placement = f.Placement.multiply(shape.Placement)
             shapes.append((shape, False))
+        # The seed and the pattern math are both in Body coordinates.
+        # Body.Shape has already been moved by Body.Placement.
+        stock = self.before.Shape if self.before is not None else self.body.Shape
+        if self.before is None and not stock.isNull() and not self.body.Placement.isIdentity():
+            # FreeCAD 26.3 returns a read-only shape here.
+            stock = stock.copy()
+            stock.Placement = self.body.Placement.inverse().multiply(stock.Placement)
         if not shapes:
-            return self.body.Shape.BoundBox.Center if not self.body.Shape.isNull() else App.Vector()
+            return stock.BoundBox.Center if not stock.isNull() else App.Vector()
         c = patterns._center(shapes)
         # a Through All cut's tool runs far past the part (its centre was 118 mm above a 10 mm plate, so the
 
         try:
-            if not self.body.Shape.isNull():
-                bb = self.body.Shape.BoundBox
+            if not stock.isNull():
+                bb = stock.BoundBox
                 c = App.Vector(min(max(c.x, bb.XMin), bb.XMax), min(max(c.y, bb.YMin), bb.YMax),
                                min(max(c.z, bb.ZMin), bb.ZMax))
         except Exception as _fw_err:
@@ -1556,30 +2208,195 @@ class PatternPanel:
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
 
+    def _partial_grid(self, p):
+        """A large new round cut can show its tool rims without rebuilding
+        a hidden result for each keystroke. Full preview and OK must still
+        run the ordinary recompute and validity checks before using it.
+        """
+        b = self.before
+        if (self.CIRCULAR or getattr(self, "_building_cut", False)
+                or getattr(self, "edited", None) is not None
+                or self.scope_page is not None or self._ref_seeds()
+                or not self.partial_preview.isChecked()
+                or b is None or p.BaseFeature is not b or self.body.Tip is not p
+                or b.TypeId != "PartDesign::Pocket" or str(b.Type) != "Length"
+                or self.features != [b] or self.faces or self.whole or self.solids
+                or self.vary or self.instances_vary.get("on") or self.skip
+                or self.active == "skip" or self.modified or self.dir2().get("seed")):
+            return False
+        count = self.dirs["dir1"]["count"]
+        if p.UseDirection2:
+            count *= self.dir2()["count"]
+        # A 9 x 4 tray already spends a quarter second per edit building
+        # an invisible solid. Keep the eager path for small patterns.
+        if count < 32:
+            return False
+        # Use exact pitch, including the last instance of a fractional span.
+        base = b.Shape
+        grid = patterns._linear_grid(p, patterns._seeds(p, base), base)
+        if not self._cut_preview(self.ghost, b, (move for _, _, move in grid)):
+            return False
+        p.ViewObject.Visibility = False
+        b.ViewObject.Visibility = True
+        self._pending_cut = True
+        return True
+
+    @staticmethod
+    def _pocket_rims(base, circle):
+        """Closed edges belonging to the actual seed wall in the body."""
+        import Part
+        axis = base.Placement.Rotation.multVec(circle.Axis)
+        origin = base.Placement.multVec(circle.Location)
+        for face in base.Shape.Faces:
+            if not isinstance(face.Surface, Part.Cylinder):
+                continue
+            rims = []
+            for edge in face.Edges:
+                if not edge.isClosed():
+                    continue
+                curve = edge.Curve
+                if (isinstance(curve, Part.Circle) and abs(curve.Radius - circle.Radius) < 1.e-6
+                        and (curve.Location - origin).cross(axis).Length < 1.e-5
+                        and curve.Axis.cross(axis).Length < 1.e-6):
+                    rims.append(edge)
+            if len(rims) == 2:
+                return rims
+        return []
+
+    def _cut_preview(self, ghost, base, moves=None):
+        """Draw copies of a circular pocket in the existing unpickable overlay.
+
+        Result minus base has no faces for a cut. Repeat the two tool rims
+        instead, including overlapping instances in a close-spaced pattern.
+        Only rigid copies of a single round cutting tool qualify here.
+        """
+        if (base.TypeId != "PartDesign::Pocket" or self.features != [base]
+                or self.faces or self.whole or self.solids or self.vary
+                or getattr(self, "instances_vary", {}).get("on") or ghost.root is None):
+            return False
+        try:
+            import Part
+            from pivy import coin
+            tool = base.AddSubShape
+            if tool.isNull() or tool.countElement("Face") != 3:
+                return False
+            rims = [e for e in tool.Edges if e.isClosed() and isinstance(e.Curve, Part.Circle)]
+            if (len(rims) != 2 or not any(isinstance(f.Surface, Part.Cylinder) for f in tool.Faces)):
+                return False
+            # One line set for all instances. The depth bias keeps coplanar
+            # circles readable while the original solid occludes the far rim.
+            placement = base.Placement
+            if self.CIRCULAR:
+                # A Through All tool extends far beyond the part. The wall
+                # of the seed pocket has the actual entry and exit rims.
+                rims = self._pocket_rims(base, rims[0].Curve)
+                if not rims:
+                    return False
+                placement = App.Placement()  # already in body coordinates
+            loops = [edge.discretize(Number=65) for edge in rims]
+            frame = self.body.Placement
+            parent = self.body.getParentGeoFeatureGroup()
+            while parent is not None:
+                frame = parent.Placement.multiply(frame)
+                parent = parent.getParentGeoFeatureGroup()
+            points, lengths = [], []
+            for move in self.placements() if moves is None else moves:
+                matrix = frame.multiply(move).multiply(placement).toMatrix()
+                for loop in loops:
+                    points.extend(tuple(matrix.multVec(v)) for v in loop)
+                    lengths.append(len(loop))
+            if not lengths:
+                return False
+            node = coin.SoSeparator()
+            node.setName("FWPatternCutRims")
+            color = coin.SoBaseColor()
+            color.rgb.setValue(1.0, 0.91, 0.08)
+            style = coin.SoDrawStyle()
+            style.lineWidth = 1.5 * Gui.getMainWindow().devicePixelRatioF()
+            depth = coin.SoDepthBuffer()
+            depth.range.setValue(0.0, 0.9999)
+            if self.CIRCULAR:
+                depth.function.setValue(coin.SoDepthBuffer.ALWAYS)
+                depth.write = False
+            coords = coin.SoCoordinate3()
+            coords.point.setValues(0, len(points), points)
+            lines = coin.SoLineSet()
+            lines.numVertices.setValues(0, len(lengths), lengths)
+            for child in (color, style, depth, coords, lines):
+                node.addChild(child)
+            ghost.show([])
+            ghost.body.addChild(node)
+            return True
+        except Exception as error:
+            _fw_log("patternpm.py:round cut preview", error)
+            return False
+
     def _preview(self):
         """Partial preview: the part as it was, the copies drawn as a ghost; Full: the result (pkg123)."""
         g = getattr(self, "ghost", None)
         if g is None:
             return
+        if getattr(self, "_pending_cut", False) and not self.partial_preview.isChecked():
+            self.update()
+            return
         p, b = self.pattern, self.before
         try:
+            if (self.CIRCULAR and p is not None and self.ok and b is not None
+                    and self._cut_preview(g, b)):
+                p.ViewObject.Visibility = False
+                b.ViewObject.Visibility = True
+                return
             if p is None or not self.ok or not self.partial_preview.isChecked() or b is None:
                 g.show([])
                 if p is not None:
-                    p.ViewObject.Visibility = True
+                    # An invalid reference can leave the preview empty or
+                    # holding stale geometry. Keep the seed available to pick.
+                    show_seed = not self.ok and b is not None
+                    p.ViewObject.Visibility = not show_seed
                     if b is not None:
-                        b.ViewObject.Visibility = False
+                        b.ViewObject.Visibility = show_seed
                 return
-            extra = p.Shape.cut(b.Shape)
-            g.show([extra] if not extra.isNull() else [])
+            if self.CIRCULAR or not self._cut_preview(g, b):
+                extra = p.Shape.cut(b.Shape)
+                g.show([extra] if not extra.isNull() else [])
             p.ViewObject.Visibility = False
             b.ViewObject.Visibility = True
         except Exception as _fw_err:
             _fw_log("patternpm.py:1110", _fw_err)
 
-    def _close(self):
+    def _page_destroyed(self, *args):
+        # Gui.Control.closeDialog can remove the page without OK or Cancel.
+        # Let Qt finish destruction before changing a document or its views.
+        if not getattr(self, "_finished", False):
+            QtCore.QTimer.singleShot(0, self._abandoned)
+
+    def _abandoned(self):
+        if getattr(self, "_finished", False):
+            return
+        self._finished = True
+        try:
+            step = getattr(self, "_own_step", None)
+            if (step and current() in (None, self) and self.doc in App.listDocuments().values()
+                    and self.doc.HasPendingTransaction and step == App.getActiveTransaction()):
+                self._rollback()
+        except Exception as error:
+            _fw_log("patternpm.py:abandoned pattern", error)
+        finally:
+            self._close(external=True)
+
+    def _close(self, external=False):
         global _current
-        _current = None
+        self._finished = True
+        if external:
+            self.ok = self.opened = self._pending_cut = False
+        if _current is self:
+            _current = None
+        for c in getattr(self, "_callouts", {}).values():
+            c.remove()
+        self._callouts = {}
+        if getattr(self, "_guide_dims", None) is not None:
+            self._guide_dims.hide()
+            self._guide_dims = None
         try:
             self.ghost.remove()
         except Exception as _fw_err:
@@ -1589,7 +2406,8 @@ class PatternPanel:
         except Exception as _fw_err:
             _fw_log("patternpm.py:dots", _fw_err)
         try:
-            if self.pattern is not None and self.pattern.ViewObject is not None:
+            from . import teardown
+            if not external and teardown.alive(self.pattern) and self.pattern.ViewObject is not None:
                 self.pattern.ViewObject.Visibility = True
                 if self.before is not None:
                     self.before.ViewObject.Visibility = False
@@ -1618,9 +2436,25 @@ class PatternPanel:
             Gui.Selection.removeObserver(self)
         except Exception as _fw_err:
             _fw_log("patternpm.py:1135", _fw_err)
-        Gui.Control.closeDialog()
+        if not external:
+            Gui.Control.closeDialog()
 
     def accept(self):
+        if getattr(self, "_finished", False) or getattr(self, "_building_cut", False):
+            return False
+        for c in list(getattr(self, "_callouts", {}).values()):
+            for field in (c.value, c.count):
+                if _typing(field):
+                    field.interpretText()
+        if getattr(self, "_pending_cut", False):
+            self._building_cut = True
+            self.ok = False
+            try:
+                self.update()
+            finally:
+                self._building_cut = False
+            if self._gone() or self._pending_cut:
+                return False
         if not self.ok:
             return False
         self.remember()
@@ -1629,6 +2463,13 @@ class PatternPanel:
         return True
 
     def reject(self):
+        if getattr(self, "_finished", False):
+            return False
+        self._rollback()
+        self._close()
+        return True
+
+    def _rollback(self):
         names = _names(self.pattern, getattr(self, "edited", None))
         if self.opened:
             self.doc.abortTransaction()
@@ -1639,8 +2480,6 @@ class PatternPanel:
             self.body.Tip.ViewObject.Visibility = True
         except Exception as _fw_err:
             _fw_log("patternpm.py:1153", _fw_err)
-        self._close()
-        return True
 
     def remember(self):
         pass
@@ -1894,6 +2733,33 @@ class LinearPanel(_VaryMixin, PatternPanel):
     ICON = "FEATURES_LINEAR_PATTERN"
     ASK_DIRECTION = "Select an edge, axis or face for Direction 1."
 
+    def _linear_span(self):
+        # Bound the actual spacing along each axis without visiting the grid.
+        # The callout timer only needs to project the resulting four corners.
+        points = [self.seed_centre()]
+        dirs = self.dirs["dir1"], self.dir2()
+        for axis, d in enumerate(dirs, 1):
+            if not d["use"] or not d["ref"] or d["count"] <= 1:
+                continue
+            last = d["count"] - 1
+            distances = [0., self._vary_spacing(d["value"], last, axis)]
+            if self.instances_vary.get("on"):
+                inc = self.instances_vary["VarySpacing%d" % axis]
+                if inc < 0:
+                    # A decreasing gap can turn the array back on itself.
+                    peak = round(0.5 - d["value"] / inc)
+                    if 0 < peak < last:
+                        distances.append(self._vary_spacing(d["value"], peak, axis))
+                for (i, j), mod in self.modified.items():
+                    if not (1 <= i <= dirs[0]["count"] and 1 <= j <= (dirs[1]["count"] if dirs[1]["use"] else 1)):
+                        continue
+                    k = (i if axis == 1 else j) - 1
+                    distances.append(self._vary_spacing(d["value"], k, axis) + mod["offset%d" % axis])
+            direction = patterns.direction_of(*d["ref"]) * (-1 if d["reverse"] else 1)
+            points = [p + direction * distance for distance in (min(distances), max(distances)) for p in points]
+        frame = self.body.getGlobalPlacement()
+        return tuple(frame.multVec(p) for p in points)
+
     def dir2(self):
         ""
 
@@ -1955,44 +2821,31 @@ class LinearPanel(_VaryMixin, PatternPanel):
         self._vary_setup(doc, body, picks)
 
     def placements(self):
-        d1, d2 = self.dirs["dir1"], self.dir2()
-        if d1["ref"] is None:
-            return []
-        v1 = patterns.direction_of(*d1["ref"]) * (-1 if d1["reverse"] else 1)
-        n1, s1 = d1["count"], d1["value"]
-        v2, n2, s2 = None, 1, 0.0
-        if d2["use"] and d2["ref"] is not None:
-            v2 = patterns.direction_of(*d2["ref"]) * (-1 if d2["reverse"] else 1)
-            n2, s2 = d2["count"], d2["value"]
-        out = []
-        for i in range(n1):
-            for j in range(n2):
-                if (i == 0 and j == 0) or (i + 1, j + 1) in self.skip or (d2.get("seed") and i > 0 and j > 0):
-                    continue
-                move = v1 * (s1 * i) + (v2 * (s2 * j) if v2 is not None else App.Vector())
-                move = move + self._mod_move((i + 1, j + 1), v1, v2)
-                out.append(App.Placement(move, App.Rotation()))
-        return out
+        return [place for _, place in self._grid_sites(self.skip)]
 
     def sites(self):
+        return list(self._grid_sites(()))
+
+    def _grid_sites(self, skip):
         d1, d2 = self.dirs["dir1"], self.dir2()
         if d1["ref"] is None:
-            return []
+            return
         v1 = patterns.direction_of(*d1["ref"]) * (-1 if d1["reverse"] else 1)
-        n1, s1 = d1["count"], d1["value"]
-        v2, n2, s2 = None, 1, 0.0
+        v2, n2 = None, 1
         if d2["use"] and d2["ref"] is not None:
             v2 = patterns.direction_of(*d2["ref"]) * (-1 if d2["reverse"] else 1)
-            n2, s2 = d2["count"], d2["value"]
-        out = []
-        for i in range(n1):
-            for j in range(n2):
-                if (i == 0 and j == 0) or (d2.get("seed") and i > 0 and j > 0):
+            n2 = d2["count"]
+        # A seed-only array is two arms, not a full grid.
+        for i in range(d1["count"]):
+            first = v1 * self._vary_spacing(d1["value"], i, 1)
+            for j in range(1 if i and d2.get("seed") else n2):
+                key = (i + 1, j + 1)
+                if key == (1, 1) or key in skip:
                     continue
-                move = v1 * (s1 * i) + (v2 * (s2 * j) if v2 is not None else App.Vector())
-                move = move + self._mod_move((i + 1, j + 1), v1, v2)
-                out.append(((i + 1, j + 1), App.Placement(move, App.Rotation())))
-        return out
+                move = first + self._mod_move(key, v1, v2)
+                if v2 is not None:
+                    move = move + v2 * self._vary_spacing(d2["value"], j, 2)
+                yield key, App.Placement(move, App.Rotation())
 
     def instance_at(self, point):
         d1, d2 = self.dirs["dir1"], self.dir2()
@@ -2000,14 +2853,43 @@ class LinearPanel(_VaryMixin, PatternPanel):
             return None
         rel = point - self.seed_centre()
         v1 = patterns.direction_of(*d1["ref"]) * (-1 if d1["reverse"] else 1)
-        i = int(round(rel.dot(v1) / d1["value"])) if d1["value"] > 0 else 0
-        j = 0
-        if d2["use"] and d2["ref"] is not None and d2["value"] > 0:
+        v2 = None
+        if d2["use"] and d2["ref"] is not None:
             v2 = patterns.direction_of(*d2["ref"]) * (-1 if d2["reverse"] else 1)
-            j = int(round(rel.dot(v2) / d2["value"]))
-        i = min(max(i, 0), d1["count"] - 1)
-        j = min(max(j, 0), (d2["count"] - 1) if d2["use"] else 0)
-        return (i + 1, j + 1)
+
+        def nearest(d, value, direction):
+            if self.instances_vary.get("on"):
+                return min(range(d["count"]), key=lambda k: abs(
+                    self._vary_spacing(d["value"], k, direction) - value))
+            k = round(value / d["value"]) if d["value"] > 0 else 0
+            return min(max(k, 0), d["count"] - 1)
+
+        x, y = rel.dot(v1), rel.dot(v2) if v2 is not None else 0
+        arms = d2.get("seed") and v2 is not None
+        if v2 is not None and not arms:
+            # Solve for both distances in the (possibly oblique) basis.
+            cosine = v1.dot(v2)
+            det = 1 - cosine * cosine
+            if det > 1e-12:
+                x, y = (x - cosine*y) / det, (y - cosine*x) / det
+        i = nearest(d1, x, 1)
+        j = nearest(d2, y, 2) if v2 is not None else 0
+        candidates = [(i, 0), (0, j)] if arms else [(i, j)]
+        if self.instances_vary.get("on"):
+            for a, b in self.modified:
+                if (1 <= a <= d1["count"] and 1 <= b <= (d2["count"] if v2 is not None else 1)
+                        and not (arms and a > 1 and b > 1)):
+                    candidates.append((a - 1, b - 1))
+        best, distance = (1, 1), rel.Length
+        for i, j in candidates:
+            key = (i + 1, j + 1)
+            move = v1 * self._vary_spacing(d1["value"], i, 1) + self._mod_move(key, v1, v2)
+            if v2 is not None:
+                move = move + v2 * self._vary_spacing(d2["value"], j, 2)
+            delta = (rel - move).Length
+            if delta < distance:
+                best, distance = key, delta
+        return best
 
     def skip_name(self, ij):
         return "(%d, %d)" % ij
@@ -2052,6 +2934,13 @@ class LinearPanel(_VaryMixin, PatternPanel):
             p.Mode2 = "Spacing"
             p.Offset2 = d2["value"]
             p.Occurrences2 = d2["count"]
+            # FreeCAD 26.3 starts Direction 2 with a zero spacing override.
+            # It stacks row two on the seed even with a positive Offset2.
+            # -1 follows the pitch. Preserve explicit nonuniform spacings.
+            gaps = getattr(p, "Spacings2", ())
+            if (gaps and gaps[0] == 0 and d2["value"] > 0
+                    and all(gap == -1 for gap in gaps[1:])):
+                p.Spacings2 = [-1.0] * len(gaps)
         else:
             p.Direction2 = None
             p.Occurrences2 = 1
@@ -2074,9 +2963,11 @@ class CircularPanel(_VaryMixin, PatternPanel):
 
     def make_dirs(self):
         p = _params()
-        d = _direction(p.GetFloat("CircularAngle", 360.0), p.GetInt("CircularInstances", 4))
-        d["equal"] = p.GetBool("CircularEqual", True)
-        d2 = _direction(p.GetFloat("CircularAngle", 360.0), 2, use=False)
+        equal = p.GetBool("CircularEqual", False)
+        angle = p.GetFloat("CircularAngle", 360.0 if equal else 15.0)
+        d = _direction(angle, p.GetInt("CircularInstances", 2))
+        d["equal"] = equal
+        d2 = _direction(angle, 2, use=False)
         d2["equal"] = d["equal"]
         return {"dir1": d, "dir2": d2}
 
@@ -2087,6 +2978,112 @@ class CircularPanel(_VaryMixin, PatternPanel):
     def missing(self):
         text = super().missing()
         return text
+
+    def angle_mode(self, key, equal):
+        """The total sweep and the angle per copy are different inputs."""
+        d = self.dirs[key]
+        if equal == d["equal"]:
+            return
+        if equal:
+            if 0 < d["value"] < 360:
+                d["pitch"] = d["value"]
+            d["value"] = 360.0
+        else:
+            d["value"] = d.get("pitch", 360.0 / max(2, d["count"]))
+        self.set_value(key, "equal", equal)
+
+    # The shape depends on an origin line, never an unstable edge index.
+    # Keep only numbers for the chosen circle, and verify it again on edit.
+    _rim_memory = {}
+
+    def _remember_rim(self, d):
+        stamp = patterns._stamp(self.pattern)
+        if not stamp:
+            return
+        cache = self._rim_memory
+        cache.pop(stamp, None)
+        ring = d.get("rim")
+        if ring and ring[0] == d["ref"]:
+            ref, center, axis, radius = ring
+            if len(cache) >= 64:
+                cache.pop(next(iter(cache)))
+            cache[stamp] = (ref[0].Name, tuple(center), radius)
+
+    def _restore_rim(self, d):
+        import Part
+        saved = self._rim_memory.get(patterns._stamp(self.edited))
+        ref = d["ref"]
+        if not saved or not ref or ref[1] or saved[0] != ref[0].Name or self.before is None:
+            return
+        shape = self.before.Shape
+        if shape.isNull() or shape.countElement("Edge") > 96:
+            return
+        point, normal = patterns.axis_of(*ref)
+        center = App.Vector(*saved[1])
+        if (center - point).cross(normal).Length > 1.e-6:
+            return
+        for edge in shape.Edges:
+            if edge.isClosed():
+                c = edge.Curve
+                if (isinstance(c, Part.Circle) and c.Axis.cross(normal).Length < 1.e-7
+                        and (c.Location - center).Length < 1.e-6 and abs(c.Radius - saved[2]) < 1.e-6):
+                    d["rim"] = (ref, c.Location, c.Axis, c.Radius)
+                    return
+
+    def _rim_overlay(self):
+        import Part
+        d = self.dirs["dir1"]
+        if getattr(self, "edited", None) is not None and not getattr(self, "_rim_checked", False):
+            self._rim_checked = True
+            self._restore_rim(d)
+        ring = d.get("rim")
+        if not ring or ring[0] != d["ref"]:
+            if getattr(self, "_drawn_rim", None) is not None:
+                self.ghost.guides.removeAllChildren()
+                self._drawn_rim = None
+            return
+        d["shown"] = "Edge<1>"
+        if self.ghost.root is None:
+            return
+        _, center, normal, radius = ring
+        frame = self.body.getGlobalPlacement()
+        key = (tuple(center), tuple(normal), radius, tuple(frame.Base), frame.Rotation.Q)
+        if key == getattr(self, "_drawn_rim", None):
+            return
+        paths = [Part.Circle(center, normal, radius).toShape().discretize(Number=193)]
+        rim = _guide_lines("FWCircularRim", frame, paths, (.08, .5, 1.), 1.5)
+        mark = _turn_paths(center, (paths[0][0] - center) * .015, normal)
+        dot = _guide_lines("FWCircularCenter", frame, mark, (.75, .76, .78))
+        guides = self.ghost.guides
+        guides.removeAllChildren()
+        guides.addChild(rim)
+        guides.addChild(dot)
+        self._drawn_rim = key
+
+    def _orient_pick(self, direction, obj, sub):
+        # A round edge at the origin may resolve to the opposite datum
+        # axis. Keep the stable datum, but retain the picked sense.
+        ref = direction["ref"]
+        if not ref or ref[1] or not sub or _body_of(obj) is not self.body:
+            return
+        try:
+            picked = obj.Shape.getElement(sub)
+            surface = picked.Curve if sub.startswith("Edge") else picked.Surface
+            axis = getattr(surface, "Axis", None)
+            if axis is not None and hasattr(surface, "Radius"):
+                if sub.startswith("Edge") and picked.isClosed():
+                    direction["rim"] = (ref, surface.Location, axis, surface.Radius)
+                direction["reverse"] = patterns.axis_of(*ref)[1].dot(axis) < 0
+        except Exception as error:
+            _fw_log("patternpm.py:axis orientation", error)
+
+    def _validate_angles(self):
+        if self.modified or self.instances_vary.get("on"):
+            return
+        for d in self.dirs.values():
+            if (d["use"] and not d.get("symmetric") and not d["equal"]
+                    and d["count"] > 1 and abs(d["value"] - 360.0) < 1.e-7):
+                raise ValueError("A 360° step repeats the original. Use Equal spacing for a full circle.")
 
     def _step(self, d=None):
         d = self.dirs["dir1"] if d is None else d
@@ -2175,12 +3172,32 @@ class CircularPanel(_VaryMixin, PatternPanel):
         if seed.Length < 1e-9 or rel.Length < 1e-9:
             return None
         angle = math.degrees(math.atan2(axis.dot(seed.cross(rel)), seed.dot(rel)))
-        k = int(round(angle / step))
-        if k < 0 and not d2["use"]:
-            k = k % max(int(round(360.0 / step)), 1) if abs(d["value"] - 360.0) < 1e-6 else 0
-        if k == 0:
-            return (1, 1)
-        return (k + 1, 1) if k > 0 else (k - 1, 1)
+        # Compare with the actual instance angles, including skipped sites
+        # so they can be restored. atan2 wraps at 180 degrees, and the
+        # opposite direction may have an independent pitch and count.
+        best, distance = (1, 1), abs(angle)
+        for direction, settings in ((1, d), (2, d2)):
+            if direction == 2 and not settings["use"]:
+                continue
+            if direction == 2 and settings.get("symmetric"):
+                settings = d
+            pitch = self._step(settings)
+            sign = 1 if direction == 1 else -1
+            last = settings["count"] - 1
+            if last < 1:
+                continue
+            if not self.instances_vary.get("on") and pitch > 0 and last * pitch <= 360.0:
+                nearest = round((sign * angle % 360.0) / pitch)
+                candidates = (min(last, max(1, nearest)),)
+            else:
+                candidates = range(1, last + 1)
+            for k in candidates:
+                key = (sign * (k + 1), 1)
+                turn = self._vary_spacing(pitch, k, direction) + self._mod_turn(key)
+                delta = abs(math.remainder(angle - sign * turn, 360.0))
+                if delta < distance - 1e-9:
+                    best, distance = key, delta
+        return best
 
     def skip_name(self, ij):
         k = ij[0]
@@ -2209,6 +3226,7 @@ class CircularPanel(_VaryMixin, PatternPanel):
     def remember(self):
         p = _params()
         d = self.dirs["dir1"]
+        self._remember_rim(d)
         p.SetFloat("CircularAngle", d["value"])
         p.SetInt("CircularInstances", d["count"])
         p.SetBool("CircularEqual", d["equal"])
@@ -2240,7 +3258,8 @@ class _Command:
                 return
             Gui.runCommand(self.NATIVE, 0)
             return
-        picks = mirrorpm.preselected(doc)     # a feature and its own edge stay two picks
+        from . import featuredimshow
+        picks = featuredimshow.cut_row_picks(mirrorpm.preselected(doc))
         panel = self.PANEL
         QtCore.QTimer.singleShot(0, lambda: Gui.Control.showDialog(panel(doc, body, picks)))
 

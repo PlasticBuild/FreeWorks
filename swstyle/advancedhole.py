@@ -175,6 +175,18 @@ def _points(obj, face):
     return out or [face.CenterOfMass]
 
 
+def _face_tool(stack, through, origin, inward):
+    """Extend only the mouth outside the stock. Depth zero is the picked face."""
+    points, _ = _profile(stack, through)
+    if not points:
+        return None
+    radius = points[0][0]
+    # Keep the on-face point on a sloped wall so the diameter of a
+    # countersink or taper stays exact. A straight wall needs no seam.
+    start = 1 if len(points) > 1 and points[1][0] == radius else 0
+    return _solid([(radius, -0.01)] + points[start:], origin, inward)
+
+
 def _advanced_hole(obj, base):
     picked = sf.elements(obj, "Face")
     if not picked:
@@ -193,16 +205,13 @@ def _advanced_hole(obj, base):
     for point in _points(obj, face):
         top = point - out * out.dot(point - face.Surface.Position)    # onto the face plane
         if near:
-            pts, _ = _profile(near, through)
-            tools.append(_solid([(r, d - 0.01) if i == 0 else (r, d) for i, (r, d) in enumerate(pts)],
-                                top - down * 0.01, down))
+            tools.append(_face_tool(near, through, top, down))
         if far:
             # the far face: where a line down the axis leaves the part
             line = Part.LineSegment(top, top + down * through).toShape()
             hits = line.common(base)
             exit_point = max((v.Point for v in hits.Vertexes), key=lambda p: (p - top).Length) if hits.Vertexes else top + down * through
-            pts, _ = _profile(far, through)
-            tools.append(_solid(pts, exit_point + down * 0.01, -down))
+            tools.append(_face_tool(far, through, exit_point, -down))
     tools = [t for t in tools if t is not None]
     if not tools:
         return None, None
@@ -256,7 +265,8 @@ def rows(text):
 
 
 def _number(value):
-    return ("%.4f" % value).rstrip("0").rstrip(".")
+    # Elements is the feature definition. Preserve the editor precision.
+    return ("%.10f" % value).rstrip("0").rstrip(".")
 
 
 def _line(row):
@@ -404,6 +414,14 @@ class Panel(sf.Panel):
         lst.setObjectName("SWAdvancedHole_%sList" % side.title())
         lst.setToolTip(tr("Elements from the face into the part. Select one to edit it."))
         lst.setMaximumHeight(96)
+        lst.setWordWrap(True)
+        lst.setTextElideMode(QtCore.Qt.ElideNone)
+        from . import pmlength
+        # Render from the feature's exact sizes, even while another part
+        # is active. The generic table converter must leave these rows alone.
+        lst.setProperty(pmlength.KEEP, True)
+        lst._refresh_document_units = self._refresh_element_units
+        pmlength.watch_view_editor(lst)
         lst.currentRowChanged.connect(lambda row, s=side: self._pick_row(s, row))
         layout.addRow(lst)
         row = QtWidgets.QHBoxLayout()
@@ -509,26 +527,28 @@ class Panel(sf.Panel):
             source = fit + " fit"
             caption = tr(source)
             self.e_fit.addItem(fit if caption == source else caption, fit)
-        self.e_diameter = QtWidgets.QDoubleSpinBox()
-        self.e_diameter.setObjectName("SWAdvancedHole_Diameter")
-        self.e_diameter.setRange(0.01, 10000.0)
-        self.e_diameter.setDecimals(3)
-        self.e_diameter.setSuffix(" mm")
+        # A live valueChanged rewrites the whole element stack. Take
+        # the complete edit before updating the preview, including units.
+        from .filletpm import _spin
+        self.e_diameter = _spin(None, "SWAdvancedHole_Diameter", "mm", 0.01, 10000.0)
+        self.e_diameter.setDecimals(10)
         self.e_end = QtWidgets.QComboBox()
         self.e_end.setObjectName("SWAdvancedHole_End")
         for end in ("Blind", "Through All"):
             self.e_end.addItem(tr(end), end)
-        self.e_amount = QtWidgets.QDoubleSpinBox()
-        self.e_amount.setObjectName("SWAdvancedHole_Depth")
-        self.e_amount.setRange(0.01, 10000.0)
-        self.e_amount.setDecimals(3)
+        self.e_depth = _spin(None, "SWAdvancedHole_Depth", "mm", 0.01, 10000.0)
+        self.e_depth.setDecimals(10)
+        self.e_angle = _spin(None, "SWAdvancedHole_Angle", "deg", 0.01, 179.99999999)
+        self.e_angle.setDecimals(10)
+        self.e_amount = self.e_depth
         layout.addRow(tr("Element Type"), self.e_type)
         layout.addRow(tr("Standard"), self.e_standard)
         layout.addRow(tr("Size"), self.e_size)
         layout.addRow(tr("Fit"), self.e_fit)
         layout.addRow(tr("Diameter"), self.e_diameter)
         layout.addRow(tr("End Condition"), self.e_end)
-        layout.addRow(tr("Depth"), self.e_amount)
+        layout.addRow(tr("Depth"), self.e_depth)
+        layout.addRow(tr("Angle"), self.e_angle)
         self.e_layout = layout
         self.e_type.currentIndexChanged.connect(lambda *a: self._edit("type"))
         self.e_standard.currentIndexChanged.connect(lambda *a: self._edit("standard"))
@@ -536,7 +556,8 @@ class Panel(sf.Panel):
         self.e_fit.currentIndexChanged.connect(lambda *a: self._edit("fit"))
         self.e_diameter.valueChanged.connect(lambda *a: self._edit("diameter"))
         self.e_end.currentIndexChanged.connect(lambda *a: self._edit("end"))
-        self.e_amount.valueChanged.connect(lambda *a: self._edit("amount"))
+        for box in (self.e_depth, self.e_angle):
+            box.valueChanged.connect(lambda value, source=box: self._edit("amount") if source is self.e_amount else None)
 
     def active_element(self):
         stack = self._stack(self.side)
@@ -544,6 +565,12 @@ class Panel(sf.Panel):
 
     def _show_spec(self):
         row = self.active_element()
+        sink = row is not None and row["type"] == "Countersink"
+        self.e_amount = self.e_angle if sink else self.e_depth
+        for box in (self.e_depth, self.e_angle):
+            visible = box is self.e_amount and (row is None or sink or row["amount"] is not None)
+            box.setVisible(visible)
+            self.e_layout.labelForField(box).setVisible(visible)
         widgets = (self.e_type, self.e_standard, self.e_size, self.e_fit, self.e_diameter, self.e_end, self.e_amount)
         for w in widgets:
             w.setEnabled(row is not None)
@@ -562,15 +589,10 @@ class Panel(sf.Panel):
             self.e_fit.setEnabled(has_fit(row))
             self.e_diameter.setValue(row["diameter"])
             self.e_diameter.setEnabled(not row["standard"])
-            sink = row["type"] == "Countersink"
             self.e_end.setVisible(not sink)
             self.e_layout.labelForField(self.e_end).setVisible(not sink)
             end = "Through All" if row["amount"] is None and not sink else "Blind"
             self.e_end.setCurrentIndex(self.e_end.findData(end))
-            self.e_layout.labelForField(self.e_amount).setText(tr("Angle" if sink else "Depth"))
-            self.e_amount.setSuffix(" \u00b0" if sink else " mm")
-            self.e_amount.setVisible(sink or row["amount"] is not None)
-            self.e_layout.labelForField(self.e_amount).setVisible(sink or row["amount"] is not None)
             if row["amount"] is not None:
                 self.e_amount.setValue(row["amount"])
         finally:
@@ -618,6 +640,25 @@ class Panel(sf.Panel):
             row["amount"] = self.e_amount.value()
         self._write()
 
+    def _take_dimensions(self):
+        # These custom rows are outside simplefeature.Panel.widgets.
+        # The green check can arrive before Qt moves keyboard focus.
+        for box in (self.e_diameter, self.e_amount):
+            if box.isHidden() or not box.isEnabled():
+                continue
+            if not box._valid_entry():
+                box.setFocus()
+                box.selectAll()
+                return False
+            if box._typed_size or box.lineEdit().isModified():
+                box.interpretText()
+        return True
+
+    def accept(self):
+        if not self._take_dimensions():
+            return False
+        return super().accept()
+
     # ---- the stored text
     def _write(self):
         self.obj.Elements = text(self.near, self.far)
@@ -629,14 +670,38 @@ class Panel(sf.Panel):
         self._preview()
         self._show()
 
+    def _element_units(self, active=None, display=None, precision=None):
+        from . import pmlength
+        owner = self.obj.Document
+        unit = display if owner is active and display else pmlength.unit(owner)
+        return (unit, pmlength._places(owner, "length", precision),
+                pmlength._places(owner, "angle", precision))
+
+    def _refresh_element_units(self, active=None, display=None, precision=None):
+        settings = self._element_units(active, display, precision)
+        if settings == getattr(self, "_list_units", None):
+            return
+        for side, (lst, *_rest) in self.lists_ui.items():
+            for i, row in enumerate(self._stack(side)):
+                item = lst.item(i)
+                if item is not None:
+                    label = _row_text(row, settings)
+                    item.setText(label)
+                    item.setToolTip(label)
+        self._list_units = settings
+
     def _fill(self):
+        self._list_units = self._element_units()
         self._filling = True
         try:
             for side in ("near", "far"):
                 lst, add, delete, holder = self.lists_ui[side]
                 lst.clear()
                 for r in self._stack(side):
-                    lst.addItem(_row_text(r))
+                    label = _row_text(r, self._list_units)
+                    item = QtWidgets.QListWidgetItem(label)
+                    item.setToolTip(label)
+                    lst.addItem(item)
                 if side == "far":
                     on = self.far_on.isChecked()
                     lst.setVisible(on)
@@ -649,12 +714,20 @@ class Panel(sf.Panel):
         self._show_spec()
 
 
-def _row_text(row):
+def _row_text(row, settings):
+    from . import pmlength
+    from .filletpm import _LengthSpin
+    (symbol, factor), places, degrees = settings
+
+    def length(value):
+        return _LengthSpin.text_of(value, (factor, symbol), places=places)
+
     if row["type"] == "Countersink":
-        end = "%s\u00b0" % _number(row["amount"] if row["amount"] is not None else 90.0)
+        angle = row["amount"] if row["amount"] is not None else 90.0
+        end = pmlength._shown(angle, degrees) + "deg"
     else:
-        end = tr("Through All") if row["amount"] is None else tr("%s deep") % _number(row["amount"])
-    size = ("%s %s" % (row["standard"], row["size"])) if row["standard"] else "\u00d8%s" % _number(row["diameter"])
+        end = tr("Through All") if row["amount"] is None else (tr("%s deep") % length(row["amount"])).replace(" ", "\u00a0")
+    size = ("%s %s" % (row["standard"], row["size"])) if row["standard"] else "\u00d8" + length(row["diameter"])
     return "%s  %s  %s" % (tr(row["type"]), size, end)
 
 

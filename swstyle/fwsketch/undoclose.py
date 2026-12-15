@@ -59,12 +59,15 @@ def _in_edit(doc):
         return False
 
 
-def _follow(doc_name, undo):
-    if _busy[0]:
+def _follow(doc_name, undo, doc):
+    # Recheck the original instance on every retry. A replacement with
+    # the same internal name must never inherit this Undo or Redo.
+    if _busy[0] or App.listDocuments().get(doc_name) is not doc:
         return
-    try:
-        doc = App.getDocument(doc_name)
-    except Exception:
+    # A grouped Redo can dispatch this timer from inside a boolean cut.
+    # Wait until the active rebuild finishes before checking sketch changes.
+    if getattr(doc, "Recomputing", False):
+        QtCore.QTimer.singleShot(80, lambda: _follow(doc_name, undo, doc))
         return
     _busy[0] = True
     try:
@@ -128,7 +131,7 @@ class _Watch:
         except Exception:
             return
         # after FreeCAD has finished its own step
-        QtCore.QTimer.singleShot(0, lambda: _follow(name, undo))
+        QtCore.QTimer.singleShot(0, lambda: _follow(name, undo, doc))
 
 
 def start():

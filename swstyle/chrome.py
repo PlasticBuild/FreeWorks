@@ -21,6 +21,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import catalog, icons, paths, style
+from .namedviews import STANDARD as _STANDARD_CAMERAS
 from .widgets import CommandButton, FlatButton, alive, popup_menu, pt, scaled, ui_font, ui_scale
 
 Qt = QtCore.Qt
@@ -298,7 +299,7 @@ STANDARD_VIEWS = (
     ("*Left", (-0.5, 0.5, 0.5, -0.5)),
     ("*Isometric", (0.424708, 0.17592, 0.339851, 0.820473)),
     ("*Dimetric", (0.567952, 0.103751, 0.146726, 0.803205)),
-    ("*Trimetric", (0.446015, 0.119509, 0.229575, 0.856787)),
+    ("*Trimetric", _STANDARD_CAMERAS["Trimetric"]),
 )
 # Half a degree: FreeCAD's view animations end exactly on the standard orientation.
 _SAME_VIEW = math.cos(math.radians(0.5) / 2.0)
@@ -2031,6 +2032,9 @@ class RebuildIndicator(QtWidgets.QToolButton):
         self.setToolTip("Rebuild (Ctrl+B): the model has changed since its last rebuild")
         self.clicked.connect(self._rebuild)
         self.needed = False
+        policy = self.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.setSizePolicy(policy)
         self.setVisible(False)          # shown only while a rebuild is needed (status241)
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(700)
@@ -2134,16 +2138,19 @@ def keep_status_last(status_bar, ours):
     ours = [w for w in ours if w is not None and alive(w)]
     if not ours or not status_bar.isVisible():
         return False
-    first = min(w.x() for w in ours if w.isVisible()) if any(w.isVisible() for w in ours) else None
-    if first is None:
+    # Quick Tips, Tags and the feedback buttons belong to the same right
+    # group. Moving just the core widgets after them starts a reorder loop.
+    children = [w for w in status_bar.findChildren(QtWidgets.QWidget)
+                if w.parentWidget() is status_bar and not isinstance(w, QtWidgets.QSizeGrip)]
+    named = {w.objectName(): w for w in children if w.objectName()}
+    if "SWStatusInfo" in named:
+        from .simplifiedui import ORDER
+        ours = [named[n] for n in ORDER if n in named]
+    visible = [w for w in ours if not w.isHidden()]
+    if not visible:
         return False
-    for widget in status_bar.findChildren(QtWidgets.QWidget):
-        if widget.parentWidget() is not status_bar or widget in ours or widget.isHidden() \
-                or isinstance(widget, QtWidgets.QSizeGrip):
-            continue
-        if widget.x() > first:
-            break
-    else:
+    current = sorted((w for w in children if not w.isHidden()), key=lambda w: w.x())
+    if current[-len(visible):] == visible:
         return False
     shown = [not w.isHidden() for w in ours]       # removeWidget hides: the rebuild icon keeps its state
     for widget, was in zip(ours, shown):
@@ -2205,6 +2212,14 @@ def schemas():
 
 
 def current_schema():
+    # During activation the live preference can still describe the
+    # previous tab. Read the same unit system as the sketch panels.
+    doc = App.ActiveDocument
+    if doc is not None:
+        try:
+            return doc.getEnumerationsOfProperty("UnitSystem").index(doc.UnitSystem)
+        except (AttributeError, ValueError, RuntimeError, ReferenceError):
+            pass
     try:
         return int(App.Units.getSchema())
     except Exception:
@@ -2229,6 +2244,11 @@ def set_schema(index):
         App.Console.PrintWarning("FreeCAD: unit system not changed: %s\n" % error)
         return
     try:
+        from . import pmlength
+        pmlength.refresh_open_units()
+    except Exception as _fw_err:
+        _fw_log("chrome.py:refresh units", _fw_err)
+    try:
         Gui.updateGui()
     except Exception as _fw_err:
         _fw_log("chrome.py:1834", _fw_err)
@@ -2252,6 +2272,9 @@ class UnitsButton(QtWidgets.QToolButton):
         self._group = group_class(self._menu)
         self._group.setExclusive(True)
         self._group.triggered.connect(self._choose)
+        self._menu_context = None
+        self._menu.aboutToShow.connect(self._remember_document)
+        self._menu.aboutToHide.connect(self._clear_document_later)
         self.setMenu(self._menu)
         # our SolidWorks 2026: "IPS" and, a gap to its right, a small up-pointing arrow (the menu opens upwards)
         self.setStyleSheet("QToolButton#SWUnits::menu-indicator { image: none; width: 0px; }"
@@ -2272,9 +2295,32 @@ class UnitsButton(QtWidgets.QToolButton):
         p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(x - 3, y + 1.5), QtCore.QPointF(x + 3, y + 1.5), QtCore.QPointF(x, y - 2)]))
         p.end()
 
-    def _choose(self, action):
-        set_schema(int(action.data()))
+    def _remember_document(self):
+        self._menu_context = (App.ActiveDocument,)
+        self.refresh(reload_schemas=True)
+
+    def _clear_document_later(self):
+        # QMenu hides before it delivers the selected action. Keep the
+        # original document until the signal, including the no-document case.
+        context = self._menu_context
+
+        def clear():
+            if self._menu_context is context:
+                self._menu_context = None
+
+        QtCore.QTimer.singleShot(0, clear)
+
+    def _same_document(self):
+        context = self._menu_context
+        if context is None or context[0] is App.ActiveDocument:
+            return True
         self.refresh()
+        return False
+
+    def _choose(self, action):
+        if self._same_document():
+            set_schema(int(action.data()))
+            self.refresh()
 
     # SolidWorks' unit systems, in its menu order, each with the FreeCAD schema that stands for it
     SYSTEMS = (("MKS", "MKS (meter, kilogram, second)", ("MKS",)),
@@ -2283,23 +2329,29 @@ class UnitsButton(QtWidgets.QToolButton):
                ("IPS", "IPS (inch, pound, second)", ("ImperialDecimal", "Imperial")))
 
     def _schema_index(self, schema_names):
-        names = [n for n, _d in schemas()]
+        names = [n for n, _d in self._known]
         for wanted in schema_names:
             if wanted in names:
                 return names.index(wanted)
         return -1
 
-    def refresh(self):
-        names = schemas()
+    def refresh(self, reload_schemas=False):
+        # FreeCAD translates every schema description on request. Read
+        # the catalog on first use and on menu open, not every status tick.
+        # The selected system still comes from the active part every time.
+        index = current_schema()
+        names = self._known
+        if reload_schemas or not names or index >= len(names):
+            names = schemas()
         if names != self._known:
             self._known = names
             self._menu.clear()
             for label, text, schema_names in self.SYSTEMS:
-                index = self._schema_index(schema_names)
+                target = self._schema_index(schema_names)
                 action = self._menu.addAction(text)
                 action.setCheckable(True)
-                action.setData(index)
-                action.setEnabled(index >= 0)
+                action.setData(target)
+                action.setEnabled(target >= 0)
                 self._group.addAction(action)
             # SolidWorks' "Custom...": the Units page with Custom picked (the length unit chosen there picks the schema)
             self._custom = self._menu.addAction("Custom...")
@@ -2310,7 +2362,6 @@ class UnitsButton(QtWidgets.QToolButton):
             edit = self._menu.addAction("Edit Document Units...")
             edit.setObjectName("SWUnitsEdit")
             edit.triggered.connect(lambda _checked=False: self.edit_document_units())
-        index = current_schema()
         label = schema_label(*names[index]) if 0 <= index < len(names) else ""
         if label != self.text():
             self.setText(label)
@@ -2326,6 +2377,8 @@ class UnitsButton(QtWidgets.QToolButton):
 
     def edit_document_units(self, custom=False):
         """SolidWorks: Document Properties opened on its Units page (custom: with the Custom system picked)."""
+        if not self._same_document():
+            return
         try:
             from . import options
             box = options.OptionsDialog(tab=1)

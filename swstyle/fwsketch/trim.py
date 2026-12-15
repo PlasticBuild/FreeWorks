@@ -88,6 +88,13 @@ def ccw(a, b):
     return d + TWO_PI if d < 0 else d
 
 
+def _arc_angle(geo):
+    """World angle at the counter-clockwise start, including rotated local axes."""
+    p = geo.StartPoint if geo.Axis.z >= 0 else geo.EndPoint
+    c = geo.Center
+    return math.atan2(p.y - c.y, p.x - c.x)
+
+
 def param_of(geo, p):
     """Where p lies along geo: a line's 0..1 from start to end, a circle's angle, an arc's sweep from
     its start (0..its angle). None for other curves."""
@@ -102,7 +109,7 @@ def param_of(geo, p):
         return math.atan2(p[1] - c[1], p[0] - c[0]) % TWO_PI
     if t == "Part::GeomArcOfCircle":
         c = pt(geo.Center)
-        return ccw(geo.FirstParameter, math.atan2(p[1] - c[1], p[0] - c[0]))
+        return ccw(_arc_angle(geo), math.atan2(p[1] - c[1], p[0] - c[0]))
     return None
 
 
@@ -123,7 +130,7 @@ def point_at(geo, u):
         a, b = pt(geo.StartPoint), pt(geo.EndPoint)
         return add(a, mul(sub(b, a), u))
     c, r = pt(geo.Center), geo.Radius
-    angle = u if t == "Part::GeomCircle" else geo.FirstParameter + u
+    angle = u if t == "Part::GeomCircle" else _arc_angle(geo) + u
     return (c[0] + r * math.cos(angle), c[1] + r * math.sin(angle))
 
 
@@ -159,10 +166,10 @@ def covered_range(original, piece):
     if piece.TypeId == "Part::GeomCircle":
         return param_range(original)
     # an arc of the same circle: its counter-clockwise sweep in the original's parameter
-    if original.TypeId == "Part::GeomCircle":
-        a0 = piece.FirstParameter % TWO_PI
-        return (a0, a0 + ccw(piece.FirstParameter, piece.LastParameter))
-    a0 = ccw(original.FirstParameter, piece.FirstParameter)
+    origin = 0.0 if original.TypeId == "Part::GeomCircle" else _arc_angle(original)
+    a0 = ccw(origin, _arc_angle(piece))
+    if TWO_PI - a0 < EPS:
+        a0 = 0.0
     return (a0, a0 + ccw(piece.FirstParameter, piece.LastParameter))
 
 
@@ -213,7 +220,7 @@ def removed_pieces(original, remaining):
         else:
             if b - a < 1e-6:
                 continue
-            start = a if periodic else original.FirstParameter + a
+            start = a if periodic else _arc_angle(original) + a
             circle = Part.Circle(original.Center, App.Vector(0, 0, 1), original.Radius)
             out.append(Part.ArcOfCircle(circle, start, start + (b - a)))
     return out
@@ -247,28 +254,38 @@ def is_construction(sketch, geo):
         return bool(sketch.Geometry[geo].Construction)
 
 
-def trimmable(sketch, geo):
+def _can_trim(sketch, geo, curve, facades, ignore):
+    if curve.TypeId not in TRIMMABLE:
+        return False
+    try:
+        # On 26.3 internal axes and spline controls are exposed by the
+        # facade list. A construction line drawn by the user is distinct.
+        facade = facades[geo] if facades is not None else sketch.getGeometryFacade(geo)
+        if facade.InternalType != "None":
+            return False
+    except Exception as err:
+        _fw_log("fwsketch/trim.py:internal", err)
+        return False
+    return not (ignore and is_construction(sketch, geo))
+
+
+def trimmable(sketch, geo, geometry=None):
     if geo is None or geo < 0 or geo >= sketch.GeometryCount:
         return False
-    g = sketch.Geometry[geo]
-    if g.TypeId not in TRIMMABLE:
-        return False
-    try:
-        if sketch.getGeometryFacade(geo).InternalType != "None":
-            return False   # internal geometry of ellipses and splines is not trimmed
-    except Exception as _fw_err:
-        _fw_log("fwsketch/trim.py:239", _fw_err)
-    if ignore_construction() and is_construction(sketch, geo):
-        return False
-    return True
+    return _can_trim(sketch, geo, (sketch.Geometry if geometry is None else geometry)[geo],
+                     getattr(sketch, "GeometryFacadeList", None), ignore_construction())
 
 
-def cut_params(sketch, geo):
+def cut_params(sketch, geo, geometry=None):
     """Parameters along geo of every crossing with another curve of the sketch (external too)."""
-    g = sketch.Geometry[geo]
-    others = [h for i, h in enumerate(sketch.Geometry) if i != geo]
+    if geometry is None:
+        geometry = sketch.Geometry
+    g = geometry[geo]
+    others = [h for i, h in enumerate(geometry) if i != geo]
     try:
-        others += list(sketch.ExternalGeo)
+        # The first two external entries are the coordinate axes.
+        # SketchObject.trim ignores both, but uses real external references.
+        others += sketch.ExternalGeo[2:]
     except Exception as _fw_err:
         _fw_log("fwsketch/trim.py:252", _fw_err)
     out = []
@@ -281,18 +298,28 @@ def cut_params(sketch, geo):
             u = param_of(g, (p.X, p.Y) if hasattr(p, "X") else (p.x, p.y))
             if u is not None:
                 out.append(u)
-    return sorted(out)
+    # Several edges can meet at one point. One unique intersection
+    # cannot delimit a removable portion of a closed circle.
+    unique = []
+    for u in sorted(out):
+        if not unique or u - unique[-1] > 1e-12:
+            unique.append(u)
+    if g.TypeId == "Part::GeomCircle" and len(unique) > 1 and unique[0] + TWO_PI - unique[-1] <= 1e-12:
+        unique.pop()
+    return unique
 
 
-def trim_points(sketch, geo, pointer):
+def trim_points(sketch, geo, pointer, geometry=None):
     """The two markers: the nearest cuts on either side of the pointer along geo, else its ends
     (seekTrimPoints as the C++ handler shows it); None when geo is not a line, circle or arc."""
-    g = sketch.Geometry[geo]
+    if geometry is None:
+        geometry = sketch.Geometry
+    g = geometry[geo]
     rng = param_range(g)
     if rng is None:
         return None
     u = param_of(g, pointer)
-    cuts = cut_params(sketch, geo)
+    cuts = cut_params(sketch, geo, geometry)
     periodic = g.TypeId == "Part::GeomCircle"
     before = [c for c in cuts if c <= u]
     after = [c for c in cuts if c > u]
@@ -367,6 +394,12 @@ def _closest_drag():
         return False
 
 
+def _same_pick(tool, geo):
+    sk = tool.sketch
+    return (0 <= geo < sk.GeometryCount
+            and sk.getGeometryId(geo) == getattr(tool, "_press_id", None))
+
+
 class TrimTool(SketchTool):
     def __init__(self, gdoc, sketch):
         super().__init__(gdoc, sketch)
@@ -399,7 +432,41 @@ class TrimTool(SketchTool):
                 return False
             QtCore.QTimer.singleShot(0, self._move)
             return False
+        # On a fast stroke the live cursor can already be at the release
+        # position by the time Qt delivers the press. Use the position of
+        # each queued event. Ordinary hover still follows preselection.
+        t = event.type()
+        if (obj is self.viewport or obj is self.quarter) and t in (
+                QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick,
+                QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonRelease):
+            previous = getattr(self, "_stroke_pos", None)
+            self._stroke_pos = self._global(event)
+            try:
+                if (t == QtCore.QEvent.MouseButtonRelease and event.button() == QtCore.Qt.LeftButton
+                        and self._press is not None and not self._other_down):
+                    # Windows can coalesce the last move or omit it entirely.
+                    delta = (self._stroke_pos - self._press[0]).manhattanLength()
+                    if (self._dragged or delta >= QtWidgets.QApplication.startDragDistance()) and (
+                            self._stroke_pos != getattr(self, "_last_move", None)):
+                        self._dragged = True
+                        self._move()
+                elif t == QtCore.QEvent.MouseMove:
+                    self._last_move = self._stroke_pos
+                else:
+                    self._last_move = None
+                return super()._filter(obj, event)
+            finally:
+                self._stroke_pos = previous
         return super()._filter(obj, event)
+
+    def pointer(self):
+        pos = getattr(self, "_stroke_pos", None)
+        if pos is None:
+            return super().pointer()
+        local = self.viewport.mapFromGlobal(pos)
+        x = round(local.x() * self.ratio)
+        y = round((self.viewport.height() - 1 - local.y()) * self.ratio)
+        return self.plane_point(x, y), self.pixel_size(x, y)
 
     def on_move(self, p, px):
         d = self.snap(p, px, allow_point=False, allow_edge=False, allow_angle=False, allow_grid=False)
@@ -416,10 +483,12 @@ class TrimTool(SketchTool):
         if self.trail and self._press is None:
             self.trail = []
         geo = hovered_edge(self.sketch)
-        self.hover = geo if trimmable(self.sketch, geo) else None
-        if self.hover is not None and not near_curve(self.sketch.Geometry[geo], d.position, 8.0 * px):
+        # Use a single snapshot for hit validation and marker calculation.
+        geometry = self.sketch.Geometry if geo is not None and 0 <= geo < self.sketch.GeometryCount else None
+        self.hover = geo if trimmable(self.sketch, geo, geometry) else None
+        if self.hover is not None and not near_curve(geometry[geo], d.position, 8.0 * px):
             self.hover = None   # a stale preselection (the pointer is not on that curve)
-        marks = trim_points(self.sketch, self.hover, d.position) if self.hover is not None else None
+        marks = trim_points(self.sketch, self.hover, d.position, geometry) if self.hover is not None else None
         self.preview([], points=marks or [])
         return []
 
@@ -444,8 +513,12 @@ class TrimTool(SketchTool):
                 return
             path = Part.LineSegment(V(start), V(pos))
             best = None
+            # Accessing sk.Geometry copies the entire sketch. Read each list
+            # once per scan and refresh both after each trim or extension.
+            facades = getattr(sk, "GeometryFacadeList", None)
+            ignore = ignore_construction()
             for geo, g in enumerate(sk.Geometry):
-                if not trimmable(sk, geo):
+                if not _can_trim(sk, geo, g, facades, ignore):
                     continue
                 if extending and (g.TypeId not in KEEPABLE[:2] or g.Tag in self.extended):
                     continue
@@ -477,11 +550,14 @@ class TrimTool(SketchTool):
         from . import extend as E
         geo = getattr(self, "_press_pick", (None, None))[0]
         sk = self.sketch
-        if geo is None or not (0 <= geo < len(sk.Geometry)) or sk.Geometry[geo].TypeId not in KEEPABLE[:2]:
+        if geo is None or not _same_pick(self, geo):
+            return []
+        geometry = sk.Geometry
+        if geometry[geo].TypeId not in KEEPABLE[:2]:
             return []
         try:
-            ext = E.extension(sk, geo, pos)
-            return [E._preview_points(sk, geo, ext)] if ext is not None else []
+            ext = E.extension(sk, geo, pos, geometry)
+            return [E._preview_points(sk, geo, ext, geometry)] if ext is not None else []
         except Exception as _fw_err:
             _fw_log("fwsketch/trim.py:closest-preview", _fw_err)
             return []
@@ -490,7 +566,7 @@ class TrimTool(SketchTool):
         """Trim to closest drag released: geo grows at its end nearest pos to the closest entity."""
         from . import extend as E
         sk = self.sketch
-        if not (0 <= geo < len(sk.Geometry)) or sk.Geometry[geo].TypeId not in KEEPABLE[:2]:
+        if not (0 <= geo < sk.GeometryCount) or sk.Geometry[geo].TypeId not in KEEPABLE[:2]:
             return
         if E.extension(sk, geo, pos) is None:
             return              # nothing ahead of that end: no empty undo step
@@ -508,7 +584,7 @@ class TrimTool(SketchTool):
         sk = self.sketch
         self.extended.add(sk.Geometry[geo].Tag)
         try:
-            Gui.Selection.rmPreselect()
+            Gui.Selection.clearPreselection()
         except Exception as _fw_err:
             _fw_log("fwsketch/trim.py:extend-presel", _fw_err)
         if E.extension(sk, geo, q) is None:
@@ -531,6 +607,7 @@ class TrimTool(SketchTool):
         self._move()
         d = self.decision
         self._press_pick = (self.hover, d.position if d is not None else None)
+        self._press_id = self.sketch.getGeometryId(self.hover) if self.hover is not None else None
         self.trail = [d.position] if d is not None else []
         self.extended = set()
 
@@ -540,18 +617,22 @@ class TrimTool(SketchTool):
         dragged, self._dragged = self._dragged, False
         if press is None or TB._active is not self:
             return
+        # A deletion or undo can move a different curve into the same
+        # slot between press and release. Never trim that replacement.
+        if pick[0] is not None and not _same_pick(self, pick[0]):
+            pick = (None, None)
         page = _page_mode()
         if dragged and pick[0] is not None and _closest_drag():
             d = self.decision
             if d is not None:
                 self._closest_extend(pick[0], d.position)
         elif page is not None:
-            if not dragged and pick[0] is not None and pick[1] is not None and pick[0] < len(self.sketch.Geometry):
+            if not dragged and pick[0] is not None and pick[1] is not None:
                 try:
                     page.own_pick(pick[0], pick[1])
                 except Exception as error:
                     App.Console.PrintWarning("FreeCAD: trim: %s\n" % error)
-        elif not dragged and pick[0] is not None and pick[1] is not None and pick[0] < len(self.sketch.Geometry):
+        elif not dragged and pick[0] is not None and pick[1] is not None:
             self._trim(pick[0], pick[1])
         self.trail = []
         self.preview([])
@@ -579,7 +660,7 @@ class TrimTool(SketchTool):
             touching = _tangent_ends(sk, geo)
             from .. import trimmodes as TM
             on_line = TM.others_on_line(sk, geo)
-            sk.trim(geo, V(pointer))
+            TM.trim_native(sk, geo, V(pointer), before)
             # a midpoint or other relation the trim could not carry over can be left malformed
             # (tester EX505: "Remove the following malformed constraint: 13"): SolidWorks deletes the
             # relation with the trim, as its question says
@@ -605,7 +686,7 @@ class TrimTool(SketchTool):
             return added
 
         try:
-            Gui.Selection.rmPreselect()
+            Gui.Selection.clearPreselection()
         except Exception as _fw_err:
             _fw_log("fwsketch/trim.py:506", _fw_err)
         try:

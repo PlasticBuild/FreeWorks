@@ -1323,7 +1323,15 @@ class SearchBox(QtWidgets.QLineEdit):
             self._search().move_current(1 if key == Qt.Key_Down else -1)
             e.accept()
             return
+        # QLineEdit emits returnPressed but can leave the key ignored. The
+        # command may already have opened a task page by the time it
+        # bubbles up, which would also press OK on that brand-new page.
+        opening = (key in (Qt.Key_Return, Qt.Key_Enter)
+                   and getattr(self, "kind", COMMANDS) == COMMANDS
+                   and self._search().list_shown())
         super().keyPressEvent(e)
+        if opening:
+            e.accept()
 
     WANTED = (Qt.MouseFocusReason, Qt.ShortcutFocusReason, Qt.PopupFocusReason,
               Qt.ActiveWindowFocusReason, Qt.MenuBarFocusReason)

@@ -583,6 +583,10 @@ def _reselect(doc, picks):
 def _feature_picks():
     """The picked part features and sketches (whole objects), or None when FreeCAD's own Delete
     fits better (faces picked, objects outside a body, a body itself...)."""
+    from . import fmtree
+    row = fmtree.history_row()
+    if row is not None:
+        return [row]
     out = []
     for sel in Gui.Selection.getSelectionEx("", 0):
         subs = [s for s in sel.SubElementNames if s]

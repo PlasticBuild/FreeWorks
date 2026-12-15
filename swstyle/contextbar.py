@@ -43,7 +43,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import catalog, events, featureflow, freezebar, icons, rollbackbar, style
-from .widgets import FlatButton, alive
+from .widgets import FlatButton, alive, watch_target
 
 
 def _customize_option(name):
@@ -174,6 +174,14 @@ def owner_feature(obj, sub):
     """The feature that made the picked element: SolidWorks' Edit Feature target."""
     if not sub or not _solid_feature(obj):
         return obj
+    owner = history_owner(obj, sub)
+    if owner is not None:
+        return owner
+    return _owner_by_geometry(obj, sub)
+
+
+def history_owner(obj, sub):
+    """Use native element provenance, or defer to the caller's geometric fallback."""
     try:
         history = obj.getElementHistory(sub)
     except Exception:
@@ -188,7 +196,7 @@ def owner_feature(obj, sub):
             if _created_here(str(name)):
                 break
         return owner
-    return _owner_by_geometry(obj, sub)
+    return None
 
 
 def _samples(shape):
@@ -259,6 +267,10 @@ def sketch_of(feature):
         return None
     if feature.TypeId == SKETCH:
         return feature
+    if feature.TypeId == "PartDesign::FeatureAdditivePython":
+        from . import rib
+        if rib.is_rib(feature):
+            return feature.Sketch
     profile = getattr(feature, "Profile", None)
     if isinstance(profile, (tuple, list)):
         profile = profile[0] if profile else None
@@ -342,6 +354,16 @@ def _open(obj):
                 return pmtakeover.open_edit(obj)
     except Exception as _fw_err:
         _fw_log("contextbar.py:refedit", _fw_err)
+    if (obj.TypeId == "PartDesign::Draft" and obj.Document == App.ActiveDocument
+            and not dialog_open() and not App.getActiveTransaction()
+            and Gui.ActiveDocument is not None and Gui.ActiveDocument.getInEdit() is None):
+        # Native Draft paints the base during its short-lived edit. Taking
+        # over that page can leave its magenta faces on the base after Undo.
+        from . import filletpm
+        if (filletpm.enabled() and filletpm.current() is None
+                and "SWBreakPicks" not in obj.PropertiesList
+                and filletpm._body_of(obj) is not None):
+            return filletpm.open_page(obj)
     try:
         if hasattr(vobj, "doubleClicked") and vobj.doubleClicked():
             return True
@@ -365,7 +387,30 @@ def edit_feature_sketch(sketch=None):
     if target is None:
         return False
     Gui.Selection.clearSelection()
-    return _open(target)
+    # A rib on a datum plane has no support face for Sketcher to show.
+    # Remember whether the part was visible before Sketcher hid the tip.
+    base = None
+    try:
+        from . import rib
+        body = target.getParentGeoFeatureGroup()
+        tip = getattr(body, "Tip", None)
+        if (rib.is_rib(tip) and tip.Sketch is target and body.Visibility
+                and target.ViewObject.ShowSupport and tip.Visibility
+                and tip.BaseFeature is not None and not tip.BaseFeature.Visibility):
+            base = tip.BaseFeature
+    except Exception as error:
+        _fw_log("contextbar.py:rib sketch", error)
+    opened = _open(target)
+    if opened and base is not None:
+        try:
+            # Use Sketcher's own visibility stack so leaving, discarding
+            # and closing the sketch all restore the same state.
+            tv = target.ViewObject.TempoVis
+            if tv is not None and not tip.Visibility and not base.Visibility and sketch_in_edit() is target:
+                tv.show(base, links_too=False)
+        except Exception as error:
+            _fw_log("contextbar.py:rib base", error)
+    return opened
 
 
 def _origin_of(obj):
@@ -869,7 +914,101 @@ def tool_running(shell):
     return widget.cursor().shape() == Qt.BitmapCursor
 
 
-def entries_for_selection(shell):
+def _tree_feature(row, picked):
+    """Treat a tree highlight as a feature pick, including a Draft wall outline."""
+    if row is None or not picked:
+        return None
+    from . import fmtree
+    try:
+        if not all(sub.startswith("Face") for _, sub in picked):
+            if row.TypeId != "PartDesign::Draft" or not all(sub.startswith("Edge") for _, sub in picked):
+                return None
+        original = fmtree.history_row(picked)
+        if original is not None:
+            return row if original is row else None
+        if fmtree._visible_dressup(row):
+            target = fmtree._dressup_target(row)
+            if all(obj is target for obj, sub in picked):
+                return row
+    except Exception as error:
+        _fw_log("contextbar.py:tree row", error)
+    return None
+
+
+def _pattern_target(shell, row):
+    """A sketch row in the expanded flyout while a pattern consumes selections."""
+    fly = getattr(shell, "flyout", None)
+    if not (fly and fly.expanded and dialog_open()):
+        return None
+    try:
+        from . import patternpm
+        panel = patternpm.current()
+        if (panel is not None and not getattr(panel, "_finished", False)
+                and row.TypeId == SKETCH and row.Document is App.ActiveDocument
+                and panel.doc is row.Document and not panel._gone()):
+            return panel
+    except (RuntimeError, AttributeError, ReferenceError):
+        pass
+    return None
+
+
+def _sketch_extent(sketch, plane):
+    # The ordinary shape omits construction lines, including the two spans
+    # a pattern can use. Fit those as well when zooming from the flyout.
+    box = App.BoundBox()
+    for geometry in sketch.Geometry:
+        try:
+            edge = geometry.toShape()
+            edge.Placement = plane.multiply(edge.Placement)
+            span = edge.BoundBox
+            if span.isValid() and span.DiagonalLength < 1.e10:
+                box.add(span)
+        except Exception:
+            continue
+    return box if box.isValid() else None
+
+
+def _pattern_entries(shell, row, panel):
+    """Use the clicked row directly. Re-selecting it would feed the open page."""
+    import weakref
+    from .i18n import command_label
+    owner = weakref.ref(panel)
+    def run(key):
+        target = owner()
+        if target is None or _pattern_target(shell, row) is not target:
+            return
+        shell.flyout.collapse()
+        # Returning the borrowed tree can leave keyboard focus on Tile.
+        # Resume view shortcuts after the flyout action.
+        view = shell.view_widget()
+        if view is not None and alive(view):
+            view.setFocus(Qt.MouseFocusReason)
+        if key in ("ShowSelection", "HideSelection"):
+            row.Visibility = key == "ShowSelection"
+            return
+        from .holeposition import _plane
+        plane = _plane(row)
+        shell.push_view()
+        if key == "NormalTo":
+            Gui.activeDocument().activeView().setCameraOrientation(plane.Rotation.Q)
+        else:
+            from . import rcmenus
+            box = _sketch_extent(row, plane)
+            if box is not None:
+                rcmenus.zoom_box(box)
+            else:
+                Gui.activeDocument().activeView().fitAll()
+
+    out = []
+    eye = "HideSelection" if row.Visibility else "ShowSelection"
+    for key in (eye, "ZoomSelection", "NormalTo"):
+        binding = shell.binding(key)
+        label = command_label(binding.cmd)
+        out.append(Entry(key, label, binding.icon(), _tip(label, row.Label), lambda k=key: run(k)))
+    return out
+
+
+def entries_for_selection(shell, tree_row=None):
     """(mode, entries) for what is picked now; mode is 'part' or 'sketch'."""
     p = picks()
     if not p or tool_running(shell):
@@ -879,6 +1018,9 @@ def entries_for_selection(shell):
         if any(obj is not sketch for obj, _ in p):
             return "sketch", []
         return "sketch", sketch_entries(shell, sketch, [sub for _, sub in p])
+    row = _tree_feature(tree_row, p)
+    if row is not None and not dialog_open():
+        return "part", part_entries(shell, row, "")
     if len(p) != 1:
         if dialog_open():
             return "part", []
@@ -1175,7 +1317,7 @@ class ContextBar(QtCore.QObject):
                 targets.append((tree.viewport(), True))     # the SolidWorks-ordered tree (fmtree)
         self._attach_count += 1
         for widget, is_tree in targets:
-            if widget is None or widget in self._watched:
+            if not watch_target(widget, self) or widget in self._watched:
                 continue
             widget.installEventFilter(self)
             self._watched.append(widget)
@@ -1190,9 +1332,18 @@ class ContextBar(QtCore.QObject):
             # The tree and the sketcher select on the press...
             where = "tree" if obj in self._trees else "view"
             pos = event.globalPosition().toPoint()
-            self._click = (time.monotonic(), pos, where)
+            row = None
+            if where == "tree" and not event.modifiers():
+                tree = obj.parentWidget()
+                if hasattr(tree, "_row_obj"):
+                    row = tree._row_obj(tree.indexAt(event.position().toPoint()))
+            if where == "tree" and row is not None:
+                fly = getattr(self.shell, "flyout", None)
+                if fly and fly.expanded and fly.isAncestorOf(obj):
+                    where = "flyout"
+            self._click = (time.monotonic(), pos, where, row)
             self._press_pos = pos
-            if where == "tree":
+            if where in ("tree", "flyout"):
                 # A click on the item that is already picked brings the bar back.
                 QtCore.QTimer.singleShot(0, self.selection_changed)
         elif t == QtCore.QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
@@ -1344,7 +1495,17 @@ class ContextBar(QtCore.QObject):
             self.dismiss()      # Customize > Toolbars > Context toolbar settings > Show on selection off
             return
         try:
-            mode, entries = entries_for_selection(self.shell)
+            if click[2] == "view":
+                from . import measure
+                if measure.current() is not None:
+                    self.dismiss()
+                    return
+            row = click[3] if len(click) > 3 and click[2] == "tree" else None
+            panel = _pattern_target(self.shell, click[3]) if click[2] == "flyout" else None
+            if panel is not None:
+                mode, entries = "pattern-sketch", _pattern_entries(self.shell, click[3], panel)
+            else:
+                mode, entries = entries_for_selection(self.shell, row)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: context toolbar: %s\n" % error)
             mode, entries = None, []
@@ -1359,8 +1520,9 @@ class ContextBar(QtCore.QObject):
         self.bar.fill(entries)
         pos = self.mw.mapFromGlobal(global_pos)
         w, h = self.bar.width(), self.bar.height()
-        x = pos.x() + OFFSET[0]
-        y = pos.y() - OFFSET[1] - h
+        dx, dy = (0, 7) if mode == "pattern-sketch" else OFFSET
+        x = pos.x() + dx
+        y = pos.y() - dy - h
         if y < 2:
             y = pos.y() + 2 * OFFSET[1]
         x = max(2, min(x, self.mw.width() - w - 2))
@@ -1397,7 +1559,9 @@ class ContextBar(QtCore.QObject):
 
     def _update_opacity(self):
         d = self.distance()
-        if d <= SOLID:
+        if d <= SOLID or (self.mode == "pattern-sketch" and d <= 12):
+            # The flyout bar sits over another row of text. Keep it legible
+            # at the click point, then fade as the mouse leaves the row.
             opacity = 1.0
         else:
             opacity = START * max(0.0, 1.0 - (d - SOLID) / float(FAR - SOLID))
@@ -1411,7 +1575,12 @@ class ContextBar(QtCore.QObject):
         if not self.shell.enabled:
             self.dismiss()
             return
-        if self.mode == "sketch":
+        if self.mode == "pattern-sketch":
+            if (not self._click or self._click[2] != "flyout"
+                    or _pattern_target(self.shell, self._click[3]) is None):
+                self.dismiss()
+                return
+        elif self.mode == "sketch":
             if sketch_in_edit() is None:
                 self.dismiss()
                 return

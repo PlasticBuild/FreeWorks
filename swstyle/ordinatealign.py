@@ -18,6 +18,8 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from contextlib import contextmanager
+
 import FreeCAD as App
 import FreeCADGui as Gui
 
@@ -49,6 +51,58 @@ def _distance_for(sketch, c, row):
         return (row - b.y) / s
     s = 1.0 if b.y - a.y >= 0 else -1.0
     return (b.x - row) / s
+
+
+def _outside_rows(sketch):
+    """Rows placed beyond the first endpoint of a two-point distance.
+
+    The native label distance is relative to the second point. A change
+    of height or angle can otherwise pull the row through a fixed origin.
+    """
+    for i, c in enumerate(sketch.Constraints):
+        if c.Type not in ("DistanceX", "DistanceY") or not c.FirstPos or not c.SecondPos:
+            continue
+        if c.First < -2 or c.Second < -2:
+            continue
+        try:
+            axis = "y" if c.Type == "DistanceX" else "x"
+            first, second = _points(sketch, c)
+            a = getattr(sketch.getPoint(*first), axis)
+            b = getattr(sketch.getPoint(*second), axis)
+            row = _row(sketch, c)
+            if (row < a <= b or row > a >= b) and abs(row-a) > 1e-7:
+                yield i, c.Type, first, second, axis, a, row, c.LabelDistance
+        except Exception as error:
+            _fw_log("ordinatealign.py:read label", error)
+
+
+@contextmanager
+def keep_outside_rows(sketch):
+    """Keep the offset to a stationary endpoint within the same edit step."""
+    try:
+        rows = list(_outside_rows(sketch))
+    except Exception as error:
+        _fw_log("ordinatealign.py:read constraints", error)
+        rows = []
+    yield
+    if not rows:
+        return
+    cons = sketch.Constraints
+    for i, kind, first, second, axis, a, row, distance in rows:
+        try:
+            c = cons[i]
+            if c.Type != kind or _points(sketch, c) != (first, second) or c.LabelDistance != distance:
+                continue
+            if abs(getattr(sketch.getPoint(*first), axis) - a) > 1e-7:
+                continue
+            b = getattr(sketch.getPoint(*second), axis)
+            if (b-a)*(row-a) > 1e-7:
+                continue  # the second point has moved to the label side
+            want = _distance_for(sketch, c, row)
+            if abs(want-distance) > 1e-7:
+                sketch.setLabelDistance(i, want)
+        except Exception as error:
+            _fw_log("ordinatealign.py:restore label", error)
 
 
 def group(sketch, index):

@@ -42,7 +42,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 from . import events
-from . import checkstate, paths
+from . import checkstate, paths, teardown
 
 PARAM = "Instant3D"          # bool in the addon's parameters, on by default as in SolidWorks
 ARROW_PX = 70                # arrow length on screen
@@ -240,11 +240,18 @@ def dress_handle(feature, face):
             if surf != "Plane" or str(getattr(feature, "ChamferType", "Equal distance")) != "Equal distance":
                 return None
             prop = "Size"
-        u, v = face.Surface.parameter(_centre(face))
-        n = face.normalAt(u, v)
-        if face.Orientation == "Reversed":
-            n = n * -1
-        return prop, App.Vector(n) * -1, 1.0
+        from . import filletpm
+        point = filletpm._point_inside(face)
+        if point is None:
+            return None
+        u, v = face.Surface.parameter(point)
+        # normalAt already accounts for reversed faces. A larger
+        # outside bevel removes material, an inside one fills the
+        # corner. Classify the picked patch, not the whole feature.
+        normal = App.Vector(face.normalAt(u, v))
+        if feature.BaseFeature.Shape.isInside(point, 1e-7, True):
+            normal = normal * -1
+        return prop, normal, 1.0
     if kind == "PartDesign::Hole":
         return _hole_handle(feature, face)
     if kind == "PartDesign::Thickness":
@@ -372,35 +379,43 @@ def plane_handle(obj):
     return _PlaneOffset(obj, sign), centre, direction
 
 
-def _hole_handle(feature, face):
+def _hole_handle(feature, face, faces=None):
     """The bottom of a Hole Wizard hole (its flat end or drill point) drags the hole's Depth."""
-    if str(getattr(feature, "DepthType", "Dimension")) != "Dimension" or not _new_face(feature, face):
+    if (str(getattr(feature, "DepthType", "Dimension")) != "Dimension"
+            or getattr(feature, "HoleEnd", "")):
+        # Hole Wizard Up To and Offset depths are driven by their target.
+        return None
+    surf = face.Surface
+    name = type(surf).__name__
+    if name not in ("Plane", "Cone"):
         return None
     plane = _sketch_plane(feature)
     if plane is None:
         return None
     origin, normal = plane
     down = normal * (1 if getattr(feature, "Reversed", False) else -1)
-    surf = face.Surface
-    name = type(surf).__name__
-    centre = _centre(face)
     if name == "Plane":
         fp = _plane_of(face)
         if fp is None or abs(abs(fp[1].dot(normal)) - 1) > 1e-7:
             return None
-    elif name == "Cone":
+        centre = fp[0]
+    else:
         if abs(abs(App.Vector(surf.Axis).dot(normal)) - 1) > 1e-6:
             return None
-    else:
+        centre = _centre(face)
+    depth = (centre - origin).dot(down)
+    if depth < 1e-6 or not _new_face(feature, face):
         return None
-    if (centre - origin).dot(down) < 1e-6:
-        return None              # a counterbore's floor or the sketch face: not the bottom
-    # the deepest such face is the bottom (a counterbore floor sits higher)
-    deepest = max((f for f in feature.Shape.Faces if type(f.Surface).__name__ in ("Plane", "Cone")
-                   and _new_face(feature, f) and f.distToShape(face)[0] < 10 * feature.Diameter.Value),
-                  key=lambda f: (_centre(f) - origin).dot(down), default=face)
-    if (_centre(deepest) - origin).dot(down) > (centre - origin).dot(down) + 1e-6:
-        return None
+    # A counterbore floor is above the end. Only deeper faces can
+    # disqualify it, so equal-depth holes never need pairwise distances.
+    reach = 10 * feature.Diameter.Value
+    for other in (feature.Shape.Faces if faces is None else faces):
+        if type(other.Surface).__name__ not in ("Plane", "Cone"):
+            continue
+        if (other.CenterOfMass - origin).dot(down) <= depth + 1e-6:
+            continue
+        if _new_face(feature, other) and other.distToShape(face)[0] < reach:
+            return None
     return "Depth", down, 1.0
 
 
@@ -433,8 +448,18 @@ def feature_for_face(obj, sub):
     feats = body.Group if body is not None else [shape_obj]
     if shape_obj in feats:
         feats = feats[:feats.index(shape_obj) + 1]
+    owner = None
     for feat in reversed(feats):
         if feat.TypeId in DRESS_TYPES:
+            if feat.TypeId in ("PartDesign::Chamfer", "PartDesign::Fillet"):
+                # A bevel changes the area and centre of adjacent faces.
+                # Use the same owner as Edit Feature before offering a
+                # handle that would edit the wrong dimension.
+                if owner is None:
+                    from . import contextbar
+                    owner = contextbar.owner_feature(shape_obj, sub)
+                if owner is not feat:
+                    continue
             try:
                 handle = dress_handle(feat, face)
             except Exception:
@@ -466,7 +491,8 @@ def _page_open():
     running; inside a command a click on a face is that command's pick (a lofted part's top face lies
     on the top profile's sketch, and the sketch's arrow at the face's centre took the Shell click)."""
     try:
-        return bool(Gui.Control.activeDialog())
+        from . import measure
+        return measure.current() is not None or bool(Gui.Control.activeDialog())
     except Exception:
         return False
 
@@ -479,14 +505,26 @@ def tree_face(obj):
         return None
     try:
         shape = obj.Shape
-        key = (obj.Document.Name, obj.Name, shape.hashCode(), len(shape.Faces))
+        count = shape.countElement("Face") if hasattr(shape, "countElement") else len(shape.Faces)
+        key = (obj.Document.Name, obj.Name, shape.hashCode(), count)
     except Exception:
         return None
     if key in _TREE_FACE:
         return _TREE_FACE[key]
     best = None
-    for i in range(1, len(shape.Faces) + 1):
+    # A Hole only owns Depth. Looking at older features for every
+    # candidate cannot change which face first drives this Hole.
+    hole = obj.TypeId == "PartDesign::Hole"
+    if hole and str(getattr(obj, "DepthType", "Dimension")) != "Dimension":
+        return None
+    faces = shape.Faces if hole else None
+    for i in range(1, count + 1):
         try:
+            if hole:
+                if _hole_handle(obj, faces[i-1], faces) is not None:
+                    best = "Face%d" % i
+                    break
+                continue
             found = feature_for_face(obj, "Face%d" % i)
         except Exception:
             found = None
@@ -569,7 +607,7 @@ def _contour_face(sketch, sub):
     return face
 
 
-def sketch_for(obj, sub):
+def sketch_for(obj, sub, previous=None):
     """A sketch in a body, picked whole or by one of its edges, with a closed profile and no
     feature built on it: (sketch, body, profile face in body coordinates) or None.
     A sketch a feature already uses (a shared sketch): the contour of the picked edge, as SolidWorks
@@ -586,6 +624,11 @@ def sketch_for(obj, sub):
         _CONTOUR[obj.Name] = "C:" + sub
         return (obj, body, face)
     _CONTOUR.pop(obj.Name, None)
+    # The selection timer runs every 150 ms. Reuse only the current arrow's
+    # whole profile, after checking again for new users and body changes.
+    if (previous is not None and previous.get("source") is obj and previous["body"] is body
+            and not previous["pick"] and previous["shape"].isEqual(obj.Shape)):
+        return obj, body, previous["face"]
     face = _profile_face(obj)
     return (obj, body, face) if face is not None else None
 
@@ -649,6 +692,27 @@ def _camera_position(view):
         return App.Vector(*view.getCameraNode().position.getValue().getValue())
     except Exception:
         return None
+
+
+def _pointer_viewport(owner, *args):
+    """Wait for a live viewport. Never reattach a cleared or replaced handle."""
+    widget = _viewport()
+    from .widgets import alive
+    if isinstance(widget, QtWidgets.QWidget) and alive(widget):
+        return widget
+    if not getattr(owner, "_pointer_pending", False):
+        owner._pointer_pending = True
+        key = owner.key
+
+        def retry():
+            try:
+                if owner.key is key and key is not None:
+                    owner._hook(*args)
+            finally:
+                owner._pointer_pending = False
+
+        QtCore.QTimer.singleShot(60, retry)
+    return None
 
 
 def _viewport():
@@ -733,6 +797,16 @@ def on_any_handle(event):
     return False
 
 
+def _detach_overlay(view, sep):
+    # A 150 ms selection poll may run after the document closed. The
+    # viewer can already be deleted, or alive with no scene graph.
+    if not teardown.alive(view):
+        return
+    graph = view.getSceneGraph()
+    if graph is not None and graph.findChild(sep) >= 0:
+        graph.removeChild(sep)
+
+
 class _Instant3D:
     """The arrow on the picked face, and the drag."""
 
@@ -746,6 +820,8 @@ class _Instant3D:
         self.filter = None
         self.target = None         # (feature, prop, world base, world dir, factor, body placement)
         self.key = None
+        self._handle_hit = None
+        self._pick_point = None
         self.drag = None           # {"t0", "v0", "doc", "pending"}
         self.hover = False
         self.length = 0.0          # arrow length in mm at the current zoom
@@ -768,10 +844,67 @@ class _Instant3D:
         self.cancel()
         self.clear()
 
+    def _face_handle(self, obj, sub):
+        # One positive result, only when the picked feature itself
+        # drives this face. Keep the actual shapes to compare topology
+        # and placement. The body transform and screen scale are
+        # applied separately on every poll, including while orbiting.
+        kind = obj.TypeId
+        if sub.startswith("Face") and kind in ("PartDesign::Hole", "PartDesign::Chamfer", "PartDesign::Fillet"):
+            try:
+                base = obj.BaseFeature
+                shape, prior = obj.Shape, base.Shape
+                if kind == "PartDesign::Hole":
+                    origin, axis = _sketch_plane(obj)
+                    args = (obj.DepthType, getattr(obj, "HoleEnd", ""), obj.Reversed,
+                            obj.Diameter.Value, obj.Depth.Value, tuple(origin), tuple(axis))
+                elif kind == "PartDesign::Chamfer":
+                    args = (obj.ChamferType, obj.Size.Value)
+                else:
+                    args = (obj.Radius.Value,)
+                hit = self._handle_hit
+                if hit:
+                    feature, name, source, settings, solid, before, found = hit
+                    if (feature is obj and name == sub and source is base and settings == args
+                            and solid.isEqual(shape) and before.isEqual(prior)
+                            and found[1].isEqual(shape.getElement(sub))):
+                        return found, hit
+            except Exception:
+                # Some earlier files have no BaseFeature or profile.
+                pass
+            else:
+                result = feature_for_face(obj, sub)
+                if result and result[0] is obj:
+                    return result, (obj, sub, base, args, shape, prior, result)
+                return result, None
+        return feature_for_face(obj, sub), None
+
+    def _depth_anchor(self, face, placement, axis):
+        """Keep a viewport pick on the cap as its depth changes."""
+        centre = _centre(face)
+        point = self._pick_point
+        if point is not None and point.Length > 1e-9:
+            try:
+                local = placement.inverse().multVec(point)
+                local += axis * axis.dot(centre - local)
+                # A later cut can leave the old point in empty space.
+                if face.isInside(local, 1e-5, True):
+                    return placement.multVec(local)
+            except Exception as err:
+                _fw_log("instant3d.depth_anchor", err)
+        return placement.multVec(centre)
+
     def _picked(self):
+        self._pick_point = None
         sel = Gui.Selection.getSelectionEx("", 0)
-        if len(sel) != 1 or len(sel[0].SubElementNames) > 1:
+        if len(sel) != 1:
             return None
+        if len(sel[0].SubElementNames) > 1:
+            # A tree row highlights the generated faces. Only this
+            # exact pick has the same depth handle as a whole Hole.
+            from . import fmtree
+            hole = fmtree.highlighted_hole()
+            return (hole, "") if hole is not None else None
         s = sel[0]
         obj, sub = s.Object, (s.SubElementNames[0] if s.SubElementNames else "")
         # a full path from the document (Body.Pad.Face6) resolves to the deepest object
@@ -783,6 +916,14 @@ class _Instant3D:
                 if child is not None:
                     obj = child
             sub = parts[-1]
+        if not sub and getattr(obj, "TypeId", "") == "Sketcher::SketchObject":
+            from . import featureflow
+            if featureflow.handing_off(obj):
+                return None  # The feature owns this pick. No transient arrow or ruler.
+        if sub.startswith("Face"):
+            points = getattr(s, "PickedPoints", ())
+            if points:
+                self._pick_point = App.Vector(points[0])
         return obj, sub
 
     def poll(self):
@@ -808,8 +949,8 @@ class _Instant3D:
             self.clear()
             return
         plane = plane_handle(picked[0]) if not picked[1] or picked[1].startswith("Face") else None
-        found = feature_for_face(*picked) if plane is None else None
-        sketch = sketch_for(*picked) if found is None and plane is None else None
+        found, hit = self._face_handle(*picked) if plane is None else (None, None)
+        sketch = sketch_for(*picked, previous=self.sketch) if found is None and plane is None else None
         if found is None and sketch is None and plane is None:
             self.clear()
             return
@@ -832,17 +973,27 @@ class _Instant3D:
             feat, face, (prop, out, factor) = found
             body = _body_of(feat)
             gpl = body.getGlobalPlacement() if body is not None else App.Placement()
-            base = gpl.multVec(_centre(face))
+            if prop in ("Length", "Length2") and feat.TypeId in ("PartDesign::Pad", "PartDesign::Pocket"):
+                base = self._depth_anchor(face, gpl, out)
+            else:
+                base = gpl.multVec(_centre(face))
             value = getattr(feat, prop).Value
         direction = gpl.Rotation.multVec(out)
         length = self._arrow_mm(view, base)
         key = (feat.Name, prop, tuple(round(x, 6) for x in base), tuple(round(x, 6) for x in direction),
                round(length, 4), value, id(view))
-        if key == self.key:
-            return
+        if key == self.key and (hit is None or (self.target and self.target[0] is feat)):
+            self._handle_hit = hit
+            if sketch is None or (self.sketch is not None and (self.sketch["face"] is face or
+                    (self.sketch["pick"] and self.sketch["pick"] == _CONTOUR.get(feat.Name)
+                     and self.sketch["source"] is feat and self.sketch["shape"].isEqual(feat.Shape)))):
+                return
+            # A hole or outline can change without moving the arrow's centre.
         self.clear()
+        self._handle_hit = hit
         self.target = (feat, prop, base, direction, factor)
         self.sketch = None if sketch is None else {"body": body, "face": face, "normal": out,
+                                                   "source": feat, "shape": feat.Shape,
                                                    "pick": _CONTOUR.get(feat.Name)}
         self.rotary = _rotary(feat, prop, gpl, base, direction) if sketch is None else None
         self.length = length
@@ -876,6 +1027,35 @@ class _Instant3D:
         root.addChild(mat)
         root.addChild(xf)
         L = self.length
+        tip = self._arrow_geometry(root, mat, light)
+        # the depth, next to the arrow head while dragging
+        label = coin.SoSeparator()
+        lt = coin.SoTranslation()
+        lt.translation.setValue(L * 0.12, tip + L * 0.05, 0)
+        font = coin.SoFont()
+        font.size.setValue(14)
+        tmat = coin.SoMaterial()
+        tmat.diffuseColor.setValue(0.05, 0.05, 0.05)
+        text = coin.SoText2()
+        label.addChild(lt)
+        label.addChild(font)
+        label.addChild(tmat)
+        label.addChild(text)
+        root.addChild(label)
+        self._place(xf, base, direction)
+        view.getSceneGraph().addChild(root)
+        self.sep, self.view = root, view
+        self.parts = (xf, mat, text)
+        self._hook(view)
+        if self.widget is not None and prop in ("Length", "Length2"):
+            from PySide import QtGui
+            cursor = self.widget.mapFromGlobal(QtGui.QCursor.pos())
+            scale = self.widget.devicePixelRatioF()
+            self._set_hover(self.over_arrow((cursor.x() * scale, (self.widget.height() - cursor.y()) * scale)))
+
+    def _arrow_geometry(self, root, mat, light):
+        from pivy import coin
+        L = self.length
         shaft = coin.SoSeparator()
         st = coin.SoTranslation()
         st.translation.setValue(0, L * 0.36, 0)
@@ -894,25 +1074,7 @@ class _Instant3D:
         head.addChild(cone)
         root.addChild(shaft)
         root.addChild(head)
-        # the depth, next to the arrow head while dragging
-        label = coin.SoSeparator()
-        lt = coin.SoTranslation()
-        lt.translation.setValue(L * 0.12, L * 1.05, 0)
-        font = coin.SoFont()
-        font.size.setValue(14)
-        tmat = coin.SoMaterial()
-        tmat.diffuseColor.setValue(0.05, 0.05, 0.05)
-        text = coin.SoText2()
-        label.addChild(lt)
-        label.addChild(font)
-        label.addChild(tmat)
-        label.addChild(text)
-        root.addChild(label)
-        self._place(xf, base, direction)
-        view.getSceneGraph().addChild(root)
-        self.sep, self.view = root, view
-        self.parts = (xf, mat, text)
-        self._hook(view)
+        return L
 
     def _place(self, xf, base, direction):
         from pivy import coin
@@ -924,11 +1086,13 @@ class _Instant3D:
     def clear(self):
         if self.sep is not None and self.view is not None:
             try:
-                self.view.getSceneGraph().removeChild(self.sep)
+                _detach_overlay(self.view, self.sep)
             except Exception as _fw_err:
                 _fw_log("instant3d.py:711", _fw_err)
         self._unhook()
+        self.view = None
         self.sep, self.parts, self.target, self.key = None, None, None, None
+        self._handle_hit = None
         self.sketch = None
         self.hover = False
 
@@ -959,7 +1123,7 @@ class _Instant3D:
     # A Qt filter on the view's viewport sees the mouse before FreeCAD: a press on the arrow
     # never reaches the selection or the navigation style, so the picked face stays picked.
     def _hook(self, view):
-        widget = _viewport()
+        widget = _pointer_viewport(self, view)
         if widget is None or widget is self.widget:
             return
         self._unhook()
@@ -973,7 +1137,7 @@ class _Instant3D:
         self.widget = widget
 
     def _unhook(self):
-        if self.widget is not None:
+        if self.widget is not None and teardown.alive(self.widget):
             try:
                 self.widget.removeEventFilter(self.filter)
                 if self.widget.parentWidget() is not None:
@@ -1043,6 +1207,16 @@ class _Instant3D:
             v0 = getattr(feat, prop).Value if self.sketch is None else 0.0
             self.drag = {"t0": t0, "v0": v0, "doc": doc, "shift": 0.0, "value": None,
                          "snapped": False, "made": None, "mid": False}
+            if prop == "Depth" and feat.TypeId == "PartDesign::Hole":
+                # FreeCAD clips ThreadDepth immediately on a short preview.
+                # Keep the initial usable length even if the mouse doubles back.
+                minimum = MIN_DEPTH
+                if feat.Threaded and str(feat.ThreadDepthType) == "Dimension":
+                    minimum = max(minimum, feat.ThreadDepth.Value)
+                if feat.DrillForDepth and str(feat.DrillPoint) == "Angled":
+                    from .holetipdepth import tip_length
+                    minimum += tip_length(feat)
+                self.drag["hole_min"] = minimum
             if self.sketch is not None:
                 sk = self.sketch
                 self.drag["sides"] = _solid_sides(sk["body"], sk["face"], sk["normal"])
@@ -1111,6 +1285,10 @@ class _Instant3D:
         if doc is None:
             return None
         obj = doc.getObject(info.get("Object", ""))
+        # A blind drill handle is inside the stock. The entry face in
+        # front of it would snap the depth straight back to zero.
+        if "hole_min" in self.drag and (obj is feat or obj is _body_of(feat)):
+            return None
         if comp.startswith("Vertex") and obj is not None:
             try:
                 parent = obj.getGlobalPlacement().multiply(obj.Placement.inverse())
@@ -1383,6 +1561,9 @@ class _Instant3D:
         if v is None:
             return
         feat, prop, base, direction, factor = self.target
+        if "hole_min" in self.drag and v < self.drag["hole_min"]:
+            v = self.drag["hole_min"]
+            self.drag["snapped"] = False
         self.drag["value"] = v
         self.drag["shift"] = (v - self.drag["v0"]) / factor
         if getattr(self, "rotary", None) is not None:
@@ -1484,6 +1665,17 @@ class _Instant3D:
             changed = made is not None and made.isValid()
             if made is not None and not changed:
                 App.Console.PrintWarning("Instant3D: %s\n" % made.getStatusString())
+        if changed and "hole_min" in self.drag:
+            from . import holespec
+            hole = self.target[0]
+            spec = holespec.stored(hole)
+            if not hole.isValid():
+                App.Console.PrintWarning("Instant3D: %s\n" % hole.getStatusString())
+                self.cancel()
+                return
+            if spec and spec.get("end", "Blind") == "Blind":
+                holespec.store(hole, dict(spec, depth=hole.Depth.Value))
+                doc.recompute()
         if changed:
             doc.commitTransaction()
         else:
@@ -1724,7 +1916,8 @@ class _SketchDims(_Instant3D):
         handles = self._world_handles(sketch, view)
         cons = sketch.Constraints if handles else []      # once: each .Constraints builds the whole list (fix152)
         key = (sketch.Name, id(view), tuple((h[0], tuple(round(x, 6) for x in h[2])) for h in handles),
-               tuple(round(cons[h[0]].Value, 9) for h in handles))
+               tuple((round(cons[h[0]].Value, 9), cons[h[0]].LabelDistance if h[5] != "angle" and h[4] == 2.0 else 0)
+                     for h in handles))
         if key == self.key:
             return
         self.clear()
@@ -1739,7 +1932,17 @@ class _SketchDims(_Instant3D):
         view = view or self.view
         out = []
         cells = {}      # 1e-5 grid of the handle points: "same point" without a scan of all (fix152)
+        constraints = None
         for i, name, p, d, factor, signed in dimension_handles(sketch):
+            if factor == 2.0:
+                if constraints is None:
+                    constraints = sketch.Constraints
+                c = constraints[i]
+                if c.Type == "Diameter" and c.LabelDistance > 0:
+                    # Keep the drag handle on the rim, aligned to the placed leader.
+                    centre = p - d * (c.Value * 0.5)
+                    d = App.Vector(math.cos(c.LabelPosition), math.sin(c.LabelPosition), 0)
+                    p = centre + d * (c.Value * 0.5)
             w = gpl.Rotation.multVec(d)
             w.normalize()
             q = gpl.multVec(p)
@@ -1800,21 +2003,58 @@ class _SketchDims(_Instant3D):
             font.size.setValue(13)
             text = coin.SoText2()
             text.string.setValue(self._label(h))
+            leader = None
+            if h[5] != "angle" and h[4] == 2.0:
+                c = self.sketch_obj.Constraints[h[0]]
+                if c.Type == "Diameter" and c.LabelDistance > 0:
+                    leader = coin.SoCoordinate3()
+                    lines = coin.SoLineSet()
+                    lines.numVertices.setValue(2)
+                    font.name = "Arial"
+                    font.size = 15 * self._viewport_ratio(view)
+                    text.justification = coin.SoText2.CENTER
+                    self._place_diameter(h, c, leader, lt)
             label.addChild(lt)
             label.addChild(font)
             label.addChild(text)
             sep.addChild(mat)
             sep.addChild(xf)
             sep.addChild(ball)
+            if leader is not None:
+                ink = coin.SoBaseColor()
+                from .featuredimshow import driving_color
+                ink.rgb.setValue(*driving_color())
+                sep.addChild(ink)
+                sep.addChild(leader)
+                sep.addChild(lines)
             sep.addChild(label)
             root.addChild(sep)
-            self.nodes.append((xf, mat, text))
+            self.nodes.append((xf, mat, text, leader, lt))
         view.getSceneGraph().addChild(root)
         self.sep = root
         self._hook(view)
 
+    @staticmethod
+    def _viewport_ratio(view):
+        try:
+            return view.graphicsView().viewport().devicePixelRatioF()
+        except (AttributeError, RuntimeError):
+            return 1.0
+
+    @staticmethod
+    def _place_diameter(h, c, leader, label):
+        # Positions are relative to the movable handle's transform.
+        delta = h[6] - h[2]
+        offset = delta + h[3] * c.LabelDistance
+        label.translation.setValue(*tuple(offset))
+        leader.point.setValues(0, 2, [tuple(delta - h[3] * c.Value), tuple(offset)])
+
     def _label(self, h):
         c = self.sketch_obj.Constraints[h[0]]
+        if c.Type == "Diameter" and c.LabelDistance > 0:
+            from . import featuredims
+            sk = self.sketch_obj
+            return featuredims._styled(sk.Document, sk, h[0], c).replace("⌀", "Ø")
         v = c.Value
         if c.Type == "Angle":
             return App.Units.Quantity(math.degrees(v), App.Units.Angle).UserString
@@ -1836,6 +2076,15 @@ class _SketchDims(_Instant3D):
             d = math.hypot(s[0] - pos[0], s[1] - pos[1])
             if d < best_d:
                 best, best_d = k, d
+        if best is None:
+            for k, (h, node) in enumerate(zip(self.handles, self.nodes)):
+                if node[3] is None:
+                    continue
+                offset = App.Vector(*node[4].translation.getValue().getValue())
+                px, py = self.view.getPointOnScreen(h[2] + offset)
+                ratio = self._viewport_ratio(self.view)
+                if abs(px - pos[0]) <= max(14, 4.5 * len(str(node[2].string[0]))) * ratio and -3 <= pos[1] - py <= 16 * ratio:
+                    return k
         return best
 
     def over_arrow(self, pos):
@@ -2012,6 +2261,8 @@ class _SketchDims(_Instant3D):
         self.handles = handles
         for h, n in zip(handles, self.nodes):
             n[0].translation.setValue(h[2].x, h[2].y, h[2].z)
+            if n[3] is not None:
+                self._place_diameter(h, self.sketch_obj.Constraints[h[0]], n[3], n[4])
             if self.drag is None or h[0] != self.target[1]:
                 n[2].string.setValue(self._label(h))
 

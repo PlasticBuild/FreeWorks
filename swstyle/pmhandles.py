@@ -272,6 +272,7 @@ def pattern(view, key):
     try:
         from . import patterns
         seed = panel.seed_centre()
+        frame = panel.body.getGlobalPlacement()
         count = max(int(d["count"]), 1)
         value = float(d["value"])
         if getattr(panel, "CIRCULAR", False):
@@ -296,10 +297,11 @@ def pattern(view, key):
             way.normalize()
             per_mm = 180.0 / (math.pi * r.Length)
             factor = per_mm if equal else per_mm / max(count - 1, 1)
-            return (panel, key), base, way, factor, value, App.Units.Angle
+            return (panel, key), frame.multVec(base), frame.Rotation.multVec(way), factor, value, App.Units.Angle
         direction = patterns.direction_of(*d["ref"]) * (-1 if d.get("reverse") else 1)
         base = seed + direction * (value * (count - 1))
-        return (panel, key), base, direction, 1.0 / max(count - 1, 1), value, App.Units.Length
+        return ((panel, key), frame.multVec(base), frame.Rotation.multVec(direction),
+                1.0 / max(count - 1, 1), value, App.Units.Length)
     except Exception:
         return None
 

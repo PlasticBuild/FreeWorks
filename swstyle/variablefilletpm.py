@@ -464,15 +464,21 @@ class Panel(sf.Panel):
         from . import filletpm
         edge = self._edge()
         view = filletpm._view_widget()
+        # All rows share the first callout's timer and viewport.
+        if any(not filletpm.alive(c) or (view is not None and c.parentWidget() is not view)
+               for c in self.callouts):
+            self._clear_callouts()
         if edge is None or view is None:
             for c in self.callouts:
-                c.hide()
+                # Forget the previous edge before hiding. The placement
+                # timer would otherwise show its editable rows again.
+                c.set_rows([], None)
             return
         while len(self.callouts) < len(self.rows):
-            self.callouts.append(filletpm.Callout(self, view))
+            callout = filletpm.Callout(self, view, self.callouts)
+            self.callouts.append(callout)
         for c in self.callouts[len(self.rows):]:
-            c.anchor = None
-            c.hide()
+            c.set_rows([], None)
         turned = False      # V1 at the edge's far end (directfeatures.start_points)
         try:
             from . import directfeatures
@@ -500,6 +506,9 @@ class Panel(sf.Panel):
                     spin.interpretText()    # a number still being typed when OK is clicked counts
             except Exception as _fw_err:
                 _fw_log("variablefilletpm.py:accept", _fw_err)
+        from . import filletpm
+        if not filletpm.Callout.take_pending(self.callouts):
+            return False
         return super().accept()
 
     def _close(self):
@@ -511,13 +520,19 @@ class Panel(sf.Panel):
                 _fw_log("variablefilletpm.py:close-extras", _fw_err)
         self.strip = None
         self.overlay = None
-        for c in self.callouts:
-            try:
-                c.anchor = None
-                c.timer.stop()
-                c.hide()
-                c.deleteLater()
-            except Exception as _fw_err:
-                _fw_log("variablefilletpm.py:285", _fw_err)
-        self.callouts = []
+        self._clear_callouts()
         super()._close()
+
+    def _clear_callouts(self):
+        from . import filletpm
+        for c in self.callouts:
+            if not filletpm.alive(c):
+                continue
+            # Do not let focus loss rewrite the feature after commit or abort.
+            for _, edit in c.rows:
+                edit.blockSignals(True)
+            c.anchor = None
+            c.timer.stop()
+            c.hide()
+            c.deleteLater()
+        self.callouts = []

@@ -45,15 +45,23 @@ def boundary_loops(faces):
     """Edges used by only one of the faces, grouped into connected loops."""
     import Part
     count = []
+    buckets = {}
     for f in faces:
         # OrderedEdges keeps a seam twice (once each way round), so it never counts as free
         for e in (e for w in f.Wires for e in w.OrderedEdges):
-            for item in count:
+            # A surface pole has no curve and cannot bound a hole.
+            if e.Degenerated:
+                continue
+            # Hash narrows the candidates. Only isSame establishes identity.
+            bucket = buckets.setdefault(e.hashCode(), [])
+            for item in bucket:
                 if _same(item[0], e):
                     item[1] += 1
                     break
             else:
-                count.append([e, 1])
+                item = [e, 1]
+                bucket.append(item)
+                count.append(item)
     free = [e for e, n in count if n == 1]
     if not free:
         return []
@@ -186,7 +194,46 @@ def delete_faces(base, faces, option, tangent=False):
         except Exception as _fw_err:
             _fw_log("deleteface.py:186", _fw_err)
         return result
-    keep = [f for f in base.Faces if not any(_same(f, g) for g in faces)]
+    if base.ShapeType in ("Compound", "CompSolid") and base.Solids:
+        # Isolate solids, but keep loose faces together so a surface made
+        # from a compound of faces can still be sewn back into one body.
+        children = base.childShapes()
+        loose = [c for c in children if not c.Solids and c.Faces]
+        surface = Part.makeCompound(loose) if loose else None
+        on_surface = [f for f in faces if surface is not None and surface.findSubShape(f)[1] > 0]
+        parts = []
+        for child in children:
+            if on_surface and not child.Solids and child.Faces:
+                if surface is not None:
+                    parts.append(delete_faces(surface, on_surface, option, tangent))
+                    surface = None
+                continue
+            picked = [f for f in faces if child.findSubShape(f)[1] > 0]
+            parts.append(delete_faces(child, picked, option, tangent) if picked else child)
+        if base.ShapeType == "CompSolid" and option == "Delete and Fill":
+            return Part.CompSolid(parts)
+        return Part.makeCompound(parts)
+    if option == "Delete and Fill":
+        if base.ShapeType == "Solid" and len(base.Shells) > 1:
+            # Cavity shells must retain their inward orientation. A repaired
+            # shell comes back as a standalone, outward-facing solid.
+            shells = []
+            for shell in base.Shells:
+                picked = [f for f in faces if shell.findSubShape(f)[1] > 0]
+                if picked:
+                    repaired = delete_faces(shell, picked, option, tangent).Shells[0]
+                    if shell.Volume * repaired.Volume < 0:
+                        repaired.reverse()
+                    shell = repaired
+                shells.append(shell)
+            result = Part.Solid(Part.makeCompound(shells))
+            if not result.isValid() or len(result.Shells) != len(shells):
+                raise RuntimeError("The fill would damage an enclosed cavity")
+            return result
+    removed = {base.findSubShape(f)[1] for f in faces}
+    if 0 in removed:
+        raise RuntimeError("Reselect the face on the current body")
+    keep = [f for i, f in enumerate(base.Faces, 1) if i not in removed]
     if not keep:
         raise RuntimeError("Every face would be deleted")
     if option == "Delete":
@@ -212,7 +259,7 @@ def delete_faces(base, faces, option, tangent=False):
     sewn = Part.Compound(keep + fills)
     sewn.sewShape()
     shells = [sh for sh in sewn.Shells if sh.isClosed()]
-    if not shells:
+    if len(shells) != 1 or len(shells[0].Faces) != len(sewn.Faces):
         raise RuntimeError("The gap left by these faces could not be filled")
     solid = Part.Solid(shells[0])
     if solid.Volume < 0:
@@ -256,14 +303,36 @@ class DeleteFaceFeature:
             obj.Shape = base
             return
         source, subs = obj.Faces
-        faces = []
+        source_shape = source.Shape
+        selected = {}
+        candidates = None
         for sub in subs:
             try:
-                faces.append(source.Shape.getElement(sub.split(".")[-1].lstrip("?")))
-            except Exception as _fw_err:
-                _fw_log("deleteface.py:253", _fw_err)
-        # faces found by the base shape's own faces (the link may be to an earlier feature)
-        faces = [f for f in base.Faces if any(_same(f, g) or _close(f, g) for g in faces)]
+                face = source_shape.getElement(sub.split(".")[-1].lstrip("?"))
+            except Exception as err:
+                raise RuntimeError("Delete Face cannot find " + sub) from err
+            if face.ShapeType != "Face":
+                raise RuntimeError("Delete Face needs a face")
+            # A matching topological identity outranks geometry. Disjoint
+            # concentric faces can have identical areas and centroids.
+            number = base.findSubShape(face)[1]
+            if number:
+                selected[number] = face
+                continue
+            # A link to an earlier feature can refer to a copied face.
+            if candidates is None:
+                candidates = [(i, f, f.Area, f.CenterOfMass)
+                              for i, f in enumerate(base.Faces, 1)]
+            area, center = face.Area, face.CenterOfMass
+            matches = [(i, f) for i, f, a, c in candidates
+                       if abs(a - area) < 1e-7 and (c - center).Length < 1e-7]
+            matches = [(i, f) for i, f in matches
+                       if abs(f.common(face).Area - area) < 1e-7]
+            if len(matches) != 1:
+                raise RuntimeError("Reselect the face on the current body: " + sub)
+            number, matched = matches[0]
+            selected[number] = matched
+        faces = [selected[i] for i in sorted(selected)]
         obj.Shape = delete_faces(base, faces, obj.Option, obj.TangentFill)
 
     def onDocumentRestored(self, obj):
@@ -275,14 +344,6 @@ class DeleteFaceFeature:
 
     def loads(self, state):
         return None
-
-
-def _close(a, b):
-    """Same face by place and size, for a link to a face of a feature with the same geometry."""
-    try:
-        return abs(a.Area - b.Area) < 1e-7 and (a.CenterOfMass - b.CenterOfMass).Length < 1e-7
-    except Exception:
-        return False
 
 
 class DeleteFaceView:
@@ -538,22 +599,31 @@ class DeleteFacePanel:
             face = shape.getElement(sub)
         except Exception:
             return []
-        index = {i: f for i, f in enumerate(shape.Faces)}
-        start = next((i for i, f in index.items() if f.isSame(face)), None)
-        if start is None:
+        if face.ShapeType != "Face":
             return []
-        import Part
-        neighbours, tangent_to = {}, {}
-        for e in shape.Edges:
-            owners = [i for i, f in index.items() if any(e.isSame(x) for x in f.Edges)]
-            if len(owners) != 2:
-                continue
-            a, b = owners
-            neighbours.setdefault(a, set()).add(b)
-            neighbours.setdefault(b, set()).add(a)
-            if _smooth(index[a], index[b], e):
-                tangent_to.setdefault(a, set()).add(b)
-                tangent_to.setdefault(b, set()).add(a)
+        start = shape.findSubShape(face)[1] - 1
+        cache = getattr(self, "_face_graph", None)
+        if cache is not None and shape.isEqual(cache[0]):
+            _, neighbours, tangent_to = cache
+        else:
+            index = shape.Faces
+            # Index each face boundary once. A periodic seam belongs to one face.
+            by_edge = {}
+            for i, f in enumerate(index):
+                for edge in f.Edges:
+                    by_edge.setdefault(shape.findSubShape(edge)[1], set()).add(i)
+            neighbours, tangent_to = {}, {}
+            for number, e in enumerate(shape.Edges, 1):
+                owners = by_edge.get(number, ())
+                if len(owners) != 2:
+                    continue
+                a, b = owners
+                neighbours.setdefault(a, set()).add(b)
+                neighbours.setdefault(b, set()).add(a)
+                if _smooth(index[a], index[b], e):
+                    tangent_to.setdefault(a, set()).add(b)
+                    tangent_to.setdefault(b, set()).add(a)
+            self._face_graph = shape, neighbours, tangent_to
         seen, todo = {start}, [start]
         while todo:
             for n in tangent_to.get(todo.pop(), ()):

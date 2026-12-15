@@ -216,7 +216,12 @@ class FlyoutTree(QtWidgets.QWidget):
         self.place()
         if self.isHidden():
             self.show()
-        self.raise_()
+        context = getattr(self.shell, "context", None)
+        if (context is not None and context.mode == "pattern-sketch"
+                and alive(context.bar) and context.bar.isVisible()):
+            self.stackUnder(context.bar)
+        else:
+            self.raise_()
 
     def _document_icon(self, kind="model"):
         icon = icons.family("PART") if kind == "model" else QtGui.QIcon()
@@ -325,6 +330,11 @@ class FlyoutTree(QtWidgets.QWidget):
                 return
             part = fm.index_of(fm.part)
             if part.isValid() and view.rootIndex() != part:
+                # The normal tree hides the branch control beside the part.
+                # Here the part is the root, so that would hide the controls
+                # beside all its features, including cuts with a sketch.
+                self.borrowed.setdefault("decorated", view.rootIsDecorated())
+                view.setRootIsDecorated(True)
                 view.setRootIndex(part)
                 self.borrowed["overlay"] = view
         except Exception as _fw_err:
@@ -336,6 +346,7 @@ class FlyoutTree(QtWidgets.QWidget):
         view = (record or {}).get("overlay")
         if view is not None and alive(view):
             try:
+                view.setRootIsDecorated(record["decorated"])
                 view.setRootIndex(QtCore.QModelIndex())
             except Exception as _fw_err:
                 _fw_log("flyouttree.py:part-root-back", _fw_err)

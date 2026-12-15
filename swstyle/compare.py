@@ -630,7 +630,8 @@ class _TabCmd:
         self.text, self.tip, self.tab = text, tip, tab
 
     def GetResources(self):
-        return {"MenuText": self.text, "ToolTip": self.tip, "Pixmap": "TOOLS_COMPARE"}
+        from . import icons
+        return {"MenuText": self.text, "ToolTip": self.tip, "Pixmap": icons.pixmap_path("TOOLS_COMPARE")}
 
     def IsActive(self):
         return True

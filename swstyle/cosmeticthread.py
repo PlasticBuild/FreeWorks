@@ -211,7 +211,16 @@ def geometry(obj, base):
     centre, axis, radius = V(circle.Center), V(circle.Axis), circle.Radius
     axis.normalize()
     faces = [f for f in base.Faces if _same_cylinder(f, centre, axis, radius)]
-    touching = [f for f in faces if f.distToShape(edge)[0] < TOL]
+    # A straight bore and its countersink share the same circular edge. The
+    # countersink points OUT of the part and its slope is not a thread taper.
+    # Test cylinders first, independent of face order, and extend through
+    # cylinders only. A genuinely tapered thread still has a conical support.
+    walls = [f for f in faces if type(f.Surface).__name__ == "Cylinder"]
+    touching = [f for f in walls if f.distToShape(edge)[0] < TOL]
+    if touching:
+        faces = walls
+    else:
+        touching = [f for f in faces if type(f.Surface).__name__ == "Cone" and f.distToShape(edge)[0] < TOL]
     if not touching:
         raise RuntimeError("The edge is not the end of a cylindrical face")
     face = touching[0]

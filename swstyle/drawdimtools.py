@@ -542,10 +542,9 @@ class DimensionPalette(QtWidgets.QFrame):
         self.opacity = 1.0
 
     # fill / write
-    def show_for(self, dims, near=None):
+    def read_values(self):
         from . import drawdimpm as DP
-        self.dims = list(dims)
-        GroupWatch.note(self.dims)
+        old = self._filling
         self._filling = True
         try:
             o = DP.options_of(self.dims[0])
@@ -554,10 +553,19 @@ class DimensionPalette(QtWidgets.QFrame):
             self.tprec.setCurrentText(o.get("tol_precision", ".12"))
             self.plus.setValue(float(o.get("plus", 0.0)))
             self.minus.setValue(float(o.get("minus", 0.0)))
-            self.text.setText(o.get("text", DP.DIM))
+            self.text.setText(o.get("text") or DP.text_of(self.dims[0]))
             self.parens.setChecked(bool(o.get("parens", False)))
             self.inspect.setChecked(bool(o.get("inspection", False)))
             self.dual.setChecked(bool(o.get("dual", False)))
+        finally:
+            self._filling = old
+
+    def show_for(self, dims, near=None):
+        self.dims = list(dims)
+        GroupWatch.note(self.dims)
+        self._filling = True
+        try:
+            self.read_values()
             from . import drawpmparts as PP
             doc = self.dims[0].Document
             self.style.clear()
@@ -581,19 +589,39 @@ class DimensionPalette(QtWidgets.QFrame):
             return
         from . import drawdimpm as DP
         doc = self.dims[0].Document
-        doc.openTransaction("Dimension Palette")
+        # The palette shows the first selection. Only the control used by
+        # the user should be copied to peers with different callouts.
+        values = {self.tol: ("tol", self.tol.currentText()),
+                  self.prec: ("precision", self.prec.currentText()),
+                  self.tprec: ("tol_precision", self.tprec.currentText()),
+                  self.plus: ("plus", self.plus.value()),
+                  self.minus: ("minus", self.minus.value()),
+                  self.text: ("text", self.text.text() or DP.DIM),
+                  self.parens: ("parens", self.parens.isChecked()),
+                  self.inspect: ("inspection", self.inspect.isChecked()),
+                  self.dual: ("dual", self.dual.isChecked())}
+        sender = self.sender()
+        edits = dict([values[sender]]) if sender in values else dict(values.values())
+        panel = D.VIEW_PM[0] if D.VIEW_PM else None
+        shared = isinstance(panel, DP.DimensionPanel) and panel.editing(doc, self.dims)
+        if not shared:
+            doc.openTransaction("Dimension Palette")
         try:
             for d in self.dims:
-                o = DP.options_of(d)
-                o.update(tol=self.tol.currentText(), precision=self.prec.currentText(),
-                         tol_precision=self.tprec.currentText(), plus=self.plus.value(), minus=self.minus.value(),
-                         text=self.text.text() or DP.DIM, parens=self.parens.isChecked(),
-                         inspection=self.inspect.isChecked(), dual=self.dual.isChecked())
-                keys = DP.apply.__code__.co_varnames[1:DP.apply.__code__.co_argcount]
-                DP.apply(d, **{k: v for k, v in o.items() if k in keys})
-        finally:
+                DP.edit_options(d, edits)
+        except Exception:
+            if not shared:
+                doc.abortTransaction()
+            raise
+        if not shared:
             doc.commitTransaction()
         doc.recompute()
+        if (isinstance(panel, DP.DimensionPanel) and not panel.closing
+                and panel.doc is doc and panel.dim in self.dims):
+            panel.sync_palette(edits)
+        page = D.active_page()
+        if page is not None and page.Document is doc:
+            settle_labels(page)
 
     def do_style(self, name):
         """Style: a saved dimension style goes onto the picked dimensions (as the Dimension PM's Style list)."""
@@ -1630,13 +1658,58 @@ def is_linear_round(dim):
     return bool(getattr(dim, "SWLinearOf", "")) and dim.Type in LINEAR_KINDS
 
 
-def _circle_near(view, centre):
-    best = None
-    for i, c, r in DA.circles(view):
-        dd = (c - centre).Length
-        if best is None or dd < best[0]:
-            best = (dd, i, c, r)
-    return best[1:] if best is not None else None
+def _linear_circle(view, dim, circles=None):
+    """A bore and its seat share a centre. Never pick the first circle by order."""
+    centre = App.Vector(dim.SWLinearCentre)
+    if circles is None:
+        circles = list(DA.circles(view))
+    if not circles:
+        return None
+    radius = getattr(dim, "SWLinearRadius", 0.0)
+    if radius:
+        for hit in circles:
+            if abs(hit[2] - radius) < 1e-6 and (hit[1] - centre).Length < 1e-6:
+                return hit
+    # A deleted offset hole must not attach to a neighbouring hole, even
+    # one with the same diameter. Exclude known neighbours before ranking.
+    neighbours = getattr(dim, "SWLinearNeighbours", ())
+    if neighbours:
+        known = {(round(p.x, 6), round(p.y, 6), round(p.z, 6)) for p in neighbours}
+        circles = [(i, p, r) for i, p, r in circles
+                   if (round(p.x, 6), round(p.y, 6), round(r, 6)) not in known]
+        if not circles:
+            return None
+    distance = min((c - centre).Length for _, c, _ in circles)
+    near = [hit for hit in circles if (hit[1] - centre).Length <= distance + 1e-6]
+    if any((p - near[0][1]).Length > 1e-6 for _, p, _ in near):
+        return None
+    if not radius:
+        # Drawings saved before the radius was recorded still have the span.
+        try:
+            a, b = dim.getLinearPoints()
+            # getLinearPoints returns paper coordinates, while the edge
+            # curves and cosmetic vertices use unscaled coordinates.
+            radius = (b - a).Length / (2 * float(view.Scale))
+        except Exception:
+            return None
+        if radius <= 0:
+            return None
+    if distance > 1e-6 and not hasattr(dim, "SWLinearNeighbours"):
+        return None
+    for hit in near:
+        if abs(hit[2] - radius) < 1e-6:
+            return hit
+    # Follow a resized circle only if the other concentric rings exclude
+    # every alternative. A removed bore must not become the outer diameter.
+    # A different radius at a different centre is not enough evidence
+    # to identify the old bore. Do not adopt a newly created hole.
+    if distance > 1e-6 or not hasattr(dim, "SWLinearPeers"):
+        return None
+    peers = dim.SWLinearPeers
+    resized = [hit for hit in near if not any(abs(hit[2] - r) < 1e-6 for r in peers)]
+    if resized and all(abs(hit[2] - resized[0][2]) < 1e-6 for hit in resized):
+        return resized[0]
+    return None
 
 
 def _linear_ends(c, r, kind):
@@ -1653,11 +1726,32 @@ def _vertex_at(view, q):
 
 
 def _drop_points(view, dim):
-    for tag in [t for t in (getattr(dim, "SWLinearTags", "") or "").split(";") if t]:
-        try:
-            view.removeCosmeticVertex(tag)
-        except Exception as _fw_err:
-            _fw_log("drawdimtools.py:linear drop", _fw_err)
+    tags = set(filter(None, (getattr(dim, "SWLinearTags", "") or "").split(";")))
+    if tags:
+        # TechDraw 26.3 removes individual vertices in place. Undo then
+        # restores the dimension references without their endpoints.
+        # Assign the property once so the transaction retains the old list.
+        points = view.CosmeticVertexes
+        keep = [point for point in points if point.Tag not in tags]
+        if len(keep) != len(points):
+            view.CosmeticVertexes = keep
+            # TechDraw compacts cosmetic indices. Keep other linear diameters
+            # on their own projected endpoints in the same Undo transaction.
+            siblings = []
+            for other in view.InList:
+                if other.TypeId != "TechDraw::DrawViewDimension" or other == dim or not is_linear_round(other):
+                    continue
+                refs = _ref_parts(other)
+                radius = getattr(other, "SWLinearRadius", 0.0)
+                if radius and len(refs) == 2 and all(obj == view for obj, _ in refs):
+                    siblings.append((other, refs, radius))
+            if siblings:
+                view.Document.recompute([view])
+                for other, refs, radius in siblings:
+                    ends = _linear_ends(other.SWLinearCentre, radius, other.Type)
+                    names = [_vertex_at(view, p) for p in ends]
+                    if None not in names and names != [sub for _, sub in refs]:
+                        other.References2D = [(view, name) for name in names]
     dim.SWLinearTags = ""
 
 
@@ -1671,6 +1765,17 @@ def _place_linear(view, dim, c, r, kind):
     if None in refs:
         raise RuntimeError("no points on the circle's sides")
     dim.SWLinearTags = ";".join(str(t) for t in tags)
+    if not hasattr(dim, "SWLinearRadius"):
+        dim.addProperty("App::PropertyFloat", "SWLinearRadius", "FreeCAD", "Last projected radius")
+    if not hasattr(dim, "SWLinearPeers"):
+        dim.addProperty("App::PropertyFloatList", "SWLinearPeers", "FreeCAD", "Other concentric radii")
+    if not hasattr(dim, "SWLinearNeighbours"):
+        dim.addProperty("App::PropertyVectorList", "SWLinearNeighbours", "FreeCAD", "Other circle centres and radii")
+    dim.SWLinearRadius = float(r)
+    circles = DA.circles(view)
+    dim.SWLinearNeighbours = [V(p.x, p.y, other) for _, p, other in circles if (p - c).Length >= 1e-6]
+    dim.SWLinearPeers = sorted({float(other) for _, p, other in circles
+                               if (p - c).Length < 1e-6 and abs(other - r) >= 1e-6})
     dim.SWLinearCentre = V(c.x, c.y, 0)
     dim.References2D = [(view, s) for s in refs]
     dim.Type = kind
@@ -1715,10 +1820,12 @@ def display_as_round(dim, kind):
     if not is_linear_round(dim):
         return False
     view = _ref_parts(dim)[0][0]
-    hit = _circle_near(view, App.Vector(dim.SWLinearCentre))
+    hit = _linear_circle(view, dim)
     if hit is None:
         return False
     _drop_points(view, dim)
+    if getattr(dim, "SWLinearMissing", False):
+        dim.SWLinearMissing = False
     dim.References2D = [(view, "Edge%d" % hit[0])]
     dim.Type = kind
     spec = dim.FormatSpec or ""
@@ -1731,20 +1838,51 @@ def display_as_round(dim, kind):
 
 def refresh_linear_rounds(doc):
     """Dimensions shown as linear follow their circle (a model change, Set Vertical, Align to edge)."""
+    # Projected circles are shared by dimensions on one view. Discard the
+    # snapshot after each pass so subsequent model edits are always visible.
+    by_view = {}
     for dim in list(doc.Objects):
         if dim.TypeId != "TechDraw::DrawViewDimension" or not is_linear_round(dim):
             continue
         try:
             view = _ref_parts(dim)[0][0]
-            hit = _circle_near(view, App.Vector(dim.SWLinearCentre))
+            if view.Name not in by_view:
+                by_view[view.Name] = list(DA.circles(view))
+            hit = _linear_circle(view, dim, by_view[view.Name])
             if hit is None:
+                # Cosmetic points may outlive the circle. Use the sheet's
+                # dangling colour and hide preference even if both still exist.
+                if not hasattr(dim, "SWLinearMissing"):
+                    dim.addProperty("App::PropertyBool", "SWLinearMissing", "FreeCAD", "Source circle unavailable")
+                    dim.setPropertyStatus("SWLinearMissing", "Hidden")
+                if not dim.SWLinearMissing:
+                    dim.SWLinearMissing = True
                 continue
             i, c, r = hit
             a, b = _linear_ends(c, r, dim.Type)
-            got = [o.getVertexByIndex(int(s[6:])).Point for o, s in _ref_parts(dim)]
-            if len(got) == 2 and (got[0] - a).Length < 1e-6 and (got[1] - b).Length < 1e-6:
+            recovering = getattr(dim, "SWLinearMissing", False)
+            try:
+                got = [o.getVertexByIndex(int(s[6:])).Point for o, s in _ref_parts(dim)]
+            except ValueError:
+                got = []   # another hole disappeared and the view renumbered points
+            correct = len(got) == 2 and (got[0] - a).Length < 1e-6 and (got[1] - b).Length < 1e-6
+            if correct and not recovering:
                 continue
-            _place_linear(view, dim, c, r, dim.Type)
+            if not correct:
+                unchanged = (dim.SWLinearCentre - c).Length < 1e-6 and abs(
+                    getattr(dim, "SWLinearRadius", 0.0) - r) < 1e-6
+                names = [_vertex_at(view, point) for point in (a, b)] if unchanged else []
+                if names and None not in names:
+                    dim.References2D = [(view, name) for name in names]
+                else:
+                    if unchanged and not got:
+                        # Do not try to remove stale points after Undo.
+                        tags = set(filter(None, dim.SWLinearTags.split(";")))
+                        if not tags or not tags.issubset({p.Tag for p in view.CosmeticVertexes}):
+                            continue
+                    _place_linear(view, dim, c, r, dim.Type)
+            if recovering:
+                dim.SWLinearMissing = False
             doc.recompute([dim])
         except Exception as _fw_err:
             _fw_log("drawdimtools.py:refresh_linear_rounds", _fw_err)
@@ -3121,6 +3259,11 @@ def settle_labels(page):
                 go.blockSignals(held)
                 sc.blockSignals(held_scene)
             n += 1
+        if n:
+            # Qt drops deselected items from its selection cache lazily.
+            # Resolve it while the labels are still alive. Otherwise page
+            # teardown can visit stale items in QGSPage's deferred delete.
+            sc.selectedItems()
         return n
     except Exception as _fw_err:
         _fw_log("drawdimtools.py:settle_labels", _fw_err)

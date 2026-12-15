@@ -52,6 +52,7 @@ COMMON = [
     ("Steel", "Plain Carbon Steel", 7800), ("Steel", "AISI 1020", 7900), ("Steel", "AISI 304", 8000),
     ("Steel", "Alloy Steel", 7700),
     ("Iron", "Gray Cast Iron", 7200), ("Iron", "Malleable Cast Iron", 7300),
+    ("Aluminium Alloys", "1060-H18", 2705),
     ("Aluminium Alloys", "1060 Alloy", 2700), ("Aluminium Alloys", "6061 Alloy", 2700),
     ("Aluminium Alloys", "6063-T6", 2700), ("Aluminium Alloys", "7075-T6", 2810),
     ("Steel", "Cast Alloy Steel", 7300),
@@ -171,6 +172,27 @@ def assign(doc, name, value, uuid=""):
     """Sets the Material row (no transaction of its own): the tree row then reads the name and
     Mass Properties uses the density."""
     obj = row(doc) or make(doc)
+    if getattr(obj, "MaterialData", ""):
+        # Drop only our own part colour. Preserve manual edits and all face/body overrides.
+        import json
+        try:
+            data = json.loads(obj.MaterialData)
+        except ValueError:
+            data = {}
+        if isinstance(data, dict) and isinstance(data.get("_painted_parts"), dict):
+            from . import appearance
+            for key, colour in data["_painted_parts"].items():
+                if not isinstance(colour, str):
+                    continue
+                holder = doc.getObject(key)
+                if holder is None:
+                    continue
+                values = appearance.stored(holder)
+                if values.get("part") == colour:
+                    del values["part"]
+                    appearance.store(holder, values)
+                    appearance._paint(holder)
+        obj.MaterialData = ""
     obj.MaterialName = name
     obj.Density = float(value) if name else 0.0
     obj.MaterialUUID = uuid if name else ""

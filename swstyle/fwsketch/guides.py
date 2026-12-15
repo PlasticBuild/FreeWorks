@@ -183,6 +183,13 @@ def _make_circle(entry):
 
 
 def _find(entries, geo_id):
+    # Reuse the snap index only for the exact geometry snapshot. Do not
+    # build a spatial grid for standalone guide queries or small sketches.
+    hit = I._GRID[0]
+    if hit is not None and hit[0] is entries:
+        by_id = hit[4]
+        if len(by_id) == len(entries):  # preserve first-match semantics for duplicate IDs
+            return (geo_id, by_id[geo_id]) if geo_id in by_id else None
     for e in entries:
         if e[0] == geo_id:
             return e
@@ -321,6 +328,10 @@ def find_direction_guide(entries, q):
     if not n > _tol(length(q.anchor)) or n < q.min_direction_length:
         return guide
     guide.origin = q.anchor
+    if getattr(q, "angle_only", False):
+        # A horizontal or vertical guide would be discarded by this
+        # one-shot filter. Test the actual step, including 0 and 90.
+        return _angle_step_guide(entries, q, drawn)
 
     angle = math.atan2(abs(drawn[1]), abs(drawn[0]))
     nearer_h = abs(drawn[1]) <= abs(drawn[0])
@@ -576,6 +587,28 @@ def curve_tangent_points(anchor, g):
         return []
     if not (b > a) or math.isinf(a) or math.isinf(b):
         return []
+
+    if type(g) in (Part.Ellipse, Part.ArcOfEllipse) and abs(g.Axis.z) > 1.0 - 1e-12:
+        # In unit-circle coordinates a tangent at parameter t satisfies
+        # x*cos(t) + y*sin(t) = 1. Close roots can share a sampling bin.
+        offset = sub(anchor, xy(g.Center))
+        x = dot(offset, xy(g.XAxis)) / g.MajorRadius
+        y = dot(offset, xy(g.YAxis)) / g.MinorRadius
+        radius = math.hypot(x, y)
+        if (radius - 1.0) * g.MinorRadius <= _tol(g.MinorRadius):
+            return []
+        angle, delta = math.atan2(y, x), math.acos(1.0 / radius)
+        params = []
+        for t in (angle - delta, angle + delta):
+            t += math.tau * math.ceil((a - t - 1e-12) / math.tau)
+            if t <= b + 1e-12:
+                params.append(min(b, max(a, t)))
+        out = []
+        for t in sorted(params):
+            q = xy(g.value(t))
+            if dist(q, anchor) > _tol(g.MajorRadius) and all(not same_point(q, p) for p in out):
+                out.append(q)
+        return out
 
     def f(t):
         q, d = _d1(g, t)

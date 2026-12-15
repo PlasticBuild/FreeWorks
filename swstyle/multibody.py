@@ -2011,7 +2011,7 @@ def _restoring(doc):
         return True
 
 
-_pending = set()
+_pending = {}  # document name -> original document until its timer runs
 
 
 def later(doc):
@@ -2019,16 +2019,16 @@ def later(doc):
     if doc is None:
         return
     name = doc.Name
-    if name in _pending:
+    if _pending.get(name) is doc:
         return
-    _pending.add(name)
+    _pending[name] = doc
 
     def run():
-        _pending.discard(name)
-        try:
-            d = App.getDocument(name)
-        except Exception as _fw_err:
-            _fw_log("multibody.py:1696", _fw_err)
+        if _pending.get(name) is not doc:
+            return
+        del _pending[name]
+        d = App.listDocuments().get(name)
+        if d is not doc:
             return
         try:
             from . import cleanfiles      # a file saved clean gets its FreeWorks classes back first

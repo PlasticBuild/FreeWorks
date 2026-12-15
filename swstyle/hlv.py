@@ -195,6 +195,29 @@ def has_links(doc):
         return False
 
 
+_located_shapes = {}
+
+
+def _located(document, name, shape, frame):
+    """Reusing the same location keeps shape hashes stable between camera
+    moves. Both getShape and a Placement assignment can create a fresh
+    location in the kernel even when the feature and Body have not moved.
+    """
+    key = (document, name)
+    loc = frame.multiply(shape.Placement)
+    pose = tuple(loc.toMatrix().A)
+    old = _located_shapes.get(key)
+    if (old is not None and old[0] == pose and shape.Orientation == old[1].Orientation
+            and shape.isPartner(old[1])):
+        return old[1]
+    if not frame.isIdentity():
+        shape.Placement = loc
+    if len(_located_shapes) >= 64 and key not in _located_shapes:
+        _located_shapes.pop(next(iter(_located_shapes)))
+    _located_shapes[key] = (pose, shape)
+    return shape
+
+
 def _shapes(doc):
     """Global shapes of what is shown: tips of bodies and plain Part features, not sketches or datums,
     and an assembly's components."""
@@ -215,6 +238,14 @@ def _shapes(doc):
             if obj.ViewObject is None or not obj.ViewObject.isVisible() or not _parents_shown(obj):
                 continue
             shape = _shown_part(doc, Part.getShape(obj), gone)
+            # getShape includes the feature's placement, but not that of
+            # its Body or enclosing Part. Both HLV and silhouette strokes
+            # are drawn at the scene root. Locate the returned wrapper only.
+            if shape is not None and not shape.isNull():
+                parent = obj.getParentGeoFeatureGroup()
+                if parent is not None:
+                    frame = parent.getGlobalPlacement()
+                    shape = _located(doc.Name, obj.Name, shape, frame)
         except Exception as _fw_err:
             _fw_log("hlv.py:84", _fw_err)
             continue
@@ -335,6 +366,9 @@ def keyed_polylines(doc, deflection=0.05):
         if shown is None:
             continue
         keep = None if shown is shape else shown.Edges
+        parent = obj.getParentGeoFeatureGroup()
+        if parent is not None:
+            shape = _located(doc.Name, obj.Name, shape, parent.getGlobalPlacement())
         size = max(shape.BoundBox.DiagonalLength, 1.0)
         seams = _seams(shape)
         for i, edge in enumerate(shape.Edges):
@@ -371,6 +405,29 @@ def _edge_key(doc_name, obj_name, sub):
     except Exception as _fw_err:
         _fw_log("hlv.py:172", _fw_err)
         return None
+
+
+def _model_parent(scene, wrapper=None):
+    """26.3 keeps ObjectGroup under SoFCUnifiedSelection. Older scenes
+    have it directly under the root. Never search into individual objects.
+    """
+    from pivy import coin
+    candidates = [scene]
+    for i in range(scene.getNumChildren()):
+        child = scene.getChild(i)
+        if str(child.getTypeId().getName()) == "SoFCUnifiedSelection":
+            candidates.append(child)
+    for parent in candidates:
+        if wrapper is not None:
+            i = parent.findChild(wrapper)
+            if i >= 0:
+                return parent, i
+            continue
+        for i in range(parent.getNumChildren()):
+            child = parent.getChild(i)
+            if str(child.getName()) == "ObjectGroup" and child.isOfType(coin.SoGroup.getClassTypeId()):
+                return parent, i
+    return None, -1
 
 
 class _HiddenEdges:
@@ -433,11 +490,14 @@ class _HiddenEdges:
                 # put FreeCAD's ObjectGroup back where the wrapper stood
                 wrap = self.prefix_parent
                 if wrap is not None:
-                    i = scene.findChild(wrap)
+                    parent, i = _model_parent(scene, wrap)
                     if i >= 0 and wrap.getNumChildren() > 1:
                         group = wrap.getChild(1)
-                        scene.replaceChild(i, group)
-                        group.unref()           # the ref() taken in draw()
+                        group.ref()
+                        try:
+                            parent.replaceChild(i, group)
+                        finally:
+                            group.unref()
             except Exception as _fw_err:
                 _fw_log("hlv.py:223", _fw_err)
         wrap = getattr(self, "sec_wrap", None)
@@ -645,18 +705,15 @@ class _HiddenEdges:
         else:
             prefix = _white_prefix(self.mode)
             wrap = None
-            for i in range(scene.getNumChildren()):
-                child = scene.getChild(i)
-                if child.getName() == "ObjectGroup" and child.isOfType(coin.SoGroup.getClassTypeId()):
-                    wrap = coin.SoSeparator()
-                    wrap.setName("SWHiddenLinesWrap")
-                    wrap.renderCaching = coin.SoSeparator.OFF
-                    child.ref()                     # held while the wrapper stands in for it
-                    wrap.addChild(prefix)
-                    wrap.addChild(child)
-                    wrap.addChild(_mask_callback(True))
-                    scene.replaceChild(i, wrap)
-                    break
+            parent, i = _model_parent(scene)
+            if i >= 0:
+                wrap = coin.SoSeparator()
+                wrap.setName("SWHiddenLinesWrap")
+                wrap.renderCaching = coin.SoSeparator.OFF
+                wrap.addChild(prefix)
+                wrap.addChild(parent.getChild(i))
+                wrap.addChild(_mask_callback(True))
+                parent.replaceChild(i, wrap)
             self.prefix_parent = wrap
             sec = _section()
             if sec is not None:
@@ -891,6 +948,7 @@ class _Observer:
         HIDDEN.later()
 
     def slotDeletedDocument(self, doc):
+        _located_shapes.clear()
         HIDDEN.modes.pop(doc.Name, None)        # a new document may get the closed one's name
 
 

@@ -102,11 +102,16 @@ def paint(view, sketch):
             label = sep.getChild(0)
             if label.getTypeId().getName().getString() != "SoDatumLabel":
                 continue
-            old = label.string.getValues()[0] if label.string.getNum() else ""
-            old = getattr(old, "getString", lambda: str(old))()
+            # Pivy resolves each field through Coin. Reuse it for this label
+            # only, since native sketch redraws can replace the whole node.
+            strings = label.string
+            if not strings.getNum():
+                continue
+            old = strings[0]
+            old = old.getString() if hasattr(old, "getString") else str(old)
             new = text_for(old, c.Type, i in eq, places)
             if new:
-                label.string.setValue(new)
+                strings.setValue(new)
                 painted[i] = new
         except Exception as _fw_err:
             _fw_log("dimtext.py:label", _fw_err)

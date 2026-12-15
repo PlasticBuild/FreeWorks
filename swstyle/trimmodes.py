@@ -119,6 +119,40 @@ def piece(g, us, u):
 
 
 # ---------------------------------------------------------------- making a piece its own entity
+def split_at(sketch, gid, at):
+    """Split without letting a reversed arc's new joint move its outside ends."""
+    next_id = sketch.GeometryCount
+    result = sketch.split(gid, at)
+    if sketch.GeometryCount != next_id + 1:
+        return result
+    # Most splits are forward. Avoid copying the entire sketch on that path.
+    if (sketch.getPoint(gid, 2) - sketch.getPoint(next_id, 1)).Length <= TOL:
+        return result
+    curves = sketch.Geometry
+    if not all(isinstance(curves[j], (Part.ArcOfCircle, Part.ArcOfEllipse)) and curves[j].Axis.z < 0 for j in (gid, next_id)):
+        return result
+    # Sketcher numbers these arcs' endpoints opposite to curve parameter
+    # order. Only intervene when the generated joint connects the far ends.
+    links = sketch.Constraints
+    joint = next((c for c in links if c.Type == "Coincident" and
+                  (c.First, c.FirstPos, c.Second, c.SecondPos) == (gid, 2, next_id, 1)), None)
+    if joint is None or (sketch.getPoint(gid, 1) - sketch.getPoint(next_id, 2)).Length > TOL:
+        return result
+    for c in links:
+        if c is joint:
+            c.FirstPos, c.SecondPos = 1, 2
+            continue
+        # Old endpoints stay at their original positions, on opposite pieces.
+        for side in ("First", "Second", "Third"):
+            index, pos = getattr(c, side), getattr(c, side + "Pos")
+            if index == gid and pos == 1:
+                setattr(c, side, next_id)
+            elif index == next_id and pos == 2:
+                setattr(c, side, gid)
+    sketch.Constraints = links
+    return result
+
+
 def isolate(sketch, gid, lo, hi):
     """Splits entity gid so that the piece lo..hi is an entity of its own.
     Returns (piece id, [ids of the other pieces])."""
@@ -127,19 +161,19 @@ def isolate(sketch, gid, lo, hi):
     lo_at, hi_at = point(g, lo), point(g, hi)     # a split can renumber the parameters
     if closed(g):
         whole = hi - lo >= period(g) - TOL
-        sketch.split(gid, lo_at)                   # the circle opens at lo: gid is lo..lo+period
+        split_at(sketch, gid, lo_at)                   # the circle opens at lo: gid is lo..lo+period
         if not whole:
-            sketch.split(gid, hi_at)               # gid is lo..hi, the rest is new
+            split_at(sketch, gid, hi_at)               # gid is lo..hi, the rest is new
             others.append(len(sketch.Geometry) - 1)
         return gid, others
     first, last = bounds(g)
     if lo > first + TOL:
-        sketch.split(gid, lo_at)                   # gid keeps first..lo, lo..last is new
+        split_at(sketch, gid, lo_at)                   # gid keeps first..lo, lo..last is new
         others.append(gid)
         gid = len(sketch.Geometry) - 1
     g = sketch.Geometry[gid]
     if param(g, hi_at) < g.LastParameter - TOL:
-        sketch.split(gid, hi_at)                   # gid keeps lo..hi, hi..last is new
+        split_at(sketch, gid, hi_at)                   # gid keeps lo..hi, hi..last is new
         others.append(len(sketch.Geometry) - 1)
     return gid, others
 
@@ -284,6 +318,120 @@ def keep_collinear(sketch, line, others):
 
 
 # ---------------------------------------------------------------- the trims
+def trim_native(sketch, gid, picked, before=None):
+    """Run inside the caller's transaction, before the first solve."""
+    if before is None:
+        before = sketch.Geometry[gid]
+    if not isinstance(before, Part.ArcOfCircle) or before.Axis.z >= 0:
+        return sketch.trim(gid, picked)
+    # On reversed arcs FreeCAD 26.3 can attach the original outside end
+    # to the cutter. Solving that relation pulls both the arc and cutter.
+    count = sketch.GeometryCount
+    ends = (before.StartPoint, before.EndPoint)
+    anchors = []
+    # Preserve the physical endpoint, including when the arc is the
+    # second item in an end-to-end tangent or a point dimension.
+    paired = ("Coincident", "Tangent", "Perpendicular", "Distance", "DistanceX", "DistanceY")
+    bindings = {key.lstrip("."): expr for key, expr in sketch.ExpressionEngine}
+    endpoints = {pos: sketch.getPoint(gid, pos) for pos in (1, 2)}
+    for index, c in enumerate(sketch.Constraints):
+        expression = None
+        if c.Type in ("Distance", "DistanceX", "DistanceY"):
+            path = "Constraints." + c.Name if c.Name else "Constraints[%d]" % index
+            expression = bindings.get(path)
+        if c.First == gid and c.Second == gid:
+            continue
+        if (c.Type == "PointOnObject" or c.Type in paired) and c.First == gid and c.FirstPos in (1, 2):
+            anchors.append((c, endpoints[c.FirstPos], "First", "Second", expression))
+        elif c.Type in paired and c.Second == gid and c.SecondPos in (1, 2):
+            anchors.append((c, endpoints[c.SecondPos], "Second", "First", expression))
+    previous = {c.Second for c, _, _, _, _ in anchors if c.Type == "PointOnObject"}
+    result = sketch.trim(gid, picked)
+    if sketch.GeometryCount < count:
+        return result
+    curves = sketch.Geometry
+    constraints = sketch.Constraints
+    changed = False
+    for c in constraints:
+        if (c.Type != "PointOnObject" or c.FirstPos not in (1, 2)
+                or c.First not in (gid, count) or not 0 <= c.First < len(curves)
+                or c.Second in previous or c.Name or not c.IsActive or not c.Driving):
+            continue
+        arc = curves[c.First]
+        if not isinstance(arc, Part.ArcOfCircle) or arc.Axis.z >= 0:
+            continue
+        if 0 <= c.Second < count:
+            cutter = curves[c.Second]
+        elif c.Second <= -3 and -c.Second <= len(sketch.ExternalGeo):
+            cutter = sketch.ExternalGeo[-c.Second - 1]
+        else:
+            continue
+        old = sketch.getPoint(c.First, c.FirstPos)
+        new = sketch.getPoint(c.First, 3 - c.FirstPos)
+        if min((old - end).Length for end in ends) > TOL or min((new - end).Length for end in ends) <= TOL:
+            continue
+        edge = cutter.toShape()
+        if edge.distToShape(Part.Vertex(old))[0] > TOL and edge.distToShape(Part.Vertex(new))[0] <= TOL:
+            c.FirstPos = 3 - c.FirstPos
+            changed = True
+    # Native trim can also transfer a retained endpoint relation to the
+    # wrong piece, or discard it when the opposite end is removed.
+    restore = []
+
+    def retained(point):
+        return [(j, pos) for j in (gid, count) if j < len(curves)
+                and isinstance(curves[j], Part.ArcOfCircle) for pos in (1, 2)
+                if (sketch.getPoint(j, pos) - point).Length <= TOL]
+
+    # A chord dimension can reference both ends of the original arc.
+    # A split transfers them to distinct pieces in reverse index order.
+    if len(curves) == count + 1:
+        for c in constraints:
+            if (c.Type not in ("Distance", "DistanceX", "DistanceY")
+                    or {c.First, c.Second} != {gid, count}
+                    or {c.FirstPos, c.SecondPos} != {1, 2}):
+                continue
+            first, second = retained(endpoints[c.FirstPos]), retained(endpoints[c.SecondPos])
+            if len(first) == len(second) == 1 and first[0][0] != second[0][0]:
+                c.First, c.FirstPos = first[0]
+                c.Second, c.SecondPos = second[0]
+                changed = True
+
+    for original, point, side, other, expression in anchors:
+        matches = retained(point)
+        attached = [c for c in constraints if c.Type == original.Type and getattr(c, side) in (gid, count)
+                    and getattr(c, other) == getattr(original, other)
+                    and c.FirstPos == original.FirstPos and c.SecondPos == original.SecondPos]
+        if not matches:
+            # As in forward trim, an endpoint removed by the cut loses
+            # its relation. Do not let it pull the new endpoint back.
+            if len(attached) == 1 and changed:
+                constraints.remove(attached[0])
+            continue
+        if len(matches) != 1 or len(attached) > 1:
+            continue
+        if attached and getattr(attached[0], side) == matches[0][0]:
+            continue
+        if not attached:
+            # Native trim removed the live expression along with the retained
+            # dimension. Bind it to the restored slot, which can have moved.
+            if expression is not None:
+                restore.append((original, expression))
+            constraints.append(original)
+        target = attached[0] if attached else original
+        setattr(target, side, matches[0][0])
+        setattr(target, side + "Pos", matches[0][1])
+        changed = True
+    if changed:
+        # Commit all endpoint changes together. Solving between edits would
+        # deform the second arc. Keep existing constraint order and names.
+        sketch.Constraints = constraints
+        for target, expression in restore:
+            index = next(i for i, c in enumerate(constraints) if c is target)
+            sketch.setExpression("Constraints[%d]" % index, expression)
+    return result
+
+
 def trim(sketch, gid, picked, construction=False, skip_construction=False):
     """Trims the piece of gid around the point picked (sketch coordinates) back to the closest
     intersections, as FreeCAD's Trim does; with construction the piece stays as construction.
@@ -293,7 +441,7 @@ def trim(sketch, gid, picked, construction=False, skip_construction=False):
         if not construction:
             before = g.copy()
             on_line = others_on_line(sketch, gid)
-            sketch.trim(gid, App.Vector(picked.x, picked.y, 0))
+            trim_native(sketch, gid, App.Vector(picked.x, picked.y, 0), before)
             keep_collinear(sketch, before, on_line)
             return None
         span = piece(g, cuts(sketch, gid, cutters(sketch, gid, skip_construction)), param(g, picked))
@@ -329,15 +477,16 @@ def _tie(sketch, gid, at, bound):
     g = sketch.Geometry[gid]
     if not hasattr(g, "StartPoint") or closed(g):
         return
-    if (g.StartPoint - at).Length < 1e-6:
+    if (sketch.getPoint(gid, 1) - at).Length < TOL:
         pos = 1
-    elif (g.EndPoint - at).Length < 1e-6:
+    elif (sketch.getPoint(gid, 2) - at).Length < TOL:
         pos = 2
     else:
         return
     b = sketch.Geometry[bound]
     if hasattr(b, "StartPoint") and not closed(b):
-        for bpos, bp in ((1, b.StartPoint), (2, b.EndPoint)):
+        for bpos in (1, 2):
+            bp = sketch.getPoint(bound, bpos)
             if (bp - at).Length < 1e-6:
                 sketch.addConstraint(Sketcher.Constraint("Coincident", gid, pos, bound, bpos))
                 return

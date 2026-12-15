@@ -111,7 +111,7 @@ def bom_items(DT, view, bom_type="Top-level only", grouping=None, filters=None):
     items, index = [], {}
     view_doc = [None, False]
 
-    def add(obj, depth):
+    def add(obj, depth, assembly=None):
         base = getattr(obj, "LinkedObject", None) or obj
         if getattr(obj, "LinkCopyOnChange", "Disabled") != "Disabled" and \
                 getattr(obj, "LinkCopyOnChangeSource", None) is not None:
@@ -120,7 +120,9 @@ def bom_items(DT, view, bom_type="Top-level only", grouping=None, filters=None):
         source = base.Document
         key_doc = source.FileName or source.Name
         home = getattr(view_doc[0], "Document", None)
-        if source is home and view_doc[1]:
+        # Local components in a linked subassembly have one document
+        # but distinct identities. Keep repeated instances grouped.
+        if (source is home and view_doc[1]) or (assembly is not None and source is assembly.Document):
             name = base.Label
             key_doc = (key_doc, base.Name)
         else:
@@ -155,18 +157,18 @@ def bom_items(DT, view, bom_type="Top-level only", grouping=None, filters=None):
                 inner = getattr(c, "LinkedObject", None) or c
                 mode = mode_of(DT, c)
                 if mode == "Hide":
-                    add(c, 0 if bom_type == "Flattened" else depth)     # one item, its parts not listed
+                    add(c, 0 if bom_type == "Flattened" else depth, o)     # one item, its parts not listed
                     continue
                 if mode == "Promote":
                     walk(inner, depth, True)                            # its parts in its place
                     continue
                 if bom_type == "Top-level only":
-                    add(c, depth)
+                    add(c, depth, o)
                     continue
                 if bom_type == "Indented":
-                    add(c, depth)
+                    add(c, depth, o)
                 if bom_type == "Flattened":
-                    add(c, 0)
+                    add(c, 0, o)
                     walk(inner, 0)
                     continue
                 walk(inner, depth + 1)
@@ -181,7 +183,7 @@ def bom_items(DT, view, bom_type="Top-level only", grouping=None, filters=None):
             except Exception as error:
                 _fw_log("drawbomchild shape", error)
                 continue
-            add(c, depth)
+            add(c, depth, o)
     srcs = list(DT.DV.source_shapes(view))
     view_doc[0] = srcs[0] if srcs else None
     view_doc[1] = len(srcs) > 1 or any(o.TypeId == "Assembly::AssemblyObject" for o in srcs)

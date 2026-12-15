@@ -35,7 +35,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import catalog, contextbar, customizedlg, events, paths, style
-from .widgets import alive
+from .widgets import alive, watch_target
 
 _WATCH_TYPES = (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonRelease,
                 QtCore.QEvent.MouseButtonDblClick, QtCore.QEvent.Wheel)
@@ -301,7 +301,7 @@ class Gestures(QtCore.QObject):
         if view is None or not alive(view) or not hasattr(view, "viewport"):
             return
         widget = view.viewport()
-        if widget is None:
+        if not watch_target(widget, self):
             return
         widget.installEventFilter(self)
         if widget not in self._watched:

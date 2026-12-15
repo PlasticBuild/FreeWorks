@@ -152,6 +152,11 @@ class Scene:
         light.model = coin.SoLightModel.BASE_COLOR
         self.root.addChild(pick)
         self.root.addChild(light)
+        # Setting an unchanged Coin field schedules another scene redraw.
+        # Keep only the last rendered coordinates in this tool's own scene.
+        self._lines = {}
+        self._points = {}
+        self._label = None
         self.sets = {}
         sw = _sw2024()
         for name, pattern, col, width in (
@@ -224,6 +229,15 @@ class Scene:
         v = self.matrix.multVec(App.Vector(p[0], p[1], 0))
         return (v.x, v.y, v.z)
 
+    @staticmethod
+    def _values(field, old, new):
+        # Coin grows a multi-field on setValues, but a shorter write
+        # leaves the old tail. Only shrink it explicitly in that case.
+        if new:
+            field.setValues(0, len(new), new)
+        if len(new) < len(old):
+            field.setNum(len(new))
+
     def lines(self, name, polylines):
         """polylines: a list of point lists (a pair = one segment)."""
         co, ls = self.sets[name]
@@ -233,31 +247,43 @@ class Scene:
                 continue
             pts.extend(self.g(p) for p in poly)
             counts.append(len(poly))
-        co.point.setValues(0, len(pts), pts)
-        co.point.setNum(len(pts))
-        ls.numVertices.setValues(0, len(counts), counts)
-        ls.numVertices.setNum(len(counts))
+        old_pts, old_counts = self._lines.get(name, ([], []))
+        if pts != old_pts:
+            self._values(co.point, old_pts, pts)
+        if counts != old_counts:
+            self._values(ls.numVertices, old_counts, counts)
+        self._lines[name] = (pts, counts)
 
     def points(self, name, pts):
         co, ms = self.markers[name]
         g = [self.g(p) for p in pts]
-        co.point.setValues(0, len(g), g)
-        co.point.setNum(len(g))
-        ms.numPoints = len(g)
+        old = self._points.get(name, [])
+        if old == g:
+            return
+        self._values(co.point, old, g)
+        if len(old) != len(g):
+            ms.numPoints = len(g)
+        self._points[name] = g
 
     def label(self, p, text):
         if p is None or not text:
-            self.text.string = ""
+            if self._label is not None:
+                self.text.string = ""
+                self._label = None
             return
-        self.text_tr.translation.setValue(*self.g(p))
-        self.text.string = text
+        position = self.g(p)
+        if self._label is None or self._label[0] != position:
+            self.text_tr.translation.setValue(*position)
+        if self._label is None or self._label[1] != text:
+            self.text.string = text
+        self._label = (position, text)
 
     def clear(self):
         for name in self.sets:
             self.lines(name, [])
         for name in self.markers:
             self.points(name, [])
-        self.text.string = ""
+        self.label(None, "")
 
     def remove(self):
         try:

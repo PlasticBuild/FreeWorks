@@ -392,16 +392,6 @@ def section_faces():
     return [f for _l, f, _p in section_picks()]
 
 
-def _num(value, n=None):
-    if abs(value) < 1e-9:
-        value = 0.0
-    try:
-        from . import massprops
-        return massprops._fmt(value)
-    except Exception:
-        return _f(value, 2 if n is None else n)
-
-
 def section_data(faces):
     """Area, centroid, area moments about the centroid (OCC's sign: products negative) and the
     principal moments and axes of coplanar faces; None without faces."""
@@ -409,19 +399,24 @@ def section_data(faces):
         return None
     n0 = faces[0].normalAt(0, 0)
     faces = [f for f in faces if abs(abs(f.normalAt(0, 0).dot(n0)) - 1.0) < 1e-6]
-    area = sum(f.Area for f in faces)
+    # Area and centroid each integrate the face. Use the same
+    # measurements for the centroid and all nine tensor components.
+    measured = [(f, f.Area, f.CenterOfMass) for f in faces]
+    area = sum(a for _, a, _ in measured)
+    if area <= 0.:
+        return None
     c = App.Vector()
-    for f in faces:
-        c += f.CenterOfMass * f.Area
+    for _, a, center in measured:
+        c += center * a
     c = c * (1.0 / area)
     m = [[0.0] * 3 for _ in range(3)]
-    for f in faces:
+    for f, a, center in measured:
         mi = f.MatrixOfInertia
-        d = f.CenterOfMass - c
+        d = center - c
         dv = (d.x, d.y, d.z)
         for i in range(3):
             for j in range(3):
-                shift = f.Area * ((dv[0] ** 2 + dv[1] ** 2 + dv[2] ** 2) * (i == j) - dv[i] * dv[j])
+                shift = a * ((dv[0] ** 2 + dv[1] ** 2 + dv[2] ** 2) * (i == j) - dv[i] * dv[j])
                 m[i][j] += mi.A[i * 4 + j] + shift
     return {"faces": faces, "area": area, "center": c, "m": m, "normal": n0, "principal": _jacobi(m)}
 
@@ -434,36 +429,41 @@ def _rotated(m, rot):
 
 
 def section_report(faces, frame=None, frame_label=None, sketch=None):
-    d = section_data(faces)
+    return _section_report(section_data(faces), frame, frame_label, sketch)
+
+
+def _section_report(d, frame, frame_label, sketch, settings=None):
     if d is None:
         return "Select planar faces or a sketch with closed contours, then press Recalculate."
     faces, area, c, m, n0 = d["faces"], d["area"], d["center"], d["m"], d["normal"]
     # the report's units: the document's, or Options... > Use custom settings (inches in IPS, as SolidWorks)
-    try:
-        from . import massprops
-        _sym, k, unit = massprops.SYSTEMS[massprops.report_system()][:3]
-    except Exception:
-        k, unit = 1.0, "millimeters"
+    from . import massprops
+    places, scientific, negative, _, system, _ = settings or massprops.report_settings()
+    _, k, unit = system[:3]
+
+    def number(value):
+        return massprops._fmt(value, places, scientific)
+
     k2, k4 = k ** 2, k ** 4
     frame = frame or App.Placement()
     local = frame.inverse().multVec(c)
     mf = _rotated(m, frame.Rotation)
     where = "output coordinate system" if frame_label is None else frame_label
     lines = ["Section properties of %d selected face%s" % (len(faces), "" if len(faces) == 1 else "s"), "",
-             "Area = %s square %s" % (_num(area / k2), unit), "",
+             "Area = %s square %s" % (number(area / k2), unit), "",
              "Centroid relative to %s origin: ( %s )" % (where, unit)]
     for axis, value in zip("XYZ", (local.x, local.y, local.z)):
-        lines.append("\t%s = %s" % (axis, _num(value / k)))
+        lines.append("\t%s = %s" % (axis, number(value / k)))
     if sketch is not None:
         s = sketch.inverse().multVec(c)
         lines += ["", "Centroid relative to sketch origin: ( %s )" % unit,
-                  "\tX = %s" % _num(s.x / k), "\tY = %s" % _num(s.y / k)]
+                  "\tX = %s" % number(s.x / k), "\tY = %s" % number(s.y / k)]
     lines += ["", "Moments of area, at the centroid, aligned with the output coordinate system: ( %s ^ 4 )" % unit]
     names = "xyz"
     for i in range(3):
-        lines.append("\t" + "\t".join("L%s%s = %s" % (names[i], names[j], _num((mf[i][j] if i == j else -mf[i][j]) / k4))
+        lines.append("\t" + "\t".join("L%s%s = %s" % (names[i], names[j], number((mf[i][j] if i == j or negative else -mf[i][j]) / k4))
                                       for j in range(3)))
-    lines += ["", "Polar moment of area, at the centroid = %s %s ^ 4" % (_num(_polar(m, n0) / k4), unit)]
+    lines += ["", "Polar moment of area, at the centroid = %s %s ^ 4" % (number(_polar(m, n0) / k4), unit)]
     principal = d["principal"]
     if sketch is not None:
         sx = sketch.Rotation.multVec(App.Vector(1, 0, 0))
@@ -477,11 +477,11 @@ def section_report(faces, frame=None, frame_label=None, sketch=None):
                 ang -= 180
             while ang <= -90:
                 ang += 180
-            lines += ["", "Angle between principal axes and sketch axes = %s degrees" % _num(ang)]
+            lines += ["", "Angle between principal axes and sketch axes = %s degrees" % number(ang)]
     lines += ["", "Principal axes of area and principal moments of area, at the centroid: ( %s ^ 4 )" % unit]
     for name, (moment, axis) in zip(("Ix", "Iy", "Iz"), principal):
         a = frame.Rotation.inverted().multVec(App.Vector(*axis))
-        lines.append("\t %s = (%s, %s, %s)   \tP%s = %s" % (name, _f(a.x, 3), _f(a.y, 3), _f(a.z, 3), name[1], _num(moment / k4)))
+        lines.append("\t %s = (%s, %s, %s)   \tP%s = %s" % (name, _f(a.x, 3), _f(a.y, 3), _f(a.z, 3), name[1], number(moment / k4)))
     # parallel axis: moments about the output coordinate system's origin, along its axes
     dvec = c - frame.Base
     dv = (dvec.x, dvec.y, dvec.z)
@@ -490,7 +490,7 @@ def section_report(faces, frame=None, frame_label=None, sketch=None):
     mo = _rotated(mo, frame.Rotation)
     lines += ["", "Moments of area, at the output coordinate system: ( %s ^ 4 )" % unit]
     for i in range(3):
-        lines.append("\t" + "\t".join("I%s%s = %s" % (names[i], names[j], _num((mo[i][j] if i == j else -mo[i][j]) / k4))
+        lines.append("\t" + "\t".join("I%s%s = %s" % (names[i], names[j], number((mo[i][j] if i == j or negative else -mo[i][j]) / k4))
                                       for j in range(3)))
     return "\n".join(lines)
 
@@ -511,6 +511,9 @@ class SectionPropertiesWindow(ReportWindow):
         super().__init__("Section Properties")
         from . import massprops
         self.massprops = massprops
+        from . import pmlength
+        self._report_doc = self._report_units = None
+        pmlength.watch_view_editor(self)
         self.options_button = QtWidgets.QPushButton("Options...")
         self.options_button.setObjectName("SWSectionOptions")
         self.options_button.clicked.connect(self._options)
@@ -560,8 +563,17 @@ class SectionPropertiesWindow(ReportWindow):
         self.frame.blockSignals(False)
         return dict(items)
 
+    _refresh_without_document = True
+
+    def _refresh_document_units(self, active=None, display=None, precision=None):
+        if self._report_doc is not active or self._report_units != self.massprops.report_settings():
+            self.refresh()
+
     def compute(self):
-        picks = section_picks()
+        self._sel_timer.stop()
+        self._report_doc = App.ActiveDocument
+        self._report_units = self.massprops.report_settings()
+        picks = section_picks() if self._report_doc is not None else []
         self.items.clear()
         for label, _f_, _p in picks:
             self.items.addItem(label)
@@ -570,8 +582,9 @@ class SectionPropertiesWindow(ReportWindow):
         frame = places.get(label)
         sketch = next((p for _l, _fc, p in picks if p is not None), None)
         faces = [fc for _l, fc, _p in picks]
-        self.text.setPlainText(section_report(faces, frame, None if frame is None else label, sketch))
         d = section_data(faces)
+        text = _section_report(d, frame, None if frame is None else label, sketch, self._report_units)
+        self.massprops.set_report_text(self.text, text)
         if d is None:
             self.triad.hide()
             return

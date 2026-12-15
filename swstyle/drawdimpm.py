@@ -240,11 +240,20 @@ def precision_of(spec, default=".12"):
     return "None" if n == 0 else "." + "12345678"[:n]
 
 
+def _callout_precision(dim):
+    digits = getattr(dim, "SWCalloutDigits", 2)
+    return PRECISIONS[max(0, min(digits, len(PRECISIONS) - 1))]
+
+
 def text_of(dim):
     t = getattr(dim, "SWDimText", "")
     if t:
         return t
     spec = dim.FormatSpec or "%.2w"
+    if getattr(dim, "SWHoleCallout", False):
+        if not getattr(dim, "SWSideCallout", False) and spec == getattr(dim, "SWCalloutAuto", None):
+            return getattr(dim, "SWCalloutFormat", "") or "<HOLE-TEXT>"
+        return spec  # a manual replacement, or an edge pair with no circle to expand
     if getattr(dim, "Arbitrary", False):
         return DIM
     return re.sub(r"%[-+ #0]*\d*(\.\d+)?[wfgGeE]", DIM, spec, count=1)
@@ -312,6 +321,118 @@ def set_arc_condition(dim, conds):
     n = _digits((getattr(dim, "SWPrecision", "") or ".12|.12").split("|")[0])
     dim.Arbitrary = True
     dim.FormatSpec = _fmt(arc_value(dim, conds) * 1.0, n)
+
+
+def _round_prefix(text, kind):
+    """Change just the radius or diameter symbol next to the numeric token."""
+    symbol = "R" if kind == "Radius" else "⌀"
+    return re.sub(r"(?<![A-Za-z])(?:R|Ø|⌀)(?=<DIM>|%[-+ #0]*[0-9.]*[wfgGeE])",
+                  symbol, text, count=1)
+
+
+def set_round_display(dim, kind):
+    """Switch a circular dimension inside the caller's transaction."""
+    from . import drawdimtools as tools
+    if kind not in ("Radius", "Diameter", "Linear"):
+        return False
+    linear = tools.is_linear_round(dim)
+    if (not linear and dim.Type not in ("Radius", "Diameter")) or dim.Type == kind:
+        return False
+    # TechDraw resets FormatSpec when Type changes. Keep the user's format
+    # and rebuild calculated text (dual units, limits etc.) at the new value.
+    options = options_of(dim)
+    spec = dim.FormatSpec or ""
+    if kind == "Linear":
+        if not tools.display_as_linear(dim):
+            return False
+    elif linear:
+        if not tools.display_as_round(dim, kind):
+            return False
+    else:
+        dim.Type = kind
+    if options:
+        options["text"] = _round_prefix(options.get("text") or DIM, kind)
+        apply(dim, from_doc=getattr(dim, "SWDocDefaults", "") == "1", **options)
+    elif spec:
+        dim.FormatSpec = _round_prefix(spec, kind)
+        if getattr(dim, "SWDimText", ""):
+            dim.SWDimText = _round_prefix(dim.SWDimText, kind)
+    _round_updates.schedule(dim.Document)
+    return True
+
+
+class _RoundUpdates:
+    """Refresh only editors still showing the changed drawing after the transaction."""
+    installed = False
+    pending = False
+
+    def watch(self):
+        if not self.installed:
+            App.addDocumentObserver(self)
+            self.installed = True
+
+    def schedule(self, doc):
+        self.watch()
+        if self.pending or doc is not App.ActiveDocument:
+            return
+        self.pending = True
+        QtCore.QTimer.singleShot(0, self.refresh)
+
+    def slotUndoDocument(self, doc):
+        if D.VIEW_PM and isinstance(D.VIEW_PM[0], DimensionPanel):
+            self.schedule(doc)
+
+    slotRedoDocument = slotUndoDocument
+
+    @staticmethod
+    def kind(dim):
+        from . import drawdimtools
+        if drawdimtools.is_linear_round(dim):
+            return "Linear"
+        return dim.Type if dim.Type in ("Radius", "Diameter") else None
+
+    def refresh(self):
+        self.pending = False
+        doc = App.ActiveDocument
+        if doc is None:
+            return
+        from . import drawdimtools
+        from .widgets import alive
+        try:
+            panel = D.VIEW_PM[0] if D.VIEW_PM else None
+            if (isinstance(panel, DimensionPanel) and not panel.closing and panel.doc is doc
+                    and alive(panel.form)):
+                dim = panel.dim
+                if doc.getObject(dim.Name) is dim:
+                    options = options_of(dim)
+                    if options:
+                        edits = {k: options[k] for k in ("precision", "tol_precision", "tol", "plus",
+                                 "minus", "parens", "dual", "inspection", "text") if k in options}
+                        if options.get("prec_doc") or getattr(dim, "SWDocDefaults", "") == "1":
+                            edits["precision"] = doc_label(doc, "unit")
+                        mode = options.get("tol_prec")
+                        if mode == "nominal":
+                            edits["tol_precision"] = SAME_AS_NOMINAL
+                        elif mode == "doc":
+                            edits["tol_precision"] = doc_label(doc, "tol")
+                        panel.sync_palette(edits)
+                    kind = self.kind(dim)
+                    if kind and hasattr(panel, "round"):
+                        panel.refresh_round(kind)
+            pal = getattr(drawdimtools.palette, "w", None)
+            if pal is not None and alive(pal) and pal.dims and pal.isVisible():
+                dim = pal.dims[0]
+                if dim.Document is doc and doc.getObject(dim.Name) is dim:
+                    if not (pal.text.hasFocus() and pal.text.isModified()):
+                        pal.read_values()
+        except (RuntimeError, ReferenceError):
+            # The previous selection was removed before the queued repaint.
+            return
+        except Exception as error:
+            _fw_log("drawdimpm.round_update", error)
+
+
+_round_updates = _RoundUpdates()
 
 
 def value_of(dim):
@@ -431,6 +552,21 @@ def _nolead(text):
     return text
 
 
+def edit_options(dim, edits):
+    """Apply only the fields edited by the user to this dimension."""
+    options = options_of(dim)
+    options.setdefault("text", text_of(dim))
+    if getattr(dim, "SWHoleCallout", False):
+        options.setdefault("precision", _callout_precision(dim))
+    options.setdefault("tol", tolerance_of(dim))
+    if "precision" in edits:
+        options.pop("prec_doc", None)
+    if "tol_precision" in edits:
+        options.pop("tol_prec", None)
+    options.update(edits)
+    apply(dim, **options)
+
+
 def apply(dim, tol="None", plus=0.0, minus=0.0, precision=".12", tol_precision=".12", text=DIM, parens=False,
           override=None, hole_fit="", shaft_fit="", dual=False, dual_unit="in", dual_place="To right",
           dual_precision=".123", units="Document", inspection=False, from_doc=False, tol_parens=False,
@@ -543,7 +679,13 @@ def apply(dim, tol="None", plus=0.0, minus=0.0, precision=".12", tol_precision="
     else:
         dim.EqualTolerance = True
         dim.OverTolerance = 0.0
-    if override not in (None, ""):
+    if getattr(dim, "SWHoleCallout", False):
+        from . import drawholecallpm
+        value = override if override not in (None, "") else token
+        if override not in (None, "") and text == "<HOLE-TEXT>":
+            body = body.replace("<HOLE-TEXT>", DIM)
+        drawholecallpm.write_note(dim, body.replace(DIM, value), n)
+    elif override not in (None, ""):
         dim.Arbitrary = True
         dim.FormatSpec = body.replace(DIM, override)
     elif frozen:
@@ -933,6 +1075,12 @@ class DimensionPanel:
         except Exception as _fw_err:
             _fw_log("drawdimpm.py:762", _fw_err)
         self.tabs.currentChanged.connect(lambda i: App.ParamGet(PARAM).SetInt("LastTab", int(i)))
+        self._last_fields = self.value_fields()
+        self.show_value()  # the Other tab has now loaded any explicit unit
+        from . import pmlength
+        self.value._refresh_document_units = self._refresh_primary
+        pmlength.watch_view_editor(self.value)
+        _round_updates.watch()
 
     # ----------------------------------------------------------------- Value
     def value_tab(self):
@@ -965,6 +1113,9 @@ class DimensionPanel:
         self.precision.setObjectName("SWDimPrecision")
         self.precision.addItems(list(PRECISIONS) + [doc_label(dim.Document, "unit")])
         cur = prec[0] if prec[0] else precision_of(dim.FormatSpec)
+        if not prec[0] and getattr(dim, "SWHoleCallout", False):
+            cur = _callout_precision(dim)
+            on_doc = False
         self.precision.setCurrentText(doc_label(dim.Document, "unit") if (on_doc and cur == doc_precision(
             dim.Document, "unit")) or o.get("prec_doc") else cur)
         self.tol_precision = QtWidgets.QComboBox(box)
@@ -1127,7 +1278,6 @@ class DimensionPanel:
         self.lay.addWidget(box)
         if self.parens.isChecked() and self.text.text().startswith("(") and self.text.text().endswith(")"):
             self.text.setText(self.text.text()[1:-1])
-        self._text0 = (self.full_text(), self.parens.isChecked())
         self.show_value()
         self.tol.currentTextChanged.connect(self.retol)
         for w in (self.precision, self.tol_precision):
@@ -1153,10 +1303,37 @@ class DimensionPanel:
         refs = self.dim.References2D or []
         return refs[0][0].Label if refs else ""
 
+    def _refresh_primary(self, active=None, display=None, precision=None):
+        # Reuse the open-panel unit update. The view can finish projecting
+        # after this editor opens, even when the unit itself has not changed.
+        if self.closing or active is not self.doc or self.loading or self.value.isModified():
+            return
+        if active.getObject(self.dim.Name) is self.dim:
+            self.show_value()
+
+    def primary_unit(self):
+        from . import drawdocprops
+        src = getattr(self, "_fw_primary", None)
+        angle = src.is_angle() if src is not None else self.dim.Type in ("Angle", "Angle3Pt")
+        if angle:
+            return "°", 1.
+        own = getattr(self, "own_units", None)
+        unit = self.units.currentText() if own is not None and own.isChecked() else drawdocprops.units(self.doc)
+        return unit, UNITS[unit]
+
     def show_value(self):
+        from . import pmlength
+        if getattr(self, "_fw_primary_input", None) and self.value.isModified():
+            return  # let the pending edit finish in the unit it started in
         n = _digits(self.precision.currentText())
-        unit = "°" if self.dim.Type in ("Angle", "Angle3Pt") else "mm"
-        self.value.setText(("%." + str(n) + "f%s") % (value_of(self.dim), unit))
+        unit, factor = self.primary_unit()
+        src = getattr(self, "_fw_primary", None)
+        # Projection updates can lag the constraint by an event-loop turn.
+        value = float(src.get().Value) if src is not None else value_of(self.dim)
+        number = pmlength._shown(value / factor, n, converted=factor != 1.)
+        self._primary_display = number + ("" if unit == "°" else " ") + unit
+        if self.value.text() != self._primary_display or self.value.isModified():
+            self.value.setText(self._primary_display)
 
     def insert(self, sym):
         self.text.insert(sym)
@@ -1175,37 +1352,69 @@ class DimensionPanel:
         if write:
             self.revalue()
 
+    @property
+    def _text0(self):
+        """Text and parentheses at the most recent refresh."""
+        return self._last_fields["text"], self._last_fields["parens"]
+
+    def value_fields(self):
+        units = self.units.currentText() if getattr(self, "units", None) is not None and self.own_units.isChecked() else "Document"
+        return dict(tol=self.tol.currentText(), plus=self.plus.value(), minus=self.minus.value(),
+                    precision=self.precision.currentText(), tol_precision=self.tol_precision.currentText(),
+                    text=self.full_text(), parens=self.parens.isChecked(),
+                    hole_fit=self.hole_fit.currentText(), shaft_fit=self.shaft_fit.currentText(),
+                    dual=self.dual.isChecked(), dual_unit=self.dual_unit.currentText(),
+                    dual_place=self.dual_place.currentText(), dual_precision=self.dual_precision.currentText(),
+                    units=units, inspection=self.inspection.isChecked(), tol_parens=self.tol_parens.isChecked(),
+                    fit_display=self.fit_display_name())
+
     def revalue(self, *_):
         if self.loading:
             return
-        ov = self.override_value.text() if self.override.isChecked() else None
-        units = self.units.currentText() if getattr(self, "units", None) is not None and \
-            self.own_units.isChecked() else "Document"
-        first = self.dim
-        text0 = getattr(self, "_text0", None)
-
-        def own(d):
-            """Several dimensions: each keeps its own Primary Value (override) and, until the text is edited,
-            its own Dimension Text and parentheses."""
-            if d is first:
-                return self.full_text(), self.parens.isChecked(), ov
-            t, par = self.full_text(), self.parens.isChecked()
-            if text0 is not None and (t, par) == text0:
-                t = text_of(d)
-                spec = d.FormatSpec or ""
-                par = spec.startswith("(") and spec.endswith(")")
-                if par and t.startswith("(") and t.endswith(")"):
-                    t = t[1:-1]
-            return t, par, (getattr(d, "SWOverride", "") or None)
-
-        self.change(lambda: apply(self.dim, self.tol.currentText(), self.plus.value(), self.minus.value(),
-                                  self.precision.currentText(), self.tol_precision.currentText(),
-                                  *own(self.dim), self.hole_fit.currentText(),
-                                  self.shaft_fit.currentText(), self.dual.isChecked(), self.dual_unit.currentText(),
-                                  self.dual_place.currentText(), self.dual_precision.currentText(), units,
-                                  self.inspection.isChecked(), tol_parens=self.tol_parens.isChecked(),
-                                  fit_display=self.fit_display_name()))
+        fields = self.value_fields()
+        if self.others:
+            # A mixed selection can contain different notes, fit and dual
+            # units. The first item's untouched options belong to it alone.
+            old = getattr(self, "_last_fields", {})
+            edits = {k: v for k, v in fields.items() if old.get(k) != v}
+            if not edits:
+                return
+            self.change(lambda: edit_options(self.dim, edits))
+        else:
+            ov = self.override_value.text() if self.override.isChecked() else None
+            self.change(lambda: apply(self.dim, override=ov, **fields))
+        self._last_fields = fields
         self.show_value()
+        from . import drawdimtools
+        pal = getattr(drawdimtools.palette, "w", None)
+        from .widgets import alive
+        if pal is not None and alive(pal) and pal.dims and pal.dims[0] is self.dim and pal.isVisible():
+            pal.read_values()
+
+    def sync_palette(self, edits):
+        """Reflect a palette edit without opening a second transaction."""
+        old = self.loading
+        self.loading = True
+        try:
+            for name in ("precision", "tol_precision", "tol"):
+                if name in edits:
+                    getattr(self, name).setCurrentText(edits[name])
+            for name in ("plus", "minus"):
+                if name in edits:
+                    getattr(self, name).setValue(edits[name])
+            for name in ("parens", "dual", "inspection"):
+                if name in edits:
+                    getattr(self, name).setChecked(edits[name])
+            if "text" in edits and self.full_text() != edits["text"]:
+                lines = edits["text"].split("\n")
+                k = next((i for i, line in enumerate(lines) if DIM in line), 0)
+                self.text_above.setText(" / ".join(lines[:k]))
+                self.text.setText(lines[k])
+                self.text_below.setText(" / ".join(lines[k+1:]))
+            self.show_value()
+            self._last_fields = self.value_fields()
+        finally:
+            self.loading = old
 
     def fit_display_name(self):
         try:
@@ -1528,17 +1737,28 @@ class DimensionPanel:
         for b in self.arrows.buttons():
             b.setChecked(b.text() == how)
 
+    def refresh_round(self, kind):
+        # The drawing already changed. A textChanged signal here would
+        # reapply the old prefix to every pick and create a new Undo step.
+        lines = text_of(self.dim).split("\n")
+        k = next((i for i, line in enumerate(lines) if DIM in line), 0)
+        text = lines[k]
+        if self.parens.isChecked() and text.startswith("(") and text.endswith(")"):
+            text = text[1:-1]
+        old = self.loading
+        self.loading = True
+        try:
+            self.text.setText(text)
+            self._last_fields = self.value_fields()
+            for b in self.round.buttons():
+                if b.text() == kind:
+                    b.setChecked(True)
+            self.show_value()
+        finally:
+            self.loading = old
+
     def to_round(self, kind):
-        from . import drawdimtools as DDT
-        if kind == "Linear":
-            DDT.display_as_linear(self.dim)
-            return
-        if DDT.display_as_round(self.dim, kind):
-            return
-        fs = self.dim.FormatSpec or ""
-        fs = fs.replace("⌀", "R", 1) if kind == "Radius" else fs.replace("R", "⌀", 1) if fs.startswith("R") else fs
-        self.dim.Type = kind
-        self.dim.FormatSpec = fs
+        set_round_display(self.dim, kind)
 
     def line_style_combo(self, box, lay, which):
         """Leaders tab: the line style of the dimension line ("DIM") or the extension lines ("EXT"), shown only
@@ -1645,6 +1865,15 @@ class DimensionPanel:
             return
         if not self.started:
             self.doc.openTransaction("Dimension")
+            self._edit_transaction = App.getActiveTransaction()
+            # TechDraw resets FormatSpec when replaying Type. Record Type
+            # before the note even if the first edit changes just the text.
+            for dim in self.made_all:
+                if dim.Type in ("Radius", "Diameter"):
+                    spec = dim.FormatSpec
+                    dim.Type = dim.Type
+                    if dim.FormatSpec != spec:
+                        dim.FormatSpec = spec
             self.started = True
         first = self.dim
         try:
@@ -1657,6 +1886,13 @@ class DimensionPanel:
         finally:
             self.dim = first
         self.doc.recompute()
+
+    def editing(self, doc, dimensions):
+        """Only share a still-open edit of these specific drawing picks."""
+        return (self.started and not self.closing and self.doc is doc
+                and self._edit_transaction is not None
+                and App.getActiveTransaction() == self._edit_transaction
+                and all(dim in self.made_all for dim in dimensions))
 
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
@@ -1675,8 +1911,16 @@ class DimensionPanel:
                 self.doc.commitTransaction()
             else:
                 self.doc.abortTransaction()
+                _round_updates.schedule(self.doc)
             self.started = False
         self.doc.recompute()
+        if hasattr(self, "round"):
+            # Both a changed note and its restoration on Cancel resize the
+            # label. Do not leave TechDraw's synthetic drag pending on clear.
+            from . import drawdimtools
+            page = D.active_page()
+            if page is not None and page.Document is self.doc:
+                drawdimtools.settle_labels(page)
         if D.VIEW_PM and D.VIEW_PM[0] is self:
             D.VIEW_PM[:] = []
 

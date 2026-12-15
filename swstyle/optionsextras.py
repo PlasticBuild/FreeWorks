@@ -93,6 +93,8 @@ def kind_of(box):
         return None
     if _mm_valued(box):
         return "english" if box._unit()[1] in ENGLISH_UNITS else "metric"
+    if box.property("fw_length_power") == 1:
+        return "english" if box.property("fw_length_symbol") in ENGLISH_UNITS else "metric"
     unit = box.suffix().strip()
     if unit == "mm":
         return "metric"
@@ -111,6 +113,10 @@ def _mm_valued(box):
 def apply_step(box):
     ""
 
+    # The Modify dialog initializes its own schema-aware step. Keep the
+    # local override when focus returns from the increment picker.
+    if box.property("swModifyStep"):
+        return float(box.property("singleStep"))
     kind = kind_of(box)
     if kind is None:
         return None
@@ -125,7 +131,8 @@ def apply_step(box):
     if quantity_box(box):
         box.setProperty("singleStep", step)
     else:
-        want = step / MM_PER_INCH if kind == "english" and not _mm_valued(box) else step
+        stored_mm = _mm_valued(box) or box.property("fw_length_power") == 1
+        want = step / MM_PER_INCH if kind == "english" and not stored_mm else step
         if abs(box.singleStep() - want) > 1e-9:    # pkg106: setSingleStep re-renders the edit,
             box.setSingleStep(want)                # which throws away a value being typed
     return step
@@ -138,7 +145,7 @@ def quantity_box(box):
 
 def _spin_box_of(widget):
     # sweep-1121: focusChanged can hand a stale wrapper (a QSpacerItem) for a widget just deleted: not a widget
-    while isinstance(widget, QtWidgets.QWidget):
+    while isinstance(widget, QtWidgets.QWidget) and _alive(widget):
         if isinstance(widget, QtWidgets.QAbstractSpinBox):
             return widget
         widget = widget.parentWidget()
@@ -175,6 +182,9 @@ def _commit_d_profile_on_enter(box):
 
 
 def _apply_quietly(box):
+    # A dialog may close before the delayed focus update runs.
+    if not _alive(box):
+        return
     try:
         _commit_d_profile_on_enter(box)
         apply_step(box)

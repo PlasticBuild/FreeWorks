@@ -166,10 +166,22 @@ QLineEdit, QAbstractSpinBox, QComboBox {
     selection-background-color: #0078d7;
     selection-color: #ffffff;
 }
+/* Re-polishing a selection strip reapplies the generic line-edit minimum.
+   Keep the two-row direction field at 54 px including the two borders. */
+QLineEdit#SWStyle_DirectionOfExtrusion { min-height: 52px; }
 QAbstractSpinBox:hover, QComboBox:hover { border: 1px solid #6fa8dc; }   /* statehover-1127 */
 QLineEdit:focus, QAbstractSpinBox:focus, QComboBox:focus { border: 1px solid ${accent}; }
 QLineEdit:disabled, QAbstractSpinBox:disabled, QComboBox:disabled { background: ${hover}; color: ${text_disabled}; }
-QComboBox QAbstractItemView { background: ${field}; color: ${field_text}; }
+/* A combo popup also uses a focused QListView. Reserve the blue
+   background for its active row. Selection boxes keep the blue fill. */
+QComboBox QAbstractItemView, QComboBox QListView:focus {
+    background: ${field};
+    color: ${field_text};
+    border: 1px solid #0078d7;
+    selection-background-color: #0078d7;
+    selection-color: #ffffff;
+}
+QComboBox QListView::item:selected { background: #0078d7; color: #ffffff; }
 QPushButton {
     background: ${base};
     color: ${text};
@@ -451,8 +463,18 @@ def _drawn(family):
     return QtGui.QIcon(pixmap)
 
 
-def _tinted(icon, color):
+def _tinted(icon, color, family=None):
     """The icon's shape filled with one colour (the pack's check mark is black)."""
+    cache_key = None
+    if family == "CHECK_MARK":
+        from . import iconpacks
+        if icons.pack() == iconpacks.CLASSIC:
+            # The V2 drawing uses less than half its canvas. Use the same
+            # bounds as the confirmation corner, once per pack and tint.
+            cache_key = ("pm_check", icon.cacheKey(), QtGui.QColor(color).rgba())
+            cached = icons._cache.get(cache_key)
+            if cached is not None:
+                return cached
     result = QtGui.QIcon()
     for size in icon.availableSizes() or [QtCore.QSize(16, 16)]:
         pixmap = icon.pixmap(size)
@@ -461,6 +483,13 @@ def _tinted(icon, color):
         painter.fillRect(pixmap.rect(), QtGui.QColor(color))
         painter.end()
         result.addPixmap(pixmap)
+    if cache_key is not None:
+        try:
+            from .chrome import trimmed
+        except ImportError:
+            return result
+        result = trimmed(result, fill=0.84)
+        icons._cache[cache_key] = result
     return result
 
 
@@ -539,6 +568,11 @@ def _place_header(view, header):
         if header.parentWidget() is not page or lay.indexOf(header) < 0:
             lay.insertWidget(0, header)
             header.show()
+        # A stacked page may return after a document switch.
+        if getattr(header, "_parked", False):
+            header._parked = False
+            header.timer.start()
+            header._soon()
         if not view.property("swHeaderFollowsPage"):
             view.setProperty("swHeaderFollowsPage", True)
             view.currentChanged.connect(lambda _index, v=view: _follow_page(v))
@@ -1759,7 +1793,7 @@ class Header(QtWidgets.QWidget):
 
     def _soon(self, *args):
         """One sync as soon as the event loop is free (the page is complete by then)."""
-        if self._soon_pending:
+        if self._soon_pending or getattr(self, "_parked", False):
             return
         self._soon_pending = True
         QtCore.QTimer.singleShot(0, self._sync_now)
@@ -1770,7 +1804,8 @@ class Header(QtWidgets.QWidget):
             self.sync()
         except RuntimeError as _fw_err:
             _fw_log("propertymanager.py:1221", _fw_err)
-        self.timer.start()      # the next tick counts from here
+        if not getattr(self, "_parked", False):
+            self.timer.start()      # the next tick counts from here
 
     def _tool(self, family, tip, tint=None):
         button = QtWidgets.QToolButton(self)
@@ -1785,7 +1820,7 @@ class Header(QtWidgets.QWidget):
     def _set_tool_icon(self, button, family, tint):
         icon = icons.family(family)
         if tint and not icon.isNull():
-            icon = _tinted(icon, tint)
+            icon = _tinted(icon, tint, family)
         if icon.isNull():
             icon = _drawn(family)
         if icon.isNull():
@@ -1824,6 +1859,13 @@ class Header(QtWidgets.QWidget):
     def sync(self):
         """Mirror the native button box: which buttons exist, enabled, visible."""
         global _current_title
+        # On 26.3, removing a document page from the task stack need not
+        # destroy it. Its timer and event filters still see the shared view.
+        # Only the current page owns the controls being styled.
+        if _stacked_view(self.view) and page_scope_on() and self.parentWidget() is not self.view.currentWidget():
+            self._parked = True
+            self.timer.stop()
+            return
         self._retheme()
         self._error_lines()
         title, icon = _title(self.view)
@@ -1896,6 +1938,11 @@ class Header(QtWidgets.QWidget):
                 _strips(view, title)
                 _tight_groups(view)
                 _fold_memory(view, title)
+        def _extrusion_rows(view):
+            if control is not None:
+                from . import extrudepm
+                if extrudepm.finish_rows(view):
+                    _strips(view, title)
         # deadfix050f: drop dead layout-item wrappers once before dressing; the page's new widgets may sit
         # at their addresses, and layout()/buttons()/itemAt() would hand the dead wrapper back
         pmfields.purge_layout_items()
@@ -1904,7 +1951,8 @@ class Header(QtWidgets.QWidget):
                             ("selection boxes", selectionbox.install), ("fields", pmfields.install),
                             ("bodies", multibody.install_pm), ("contours", contours.install),
                             ("fillet/chamfer", filletchamfer.install), ("keys", pmkeys.install),
-                            ("values", pmvalues.install), ("tab order", _tab_order),
+                            ("values", pmvalues.install), ("extrusion rows", _extrusion_rows),
+                            ("tab order", _tab_order),
                             ("handles", pmhandles.install), ("messages", pmmessage.install),
                             ("preview", pmpreview.install), ("boxes2", pmboxes.install),
                             ("layout", pmlayout.install), ("undo", pmundo.install),

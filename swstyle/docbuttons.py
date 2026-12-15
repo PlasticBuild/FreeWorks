@@ -472,6 +472,10 @@ class DocButtons(QtWidgets.QWidget):
         self.resize(x, scaled(CELL[1], self.k))
         self.hide()
         self._timer = QtCore.QTimer(self)
+        self._align = QtCore.QTimer(self)
+        self._align.setSingleShot(True)
+        self._align.timeout.connect(self._settled)
+        self._row = None
         self._timer.setObjectName("FW_DocButtons")
         self._timer.timeout.connect(self.refresh)
         self._timer.start(400)
@@ -515,6 +519,38 @@ class DocButtons(QtWidgets.QWidget):
             top += scaled(3, self.k)
         return QtCore.QPoint(right - self.width(), top)
 
+    def _position(self, settled=False):
+        top = getattr(self.shell, "topbar", None)
+        empty = top is not None and alive(top) and top.property("swNoDocument")
+        at = None if empty else self.target()
+        if at is None:
+            self._align.stop()
+            self._row = None
+            self.hide()
+            return
+        # Entering a sketch briefly adds another toolbar row. Wait for a
+        # stable vertical anchor, but follow horizontal resizes immediately.
+        if not self.isVisible() or self.y() != at.y():
+            if not settled or self._row != at.y():
+                if self._row != at.y() or not self._align.isActive():
+                    self._row = at.y()
+                    self._align.start(125)
+                return
+        self._align.stop()
+        self._row = None
+        if self.pos() != at:
+            self.move(at)
+        if not self.isVisible():
+            self.show()
+        _raise_once(self)
+
+    def _settled(self):
+        try:
+            if alive(self):
+                self._position(settled=True)
+        except Exception as error:
+            _fw_log("docbuttons.align", error)
+
     def refresh(self):
         try:
             if not alive(self):
@@ -527,16 +563,7 @@ class DocButtons(QtWidgets.QWidget):
             if self.buttons["tile_first"].toolTip() != a:
                 self.buttons["tile_first"].setToolTip(a)
                 self.buttons["tile_second"].setToolTip(b)
-            at = self.target()
-            if at is None:
-                if self.isVisible():
-                    self.hide()
-                return
-            if self.pos() != at:
-                self.move(at)
-            if not self.isVisible():
-                self.show()
-            _raise_once(self)
+            self._position()
         except Exception as error:
             _fw_log("docbuttons.refresh", error)
 

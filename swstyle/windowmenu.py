@@ -235,6 +235,35 @@ def _doc_of_title(title):
     return None
 
 
+def _sheet_page(sub):
+    """Match the actual graphics scene. Separate drawings often both show Sheet1."""
+    widget = sub.widget()
+    if widget is None or "MDIViewPage" not in widget.metaObject().className():
+        return None
+    import TechDrawGui
+    for name, doc in App.listDocuments().items():
+        try:
+            try:
+                gdoc = Gui.getDocument(name)
+            except NameError:
+                # The GUI document goes away before the App entry during
+                # close. Other live drawings may still own this sheet.
+                continue
+            if gdoc is None:
+                continue
+            for view in gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
+                # getPage() can create a fresh Python wrapper for the same page.
+                page = doc.getObject(view.getPage().Name)
+                if page is None:
+                    continue
+                scene = TechDrawGui.getSceneForPage(page)
+                if scene is not None and any(sub.isAncestorOf(v) for v in scene.views()):
+                    return page
+        except (RuntimeError, AttributeError, ReferenceError):
+            continue  # another drawing can already be closing
+    return None
+
+
 def _drawing_model_windows(area, subs):
     """tilewin-1127: {3D window: its sheet window} for drawings. A SolidWorks drawing has only its sheet;
     FreeCAD also opens an empty 3D window for the drawing's document, which Tile and Cascade leave out
@@ -250,6 +279,7 @@ def _drawing_model_windows(area, subs):
             sheets.append(sub)
     if not sheets:
         return out
+    owners = [(sheet, document_of(sheet)) for sheet in sheets]
     for sub in subs:
         try:
             if sub.widget() is None or "View3DInventor" not in sub.widget().metaObject().className():
@@ -257,14 +287,10 @@ def _drawing_model_windows(area, subs):
             doc = _doc_of_title(sub.windowTitle())
             if doc is None or any(o.isDerivedFrom("Part::Feature") for o in doc.Objects):
                 continue
-            pages = [o.Label for o in doc.Objects if o.isDerivedFrom("TechDraw::DrawPage")]
-            sheet = [w for w in sheets if w.windowTitle().replace("[*]", "").strip() in pages]
-            if not sheet and pages:
-                # tiledrw050: a sheet window can carry the drawing's name instead of the sheet's (a drawing
-                # saved before its first view): it is still this document's sheet
-                sheet = [w for w in sheets if document_of(w) is doc]
-            if sheet:
-                out[sub] = sheet[0]
+            for sheet, owner in owners:
+                if owner is doc:
+                    out[sub] = sheet
+                    break
         except Exception as _fw_err:
             _fw_log("windowmenu.py:drawing_model", _fw_err)
     return out
@@ -578,6 +604,9 @@ def document_of(sub):
     """The App document shown in an MDI sub-window, or None (a start page, a browser)."""
     try:
         w = sub.widget()
+        if w is not None and "MDIViewPage" in w.metaObject().className():
+            page = _sheet_page(sub)
+            return page.Document if page is not None else None
         title = (w.windowTitle() if w is not None else "") or sub.windowTitle()
     except Exception:
         return None
@@ -592,17 +621,10 @@ def _sheet_name(sub, title):
                                 for v in w.findChildren(QtWidgets.QGraphicsView)):
             return None
         import os
-        hits = [(doc, o) for doc in App.listDocuments().values() for o in doc.Objects
-                if o.TypeId == "TechDraw::DrawPage" and o.Label == title]
-        if not hits:
-            # winlist050: once a new drawing is saved its sheet window carries the drawing's name, not the
-            # sheet's; a drawing with one sheet is still listed as "WDraw.FCStd - Sheet1"
-            doc = _doc_of_title(title)
-            pages = [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"] if doc is not None else []
-            if len(pages) == 1:
-                hits = [(doc, pages[0])]
-        for doc, o in hits[:1]:
-            name = (os.path.basename(doc.FileName) if doc.FileName else doc.Label) + " - " + o.Label
+        page = _sheet_page(sub)
+        if page is not None:
+            doc = page.Document
+            name = (os.path.basename(doc.FileName) if doc.FileName else doc.Label) + " - " + page.Label
             if Gui.getDocument(doc.Name).Modified:
                 name += " *"
             return name

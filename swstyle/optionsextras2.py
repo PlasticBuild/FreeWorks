@@ -688,6 +688,11 @@ def _created(pid=None):
         from ctypes import wintypes
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.restype = wintypes.HANDLE
+        # The current process pseudo-handle is pointer-sized (-1). Without
+        # argtypes ctypes narrows it to a C int on 64-bit Windows.
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.GetCurrentProcess.restype = wintypes.HANDLE
         own = pid is None
         handle = k32.GetCurrentProcess() if own else k32.OpenProcess(0x1000, False, int(pid))
@@ -1169,6 +1174,25 @@ def _surface(obj):
 _OPEN_DONE = {}     # (doc, obj) -> (shape key, line colour, open colour) last coloured
 
 
+def _restore_edge_colors(key, vo):
+    _OPEN_DONE.pop(key, None)
+    if key in _edge_colors:
+        try:
+            vo.LineColorArray = _edge_colors[key]
+            del _edge_colors[key]
+        except Exception as _fw_err:
+            _fw_log("optionsextras2.py:610", _fw_err)
+
+
+def _boundary_colors(edges, opens, base, colour):
+    """Keep display order and use topology to distinguish hash collisions."""
+    buckets = {}
+    for edge in opens:
+        buckets.setdefault(edge.hashCode(), []).append(edge)
+    return [colour if any(edge.isSame(o) for o in buckets.get(edge.hashCode(), ()))
+            else base for edge in edges]
+
+
 def apply_open_edges(doc):
     """Colours or restores open edges on doc's surface bodies. The objects coloured."""
     if not App.GuiUp or doc is None:
@@ -1182,12 +1206,7 @@ def apply_open_edges(doc):
         if vo is None or "LineColorArray" not in vo.PropertiesList:
             continue
         if not on or not _surface(obj):
-            if key in _edge_colors:
-                _OPEN_DONE.pop(key, None)
-                try:
-                    vo.LineColorArray = _edge_colors.pop(key)
-                except Exception as _fw_err:
-                    _fw_log("optionsextras2.py:610", _fw_err)
+            _restore_edge_colors(key, vo)
             continue
         shape = obj.Shape
         base = tuple(vo.LineColor)[:3]
@@ -1198,14 +1217,12 @@ def apply_open_edges(doc):
             continue
         opens = importdiag.open_edges(shape)
         if not opens:
-            _OPEN_DONE.pop(key, None)
+            # A sewn shell can be closed without becoming a solid.
+            _restore_edge_colors(key, vo)
             continue
         if key not in _edge_colors:
             _edge_colors[key] = list(vo.LineColorArray)
-        arr = []
-        for e in shape.Edges:
-            arr.append(colour if any(e.isSame(o) for o in opens) else base)
-        vo.LineColorArray = arr
+        vo.LineColorArray = _boundary_colors(shape.Edges, opens, base, colour)
         _OPEN_DONE[key] = mark
         done.append(obj.Name)
     return done

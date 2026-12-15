@@ -52,7 +52,9 @@ STANDARD = {
     "Left": (-0.5, 0.5, 0.5, -0.5),
     "Right": (0.5, 0.5, 0.5, 0.5),
     "Isometric": (0.424708, 0.17592, 0.339851, 0.820473),
-    "Trimetric": (0.446015, 0.119509, 0.229575, 0.856787),
+    # Fit to the front edge and projected circle on the reference plate.
+    # Heading 27.8184 degrees, elevation 31. Front slope 0.27176.
+    "Trimetric": (0.477984682, 0.118370632, 0.209219384, 0.844835065),
     "Dimetric": (0.567952, 0.103751, 0.146726, 0.803205),
 }
 COMMANDS_OF = {"Front": "Std_ViewFront", "Back": "Std_ViewRear", "Top": "Std_ViewTop", "Bottom": "Std_ViewBottom",

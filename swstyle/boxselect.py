@@ -37,7 +37,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import paths
-from .widgets import alive
+from .widgets import alive, watch_target
 
 Qt = QtCore.Qt
 
@@ -485,7 +485,7 @@ class BoxSelect(QtCore.QObject):
         if view is None or not alive(view) or not hasattr(view, "viewport"):
             return
         widget = view.viewport()
-        if widget is None:
+        if not watch_target(widget, self):
             return
         widget.installEventFilter(self)
         if widget not in self._watched:

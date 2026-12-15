@@ -113,7 +113,8 @@ def install():
     if app is None or _filter is not None:
         return False
     _filter = _Filter(app)
-    app.installEventFilter(_filter)
+    from . import events
+    events.watch("msgicons", (QtCore.QEvent.Show,), _filter)
     try:                                   # the filter goes before FreeCAD tears the application down (exit crashes, review 1119)
         from . import teardown
         teardown.on_quit(uninstall)
@@ -126,6 +127,7 @@ def uninstall():
     global _filter
     app = QtWidgets.QApplication.instance()
     if app is not None and _filter is not None:
-        app.removeEventFilter(_filter)
+        from . import events
+        events.unregister("msgicons")
     _filter = None
     _cache.clear()

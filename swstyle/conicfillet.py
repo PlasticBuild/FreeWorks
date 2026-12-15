@@ -133,32 +133,76 @@ def _sharp(shape, edge):
         return True
 
 
-def supported(shape, edges):
+def supported(shape, edges, adjacent=None, *, perpendicular=False):
     """True when every edge is straight and between two flat faces: what piece() can make. A
     chamfer on a round edge (a hole's rim) goes to FreeCAD's own Chamfer instead."""
     import Part
     if not edges:
         return False
+    planes = {}
     for e in edges:
-        if e.Curve.__class__.__name__ not in ("Line", "LineSegment"):
+        if e.Degenerated or e.Curve.__class__.__name__ not in ("Line", "LineSegment"):
             return False
-        faces = shape.ancestorsOfType(e, Part.Face)
-        if len(faces) != 2 or any(f.Surface.__class__.__name__ != "Plane" for f in faces):
+        faces = adjacent(e) if adjacent else shape.ancestorsOfType(e, Part.Face)
+        if len(faces) != 2:
+            return False
+        for face in faces:
+            if id(face) not in planes:
+                if face.Surface.__class__.__name__ != "Plane":
+                    return False
+                if adjacent:
+                    planes[id(face)] = face
+        if perpendicular and abs(faces[0].normalAt(0, 0).dot(faces[1].normalAt(0, 0))) > 1e-8:
             return False
     return True
 
 
+def _tangent_neighbours(shape, edges):
+    """Index only unpicked edges by endpoint, in the shape's traversal order.
+
+    A location-sensitive hash narrows each lookup. Confirm identity with
+    isSame so shared coordinates and hash collisions never join two solids.
+    Keep the index local to one pick, since the base can change on Undo.
+    """
+    picked = {}
+    for e in edges:
+        picked.setdefault(e.hashCode(), []).append(e)
+    if len(edges) <= 8 and hasattr(shape, "ancestorsOfType"):
+        # A few endpoints are cheaper to query directly than to unpack
+        # the whole part into Python. The same edge may occur on two faces.
+        import Part
+        def local(vertex):
+            seen = []
+            for g in shape.ancestorsOfType(vertex, Part.Edge):
+                if any(g.isSame(e) for e in picked.get(g.hashCode(), ())):
+                    continue
+                if not any(g.isSame(prev) for prev in seen):
+                    seen.append(g)
+                    yield g
+        return local
+    incident = {}
+    for g in shape.Edges:
+        if any(g.isSame(e) for e in picked.get(g.hashCode(), ())):
+            continue
+        for v in g.Vertexes:
+            incident.setdefault(v.hashCode(), []).append((v, g))
+
+    def neighbours(vertex):
+        for candidate, edge in incident.get(vertex.hashCode(), ()):
+            if candidate.isSame(vertex):
+                yield edge
+    return neighbours
+
+
 def tangent_continued(shape, edges):
-    """True when a picked edge runs on, tangentially, into a sharp edge that is not picked:
-    FreeCAD's fillet would follow it, SolidWorks with Tangent propagation off stops."""
+    """Does a picked edge run tangentially into an unpicked sharp edge?"""
+    if not edges:
+        return False
+    neighbours = _tangent_neighbours(shape, edges)
     for e in edges:
         for v in e.Vertexes:
             d = _direction_at(e, v)
-            for g in shape.Edges:
-                if g.isSame(e) or any(g.isSame(x) for x in edges):
-                    continue
-                if not any(x.isSame(v) for x in g.Vertexes):
-                    continue
+            for g in neighbours(v):
                 try:
                     if _direction_at(g, v).getAngle(d * -1) < 1e-3 and _sharp(shape, g):
                         return True
@@ -215,6 +259,10 @@ def overflows(solid, edge, faces, d_first, d_second, symmetric_radius=None):
     return False
 
 
+class ProfileLost(RuntimeError):
+    """The end planes trimmed the entire round off the swept tool."""
+
+
 def _clip(prism, solid, faces, edge):
     """Keep surface: the piece stops at the planes of the faces next to its two (the fillet is
     trimmed by the surface it would run over)."""
@@ -239,6 +287,47 @@ def _clip(prism, solid, faces, edge):
         except Exception:
             continue
     return prism
+
+
+def _sweep_conic(curve):
+    """Keep an exact conic, with a smoother parameter for OCC integration.
+
+    A single weighted quadratic can put almost the entire turn at its
+    endpoints. FreeCAD 26.3 then reports the wrong mass for its extrusion.
+    Change t to L/(L+R) in the rational quadratic. L and R have positive
+    Bernstein coefficients in reverse order, so t still runs from 0 to 1.
+    For w = cosh(h), this replaces the denominator with the m-th power
+    of a quadratic with weight cosh(h/m). Use cos for elliptic sections.
+    The edge, tangents and number of faces are unchanged.
+    """
+    import Part
+    w = curve.getWeights()[1]
+    if w == 1.:
+        return curve.toBSpline()
+    m = 3 if w <= 10. else 4 if w <= 100. else 6
+    h = math.acosh(w) if w > 1. else math.acos(w)
+    f = math.sinh if w > 1. else math.sin
+    # Include binomial coefficients here so products are convolutions.
+    left = [math.comb(m, i) * f(h * i / m) / f(h) for i in range(m + 1)]
+    right = left[::-1]
+
+    def product(a, b, k):
+        return sum(a[i] * b[k-i] for i in range(max(0, k-m), min(m, k) + 1))
+
+    a, corner, b = curve.getPoles()
+    poles, weights = [a], [1.]
+    degree = 2 * m
+    for k in range(1, degree):
+        u = product(right, right, k)
+        v = product(left, left, k)
+        total = u + 2 * w * product(left, right, k) + v
+        weights.append(total / math.comb(degree, k))
+        poles.append(corner + (a - corner) * (u / total) + (b - corner) * (v / total))
+    poles.append(b)
+    weights.append(1.)
+    result = Part.BSplineCurve()
+    result.buildFromPolesMultsKnots(poles, [degree+1, degree+1], [0., 1.], False, degree, weights)
+    return result
 
 
 def piece(solid, edge, faces, d_first, d_second, profile, rho, conic_radius, symmetric_radius=None,
@@ -281,11 +370,20 @@ def piece(solid, edge, faces, d_first, d_second, profile, rho, conic_radius, sym
     p0 = p_start + a * d_first
     p2 = p_start + b * d_second
     c = _curve(p0, p_start, p2, profile, rho, conic_radius, theta)
+    if isinstance(c, Part.BezierCurve):
+        # The 26.3 interference check can abort on an extruded Bezier
+        # surface. Use a B-spline and balance the single-edge conics.
+        c = _sweep_conic(c) if profile in ("Conic Rho", "Conic Radius") else c.toBSpline()
     wire = Part.Wire(Part.__sortEdges__([Part.LineSegment(p0, p_start).toShape(),
                                          Part.LineSegment(p_start, p2).toShape(), c.toShape()]))
     prism = Part.Face(wire).extrude(t * length)
     if overflow == "Keep surface":
         prism = _clip(prism, solid, faces, edge)
+        # The clipping planes can remove the entire arc and leave a flat
+        # wedge. Adding that wedge plugs a notch, cutting it can erase a tip.
+        if profile != "Line" and not any(
+                not isinstance(f.Surface, Part.Plane) for f in prism.Faces):
+            raise ProfileLost("The fillet does not fit. Try a smaller radius.")
     # inside edge: the corner's wedge is empty and the fillet fills it
     inside = (a + b)
     inside.normalize()
@@ -294,10 +392,433 @@ def piece(solid, edge, faces, d_first, d_second, profile, rho, conic_radius, sym
     return prism, convex
 
 
+def _rim_wires(solid, edges, perpendicular=False):
+    """Entire polygonal wires, including all the loops of a picked plate face."""
+    import Part
+    if len(edges) < 3 or len(solid.Solids) != 1:
+        return []
+    # Match topological edges, never rounded coordinates or nearby endpoints.
+    left = {e.hashCode(): e for e in edges}
+    if len(left) != len(edges):
+        return []
+    seen_vertices = set()
+    wires = []
+    while left:
+        key, seed = next(iter(left.items()))
+        # A face can have many holes. Consume all of its complete wires
+        # together so the face is traversed only once for the entire group.
+        for face in solid.ancestorsOfType(seed, Part.Face):
+            for wire in face.Wires:
+                if not 3 <= wire.countElement("Edge") <= len(left) or not wire.isClosed():
+                    continue
+                rim = wire.Edges
+                keys = [e.hashCode() for e in rim]
+                if not all(k in left and e.isSame(left[k]) for k, e in zip(keys, rim)):
+                    continue
+                if len(set(keys)) != len(keys):
+                    return []
+                if len(rim) != len(edges):
+                    # No branching through a common corner between loops.
+                    vertices = {v.hashCode() for v in wire.Vertexes}
+                    if len(vertices) != len(rim) or not vertices.isdisjoint(seen_vertices):
+                        return []
+                    seen_vertices.update(vertices)
+                wires.append((face, wire))
+                for k in keys:
+                    del left[k]
+            if key not in left:
+                break
+        if key in left:
+            return []
+
+    if not supported(solid, edges, perpendicular=perpendicular) or tangent_continued(solid, edges):
+        return []
+    return wires
+
+
+def _closed_rim(solid, edges, perpendicular=False):
+    return bool(_rim_wires(solid, edges, perpendicular))
+
+
+def _rim_swaps(solid, loops):
+    """Edges whose first and second distances must be exchanged.
+
+    OCC can list the same planar face first for only some of its edges.
+    In that case keep D1 on the common face, including its inner wires.
+    Uniformly ordered groups retain their existing direction.
+    """
+    import Part
+    sides = {}
+    for face, wire in loops:
+        group = sides.setdefault(solid.findSubShape(face)[1], ([], []))
+        for edge in wire.Edges:
+            index = solid.findSubShape(edge)[1]
+            first = solid.ancestorsOfType(edge, Part.Face)[0].isSame(face)
+            group[int(first)].append(index)
+    return {index for second, first in sides.values() if first for index in second}
+
+
+def rim_swaps(solid, edges, angle=False):
+    """A closed selection that needs per-edge distances in one operation."""
+    if len(edges) < 3:
+        return set()
+    # The same edge can be present in the list and on a selected face.
+    unique = {solid.findSubShape(edge): edge for edge in edges}
+    if any(kind != "Edge" or index <= 0 for kind, index in unique):
+        return set()
+    return _rim_swaps(solid, _rim_wires(solid, list(unique.values()), angle))
+
+
+def _profile_spans(poles, weights):
+    """Split a steep rational quadratic without changing the conic.
+
+    With high weights nearly all the change happens at the ends. On 26.3
+    even the sign of Volume can then be wrong. Subdivide at the midpoint
+    and normalize each half to unit endpoint weights before sewing.
+    """
+    if len(poles) != 3 or weights[1] <= 48.:
+        return [(poles, weights)]
+    a, b, c = poles
+    w = weights[1]
+    left = (a + b * w) * (1. / (1. + w))
+    right = (c + b * w) * (1. / (1. + w))
+    middle = (left + right) * .5
+    local = [1., math.sqrt((1. + w) * .5), 1.]
+    return (_profile_spans([a, left, middle], local) +
+            _profile_spans([middle, right, c], local))
+
+
+def _rim_profile(solid, face, wire, first, second, profile, rho, radius):
+    """One continuous tool around a convex polygon on a planar face.
+
+    The profile is specified in a plane normal to each edge. At a polygon
+    corner the two sections extend to the angle bisector. A ruled surface
+    between these mitres keeps the exact profile everywhere along the edge.
+    """
+    import Part
+    outer = wire.isSame(face.OuterWire)
+    points = [v.Point for v in wire.OrderedVertexes]
+    normal = face.normalAt(0, 0)
+    walls = []
+    directions = []
+    subtract = None
+    face_first = False
+    for i, edge in enumerate(wire.OrderedEdges):
+        adjacent = solid.ancestorsOfType(edge, Part.Face)
+        on_first = adjacent[0].isSame(face)
+        wall = adjacent[1 if on_first else 0]
+        face_first = face_first or on_first
+        # In an opening an inward-facing wall is a cut. On an outer
+        # boundary the same wall direction means a pocket floor, a fill.
+        side = wall.normalAt(0, 0)
+        offsets = [(p - points[i]).dot(side) for p in points]
+        if min(offsets) < -1.e-7 and max(offsets) > 1.e-7:
+            return None  # non-convex
+        cut = (max(offsets) > 1.e-7) != outer
+        if subtract is not None and cut != subtract:
+            return None
+        subtract = cut
+        directions.append(-side if cut else side)
+        walls.append(wall)
+    # On a complete loop, OCC may list the common face first for some
+    # edges and second for others. Keep the old ordering if consistent.
+    # Otherwise take the first distance on the one shared face.
+    width, depth = (first, second) if face_first else (second, first)
+    if min(width, depth) <= 0.:
+        raise RuntimeError("Fillet distances must be positive.")
+    axis = -normal if subtract else normal
+    # Set the weight on a perpendicular section once. Fitting the conic
+    # radius in a stretched corner plane would change the requested radius.
+    curve = _curve(App.Vector(width, 0), App.Vector(), App.Vector(0, depth),
+                   profile, rho, radius)
+    spans = _profile_spans(curve.getPoles(), curve.getWeights())
+    sections = []
+    section_boxes = []
+    for i, point in enumerate(points):
+        a, b = directions[i-1], directions[i]
+        scale = 1. + a.dot(b)
+        if scale < 1.e-8:
+            return None
+        bisector = (a + b) * (1. / scale)
+        pieces = []
+        bounds = App.BoundBox()
+        bounds.add(point)
+        for poles, weights in spans:
+            section = Part.BezierCurve()
+            controls = [point + bisector * p.x + axis * p.y for p in poles]
+            for control in controls:
+                bounds.add(control)
+            section.setPoles(controls)
+            for k, weight in enumerate(weights, 1):
+                if weight != 1.:
+                    section.setWeight(k, weight)
+            pieces.append(section.toShape())
+        sections.append(pieces)
+        section_boxes.append(bounds)
+
+    faces = []
+    sectors = []
+    for i, point in enumerate(points):
+        j = (i + 1) % len(points)
+        # A ring's overall box also covers its empty center. The positive
+        # Bezier weights keep each section in its control hull. Both hulls
+        # and the original edge bound the full ruled wedge between them.
+        wedge = App.BoundBox(section_boxes[i])
+        wedge.add(section_boxes[j])
+        wedge.enlarge(1.e-5)
+        sectors.append(wedge)
+        start, end = sections[i], sections[j]
+        if outer:
+            # An inward offset must stop before an edge collapses or
+            # reverses, including when only one side of a taper runs out.
+            along = (points[j] - point).normalize()
+            offset = end[0].Vertexes[0].Point - start[0].Vertexes[0].Point
+            if offset.dot(along) <= 1.e-7:
+                raise ProfileLost("The fillet runs past a corner. Try a smaller size.")
+        for a, b, (_, weights) in zip(start, end, spans):
+            patch = Part.makeRuledSurface(a, b)
+            if weights[1] != 1.:
+                # Extra integration intervals on the straight direction
+                # improve OCC mass properties without adding face seams.
+                surface = patch.Surface
+                # A simple knot on a degree-one ruling gives OCC a C0
+                # surface. Elevate the straight direction first so the
+                # extra integration intervals retain C1 continuity.
+                if surface.VDegree == 1:
+                    surface.increaseDegree(surface.UDegree, 2)
+                steps = max(4, math.ceil(2.6 * math.sqrt(weights[1])))
+                for k in range(1, steps):
+                    surface.insertVKnot(k / steps, 1, 1.e-12)
+                patch = surface.toShape()
+            faces.append(patch)
+        for k in (0, -1):
+            u, v = start[k].Vertexes[k].Point, end[k].Vertexes[k].Point
+            boundary = [point, points[j], v, u, point]
+            faces.append(Part.Face(Part.makePolygon(boundary)))
+    shell = Part.makeShell(faces)
+    if not shell.isClosed():
+        raise ProfileLost("Could not close the fillet at the corners.")
+    tool = Part.makeSolid(shell)
+    bounds = tool.BoundBox
+    outside = bounds.Center + App.Vector(2. * bounds.DiagonalLength, 0, 0)
+    if tool.isInside(outside, 1.e-7, False):
+        tool.reverse()
+    if not tool.isValid() or tool.Volume <= 0. or tool.isInside(outside, 1.e-7, False):
+        raise ProfileLost("Could not join the fillet corners. Try a smaller size.")
+    # A complete tool must not punch through the floor of a pocket,
+    # meet another hole or cross an outside wall.
+    for other in solid.Faces:
+        box = other.BoundBox
+        if not bounds.intersect(box):
+            continue
+        if other.isSame(face) or any(other.isSame(w) for w in walls):
+            continue
+        if not any(wedge.intersect(box) for wedge in sectors):
+            continue
+        if other.distToShape(tool)[0] <= 1.e-7:
+            raise ProfileLost("The fillet reaches another face. Try a smaller size.")
+    return tool, subtract, sectors
+
+
+def _quartic_patch(origin, x, y, axis, length, d, start_trim, end_trim):
+    """A curvature-continuous sweep, trimmed where the adjacent sweeps meet.
+
+    An adjacent fillet along x imposes z >= x(t), one along y imposes
+    z >= y(t). If both edges are picked, the maximum changes sides at
+    the midpoint. If neither is picked, the fillet ends on the plane.
+    """
+    import Part
+    vec = App.Base.Vector2d
+    along_x = [d, d * .5, 0., 0., 0.]
+    along_y = along_x[::-1]
+    poles = [origin + x * a + y * b for a, b in zip(along_x, along_y)]
+    surface = Part.BSplineSurface()
+    surface.buildFromPolesMultsKnots(
+        [[p, p + axis * length] for p in poles], [5, 5], [2, 2],
+        [0., 1.], [0., length], False, False, 4, 1)
+
+    def seam(values, start, end):
+        curve = Part.Geom2d.BezierCurve2d()
+        curve.setPoles([vec(i / 4., v) for i, v in enumerate(values)])
+        return curve.toShape(surface, start, end)
+
+    def side(u, start, end):
+        return Part.Geom2d.Line2dSegment(vec(u, start), vec(u, end)).toShape(surface)
+
+    def boundary(trim, far):
+        ux, uy = trim
+        if not ux and not uy:
+            v = length if far else 0.
+            return [Part.Geom2d.Line2dSegment(vec(0., v), vec(1., v)).toShape(surface)]
+        a, b = along_x, along_y
+        if far:
+            a, b = ([length - v for v in values] for values in (a, b))
+        if ux and uy:
+            return [seam(a, 0., .5), seam(b, .5, 1.)]
+        return [seam(a if ux else b, 0., 1.)]
+
+    front = boundary(start_trim, False)
+    back = boundary(end_trim, True)[::-1]
+    for edge in back:
+        edge.reverse()
+    left = side(0., length - end_trim[0]*d, start_trim[0]*d)
+    right = side(1., start_trim[1]*d, length - end_trim[1]*d)
+    wire = Part.Wire(front + [right] + back + [left])
+    patch = Part.Face(surface, wire)
+    if patch.normalAt(.5, length / 2.).dot(x + y) > 0:
+        patch.reverse()
+    return patch
+
+
+def _curvature_box(solid, edges, distance):
+    """Equal quartic profiles on selected edges of a rectangular solid."""
+    import Part
+    if (not 1 <= len(edges) <= 12 or solid.countElement("Edge") != 12
+            or solid.countElement("Face") != 6 or solid.countElement("Vertex") != 8
+            or solid.countElement("Solid") != 1 or solid.Volume <= 0.):
+        return None
+    picked = {solid.findSubShape(e) for e in edges}
+    if len(picked) != len(edges) or any(k != "Edge" or i < 1 for k, i in picked):
+        return None
+    faces = solid.Faces
+    if any(not isinstance(f.Surface, Part.Plane) or len(f.Wires) != 1
+           or len(f.OuterWire.OrderedVertexes) != 4 for f in faces):
+        return None
+
+    def key(v):
+        return solid.findSubShape(v)[1]
+
+    local = []
+    directions = {}
+    links = set()
+    for index, edge in enumerate(solid.Edges, 1):
+        pair = solid.ancestorsOfType(edge, Part.Face)
+        if len(pair) != 2 or not isinstance(edge.Curve, Part.Line):
+            return None
+        x, y = (-f.normalAt(0, 0) for f in pair)
+        if abs(x.dot(y)) > 1.e-10:
+            return None
+        if ("Edge", index) in picked:
+            start, end = edge.Vertexes
+            axis = (end.Point - start.Point).normalize()
+            a, b = key(start), key(end)
+            links.add(frozenset((a, b)))
+            directions.setdefault(a, []).append(axis)
+            directions.setdefault(b, []).append(-axis)
+            local.append((start.Point, x, y, axis, edge.Length, a, b))
+
+    if distance < 1.e-7 or any(e.Length <= 2. * distance + 1.e-7 for e in solid.Edges):
+        if len(edges) < 12:
+            return None  # a partial selection can fit beyond half a wall
+        raise ProfileLost("The fillets meet across a face. Try a smaller size.")
+
+    patches = []
+    for face in faces:
+        vertices = face.OuterWire.OrderedVertexes
+        corners = []
+        for i, vertex in enumerate(vertices):
+            p, k = vertex.Point, key(vertex)
+            prev, nxt = vertices[i-1], vertices[(i+1) % 4]
+            a = (prev.Point - p).normalize() * distance
+            b = (nxt.Point - p).normalize() * distance
+            incoming = frozenset((k, key(prev))) in links
+            outgoing = frozenset((k, key(nxt))) in links
+            if k in directions and not incoming and not outgoing:
+                # Only the edge perpendicular to this plane is rounded.
+                arc = _curve(p+a, p, p+b, "Curvature Continuous").toBSpline().toShape()
+                corners.append((p+a, arc, p+b))
+            else:
+                q = p + a*int(outgoing) + b*int(incoming)
+                corners.append((q, None, q))
+        border = []
+        for i, (start, arc, _) in enumerate(corners):
+            border.append(Part.makeLine(corners[i-1][2], start))
+            if arc is not None:
+                border.append(arc)
+        panel = Part.Face(Part.Wire(border))
+        if panel.normalAt(0, 0).dot(face.normalAt(0, 0)) < 0.:
+            panel.reverse()
+        patches.append(panel)
+
+    def trim(vertex, x, y):
+        return tuple(any(v.dot(axis) > .999999 for v in directions[vertex]) for axis in (x, y))
+
+    for origin, x, y, axis, length, a, b in local:
+        patches.append(_quartic_patch(origin, x, y, axis, length, distance,
+                                      trim(a, x, y), trim(b, x, y)))
+    shell = Part.makeShell(patches)
+    if not shell.isClosed():
+        raise ProfileLost("Could not close the fillets at the corners.")
+    result = Part.makeSolid(shell)
+    if not result.isValid() or not 0. < result.Volume < solid.Volume:
+        raise ProfileLost("The fillet could not preserve the body. Try another size.")
+    return result
+
+
 def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_radius=None, reverse=False,
                  chamfer_angle=0.0, overflow="Default"):
     import Part
+    # Three tangent quartic prisms meeting at every corner can fragment a
+    # box, even at modest sizes. Build their common boundary directly.
+    if (profile == "Curvature Continuous" and overflow == "Default"
+            and (symmetric_radius is not None or d1 == d2)):
+        box = _curvature_box(solid, edges, symmetric_radius if symmetric_radius is not None else d1)
+        if box is not None:
+            return box
+    # Separate prisms stop at the original vertices of a hole and leave
+    # triangular fins. A single kernel operation intersects adjacent profiles.
+    circular = profile == "Circular" and symmetric_radius is not None
+    standard = circular or profile == "Line"
+    loops = (_rim_wires(solid, edges, perpendicular=bool(chamfer_angle) or not standard)
+             if overflow == "Default" else [])
+    if standard and loops:
+        if not circular and chamfer_angle:
+            # All adjacent face pairs passed the right-angle check. Measure
+            # from the requested reference face, then apply Flip below.
+            alpha = math.radians(chamfer_angle)
+            if not 0. < alpha < math.pi / 2. - 1.e-6:
+                raise RuntimeError("The chamfer angle does not meet the other face.")
+            d2 = d1 * math.tan(alpha)
+        try:
+            if circular:
+                result = solid.makeFillet(symmetric_radius, edges)
+            elif abs(d1 - d2) < 1.e-9:
+                result = solid.makeChamfer(d1, edges)
+            else:
+                first, second = (d2, d1) if reverse else (d1, d2)
+                swaps = _rim_swaps(solid, loops)
+                if swaps:
+                    from . import multiradius
+                    indices = [solid.findSubShape(e)[1] for e in edges]
+                    rows = [(i, second, first) if i in swaps else (i, first, second) for i in indices]
+                    result = multiradius.per_edge(solid, "Chamfer", rows)
+                else:
+                    result = solid.makeChamfer(first, second, edges)
+            if (not result.isNull() and len(result.Solids) == 1
+                    and result.isValid() and result.Volume > 0):
+                return result.Solids[0]
+        except Exception as error:
+            _fw_log("conicfillet.py:closed rim", error)
+        raise RuntimeError("Could not join the selected edges. Try a smaller size.")
+
     cuts, adds = [], []
+    ring_boxes = {}
+    if loops:
+        first, second = (d2, d1) if reverse else (d1, d2)
+        if symmetric_radius is not None:
+            first = second = symmetric_radius
+        joined_edges = set()
+        for face, wire in loops:
+            joined = _rim_profile(solid, face, wire, first, second, profile, rho, conic_radius)
+            if joined is None:
+                continue
+            tool, subtract, sectors = joined
+            ring_boxes[id(tool)] = sectors
+            joined_edges.update(e.hashCode() for e in wire.Edges)
+            (cuts if subtract else adds).append(tool)
+        # Preserve the order and orientation of all other picks.
+        edges = [e for e in edges if e.hashCode() not in joined_edges]
+    ncuts, nadds = len(cuts), len(adds)
     for e in edges:
         faces = solid.ancestorsOfType(e, Part.Face)
         if len(faces) != 2:
@@ -312,6 +833,20 @@ def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_rad
         prism, convex = piece(solid, e, faces, first, second, profile, rho, conic_radius, symmetric_radius,
                               chamfer_angle, overflow)
         (cuts if convex else adds).append(prism)
+    if ncuts or nadds:
+        # Separate loops must not cut into one another or an adjacent
+        # fillet. The individual prisms can still meet at their corners.
+        tools = cuts[:ncuts] + adds[:nadds] + cuts[ncuts:] + adds[nadds:]
+        for i in range(ncuts + nadds):
+            ring = tools[i]
+            bounds = ring.BoundBox
+            sectors = ring_boxes[id(ring)]
+            for other in tools[i+1:]:
+                box = other.BoundBox
+                if not bounds.intersect(box) or not any(w.intersect(box) for w in sectors):
+                    continue
+                if ring.distToShape(other)[0] <= 1.e-7:
+                    raise ProfileLost("The fillets overlap. Try a smaller size.")
     if not cuts and not adds:
         raise RuntimeError("Select items to fillet.")
     out = solid
@@ -323,10 +858,16 @@ def conic_fillet(solid, edges, d1, d2, profile, rho, conic_radius, symmetric_rad
         out = out.removeSplitter()
     except Exception as _fw_err:
         _fw_log("conicfillet.py:312", _fw_err)
+    if out.isNull() or not out.Solids or (len(solid.Solids) == 1 and len(out.Solids) != 1):
+        raise ProfileLost("The edge treatment would remove or split the body. Try a smaller size.")
     if len(out.Solids) == 1:
         out = out.Solids[0]
     if out.isNull() or not out.isValid():
         raise RuntimeError("The fillet could not be made at these sizes: try smaller ones.")
+    if ncuts or nadds:
+        if (out.Volume <= 0. or (not adds and out.Volume >= solid.Volume)
+                or (not cuts and out.Volume <= solid.Volume)):
+            raise ProfileLost("The fillet could not preserve the body. Try another size.")
     return out
 
 
@@ -399,11 +940,7 @@ class ConicFilletFeature:
                     picked += list(g.Edges) if name.startswith("Face") else [g]
             except Exception:
                 continue
-        edges = []
-        for e in picked:
-            b = next((b for b in base.Edges if multiradius._same_edge(b, e)), None)
-            if b is not None and not any(b.isSame(x) for x in edges):
-                edges.append(b)
+        edges = _picked_edges(base, picked, multiradius._same_edge, source)
         if obj.Kind == "Chamfer":
             d1 = obj.Distance1.Value
             d2 = d1 if obj.Symmetric else obj.Distance2.Value
@@ -414,10 +951,9 @@ class ConicFilletFeature:
                 return conic_fillet(shape, along, d1, d2, "Line", 0.5, 1.0, None, obj.Reverse, obj.ChamferAngle.Value)
             if clean is base:
                 obj.Shape = cut(base, edges)
-            elif not getattr(obj, "KeepFeatures", True):
-                obj.Shape = cut(clean, clean_edges)          # the features in the way are gone
             else:
-                obj.Shape = _put_back(base, clean, cut(clean, clean_edges))
+                obj.Shape = _put_back(base, clean, cut(clean, clean_edges),
+                                      keep=getattr(obj, "KeepFeatures", True))
             return
         obj.Shape = conic_fillet(base, edges, obj.Distance1.Value, obj.Distance2.Value, obj.Profile,
                                  obj.Rho, obj.ConicRadius.Value,
@@ -435,6 +971,45 @@ class ConicFilletFeature:
         return None
 
 
+def _picked_edges(base, picked, same_edge, source=None):
+    """Deduplicate by the base edge index while keeping selection order."""
+    from . import multiradius
+    find = getattr(base, "findSubShape", None)
+    available = None
+    seen = set()
+    edges = []
+    same_count = None
+    for edge in picked:
+        index = None
+        if find is not None:
+            kind, number = find(edge)
+            if kind == "Edge" and number > 0:
+                index = number
+        if index is None and source is not None:
+            if same_count is None:
+                same_count = base.countElement("Edge") == source.countElement("Edge")
+            if same_count:
+                index = multiradius._copy_index(base, source, edge)
+        if index is None:
+            if available is None:
+                available = base.Edges
+            if source is not None:
+                index = multiradius._copied_match(base, source, available, edge)
+            else:
+                index = next((i for i, e in enumerate(available, 1) if e.isSame(edge)), None)
+                if index is None:
+                    index = next((i for i, e in enumerate(available, 1) if same_edge(e, edge)), None)
+            if index is None:
+                continue
+        if index not in seen:
+            # A face can expose the opposite orientation of a base edge.
+            # Preserve the original orientation for asymmetric profiles.
+            seen.add(index)
+            edges.append(available[index - 1] if available is not None
+                         else base.getElement("Edge%d" % index))
+    return edges
+
+
 def _angle_reach(d, angle):
     import math
     if not angle or angle >= 89.9:
@@ -446,29 +1021,54 @@ def _without_features(base, edges, reach):
     """Keep features off (SolidWorks' Chamfer Options): the bosses and cuts inside the chamfer's
     reach are taken out first (setbackfillet's defeaturing), and the edges found again."""
     from . import setbackfillet
-    pairs = [(i, reach) for i, b in enumerate(base.Edges, 1) if any(b.isSame(e) for e in edges)]
+    # Keep the old base order and collapse repeated face/edge selections.
+    # The kernel's shape index matches topology even for a reversed edge.
+    find = getattr(base, "findSubShape", None)
+    if find is not None:
+        indices = sorted({i for kind, i in map(find, edges) if kind == "Edge" and i > 0})
+    else:
+        indices = [i for i, b in enumerate(base.Edges, 1) if any(b.isSame(e) for e in edges)]
+    pairs = [(i, reach) for i in indices]
     clean, new_pairs = setbackfillet.without_features(base, pairs)
     if clean is base:
         return base, edges
-    return clean, [clean.Edges[k - 1] for k, _r in new_pairs]
+    clean_edges = clean.Edges
+    return clean, [clean_edges[k - 1] for k, _r in new_pairs]
 
 
-def _put_back(base, clean, done):
-    """Keep features on: the chamfer made as if the bosses and cuts were not there, then they go
-    back on (SolidWorks), as setbackfillet.keep_features does for fillets."""
+def _put_back(base, clean, done, keep=True):
+    """Restore features after chamfering. Only intersected features may be
+    discarded when Keep features is off. The circular search radius can reach
+    far beyond the shorter side of an asymmetric chamfer.
+    """
     out = done
     added, taken = base.cut(clean), clean.cut(base)
-    if added.Volume > 1e-9:
-        out = out.fuse(added)
-    if taken.Volume > 1e-9:
-        out = out.cut(taken)
+    if keep:
+        if added.Volume > 1e-9:
+            out = out.fuse(added)
+        if taken.Volume > 1e-9:
+            out = out.cut(taken)
+    else:
+        changes = clean.cut(done).Solids + done.cut(clean).Solids
+
+        def clear(part):
+            return all(part.distToShape(change)[0] > 1.e-7 for change in changes)
+
+        for boss in added.Solids:
+            if clear(boss):
+                out = out.fuse(boss)
+        for hole in taken.Solids:
+            if clear(hole):
+                out = out.cut(hole)
+        if out is done:
+            return done
     try:
         out = out.removeSplitter()
     except Exception as _fw_err:
         _fw_log("conicfillet.py:455", _fw_err)
-    if len(out.Solids) == 1:
-        out = out.Solids[0]
-    return out if not out.isNull() and out.isValid() else done
+    if out.isNull() or not out.isValid() or len(out.Solids) != len(done.Solids):
+        raise RuntimeError("Could not preserve adjacent features. Try a smaller chamfer.")
+    return out.Solids[0] if len(out.Solids) == 1 else out
 
 
 class ConicFilletView:

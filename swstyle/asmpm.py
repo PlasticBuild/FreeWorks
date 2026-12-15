@@ -1332,7 +1332,8 @@ class MatePopup(QtWidgets.QFrame):
             return
         self.value.blockSignals(True)
         self.value.setRange(field.minimum(), field.maximum())
-        self.value.setSuffix(field.suffix())
+        from . import pmlength
+        pmlength.copy_units(field, self.value)
         self.value.setValue(field.value())
         self.value.blockSignals(False)
         self._fit_value()

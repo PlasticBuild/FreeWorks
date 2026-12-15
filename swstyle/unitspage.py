@@ -207,11 +207,6 @@ def _restore_base():
             _follow["busy"] = False
             if units.GetInt("UserSchema", 0) != user_schema:
                 units.SetInt("UserSchema", user_schema)
-        try:
-            from . import docstyle
-            docstyle.apply_all(doc)
-        except Exception as _fw_err:
-            _fw_log("unitspage.py:follow restyle", _fw_err)
 
 
 class _DocWatch:
@@ -234,7 +229,9 @@ def _safe_restore():
 
 def _safe_follow(doc):
     try:
-        if doc is not None and doc.Name in App.listDocuments():
+        # Activation is queued. Never read a deleted wrapper, or apply an
+        # inactive document's precision to the current part.
+        if doc is not None and App.ActiveDocument is doc:
             follow(doc)
     except Exception as _fw_err:
         _fw_log("unitspage.py:follow", _fw_err)

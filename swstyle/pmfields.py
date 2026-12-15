@@ -643,7 +643,7 @@ class ExtrudeFields(QtCore.QObject):
         self.face_line = view.findChild(QtWidgets.QLineEdit, "lineFaceName")
         self._face_box(view)
         self.body_box = BodyBox(self, view, "")
-        self.offset_row = OffsetRow(self, self.offset, self.offset_label, 1.0, "")
+        self.offset_row = OffsetRow(self, self.offset, self.offset_label, "")
         self.side2 = None
         try:
             self.side2 = Side2Fields(self, view)
@@ -1290,12 +1290,12 @@ def offset_factor(obj, suffix=""):
 
 class OffsetRow(QtCore.QObject):
     """SolidWorks' Offset Distance with Reverse offset under the face box (Offset From Surface),
-    driving FreeCAD's offset field (hidden). sign: FreeCAD's offset for Direction 1 is positive short
-    of the face; for Direction 2 the same number goes past it."""
+    driving FreeCAD's offset field (hidden). Both sides move past the target for a positive
+    FreeCAD offset. A positive distance without Reverse must stop short on either side."""
 
-    def __init__(self, owner, native, label, sign, suffix):
+    def __init__(self, owner, native, label, suffix):
         super().__init__(owner)
-        self.native, self.label, self.sign = native, label, sign
+        self.native, self.label = native, label
         self.holder = None
         if native is None:
             return
@@ -1304,11 +1304,11 @@ class OffsetRow(QtCore.QObject):
         lay = QtWidgets.QVBoxLayout(holder)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
-        self.spin = QtWidgets.QDoubleSpinBox(holder)
-        self.spin.setObjectName("SWStyle_OffsetDistance" + suffix)
-        self.spin.setRange(0.0, 1e5)
-        self.spin.setDecimals(2)
-        self.spin.setSuffix(" mm")
+        # A unit prefix such as the first m of mm is not a preview.
+        # Keep the original precision when re-editing a previous feature.
+        from .filletpm import _spin
+        self.spin = _spin(holder, "SWStyle_OffsetDistance" + suffix, "mm", 0.0, 1e5)
+        self.spin.setDecimals(12)
         self.spin.setToolTip("Offset Distance from the face or plane")
         self.reverse = QtWidgets.QCheckBox("Reverse offset", holder)
         self.reverse.setObjectName("SWStyle_ReverseOffset" + suffix)
@@ -1379,7 +1379,7 @@ class OffsetRow(QtCore.QObject):
             return 0.0
 
     def read(self):
-        v = self._value() * self.sign / self._factor()
+        v = -self._value() / self._factor()
         for w, val in ((self.spin, abs(v)), (self.reverse, v < -1e-12)):
             w.blockSignals(True)
             if w is self.spin:
@@ -1389,7 +1389,7 @@ class OffsetRow(QtCore.QObject):
             w.blockSignals(False)
 
     def write(self):
-        want = self.sign * self.spin.value() * (-1.0 if self.reverse.isChecked() else 1.0) * self._factor()
+        want = self.spin.value() * (1.0 if self.reverse.isChecked() else -1.0) * self._factor()
         if abs(self._value() - want) > 1e-9:
             if isinstance(self.native, QtWidgets.QDoubleSpinBox):
                 self.native.setValue(want)
@@ -1675,7 +1675,7 @@ class Side2Fields(QtCore.QObject):
             else:
                 box.deleteLater()
         self.body_box = BodyBox(self, view, "2")
-        self.offset_row = OffsetRow(self, self.offset, self.offset_label, -1.0, "2")
+        self.offset_row = OffsetRow(self, self.offset, self.offset_label, "2")
         try:
             from . import facehover
             facehover.faces_only(self, lambda me: me.face_active and me.face_box is not None and _alive(me.face_box)

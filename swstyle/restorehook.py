@@ -51,6 +51,17 @@ def on_restored(callback, delay=0):
     return callback
 
 
+def later_in_document(doc, delay, callback, *args):
+    """A delayed drawing refresh belongs to the instance that queued it."""
+    name = doc.Name
+
+    def run():
+        if App.listDocuments().get(name) is doc:
+            callback(name, *args)
+
+    QtCore.QTimer.singleShot(delay, run)
+
+
 def remove(callback):
     _callbacks[:] = [entry for entry in _callbacks if entry[0] is not callback]
 

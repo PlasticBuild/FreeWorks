@@ -42,6 +42,10 @@ def tangent_arc(start, tangent, pos, snap45=False):
         arc_angle += TWO_PI
     if snap45:
         arc_angle = round(arc_angle / (math.pi / 4)) * math.pi / 4
+    # Rounding to zero gives OCC two equal parameters. A full turn
+    # brings the endpoint back to the start instead of following the pick.
+    if not 1e-9 < abs(arc_angle) < TWO_PI:
+        return None
     return center, radius, start_angle, start_angle + arc_angle, arc_angle
 
 
@@ -50,6 +54,15 @@ def arc_points(center, radius, start_angle, arc_angle, n=29):
     r = abs(radius)
     return [(center[0] + r * math.cos(start_angle + i * arc_angle / n),
              center[1] + r * math.sin(start_angle + i * arc_angle / n)) for i in range(n + 1)]
+
+
+def sketch_arc_points(arc):
+    """Project a sketch arc using its local axes and traversal direction."""
+    center = arc.Location if hasattr(arc, 'Location') else arc.Center
+    start = arc.value(arc.FirstParameter) - center
+    sweep = arc.LastParameter - arc.FirstParameter
+    return arc_points((center.x, center.y), arc.Radius, math.atan2(start.y, start.x),
+                      -sweep if arc.Axis.z < 0 else sweep)
 
 
 def circle_points(center, radius, n=48):
@@ -128,15 +141,21 @@ def rectangle_relation_types(corner1, corner3):
     return "Horizontal", "Vertical"
 
 
-def circumcenter(a, b, c):
-    """Centre of the circle through three points, None when they are in line."""
-    d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]))
-    if abs(d) < 1e-12:
+def circumcenter(a, b, c, *, min_det=1e-12):
+    """Circle centre from three picks. Work relative to a, even on a far-away sheet."""
+    u, v = sub(b, a), sub(c, a)
+    d = 2.0 * cross(u, v)
+    if abs(d) < min_det:
         return None
-    a2, b2, c2 = dot(a, a), dot(b, b), dot(c, c)
-    ux = (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d
-    uy = (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d
-    return (ux, uy)
+    # Treat apparent offsets smaller than coordinate roundoff as collinear.
+    # Keep the two axes separate so an offset along X does not hide a real Y gap.
+    dx = math.ulp(max(abs(a[0]), abs(b[0]), abs(c[0])))
+    dy = math.ulp(max(abs(a[1]), abs(b[1]), abs(c[1])))
+    if abs(d) <= 4.0 * (dx * (abs(u[1]) + abs(v[1])) + dy * (abs(u[0]) + abs(v[0]))):
+        return None
+    uu, vv = dot(u, u), dot(v, v)
+    return (a[0] + (uu * v[1] - vv * u[1]) / d,
+            a[1] + (vv * u[0] - uu * v[0]) / d)
 
 
 def collinear(a, b, c, tol=1e-9):
@@ -149,6 +168,20 @@ def center_arc_angle(start_angle, cursor_angle, previous_arc_angle):
     angle1 = cursor_angle - start_angle
     angle2 = angle1 + (2 if angle1 < 0 else -2) * math.pi
     return angle1 if abs(angle1 - previous_arc_angle) < abs(angle2 - previous_arc_angle) else angle2
+
+
+def slot_ends_overlap(sweep, spacing, half_width):
+    """On a major arc the round ends face each other across the gap."""
+    return abs(sweep) > math.pi + 1e-9 and spacing <= 2 * half_width + 1e-7
+
+
+def center_arc_pick(center, start_angle, point, previous):
+    """A centre pick or a return to the start ray cannot define an open arc."""
+    dx, dy = sub(point, center)
+    if math.hypot(dx, dy) <= 1e-9:
+        return 0.0
+    angle = center_arc_angle(start_angle, math.atan2(dy, dx), previous)
+    return angle if 1e-9 < abs(angle) < TWO_PI - 1e-9 else 0.0
 
 
 def center_arc_range(start_angle, arc_angle):

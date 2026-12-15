@@ -31,6 +31,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import math
 import re
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -107,7 +108,7 @@ def _factor(box):
 def _terms(box, text):
     """A sum typed in a box shown in the part's unit: its bare terms in that unit ("10+5mm" in an inch part is
     10 in + 5 mm, as SolidWorks reads it); else the text as typed."""
-    if _factor(box) == 1.0 or box.property("fw_length_power") != 1:
+    if _unit(box) != "mm" or box.property("fw_length_power") not in (None, 1):
         return text
     try:
         from . import pmlength
@@ -119,6 +120,11 @@ def _terms(box, text):
 
 def _evaluate_in(box, text):
     """evaluate() for a box: a sum's bare terms in the unit the box shows; a sum of numbers only ("10/2+1") in it."""
+    # Products and quotients of bare numbers carry no unit token. Their
+    # result is in the displayed length unit, even if _terms did nothing.
+    if (_factor(box) != 1.0 and box.property("fw_length_power") == 1 and
+            all(c in "0123456789.eE,+-*/^() " for c in text)):
+        return evaluate(text, _unit(box)) * _factor(box)
     t = _terms(box, text)
     if t == text:
         return evaluate(text, _unit(box))
@@ -132,7 +138,9 @@ def _evaluate_in(box, text):
 
 def _unit(box):
     """The unit a plain field shows ("mm", "deg", "%", ""), from its suffix."""
-    if _factor(box) != 1.0 and box.property("fw_length_power") == 1:
+    if box.property("fw_inline_angle"):
+        return "deg"
+    if box.property("fw_length_power") == 1:
         return "mm"         # it shows the part's unit but holds mm: a typed "1in" becomes 25.4
     suffix = box.suffix().strip() if hasattr(box, "suffix") else ""
     return {"°": "deg"}.get(suffix, suffix)
@@ -141,6 +149,11 @@ def _unit(box):
 def evaluate(text, unit):
     """A typed value, with units or arithmetic, as a number in unit ("10in" -> 254 for mm);
     raises ValueError when the text is no quantity."""
+    if unit in ("mm", "in", "m", "cm", "ft") and not text.isascii():
+        from . import unitbox
+        text = unitbox.length_text(text)
+        if not text:
+            raise ValueError("Invalid length")
     q = _quantity(text)
     if unit in ("mm", "deg", "in", "m", "cm", "ft"):
         if q.Unit == App.Units.Unit():   # a plain number: already in the field's unit
@@ -155,14 +168,35 @@ def evaluate(text, unit):
 def value_for(box, text):
     """The box's value for a typed text. A length field in the document's units (filletpm's,
     value in mm) reads a bare number in the document's unit, as its own parse does."""
+    if box.property("fw_length_power") == 1 and not box.suffix():
+        from . import unitbox
+        text = unitbox.length_text(text)
+        if not text:
+            raise ValueError("Invalid length")
+        value = unitbox.parse_length(text, box.property("fw_length_symbol"), _factor(box))
+        if value is not None:
+            return value
+        if box.property("fw_sketch_length") and "/" in text:
+            from . import pmlength
+            if pmlength._LENGTH_TOKEN.search(text):
+                # Do not let FocusOut reinterpret a dimensionless ratio
+                # such as 1 in / 2 in as a length in millimetres.
+                q = _quantity(_terms(box, text))
+                if q.Unit != App.Units.Length or not math.isfinite(q.Value):
+                    raise ValueError("Enter a length.")
+                return float(q.Value)
+    if getattr(box, "_fw_scalar", False) or getattr(box, "_fw_density", False):
+        # These controls have no Qt suffix. Use their own units and
+        # checks, including kg/m³ instead of the kernel's kg/mm³.
+        value = box.parse(text)
+        if value is None:
+            raise ValueError(box._invalid_example)
+        return value
     if hasattr(box, "text_of") and hasattr(box, "parse"):
-        q = _quantity(text)
-        if q.Unit == App.Units.Unit():
-            return float(q.Value) * box._unit()[0]
-        try:
-            return float(q.getValueAs("mm"))
-        except Exception as error:
-            raise ValueError(str(error))
+        value = box.parse(text)
+        if value is None:
+            raise ValueError("Invalid length")
+        return value
     return _evaluate_in(box, text)
 
 
@@ -171,6 +205,9 @@ def _quantity(text):
     text = text.strip()
     if not text:
         raise ValueError("empty")
+    if "Å" in text or "in" in text:
+        from .pmunits import native_lengths
+        text = native_lengths(text)
     q = None
     try:
         q = App.Units.Quantity(text.replace("°", " deg"))
@@ -196,12 +233,32 @@ def _why(text, error):
     return "\"%s\" is not a value this field can read." % shown
 
 
-def _num(v):
-    return ("%.6f" % v).rstrip("0").rstrip(".")
+def _limit_text(value, factor, lower):
+    """A bound which can itself be typed, even in an inch or foot document."""
+    from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+    if not value or not math.isfinite(value):
+        return str(value) if value else "0"
+    number = Decimal(str(value)) / Decimal(str(factor))
+    # Keep at least eight significant digits on a small limit. Round
+    # into the allowed interval, never below its bottom or above its top.
+    places = max(6, 7 - number.adjusted(), 6 + math.ceil(math.log10(factor)))
+    step = Decimal(1).scaleb(-places)
+    if number.as_tuple().exponent < -places:
+        number = number.quantize(step, rounding=ROUND_CEILING if lower else ROUND_FLOOR)
+    restored = float(number) * factor
+    if (lower and restored < value - 1e-12) or (not lower and restored > value + 1e-12):
+        # Near a large value a single decimal step can be smaller
+        # than the spacing between two IEEE doubles.
+        safe = math.nextafter(value / factor, math.inf if lower else -math.inf)
+        number = Decimal(str(safe))
+    text = format(number, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def _range_text(box, value):
     """SolidWorks' tooltip for a number outside the field's range (pkg126), else None."""
+    if value is not None and not math.isfinite(value):
+        return "Enter a finite number."
     try:
         low, high = float(box.minimum()), float(box.maximum())
     except Exception:
@@ -209,7 +266,14 @@ def _range_text(box, value):
     if value is None or low - 1e-12 <= value <= high + 1e-12:
         return None
     k = _factor(box)        # the limits in the unit shown
-    return "Please enter a number greater than or equal to %s and less than or equal to %s." % (_num(low / k), _num(high / k))
+    lo = _limit_text(low, k, True)
+    hi = _limit_text(high, k, False)
+    shown = getattr(box, "_display_unit", None)
+    if isinstance(shown, tuple) and len(shown) == 2:
+        return "Enter a length from %s to %s %s." % (lo, hi, shown[1])
+    if box.property("fw_inline_angle"):
+        return "Enter an angle from %s to %s degrees." % (lo, hi)
+    return "Please enter a number greater than or equal to %s and less than or equal to %s." % (lo, hi)
 
 
 def _out_of_range(box, value):
@@ -397,6 +461,23 @@ def equation_of(box):
     return ""
 
 
+def place_suggestions(field, popup, width, height, panel=None):
+    """Prefer below the editor. Use the larger side if rows would be clipped."""
+    origin = field.mapToGlobal(QtCore.QPoint(0, 0))
+    area = field.screen().availableGeometry()
+    above = origin.y() - area.top()
+    below = area.bottom() + 1 - origin.y() - field.height()
+    upward = height > below and above > below
+    height = min(height, max(1, above if upward else below))
+    width = min(width, area.width())
+    x = max(area.left(), min(origin.x(), area.right() + 1 - width))
+    y = origin.y() - height if upward else origin.y() + field.height()
+    if upward and panel is not None and panel.frameGeometry().top() - height >= area.top():
+        y = panel.frameGeometry().top() - height
+    popup.setFixedSize(width, height)
+    popup.move(x, max(area.top(), min(y, area.bottom() + 1 - height)))
+
+
 def _beside(box, popup):
     """Where the unit list goes: at the field's right end, level with it, on the screen; never over another field."""
     point = box.mapToGlobal(QtCore.QPoint(box.width() + 2, 0))
@@ -494,7 +575,6 @@ class Field(QtCore.QObject):
         self.equation = False
         self.suggesting = False     # the unit suggestions list under a number being typed
         self.tick = None            # the grey check mark at the right end while typing
-        self._buttons = None
         if self.edit is not None:
             self.edit.installEventFilter(self)
             if not self.quantity:
@@ -520,7 +600,8 @@ class Field(QtCore.QObject):
             return False
         text = self.edit.text()
         try:
-            if text == self.box.prefix() + self.box.textFromValue(self.box.value()) + self.box.suffix():
+            if not getattr(self.box, "_typed_size", False) and text == (
+                    self.box.prefix() + self.box.textFromValue(self.box.value()) + self.box.suffix()):
                 pmmessage.valid(self.box)       # the box's own text (10.00mm): nothing was typed
                 return False                    # (pkg106: Enter on it is OK, not a value taken)
         except Exception as _fw_err:
@@ -532,12 +613,17 @@ class Field(QtCore.QObject):
         if prefix and text.startswith(prefix):
             text = text[len(prefix):]
         if _plain_number(text):
-            pmmessage.valid(self.box)
+            if not _out_of_range(self.box, float(text.strip().replace(",", ".")) * _factor(self.box)):
+                pmmessage.valid(self.box)
             return False
         try:
             value = value_for(self.box, text)
         except ValueError as error:
             pmmessage.invalid(self.box, _why(text, error))
+            return False
+        # setValue clamps to the nearest limit, even for a quantity
+        # previously flagged as invalid while typing (including 1/0).
+        if _out_of_range(self.box, value):
             return False
         pmmessage.valid(self.box)
         self.box.setValue(value)
@@ -567,7 +653,7 @@ class Field(QtCore.QObject):
                 pmmessage.valid(self.box)
             return
         try:
-            value = _evaluate_in(self.box, raw)
+            value = value_for(self.box, raw)
         except ValueError as error:
             pmmessage.invalid(self.box, _why(text, error))
             return
@@ -576,6 +662,9 @@ class Field(QtCore.QObject):
 
     # ---- while a number is typed: unit suggestions and the check mark (SolidWorks 2026)
     def _kind(self):
+        # Fillet and Chamfer format their own length text without a Qt suffix.
+        if callable(getattr(self.box, "_unit", None)):
+            return "length"
         unit = "mm" if self.quantity else _unit(self.box)
         if self.quantity:
             try:
@@ -586,22 +675,20 @@ class Field(QtCore.QObject):
         return {"mm": "length", "deg": "angle"}.get(unit)
 
     def suggestions(self, text):
-        """Values built from the digits typed: "1" -> 1mm, 1in, 1cm ... and the fraction 1/4in."""
-        number = text.strip()
-        if not _plain_number(number) or self.equation:
+        """Offer units only after a unit prefix, leaving ordinary numbers alone."""
+        from . import pmunits
+        match = re.fullmatch(r"\s*([+-]?[\d.,]+)\s*([a-zA-ZÅ]+)\s*", text)
+        if not match or self.equation or not _plain_number(match.group(1)):
             return []
         kind = self._kind()
-        if kind == "length":
-            out = [number + u for u in ("mm", "in", "cm", "m", "ft")]
-            if "." not in number and "," not in number and len(number) == 1 and number != "0":
-                out.insert(2, number + "/4in")
-            return out
-        if kind == "angle":
-            return [number + "deg", number + "rad"]
-        return []
+        units = [u for u, _ in pmunits.UNITS] if kind == "length" else (
+            ["deg", "rad"] if kind == "angle" else [])
+        return [match.group(1) + u for u in units if u.lower().startswith(match.group(2).lower())]
 
     def _typing(self, text):
         if self.edit is None or self.equation or text.lstrip().startswith("="):
+            return
+        if self.box.property("fw_inline_sizing"):
             return
         self._show_tick(True)
         raw = text
@@ -609,8 +696,16 @@ class Field(QtCore.QObject):
             for cut in (self.box.suffix(), ):
                 if cut and raw.endswith(cut):
                     raw = raw[:-len(cut)]
-        items = self.suggestions(raw)
-        if not items:
+        # QuantitySpinBox supplies its own unit after the cursor even when
+        # the user has only entered digits. Complete only the typed prefix.
+        if self.quantity:
+            raw = raw[:self.edit.cursorPosition()]
+        # A plain length or angle gets just the non-focusing Units row.
+        # Keep the user's digits intact, including an unfinished decimal.
+        from . import pmunits
+        numeric = (self._kind() in ("length", "angle")
+                   and pmunits.number_text(raw) == raw.strip())
+        if not numeric and not self.suggestions(raw):
             if self.suggesting:
                 self.hide_list()
             return
@@ -622,7 +717,8 @@ class Field(QtCore.QObject):
         more.setData(Qt.UserRole, "\x01")
         self.popup.addItem(more)
         row = self.popup.sizeHintForRow(0) or 18
-        self.popup.setFixedSize(max(self.box.width(), 120), row * self.popup.count() + 2 * self.popup.frameWidth() + 2)
+        width = max(126, self.popup.sizeHintForColumn(0) + 16)
+        self.popup.setFixedSize(width, row + 2 * self.popup.frameWidth() + 2)
         # beside the field, not under it: under it the list covered the next field (Draft angle under Depth) and the
         # click meant for that field picked a unit (30mm became 30in). Its own rows still take a click.
         self.popup.move(_beside(self.box, self.popup))
@@ -659,14 +755,26 @@ class Field(QtCore.QObject):
 
     def _bare(self):
         text = self.edit.text().strip()
-        m = re.match(r"\s*([+-]?[\d.,]+)", text)
-        return m.group(1) if m else text
+        from . import pmunits
+        return pmunits.number_text(text) or text
 
     def _replace(self, value):
+        if self.quantity:
+            from .pmunits import native_lengths
+            value = native_lengths(value)
         menu = getattr(self, "_menu", None)
         if menu is not None and _alive(menu) and menu.isVisible():
             menu.close()
-        self.edit.setText(value)
+        # A unit selection is part of the user's input. Keep the entry
+        # recorded by the page in sync even when the final value equals
+        # the stored value and Qt will not send valueChanged.
+        if self.box.property("fw_sketch_length") or self.box.property("fw_sketch_angle"):
+            self.edit.selectAll()
+            self.edit.insert(value)
+        else:
+            self.edit.setText(value)
+            self.edit.setModified(True)
+            self.box.setProperty("swTyped", value)
         self.edit.setCursorPosition(len(value))
         self.edit.setFocus()
         self.hide_list()
@@ -698,13 +806,8 @@ class Field(QtCore.QObject):
             elif not on and label.property("swHiddenForTick"):
                 label.setProperty("swHiddenForTick", False)
                 label.show()
-        if hasattr(self.box, "setButtonSymbols"):
-            if on and self._buttons is None:
-                self._buttons = self.box.buttonSymbols()
-                self.box.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
-            elif not on and self._buttons is not None:
-                self.box.setButtonSymbols(self._buttons)
-                self._buttons = None
+        # Keep the native arrows. With the 26.3 theme, switching to NoButtons
+        # while editing can collapse qt_spinbox_lineedit to one pixel.
 
     def done_typing(self):
         self.suggesting = False
@@ -716,6 +819,9 @@ class Field(QtCore.QObject):
         self.done_typing()
         if not self.quantity and self._take_text():
             self.box.editingFinished.emit()
+            return
+        if not self.quantity and self.box.property("swInvalid"):
+            self.edit.selectAll()
             return
         ev = QtGui.QKeyEvent(QtCore.QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier)
         QtWidgets.QApplication.sendEvent(self.edit, ev)
@@ -769,8 +875,8 @@ class Field(QtCore.QObject):
             self.popup.addItem(item)
         rows = min(self.popup.count(), 12)
         row = self.popup.sizeHintForRow(0) if self.popup.count() else 18
-        self.popup.setFixedSize(max(self.box.width(), 180), row * rows + 2 * self.popup.frameWidth() + 2)
-        self.popup.move(self.box.mapToGlobal(QtCore.QPoint(0, self.box.height())))
+        place_suggestions(self.box, self.popup, max(self.box.width(), 180),
+                          row * rows + 2 * self.popup.frameWidth() + 2)
         self.popup.setCurrentRow(-1)
         self.popup.show()
         self.popup.raise_()
@@ -890,6 +996,13 @@ class Field(QtCore.QObject):
         kind = event.type()
         if kind in (QtCore.QEvent.FocusOut, QtCore.QEvent.Hide, QtCore.QEvent.KeyPress) and not (_whole(self.box) and _whole(self.edit)):
             return False        # the panel is closing: nothing to take
+        if (kind == QtCore.QEvent.FocusOut and isinstance(event, QtGui.QFocusEvent)
+                and event.reason() == Qt.PopupFocusReason):
+            menu = getattr(self, "_menu", None)
+            if menu is not None and QtWidgets.QApplication.activePopupWidget() is menu:
+                # Let the user choose the unit before interpreting the
+                # number. Otherwise 12.7 enters the undo stack as inches.
+                return True
         if kind == QtCore.QEvent.Wheel and watched is self.box:
             if event.modifiers() & Qt.AltModifier:
                 delta = event.angleDelta().y() or event.angleDelta().x()
@@ -938,9 +1051,13 @@ class Field(QtCore.QObject):
                         return True
                 if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_Escape):
                     self.done_typing()      # SolidWorks: the list and the check mark go on Enter
-                if key in (Qt.Key_Return, Qt.Key_Enter) and not self.quantity and self._take_text():
-                    self.box.editingFinished.emit()
-                    return True
+                if key in (Qt.Key_Return, Qt.Key_Enter) and not self.quantity:
+                    if self._take_text():
+                        self.box.editingFinished.emit()
+                        return True
+                    if self.box.property("swInvalid"):
+                        self.edit.selectAll()
+                        return True
                 if key in (Qt.Key_Tab, Qt.Key_Backtab) and not self.quantity and self._take_text():
                     self.box.editingFinished.emit()     # SolidWorks: Tab takes "0.5in" too
                     return False                        # and the focus goes on

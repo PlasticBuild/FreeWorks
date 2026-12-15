@@ -37,11 +37,16 @@ def _same_edge(a, b):
     if a.isSame(b):
         return True
     try:
-        return (abs(a.Length - b.Length) < 1e-7 and
-                (a.valueAt(a.FirstParameter) - b.valueAt(b.FirstParameter)).Length +
-                (a.valueAt(a.LastParameter) - b.valueAt(b.LastParameter)).Length < 1e-6 or
-                abs(a.Length - b.Length) < 1e-7 and
-                (a.CenterOfMass - b.CenterOfMass).Length < 1e-7)
+        if abs(a.Length - b.Length) >= 1e-7:
+            return False
+        # A common midpoint and length do not distinguish crossing lines
+        # or circles in different planes. Also check the trimmed path.
+        if (a.CenterOfMass - b.CenterOfMass).Length >= 1e-7:
+            return False
+        import Part
+        return all(a.distToShape(Part.Vertex(b.valueAt(
+            b.FirstParameter + t * (b.LastParameter - b.FirstParameter))))[0] < 1e-6
+                   for t in (0.0, 0.25, 0.5, 0.75, 1.0))
     except Exception:
         return False
 
@@ -52,14 +57,28 @@ def sharp_edges(shape, face):
     has nothing to round; OpenCascade refused the whole fillet over it (Triple Clamp, 25:00)."""
     import Part
     out = []
-    for e in face.Edges:
+    edges = face.Edges
+    # Each ancestorsOfType call walks the part. On a perforated face,
+    # collect adjacent faces in one pass and discard the index after the pick.
+    adjacent = None
+    # Unpacking unrelated solids can cost more than the native queries.
+    if len(edges) >= 96 and shape.countElement("Face") <= 2 * len(edges):
+        adjacent = {}
+        for other in shape.Faces:
+            if not other.isSame(face):
+                for candidate in other.Edges:
+                    adjacent.setdefault(candidate.hashCode(), []).append((candidate, other))
+    for e in edges:
         try:
             if e.isSeam(face):
                 continue
         except Exception:
             pass
         try:
-            others = [f for f in shape.ancestorsOfType(e, Part.Face) if not f.isSame(face)]
+            if adjacent is None:
+                others = [f for f in shape.ancestorsOfType(e, Part.Face) if not f.isSame(face)]
+            else:
+                others = [f for candidate, f in adjacent.get(e.hashCode(), ()) if candidate.isSame(e)]
             if len(others) == 1 and _smooth(face, others[0], e):
                 continue
         except Exception as _fw_err:
@@ -79,10 +98,62 @@ def _smooth(f1, f2, edge, tol=1e-4):
     return True
 
 
+def _owner_center(shape, edge):
+    import Part
+    if not hasattr(shape, "ancestorsOfType"):
+        return None
+    owners = shape.ancestorsOfType(edge, Part.Solid)
+    return owners[0].CenterOfMass if len(owners) == 1 else None
+
+
+def _copied_match(base, source, edges, edge):
+    matches = []
+    for index, candidate in enumerate(edges, 1):
+        if _same_edge(candidate, edge):
+            matches.append(index)
+            if not hasattr(base, "countElement") or base.countElement("Solid") <= 1:
+                break
+    if len(matches) > 1:
+        center = _owner_center(source, edge)
+        if center is not None:
+            for index in matches:
+                other = _owner_center(base, edges[index - 1])
+                if other is not None and (other - center).Length < 1e-6:
+                    return index
+    return matches[0] if matches else None
+
+
+def _copy_index(base, source, edge):
+    # A deep copy loses topology identity but preserves edge order. Check
+    # the geometry before trusting the index on a rebuilt or reordered part.
+    try:
+        kind, index = source.findSubShape(edge)
+        if kind != "Edge" or index <= 0:
+            return None
+        candidate = base.getElement("Edge%d" % index)
+        if abs(candidate.Length - edge.Length) >= 1e-7:
+            return None
+        for fraction in (0.0, 0.25, 0.5, 0.75, 1.0):
+            p = edge.valueAt(edge.FirstParameter + fraction * (edge.LastParameter - edge.FirstParameter))
+            q = candidate.valueAt(candidate.FirstParameter + fraction * (candidate.LastParameter - candidate.FirstParameter))
+            if (p - q).Length >= 1e-7:
+                return None
+        if base.countElement("Solid") > 1:
+            center = _owner_center(source, edge)
+            other = _owner_center(base, candidate)
+            if center is not None and (other is None or (other - center).Length >= 1e-6):
+                return None
+        return index
+    except Exception:
+        return None
+
+
 def edge_radii(base, source, subs, radii, default):
     """[(edge index in base, 1-based, radius)] for the picked items, a later pick winning."""
     out = {}
-    edges = base.Edges
+    find = getattr(base, "findSubShape", None)
+    edges = None
+    same_count = None
     for k, sub in enumerate(subs):
         r = radii[k] if k < len(radii) else default
         name = sub.split(".")[-1].lstrip("?")
@@ -95,7 +166,24 @@ def edge_radii(base, source, subs, radii, default):
         except Exception:
             continue
         for e in picked:
-            i = next((i for i, b in enumerate(edges, 1) if _same_edge(b, e)), None)
+            # Coincident edges can belong to different solids. Prefer the
+            # exact edge in the base shape before comparing copied geometry.
+            if find is not None:
+                kind, index = find(e)
+                if kind == "Edge" and index > 0:
+                    out[index] = r
+                    continue
+            if same_count is None:
+                same_count = (hasattr(base, "countElement") and hasattr(source, "countElement")
+                              and base.countElement("Edge") == source.countElement("Edge"))
+            if same_count:
+                index = _copy_index(base, source, e)
+                if index is not None:
+                    out[index] = r
+                    continue
+            if edges is None:
+                edges = base.Edges
+            i = _copied_match(base, source, edges, e)
             if i is not None:
                 out[i] = r
     return sorted(out.items())
@@ -122,6 +210,9 @@ def _scratch_doc():
     _scratch.addObject("Part::Feature", "Base")
     _scratch.addObject("Part::Fillet", "Fillet").Base = _scratch.getObject("Base")
     _scratch.addObject("Part::Chamfer", "Chamfer").Base = _scratch.getObject("Base")
+    # A simple fillet may never need per_edge(). Mark only this newly
+    # created temporary document clean, even if the page is cancelled.
+    _not_modified(_scratch)
     if active is not None:
         try:
             App.setActiveDocument(active.Name)
@@ -155,7 +246,10 @@ def per_edge(shape, kind, edges):
     if ok:
         from . import filletrescue
         try:
-            ok = filletrescue.plausible(shape, out, [shape.Edges[i - 1] for i, r1, r2 in edges])
+            # Shape.Edges materializes every edge. Do that once per result,
+            # even when a picked face contributed hundreds of entries.
+            available = shape.Edges
+            ok = filletrescue.plausible(shape, out, [available[i - 1] for i, r1, r2 in edges])
         except Exception as _fw_err:
             _fw_log("multiradius.py:126", _fw_err)
     if not ok:
@@ -177,12 +271,35 @@ def _plain(shape):
         return shape
 
 
+def _single_fillet(shape, index, radius):
+    """Try the same constant-radius kernel operation without a document rebuild.
+
+    A failed temporary Part::Fillet reports a document error to the user
+    even when the following overflow construction succeeds.
+    """
+    from . import filletrescue
+    plain = _plain(shape)
+    try:
+        out = plain.makeFillet(radius, [plain.Edges[index - 1]])
+        if (not out.isNull() and out.isValid() and len(out.Solids) == 1
+                and filletrescue.plausible(shape, out, [shape.Edges[index - 1]])):
+            return out.Solids[0]
+    except Exception as err:
+        _fw_log("multiradius.single", err)
+    try:
+        return filletrescue.rescue(shape, [(index, radius)])[0]
+    except Exception as err:
+        raise RuntimeError("The fillet could not be made at these sizes: try smaller ones.") from err
+
+
 def multi_fillet(shape, pairs):
     """shape with a fillet of radius r on edge i for every (i, r)."""
     if not pairs:
         raise RuntimeError("Select items to fillet.")
     if min(r for i, r in pairs) <= 0:
         raise RuntimeError("Radii must be more than zero.")
+    if len(pairs) == 1:
+        return _single_fillet(shape, *pairs[0])
     try:
         return per_edge(shape, "Fillet", [(i, r, r) for i, r in pairs])
     except RuntimeError:

@@ -402,10 +402,41 @@ def _feature_open(doc):
 _SETTLING = [False]
 
 
+def _close_notice():
+    if not QtCore.QCoreApplication.closingDown():
+        window = Gui.getMainWindow()
+        if window is not None:
+            window.statusBar().showMessage(
+                "Close paused during rebuild. Try closing again.", 3500)
+
+
+def _depth_drag_active():
+    # Avoid importing feature machinery just to close a drawing.
+    import sys
+    panel = sys.modules.get(__package__ + ".extrudepm")
+    return any(arrow.drag is not None for group in getattr(panel, "_arrows", ())
+               for arrow in group.arrows)
+
+
 def settle(docs):
     """Ask about the changed documents among docs and act on the answer; False = stop closing.
     A second close while the box is up (a script closing again) waits for the first: no box in a box."""
     if _SETTLING[0]:
+        return False
+    # The native rebuild may process window events. Do not offer Save or
+    # Discard on an incomplete model, or queue a destructive close for later.
+    targets = App.listDocuments().values() if docs is None else docs
+    if any(getattr(doc, "Recomputing", False) for doc in targets):
+        # FreeCAD clears status text when the progress indicator goes away.
+        QtCore.QTimer.singleShot(0, _close_notice)
+        return False
+    # Exit and Close All would leave the editor under a held depth handle.
+    # Never queue a close: releasing the mouse must only finish the drag.
+    if docs is None and _depth_drag_active():
+        window = Gui.getMainWindow()
+        if window is not None:
+            window.statusBar().showMessage(
+                "Finish the depth drag or press Esc, then close again.", 3500)
         return False
     _SETTLING[0] = True
     try:
@@ -476,29 +507,27 @@ def _drawing_of_sheet(sub):
         if w is None or "MDIViewPage" not in w.metaObject().className():
             return None
         from . import windowmenu
-        area = windowmenu.mdi()
-        if area is None:
+        page = windowmenu._sheet_page(sub)
+        if page is None:
             return None
-        pairs = windowmenu._drawing_model_windows(area, list(area.subWindowList()))
-        for model, sheet in pairs.items():
-            if sheet is not sub:
-                continue
-            doc = windowmenu.document_of(model)
-            if doc is None or any(o.isDerivedFrom("Part::Feature") for o in doc.Objects):
-                return None
-            gdoc = Gui.getDocument(doc.Name)
-            if gdoc is None or len(gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage")) != 1:
-                return None             # another sheet of it is still open
+        doc = page.Document
+        if any(o.isDerivedFrom("Part::Feature") for o in doc.Objects):
+            return None
+        gdoc = Gui.getDocument(doc.Name)
+        views = gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage") if gdoc is not None else []
+        if len(views) == 1 and views[0].getPage().Name == page.Name:
             return doc
     except Exception as _fw_err:
         _fw_log("closeprompt.py:drawing_of_sheet", _fw_err)
     return None
 
 
-def _close_drawing_left(name):
+def _close_drawing_left(name, drawing):
     """After its last sheet window closed: the drawing document goes too (already asked about)."""
     try:
-        if QtCore.QCoreApplication.closingDown() or name not in App.listDocuments():
+        if (QtCore.QCoreApplication.closingDown()
+                or App.listDocuments().get(name) is not drawing
+                or getattr(drawing, "Recomputing", False)):
             return
         gdoc = Gui.getDocument(name)
         if gdoc is not None and gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
@@ -535,7 +564,12 @@ class _CloseFilter(QtCore.QObject):
                     if not settle([drawing]):
                         event.ignore()
                         return True
-                    QtCore.QTimer.singleShot(0, lambda name=drawing.Name: _close_drawing_left(name))
+                    # A zero timer can fire before Qt's DeferredDelete. The
+                    # TechDraw canvas still needs its document during teardown.
+                    name = drawing.Name
+                    def after_window(*args):
+                        QtCore.QTimer.singleShot(0, lambda: _close_drawing_left(name, drawing))
+                    obj.destroyed.connect(after_window)
                     return False
             if doc is not None and _feature_open(doc):
                 # SolidWorks does not close a part while a feature PropertyManager is open

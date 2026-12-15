@@ -155,9 +155,9 @@ def set_variable(doc, name, value, rebuild=True):
         _set_pending(doc, name, str(value).strip().lstrip("=").strip())
         _solve(doc, s, rebuild)
         return
-    _set_pending(doc, name, None)
     if _configured(raw.lstrip("=")) and _is_number(text) and _set_configured(doc, raw, text):
         doc.recompute()
+        _set_pending(doc, name, None)
         return
     broken = "Invalid" in s.State
     if not _is_number(text):
@@ -193,6 +193,8 @@ def set_variable(doc, name, value, rebuild=True):
         why = "it refers back to itself (a circular reference)" if circular else \
             (status if status not in ("", "Valid") else "it cannot be solved")
         raise ValueError("The equation for \"%s\" was not accepted: %s" % (name, why))
+    # A rejected replacement must leave the waiting formula available.
+    _set_pending(doc, name, None)
     retry_pending(doc, rebuild)
 
 
@@ -221,10 +223,10 @@ def _set_pending(doc, name, text):
     doc.Meta = meta
 
 
-def missing_names(doc, text, target=None):
+def missing_names(doc, text, target=None, _cells=None):
     """The quoted names in text that are neither a global variable nor a dimension of the part."""
     out = []
-    to_freecad(doc, text, target=target, missing=out)
+    to_freecad(doc, text, target=target, missing=out, _cells=_cells)
     return out
 
 
@@ -241,18 +243,27 @@ def retry_pending(doc, rebuild=True):
         progress = True
         while progress:
             progress = False
-            names = {n for n, _r, _g in variables(doc)}
-            for left, right in list(pending(doc).items()):
-                if missing_names(doc, right):
+            waiting = pending(doc)
+            if not waiting:
+                break
+            # One name lookup per pass. Rebuild on the next pass so that
+            # additions and renamed variables never leave stale row numbers.
+            cells = _variable_cells(sheet(doc))
+            for left, right in waiting.items():
+                if missing_names(doc, right, _cells=cells):
                     continue
                 try:
-                    if left in names:
+                    if left in cells:
                         set_variable(doc, left, right, rebuild)
                     else:
                         set_equation(doc, left, right)
                 except Exception as _fw_err:
                     _fw_log("equations.py:retry_pending", _fw_err)
-                _set_pending(doc, left, None)
+                    continue
+                # Only a successful setter clears the waiting text. A
+                # re-deferred formula must not keep this loop running.
+                if left in pending(doc):
+                    continue
                 done += 1
                 progress = True
     finally:
@@ -404,14 +415,59 @@ def _refused(name, error):
     return "The equation for \"%s\" was not accepted: %s" % (name, why)
 
 
+def _checked_target(obj, path):
+    # FreeCAD rewrites indexed paths to the constraint name in the saved
+    # file. Reject names it cannot parse again, before modifying any links.
+    if getattr(obj, "TypeId", "") != "Sketcher::SketchObject":
+        return path
+    key = _link_path(obj, path)
+    if key.startswith("Constraints.") and not key[len("Constraints."):].isidentifier():
+        raise ValueError("Rename this dimension before linking it. Use a name such as Wall_Gap "
+                         "so FreeCAD can restore its formula when the file reopens.")
+    return key if key.startswith("Constraints.") else path
+
+
+def _check_dimension_result(obj, path, result):
+    """Reject incompatible units and impossible sizes before replacing a binding."""
+    import math
+    kind = _kind(obj, path)
+    if kind not in ("len", "deg"):
+        return
+    unit = getattr(result, "Unit", None)
+    if unit is not None and unit != App.Units.Unit() and _quantity_kind(result) != kind:
+        raise ValueError("The formula must give a length." if kind == "len"
+                         else "The formula must give an angle.")
+    value = float(getattr(result, "Value", result))
+    if not math.isfinite(value):
+        raise ValueError("The formula must give a finite number.")
+    if kind != "len" or value > 0:
+        return
+    key = path.lstrip(".")
+    if key.startswith("Constraints."):
+        index = obj.getIndexByName(key[len("Constraints."):])
+    elif key.startswith("Constraints["):
+        index = int(key[len("Constraints["):-1])
+    else:
+        return
+    # DistanceX and DistanceY can be signed and can pass through zero.
+    if obj.Constraints[index].Type in ("Radius", "Diameter", "Distance"):
+        raise ValueError("The formula must give a positive distance.")
+
+
 def accept_expression(doc, obj, path, expr, name):
     """Puts an equation on a dimension the SolidWorks way: one that cannot be solved (an unknown name, a syntax
     error, a circular reference) is refused and the old equation stays."""
     if not expr:
         obj.setExpression(path, None)
         return
+    target = _checked_target(obj, path)
+    if target != path and path.lstrip(".").startswith("Constraints["):
+        # Keep the existing named equation available for rollback if the
+        # user entered an index and the replacement creates a cycle.
+        path = _stored_link_path(obj, path)
     try:
-        obj.evalExpression(expr)
+        result = obj.evalExpression(expr)
+        _check_dimension_result(obj, target, result)
     except Exception as error:
         raise ValueError(_refused(name, error))
     old = next((e for p, e in obj.ExpressionEngine if p.lstrip(".") == path.lstrip(".")), None)
@@ -422,7 +478,7 @@ def accept_expression(doc, obj, path, expr, name):
             raise ValueError(_refused(name, error))
         obj.setExpression(path, old)
         raise ValueError("The equation for \"%s\" was not accepted: it refers back to itself (a circular reference)" % name)
-    if _cycle(doc, (obj.Name, path.lstrip("."))):
+    if _cycle(doc, (obj.Name, target.lstrip("."))):
         obj.setExpression(path, old)
         raise ValueError("The equation for \"%s\" was not accepted: it refers back to itself (a circular reference)" % name)
 
@@ -528,6 +584,10 @@ def rename_variable(doc, old, new):
         for r, _n, raw in _rows(s):
             if raw.startswith("=") and re.search(r"\b%s\b" % re.escape(was), raw) and r != row:
                 s.set("B%d" % r, re.sub(r"\b%s\b" % re.escape(was), now, raw))
+    if old in linked_values(doc):
+        meta = doc.Meta
+        meta[META_LINKED + new] = meta.pop(META_LINKED + old)
+        doc.Meta = meta
     doc.recompute()
     return True
 
@@ -565,6 +625,10 @@ def delete_variable(doc, name):
         except Exception as _fw_err:
             _fw_log("equations.py:delete_variable", _fw_err)
     doc.recompute()
+    if name in linked_values(doc):
+        meta = doc.Meta
+        meta.pop(META_LINKED + name, None)
+        doc.Meta = meta
     if park_broken(doc):          # an equation that used it stays, in red, and its dimension keeps its value
         doc.recompute()
 
@@ -1064,6 +1128,51 @@ def _kind(obj, path):
         return None
 
 
+def _set_dimension_value(obj, path, text):
+    """Validate a literal Dimension View entry before detaching its formula."""
+    import math
+    prop = path.lstrip(".")
+    index = None
+    if prop.startswith("Constraints."):
+        index = obj.getIndexByName(prop[len("Constraints."):])
+    elif prop.startswith("Constraints["):
+        index = int(prop[len("Constraints["):-1])
+    if index is not None and not 0 <= index < len(obj.Constraints):
+        raise ValueError("The sketch dimension no longer exists.")
+    kind = _kind(obj, path if index is None else "Constraints[%d]" % index)
+    if not text.strip():
+        raise ValueError("Enter a dimension value.")
+    q = App.Units.Quantity(text)
+    if not math.isfinite(q.Value):
+        raise ValueError("Enter a finite value.")
+    if q.Unit == App.Units.Unit():
+        if kind == "len":
+            q = App.Units.Quantity(q.Value * _doc_length(obj.Document)[1], App.Units.Length)
+        elif kind == "deg":
+            q = App.Units.Quantity(q.Value, App.Units.Angle)
+    elif kind is None or _quantity_kind(q) != kind:
+        raise ValueError("Enter a length." if kind == "len" else
+                         "Enter an angle." if kind == "deg" else "Enter a number without units.")
+    value = q.Value
+    if index is None and obj.getTypeIdOfProperty(prop).startswith("App::PropertyInteger"):
+        if not float(value).is_integer():
+            raise ValueError("Enter a whole number.")
+        value = int(value)
+    key = _stored_link_path(obj, path)
+    old = dict(obj.ExpressionEngine).get(key)
+    if old is not None:
+        obj.setExpression(key, None)
+    try:
+        if index is not None:
+            obj.setDatum(index, q)
+        else:
+            setattr(obj, prop, value)
+    except Exception:
+        if old is not None:
+            obj.setExpression(key, old)
+        raise
+
+
 def _variable_kind(doc, name):
     try:
         s = sheet(doc)
@@ -1082,7 +1191,14 @@ def _in_doc_units(ref, kind, sym):
     return ref
 
 
-def to_freecad(doc, text, units=None, target=None, missing=None):
+def _variable_cells(source):
+    cells = {}
+    for row, key, _raw in _rows(source):
+        cells.setdefault(key, "B%d" % row)
+    return cells
+
+
+def to_freecad(doc, text, units=None, target=None, missing=None, _cells=None):
     """SolidWorks' right side -> a FreeCAD expression: "Width" -> Equations.Width, "D1@Sketch1" ->
     <<Sketch1>>.Constraints.Name, iif(a; b; c) -> (a ? b : c), "suppressed" -> 1.
     As in SolidWorks, every number is in the part's units: a dimension or a length variable is read as its
@@ -1097,7 +1213,14 @@ def to_freecad(doc, text, units=None, target=None, missing=None):
     out = re.sub(r'"suppressed"', "1", out, flags=re.I)
     out = re.sub(r'"unsuppressed"', "0", out, flags=re.I)
 
+    # Resolve variable rows once per expression. Rebuild on the next call
+    # so editing an alias, value or unit is immediately visible.
+    rows = None
+    resolved = {}
+    source = None
+
     def ref(m):
+        nonlocal source, rows
         name = m.group(1)
         if "@" in name or "." in name:
             got = dimension_path(doc, name)
@@ -1108,8 +1231,19 @@ def to_freecad(doc, text, units=None, target=None, missing=None):
                 else:
                     r = "<<%s>>%s%s" % (obj.Label, "" if path.startswith(".") else ".", path)
                 return _in_doc_units(r, _kind(obj, path), sym)
-        if any(n == name for n, _v, _e in variables(doc)):
-            return _in_doc_units("%s.%s" % (SHEET, alias_of(doc, name)), _variable_kind(doc, name), sym)
+        if rows is None:
+            source = sheet(doc)
+            rows = _cells if _cells is not None else _variable_cells(source)
+        if name in rows:
+            if name not in resolved:
+                cell = rows[name]
+                alias = source.getAlias(cell) or name
+                try:
+                    kind = _quantity_kind(source.get(cell))
+                except Exception:
+                    kind = None
+                resolved[name] = _in_doc_units("%s.%s" % (SHEET, alias), kind, sym)
+            return resolved[name]
         if missing is not None:
             missing.append(name)             # not made yet (else FreeCAD would read V2 as a cell address)
         return name
@@ -1130,7 +1264,7 @@ _UNITS = "|".join(sorted(LENGTH_UNITS, key=len, reverse=True))
 _NUM = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 _LENGTH = re.compile(r"(?<![\w.])(\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*(%s)\b" % _UNITS)
 _LENGTH_FC = re.compile(r"\(\s*(%s)\s*(%s)\s*/\s*1\s*(?:%s)\s*\)" % (_NUM, _UNITS, _UNITS))
-_SOLE = re.compile(r"\s*%s\s*(?:%s)\s*" % (_NUM, _UNITS))
+_SOLE = re.compile(r"\s*[+-]?\s*%s\s*(?:%s)\s*" % (_NUM, _UNITS))
 
 
 FUNCTIONS = ("sin", "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "exp", "log", "log10", "sqrt",
@@ -1308,11 +1442,27 @@ def _degrees_out(text):
     return text
 
 
-def to_sw(doc, expr, units=None, owner=None):
+class _DisplayNames:
+    """Variable names and aliases for one read-only dialog refresh."""
+    def __init__(self, doc):
+        source = sheet(doc) if doc is not None else None
+        self.cells = _variable_cells(source) if hasattr(source, "getContents") else {}
+        self.aliases = {source.getAlias(cell) or name: name for name, cell in self.cells.items()}
+        self.bare = [(re.compile(r'(?<![\w".<@$])(?:%s)?%s(?![\w"@.>(])' % (SAFE, re.escape(name))), name)
+                     for name in sorted(self.cells, key=len, reverse=True)]
+        self.pattern = None
+        if self.aliases:
+            choices = "|".join(re.escape(a) for a in sorted(self.aliases, key=len, reverse=True))
+            self.pattern = re.compile(r'(?<![\w.<"$])(%s)\b(?!\s*\()' % choices)
+
+
+def to_sw(doc, expr, units=None, owner=None, _display=None):
     """A FreeCAD expression shown SolidWorks' way: Equations.Width -> "Width", <<Sketch1>>.Constraints.W -> "D1@Sketch1".
     owner: the object the expression is on (its own dimensions are named from inside it: .Constraints[4])."""
     sym = _doc_length(doc)[0]
     expr = _units_out(expr, sym)
+    if re.fullmatch(r"[+-]?%s" % _NUM, expr):
+        return expr
     for name in FILE_PROPERTIES:            # SW-Mass and SW-Density first: they hold SW-Volume's text
         fc = file_property(doc, name)
         if not fc:
@@ -1326,12 +1476,9 @@ def to_sw(doc, expr, units=None, owner=None):
                  lambda m: '"%s"' % (m.group(1)[len(SAFE):] if m.group(1).startswith(SAFE) else m.group(1)), expr)
     # inside the Equations sheet a variable names another by its bare alias (Depth = Width / 4):
     # SolidWorks writes it in quotes, "Width" / 4, and reads it back only so
-    try:
-        names = [n for _r, n, _raw in _rows(sheet(doc))]
-    except Exception:
-        names = []
-    for name in sorted(names, key=len, reverse=True):
-        out = re.sub(r'(?<![\w".<@$])(?:%s)?%s(?![\w"@.>(])' % (SAFE, re.escape(name)), '"%s"' % name, out)
+    display = _display or _DisplayNames(doc)
+    for pattern, name in display.bare:
+        out = pattern.sub(lambda m: '"' + name + '"', out)
 
     def ref(m):
         label, path = m.group(1), m.group(2)
@@ -1356,7 +1503,7 @@ def to_sw(doc, expr, units=None, owner=None):
     else:
         out = _ternary_out(out)             # a ? b : c -> iif(a; b; c), as SolidWorks shows it
         out = _logic_out(out)
-    out = _quote_variables(doc, out)
+    out = _quote_variables(doc, out, display)
     if (units or angle_units(doc)) == "Radians":
         out = _radians_out(out)
     return _functions_out(out)
@@ -1512,16 +1659,11 @@ def _balanced(text):
     return depth == 0
 
 
-def _quote_variables(doc, text):
-    """Inside the Equations sheet a variable names another by its bare alias (Width / 2): shown
-    SolidWorks' way, "Width" / 2."""
-    try:
-        names = {alias_of(doc, n): n for n, _r, _v in variables(doc)}
-    except Exception:
-        return text
+def _quote_variables(doc, text, display=None):
+    display = display or _DisplayNames(doc)
+    names, pat = display.aliases, display.pattern
     if not names:
         return text
-    pat = re.compile(r"(?<![\w.<\"$])(%s)\b(?!\s*\()" % "|".join(re.escape(a) for a in sorted(names, key=len, reverse=True)))
     parts = re.split(r'("[^"]*")', text)
     for k in range(0, len(parts), 2):
         parts[k] = pat.sub(lambda m: '"%s"' % names[m.group(1)], parts[k])
@@ -1565,10 +1707,10 @@ def set_equation(doc, left, right):
     if right.strip() and missing_names(doc, right, target=(obj, path)):
         _set_pending(doc, left, right.strip().lstrip("=").strip())
         return obj, path
-    _set_pending(doc, left, None)
     # SolidWorks refuses one it cannot solve (a circular reference, also through other dimensions or variables,
     # or a syntax error) and the old equation stays
     accept_expression(doc, obj, path, to_freecad(doc, right, target=(obj, path)) if right.strip() else None, left)
+    _set_pending(doc, left, None)
     return obj, path
 
 
@@ -1684,7 +1826,7 @@ def _number(obj, path):
         return "%.12g mm" % v
     v = obj.getPropertyByName(p)
     if hasattr(v, "Value"):
-        return "%.12g %s" % (v.Value, "deg" if "Angle" in str(type(v)) or p.endswith("Angle") else "mm")
+        return "%.12g %s" % (v.Value, "deg" if _quantity_kind(v) == "deg" or p.endswith("Angle") else "mm")
     return "%.12g" % float(v)
 
 
@@ -1700,21 +1842,37 @@ def linked_to(doc, name):
     return [(o, path) for o, path, expr in equations(doc) if expr.strip() == ref]
 
 
+def new_link_name(obj, path, name):
+    """Validate a proposed link before changing a dimension or its expression."""
+    _checked_target(obj, path)
+    name = name.strip()
+    if not _alias_ok(name):
+        raise ValueError("Use letters, digits and underscores, starting with a letter or underscore.")
+    doc = obj.Document
+    for key, _text, value in variables(doc):
+        if key != name:
+            continue
+        if name not in linked_values(doc):
+            raise ValueError("%s is a global variable, not a linked value" % name)
+        source, target = _quantity_kind(value), _kind(obj, path)
+        if source and target and source != target:
+            raise ValueError("Lengths and angles cannot share the linked value %s." % name)
+        return False
+    return True
+
+
 def link_value(obj, path, name):
     """Puts the dimension obj.path on the linked value name: a new name takes this dimension's
     value, an existing one gives the dimension its value. Works across sketches and features
     (the value is a global variable of the Equations folder, flagged as linked)."""
     doc = obj.Document
     name = name.strip()
-    have = [n for n, _t, _v in variables(doc)]
-    if name not in have:
+    if new_link_name(obj, path, name):
         set_variable(doc, name, _number(obj, path))
         meta = doc.Meta
         meta[META_LINKED + name] = "1"
         doc.Meta = meta
-    elif name not in linked_values(doc):
-        raise ValueError("%s is a global variable, not a linked value" % name)
-    obj.setExpression(path, "%s.%s" % (SHEET, alias_of(obj.Document, name)))
+    obj.setExpression(_stored_link_path(obj, path), "%s.%s" % (SHEET, alias_of(obj.Document, name)))
     doc.recompute()
 
 
@@ -1722,29 +1880,47 @@ def unlink_value(obj, path):
     """SolidWorks' Unlink Value: the dimension keeps its value and goes its own way. The linked
     value goes when no dimension uses it any more."""
     doc = obj.Document
-    expr = dict(getattr(obj, "ExpressionEngine", []) or []).get(path, "")
-    name = _variable_name(expr.split(".", 1)[1]) if expr.startswith(SHEET + ".") else None
-    obj.setExpression(path, None)
+    name = linked_name(obj, path)
+    if not name:
+        return
+    obj.setExpression(_stored_link_path(obj, path), None)
     doc.recompute()
-    if name and name in linked_values(doc) and not linked_to(doc, name):
+    if not linked_to(doc, name):
         delete_variable(doc, name)
-        meta = doc.Meta
-        meta.pop(META_LINKED + name, None)
-        doc.Meta = meta
+
+
+def _link_path(obj, path):
+    """Sketcher can rewrite an indexed reference to a named constraint."""
+    key = path.lstrip(".")
+    m = re.fullmatch(r"Constraints\[(\d+)\]", key)
+    if m:
+        index = int(m.group(1))
+        if index < len(obj.Constraints):
+            name = obj.Constraints[index].Name
+            if name:
+                return "Constraints." + name
+    return key
+
+
+def _stored_link_path(obj, path):
+    # FreeCAD can treat dotted and undotted paths as separate expressions.
+    key = _link_path(obj, path)
+    return next((actual for actual, _ in obj.ExpressionEngine
+                 if _link_path(obj, actual) == key), path)
 
 
 def linked_name(obj, path):
-    expr = dict(getattr(obj, "ExpressionEngine", []) or []).get(path, "")
-    if expr.startswith(SHEET + "."):
-        name = _variable_name(expr.split(".", 1)[1])
-        if name in linked_values(obj.Document):
-            return name
+    key = _link_path(obj, path)
+    for actual, expr in getattr(obj, "ExpressionEngine", []) or []:
+        if not expr or not expr.startswith(SHEET + ".") or _link_path(obj, actual) != key:
+            continue
+        # A real variable can itself start with the fallback prefix gv_.
+        alias = expr.split(".", 1)[1]
+        doc = obj.Document
+        for name in linked_values(doc):
+            if alias in (name, SAFE + name) and alias_of(doc, name) == alias:
+                return name
     return None
-
-
-def _variable_name(alias):
-    """The global variable's own name for its sheet alias (gv_W -> W)."""
-    return alias[len(SAFE):] if alias.startswith(SAFE) else alias
 
 
 def dimensions(doc):
@@ -1780,18 +1956,19 @@ def set_comment(doc, key, text):
 
 
 # ---------------------------------------------------------------------- import / export
-def all_rows(doc):
+def all_rows(doc, _display=None):
     """[(name, SolidWorks text, comment)] of every global variable and equation, as the box lists them (one
     still waiting for a name shows as typed)."""
     wait = pending(doc)
+    display = _display or _DisplayNames(doc)
     out = []
     for name, raw, _e in variables(doc):
-        out.append((name, wait.get(name) or to_sw(doc, raw), comment(doc, name)))
+        out.append((name, wait.get(name) or to_sw(doc, raw, _display=display), comment(doc, name)))
     seen = set()
     for o, path, expr in equations(doc):
         nm = sw_name(o, path)
         seen.add(nm)
-        out.append((nm, wait.get(nm) or to_sw(doc, expr, owner=o), comment(doc, nm)))
+        out.append((nm, wait.get(nm) or to_sw(doc, expr, owner=o, _display=display), comment(doc, nm)))
     names = {r[0] for r in out}
     for nm, text in wait.items():
         if nm not in names:
@@ -1886,29 +2063,31 @@ def reread_linked(doc):
 
 
 # ---------------------------------------------------------------------- Ordered View
-def solve_order(doc):
+def solve_order(doc, _display=None):
     """Names of the variables and equations in the order they are solved: each after the ones it uses (FreeCAD
     solves by what each uses, Automatic solve order); the listed order breaks ties."""
-    rows = all_rows(doc)
+    rows = all_rows(doc, _display=_display)
     names = [r[0] for r in rows]
+    known = set(names)
     deps = {}
     for name, text, _n in rows:
-        deps[name] = {m for m in re.findall(r'"([^"]+)"', text) if m in names and m != name}
-    out, left = [], list(names)
+        deps[name] = {m for m in re.findall(r'"([^"]+)"', text) if m in known and m != name}
+    out, left, solved = [], list(names), set()
     while left:
-        nxt = next((n for n in left if deps[n] <= set(out)), left[0])     # a loop: listed order
+        nxt = next((n for n in left if deps[n] <= solved), left[0])     # a loop: listed order
         out.append(nxt)
+        solved.add(nxt)
         left.remove(nxt)
     return out
 
 
-def listed_order(doc):
+def listed_order(doc, _display=None):
     """Ordered View with Automatic solve order off: the order the rows were dragged into (new rows at the end)."""
     try:
         saved = json.loads(dict(doc.Meta).get(META_ORDER, "") or "[]")
     except Exception:
         saved = []
-    names = solve_order(doc)
+    names = solve_order(doc, _display=_display)
     return [n for n in saved if n in names] + [n for n in names if n not in saved]
 
 
@@ -2445,12 +2624,15 @@ if Gui is not None:
             return not f or any(f in str(c).lower() for c in cols)
 
         def _wait_why(self, text):
+            missing = missing_names(self.doc, text, _cells=self._display.cells)
+            if not missing:
+                return "Could not apply the equation. Check its syntax and target dimension."
             return "Not solved yet: %s is not a global variable or a dimension of the part" % \
-                ", ".join('"%s"' % n for n in missing_names(self.doc, text))
+                ", ".join('"%s"' % n for n in missing)
 
         def _var_row(self, parent, name, raw, got):
-            wait = pending(self.doc).get(name)
-            text = wait if wait else to_sw(self.doc, raw)
+            wait = self._waiting.get(name)
+            text = wait if wait else to_sw(self.doc, raw, _display=self._display)
             cols = ['"%s"' % name, "= " + text, shown_value(got), comment(self.doc, name)]
             if self._matches(cols):
                 return self._mark(self._item(parent, cols, ("var", name)),
@@ -2460,8 +2642,8 @@ if Gui is not None:
         def _eq_row(self, parent, o, path, expr):
             doc = self.doc
             nm = sw_name(o, path)
-            wait = pending(doc).get(nm)
-            shown = wait or to_sw(doc, expr, owner=o)
+            wait = self._waiting.get(nm)
+            shown = wait or to_sw(doc, expr, owner=o, _display=self._display)
             if not wait and path.lstrip(".") == "Suppressed" and shown.strip() in ("0", "1", "True", "False"):
                 shown = '"suppressed"' if shown.strip() in ("1", "True") else '"unsuppressed"'
             cols = ['"%s"' % nm, "= " + shown, evaluate(o, path), comment(doc, nm)]
@@ -2471,8 +2653,8 @@ if Gui is not None:
 
         def _waiting_rows(self, parent, shown):
             """Equations that name something not made yet and have no expression on their dimension yet."""
-            for nm, text in pending(self.doc).items():
-                if nm in shown or any(n == nm for n, _r, _g in variables(self.doc)):
+            for nm, text in self._waiting.items():
+                if nm in shown or nm in self._display.cells:
                     continue
                 cols = ['"%s"' % nm, "= " + text, "", comment(self.doc, nm)]
                 if self._matches(cols):
@@ -2483,6 +2665,8 @@ if Gui is not None:
             self.tree.blockSignals(True)
             self.tree.clear()
             doc = self.doc
+            self._display = _DisplayNames(doc)
+            self._waiting = pending(doc)
             ordered = self.view == 3 and not self.solve.isChecked()
             # SolidWorks: with Automatic solve order off the rows of Ordered View are dragged into the order to solve in
             self.tree.setProperty("rowsDraggable", ordered)
@@ -2493,14 +2677,14 @@ if Gui is not None:
                     rows[name] = ("var", name, raw, got)
                 for o, path, expr in equations(doc):
                     rows[sw_name(o, path)] = ("eq", o, path, expr)
-                for name in (listed_order(doc) if ordered else solve_order(doc)):
+                for name in (listed_order(doc, self._display) if ordered else solve_order(doc, self._display)):
                     r = rows.get(name)
                     if r is None:
                         it = None
-                        if name in pending(doc):
-                            cols = ['"%s"' % name, "= " + pending(doc)[name], "", comment(doc, name)]
+                        if name in self._waiting:
+                            cols = ['"%s"' % name, "= " + self._waiting[name], "", comment(doc, name)]
                             if self._matches(cols):
-                                it = self._mark(self._item(None, cols, ("pend", name)), self._wait_why(pending(doc)[name]))
+                                it = self._mark(self._item(None, cols, ("pend", name)), self._wait_why(self._waiting[name]))
                     elif r[0] == "var":
                         it = self._var_row(None, r[1], r[2], r[3])
                     else:
@@ -2515,7 +2699,10 @@ if Gui is not None:
                 fts = self._item(None, ["Features", "", "", ""], ("head",), ())
                 eqs = self._item(None, ["Dimensions" if self.view == 2 else "Equations", "", "", ""], ("head",), ())
                 shown = set()
+                by_path = {}
                 for o, path, expr in equations(doc):
+                    if self.view == 2:
+                        by_path.setdefault((o.Name, path.lstrip(".")), expr)
                     sketchy = o.isDerivedFrom("Sketcher::SketchObject")
                     shown.add(sw_name(o, path))
                     supp = path.lstrip(".") == "Suppressed"
@@ -2525,9 +2712,9 @@ if Gui is not None:
                 if self.view == 2:
                     # Dimension View: every dimension of the part, with its equation where it has one
                     for name, o, path, value in dimensions(doc):
-                        eq = next((e for ob, p, e in equations(doc) if ob is o and p.lstrip(".") == path.lstrip(".")), "")
-                        wait = pending(doc).get(name)
-                        cols = [name, ("= " + wait) if wait else (("= " + to_sw(doc, eq, owner=o)) if eq else value), value,
+                        eq = by_path.get((o.Name, path.lstrip(".")), "")
+                        wait = self._waiting.get(name)
+                        cols = [name, ("= " + wait) if wait else (("= " + to_sw(doc, eq, owner=o, _display=self._display)) if eq else value), value,
                                 comment(doc, name)]
                         if self._matches(cols):
                             self._mark(self._item(eqs, cols, ("dim", o.Name, path), (1, 3)), self._wait_why(wait) if wait else None)
@@ -2539,6 +2726,7 @@ if Gui is not None:
                 self.tree.expandAll()
             for c in range(4):
                 self.tree.resizeColumnToContents(c)
+            self._display = self._waiting = None
             self.tree.blockSignals(False)
             self._filling = False
 
@@ -2673,18 +2861,7 @@ if Gui is not None:
                     obj = doc.getObject(kind[1])
                     right = text.lstrip("=").strip()
                     if kind[0] == "dim" and not text.startswith("="):
-                        obj.setExpression(kind[2], None)
-                        try:
-                            q = App.Units.Quantity(right)
-                            if _is_number(right) and _kind(obj, kind[2]) == "len":
-                                q = App.Units.Quantity(float(right) * _doc_length(doc)[1], App.Units.Length)   # the part's unit
-                            if kind[2].startswith(".Constraints"):
-                                m = re.match(r"^\.Constraints(?:\.(\w+)|\[(\d+)\])$", kind[2])
-                                obj.setDatum(m.group(1) or int(m.group(2)), q)
-                            else:
-                                setattr(obj, kind[2], q.Value)
-                        except Exception as _fw_err:
-                            _fw_log("equations.py:1272", _fw_err)
+                        _set_dimension_value(obj, kind[2], right)
                     else:
                         accept_expression(doc, obj, kind[2], to_freecad(doc, right, target=(obj, kind[2])) if right else None,
                                           sw_name(obj, kind[2]))

@@ -149,9 +149,9 @@ def extents(plane):
     return o, u, v, umin - m, umax + m, vmin - m, vmax + m
 
 
-def corners(plane):
+def corners(plane, bounds=None):
     """The square's four corners, from the lower left round to the upper left, in model space."""
-    o, u, v, umin, umax, vmin, vmax = extents(plane)
+    o, u, v, umin, umax, vmin, vmax = bounds or extents(plane)
     return [o + u * umin + v * vmin, o + u * umax + v * vmin, o + u * umax + v * vmax, o + u * umin + v * vmax]
 
 
@@ -202,7 +202,7 @@ def crossing(a, b):
     return p0 + d * lo, p0 + d * hi
 
 
-def inventor(planes, shown=()):
+def inventor(planes, shown=(), fitted=None):
     """Open Inventor text drawing each picked plane (the outline, eight round handles and its
     name in the plane) and the dotted lines where two shown planes cross (the shown planes draw themselves:
     mute)."""
@@ -227,7 +227,8 @@ def inventor(planes, shown=()):
                   "}"]
     marker = _dot_marker()
     for plane in planes:
-        c = corners(plane)
+        bounds = fitted.get(plane.Name) if fitted else None
+        c = corners(plane, bounds)
         mids = [(c[i] + c[(i + 1) % 4]) * 0.5 for i in range(4)]
         lines += ["Separator {",
                   "BaseColor { rgb %s }" % LINE[dark],
@@ -238,7 +239,7 @@ def inventor(planes, shown=()):
                   ("MarkerSet { markerIndex [ %d ] numPoints 8 }" % marker) if marker is not None
                   else "PointSet { numPoints 8 }"]
         if plane not in shown:   # a shown plane already has its name on its edge
-            lines += _name_in_plane(plane)
+            lines += _name_in_plane(plane, bounds)
         lines.append("}")
     lines.append("}")
     return "\n".join(lines) + "\n"
@@ -257,10 +258,10 @@ def _dot_marker():
         return None
 
 
-def _name_in_plane(plane):
+def _name_in_plane(plane, bounds=None):
     """Inventor lines writing the plane's name in the plane itself, along its top left edge, so it
     turns and foreshortens with the plane (SolidWorks' picked plane, like a shown one)."""
-    o, u, v, umin, umax, vmin, vmax = extents(plane)
+    o, u, v, umin, umax, vmin, vmax = bounds or extents(plane)
     size = max(umax - umin, vmax - vmin)
     h = TEXT_SIZE * size
     inset = TEXT_IN * size
@@ -332,7 +333,7 @@ _kept = {}            # (document, plane) -> FreeCAD's own drawing, while ours s
 
 def _local(plane, dark):
     """A shown plane in its own coordinates: the outline and the name along the top edge."""
-    o, u, v, umin, umax, vmin, vmax = extents(plane)
+    o, u, v, umin, umax, vmin, vmax = bounds or extents(plane)
     size = max(umax - umin, vmax - vmin)
     h = TEXT_SIZE * size
     inset = TEXT_IN * size

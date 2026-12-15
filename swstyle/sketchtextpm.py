@@ -468,7 +468,8 @@ class SketchTextPage(sketchtoolpm.ToolPage):
         height.setObjectName("SWChooseFontHeight")
         height.setRange(self.height.minimum(), self.height.maximum())
         height.setDecimals(3)
-        height.setSuffix(self.height.suffix())
+        from . import pmlength
+        pmlength.copy_units(self.height, height)
         height.setValue(self.height.value())
         form.addRow("Font:", font)
         form.addRow("Font style:", style)

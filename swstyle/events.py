@@ -10,7 +10,7 @@ every event in FreeCAD.
     events.unregister("facehover")
 
 A handler that returns True stops the event, as an eventFilter does. A handler that raises is
-reported once in the Report view and keeps running. Handlers run in the order they registered.
+reported once in the Report view and keeps running. Passive window watchers run first, then ordinary handlers in registration order.
 Modules that still install their own filter keep working; they move over one at a time."""
 import FreeCAD as App
 from PySide import QtCore, QtWidgets
@@ -63,14 +63,27 @@ def remove():
     _filter = None
 
 
-def register(name, types, handler):
+def watch(name, types, observer):
+    """Share the application filter for passive observers. Keep Qt's newest-first
+    order ahead of ordinary handlers. Keyboard and tool filters stay independent."""
+    from . import safeguards
+    if safeguards._orig_install is not None:
+        safeguards._guard(type(observer))
+    register(name, types, observer.eventFilter, first=True)
+
+
+def register(name, types, handler, *, first=False):
     """Registers handler(obj, event) -> bool for the event types; a name registers once (the
     later registration replaces the earlier one)."""
     unregister(name)
     types = tuple(types)
     _NAMES[name] = (types, handler)
     for t in types:
-        _BY_TYPE.setdefault(t, []).append((name, handler))
+        handlers = _BY_TYPE.setdefault(t, [])
+        if first:
+            handlers.insert(0, (name, handler))
+        else:
+            handlers.append((name, handler))
     _FAILED.discard(name)
     install()
 

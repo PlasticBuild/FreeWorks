@@ -62,6 +62,24 @@ def along_faces(solid, edge, faces, d_a, d_b):
     return s_a, s_b
 
 
+def _resolve(solid, item, kind, same):
+    """Prefer the exact owner. A detached copy needs a unique geometric match."""
+    if solid.findSubShape(item)[0] == kind:
+        return item
+    candidates = solid.Faces if kind == "Face" else solid.Edges
+    if kind == "Face" and same is _same_face:
+        # Do not integrate a perforated reference face for every candidate.
+        area, center = item.Area, item.CenterOfMass
+        same = lambda face, target: _same_trim(face, target, area, center)
+    match = None
+    for candidate in candidates:
+        if same(candidate, item):
+            if match is not None:
+                raise RuntimeError("More than one item matches. Select the edge or face on the current body.")
+            match = candidate
+    return match
+
+
 def chamfer(solid, mode, edges, faces_set, d1, d2):
     """solid chamfered: Offset Face over edges, or Face Face between faces_set (two faces)."""
     import Part
@@ -70,30 +88,37 @@ def chamfer(solid, mode, edges, faces_set, d1, d2):
     if mode == "Face Face":
         if len(faces_set) != 2:
             raise RuntimeError("Select two faces.")
-        f1, f2 = faces_set
-        shared = [e for e in f1.Edges if any(multiradius._same_edge(e, g) for g in f2.Edges)]
+        f1, f2 = (_resolve(solid, f, "Face", _same_face) for f in faces_set)
+        if f1 is None or f2 is None or f1.isSame(f2):
+            raise RuntimeError("Select two different faces on the current body.")
+        shared = [e for e in f1.Edges if f2.findSubShape(e)[0] == "Edge"]
         if not shared:
             raise RuntimeError("The two faces must meet at an edge.")
-        for e in shared:
-            be = next((b for b in solid.Edges if multiradius._same_edge(b, e)), None)
-            if be is None:
-                continue
+        for be in shared:
             anc = solid.ancestorsOfType(be, Part.Face)
-            first_is_1 = _same_face(anc[0], f1)
+            if len(anc) != 2:
+                raise RuntimeError("A chamfer edge must be between two faces.")
+            first_is_1 = anc[0].isSame(f1)
             work.append((be, d1, d2) if first_is_1 else (be, d2, d1))
     else:
         for e in edges:
             work.append((e, d1, d2))
+    swaps = set()
+    if mode == "Offset Face" and abs(d1 - d2) > 1.e-9:
+        from . import conicfillet
+        swaps = conicfillet.rim_swaps(solid, [e for e, _, _ in work])
     rows = []
     for e, off_first, off_second in work:
-        i = next((i for i, b in enumerate(solid.Edges, 1) if b.isSame(e)), None)
-        if i is None:
+        kind, i = solid.findSubShape(e)
+        if kind != "Edge":
             continue
-        anc = solid.ancestorsOfType(solid.Edges[i - 1], Part.Face)
+        anc = solid.ancestorsOfType(e, Part.Face)
         if len(anc) != 2:
             raise RuntimeError("A chamfer edge must be between two faces.")
+        if i in swaps:
+            off_first, off_second = off_second, off_first
         # the offset of one face sets the distance along the other
-        s_a, s_b = along_faces(solid, solid.Edges[i - 1], anc, off_first, off_second)
+        s_a, s_b = along_faces(solid, e, anc, off_first, off_second)
         rows.append((i, s_a, s_b))
     if not rows:
         raise RuntimeError("Select items to chamfer.")
@@ -122,6 +147,32 @@ def _prism_chamfer(solid, rows):
     as flat-profile prisms (conicfillet's "Line"), for straight edges between flat faces."""
     import Part
     from . import conicfillet
+    solids = solid.Solids
+    if len(solids) > 1:
+        # Cutting a touching compound can merge its solids or trim a neighbour.
+        # Restrict the prism to its owner, preserving the original solid order.
+        if len(solid.Faces) != sum(len(part.Faces) for part in solids):
+            return None
+        by_owner = {}
+        available = solid.Edges
+        for i, a, b in rows:
+            edge = available[i - 1]
+            owners = []
+            for k, part in enumerate(solids):
+                kind, index = part.findSubShape(edge)
+                if kind == "Edge":
+                    owners.append((k, index))
+            if len(owners) != 1:
+                return None
+            k, index = owners[0]
+            by_owner.setdefault(k, []).append((index, a, b))
+        for k, local in by_owner.items():
+            result = _prism_chamfer(solids[k], local)
+            if result is None or len(result.Solids) != 1:
+                return None
+            solids[k] = result.Solids[0]
+        combined = Part.makeCompound(solids)
+        return combined if combined.isValid() else None
     work = []
     for i, a, b in rows:
         e = solid.Edges[i - 1]
@@ -131,12 +182,13 @@ def _prism_chamfer(solid, rows):
             return None
         mid = e.valueAt(0.5 * (e.FirstParameter + e.LastParameter))
         first = faces[0].normalAt(*faces[0].Surface.parameter(mid))
-        work.append((mid, e.Length, first, a, b))
+        work.append((e, mid, e.Length, first, a, b))
     out = solid
     try:
-        for mid, length, first, a, b in work:
-            e = next((x for x in out.Edges if abs(x.Length - length) < 1e-6
-                      and x.distToShape(Part.Vertex(mid))[0] < 1e-6), None)
+        for original, mid, length, first, a, b in work:
+            e = _resolve(out, original, "Edge",
+                         lambda x, _: abs(x.Length - length) < 1e-6
+                         and x.distToShape(Part.Vertex(mid))[0] < 1e-6)
             if e is None:
                 return None
             faces = out.ancestorsOfType(e, Part.Face)
@@ -152,7 +204,19 @@ def _same_face(a, b):
     if a.isSame(b):
         return True
     try:
-        return abs(a.Area - b.Area) < 1e-7 and (a.CenterOfMass - b.CenterOfMass).Length < 1e-7
+        return _same_trim(a, b, b.Area, b.CenterOfMass)
+    except Exception:
+        return False
+
+
+def _same_trim(a, b, area, center):
+    # Equal mass properties alone also match perpendicular faces and
+    # plates with different hole layouts. Compare their occupied surface.
+    try:
+        if abs(a.Area - area) >= 1e-7 or (a.CenterOfMass - center).Length >= 1e-7:
+            return False
+        common = a.common(b)
+        return bool(common.Faces) and abs(common.Area - area) < 1e-7
     except Exception:
         return False
 
@@ -192,6 +256,16 @@ class OffsetChamferFeature:
         if obj.FlipDirection:
             d1, d2 = d2, d1
         edges, faces = [], []
+        seen = set()
+
+        def include(edge):
+            kind, index = base.findSubShape(edge)
+            if kind == "Edge" and index not in seen:
+                seen.add(index)
+                edges.append(edge)
+
+        if not subs and obj.Mode == "Offset Face" and getattr(obj, "UseAllEdges", False):
+            edges = list(base.Edges)
         for sub in subs:
             name = sub.split(".")[-1].lstrip("?")
             try:
@@ -199,18 +273,16 @@ class OffsetChamferFeature:
             except Exception:
                 continue
             if name.startswith("Face"):
-                f = next((f for f in base.Faces if _same_face(f, g)), None)
+                f = _resolve(base, g, "Face", _same_face)
                 if f is not None:
                     faces.append(f)
                     if obj.Mode == "Offset Face":
                         for e in f.Edges:
-                            b = next((b for b in base.Edges if multiradius._same_edge(b, e)), None)
-                            if b is not None and not any(b.isSame(x) for x in edges):
-                                edges.append(b)
+                            include(e)
             elif name.startswith("Edge"):
-                b = next((b for b in base.Edges if multiradius._same_edge(b, g)), None)
-                if b is not None and not any(b.isSame(x) for x in edges):
-                    edges.append(b)
+                b = _resolve(base, g, "Edge", multiradius._same_edge)
+                if b is not None:
+                    include(b)
         obj.Shape = chamfer(base, obj.Mode, edges, faces, d1, d2)
 
     def onDocumentRestored(self, obj):

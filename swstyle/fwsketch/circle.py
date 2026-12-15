@@ -60,10 +60,42 @@ def fit_circle(picks, positions):
     if c0 is None:
         return None
     r0 = length(sub(positions[0], c0))
-    n = sum(1 for k, _ in picks if k in ("line", "circle"))
+    # A line has only one point of tangency. When the other two
+    # picks are free they must both be on the same side of the line.
+    # Otherwise use the existing three-point fallback immediately.
+    entries = []
+    lines = {}
+    n = 0
+    for (kind, data), q in zip(picks, positions):
+        if kind == "line":
+            geo, a, b = data
+            if geo in lines:
+                return None
+            dx, dy = sub(b, a)
+            size = math.hypot(dx, dy)
+            if size < 1e-12:
+                return None
+            nx, ny = -dy / size, dx / size
+            lines[geo] = a, nx, ny
+            side = 1.0 if (c0[0] - a[0]) * nx + (c0[1] - a[1]) * ny >= 0 else -1.0
+            entries.append((kind, a, nx, ny, side))
+            n += 1
+        elif kind == "circle":
+            _, cc, radius = data
+            side = 1.0 if length(sub(c0, cc)) >= radius else -1.0
+            entries.append((kind, cc, radius, 0., side))
+            n += 1
+        else:
+            entries.append(("free", q, 0., 0., 0.))
+    if n == 1 and lines:
+        a, nx, ny = next(iter(lines.values()))
+        offsets = [(p[0] - a[0]) * nx + (p[1] - a[1]) * ny
+                   for kind, p, _, _, _ in entries if kind == "free"]
+        if min(offsets) < -1e-6 and max(offsets) > 1e-6:
+            return None
     best = None
     for flip in range(1 << n):
-        found = _fit_sides(picks, positions, flip)
+        found = _fit_sides(entries, c0, r0, flip)
         if found is None:
             continue
         (x, y), r = found
@@ -75,48 +107,28 @@ def fit_circle(picks, positions):
     return best[1] if best is not None else None
 
 
-def _fit_sides(picks, positions, flip):
-    c0 = geom.circumcenter(*positions)
-    if c0 is None:
-        return None
-    x, y = c0
-    r = length(sub(positions[0], c0))
-    signs = []
-    for (kind, data), q in zip(picks, positions):
-        if kind == "line":
-            _, a, b = data
-            t = sub(b, a); n = length(t)
-            if n < 1e-12:
-                return None
-            nx, ny = -t[1] / n, t[0] / n
-            signs.append(1.0 if (x - a[0]) * nx + (y - a[1]) * ny >= 0 else -1.0)
-        elif kind == "circle":
-            _, cc, R0 = data
-            signs.append(1.0 if length(sub(c0, cc)) >= R0 else -1.0)   # outside: R + r, inside: R - r
-        else:
-            signs.append(0.0)
-
-    k = 0
-    for i, sg in enumerate(signs):
-        if sg != 0.0:
-            if flip >> k & 1:
-                signs[i] = -sg
-            k += 1
+def _fit_sides(entries, centre, r, flip):
+    x, y = centre
+    # u and v store a line's unit normal. For a circle only u (radius)
+    # is needed. Apply the chosen sides once before Newton iteration.
+    signed = []
+    for kind, point, u, v, side in entries:
+        if side:
+            if flip & 1:
+                side = -side
+            flip >>= 1
+        signed.append((kind, point[0], point[1], u, v, side))
 
     def residuals(x, y, r):
         out = []
-        for (kind, data), q, sg in zip(picks, positions, signs):
+        for kind, px, py, u, v, side in signed:
+            dx, dy = x - px, y - py
             if kind == "line":
-                _, a, b = data
-                t = sub(b, a); n = length(t)
-                nx, ny = -t[1] / n, t[0] / n
-                out.append(sg * ((x - a[0]) * nx + (y - a[1]) * ny) - r)
+                out.append(side * (dx * u + dy * v) - r)
             elif kind == "circle":
-                _, cc, R0 = data
-                dd = math.hypot(x - cc[0], y - cc[1])
-                out.append(dd - (R0 + r) if sg > 0 else dd - abs(R0 - r))
+                out.append(math.hypot(dx, dy) - (u + r if side > 0 else abs(u - r)))
             else:
-                out.append(math.hypot(x - q[0], y - q[1]) - r)
+                out.append(math.hypot(dx, dy) - r)
         return out
 
     for _ in range(40):
@@ -199,13 +211,11 @@ class CircleTool(SketchTool):
             from PySide import QtGui
             from .line import _LengthBox
             box = _LengthBox(self.viewport, typed)
-            box.accepted.connect(self._typed_radius)
-            box.cancelled.connect(self._close_numeric_input)
+            self._bind_numeric(box, self._typed_radius)
             pos = self.viewport.mapFromGlobal(QtGui.QCursor.pos())
             box.move(pos.x() + 18, pos.y() + 18)
             box.show()
             box.edit.setFocus()
-            self.numeric = box
             return True
         return False
 
@@ -224,6 +234,10 @@ class CircleTool(SketchTool):
 
     def _typed_radius(self, value):
         self._close_numeric_input()
+        from ..paramedit import document_ready
+        from . import toolbase
+        if toolbase.active() is not self or not document_ready(self.sketch):
+            return
         if self.state != self.SECOND or self.center is None or not value > 0:
             return
         self.radius = value
@@ -272,9 +286,16 @@ class CircleTool(SketchTool):
             self._draw_circle()
         else:
             c = geom.circumcenter(self.points[0], self.points[1], pos)
-            if c is not None:
-                self.center, self.radius = c, length(sub(pos, c))
-                self._draw_circle()
+            if c is None:
+                # A straight row (including a repeated snap) has no circle.
+                # Do not leave the previous hover or two-point preview armed.
+                self.center, self.radius = None, 0.0
+                self.sug[2] = []
+                self.preview([])
+                self.readout(pos, "Pick a point off the line.")
+                return []
+            self.center, self.radius = c, length(sub(pos, c))
+            self._draw_circle()
         self.readout(pos, "")
         self.sug[2] = self._perimeter_sug(pos, d)
         if self.fit_failed:
@@ -307,6 +328,8 @@ class CircleTool(SketchTool):
             self.state = self.SECOND
             return
         if self.method == PERIMETER and self.state == self.SECOND:
+            if length(sub(d.position, self.points[0])) <= 1e-9:
+                return
             self.points.append(d.position)
             self.picks.append(_pick_constraint(self.snapper, d))
             self.state = self.THIRD

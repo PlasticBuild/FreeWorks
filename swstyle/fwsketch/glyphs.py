@@ -666,6 +666,38 @@ def paint_named(view, sketch):
 _SELECTION_ONLY = [False]       # set while SelectionRepaint repaints
 
 
+def _place_parallel_stack(sep, directions):
+    """An H/V icon may be inside a Parallel image, leaving its own image empty.
+    The second translation is relative to the first. Keep the other line's
+    glyph at its previous screen offset when changing the side of a stack.
+    """
+    if sep.getNumChildren() <= ICON_INDEXES[1] + 1:
+        return 0
+    old_x = old_y = new_x = new_y = 0.0
+    moved = 0
+    for k in ICON_INDEXES:
+        ids = _ids(sep.getChild(k + 1))
+        if not ids:
+            continue
+        node = sep.getChild(k - 1)
+        x, y, z = node.translation.getValue().getValue()
+        old_x, old_y = old_x + x, old_y + y
+        dest_x, dest_y = old_x, old_y
+        if len(ids) > 1:
+            axes = {directions[i] for i in ids if i in directions}
+            off = max(abs(old_x), abs(old_y))
+            if axes == {"Horizontal"}:
+                dest_x, dest_y = 0.0, -off
+            elif axes == {"Vertical"}:
+                dest_x, dest_y = off, 0.0
+        dx, dy = dest_x - new_x, dest_y - new_y
+        if abs(x - dx) > 1e-7 or abs(y - dy) > 1e-7:
+            node.translation.setValue(dx, dy, z)
+            moved += 1
+        new_x, new_y = dest_x, dest_y
+    return moved
+
+
 def place_hv(view, sketch):
     """SolidWorks puts a Horizontal glyph below its line and a Vertical glyph on its right,
     whichever way the line was drawn (PC recheck 11-11); FreeCAD puts them on the line's left as
@@ -680,10 +712,16 @@ def place_hv(view, sketch):
         return 0
     moved = 0
     constraints = sketch.Constraints
+    directions, parallels, axes = {}, [], set()
     for i, c in enumerate(constraints):
+        if c.Type == "Parallel":
+            parallels.append(i)
+            continue
         if c.Type not in ("Horizontal", "Vertical") or c.First < 0 or int(c.FirstPos) != 0 \
                 or c.Second not in (-2000, None) or i >= group.getNumChildren():
             continue
+        axes.add(c.First)
+        directions[i] = c.Type
         sep = group.getChild(i)
         try:
             node = sep.getChild(ICON_INDEXES[0] - 1)
@@ -697,6 +735,15 @@ def place_hv(view, sketch):
         if off > 0.0 and (abs(t[0] - want[0]) > 1e-9 or abs(t[1] - want[1]) > 1e-9):
             node.translation.setValue(*want)
             moved += 1
+    if directions:
+        for i in parallels:
+            if constraints[i].First not in axes and constraints[i].Second not in axes:
+                continue
+            if i < group.getNumChildren():
+                try:
+                    moved += _place_parallel_stack(group.getChild(i), directions)
+                except Exception as err:
+                    _fw_log("fwsketch/glyphs.py:parallel stack", err)
     return moved
 
 
@@ -732,9 +779,10 @@ def merged_points(view):
                 continue
             field = m.diffuseColor
             hits = []
-            for i in range(field.getNum()):
-                c = field[i].getValue()
-                if all(abs(c[j] - green[j]) < 0.003 for j in range(3)):
+            r, g, b = green
+            for i, color in enumerate(field.getValues()):
+                x, y, z = color.getValue()
+                if abs(x - r) < 0.003 and abs(y - g) < 0.003 and abs(z - b) < 0.003:
                     hits.append(i)
             if not hits:
                 continue

@@ -76,6 +76,7 @@ OPTIONS = {
     "Counterbore": ("Head clearance", "Near side countersink", "Under head countersink", "Far side countersink"),
     "Countersink": ("Head clearance", "Near side countersink", "Far side countersink"),
     "Hole": ("Near side countersink", "Far side countersink"),
+    "Straight Tap": ("Near side countersink", "Far side countersink"),
 }
 OPTION_KEYS = {"Head clearance": "clearance", "Near side countersink": "near",
                "Under head countersink": "under", "Far side countersink": "far"}
@@ -142,13 +143,20 @@ def enabled():
     return params().GetBool("SolidWorksOrder", True)
 
 
+def _portable(spec):
+    # A face name only identifies an object within its own document.
+    result = dict(spec)
+    result.pop("end_target", None)
+    return result
+
+
 def last():
     spec = dict(DEFAULT)
     try:
         spec.update(json.loads(params().GetString("Last", "") or "{}"))
     except ValueError as _fw_err:
         _fw_log("holespec.py:147", _fw_err)
-    return spec
+    return _portable(spec)
 
 
 # SolidWorks' Legacy Hole sizes before any is typed (SW read 1127b, item 4: Counterdrilled opens at
@@ -159,10 +167,12 @@ LEGACY_TYPE_DEFAULTS = {"Counterdrilled": {"legacy_dia": 20.0, "depth": 100.0, "
                                            "legacy_head_depth": 20.0, "legacy_angle": 118.0}}
 
 
-def _legacy_type_defaults(spec):
+def _legacy_type_defaults(spec, entered=()):
     """A Legacy Hole type picked: its SolidWorks sizes go into the ones still at their first value
     (a size the user typed stays)."""
     for key, value in LEGACY_TYPE_DEFAULTS.get(spec.get("legacy_type"), {}).items():
+        if key in entered:
+            continue
         now = spec.get(key)
         if not now or any(abs(float(now) - float(d.get(key, LEGACY_FIRST.get(key, -1)))) < 1e-9
                           for d in [LEGACY_FIRST] + list(LEGACY_TYPE_DEFAULTS.values())):
@@ -170,7 +180,7 @@ def _legacy_type_defaults(spec):
 
 
 def remember(spec):
-    params().SetString("Last", json.dumps(spec))
+    params().SetString("Last", json.dumps(_portable(spec)))
 
 
 def favorites():
@@ -188,27 +198,30 @@ def set_favorites(data):
 
 # ------------------------------------------------------------------ the data
 _sizes_cache = {}
+_native_sizes = {}
 
 
 class _Scratch:
-    """A hidden throw-away document; the active document stays the active one."""
+    """Use a fresh Hole, without closing a document under the wizard.
+
+    FreeCAD clears selection across all views when a document closes.
+    Share the add-on's hidden, undo-free preview document. A cold size
+    lookup can nest another lookup to read the thread list.
+    """
 
     def __enter__(self):
-        self.active = App.ActiveDocument
-        self.doc = App.newDocument("SWHoleScratch", "SWHoleScratch", True, True)
+        from . import multiradius
+        self.doc = multiradius._scratch_doc()
+        self.before = {obj.Name for obj in self.doc.Objects}
         return self.doc
 
     def __exit__(self, *exc):
-        name = self.doc.Name
-        # Closed on the next turn of the event loop: other add-on parts queue work for
-        # every new document (material.py) and would find it gone.
-        QtCore.QTimer.singleShot(0, lambda: name in App.listDocuments() and App.closeDocument(name))
-        if self.active is not None and self.active.Name in App.listDocuments():
-            App.setActiveDocument(self.active.Name)
-            try:
-                Gui.setActiveDocument(self.active.Name)
-            except Exception as _fw_err:
-                _fw_log("holespec.py:190", _fw_err)
+        from . import multiradius
+        if self.doc is multiradius._scratch and self.doc in App.listDocuments().values():
+            for obj in self.doc.Objects:
+                if obj.Name not in self.before and obj.TypeId == "PartDesign::Hole":
+                    self.doc.removeObject(obj.Name)
+            multiradius._not_modified(self.doc)
         return False
 
 
@@ -247,6 +260,10 @@ def is_data(spec):
 
 
 def types(kind, standard):
+    if kind == "Hole" and standard == "ANSI Inch":
+        return ["All Drill sizes", "Dowel Holes", "Fractional Drill Sizes",
+                "Helicoil Tap Drills", "Letter Drill Sizes", "Number Drill Sizes",
+                "Pipe Tap Drills", "Screw Clearances", "Tap Drills"]
     kind = _base(kind)
     inch = holedata.is_inch(standard)
     if kind in ("Counterbore", "Countersink"):
@@ -297,7 +314,64 @@ def sizes(spec):
         return out
 
 
+def _fraction_drill(spec):
+    return (spec.get("kind") == "Hole" and spec.get("standard") == "ANSI Inch"
+            and spec.get("type") == "Fractional Drill Sizes")
+
+
+def _fraction_series(spec):
+    return _fraction_drill(spec) and bool(spec.get("fraction64"))
+
+
+def _drill_series(spec):
+    if spec.get("kind") != "Hole" or spec.get("standard") != "ANSI Inch":
+        return False
+    return (_fraction_series(spec) or spec.get("type") == "All Drill sizes" or
+            (spec.get("type") in ("Number Drill Sizes", "Letter Drill Sizes")
+             and bool(spec.get("drill_2024"))))
+
+
+def _tap_drill_table(spec):
+    if spec.get("kind") == "Hole" and spec.get("standard") == "ANSI Inch":
+        # Older unpitched taps and quoted dowels have different
+        # dimensions. Leave them alone when editing a saved feature.
+        if spec.get("type") in ("Tap Drills", "Dowel Holes") and not spec.get("plain_inch_2024"):
+            return None
+        return holedata.TAP_DRILL_INCH.get(spec.get("type"))
+    return None
+
+
+def _inch_clearance(spec):
+    return (spec.get("kind") == "Hole" and spec.get("standard") == "ANSI Inch"
+            and spec.get("type") == "Screw Clearances")
+
+
+def _clearance_series(spec):
+    return _inch_clearance(spec) and bool(spec.get("clearance_2024"))
+
+
 def _sizes(spec):
+    if _inch_clearance(spec):
+        choices = list(holedata.SCREW_CLEARANCES)
+        # Keep the old spelling for the current mixed fraction until
+        # the user chooses a different size or fit.
+        current = spec.get("size") or ""
+        if not _clearance_series(spec) and " " in current:
+            choices = [current if key == current.replace(" ", "-") else key for key in choices]
+        return choices
+    table = _tap_drill_table(spec)
+    if table is not None:
+        return list(table)
+    if _drill_series(spec):
+        if _fraction_series(spec):
+            return [key for key in holedata.DRILL_INCH if key.endswith('"')]
+        if spec["type"] == "Letter Drill Sizes":
+            return list(holedata.LETTER_DRILLS)
+        if spec["type"] == "Number Drill Sizes":
+            return list(holedata.NUMBER_INCH)
+        return list(holedata.DRILL_INCH)
+    if _socket_series(spec):
+        return list(holedata.SOCKET_SEATS)
     if is_data(spec):
         return holedata.sizes(_base(spec["kind"]), spec["standard"], spec["type"])
     thread = thread_of(spec)
@@ -316,8 +390,26 @@ def _sizes(spec):
 
 def data_dims(spec):
     """holedata's sizes for the spec (hole, head diameter / depth / angle, tap drill, thread name)."""
-    return holedata.dims(_base(spec["kind"]), spec["standard"], spec["type"], spec["size"],
-                         spec.get("fit", "Normal"))
+    if _socket_series(spec):
+        return holedata.finished_bore(holedata.SOCKET_SEATS, spec["size"], spec.get("fit", "Normal"))
+    if _clearance_series(spec):
+        diameter = holedata.screw_clearance(spec["size"], spec.get("fit", "Normal"))
+        return dict(hole=diameter, head_d=0.0, head_depth=0.0, head_angle=90.0)
+    table = _tap_drill_table(spec)
+    if _drill_series(spec):
+        table = holedata.DRILL_INCH
+    if table is not None:
+        diameter = round(table[spec["size"]] * holedata.INCH, 6)
+        return dict(hole=diameter, head_d=0.0, head_depth=0.0, head_angle=90.0)
+    values = holedata.dims(_base(spec["kind"]), spec["standard"], spec["type"], spec["size"],
+                           spec.get("fit", "Normal"))
+    if spec.get("socket_2024") and _socket_preset(spec):
+        # 2024 ANSI Inch, #10 Normal. These are finished clearance
+        # dimensions, not fastener diameters requiring an allowance.
+        # Exact millimetres for .2010, .3750 and .1900 inches. Avoid
+        # rounding 9.524999999999999 down at two decimal places.
+        return dict(values, hole=5.1054, head_d=9.525, head_depth=4.826)
+    return values
 
 
 def _freecad_size(thread, shown):
@@ -385,31 +477,108 @@ def has_fit(spec):
         (_base(spec["kind"]) == "Hole" and spec["type"] == "Screw Clearances")
 
 
+def _inch_socket(spec):
+    return (spec.get("kind") == "Counterbore" and spec.get("standard") == "ANSI Inch"
+            and spec.get("type") == "Socket Head Cap Screw")
+
+
+def _socket_series(spec):
+    # Version the full list separately from the earlier #10 Normal fix.
+    # An old #12 or a non-Normal fit must keep its original geometry.
+    return _inch_socket(spec) and bool(spec.get("socket_series"))
+
+
+def _socket_preset(spec):
+    return _inch_socket(spec) and spec.get("size") == "#10" and spec.get("fit", "Normal") == "Normal"
+
+
+def _finished_seat(spec):
+    return (_socket_series(spec) or _socket_preset(spec) or
+            (spec.get("kind") == "Counterbore" and spec.get("standard") == "ANSI Inch"
+             and spec.get("type") in holedata.INCH_SEATS))
+
+
+def _custom_bore(spec):
+    return ((spec.get("kind") == "Countersink" and spec.get("standard") == "ANSI Inch")
+            or spec.get("kind") in ("Counterbore Slot", "Countersink Slot")
+            or _finished_seat(spec))
+
+
 def custom_fields(spec):
     """Which Show custom sizing fields the spec has."""
     kind = _base(spec["kind"])
     if kind == "Counterbore":
-        return ("cdia", "cdepth")
+        return ("bore_dia", "cdia", "cdepth") if _custom_bore(spec) else ("cdia", "cdepth")
     if kind == "Countersink":
-        return ("cdia", "cangle")
+        return ("bore_dia", "cdia", "cangle") if _custom_bore(spec) else ("cdia", "cangle")
     if kind == "Hole":
         return ("cdia",)          # the through hole diameter
     return ()
 
 
+def _catalog_cut(spec):
+    """Return finished sizes for round cuts backed by the local tables."""
+    import math
+    if spec.get("kind") == "Hole" and is_data(spec):
+        diameter = data_dims(spec)["hole"]
+        if spec.get("custom") and spec.get("cdia"):
+            diameter = float(spec["cdia"])
+        if diameter > 0:
+            return diameter, diameter, 0.0, 90.0
+        return None
+    if (spec.get("kind") not in ("Counterbore", "Countersink")
+            or spec.get("standard") != "ANSI Inch" or not is_data(spec)):
+        return None
+    data = data_dims(spec)
+    bore, head = data["hole"], data["head_d"]
+    depth, angle = data["head_depth"], data["head_angle"]
+    if spec.get("custom"):
+        if _custom_bore(spec):
+            bore = float(spec.get("bore_dia") or bore)
+        head = float(spec.get("cdia") or head)
+        if spec["kind"] == "Counterbore":
+            depth = float(spec.get("cdepth") or depth)
+        else:
+            angle = float(spec.get("cangle") or angle)
+    if spec["kind"] == "Countersink" and 0 < angle < 180:
+        # HoleCutDepth is measured to the theoretical apex of the cone.
+        depth = .5 * head / math.tan(math.radians(.5 * angle))
+    if not (0 < bore < head and depth > 0 and 0 < angle < 180):
+        return None
+    return bore, head, depth, angle
+
+
 def hole_sizes(spec):
-    """(hole diameter, head diameter, head depth) FreeCAD makes for the spec, for the Options'
-    countersink defaults."""
+    """Bore and head diameters, head depth and countersink angle, before options."""
     try:
+        dims = _catalog_cut(spec)
+        if dims is not None:
+            return dims
+        # Only cache successful native table reads. The end condition,
+        # position, and optional clearance do not enter sizes_only.
+        key = None
+        if not is_data(spec) and thread_of(spec) != "None":
+            key = tuple(spec.get(k) for k in (
+                "standard", "kind", "type", "size", "fit", "custom",
+                "cdia", "cdepth", "cangle", "bore_dia"))
+            if key in _native_sizes:
+                return _native_sizes[key]
         with _Scratch() as doc:
             hole = doc.addObject("PartDesign::Hole", "Hole")
             try:
-                apply(hole, dict(spec, near=False, under=False, far=False, clearance=False))
+                apply(hole, dict(spec, near=False, under=False, far=False, clearance=False),
+                      sizes_only=True)
             except Exception as _fw_err:
                 _fw_log("holespec.py:376", _fw_err)
+                key = None
             cut = str(hole.HoleCutType) != "None"
-            return (hole.Diameter.Value, hole.HoleCutDiameter.Value if cut else hole.Diameter.Value,
+            dims = (hole.Diameter.Value, hole.HoleCutDiameter.Value if cut else hole.Diameter.Value,
                     hole.HoleCutDepth.Value if cut else 0.0, hole.HoleCutCountersinkAngle.Value if cut else 90.0)
+        if key is not None:
+            if len(_native_sizes) >= 128:
+                _native_sizes.pop(next(iter(_native_sizes)))
+            _native_sizes[key] = dims
+        return dims
     except Exception:
         d = nominal(spec)[0]
         return d, d * 1.6, d, 90.0
@@ -420,9 +589,32 @@ def is_tap(spec):
 
 
 # ------------------------------------------------------------------ the feature
-def apply(hole, spec):
+def thread_through(spec):
+    """Older files have no thread_end and follow the drill's Through All setting."""
+    return spec.get("end") == "Through All" and (
+        spec.get("kind") != "Straight Tap" or spec.get("thread_end") != "Blind")
+
+
+def tap_point(spec):
+    return (spec.get("tap_point", False) and spec.get("type") == "Bottoming Tapped Hole"
+            and spec.get("kind") == "Straight Tap" and spec.get("end") == "Blind")
+
+
+def apply(hole, spec, sizes_only=False):
     """Set a PartDesign Hole from the spec (property order matters: thread
     type, then size, then cut type, then custom values)."""
+    # Reapplying the drill settings when only the thread changes can
+    # reset ThreadDepth during native Undo. Leave an unchanged drill alone.
+    if not sizes_only and spec["kind"] == "Straight Tap" and spec.get("end") == "Through All":
+        previous = stored(hole)
+        drill = ("kind", "standard", "type", "size", "fit", "end", "depth", "reverse")
+        if (previous and all(previous.get(k) == spec.get(k) for k in drill)
+                and hole.Threaded and hole.DepthType == "ThroughAll"):
+            _thread_length(hole, spec, True)
+            hole.ModelThread = thread_option(spec) == "remove"
+            _native_texture(hole, spec)
+            store(hole, spec)
+            return
     thread = thread_of(spec)
     kind = _base(spec["kind"])
     custom = bool(spec.get("custom"))
@@ -436,6 +628,8 @@ def apply(hole, spec):
         diameter = data["hole"] if data else _fraction(spec["size"]) * 25.4
         if custom and kind == "Hole" and spec.get("cdia"):
             diameter = float(spec["cdia"])
+        if custom and _custom_bore(spec) and spec.get("bore_dia"):
+            diameter = float(spec["bore_dia"])
         hole.Diameter = diameter
     else:
         fc_size = _freecad_size(thread, spec["size"])
@@ -478,6 +672,12 @@ def apply(hole, spec):
         # A screw clearance with its own through hole diameter is a plain hole.
         hole.ThreadType = "None"
         hole.Diameter = float(spec["cdia"])
+    if sizes_only:
+        # Setting depth on a detached Hole raises before Threaded is set.
+        # Query the tap drill diameter without attempting to build a cut.
+        if is_tap(spec):
+            hole.Threaded = True
+        return
     if "Reversed" in hole.PropertiesList:
         hole.Reversed = bool(spec.get("reverse"))      # SolidWorks' Reverse Direction (pkg166)
     through = spec.get("end") == "Through All"
@@ -486,7 +686,12 @@ def apply(hole, spec):
     if kind in ("Counterbore", "Countersink") and depth <= hole.HoleCutDepth.Value:
         depth = hole.HoleCutDepth.Value + nominal(spec)[0]   # a blind hole below its head
     hole.Depth = depth
-    hole.DrillPoint = "Flat" if spec["type"] == "Bottoming Tapped Hole" else "Angled"
+    # A bottoming tap does not imply a flat drill. Preserve old flat
+    # features on re-edit unless they carry the new point choice.
+    pointed = tap_point(spec)
+    hole.DrillPoint = "Flat" if spec["type"] == "Bottoming Tapped Hole" and not pointed else "Angled"
+    if pointed:
+        hole.DrillPointAngle = float(spec.get("tap_angle") or 118.)
     if is_tap(spec):
         hole.Threaded = True
         hole.ModelThread = thread_option(spec) == "remove"
@@ -503,12 +708,33 @@ def apply(hole, spec):
                 point = 0.9 * (hole.Diameter.Value / 2.0) / math.tan(math.radians(90.0 - NPT_TAPER))
                 hole.DepthType = "Dimension"
                 hole.Depth = min(reach, point)
-        if through:
-            hole.ThreadDepthType = "Hole Depth"
-        else:
-            hole.ThreadDepthType = "Dimension"
-            hole.ThreadDepth = min(float(spec.get("tdepth") or hole.Depth.Value), hole.Depth.Value)
+        _thread_length(hole, spec, through)
+        if (kind == "Straight Tap" and spec.get("end") == "Blind"
+                and spec.get("tap_diameter") and not hole.ModelThread):
+            hole.Diameter = float(spec["tap_diameter"])
     store(hole, spec)
+
+
+def _thread_length(hole, spec, through):
+    if thread_through(spec):
+        if through and spec["kind"] == "Straight Tap" and hole.ThreadDepthType != "Hole Depth":
+            # Keep the same undo order if the user switches back to Blind
+            # and types a longer thread in this very edit.
+            hole.Depth = hole.Depth.Value
+        hole.ThreadDepthType = "Hole Depth"
+    else:
+        length = float(spec.get("tdepth") or hole.Depth.Value)
+        # FreeCAD also bounds a blind thread by the hidden Depth property
+        # on a ThroughAll drill. Set that bound before the thread so Redo
+        # restores the two properties in the same order. The wizard keeps
+        # the chosen blind drill depth separately for a later mode switch.
+        if through:
+            # Record Depth first even when the initial preview still fits.
+            # A later preview in the same transaction may extend past it.
+            hole.Depth = max(hole.Depth.Value, length)
+        if hole.ThreadDepthType != "Dimension":
+            hole.ThreadDepthType = "Dimension"
+        hole.ThreadDepth = length if through else min(length, hole.Depth.Value)
 
 
 SPEC_PROPERTY = "HoleWizardSpec"
@@ -558,10 +784,20 @@ def tree_name(spec):
     if spec["type"] == "Screw Clearances":
         return "%s Clearance Hole" % size
     if spec["type"] == "Dowel Holes":
+        table = _tap_drill_table(spec)
+        if table is not None:
+            return "%s (%s) Dowel Hole" % (size, format(table[size], ".5f").rstrip("0").rstrip("."))
         return "%s Dowel Hole" % size
     if spec["type"] == "Tap Drills":
+        if _tap_drill_table(spec) is not None:
+            return "Tap Drill for %s Tap" % size
         return "Tap Drill for %s" % size
-    if spec["type"] in ("Letter Drill Sizes", "Number Drill Sizes"):
+    if spec["standard"] == "ANSI Inch" and spec["type"] == "Helicoil Tap Drills":
+        return "Tap Drill for %s Helicoil" % size.rsplit("-", 1)[0]
+    if spec["type"] == "Pipe Tap Drills":
+        return "Pipe Tap Drill for %s Tap" % size
+    if spec["type"] in ("Letter Drill Sizes", "Number Drill Sizes") or (
+            spec["type"] == "All Drill sizes" and not size.endswith('"')):
         return "%s (%.2f) Diameter Hole" % (size, nominal(spec)[0])
     if size.endswith('"'):
         return "%s (%.2f) Diameter Hole" % (size.strip('"'), _fraction(size) * 25.4)
@@ -576,10 +812,12 @@ def _body_of(obj):
     return None
 
 
-def _make_slot(sketch, spec):
+def _slot_values(spec, *, validate=True):
     hole_d, head_d, head_depth, head_angle = hole_sizes(spec)
     base = BASE[spec["kind"]]
     if spec.get("custom"):
+        if base in ("Counterbore", "Countersink") and spec.get("bore_dia"):
+            hole_d = float(spec["bore_dia"])
         if base == "Hole" and spec.get("cdia"):
             hole_d = float(spec["cdia"])
         if base in ("Counterbore", "Countersink") and spec.get("cdia"):
@@ -594,14 +832,81 @@ def _make_slot(sketch, spec):
     depth = max(float(spec.get("depth") or 10.0), 0.01)
     if base == "Counterbore" and depth <= head_depth:
         depth = head_depth + hole_d
-    length = float(spec.get("slot_length") or 0.0) or hole_d * 2
-    slot = holeslot.make(sketch, spec["kind"], hole_d, length, head_d, head_depth, head_angle, through, depth,
-                         naming.next_label(sketch.Document, tree_name(spec)))
-    if spec.get("slot_angle"):
-        try:
-            slot.Angle = float(spec["slot_angle"]) % 360.0     # Tab on the Positions tab turned it
-        except Exception as _fw_err:
-            _fw_log("holespec.py:561", _fw_err)
+    length = float(spec.get("slot_length", hole_d * 2))
+    message = holeslot.length_error(length, hole_d)
+    if validate and message:
+        raise ValueError(message)
+    return spec["kind"], hole_d, length, head_d, head_depth, head_angle, through, depth
+
+
+def _live_dimensions(hole, spec):
+    """A property edit can be newer than the saved Wizard choices."""
+    if hole is None or not hasattr(hole, "Positions"):
+        return
+    if hasattr(hole, "HoleType"):
+        spec.update(kind=LEGACY, legacy_type=str(hole.HoleType), legacy_dia=float(hole.Diameter),
+                    legacy_head_dia=float(hole.HeadDiameter), legacy_head_depth=float(hole.HeadDepth),
+                    legacy_angle=float(hole.HeadAngle), legacy_taper=float(hole.TaperAngle))
+    elif hasattr(hole, "SlotLength"):
+        spec.update(kind=str(hole.Kind), slot_length=float(hole.SlotLength), slot_angle=float(hole.Angle))
+    else:
+        return
+    spec["reverse"] = bool(getattr(hole, "WizardReverse", False))
+    spec["depth"] = float(hole.Depth)
+    if hole.ThroughAll:
+        spec["end"] = "Through All"
+    elif getattr(hole, "WizardEnd", ""):
+        spec.update(end=hole.WizardEnd, end_offset=float(hole.WizardOffset), end_reverse=bool(hole.WizardFlip))
+        ref = hole.WizardTarget
+        spec["end_target"] = holeends.target_text(ref[0], ref[1][0] if ref[1] else "") if ref and ref[0] else ""
+    elif spec.get("end") == "Through All":
+        spec["end"] = "Blind"
+
+
+def _live_slot_sizes(hole, spec):
+    # The catalog may select a different size while normalizing old choices.
+    # Only override it when it would change the actual cut.
+    if hole is None or not hasattr(hole, "SlotLength"):
+        return False
+    kind, bore, _, head, depth, angle, _, _ = _slot_values(spec, validate=False)
+    width = float(hole.Diameter)
+    sizes = {"cdia": width}
+    changed = abs(width - bore) > 1e-8
+    if kind != "Slot":
+        sizes.update(bore_dia=width, cdia=float(hole.HeadDiameter))
+        changed |= abs(sizes["cdia"] - head) > 1e-8
+        if kind == "Counterbore Slot":
+            delta = float(hole.HeadDepth) - depth
+            sizes["cdepth"] = float(hole.HeadDepth)
+            if spec.get("clearance"):
+                offset = max(0., float(spec.get("clearance_value") or 0.))
+                if offset < sizes["cdepth"]:
+                    sizes["cdepth"] -= offset
+                else:
+                    sizes["clearance"] = False
+            changed |= abs(delta) > 1e-8
+        else:
+            sizes["cangle"] = float(hole.HeadAngle)
+            changed |= abs(sizes["cangle"] - angle) > 1e-8
+    if changed:
+        spec.update(sizes, custom=True)
+    return changed
+
+
+def _compatible_kind(hole, kind):
+    if hole is None:
+        return True
+    if hole.TypeId == "PartDesign::Hole":
+        return kind in KINDS
+    if hasattr(hole, "SlotLength"):
+        return kind in BASE
+    return kind == LEGACY and hasattr(hole, "HoleType") and hasattr(hole, "Positions")
+
+
+def _make_slot(sketch, spec):
+    slot = holeslot.make(sketch, *_slot_values(spec), label=naming.next_label(sketch.Document, tree_name(spec)))
+    holeends.configure_custom(slot, spec)
+    slot.Angle = float(spec.get("slot_angle") or 0.) % 360.
     sketch.Document.recompute()
     return slot
 
@@ -611,19 +916,35 @@ def _placeable(obj, sub):
     return holewizard.placeable(obj, sub)
 
 
-def make(sketch, spec):
+def _require_solid(hole):
+    # A through cut can remove the entire stock yet report Up-to-date.
+    # Check the actual result before hiding the base or accepting an edit.
+    if not hole.isValid():
+        if getattr(hole, "WizardEnd", "") or getattr(hole, "ExactSection", False):
+            from . import simplefeature
+            raise ValueError(simplefeature.why_failed(hole))
+        raise ValueError("The hole could not be built. Check its size, direction and position.")
+    shape = hole.Shape
+    if shape.isNull() or shape.countElement("Solid") == 0:
+        raise ValueError("This hole leaves no solid. Reduce the diameter or change the position.")
+
+
+def make(sketch, spec, in_transaction=False):
     """The Hole on the sketch's points, from the Type tab's choices. Returns it."""
     doc = sketch.Document
     body = _body_of(sketch)
     if body is None:
         return None
-    doc.openTransaction("Hole Wizard")
+    if not in_transaction:
+        doc.openTransaction("Hole Wizard")
     try:
         options = None
         threads = []
         if spec["kind"] == LEGACY:
             hole = holelegacy.make(sketch, spec, naming.next_label(doc, "Hole"))
+            holeends.configure_custom(hole, spec)
             doc.recompute()
+            _require_solid(hole)
         elif spec["kind"] in BASE:
             hole = _make_slot(sketch, spec)
         else:
@@ -635,6 +956,7 @@ def make(sketch, spec):
             if spec.get("end") not in ("Blind", "Through All", None):
                 holeends.attach(hole, spec)
                 doc.recompute()
+            _require_solid(hole)
             options = holeoptions.make(hole, spec)
             if options is not None:
                 doc.recompute()
@@ -679,11 +1001,15 @@ def make(sketch, spec):
                 if last:
                     shown.ViewObject.Visibility = False
     except Exception as error:
+        if in_transaction:
+            raise
         doc.abortTransaction()
+        doc.recompute()
         App.Console.PrintError("Hole Wizard: %s\n" % error)
         App.Console.PrintLog(traceback.format_exc())
         return None
-    doc.commitTransaction()
+    if not in_transaction:
+        doc.commitTransaction()
     return hole
 
 
@@ -739,7 +1065,12 @@ def entry_edges(feature, sketch, radius):
     """For each point of the hole's sketch, the circular edge (name) nearest it with about this radius."""
     names = []
     edges = list(enumerate(feature.Shape.Edges, 1))
+    # Sketch points are global. Feature shape edges are in the body's frame.
+    body = _body_of(feature)
+    inverse = body.getGlobalPlacement().inverse() if body is not None else None
     for point in _points(sketch):
+        if inverse is not None:
+            point = inverse.multVec(point)
         best = None
         for i, edge in edges:
             curve = getattr(edge, "Curve", None)
@@ -785,7 +1116,7 @@ def add_cosmetic_threads(feature, sketch, spec):
             if each.TypeId == "PartDesign::Hole":
                 radius = each.Diameter.Value / 2.0
                 break
-    through = spec.get("end") == "Through All"
+    through = thread_through(spec)
     depth = float(spec.get("tdepth") or 0) or tap_depths(spec)[1]
     made, picked = [], feature
     known = {f.name for f in getattr(cosmeticthread.SPEC, "fields", [])}
@@ -910,7 +1241,7 @@ def sync_threads(hole, spec):
             picked.ViewObject.Visibility = False
         return
     _name, standard, size = thread_name(spec)
-    through = spec.get("end") == "Through All"
+    through = thread_through(spec)
     depth = float(spec.get("tdepth") or 0) or tap_depths(spec)[1]
     edges = entry_edges(picked, sketch, hole.Diameter.Value / 2.0)
     for obj, edge in zip(threads, edges):
@@ -960,22 +1291,178 @@ def _new_simple(spec, sf, after, picks, values):
 def make_on_points(body, points, spec):
     """SolidWorks' 3D Sketch positions: a hole at each (object, "FaceN", point), drilled along the
     face's normal there, on its own datum plane and point sketch. Returns the holes."""
+    try:
+        return _create_batch(body, points, spec)
+    except Exception as error:
+        App.Console.PrintError("Hole Wizard 3D Sketch: %s\n" % error)
+        return []
+
+
+def _check_cutters(base, hole, verify_single=False):
+    """Reject a pattern where only some drill solids reach material."""
+    cutters = hole.AddSubShape.Solids
+    if not cutters:
+        raise ValueError("The hole did not produce a cutting shape.")
+    if len(cutters) == 1 and not verify_single:
+        return
+    stock = base.Shape
+    # AddSubShape is local to the hole. Move the transient shape wrapper
+    # into the same frame before testing a translated or rotated base.
+    if not hole.Placement.isIdentity():
+        stock = stock.copy(False, False)
+        stock.Placement = hole.Placement.inverse().multiply(stock.Placement)
+    bounds = stock.BoundBox
+    for cutter in cutters:
+        box = cutter.BoundBox
+        if box.intersect(bounds):
+            # A witness in both interiors proves a cut. Use exact overlap
+            # for a side breakout, existing pocket or off-axis drill.
+            p = App.Vector(*((max(getattr(box, axis+"Min"), getattr(bounds, axis+"Min")) +
+                              min(getattr(box, axis+"Max"), getattr(bounds, axis+"Max"))) * .5
+                             for axis in "XYZ"))
+            if cutter.isInside(p, 1e-7, False) and stock.isInside(p, 1e-7, False):
+                continue
+            if cutter.common(stock).Volume > 0:
+                continue
+        raise ValueError("One or more hole positions miss the part. Move or skip those positions.")
+
+
+def _possible_tangency(base, hole):
+    """Cheap candidate filter before the expensive kernel intersection check."""
+    import math
+    import Part
+    if hasattr(hole, "SlotLength"):
+        return False
+    if hasattr(hole, "Positions"):
+        points, axis, _ = holeslot.sketch_points(hole.Positions, hole)
+        head = float(hole.HeadDiameter) if str(hole.HoleType) != "Simple" else 0.
+    else:
+        points, axis = holeoptions._points(hole)
+        head = float(hole.HoleCutDiameter) if str(hole.HoleCutType) != "None" else 0.
+    diameter = float(hole.Diameter)
+    if diameter <= 0 or not points:
+        return False
+    sizes = (diameter, head) if head > diameter else (diameter,)
+    tol = 1e-6
+    if len(points) > 1:
+        # All centers are coplanar. Compare neighboring cells only.
+        side = max(sizes) + tol
+        rotate = App.Rotation(axis, App.Vector(0, 0, 1))
+        cells = {}
+        for point in points:
+            p = rotate.multVec(point)
+            i, j = math.floor(p.x / side), math.floor(p.y / side)
+            for u in (i-1, i, i+1):
+                for v in (j-1, j, j+1):
+                    for q in cells.get((u, v), ()):
+                        distance = (p-q).Length
+                        if any(abs(distance-size) <= tol for size in sizes):
+                            return True
+            cells.setdefault((i,j), []).append(p)
+    stock = base.Shape
+    # Avoid walking a large imported model on each preview. For those
+    # models use its overall side limits as a conservative first pass.
+    if stock.countElement("Face") > 64:
+        box = stock.BoundBox
+        for dim in "XYZ":
+            if abs(getattr(axis, dim.lower())) < 1e-8:
+                for bound in (getattr(box, dim+"Min"), getattr(box, dim+"Max")):
+                    for point in points:
+                        dist = abs(getattr(point, dim.lower()) - bound)
+                        if any(abs(dist-size*.5) <= tol for size in sizes):
+                            return True
+        return False
+    for face in stock.Faces:
+        surface = face.Surface
+        if isinstance(surface, Part.Plane) and abs(surface.Axis.dot(axis)) < 1e-8:
+            n = surface.Axis
+            offset = surface.Position.dot(n)
+            for point in points:
+                dist = abs(point.dot(n)-offset)
+                if any(abs(dist-size*.5) <= tol for size in sizes):
+                    return True
+        elif isinstance(surface, Part.Cylinder) and abs(surface.Axis.dot(axis)) > 1.-1e-9:
+            origin, radius = surface.Center, surface.Radius
+            for point in points:
+                dist = (point-origin).cross(axis).Length
+                if any(abs(dist-(radius+size*.5)) <= tol or
+                       abs(dist-abs(radius-size*.5)) <= tol for size in sizes):
+                    return True
+    return False
+
+
+def _check_material(hole):
+    base = hole.BaseFeature
+    volume = base.Shape.Volume if base is not None else 0.
+    removed = volume - hole.Shape.Volume
+    if removed <= 0:
+        raise ValueError("The hole missed the part. Check the position, direction and depth.")
+    # A transformed uncut plate can lose a few floating-point units of
+    # volume. Check the actual overlap before accepting such a small cut.
+    _check_cutters(base, hole, verify_single=removed <= volume * 1e-12)
+    if _possible_tangency(base, hole):
+        try:
+            hole.Shape.check(True)
+        except Exception as error:
+            raise ValueError("Check for zero wall thickness. Move the hole or change its diameter.") from error
+
+
+def _checked_cut(sketch, spec):
+    hole = make(sketch, spec, in_transaction=True)
+    if hole is None:
+        raise ValueError("Select a sketch in the active body.")
+    if spec["kind"] in SLOT_KINDS:
+        _require_solid(hole)
+    if spec["kind"] in KINDS + SLOT_KINDS:
+        _check_material(hole)
+    return hole
+
+
+def _plane(obj):
+    if not hasattr(obj, "getGlobalPlacementOf"):
+        return obj.getGlobalPlacement()
+    owner, path = obj, ""
+    while True:
+        parent = owner.getParentGeoFeatureGroup()
+        if parent is None:
+            return obj.getGlobalPlacementOf(obj, owner, path)
+        path = owner.Name + "." + path
+        owner = parent
+
+
+def _create_batch(body, points, spec):
     import Part
     doc = body.Document
+    if not points:
+        return []
+    if doc != App.ActiveDocument or doc.HasPendingTransaction:
+        raise ValueError("Finish the current edit before creating the holes.")
     holes = []
-    before = set(o.Name for o in doc.Objects)
-    for obj, sub, point in points:
-        try:
+    # Selection points are in world coordinates, datum planes in body coordinates.
+    to_body = _plane(body).inverse()
+    before = {o.Name for o in body.Group}
+    doc.openTransaction("Hole Wizard")
+    owner = HoleSpecPanel._transaction_id(doc)
+    try:
+        # Each cut can renumber the Body faces. Resolve every selected
+        # axis against the same uncut shape, regardless of pick order.
+        axes = []
+        for obj, sub, point in points:
+            if obj.Document != doc or doc.getObject(obj.Name) is not obj:
+                raise ValueError("Reselect the face on the current part.")
             face = obj.Shape.getElement(sub)
-            u, v = face.Surface.parameter(point)
-            normal = App.Vector(face.normalAt(u, v)).normalize()
-            if body.Shape.isInside(point + normal * 0.05, 1e-6, True):
+            # Shape already includes the selected object's own placement.
+            to_face = obj.Placement.multiply(_plane(obj).inverse())
+            u, v = face.Surface.parameter(to_face.multVec(point))
+            rotation = to_body.Rotation.multiply(to_face.Rotation.inverted())
+            normal = rotation.multVec(face.normalAt(u, v)).normalize()
+            point = to_body.multVec(point)
+            probe = body.Placement.multVec(point + normal * 0.05)
+            if body.Shape.isInside(probe, 1e-6, True):
                 normal = normal * -1           # the normal points out of the material
-        except Exception as error:
-            App.Console.PrintError("Hole Wizard 3D Sketch: %s\n" % error)
-            continue
-        doc.openTransaction("Hole Wizard")
-        try:
+            axes.append((point, normal))
+
+        for point, normal in axes:
             plane = body.newObject("PartDesign::Plane", "HolePlane")
             plane.Label = naming.next_label(doc, "Hole Plane")
             plane.MapMode = "Deactivated"
@@ -988,32 +1475,21 @@ def make_on_points(body, points, spec):
             doc.recompute()
             if App.GuiUp and plane.ViewObject is not None:
                 plane.ViewObject.Visibility = False
-            doc.commitTransaction()
-        except Exception as error:
-            doc.abortTransaction()
-            App.Console.PrintError("Hole Wizard 3D Sketch: %s\n" % error)
-            continue
-        hole = make(sketch, spec)
-        if hole is not None:
-            holes.append(hole)
-    if len(holes) > 1:
-        # SolidWorks: one Hole Wizard feature for all the holes, whatever faces they are on
-        try:
+            holes.append(_checked_cut(sketch, spec))
+        if len(holes) > 1:
             from . import holegroup
             members = [o for o in body.Group if o.Name not in before]
-            doc.openTransaction("Hole Wizard")
-            try:
-                holegroup.make(body, holes, members)
-            except BaseException:
-                try:
-                    doc.abortTransaction()
-                except Exception:
-                    pass
-                raise
-            doc.commitTransaction()
-        except Exception as error:
+            group = holegroup.make(body, holes, members)
+            if group is None or not group.isValid():
+                raise ValueError("Could not group the selected hole positions.")
+        if not owner or HoleSpecPanel._transaction_id(doc) != owner:
+            raise ValueError("The edit changed. Check the feature before trying again.")
+        doc.commitTransaction()
+    except Exception:
+        if owner and HoleSpecPanel._transaction_id(doc) == owner:
             doc.abortTransaction()
-            App.Console.PrintError("Hole Wizard: %s\n" % error)
+            doc.recompute()
+        raise
     return holes
 
 
@@ -1021,13 +1497,20 @@ def sketch_positions(sketch):
     """SolidWorks 2024's Existing 2D Sketch: the sketch's points, the end points of its lines, arcs
     and splines and the centres of its circles (construction ones too), each once, in the sketch's
     own coordinates, in the sketch's order."""
+    import math
+    from .holewizard import _Nearby
+    geometry = sketch.Geometry
+    # _Nearby uses strict <. Keep the inclusive duplicate radius here.
+    used = _Nearby((), math.nextafter(1e-6, math.inf), 2 * len(geometry))
     out = []
 
     def add(p):
         p = App.Vector(p.x, p.y, 0)
-        if all((p - q).Length > 1e-6 for q in out):
+        if not used.contains(p):
+            used.add(p)
             out.append(p)
-    for geo in sketch.Geometry:
+
+    for geo in geometry:
         name = type(geo).__name__
         try:
             if name == "Point":
@@ -1047,36 +1530,60 @@ def make_from_existing(source, spec, skip=()):
     """The holes at an existing 2D sketch's positions (sketch_positions), leaving out the instance
     numbers in skip (Instances to Skip, counted from 0). The points go on a Hole Sketch on the same
     plane, the source sketch is kept and hidden. Returns the hole."""
-    import Part
     body = _body_of(source)
     if body is None:
         return None
     doc = source.Document
-    points = [p for i, p in enumerate(sketch_positions(source)) if i not in set(skip)]
+    skipped = set(skip)
+    points = [p for i, p in enumerate(sketch_positions(source)) if i not in skipped]
     if not points:
         return None
-    doc.openTransaction("Hole Wizard")
     try:
-        sketch = body.newObject("Sketcher::SketchObject", "HoleSketch")
-        sketch.Label = naming.next_label(doc, "Hole Sketch")
-        for prop in ("AttachmentSupport", "MapMode", "MapReversed", "AttachmentOffset"):
-            try:
-                setattr(sketch, prop, getattr(source, prop))
-            except Exception as _fw_err:
-                _fw_log("holespec.py:969", _fw_err)
-        if source.MapMode == "Deactivated" or not source.AttachmentSupport:
-            sketch.Placement = source.Placement
-        for p in points:
-            sketch.addGeometry(Part.Point(p))
-        doc.recompute()
-        if App.GuiUp and source.ViewObject is not None:
-            source.ViewObject.Visibility = False
-        doc.commitTransaction()
+        return _create_cut(source, spec, points)
     except Exception as error:
-        doc.abortTransaction()
         App.Console.PrintError("Hole Wizard Existing 2D Sketch: %s\n" % error)
         return None
-    return make(sketch, spec)
+
+
+def _create_cut(sketch, spec, points=None):
+    doc = sketch.Document
+    if doc.HasPendingTransaction:
+        raise ValueError("Finish the current edit before creating the hole.")
+    doc.openTransaction("Hole Wizard")
+    owner = HoleSpecPanel._transaction_id(doc)
+    try:
+        if points is not None:
+            sketch = _copy_positions(sketch, points)
+        hole = _checked_cut(sketch, spec)
+        if not owner or HoleSpecPanel._transaction_id(doc) != owner:
+            raise ValueError("The edit changed. Check the feature before trying again.")
+        doc.commitTransaction()
+    except Exception as error:
+        if owner and HoleSpecPanel._transaction_id(doc) == owner:
+            doc.abortTransaction()
+            doc.recompute()
+        raise
+    return hole
+
+
+def _copy_positions(source, points):
+    import Part
+    doc = source.Document
+    body = _body_of(source)
+    sketch = body.newObject("Sketcher::SketchObject", "HoleSketch")
+    sketch.Label = naming.next_label(doc, "Hole Sketch")
+    for prop in ("AttachmentSupport", "MapMode", "MapReversed", "AttachmentOffset"):
+        try:
+            setattr(sketch, prop, getattr(source, prop))
+        except Exception as _fw_err:
+            _fw_log("holespec.py:969", _fw_err)
+    if source.MapMode == "Deactivated" or not source.AttachmentSupport:
+        sketch.Placement = source.Placement
+    sketch.addGeometry([Part.Point(p) for p in points])
+    doc.recompute()
+    if App.GuiUp and source.ViewObject is not None:
+        source.ViewObject.Visibility = False
+    return sketch
 
 
 def instances(hole):
@@ -1087,14 +1594,19 @@ def instances(hole):
         return 1
 
 
-def callout_lines(hole):
+def _length_text(value, factor, digits):
+    from . import pmlength
+    return pmlength._shown(float(value) / factor, digits, converted=factor != 1.)
+
+
+def callout_lines(hole, *, factor=1., digits=2):
     """The Hole Callout of a Hole Wizard hole, from its HoleWizardSpec: "4X ⌀6.60 THRU ALL" and
     "⌴ ⌀11.00 ↧ 6.40" for a counterbore, the tap drill and thread for a tap. None for other holes."""
     spec = stored(hole)
     if not spec:
         return None
     if spec.get("kind") == LEGACY:
-        return legacy_callout(hole)         # hwfix-01: SolidWorks calls a Legacy Hole out too
+        return legacy_callout(hole, factor=factor, digits=digits)         # hwfix-01: SolidWorks calls a Legacy Hole out too
     kind = _base(spec["kind"])
     try:
         d = data_dims(spec) if is_data(spec) or is_tap(spec) else {}
@@ -1123,14 +1635,16 @@ def callout_lines(hole):
     depth = value("Depth", float(spec.get("depth") or 0))
     tdepth = value("ThreadDepth", float(spec.get("tdepth") or 0)) if is_tap(spec) else 0.0
     lines = holedata.callout(kind, spec["standard"],
-                             spec["type"], spec["size"], d, through, depth, tdepth)
+                             spec["type"], spec["size"], d, through, depth, tdepth,
+                             thread_through=thread_through(spec),
+                             length=lambda mm: _length_text(mm, factor, digits))
     cls = thread_class(spec)
     if is_tap(spec) and cls and len(lines) > 1 and " - 2B" in lines[1]:
         lines[1] = lines[1].replace(" - 2B", " - " + cls)
     tols = spec.get("tolerances") or {}
     if tols:
-        lines = _apply_tolerances(lines, spec, d, depth, tols)
-    lines += option_lines(hole, spec)       # hwfix-01: the near / under head / far side countersinks
+        lines = _apply_tolerances(lines, spec, d, depth, tols, factor, digits)
+    lines += option_lines(hole, spec, factor, digits)       # hwfix-01: the near / under head / far side countersinks
     count = instances(hole)
     if count > 1:
         lines[0] = "%dX %s" % (count, lines[0])
@@ -1141,7 +1655,7 @@ def callout_lines(hole):
 OPTION_SIDES = (("near", "NEAR SIDE"), ("under", "UNDER HEAD"), ("far", "FAR SIDE"))
 
 
-def option_lines(hole, spec):
+def option_lines(hole, spec, factor=1., digits=2):
     out = []
     try:
         if holeoptions.existing(hole) is None:
@@ -1151,11 +1665,12 @@ def option_lines(hole, spec):
     for key, words in OPTION_SIDES:
         dia = float(spec.get(key + "_dia") or 0.0)
         if spec.get(key) and dia > 0:
-            out.append("\u2335 \u2300%.2f X %g\u00b0, %s" % (dia, float(spec.get(key + "_angle") or 90.0), words))
+            out.append("⌵ ⌀%s X %g°, %s" % (_length_text(dia, factor, digits),
+                                               float(spec.get(key + "_angle") or 90.0), words))
     return out
 
 
-def legacy_callout(hole):
+def legacy_callout(hole, *, factor=1., digits=2):
     """A Legacy Hole's callout from its own sizes (they follow its edits)."""
     def value(prop, fallback=0.0):
         try:
@@ -1165,16 +1680,21 @@ def legacy_callout(hole):
             return fallback
     kind = getattr(hole, "HoleType", "Simple")
     through = bool(getattr(hole, "ThroughAll", False))
-    tail = " THRU ALL" if through else " \u21a7 %.2f" % value("Depth")
-    lines = ["\u2300%.2f%s" % (value("Diameter"), tail)]
+    tols = (stored(hole) or {}).get("tolerances") or {}
+
+    def length(prop, name=""):
+        return tolerance_text(value(prop), tols.get(name), factor=factor, places=digits)
+
+    tail = " THRU ALL" if through else " ↧ " + length("Depth", "Hole Depth")
+    lines = ["⌀" + length("Diameter", "Thru Hole Diameter" if through else "Hole Diameter") + tail]
     if kind == "Tapered":
-        lines[0] += ", %g\u00b0 TAPER" % value("TaperAngle", 5.0)
+        lines[0] += ", %g° TAPER" % value("TaperAngle", 5.0)
     if kind in ("Counterbored", "Counterdrilled"):
-        lines.append("\u2334 \u2300%.2f \u21a7 %.2f" % (value("HeadDiameter"), value("HeadDepth")))
+        lines.append("⌴ ⌀%s ↧ %s" % (length("HeadDiameter"), length("HeadDepth")))
     if kind == "Countersunk":
-        lines.append("\u2335 \u2300%.2f X %g\u00b0" % (value("HeadDiameter"), value("HeadAngle", 90.0)))
+        lines.append("⌵ ⌀%s X %g°" % (length("HeadDiameter"), value("HeadAngle", 90.0)))
     if kind == "Counterdrilled":
-        lines.append("\u2335 X %g\u00b0" % value("HeadAngle", 90.0))
+        lines.append("⌵ X %g°" % value("HeadAngle", 90.0))
     count = instances(hole)
     if count > 1:
         lines[0] = "%dX %s" % (count, lines[0])
@@ -1204,17 +1724,17 @@ def callout_values(spec):
     return out
 
 
-def tolerance_text(number, tol, angle=False):
+def tolerance_text(number, tol, angle=False, *, factor=1., places=2):
     """number with its tolerance as the callout shows it: 6.60 +0.10/-0.05, 6.60 ±0.05, 6.70/6.55..."""
     tol = tol or {}
     precision = tol.get("precision") or PRECISIONS[0]
     document = precision == PRECISIONS[0]
-    digits = 2 if document else len(precision.split()[0]) - 1
+    digits = places if document else len(precision.split()[0]) - 1
     unit = "°" if angle else ""
     if angle and document:
         f = lambda x: "%g" % x
     else:
-        f = lambda x: "%.*f" % (digits, x)
+        f = lambda x: _length_text(x, 1. if angle else factor, digits)
     plus, minus = float(tol.get("plus") or 0.0), float(tol.get("minus") or 0.0)
     kind = tol.get("type") or "None"
     text = f(number) + unit
@@ -1231,7 +1751,7 @@ def tolerance_text(number, tol, angle=False):
     return text
 
 
-def _apply_tolerances(lines, spec, d, depth, tols):
+def _apply_tolerances(lines, spec, d, depth, tols, factor=1., digits=2):
     """The callout lines with each toleranced value's number replaced by its tolerance text."""
     first = "tap_drill" if "tap_drill" in d and is_tap(spec) else "hole"
     where = {"Hole Diameter": (0, "⌀", d.get(first), False), "Thru Hole Diameter": (0, "⌀", d.get(first), False),
@@ -1248,14 +1768,14 @@ def _apply_tolerances(lines, spec, d, depth, tols):
         i, mark, number, angle = where[name]
         if number is None or i >= len(lines):
             continue
-        old = mark + ("%g°" % number if angle else "%.2f" % number)
+        old = mark + ("%g°" % number if angle else _length_text(number, factor, digits))
         if old in lines[i]:
-            lines[i] = lines[i].replace(old, mark + tolerance_text(number, tol, angle), 1)
+            lines[i] = lines[i].replace(old, mark + tolerance_text(number, tol, angle, factor=factor, places=digits), 1)
     return lines
 
 
-def callout_text(hole):
-    lines = callout_lines(hole)
+def callout_text(hole, *, factor=1., digits=2):
+    lines = callout_lines(hole, factor=factor, digits=digits)
     return "\n".join(lines) if lines else None
 
 
@@ -1294,6 +1814,68 @@ def _kind_icon(kind):
             p.drawLine(QtCore.QPointF(22 - inset, y), QtCore.QPointF(20 - inset, y + 1.5))
     p.end()
     return QtGui.QIcon(pix)
+
+
+def _sizing_picture(mark, dark):
+    """Small section views for the custom dimensions. Coordinates in logical pixels."""
+    from . import hidpi
+    pix = hidpi.canvas(24, 22)
+    pix.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pix)
+    try:
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        def polygon(points):
+            p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(x, y) for x, y in points]))
+
+        # The through drill is narrow, with a wider step or cone above.
+        if mark == "depth":
+            wall = [(2, 3), (6, 3), (6, 14), (11, 14), (11, 20), (2, 20)]
+        elif mark in ("cone", "angle"):
+            wall = [(1, 4), (3, 4), (8, 12), (8, 20), (1, 20)]
+        elif mark == "seat":
+            wall = [(1, 5), (4, 5), (4, 13), (8, 13), (8, 20), (1, 20)]
+        else:
+            wall = [(1, 3), (6, 3), (6, 20), (1, 20)]
+        p.setPen(QtGui.QPen(QtGui.QColor("#d2dfeb" if dark else "#454f5b"), 1))
+        p.setBrush(QtGui.QColor("#718393" if dark else "#b4bec8"))
+        polygon(wall)
+        if mark != "depth":
+            polygon([(24 - x, y) for x, y in wall])
+
+        ink = QtGui.QColor("#a8dfff" if dark else "#174f80")
+        p.setPen(QtGui.QPen(ink, 1.35))
+        p.setBrush(ink)
+        if mark == "depth":
+            p.drawLine(9, 3, 22, 3)
+            p.drawLine(13, 14, 22, 14)
+            p.drawLine(17, 4, 17, 13)
+            polygon([(15, 6), (17, 3.5), (19, 6)])
+            polygon([(15, 11), (17, 13.5), (19, 11)])
+        elif mark == "angle":
+            p.drawArc(QtCore.QRectF(4, 4, 16, 16), 38 * 16, 104 * 16)
+            p.drawLine(6, 7, 12, 17)
+            p.drawLine(18, 7, 12, 17)
+        else:
+            x, y = {"through": (6, 11), "seat": (4, 8), "cone": (4, 5)}[mark]
+            p.drawLine(x + 1, y, 23 - x, y)
+            for tip, step in ((x + 1, 3), (23 - x, -3)):
+                polygon([(tip, y), (tip + step, y - 2), (tip + step, y + 2)])
+    finally:
+        p.end()
+    return pix
+
+
+def _sizing_label(label, field, name, mark):
+    from . import icons
+    key = (mark, icons._dark())
+    if getattr(label, "_sizing_key", None) != key:
+        label.setPixmap(_sizing_picture(*key))
+        label.setBuddy(field)
+        label.setAlignment(QtCore.Qt.AlignCenter)
+        label.setToolTip(name)
+        label.setAccessibleName(name)
+        field.setAccessibleName(name)
+        label._sizing_key = key
 
 
 def _favorite_icon(key):
@@ -1338,14 +1920,20 @@ def _fw_retyped(spin):
 def _length(parent, name):
     box = QtWidgets.QDoubleSpinBox(parent)
     box.setObjectName(name)
+    # Type a caliper unit directly, including on depth and offset rows.
+    box.setProperty("fw_typed_length", True)
     box.setRange(0.0, 1e6)
-    box.setDecimals(2)
+    # Qt rounds setValue to the storage precision. _changed reads every
+    # size back, so rounding a 3/8 in depth to 9.53 mm here would change
+    # the cut even when the user only edits the diameter. pmlength owns
+    # the displayed precision independently of this value.
+    box.setDecimals(10)
     box.setSuffix(" mm")
     box.setKeyboardTracking(False)
     return box
 
 
-def section_picture(ltype, values, w=220, h=150):
+def section_picture(ltype, values, w=220, h=150, labels=None, end="Blind"):
     """The Legacy Hole's section drawn with its sizes written on it, as SolidWorks shows it."""
     from PySide import QtGui
     pix = QtGui.QPixmap(w, h)
@@ -1355,6 +1943,11 @@ def section_picture(ltype, values, w=220, h=150):
     cx, top, bottom = w // 2, 20, h - 20
     r = 18
     head_r, head_d = 30, 30
+    through = end == "Through All"
+    point = end == "Blind" and ltype != "Tapered"
+    wall_end = bottom + 15 if through else bottom - 12
+    shoulder = {"Counterbored": head_d, "Counterdrilled": head_d + 8,
+                "Countersunk": head_r - r}.get(ltype, 0)
     hatch = QtGui.QBrush(QtGui.QColor(150, 150, 150), QtCore.Qt.BDiagPattern)
     pen = QtGui.QPen(QtGui.QColor(40, 40, 40), 1.5)
     p.setPen(pen)
@@ -1369,8 +1962,10 @@ def section_picture(ltype, values, w=220, h=150):
         else:
             pts += [QtCore.QPointF(cx + sign * r, top)]
         tip = r - (8 if ltype == "Tapered" else 0)
-        pts += [QtCore.QPointF(cx + sign * tip, bottom - 12), QtCore.QPointF(cx, bottom),
-                QtCore.QPointF(cx, bottom + 15), QtCore.QPointF(cx + sign * 100, bottom + 15)]
+        pts.append(QtCore.QPointF(cx + sign * tip, wall_end))
+        if not through:
+            pts += [QtCore.QPointF(cx, bottom if point else wall_end), QtCore.QPointF(cx, bottom + 15)]
+        pts.append(QtCore.QPointF(cx + sign * 100, bottom + 15))
         return QtGui.QPolygonF(pts)
     for sign in (-1, 1):
         p.setBrush(hatch)
@@ -1382,30 +1977,88 @@ def section_picture(ltype, values, w=220, h=150):
     p.setFont(font)
 
     def fmt(key):
+        if labels is not None:
+            return labels.get(key)
         v = values.get(key)
         if v is None:
             return None
         return ("%g°" % v) if ("angle" in key or "taper" in key) else ("%g" % v)
+
+    def caption(x, y, text, center=False):
+        width = p.fontMetrics().horizontalAdvance(text) + 6
+        left = max(0, min(w - width, x - width / 2 if center else x))
+        rect = QtCore.QRectF(left, y - 7, width, 14)
+        p.fillRect(rect, QtGui.QColor(255, 255, 255))
+        p.drawText(rect, QtCore.Qt.AlignCenter, text)
+
     if fmt("legacy_dia"):
-        y = bottom - 30
+        # Taper diameter is measured at the entry, never halfway down.
+        y = bottom - 30 if shoulder else top - 6
         p.drawLine(cx - r, y, cx + r, y)
-        p.drawText(QtCore.QRectF(cx - 40, y - 14, 80, 12), QtCore.Qt.AlignCenter, "Ø" + fmt("legacy_dia"))
+        caption(cx, y - 8 if shoulder else 7, "Ø" + fmt("legacy_dia"), True)
     if fmt("legacy_head_dia"):
         p.drawLine(cx - head_r, top - 6, cx + head_r, top - 6)
-        p.drawText(QtCore.QRectF(cx - 40, 2, 80, 12), QtCore.Qt.AlignCenter, "Ø" + fmt("legacy_head_dia"))
+        caption(cx, 7, "Ø" + fmt("legacy_head_dia"), True)
     if fmt("legacy_head_depth"):
         x = cx + head_r + 8
         p.drawLine(x, top, x, top + head_d)
-        p.drawText(QtCore.QRectF(x + 2, top + head_d / 2 - 6, 60, 12), QtCore.Qt.AlignLeft, fmt("legacy_head_depth"))
+        caption(x + 2, top + head_d / 2, fmt("legacy_head_depth"))
     if fmt("depth"):
-        x = cx - 100 + 10
-        p.drawLine(x, top, x, bottom - 12)
-        p.drawText(QtCore.QRectF(x + 3, (top + bottom) / 2 - 6, 60, 12), QtCore.Qt.AlignLeft, fmt("depth"))
+        x = cx - 90
+        p.drawLine(x, top + shoulder, x, wall_end)
+        caption(x + 2, min((top + shoulder + wall_end) / 2, bottom - 56), fmt("depth"))
     for key in ("legacy_angle", "legacy_taper"):
         if fmt(key):
-            p.drawText(QtCore.QRectF(cx + 20, bottom - 12, 80, 12), QtCore.Qt.AlignLeft, fmt(key))
+            caption(cx + 20, bottom - 5, fmt(key))
     p.end()
     return pix
+
+
+class _WrappedNote(QtWidgets.QLabel):
+    """Reserve the wrapped lines at the current width, even in a narrow task pane."""
+
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        if self.wordWrap() and self.width() > 0:
+            size.setHeight(max(size.height(), self.heightForWidth(self.width())))
+        return size
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self.updateGeometry()
+
+
+class _SectionDelegate(QtWidgets.QStyledItemDelegate):
+    """Expose the current cell to the green check even before focus leaves."""
+
+    def __init__(self, panel):
+        super().__init__(panel.legacy_table)
+        self.panel = panel
+
+    def createEditor(self, parent, option, index):
+        from . import unitbox
+        edit = QtWidgets.QLineEdit(parent)
+        edit.section_key = self.panel._legacy_rows[index.row()][0]
+        unitbox.bind_sketch_unit(edit, self.panel.body)
+        self.panel._legacy_editor = edit
+        return edit
+
+    def setEditorData(self, edit, index):
+        if not edit.isModified():
+            edit.setText(index.data())
+            edit.selectAll()
+
+    def setModelData(self, edit, model, index):
+        if self.panel._legacy_editor is edit:
+            self.panel._commit_section()
+
+    def destroyEditor(self, edit, index):
+        if self.panel._legacy_editor is edit:
+            self.panel._legacy_editor = None
+            if not self.panel.done and not self.panel._busy:
+                self.panel._refresh_legacy_units()
+        super().destroyEditor(edit, index)
 
 
 class _FoldHeader(QtWidgets.QWidget):
@@ -1517,6 +2170,71 @@ class _Observer:
 _active = None
 
 
+class _PreviewWatch:
+    """Invalidate a finished preview if the model changes before OK."""
+    snapshot = None
+
+    def __init__(self):
+        App.addDocumentObserver(self)
+        self.active = True
+
+    def close(self, *_args):
+        if self.active:
+            self.active = False
+            App.removeDocumentObserver(self)
+
+    def invalidate(self, *_args):
+        self.snapshot = None
+
+    slotCreatedObject = slotDeletedObject = slotRecomputedDocument = invalidate
+    slotUndoDocument = slotRedoDocument = slotDeletedDocument = invalidate
+    slotActivateDocument = invalidate
+
+    def slotChangedObject(self, obj, prop):
+        if self.snapshot is None:
+            return
+        # The Solid Bodies folder copies the new feature name onto its
+        # display row just after the preview. It does not change the cut.
+        if prop in ("SolidName", "Label"):
+            try:
+                if getattr(getattr(obj, "Proxy", None), "Type", "") == "SWStyle::SolidBody":
+                    return
+            except Exception:
+                pass
+        self.invalidate()
+
+
+class _HoleLengthGuard(QtCore.QObject):
+    """Keep bad text visible when Qt would silently restore the last value."""
+
+    def __init__(self, panel):
+        super().__init__(panel.form)
+        self.panel = panel
+        for box in panel.form.findChildren(QtWidgets.QDoubleSpinBox):
+            if box.property("fw_typed_length"):
+                box.installEventFilter(self)
+
+    def eventFilter(self, box, event):
+        try:
+            if not isinstance(event, QtCore.QEvent):
+                return False
+            kind = event.type()
+            if kind != QtCore.QEvent.FocusOut and (kind != QtCore.QEvent.KeyPress or
+                    event.key() not in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter)):
+                return False
+            if self.panel.done or not box.lineEdit().isModified() or not box.isVisible():
+                return False
+            text = box.text()
+            if box.validate(text, len(text))[0] != QtGui.QValidator.Acceptable:
+                self.panel._valid_lengths(pending=True, focus=False)
+                if kind == QtCore.QEvent.KeyPress:
+                    box.selectAll()
+                return True
+        except Exception as error:
+            _fw_log("hole length input", error)
+        return False
+
+
 class HoleSpecPanel:
     """The Hole Wizard's Type tab and Positions tab (a FreeCAD task panel)."""
 
@@ -1525,15 +2243,26 @@ class HoleSpecPanel:
         self.face = face                    # (object, "FaceN") picked before or on the panel
         self.on_positions = on_positions    # callable(obj, sub, spec): starts the points sketch
         self.sketch = sketch                # a sketch picked first: its points are the positions
+        self.position_options = None         # set only when returning from a new Hole Position sketch
         self.hole = hole                    # Edit Feature: the hole whose choices are shown and changed
         self.spec = dict(DEFAULT)
         self.spec.update((stored(hole) if hole is not None else None) or last())
+        _live_dimensions(hole, self.spec)
+        if self.spec.get("kind") == "Hole" and not self.spec.get("custom"):
+            # Older panels kept a rounded, hidden diameter even when the
+            # cut itself still used the exact table size.
+            self.spec["cdia"] = 0.0
         if hole is None:
+            self.spec.pop("tap_diameter", None)
+            self.spec.pop("tap_angle", None)
             self.spec["reverse"] = False        # Reverse Direction is the hole's own, not remembered
             self.spec["tolerances"] = {}        # so are its tolerances
             self.spec["scope_all"], self.spec["scope_auto"], self.spec["scope_pick"] = True, True, ""   # and its Feature Scope
         self.opened = False
+        self._edit_id = None
+        self._initial_id = self._transaction_id(hole.Document) if hole is not None else None
         self.done = False
+        self._preview_pending = False
         self._busy = False
         self.form = QtWidgets.QWidget()
         self.form.setObjectName(PANEL)
@@ -1554,9 +2283,35 @@ class HoleSpecPanel:
         self.pages.addWidget(self._type_page())
         self.pages.addWidget(self._positions_page())
         self._load()
+        if _live_slot_sizes(hole, self.spec):
+            self._load()
+        self._picked_target = None
+        if hole is not None and self.spec.get("end_target"):
+            text = self.spec["end_target"]
+            self._picked_target = (text, hole.Document.getObject(text.partition(":")[0]))
+        self._initial_group = None
+        if hole is not None:
+            from . import holegroup
+            # Opening a pre-correction section and clicking OK unchanged
+            # must not silently migrate its geometry or create an undo.
+            if holegroup.group_of(hole) is not None or self.spec["kind"] == LEGACY:
+                self._initial_group = self._group_choices()
+                self._member_choices = {}
+                for member in holegroup.holes_with(hole):
+                    if member is hole or not hasattr(member, "Positions") or self.spec["kind"] not in SLOT_KINDS:
+                        continue
+                    local = dict(stored(member) or self.spec)
+                    _live_dimensions(member, local)
+                    _live_slot_sizes(member, local)
+                    self._member_choices[member.Name] = local
         self.tabs.currentChanged.connect(self._tab)
+        self._length_guard = _HoleLengthGuard(self)
         self.observer = _Observer(self)
         Gui.Selection.addObserver(self.observer)
+        self._preview_watch = None
+        if hole is not None:
+            self._preview_watch = _PreviewWatch()
+            self.form.destroyed.connect(self._preview_watch.close)
         global _active
         _active = self
         self._note_face()
@@ -1585,6 +2340,9 @@ class HoleSpecPanel:
                 button.hide()           # a hole type that cannot be made is not shown (no dead controls)
                 button.setToolTip(kind + ": " + NOT_YET)
                 continue
+            if not _compatible_kind(self.hole, kind):
+                button.setEnabled(False)
+                button.setToolTip("Create a new feature for this hole type.")
             self.kinds.addButton(button)
             self.kind_buttons[kind] = button
             button.clicked.connect(lambda checked=False, k=kind: self._set_kind(k))
@@ -1610,6 +2368,7 @@ class HoleSpecPanel:
                 field = QtWidgets.QDoubleSpinBox(self.legacy_box)
                 field.setObjectName(PANEL + key.title().replace("_", ""))
                 field.setRange(0.5, 179.0)
+                field.setDecimals(10)
                 field.setSuffix(" °")
                 field.setKeyboardTracking(False)
             label = QtWidgets.QLabel(text, self.legacy_box)
@@ -1623,6 +2382,7 @@ class HoleSpecPanel:
         self.legacy_picture = QtWidgets.QLabel(self.legacy_box)
         self.legacy_picture.setObjectName(PANEL + "LegacySection")
         self.legacy_picture.setAlignment(QtCore.Qt.AlignCenter)
+        self.legacy_picture.setMinimumHeight(150)
         llay.addRow(self.legacy_picture)
         llay.addRow(_bold(self.legacy_box, "Section Dimensions"))
         self.legacy_table = QtWidgets.QTableWidget(0, 2, self.legacy_box)
@@ -1631,6 +2391,15 @@ class HoleSpecPanel:
         self.legacy_table.verticalHeader().hide()
         self.legacy_table.horizontalHeader().setStretchLastSection(True)
         self.legacy_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        from . import pmlength
+        self._legacy_editor = None
+        self._section_errors = {}
+        self._section_inputs = set()
+        self._section_source = None
+        self.legacy_table.setItemDelegate(_SectionDelegate(self))
+        self.legacy_table.setProperty(pmlength.KEEP, True)
+        self.legacy_table._refresh_document_units = self._refresh_legacy_units
+        pmlength.watch_view_editor(self.legacy_table)
         self.legacy_table.itemChanged.connect(self._legacy_cell)
         self.legacy_table.cellDoubleClicked.connect(self._legacy_locked)
         self.legacy_table.cellClicked.connect(self._legacy_locked_click)
@@ -1648,6 +2417,22 @@ class HoleSpecPanel:
         lay.addWidget(self.spec_title)
         self.size = self._combo(page, lay, "Size:", PANEL + "Size")
         self.size.setToolTip("Fastener size")
+        self.cut_error = _WrappedNote("", page)
+        self.cut_error.setWordWrap(True)
+        self.cut_error.setStyleSheet(_error_css())
+        self.cut_error.hide()
+        # Legacy hides the whole Hole Specifications group. Keep cut
+        # errors just above that group so a failed OK is always explained.
+        lay.insertWidget(lay.indexOf(self.spec_title), self.cut_error)
+        # Use the same scrollable list in both themes. A native menu
+        # ignores maxVisibleItems and can cover the entire model.
+        self.size.setMaxVisibleItems(12)
+        self.size.setStyleSheet("QComboBox { combobox-popup: 0; }")
+        self.decimal_sizes = QtWidgets.QCheckBox("Show decimal values", page)
+        self.decimal_sizes.setObjectName(PANEL + "DecimalSizes")
+        self.decimal_sizes.setToolTip("Show the decimal inch equivalent beside each drill size")
+        self.decimal_sizes.toggled.connect(self._show_decimals)
+        lay.addWidget(self.decimal_sizes)
         self.legacy_type.activated.connect(lambda i: self._changed("legacy"))
         for field in self.legacy_fields.values():
             field.valueChanged.connect(lambda v: self._changed("value"))
@@ -1668,25 +2453,36 @@ class HoleSpecPanel:
         lay.addWidget(self.custom)
         self.custom_box = QtWidgets.QWidget(page)
         grid = QtWidgets.QFormLayout(self.custom_box)
-        grid.setContentsMargins(12, 0, 0, 0)
+        grid.setContentsMargins(8, 0, 8, 0)
+        grid.setRowWrapPolicy(QtWidgets.QFormLayout.DontWrapRows)
+        grid.setHorizontalSpacing(10)
+        self.bore = _length(self.custom_box, PANEL + "CustomBore")
+        self.bore_label = QtWidgets.QLabel(self.custom_box)
+        grid.addRow(self.bore_label, self.bore)
         self.cdia = _length(self.custom_box, PANEL + "CustomDiameter")
         self.cdepth = _length(self.custom_box, PANEL + "CustomDepth")
         self.cangle = QtWidgets.QDoubleSpinBox(self.custom_box)
         self.cangle.setObjectName(PANEL + "CustomAngle")
         self.cangle.setRange(1.0, 179.0)
+        self.cangle.setDecimals(10)
         self.cangle.setSuffix(" °")
         self.cangle.setKeyboardTracking(False)
-        self.cdia_label = QtWidgets.QLabel("C-Bore Diameter", self.custom_box)
-        self.cdepth_label = QtWidgets.QLabel("C-Bore Depth", self.custom_box)
-        self.cangle_label = QtWidgets.QLabel("C-Sink Angle", self.custom_box)
+        # These inline custom sizes accept a unit directly, with no chooser.
+        for field in (self.bore, self.cdia, self.cdepth, self.cangle):
+            field.setProperty("fw_inline_sizing", True)
+        self.cdia_label = QtWidgets.QLabel(self.custom_box)
+        self.cdepth_label = QtWidgets.QLabel(self.custom_box)
+        self.cangle_label = QtWidgets.QLabel(self.custom_box)
         grid.addRow(self.cdia_label, self.cdia)
         grid.addRow(self.cdepth_label, self.cdepth)
         grid.addRow(self.cangle_label, self.cangle)
-        self.restore = QtWidgets.QPushButton("Restore Default Values", self.custom_box)
+        # Make Restore a separate row. Adding a row inside the visible
+        # form left the enclosing group at its previous three-row height.
+        self.restore = QtWidgets.QPushButton("Restore Default Values", page)
         self.restore.setObjectName(PANEL + "RestoreDefaults")
         self.restore.clicked.connect(self._restore_defaults)
-        grid.addRow(self.restore)
         lay.addWidget(self.custom_box)
+        lay.addWidget(self.restore)
 
         lay.addWidget(_bold(page, "End Condition"))
         self.end = QtWidgets.QComboBox(page)
@@ -1715,6 +2511,11 @@ class HoleSpecPanel:
         self.end_target.setObjectName(PANEL + "EndTarget")
         self.end_target.setReadOnly(True)
         self.end_target.setToolTip("Click the vertex, face or plane the hole goes up to")
+        self.clear_target = self.end_target.addAction(
+            self.end_target.style().standardIcon(QtWidgets.QStyle.SP_LineEditClearButton),
+            QtWidgets.QLineEdit.TrailingPosition)
+        self.clear_target.setToolTip("Clear the end target and pick another")
+        self.clear_target.triggered.connect(self._clear_target)
         lay.addWidget(self.end_target)
         self.end_offset_label = QtWidgets.QLabel("Offset distance", page)
         lay.addWidget(self.end_offset_label)
@@ -1727,7 +2528,12 @@ class HoleSpecPanel:
         lay.addWidget(self.depth_label)
         self.depth = _length(page, PANEL + "Depth")
         self.depth.setToolTip("Blind hole depth")
+        self.depth.valueChanged.connect(self._sync_section_depth)
+        self.depth.lineEdit().textEdited.connect(self._entered_depth)
         lay.addWidget(self.depth)
+        self.thread_end = self._combo(page, lay, "Thread", PANEL + "ThreadEnd")
+        self.thread_end.addItems(["Through All", "Blind"])
+        self.thread_end.setToolTip("Thread the full through hole or specify a shorter thread depth")
         self.tdepth_label = QtWidgets.QLabel("Thread depth", page)
         lay.addWidget(self.tdepth_label)
         self.tdepth = _length(page, PANEL + "ThreadDepth")
@@ -1786,6 +2592,7 @@ class HoleSpecPanel:
                 angle = QtWidgets.QDoubleSpinBox(row)
                 angle.setObjectName(PANEL + key.title() + "CsinkAngle")
                 angle.setRange(1.0, 179.0)
+                angle.setDecimals(10)
                 angle.setSuffix(" °")
                 angle.setKeyboardTracking(False)
                 form.addRow(QtWidgets.QLabel("C-Sink Diameter", row), dia)
@@ -1802,14 +2609,14 @@ class HoleSpecPanel:
         lay.addWidget(self.tolerance)
         self._scope_group(page)
         lay.addWidget(self.scope)
-        self.face_note = QtWidgets.QLabel("", page)
+        self.face_note = _WrappedNote("", page)
         self.face_note.setObjectName(PANEL + "FaceNote")
         self.face_note.setWordWrap(True)
         lay.addWidget(self.face_note)
         lay.addStretch(1)
         # SolidWorks: Favorite, Hole Type, Hole Specifications, End Condition and Options are folding groups
         _fold(lay, ("Favorite", "Hole Type", "Hole Specifications", "End Condition"),
-              stop=(self.options, self.tolerance, self.face_note))
+              stop=(self.cut_error, self.options, self.tolerance, self.face_note))
         _fold(olay, ("Options",))
         _fold(self.tolerance.layout(), ("Tolerance/Precision",))
         _fold(self.scope.layout(), ("Feature Scope",))
@@ -1819,9 +2626,10 @@ class HoleSpecPanel:
         self.size.activated.connect(lambda i: self._changed("size"))
         self.fit.activated.connect(lambda i: self._changed("fit"))
         self.custom.toggled.connect(lambda on: self._changed("custom"))
+        self.thread_end.activated.connect(lambda i: self._changed("thread_end"))
         self.end.activated.connect(lambda i: self._changed("end"))
         self.end_flip.toggled.connect(lambda on: self._changed("reverse"))
-        for box in (self.cdia, self.cdepth, self.cangle, self.depth, self.tdepth, self.slot, self.end_offset):
+        for box in (self.bore, self.cdia, self.cdepth, self.cangle, self.depth, self.tdepth, self.slot, self.end_offset):
             box.valueChanged.connect(lambda v: self._changed("value"))
         self.cosmetic.toggled.connect(lambda on: (self.with_callout.setEnabled(on), self._changed("value")))
         self.remove.toggled.connect(lambda on: self._changed("value"))
@@ -1841,27 +2649,72 @@ class HoleSpecPanel:
             rows.insert(1, ("depth", "Depth", self.depth))
         rows = [r for r in rows if r[2] is not None]
         self._legacy_rows = rows
+        if self._keep_section:
+            self._section_inputs.update(k for k, _, _ in rows)
+            self._keep_section = False
         t = self.legacy_table
         t.blockSignals(True)
         t.setRowCount(len(rows))
         for i, (key, text, field) in enumerate(rows):
-            unit = " °" if "angle" in key or "taper" in key else ""
-            value = QtWidgets.QTableWidgetItem(("%g" % field.value()) + unit if unit else "%g mm" % field.value())
+            value = QtWidgets.QTableWidgetItem()
             name = QtWidgets.QTableWidgetItem(text)
             name.setFlags(name.flags() & ~QtCore.Qt.ItemIsEditable)
             if key == "depth" and self._legacy_derived:
                 value.setFlags(value.flags() & ~QtCore.Qt.ItemIsEditable)
             t.setItem(i, 0, value)
             t.setItem(i, 1, name)
-        t.resizeColumnToContents(0)
         t.setFixedHeight(t.horizontalHeader().height() + sum(t.rowHeight(i) for i in range(len(rows))) + 4)
         t.blockSignals(False)
-        self.legacy_picture.setPixmap(section_picture(ltype, {k: f.value() for k, _t, f in rows}))
+        self._section_errors = {k: self._section_errors[k] for i, (k, _, _) in enumerate(rows)
+                                if k in self._section_errors and not self._legacy_is_locked(i, 0)}
+        self._section_state = None
+        self._refresh_legacy_units()
+
+    def _refresh_legacy_units(self, active=None, display=None, precision=None):
+        if self.spec["kind"] != LEGACY or not self._legacy_rows or self.done:
+            return
+        from . import pmlength as pl
+        doc = self.body.Document
+        sym, factor = display if display and doc is active else pl.unit(doc)
+        places = pl._places(doc, "length", precision)
+        angles = pl._places(doc, "angle", precision)
+        rows = self._legacy_rows
+        state = (sym, factor, places, angles, tuple(f.value() for _, _, f in rows))
+        if state == self._section_state:
+            return
+        t = self.legacy_table
+        labels = {}
+        blocked = t.blockSignals(True)
+        try:
+            for i, (key, _, field) in enumerate(rows):
+                v = field.value()
+                if self._legacy_is_locked(i, 0):
+                    text = self.spec["end"]
+                else:
+                    if key in ("legacy_angle", "legacy_taper"):
+                        text = pl._shown(v, angles) + "°"
+                    else:
+                        n = pl.fine_places(v, factor, places)
+                        text = pl._shown(v / factor, n, converted=True) + " " + sym
+                    labels[key] = text
+                cell = t.item(i, 0)
+                text, error = self._section_errors.get(key, (text, ""))
+                if cell.text() != text:
+                    cell.setText(text)
+                if cell.toolTip() != error:
+                    cell.setToolTip(error)
+                    cell.setBackground(QtGui.QBrush(QtGui.QColor("#ffd9d9")) if error else QtGui.QBrush())
+            t.resizeColumnToContents(0)
+        finally:
+            t.blockSignals(blocked)
+        self.legacy_picture.setPixmap(section_picture(self.spec["legacy_type"], {}, labels=labels,
+                                                       end=self.spec.get("end") or "Blind"))
+        self._section_state = state
 
     LEGACY_LOCKED = "Item is not editable because its value is derived from the end condition of the hole."
 
     def _legacy_is_locked(self, row, column):
-        return (column == 0 and self._legacy_derived and row < len(self._legacy_rows)
+        return (column == 0 and self._legacy_derived and 0 <= row < len(self._legacy_rows)
                 and self._legacy_rows[row][0] == "depth")
 
     def _legacy_locked(self, row, column):
@@ -1877,27 +2730,73 @@ class HoleSpecPanel:
             return
         self._legacy_last_cell = (row, column)
 
+    def _entered_depth(self, text):
+        if not self._busy and self.spec["kind"] == LEGACY:
+            self._section_inputs.add("depth")
+
+    def _sync_section_depth(self, value):
+        self._entered_depth(value)
+        if (self.spec["kind"] == LEGACY and "depth" in self._section_errors
+                and not self._busy and value >= 0.01):
+            self._section_errors.pop("depth")
+            self._section_state = None
+            self._refresh_legacy_units()
+            if not self._section_errors and getattr(self, "_size_error", False):
+                self._size_error = False
+                self.cut_error.hide()
+
     def _legacy_cell(self, item):
-        """A value typed in Section Dimensions goes to its size (units as typed, mm otherwise)."""
-        if item.column() != 0 or item.row() >= len(self._legacy_rows):
+        row = item.row()
+        if item.column() == 0 and 0 <= row < len(self._legacy_rows):
+            self._set_section(row, item.text(), None)
+
+    def _commit_section(self):
+        edit = self._legacy_editor
+        if edit is not None and edit.isModified():
+            for i, (key, _, _) in enumerate(self._legacy_rows):
+                if edit.section_key == key:
+                    text = edit.text()
+                    unit = getattr(edit, "_fw_input_unit", None)
+                    edit.setModified(False)
+                    self._set_section(i, text, unit)
+                    edit.setText(self.legacy_table.item(i, 0).text())
+                    break
+        if self._section_errors:
+            self._size_error = True
+            self._creation_error(next(iter(self._section_errors.values()))[1])
+            return False
+        return True
+
+    def _set_section(self, row, text, unit):
+        from . import pmlength, unitbox
+        import math
+        self._section_state = None
+        if self._legacy_is_locked(row, 0):
+            self._refresh_legacy_units()
             return
-        key, _text, field = self._legacy_rows[item.row()]
-        text = item.text().strip().replace(",", ".")
-        try:
-            if "angle" in key or "taper" in key:
-                v = float(text.replace("°", "").replace("deg", "").strip())
-            else:
-                v = App.Units.Quantity(text if any(c.isalpha() for c in text) else text + " mm").getValueAs("mm").Value
-        except Exception:
-            from . import safe_later as _sl; _sl.later(0, lambda: self._changed("value"), self, "end")
-            return
-        field.setValue(v)
-        # an equation typed in the cell (SW: 22+35) shows its value once entered
-        unit = " °" if "angle" in key or "taper" in key else " mm"
-        self.legacy_table.blockSignals(True)
-        item.setText(("%g" % field.value()) + unit)
-        self.legacy_table.blockSignals(False)
-        QtCore.QTimer.singleShot(0, lambda: self._changed("value"))
+        key, label, field = self._legacy_rows[row]
+        if key in ("legacy_angle", "legacy_taper"):
+            value = unitbox.parse(text, unit="deg")
+            error = "Enter an angle between 0.5° and 179°."
+        else:
+            value = unitbox.parse_length(text, *(unit or pmlength.unit(self.body.Document)))
+            error = "Enter a positive length for %s." % label
+        minimum = 0.01 if key == "depth" else field.minimum()
+        if (value is None or not math.isfinite(value) or value < minimum
+                or value > field.maximum() or round(value, field.decimals()) <= 0):
+            if key == "depth":
+                error = "Depth must be a length of at least 0.01 mm."
+            self._section_errors[key] = (text, error)
+            self._size_error = True
+            self._creation_error(error)
+        else:
+            self._section_inputs.add(key)
+            self._section_errors.pop(key, None)
+            field.setValue(value)  # valueChanged already updates the spec and queues the preview
+            if not self._section_errors and getattr(self, "_size_error", False):
+                self._size_error = False
+                self.cut_error.hide()
+        self._refresh_legacy_units()
 
     def _combo(self, page, lay, text, name):
         label = QtWidgets.QLabel(text, page)
@@ -1981,11 +2880,46 @@ class HoleSpecPanel:
         combo.blockSignals(False)
         return combo.currentText()
 
+    def _show_decimals(self, checked):
+        # The combo's user data is the stable table key. A formatting
+        # change alone must never change the selection or rebuild a hole.
+        if not _drill_series(self.spec):
+            return
+        blocked = self.size.blockSignals(True)
+        try:
+            for index in range(self.size.count()):
+                key = self.size.itemData(index)
+                text = key.rstrip('"')
+                if checked:
+                    # Round to five places, with exact halves rounded up.
+                    units = int(holedata.DRILL_INCH[key] * 100000 + 0.5)
+                    text += "    (%.5fin)" % (units / 100000)
+                self.size.setItemText(index, text)
+        finally:
+            self.size.blockSignals(blocked)
+
     def _load(self):
         """Show self.spec, fixing any part that no longer fits the lists."""
         self._busy = True
         try:
+            if self._section_source is not self.spec:
+                # A loaded favorite, reset or different feature owns its own
+                # inputs. A type switch within this spec keeps explicit sizes,
+                # even if a caliper reading happens to equal a preset value.
+                self._keep_section = bool(self.spec.get("favorite") or
+                                          (self.hole is not None and self._section_source is None))
+                self._section_source = self.spec
+                self._section_inputs.clear()
+                self._section_errors.clear()
+                if self._legacy_editor is not None:
+                    self._legacy_editor.setModified(False)
+                    self.legacy_table.closeEditor(self._legacy_editor, QtWidgets.QAbstractItemDelegate.RevertModelCache)
+                if getattr(self, "_size_error", False):
+                    self._size_error = False
+                    self.cut_error.hide()
             spec = self.spec
+            if self.hole is None and not spec.get("favorite"):
+                spec["tap_point"] = True
             if spec.get("kind") not in KINDS + tuple(BASE) + (LEGACY,):
                 spec["kind"] = "Hole"
             legacy = spec["kind"] == LEGACY
@@ -2020,8 +2954,37 @@ class HoleSpecPanel:
                 self._fill_legacy(ltype, shown, spec)
             self.kind_buttons[spec["kind"]].setChecked(True)
             spec["standard"] = self._fill(self.standard, standards(spec["kind"]), spec.get("standard"))
-            spec["type"] = self._fill(self.kind_type, types(spec["kind"], spec["standard"]), spec.get("type"))
+            families = types(spec["kind"], spec["standard"])
+            current = spec.get("type")
+            if (_base(spec["kind"]) == "Countersink" and spec["standard"] == "ANSI Inch"
+                    and current in holedata.INCH_CSK_LABELS):
+                if self.hole is not None or spec.get("custom"):
+                    families.append(current)  # editing a legacy feature must keep its original dimensions
+                else:
+                    current = holedata.INCH_CSK_LABELS[current]
+            spec["type"] = self._fill(self.kind_type, families, current)
+            if self.hole is None and not spec.get("favorite") and _inch_socket(spec):
+                spec["socket_series"] = True
+            if self.hole is None and not spec.get("favorite") and _fraction_drill(spec):
+                spec["fraction64"] = True
+            if (self.hole is None and not spec.get("favorite") and spec["kind"] == "Hole"
+                    and spec["standard"] == "ANSI Inch" and spec["type"] in (
+                        "Letter Drill Sizes", "Number Drill Sizes", "All Drill sizes")):
+                spec["drill_2024"] = True
+            if (self.hole is None and not spec.get("favorite") and spec["kind"] == "Hole"
+                    and spec["standard"] == "ANSI Inch" and spec["type"] in ("Tap Drills", "Dowel Holes")):
+                spec["plain_inch_2024"] = True
+            if self.hole is None and not spec.get("favorite") and _inch_clearance(spec):
+                spec["clearance_2024"] = True
+                spec["size"] = (spec.get("size") or "").replace(" ", "-")
             choices = sizes(spec)
+            if (choices and spec.get("size") not in choices
+                    and (_socket_series(spec) or _drill_series(spec) or _clearance_series(spec)
+                         or _tap_drill_table(spec) is not None)):
+                spec["size"] = choices[0]
+            if (choices and spec.get("size") not in choices and _finished_seat(spec)
+                    and spec["type"] in holedata.INCH_SEATS):
+                spec["size"] = choices[0]
             if spec.get("size") not in choices:
                 for guess in ("M5", "Ø5.0", '1/4"', "1/4", "M5x0.5"):
                     if guess in choices:
@@ -2030,28 +2993,52 @@ class HoleSpecPanel:
                 else:
                     spec["size"] = choices[len(choices) // 3] if choices else ""
             spec["size"] = self._fill(self.size, choices, spec["size"])
+            self.decimal_sizes.setVisible(_drill_series(spec))
+            if _drill_series(spec):
+                for index, key in enumerate(choices):
+                    self.size.setItemData(index, key)
+                self._show_decimals(self.decimal_sizes.isChecked())
             self.fit.setCurrentText(spec.get("fit", "Normal"))
             fit = has_fit(spec)
             self.fit.setVisible(fit)
             self.fit_label.setVisible(fit)
+            # Unmarked saved holes and favorites keep their previous model.
+            if self.hole is None and not spec.get("favorite") and _socket_series(spec):
+                if _socket_preset(spec):
+                    spec["socket_2024"] = True
+                if not spec.get("custom"):
+                    data = data_dims(spec)
+                    spec.update(bore_dia=data["hole"], cdia=data["head_d"], cdepth=data["head_depth"])
             fields = custom_fields(spec)
             self.custom.setVisible(bool(fields))
             self.custom.setChecked(bool(spec.get("custom")) and bool(fields))
             self.custom_box.setVisible(self.custom.isChecked())
-            self.cdia_label.setText({"Counterbore": "C-Bore Diameter", "Countersink": "C-Sink Diameter"}.get(
-                _base(spec["kind"]), "Through Hole Diameter"))
+            head, mark = {"Counterbore": ("C-Bore Diameter", "seat"),
+                          "Countersink": ("C-Sink Diameter", "cone")}.get(
+                              _base(spec["kind"]), ("Through Hole Diameter", "through"))
+            _sizing_label(self.bore_label, self.bore, "Hole Diameter", "through")
+            _sizing_label(self.cdia_label, self.cdia, head, mark)
+            _sizing_label(self.cdepth_label, self.cdepth, "C-Bore Depth", "depth")
+            _sizing_label(self.cangle_label, self.cangle, "C-Sink Angle", "angle")
             slot = spec["kind"] in BASE
             if slot and not spec.get("slot_length"):
                 spec["slot_length"] = round(hole_sizes(spec)[0] * 2, 2)
             self.slot_label.setVisible(slot)
             self.slot.setVisible(slot)
             self.slot.setValue(float(spec.get("slot_length") or 0.0))
-            for widget, label, key in ((self.cdia, self.cdia_label, "cdia"), (self.cdepth, self.cdepth_label, "cdepth"),
+            for widget, label, key in ((self.bore, self.bore_label, "bore_dia"),
+                                       (self.cdia, self.cdia_label, "cdia"), (self.cdepth, self.cdepth_label, "cdepth"),
                                        (self.cangle, self.cangle_label, "cangle")):
                 widget.setVisible(key in fields)
                 label.setVisible(key in fields)
             if fields and not spec.get("cdia"):
                 self._custom_defaults()
+            elif "bore_dia" in fields and not spec.get("bore_dia"):
+                # Old custom features stored the head only. Keep it when editing.
+                spec["bore_dia"] = hole_sizes(spec)[0] if slot else data_dims(spec)["hole"]
+                if not spec.get("custom") and not slot:
+                    spec["cdia"] = data_dims(spec)["head_d"]
+            self.bore.setValue(float(spec.get("bore_dia") or 0.0))
             self.cdia.setValue(float(spec.get("cdia") or 0.0))
             self.cdepth.setValue(float(spec.get("cdepth") or 0.0))
             self.cangle.setValue(float(spec.get("cangle") or 90.0))
@@ -2065,6 +3052,7 @@ class HoleSpecPanel:
             for w in (self.end_target_label, self.end_target):
                 w.setVisible(bool(pick))
             self.end_target.setText((spec.get("end_target") or "").replace(":", " "))
+            self.clear_target.setVisible(bool(pick and spec.get("end_target")))
             self.end_target.setStyleSheet("" if spec.get("end_target") or not pick else
                                           "QLineEdit { background: #cfe3ff; color: black; }")
             offset = spec.get("end") == "Offset From Surface"
@@ -2080,8 +3068,12 @@ class HoleSpecPanel:
             self.depth_label.setText("Tap drill depth" if tap else "Depth")
             self.depth.setVisible(blind)
             self.depth_label.setVisible(blind)
-            self.tdepth.setVisible(tap and spec.get("end") != "Through All")
-            self.tdepth_label.setVisible(tap and spec.get("end") != "Through All")
+            independent = spec["kind"] == "Straight Tap" and spec.get("end") == "Through All"
+            self.thread_end.setVisible(independent)
+            self.labels[self.thread_end].setVisible(independent)
+            self.thread_end.setCurrentText("Through All" if thread_through(spec) else "Blind")
+            self.tdepth.setVisible(tap and not thread_through(spec))
+            self.tdepth_label.setVisible(tap and not thread_through(spec))
             shown = () if spec["kind"] in BASE else OPTIONS.get(spec["kind"], ())
             for name, box in self.option_boxes.items():
                 key = OPTION_KEYS[name]
@@ -2102,10 +3094,7 @@ class HoleSpecPanel:
             self.with_callout.setVisible(tap)
             self.thread_class_row.setVisible(tap and spec.get("standard") == "ANSI Inch")
             self.options.setVisible(tap or bool(shown))
-            style = YELLOW if self.custom.isChecked() else ""
-            for w in (self.cdia, self.cdepth, self.cangle):
-                if w.styleSheet() != style:
-                    w.setStyleSheet(style)
+            self._mark_sizing()
             self._fill_favorites()
             option = thread_option(spec)
             spec["cosmetic"] = option == "cosmetic"
@@ -2259,6 +3248,14 @@ class HoleSpecPanel:
     def _custom_defaults(self):
         """Start the custom fields from what FreeCAD would make."""
         try:
+            dims = _catalog_cut(dict(self.spec, custom=False))
+            if dims is not None and self.spec["kind"] == "Hole":
+                self.spec["cdia"] = dims[0]
+                return
+            if dims is not None and _custom_bore(self.spec):
+                bore, head, depth, angle = dims
+                self.spec.update(bore_dia=bore, cdia=head, cdepth=depth, cangle=angle)
+                return
             with _Scratch() as doc:
                 hole = doc.addObject("PartDesign::Hole", "Hole")
                 spec = dict(self.spec, custom=False)
@@ -2267,11 +3264,13 @@ class HoleSpecPanel:
                 except Exception as _fw_err:
                     _fw_log("holespec.py:1902", _fw_err)
                 if _base(spec["kind"]) in ("Counterbore", "Countersink"):
-                    self.spec["cdia"] = round(hole.HoleCutDiameter.Value, 2)
-                    self.spec["cdepth"] = round(hole.HoleCutDepth.Value, 2)
-                    self.spec["cangle"] = round(hole.HoleCutCountersinkAngle.Value, 2)
+                    if _custom_bore(spec):
+                        self.spec["bore_dia"] = hole.Diameter.Value
+                    self.spec["cdia"] = hole.HoleCutDiameter.Value
+                    self.spec["cdepth"] = hole.HoleCutDepth.Value
+                    self.spec["cangle"] = hole.HoleCutCountersinkAngle.Value
                 else:
-                    self.spec["cdia"] = round(hole.Diameter.Value, 2)
+                    self.spec["cdia"] = hole.Diameter.Value
         except Exception as error:
             App.Console.PrintWarning("Hole Wizard: no custom sizes (%s)\n" % error)
 
@@ -2323,12 +3322,13 @@ class HoleSpecPanel:
         data = favorites()
         if name in data:
             self.spec = dict(DEFAULT)
-            self.spec.update(data[name])
+            self.spec.update(_portable(data[name]))
             self.spec["favorite"] = name
         else:
             self.spec.pop("favorite", None)
         self._load()
         remember(self.spec)
+        self._queue_preview()
 
     def _fav_defaults(self):
         kind = self.spec.get("kind", "Hole")
@@ -2336,8 +3336,11 @@ class HoleSpecPanel:
         self.spec["kind"] = kind
         self._load()
         remember(self.spec)
+        self._queue_preview()
 
     def _fav_add(self, name=None):
+        if self._take_typed() is False:
+            return
         if not name:
             suggested = self.spec.get("favorite") or ("%s %s" % (self.spec.get("size", ""), self.spec.get("kind", ""))).strip()
             name, ok = QtWidgets.QInputDialog.getText(Gui.getMainWindow(), "Add or Update Favorite",
@@ -2346,7 +3349,7 @@ class HoleSpecPanel:
                 return
         data = favorites()
         keep = {k: v for k, v in self.spec.items() if k != "favorite"}
-        data[name.strip()] = keep
+        data[name.strip()] = _portable(keep)
         set_favorites(data)
         self.spec["favorite"] = name.strip()
         self._load()
@@ -2368,6 +3371,8 @@ class HoleSpecPanel:
         if name in data:
             spec = data[name]
         else:
+            if self._take_typed() is False:
+                return
             name = ("%s %s" % (self.spec.get("size", ""), self.spec.get("kind", ""))).strip() or "Hole"
             spec = {k: v for k, v in self.spec.items() if k != "favorite"}
         if not path:
@@ -2375,7 +3380,7 @@ class HoleSpecPanel:
                                                             name + ".json", "Hole favorite (*.json)")
         if path:
             with open(path, "w") as out:
-                json.dump({"name": name, "spec": spec}, out, indent=1)
+                json.dump({"name": name, "spec": _portable(spec)}, out, indent=1)
 
     def _fav_load(self, path=None):
         if not path:
@@ -2386,7 +3391,7 @@ class HoleSpecPanel:
         try:
             with open(path) as src:
                 got = json.load(src)
-            name, spec = got["name"], dict(got["spec"])
+            name, spec = got["name"], _portable(got["spec"])
         except Exception as error:
             App.Console.PrintWarning("Hole Wizard: favorite not loaded (%s)\n" % error)
             return
@@ -2398,6 +3403,24 @@ class HoleSpecPanel:
         self.spec["favorite"] = name
         self._load()
         remember(self.spec)
+        self._queue_preview()
+
+    def _mark_sizing(self):
+        """Highlight only overrides where the finished dimensions are known."""
+        active = self.custom.isChecked()
+        defaults = None
+        if active and (_custom_bore(self.spec) or self.spec["kind"] == "Hole"):
+            defaults = _catalog_cut(dict(self.spec, custom=False))
+        changed = False
+        for i, widget in enumerate((self.bore, self.cdia, self.cdepth, self.cangle)):
+            override = active and not widget.isHidden()
+            if override and defaults is not None:
+                override = abs(widget.value() - defaults[i]) > 0.5 * 10 ** -widget.decimals()
+            style = YELLOW if override else ""
+            if widget.styleSheet() != style:
+                widget.setStyleSheet(style)
+            changed = changed or override
+        self.restore.setVisible(changed)
 
     def _restore_defaults(self):
         """Show custom sizing: back to FreeCAD's sizes for this hole (SolidWorks' button)."""
@@ -2405,6 +3428,7 @@ class HoleSpecPanel:
         self._custom_defaults()
         self._load()
         remember(self.spec)
+        self._queue_preview()
 
     def _set_kind(self, kind):
         if self._busy:
@@ -2420,6 +3444,8 @@ class HoleSpecPanel:
         self.spec.update(kept.get(kind, {}))
         self.spec.pop("favorite", None)
         self.spec["kind"] = kind
+        self.spec.pop("tap_diameter", None)
+        self.spec.pop("tap_angle", None)
         self.spec["tdepth"] = 0.0
         self.spec["cdia"] = 0.0
         for key in ("near", "under", "far"):
@@ -2427,6 +3453,7 @@ class HoleSpecPanel:
         self.spec["slot_length"] = 0.0
         self._load()
         remember(self.spec)
+        self._queue_preview()
 
     def _option(self, key, on):
         """An Options check box: its fields appear with SolidWorks-like defaults."""
@@ -2436,6 +3463,7 @@ class HoleSpecPanel:
         spec[key] = bool(on)
         self._load()
         remember(spec)
+        self._queue_preview()
 
     def _option_defaults(self, key):
         spec = self.spec
@@ -2443,6 +3471,13 @@ class HoleSpecPanel:
             if spec.get("clearance_value"):
                 return
         elif spec.get(key + "_dia"):
+            return
+        if (key in ("near", "far") and spec["kind"] == "Straight Tap"
+                and spec["standard"] == "ISO" and spec["size"].startswith("M")):
+            # Start just outside the thread major diameter, not the tap drill.
+            # ISO M6 gives 6.05 mm and 100 degrees on the reference machine.
+            spec[key + "_dia"] = round(nominal(spec)[0] + 0.05, 3)
+            spec[key + "_angle"] = 100.0
             return
         hole_d, head_d, head_depth, _angle = hole_sizes(spec)
         if key == "clearance":
@@ -2455,17 +3490,45 @@ class HoleSpecPanel:
     def _changed(self, what):
         if self._busy:
             return
+        if what == "value" and not self._valid_lengths(pending=False):
+            return
+        if self.hole is None or getattr(self, "_size_error", False):
+            self._size_error = False
+            self.cut_error.hide()
         spec = self.spec
         if what == "standard":
             spec["standard"] = self.standard.currentText()
         elif what == "type":
-            spec["type"] = self.kind_type.currentText()
+            selected = self.kind_type.currentText()
+            if selected != spec.get("type") and spec["kind"] == "Hole" and spec["standard"] == "ANSI Inch":
+                spec["fraction64"] = spec["drill_2024"] = True
+                if selected in ("Tap Drills", "Dowel Holes"):
+                    spec["plain_inch_2024"] = True
+                if selected == "Screw Clearances":
+                    spec["clearance_2024"] = True
+            spec["type"] = selected
         elif what == "size":
-            spec["size"] = self.size.currentText()
+            if _inch_clearance(spec) and self.size.currentText() != spec.get("size"):
+                spec["clearance_2024"] = True
+            spec["size"] = self.size.currentData() if _drill_series(spec) else self.size.currentText()
         elif what == "fit":
+            changed = spec.get("fit", "Normal") != self.fit.currentText()
             spec["fit"] = self.fit.currentText()
+            # Changing a clearance fit replaces even a typed override.
+            # Opening a legacy hole without changing it keeps its cut.
+            if changed and _inch_clearance(spec):
+                spec["clearance_2024"] = True
+                spec["size"] = spec["size"].replace(" ", "-")
+                spec["cdia"] = 0.0
+            elif spec.get("kind") in ("Counterbore", "Hole") and not spec.get("custom"):
+                spec["cdia"] = 0.0
+            if _custom_bore(spec):
+                spec["bore_dia"] = (hole_sizes(dict(spec, custom=False))[0] if spec["kind"] in BASE
+                                    else data_dims(spec)["hole"])
         elif what == "custom":
             spec["custom"] = self.custom.isChecked()
+        elif what == "thread_end":
+            spec["thread_end"] = self.thread_end.currentText()
         elif what == "end":
             if spec.get("end") != self.end.currentText():
                 spec["end_target"] = ""
@@ -2474,10 +3537,12 @@ class HoleSpecPanel:
             spec["reverse"] = self.end_flip.isChecked()
         elif what == "legacy":
             spec["legacy_type"] = self.legacy_type.currentText()
-            _legacy_type_defaults(spec)
+            _legacy_type_defaults(spec, self._section_inputs)
         else:
             for key, field in self.legacy_fields.items():
                 spec[key] = field.value()
+            if _custom_bore(spec):
+                spec["bore_dia"] = self.bore.value()
             spec["cdia"] = self.cdia.value()
             spec["cdepth"] = self.cdepth.value()
             spec["cangle"] = self.cangle.value()
@@ -2496,6 +3561,8 @@ class HoleSpecPanel:
                 spec[key + "_dia"] = self.option_fields[key][0].value()
                 spec[key + "_angle"] = self.option_fields[key][1].value()
         if what in ("standard", "type", "size"):
+            spec.pop("tap_diameter", None)
+            spec.pop("tap_angle", None)
             spec["tdepth"] = 0.0           # a new size gets SolidWorks' Blind (2*DIA) again
             spec["cdia"] = 0.0
             for key in ("near", "under", "far"):
@@ -2503,17 +3570,35 @@ class HoleSpecPanel:
             spec["slot_length"] = 0.0
         if what != "value":
             self._load()
+            if not self._valid_lengths(pending=False):
+                return
+        elif self.custom.isChecked():
+            self._mark_sizing()
+        if spec["kind"] == LEGACY and what == "value":
+            self._refresh_legacy_units()
         remember(spec)
-        if self.hole is not None and not self.done:
-            # pkg247: editing a hole previews each change on the model, as SolidWorks does; Cancel
-            # takes it back (the edit's transaction is aborted)
+        self._queue_preview()
+
+    def _queue_preview(self):
+        # Reloading a preset updates widgets with signals blocked. Queue
+        # one rebuild for the final values, including a pending text edit.
+        if self.hole is not None and not self.done and not self._preview_pending:
+            self._preview_pending = True
             QtCore.QTimer.singleShot(0, self._preview_edit)
 
     def _preview_edit(self):
-        if self.done or self.hole is None:
+        if not self._preview_pending:
+            return
+        self._preview_pending = False
+        if self.done or self.hole is None or self is not _active:
             return
         try:
-            self._apply()
+            from copy import deepcopy
+            watch = self._preview_watch
+            watch.invalidate()
+            spec = deepcopy(self.spec)
+            if self._apply() and self.opened and self.spec == spec:
+                watch.snapshot = (App.getActiveTransaction(), spec)
         except Exception as error:
             App.Console.PrintLog("FreeCAD Hole Wizard: preview: %r\n" % (error,))
 
@@ -2528,6 +3613,48 @@ class HoleSpecPanel:
         else:
             self.face_note.setText("")
 
+    def _valid_lengths(self, pending, focus=True):
+        """Reject a bad size before Qt reverts it or a default replaces zero."""
+        def reject(box, reason):
+            self._size_error = True
+            self._creation_error(reason)
+            if pending and focus:
+                box.setFocus()
+                box.selectAll()
+            return False
+
+        positive = (self.depth, self.bore, self.cdia, self.cdepth, self.slot)
+        drill = thread = None
+        for x in self.form.findChildren(QtWidgets.QDoubleSpinBox):
+            if not x.property("fw_typed_length") or not x.isVisible() or not x.isEnabled():
+                continue
+            value = x.value()
+            message = ""
+            if pending and _fw_retyped(x):
+                text = x.text()
+                if x.validate(text, len(text))[0] != QtGui.QValidator.Acceptable:
+                    message = "Enter a valid length in range, for example 12.7 mm."
+                else:
+                    value = x.valueFromText(text)
+            if not message:
+                if x is self.depth and value < 0.01:
+                    message = "Depth must be at least 0.01 mm."
+                elif x in positive and value <= 0:
+                    message = "Enter a diameter, depth or slot length greater than zero."
+            if message:
+                return reject(x, message)
+            if x is self.depth:
+                drill = value
+            elif x is self.tdepth:
+                if value <= 0:
+                    return reject(x, "Thread depth must be greater than zero.")
+                thread = value
+        # Through All may have its own blind thread. In that case the
+        # hidden drill field has no bearing on the requested thread length.
+        if drill is not None and thread is not None and thread > drill + 1e-7:
+            return reject(self.tdepth, "Thread depth cannot exceed the tap drill depth.")
+        return True
+
     def _take_typed(self):
         """A number still being typed counts when a tab or the green check is clicked, as in SolidWorks
         (the fields take their value when the typing ends; a click on a tab does not end it)."""
@@ -2536,6 +3663,8 @@ class HoleSpecPanel:
             _fw_pmv.hide_lists()
         except Exception as _fw_err:
             App.Console.PrintLog("FreeCAD: value list: %r\n" % (_fw_err,))
+        if not self._valid_lengths(pending=True):
+            return False
         for x in self.form.findChildren(QtWidgets.QAbstractSpinBox):
             try:
                 if x.isVisible() and x.isEnabled() and not x.keyboardTracking() and _fw_retyped(x):
@@ -2543,8 +3672,36 @@ class HoleSpecPanel:
             except Exception as _fw_err:
                 App.Console.PrintLog("FreeCAD: typed value: %r\n" % (_fw_err,))
 
+        if self.spec["kind"] == LEGACY:
+            if not self._commit_section():
+                return False
+            try:
+                if self._initial_group is None or self._initial_group != self._group_choices():
+                    holelegacy.check_section(self.legacy_type.currentText(),
+                                         self.legacy_fields["legacy_dia"].value() / 2., self.depth.value(),
+                                         self.legacy_fields["legacy_head_dia"].value() / 2.,
+                                         self.legacy_fields["legacy_head_depth"].value(),
+                                         self.legacy_fields["legacy_angle"].value(),
+                                         self.legacy_fields["legacy_taper"].value())
+            except ValueError as error:
+                self._size_error = True
+                self._creation_error(str(error))
+                return False
+        if not self._valid_lengths(pending=False):
+            return False
+        if getattr(self, "_size_error", False):
+            self._size_error = False
+            self.cut_error.hide()
+        return True
+
     def _tab(self, index):
-        self._take_typed()
+        if self._take_typed() is False:
+            blocked = self.tabs.blockSignals(True)
+            try:
+                self.tabs.setCurrentIndex(self.pages.currentIndex())
+            finally:
+                self.tabs.blockSignals(blocked)
+            return
         if index == 1 and self.hole is not None:
             # Edit Feature's Positions tab: the hole's own sketch (SolidWorks edits the points there)
             self.tabs.setCurrentIndex(0)
@@ -2553,10 +3710,27 @@ class HoleSpecPanel:
         if index == 1 and self.sketch is not None:
             # A sketch picked first: Positions is that sketch (its points are the holes)
             self.tabs.setCurrentIndex(0)
-            self._edit_sketch(self.sketch)
+            if self._target_ready():
+                self._edit_sketch(self.sketch)
             return
+        # QStackedWidget normally reserves the tallest page even when
+        # hidden. Let the task pane scroll only as far as the active page.
+        for i in range(self.pages.count()):
+            page = self.pages.widget(i)
+            policy = page.sizePolicy()
+            policy.setVerticalPolicy(QtWidgets.QSizePolicy.Preferred if i == index
+                                     else QtWidgets.QSizePolicy.Ignored)
+            page.setSizePolicy(policy)
         self.pages.setCurrentIndex(index)
-        if index == 1 and self.face is not None and not self.sketch3d.isChecked():
+        self.pages.layout().invalidate()
+        self.pages.updateGeometry()
+        self.form.layout().invalidate()
+        if (index == 1 and self.face is not None and not self.sketch3d.isChecked()
+                and not self.existing2d.isChecked()):
+            # Explicit Positions uses a preselection only for its plane. Accept
+            # on Type still places one hole at the original picked point.
+            from . import holewizard
+            holewizard.take_click(*self.face)
             self._go(*self.face)
 
     # ----------------------------------------------------------- Existing 2D Sketch positions
@@ -2577,7 +3751,9 @@ class HoleSpecPanel:
         self.existing = sketch
         self.skip_list.clear()
         if sketch is not None:
-            for i, p in enumerate(sketch_positions(sketch), 1):
+            self._centers = sketch_positions(sketch)
+            self._plane = sketch.Placement
+            for i, p in enumerate(self._centers, 1):
                 item = QtWidgets.QListWidgetItem("Instance %d  (%.2f, %.2f)" % (i, p.x, p.y))
                 item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
                 item.setCheckState(QtCore.Qt.Unchecked)
@@ -2659,21 +3835,53 @@ class HoleSpecPanel:
         self.points3d = []
         self._show_points()
 
+    @staticmethod
+    def _defer(target, callback, require_idle=False):
+        # Closing the task panel can process more input before this timer.
+        # A name alone can now identify an entirely different object.
+        try:
+            doc, name = target.Document, target.Name
+            previous = HoleSpecPanel._transaction_id(doc)
+        except (ReferenceError, RuntimeError, AttributeError):
+            return
+
+        def run():
+            try:
+                if (_active is not None or App.ActiveDocument != doc
+                        or (require_idle and doc.HasPendingTransaction)
+                        or doc.getObject(name) is not target
+                        or HoleSpecPanel._transaction_id(doc) not in (None, previous)):
+                    return
+                if hasattr(Gui, "getDocument") and Gui.getDocument(doc.Name).getInEdit() is not None:
+                    return
+            except (ReferenceError, RuntimeError, AttributeError):
+                return
+            callback()
+
+        QtCore.QTimer.singleShot(0, run)
+
     def _edit_positions(self):
         hole = self.hole
         try:
-            sketch = hole.Profile[0] if isinstance(hole.Profile, tuple) else hole.Profile
+            profile = getattr(hole, "Positions", None) or hole.Profile
+            sketch = profile[0] if isinstance(profile, tuple) else profile
         except Exception:
             sketch = None
         if sketch is None:
             return
-        self._apply()
+        if not self._apply():
+            return
+        # Finish the Type edit before handing control to Sketcher. A
+        # cancelled handoff must not leave a transaction open.
+        if self.opened:
+            hole.Document.commitTransaction()
+            self.opened = False
         self.done = True
         self._cleanup()
         Gui.Control.closeDialog()
         self._leave_edit()
         doc = hole.Document
-        QtCore.QTimer.singleShot(0, lambda: Gui.getDocument(doc.Name).setEdit(sketch.Name, 0))
+        self._defer(sketch, lambda: Gui.getDocument(doc.Name).setEdit(sketch.Name, 0))
 
     def _edit_sketch(self, sketch):
         """Positions with a sketch picked first: the sketch opens with the Point tool; its points
@@ -2683,27 +3891,116 @@ class HoleSpecPanel:
         self.done = True
         self._cleanup()
         Gui.Control.closeDialog()
-        if self.on_positions is not None:
-            QtCore.QTimer.singleShot(0, lambda: self.on_positions(sketch, "", spec))
+        if self.position_options is not None:
+            options = self.position_options
+            self._defer(sketch, lambda: self._target_ready() and self.on_positions(sketch, "", spec, options=options))
+        elif self.on_positions is not None:
+            self._defer(sketch, lambda: self._target_ready() and self.on_positions(sketch, "", spec))
         else:
             doc = sketch.Document
-            QtCore.QTimer.singleShot(0, lambda: Gui.getDocument(doc.Name).setEdit(sketch.Name, 0))
+            self._defer(sketch, lambda: Gui.getDocument(doc.Name).setEdit(sketch.Name, 0))
 
     def _leave_edit(self):
         try:
             gdoc = Gui.getDocument(self.hole.Document.Name)
-            if gdoc.getInEdit() is not None:
+            editing = gdoc.getInEdit()
+            if getattr(editing, "Object", editing) == self.hole:
                 gdoc.resetEdit()
         except Exception as _fw_err:
             _fw_log("holespec.py:2299", _fw_err)
 
+    @staticmethod
+    def _transaction_id(doc):
+        if hasattr(doc, "getBookedTransactionID"):
+            return doc.getBookedTransactionID() or None
+        active = App.getActiveTransaction()
+        return active[1] if active else None
+
+    def _owns_edit(self):
+        try:
+            return (self.opened and self._edit_id is not None
+                    and self._transaction_id(self.hole.Document) == self._edit_id)
+        except (ReferenceError, RuntimeError, AttributeError):
+            return False
+
+    def _edit_ready(self):
+        if self.done or self is not _active:
+            return False
+        doc = self.hole.Document
+        if doc != App.ActiveDocument:
+            return False
+        if self.opened:
+            ready = self._owns_edit()
+        else:
+            current = self._transaction_id(doc)
+            ready = current is None or (current == self._initial_id and not doc.HasPendingTransaction)
+        if not ready:
+            self.cut_error.setText("The edit has changed. Close Hole Wizard and reopen the feature.")
+            self.cut_error.show()
+        return ready
+
+    def _member_spec(self, each, spec):
+        # Start each preview from the original member, never the last
+        # preview. Changing a shared depth need not change a local diameter.
+        if self._initial_group is None or each is self.hole:
+            return spec
+        original = self._member_choices.get(each.Name)
+        if not original:
+            return spec
+        current = self._group_choices()
+        changes = {k for k in set(current) | set(self._initial_group)
+                   if current.get(k) != self._initial_group.get(k)}
+        if changes - {"end", "depth", "end_target", "end_reverse", "end_offset", "slot_length", "slot_angle", "reverse"}:
+            return spec
+        local = dict(original)
+        for key in changes:
+            local[key] = spec.get(key)
+        if changes & {"end", "depth"}:
+            local.update(depth=spec["depth"], end=spec["end"])
+        return local
+
+    def _group_choices(self):
+        # A spin-box change also reads the hidden controls, populating
+        # defaults that were absent on open. Compare like with like.
+        from copy import deepcopy
+        choices = deepcopy(self.spec)
+        if choices.get("kind") != LEGACY:
+            for key in tuple(choices):
+                if key.startswith("legacy_"):
+                    del choices[key]
+        if choices.get("kind") not in BASE:
+            choices.pop("slot_length", None)
+        choices.setdefault("end_offset", 0.)
+        choices.setdefault("end_reverse", False)
+        choices.setdefault("clearance_value", 0.)
+        for key in ("near", "under", "far"):
+            choices.setdefault(key + "_dia", 0.)
+            choices.setdefault(key + "_angle", 90.)
+        return choices
+
     def _apply(self):
         """Edit Feature: the shown choices go onto the hole (one undo step)."""
+        # OK and Positions can run before a queued preview. They already
+        # have the latest values. A recompute pumps Qt events, so consume
+        # that request now or its callback will start a second recompute.
+        self._preview_pending = False
+        if not self._edit_ready() or not self._target_ready():
+            return False
         hole = self.hole
         doc = hole.Document
         spec = dict(self.spec)
+        # The first position supplies the shared controls. Accepting it
+        # unchanged must not overwrite independent edits at other positions.
+        if self._initial_group is not None and self._initial_group == self._group_choices():
+            if self.opened:
+                doc.abortTransaction()
+                self.opened = False
+                doc.recompute()
+            self.cut_error.hide()
+            return self._edit_ready()
         if not self.opened:
             doc.openTransaction("Edit " + hole.Label)
+            self._edit_id = self._transaction_id(doc)
             self.opened = True
         try:
             try:
@@ -2713,8 +4010,25 @@ class HoleSpecPanel:
             except Exception:
                 group, every = None, [hole]
             for each in every:          # a Hole Wizard feature on several faces: all its holes change
-                if spec["kind"] in (LEGACY,) + tuple(BASE):
-                    store(each, spec)    # legacy holes and slots keep their geometry; the choices are kept
+                if not _compatible_kind(each, spec["kind"]):
+                    raise ValueError("Create a new feature for this hole type.")
+                if spec["kind"] in SLOT_KINDS:
+                    was = stored(each)
+                    member = self._member_spec(each, spec)
+                    if member["kind"] == LEGACY:
+                        holelegacy.configure(each, member)
+                    else:
+                        holeslot.configure(each, *_slot_values(member))
+                        each.Angle = float(member.get("slot_angle") or 0.) % 360.
+                    holeends.configure_custom(each, member)
+                    store(each, member)
+                    if group is None:
+                        _rename(each, was, spec)
+                    doc.recompute()
+                    if not self._edit_ready():
+                        return False
+                    _require_solid(each)
+                    _check_material(each)
                 else:
                     was = stored(each)
                     apply(each, spec)
@@ -2724,6 +4038,11 @@ class HoleSpecPanel:
                     if group is None:
                         _rename(each, was, spec)
                     doc.recompute()
+                    if not self._edit_ready():
+                        return False
+                    _require_solid(each)
+                    if spec["kind"] in KINDS:
+                        _check_material(each)
                     sync_threads(each, spec)
             if group is not None:
                 was = json.loads(getattr(group, SPEC_PROPERTY, "") or "null") if SPEC_PROPERTY in group.PropertiesList else None
@@ -2746,11 +4065,49 @@ class HoleSpecPanel:
                 group.Members = members
             doc.recompute()
         except Exception as error:
-            App.Console.PrintError("Hole Wizard: %s\n" % error)
+            # Roll back the wizard transaction as a whole. An invalid
+            # member must not leave half of a multi-face edit in place.
+            if self._owns_edit():
+                doc.abortTransaction()
+                self.opened = False
+                doc.recompute()
+            self.cut_error.setText(str(error))
+            self.cut_error.show()
             App.Console.PrintLog(traceback.format_exc())
+            return False
+        if not self._edit_ready():
+            return False
+        self.cut_error.hide()
+        return True
+
+    def _target_ready(self):
+        if not holeends.needs(self.spec.get("end")):
+            return True
+        text = self.spec.get("end_target")
+        if text:
+            try:
+                doc = self.body.Document
+                obj = doc.getObject(text.partition(":")[0])
+                picked = self._picked_target
+                if (doc == App.ActiveDocument and obj is not None and
+                        (not picked or picked[0] != text or picked[1] is obj)):
+                    return True
+            except (RuntimeError, ReferenceError, AttributeError):
+                pass
+        if not self.done:
+            self._creation_error("Choose the hole end target on the Type tab.")
+        return False
+
+    def _clear_target(self):
+        if self.done or self is not _active:
+            return
+        self._picked_target = None
+        self.spec["end_target"] = ""
+        self._load()
+        self._queue_preview()
 
     def picked(self):
-        if self.done:
+        if self.done or self is not _active:
             return
         try:
             selection = Gui.Selection.getSelectionEx()
@@ -2759,6 +4116,13 @@ class HoleSpecPanel:
         if not selection:
             return
         entry = selection[-1]
+        try:
+            doc = self.body.Document
+            obj = entry.Object
+            if doc != App.ActiveDocument or obj.Document != doc or doc.getObject(obj.Name) is not obj:
+                return
+        except (RuntimeError, ReferenceError, AttributeError):
+            return
         subs = [s for s in entry.SubElementNames if s]
         sub = subs[-1] if subs else ""
         pick = holeends.needs(self.spec.get("end"))
@@ -2771,9 +4135,12 @@ class HoleSpecPanel:
                 sub.startswith(pick) or (pick == "Face" and not sub and entry.Object.TypeId in holeends.PLANES)):
             # the End Condition's vertex or face, not the face the holes go on
             self.spec["end_target"] = holeends.target_text(entry.Object, sub)
+            self._picked_target = (self.spec["end_target"], entry.Object)
+            self.cut_error.hide()
             remember(self.spec)
             Gui.Selection.clearSelection()
             self._load()
+            self._queue_preview()
             return
         points = list(getattr(entry, "PickedPoints", []) or [])
         if tab == 1 and self.existing2d.isChecked():
@@ -2799,8 +4166,9 @@ class HoleSpecPanel:
             self._note_face()
             try:
                 from . import holewizard
-                if entry.PickedPoints:
-                    holewizard.note_click(entry.Object, sub, entry.PickedPoints[-1])
+                # In Positions a planar pick selects only the support, as it does
+                # with a preselected face. Type still accepts a direct single hole.
+                holewizard.note_click(entry.Object, sub, points[-1] if tab == 0 and points else None)
             except Exception as _fw_err:
                 _fw_log("holespec.py:2405", _fw_err)
             if self.tabs.currentIndex() == 1:
@@ -2812,16 +4180,36 @@ class HoleSpecPanel:
             self.error.show()
 
     def _go(self, obj, sub):
+        # A queued Type OK can outlive its face selection or position mode.
+        if (self.done or self is not _active or getattr(self, '_creating', False)
+                or self.sketch3d.isChecked() or self.existing2d.isChecked()
+                or not self.face or self.face[0] is not obj or self.face[1] != sub):
+            return
+        try:
+            if not self._target_ready():
+                return
+            doc = obj.Document
+            if doc != App.ActiveDocument or doc.getObject(obj.Name) is not obj:
+                return
+            if doc.HasPendingTransaction:
+                self._creation_error("Finish the current edit before choosing hole positions.")
+                return
+        except (ReferenceError, RuntimeError, AttributeError):
+            self.face = None
+            self._creation_error("Select a face on the current part.")
+            return
         spec = dict(self.spec)
         remember(spec)
         self.done = True
         self._cleanup()
         Gui.Control.closeDialog()
         if self.on_positions is not None:
-            QtCore.QTimer.singleShot(0, lambda: self.on_positions(obj, sub, spec))
+            self._defer(obj, lambda: self._target_ready() and self.on_positions(obj, sub, spec), require_idle=True)
 
     def _cleanup(self):
         global _active
+        if self._preview_watch is not None:
+            self._preview_watch.close()
         try:
             Gui.Selection.removeObserver(self.observer)
         except Exception as _fw_err:
@@ -2837,11 +4225,53 @@ class HoleSpecPanel:
         except TypeError:
             return buttons.value
 
+    def _preview_current(self):
+        if not self.opened or self._preview_pending or self._preview_watch is None:
+            return False
+        try:
+            tx = App.getActiveTransaction()
+            return (tx is not None and self._preview_watch.snapshot == (tx, self.spec)
+                    and self.hole.State == ["Up-to-date"] and self.hole.isValid())
+        except Exception:
+            return False
+
+    def _creation_error(self, message):
+        label = self.error if self.pages.currentIndex() == 1 else self.cut_error
+        label.setText(message)
+        label.show()
+
+    def _make_selected(self, sketch, spec, points=None):
+        # Keep the task panel available until the selected sketch has
+        # produced a real cut. A valid Hole can still miss the stock.
+        doc = sketch.Document
+        if doc != App.ActiveDocument or doc.HasPendingTransaction:
+            self._creation_error("Finish the current edit before creating the hole.")
+            return False
+        if not sketch.GeometryCount:
+            self._creation_error("Use Positions to add a hole center to this sketch.")
+            return False
+        try:
+            _create_cut(sketch, spec, points)
+        except Exception as error:
+            self._creation_error(str(error))
+            return False
+        return True
+
     def accept(self):
-        """OK on the Type tab goes on to Positions, as SolidWorks needs a position."""
-        self._take_typed()
+        """OK uses the picked position when available. Otherwise ask for Positions."""
+        if self.done:
+            return True
+        if self is not _active or getattr(self, "_creating", False):
+            return False
+        if self._take_typed() is False:
+            return False
+        if not self._target_ready():
+            return False
         if self.hole is not None:
-            self._apply()
+            if not self._edit_ready():
+                return False
+            if not self._preview_current() and not self._apply():
+                return False
             if self.opened:
                 self.hole.Document.commitTransaction()
                 self.opened = False
@@ -2851,53 +4281,131 @@ class HoleSpecPanel:
             Gui.Control.closeDialog()
             self._leave_edit()
             return True
-        if self.existing2d.isChecked() and self.existing is not None:
-            source, spec, skip = self.existing, dict(self.spec), self.skipped()
-            if len(skip) >= self.skip_list.count():
-                self.error.setText("Every instance is skipped: leave at least one.")
-                self.error.show()
+        if self.existing2d.isChecked():
+            source, spec, skip = self.existing, dict(self.spec), set(self.skipped())
+            try:
+                valid = (source is not None and _body_of(source) is self.body
+                         and source.Placement == self._plane
+                         and sketch_positions(source) == self._centers)
+            except (AttributeError, ReferenceError, RuntimeError):
+                valid = False
+            if not valid:
+                self.set_existing(None)
+                self._creation_error("Select the current sketch and review the instances to skip.")
                 return False
+            points = [p for i, p in enumerate(self._centers) if i not in skip]
+            if not points:
+                self._creation_error("Leave at least one hole position selected.")
+                return False
+            self._creating = True
+            try:
+                if not self._make_selected(source, spec, points):
+                    return False
+            finally:
+                self._creating = False
             remember(spec)
             self.done = True
             self._cleanup()
             Gui.Control.closeDialog()
-            QtCore.QTimer.singleShot(0, lambda: make_from_existing(source, spec, skip))
             return True
-        if self.points3d:
+        if self.sketch3d.isChecked():
+            if not self.points3d:
+                self._creation_error("Pick at least one point on a face for the 3D sketch.")
+                return False
             body, points, spec = self.body, list(self.points3d), dict(self.spec)
+            self._creating = True
+            try:
+                _create_batch(body, points, spec)
+            except Exception as error:
+                self._creation_error(str(error))
+                return False
+            finally:
+                self._creating = False
             remember(spec)
             self.done = True
             self._cleanup()
             Gui.Control.closeDialog()
-            QtCore.QTimer.singleShot(0, lambda: make_on_points(body, points, spec))
             return True
         if self.sketch is not None:
             # SolidWorks: with a sketch selected first, OK makes the holes on its points.
             sketch, spec = self.sketch, dict(self.spec)
+            options = self.position_options
+            if options is not None:
+                from . import holewizard
+                if not holewizard._position_plan(sketch, options=options)[0]:
+                    self.tabs.setCurrentIndex(1)
+                    return False
+            else:
+                self._creating = True
+                try:
+                    if not self._make_selected(sketch, spec):
+                        return False
+                finally:
+                    self._creating = False
             remember(spec)
             self.done = True
             self._cleanup()
             Gui.Control.closeDialog()
-            QtCore.QTimer.singleShot(0, lambda: make(sketch, spec))
+            if options is not None:
+                holewizard.finish_from_type(sketch, spec, options)
+            return True
         elif self.face is not None:
+            from . import holewizard
             face = self.face
+            if (self.on_positions is holewizard.start_on_face and self.tabs.currentIndex() == 0
+                    and self.spec["kind"] in KINDS):
+                point = holewizard.type_pick(self.body, *face)
+                if point is not None:
+                    spec = dict(self.spec)
+                    self._creating = True
+                    try:
+                        holewizard.make_at_pick(self.body, *face, point, spec)
+                    except Exception as error:
+                        holewizard.note_click(*face, point)
+                        self._creation_error(str(error))
+                        return False
+                    finally:
+                        self._creating = False
+                    remember(spec)
+                    self.done = True
+                    self._cleanup()
+                    Gui.Selection.clearSelection()
+                    Gui.Control.closeDialog()
+                    return True
             QtCore.QTimer.singleShot(0, lambda: self._go(*face))
         else:
             self.tabs.setCurrentIndex(1)
         return False
 
     def reject(self):
+        if getattr(self, "_creating", False):
+            return False
+        if self.done:
+            return True
+        current = self is _active
         self.done = True
         self._cleanup()
         if self.hole is not None:
-            if self.opened:
+            owned = self._owns_edit()
+            stale = self.opened and not owned
+            if owned:
                 self.hole.Document.abortTransaction()
-                self.opened = False
                 self.hole.Document.recompute()
-            Gui.Control.closeDialog()
-            self._leave_edit()
+            self.opened = False
+            if current:
+                Gui.Control.closeDialog()
+                if not stale:
+                    self._leave_edit()
             return True
         Gui.Control.closeDialog()
+        if self.position_options is not None:
+            from . import holeposition
+            sketch = self.sketch
+            try:
+                doc, name = sketch.Document, sketch.Name
+            except (ReferenceError, RuntimeError, AttributeError):
+                return True
+            QtCore.QTimer.singleShot(0, lambda: holeposition._cancel(doc, name, sketch))
         return True
 
 

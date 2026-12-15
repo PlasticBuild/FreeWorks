@@ -79,10 +79,29 @@ def _face_edges(doc, obj, sub):
     """Polylines (lists of App.Vector) along the boundary of the face sub of obj, placed."""
     import Part
     owner = App.getDocument(doc).getObject(obj)
+    # A direct face just examined for edge promotion already has
+    # its boundary. Reuse the same placed geometry and discretization.
+    record = _NEAR_CACHE.get((doc, obj, sub))
+    if record is not None and record[2] is None and record[0].isEqual(owner.Shape):
+        lines = []
+        for item in record[1]:
+            edge, points = item[1], item[3]
+            if points is None:
+                try:
+                    if edge.Degenerated:
+                        continue
+                    points = item[3] = edge.discretize(Number=_count(edge))
+                except Exception:
+                    continue
+            if len(points) > 1:
+                lines.append(points)
+        return lines
     face = Part.getShape(owner, sub, needSubElement=True)
     lines = []
     for edge in face.Edges:
         try:
+            if edge.Degenerated or edge.isSeam(face):
+                continue
             points = edge.discretize(Number=_count(edge))
         except Exception:
             continue
@@ -108,7 +127,7 @@ def _lines(doc, obj, sub):
     return _edge_lines(doc, obj, sub) if element.startswith("Edge") else _face_edges(doc, obj, sub)
 
 
-def _seen(view, at, p, tol):
+def _seen(view, at, p, tol, hits=None):
     """True when the model under the screen spot at (or a pixel or two beside it) is p itself. On
     a round edge the point sits on the true curve while the faces are drawn as polygons, so the
     spot itself often looks into the hole (owner, 2026-10-28: the outline broke off on circles)."""
@@ -124,7 +143,13 @@ def _seen(view, at, p, tol):
         if time.time() - t0 > SLOW_PICK:
             return True     # a big assembly: one pick took too long, the four beside it would too (vd119)
         try:
-            info = view.getObjectInfo((x + dx, y + dy))
+            pixel = (x + dx, y + dy)
+            if hits is not None and pixel in hits:
+                info = hits[pixel]
+            else:
+                info = view.getObjectInfo(pixel)
+                if hits is not None:
+                    hits[pixel] = info
         except Exception:
             return True
         if not info:
@@ -179,6 +204,8 @@ def _seen_parts(view, lines):
     def screen(p):
         x, y = view.getPointOnScreen(p)
         return x, y
+    if not lines:
+        return []
     x0, y0 = screen(lines[0][0])
     tol = max((view.getPoint(int(x0) + SEEN_PX, int(y0)) - view.getPoint(int(x0), int(y0))).Length, 1e-6)
     parts = []
@@ -188,6 +215,9 @@ def _seen_parts(view, lines):
         # a big assembly: one pick walks every component (70 ms on 300 parts), so the outline is drawn
         # whole, as it was past the budget anyway (vd119, 11-21: hover 590 ms against stock's 118)
         return [[(p.x, p.y, p.z) for p in line] for line in lines if len(line) > 1]
+    # Shared vertices and adjacent samples often query the same pixel.
+    # Keep only this pass's ray hits. Visibility still depends on 3D depth.
+    hits = {}
     for line in lines:
         step = max(1, len(line) // MAX_PICKS)
         run = []
@@ -197,7 +227,7 @@ def _seen_parts(view, lines):
                     seen = True
                 else:
                     t1 = time.time()
-                    seen = _seen(view, screen(p), p, tol)
+                    seen = _seen(view, screen(p), p, tol, hits)
                     _note_pick(view, time.time() - t1)
             if seen:
                 run.append((p.x, p.y, p.z))
@@ -365,28 +395,39 @@ def near_edge(doc, obj, sub, at=None, any_box=False):
         at = at if at is not None else _pointer(view, doc)
         if at is None or owner is None:
             return None
-        parent = Part.getShape(owner, prefix) if prefix else Part.getShape(owner)
-        key = (doc, obj, sub, parent.hashCode())
-        lines = _NEAR_CACHE.get(key)
-        if lines is None:
+        # getShape can make a fresh compound on every pointer move.
+        # Direct Part features expose a stable placed Shape. Keep the
+        # resolved parent for subobject paths and links.
+        direct = not prefix and owner.isDerivedFrom("Part::Feature")
+        transform = None
+        if direct:
+            source = owner.Shape
+        else:
+            parent, matrix, target = Part.getShape(owner, prefix, retType=2)
+            source = target.Shape if target is not None and target.isDerivedFrom("Part::Feature") else parent
+            transform = tuple(matrix.A)
+        key = (doc, obj, sub)
+        record = _NEAR_CACHE.get(key)
+        if record is not None and record[0].isEqual(source) and record[2] == transform:
+            lines, parent = record[1], record[3]
+        else:
+            if direct:
+                parent = Part.getShape(owner)
             face = parent.getElement(element)
             lines = []
             for edge in face.Edges:
-                if edge.isDegenerated() if hasattr(edge, "isDegenerated") else False:
-                    continue
-                name = _edge_name(parent, edge)
-                if name is None:
+                if edge.isSeam(face):
                     continue
                 try:
                     bb = edge.BoundBox
-                    corners = [App.Vector(x, y, z) for x in (bb.XMin, bb.XMax) for y in (bb.YMin, bb.YMax)
-                               for z in (bb.ZMin, bb.ZMax)]
+                    corners = [App.Vector(x, y, z) for x in {bb.XMin, bb.XMax} for y in {bb.YMin, bb.YMax}
+                               for z in {bb.ZMin, bb.ZMax}]
                 except Exception:
                     continue
-                lines.append([name, edge, corners, None])   # points made when the pointer comes near
+                lines.append([None, edge, corners, None])   # points made when the pointer comes near
             if len(_NEAR_CACHE) > 24:
                 _NEAR_CACHE.clear()
-            _NEAR_CACHE[key] = lines
+            _NEAR_CACHE[key] = (source, lines, transform, parent)
     except Exception:
         return None
     px, py = at
@@ -400,6 +441,14 @@ def near_edge(doc, obj, sub, at=None, any_box=False):
             if px < min(c[0] for c in box) - best_d or px > max(c[0] for c in box) + best_d \
                     or py < min(c[1] for c in box) - best_d or py > max(c[1] for c in box) + best_d:
                 continue
+            # Most of a dense face is outside the pick radius.
+            # Resolve only names for candidates inside the projected box.
+            if name is None:
+                if edge.Degenerated:
+                    continue
+                name = line[0] = _edge_name(parent, edge)
+                if name is None:
+                    continue
             if points is None:
                 points = line[3] = edge.discretize(Number=_count(edge))
             if len(points) < 2:

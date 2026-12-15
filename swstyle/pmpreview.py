@@ -28,16 +28,15 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
-CUTS = {"PartDesign::Pocket", "PartDesign::Groove", "PartDesign::SubtractivePipe", "PartDesign::SubtractiveLoft",
-        "PartDesign::SubtractiveHelix", "PartDesign::Hole", "PartDesign::SubtractiveBox",
-        "PartDesign::SubtractiveCylinder", "PartDesign::SubtractiveSphere", "PartDesign::SubtractiveCone",
-        "PartDesign::SubtractiveEllipsoid", "PartDesign::SubtractiveTorus", "PartDesign::SubtractivePrism",
-        "PartDesign::SubtractiveWedge"}
-BOSSES = {"PartDesign::Pad", "PartDesign::Revolution", "PartDesign::AdditivePipe", "PartDesign::AdditiveLoft",
-          "PartDesign::AdditiveHelix", "PartDesign::AdditiveBox", "PartDesign::AdditiveCylinder",
-          "PartDesign::AdditiveSphere", "PartDesign::AdditiveCone", "PartDesign::AdditiveEllipsoid",
-          "PartDesign::AdditiveTorus", "PartDesign::AdditivePrism", "PartDesign::AdditiveWedge",
-          "PartDesign::LinearPattern", "PartDesign::PolarPattern", "PartDesign::Mirrored", "PartDesign::MultiTransform"}
+_PRIMITIVES = ("Box", "Cylinder", "Sphere", "Cone", "Ellipsoid", "Torus", "Prism", "Wedge")
+PRIMITIVE_CUTS = {"PartDesign::Subtractive" + name for name in _PRIMITIVES}
+PRIMITIVE_BOSSES = {"PartDesign::Additive" + name for name in _PRIMITIVES}
+CUTS = PRIMITIVE_CUTS | {"PartDesign::Pocket", "PartDesign::Groove", "PartDesign::SubtractivePipe",
+                         "PartDesign::SubtractiveLoft", "PartDesign::SubtractiveHelix", "PartDesign::Hole"}
+PATTERNS = {"PartDesign::LinearPattern", "PartDesign::PolarPattern",
+            "PartDesign::Mirrored", "PartDesign::MultiTransform"}
+BOSSES = PRIMITIVE_BOSSES | PATTERNS | {"PartDesign::Pad", "PartDesign::Revolution", "PartDesign::AdditivePipe",
+                             "PartDesign::AdditiveLoft", "PartDesign::AdditiveHelix"}
 CUT_TRANSPARENCY = 0.55          # the cut volume: the part shows through it
 
 
@@ -64,12 +63,163 @@ def kind_of(feature):
     t = feature.TypeId
     if t in CUTS:
         return "cut"
+    if t in PATTERNS and getattr(feature, "TransformMode", "Features") == "Features":
+        # A whole-shape copy adds stock even when its last feature is a cut.
+        originals = getattr(feature, "Originals", ())
+        if originals and all(getattr(o, "TypeId", "") in CUTS for o in originals):
+            return "cut"
     if t in BOSSES:
         return "boss"
     if t == "PartDesign::FeaturePython" or t.endswith("FeaturePython"):
         kind = (getattr(feature, "SWStyleKind", "") or "")
         return "cut" if "Cut" in kind else ("boss" if kind else None)
     return None
+
+
+def _separate_tools(tool):
+    """A flat compound of cutters whose exact boxes have space between them."""
+    if tool.ShapeType != "Compound":
+        return False
+    parts = tool.childShapes()
+    if not 1 <= len(parts) <= 256:
+        return False
+    bounds = []
+    for part in parts:
+        if part.ShapeType != "Solid":
+            return False
+        b = part.optimalBoundingBox(False)
+        if not b.isValid():
+            return False
+        bounds.append((b.XMin, b.XMax, b.YMin, b.YMax, b.ZMin, b.ZMax))
+    active = []
+    eps = 1e-6
+    for x, xx, y, yy, z, zz in sorted(bounds):
+        active = [other for other in active if other[0] + eps >= x]
+        for _, low, high, bottom, top in active:
+            if (high + eps >= y and yy + eps >= low
+                    and top + eps >= z and zz + eps >= bottom):
+                return False
+        active.append((xx, y, yy, z, zz))
+    return True
+
+
+def _block_bounds(stock):
+    """Exact bounds for a plain axis-aligned solid box.
+    Geometry is in body coordinates. Use exact bounds, independent of meshing."""
+    try:
+        if (stock.countElement("Face") != 6
+                or stock.countElement("Solid") != 1):
+            return None
+        import Part
+        block = stock.Solids[0]
+        if (block.countElement("Face") != 6 or block.countElement("Wire") != 6
+                or block.countElement("Edge") != 12 or block.countElement("Vertex") != 8):
+            return None
+        sides = set()
+        for face in block.Faces:
+            if not isinstance(face.Surface, Part.Plane):
+                return None
+            normal = face.normalAt(0, 0)
+            axis = max(range(3), key=lambda i: abs(normal[i]))
+            if any(abs(normal[i]) > 1e-12 for i in range(3) if i != axis):
+                return None
+            sides.add((axis, normal[axis] > 0))
+        if len(sides) != 6:
+            return None
+        return block.optimalBoundingBox(False)
+    except Exception:
+        return None
+
+
+def _in_block(stock, tool, outer=None):
+    try:
+        if tool.ShapeType not in ("Solid", "Compound"):
+            return False
+        if outer is None:
+            outer = _block_bounds(stock)
+        if outer is None:
+            return False
+        inner = tool.optimalBoundingBox(False)
+        # Allow roundoff from converting the sketch frame to body coordinates.
+        fits = all(gap >= -1e-9 for gap in (
+            inner.XMin - outer.XMin, inner.YMin - outer.YMin, inner.ZMin - outer.ZMin,
+            outer.XMax - inner.XMax, outer.YMax - inner.YMax, outer.ZMax - inner.ZMax))
+        return fits and (tool.ShapeType == "Solid" or _separate_tools(tool))
+    except Exception:
+        return False
+
+
+def _clip_bores(outer, tool):
+    """Clip separate vertical cylinders to the two horizontal stock faces.
+    Other profiles and partial side intersections use the exact Boolean."""
+    import Part
+    try:
+        if tool.ShapeType != "Compound" or tool.countElement("Solid") < 8 or not _separate_tools(tool):
+            return None
+        bores = []
+        for solid in tool.childShapes():
+            if (solid.countElement("Face") != 3 or solid.countElement("Wire") != 3
+                    or solid.countElement("Edge") != 3 or solid.countElement("Vertex") != 2
+                    or solid.Orientation != "Forward"):
+                return None
+            wall = None
+            for face in solid.Faces:
+                surface = face.Surface
+                if not isinstance(surface, (Part.Plane, Part.Cylinder)):
+                    return None
+                axis = surface.Axis
+                if abs(axis.x) > 1e-12 or abs(axis.y) > 1e-12:
+                    return None
+                if isinstance(surface, Part.Cylinder):
+                    if wall is not None or face.Orientation != "Forward":
+                        return None
+                    wall = surface
+            if wall is None:
+                return None
+            r, center = wall.Radius, wall.Center
+            if (center.x - r <= outer.XMin or center.x + r >= outer.XMax
+                    or center.y - r <= outer.YMin or center.y + r >= outer.YMax):
+                return None
+            bounds = solid.optimalBoundingBox(False)
+            low = max(bounds.ZMin, outer.ZMin)
+            height = min(bounds.ZMax, outer.ZMax) - low
+            if height <= 1e-6:
+                return None
+            bores.append((r, height, App.Vector(center.x, center.y, low)))
+        return Part.makeCompound([Part.makeCylinder(*args) for args in bores])
+    except Exception:
+        return None
+
+
+def _clip_holes(stock, outer, tool):
+    """Intersect one translated hole with a uniform slab at constant depth."""
+    import Part
+    try:
+        if tool.countElement("Solid") < 8 or not _separate_tools(tool):
+            return None
+        parts = tool.childShapes()
+        first = parts[0]
+        frame = first.Placement
+        bounds = first.optimalBoundingBox(False)
+        offsets = []
+        for part in parts:
+            place = part.Placement
+            delta = place.Base - frame.Base
+            if (not first.isPartner(part) or first.Orientation != part.Orientation
+                    or not frame.Rotation.isSame(place.Rotation, 1e-12)
+                    or delta.z != 0
+                    or bounds.XMin + delta.x <= outer.XMin + 1e-6
+                    or bounds.XMax + delta.x >= outer.XMax - 1e-6
+                    or bounds.YMin + delta.y <= outer.YMin + 1e-6
+                    or bounds.YMax + delta.y >= outer.YMax - 1e-6):
+                return None
+            offsets.append(delta)
+        clipped = first.common(stock)
+        if clipped.countElement("Solid") != 1:
+            return None
+        return Part.makeCompound([clipped.translated(d) for d in offsets])
+    except Exception:
+        return None
 
 
 def removed(feature):
@@ -81,9 +231,27 @@ def removed(feature):
         # the cut's own tool against the base (the same material, 10-40x faster than base less result:
         # 0.11 s against 4.6 s on the Alloy Wheel)
         tool = getattr(feature, "AddSubShape", None)
-        if tool is not None and not tool.isNull() and tool.Solids:
-            gone = tool.common(base.Shape)
-            if gone.Solids:
+        if tool is not None and not tool.isNull() and tool.countElement("Solid"):
+            # Pocket and primitive tools are local to the feature. Intersect
+            # them with the stock in body coordinates before placing the preview.
+            if feature.TypeId == "PartDesign::Pocket" or feature.TypeId in PRIMITIVE_CUTS:
+                tool = tool.copy()
+                tool.transformShape(feature.Placement.toMatrix())
+            stock = base.Shape
+            # A fully contained Pocket removes exactly its tool. Keep the
+            # Boolean intersection for side crossings and uncertain cuts.
+            outer = _block_bounds(stock) if feature.TypeId in ("PartDesign::Pocket", "PartDesign::Hole") else None
+            gone = None
+            if outer is not None:
+                if _in_block(stock, tool, outer):
+                    gone = tool
+                elif feature.TypeId == "PartDesign::Pocket":
+                    gone = _clip_bores(outer, tool)
+                else:
+                    gone = _clip_holes(stock, outer, tool)
+            if gone is None:
+                gone = tool.common(stock)
+            if gone.countElement("Solid"):
                 return [f for f in gone.Faces if f.Area > 1e-6]
         gone = base.Shape.cut(feature.Shape)
         return [f for f in gone.Faces if f.Area > 1e-6]
@@ -103,6 +271,17 @@ def added(feature):
         return []
 
 
+def _pocket_parent(feature):
+    # Overlay uses the view scene root. Apply only the placement above
+    # the feature, since added() and removed() supply body-space faces.
+    group = feature.getParentGeoFeatureGroup()
+    result = App.Placement()
+    while group is not None:
+        result = group.Placement.multiply(result)
+        group = group.getParentGeoFeatureGroup()
+    return result
+
+
 def _eye_on(view):
     for box in view.findChildren(QtWidgets.QWidget, "SWStyle_DetailedPreview"):
         try:
@@ -113,12 +292,297 @@ def _eye_on(view):
     return False
 
 
+def _fine_cylinder(points, triangles, surface):
+    """Check radial chord error on each wall facet, independent of placement."""
+    axis = surface.Axis
+    radius = surface.Radius
+    # Require at least the angular resolution of a 48-sided circle and at
+    # most 0.05 mm sagitta, even at coarse user display settings.
+    import math
+    error = min(0.05, radius * (1 - math.cos(math.pi / 48)))
+    limit = 4 * error * (2 * radius - error) + 1e-12
+    # Work in the radial plane. Project each point once rather than
+    # allocating three FreeCAD vectors per triangle for its edges.
+    if axis.x == axis.y == 0:
+        projected = [(p.x, p.y) for p in points]
+    elif axis.y == axis.z == 0:
+        projected = [(p.y, p.z) for p in points]
+    elif axis.x == axis.z == 0:
+        projected = [(p.x, p.z) for p in points]
+    else:
+        ref = App.Vector(1, 0, 0) if abs(axis.x) < 0.8 else App.Vector(0, 1, 0)
+        u = axis.cross(ref).normalize()
+        v = axis.cross(u)
+        projected = [(p.dot(u), p.dot(v)) for p in points]
+    for a, b, c in triangles:
+        x1, y1 = projected[a]
+        x2, y2 = projected[b]
+        x3, y3 = projected[c]
+        dx, dy = x1 - x2, y1 - y2
+        if dx*dx + dy*dy > limit:
+            return False
+        dx, dy = x2 - x3, y2 - y3
+        if dx*dx + dy*dy > limit:
+            return False
+        dx, dy = x3 - x1, y3 - y1
+        if dx*dx + dy*dy > limit:
+            return False
+    return True
+
+
+def _pad_mesh(feature, faces):
+    """Read FreeCAD's current display triangles for a straight first pad.
+    Use one mesh source for the entire overlay so shared edges match.
+    """
+    if (feature.TypeId != "PartDesign::Pad" or feature.BaseFeature is not None
+            or tuple(map(int, App.Version()[:2])) < (26, 3)):
+        return None
+    import Part
+    try:
+        axis = feature.Direction
+        if abs(axis.Length - 1) > 1e-5:
+            return None
+        surfaces = [face.Surface for face in faces]
+        if not any(isinstance(s, Part.Cylinder) for s in surfaces):
+            return None
+        mesh = []
+        for face, surface in zip(faces, surfaces):
+            curve = isinstance(surface, Part.Cylinder)
+            if curve:
+                if abs(surface.Axis.dot(axis)) < 1 - 1e-6:
+                    return None
+            elif not isinstance(surface, Part.Plane):
+                return None
+            points, triangles = face.getFacesFromSubElement("Face", 1)
+            if not triangles or not points:
+                return None
+            if curve and not _fine_cylinder(points, triangles, surface):
+                return None
+            mesh.append((points, triangles))
+        return mesh
+    except (AttributeError, RuntimeError, IndexError, TypeError, ValueError, Part.OCCError):
+        return None
+
+
+def _bore_offsets(faces):
+    """Recognize identical translated vertical walls with matching full disk caps."""
+    import Part
+    import math
+    if not faces or len(faces) % 3:
+        return None
+    # Boolean removal of a pattern often orders the top cap before the
+    # wall. Require one consistent face order for every translated mesh.
+    cap_first = isinstance(faces[0].Surface, Part.Plane)
+    offsets = []
+    for i in range(0, len(faces), 3):
+        wall, top, bottom = faces[i:i+3]
+        if cap_first:
+            wall, top = top, wall
+        surface = wall.Surface
+        if (not isinstance(surface, Part.Cylinder) or wall.Orientation != "Forward"
+                or abs(surface.Axis.z - 1) > 1e-12 or wall.countElement("Edge") != 3):
+            return None
+        u, v, low, high = wall.ParameterRange
+        if abs(v - u - 2 * math.pi) > 1e-10 or high <= low:
+            return None
+        center = surface.Center
+        edges = wall.Edges
+        for cap, sign, z in ((top, 1, high), (bottom, -1, low)):
+            if (not isinstance(cap.Surface, Part.Plane) or cap.countElement("Edge") != 1
+                    or abs(cap.normalAt(0, 0).z - sign) > 1e-12):
+                return None
+            edge = cap.Edges[0]
+            if not any(edge.isSame(boundary) for boundary in edges):
+                return None
+            circle = edge.Curve
+            if (not isinstance(circle, Part.Circle) or not edge.isClosed()
+                    or abs(circle.Radius - surface.Radius) > 1e-9
+                    or (circle.Center - center - App.Vector(0, 0, z)).Length > 1e-8):
+                return None
+        if not offsets:
+            origin, radius, height = center + App.Vector(0, 0, low), surface.Radius, high - low
+        elif abs(surface.Radius - radius) > 1e-9 or abs(high - low - height) > 1e-9:
+            return None
+        offsets.append(center + App.Vector(0, 0, low) - origin)
+    return offsets
+
+
+def _pocket_outline(faces, *, require_seam=False):
+    # Cap and wall share the same rim. The closing seam of a periodic
+    # face is not a physical edge and draws a line through the stock.
+    import Part
+    if require_seam and all(isinstance(f.Surface, Part.Plane) for f in faces):
+        return None
+    seen = {}
+    outline = []
+    seam = False
+    for face in faces:
+        for edge in face.Edges:
+            try:
+                if edge.Degenerated or edge.isSeam(face):
+                    seam = True
+                    continue
+                bucket = seen.setdefault(edge.hashCode(), [])
+                if any(edge.isSame(other) for other in bucket):
+                    continue
+                bucket.append(edge)
+            except (AttributeError, RuntimeError, TypeError, ValueError, Part.OCCError):
+                pass
+            outline.append(edge)
+    # Keep the calibrated line opacity on ordinary planar boss previews.
+    return outline if seam or not require_seam else None
+
+
+def _hole_copies(faces):
+    # A native hole array normally references the same topology at each
+    # sketch point. Reuse a complete group only for pure translations.
+    first = faces[0]
+    count = next((i for i in range(1, min(17, len(faces))) if first.isPartner(faces[i])), 0)
+    if not count or len(faces) % count or len(faces) < 8 * count:
+        return None
+    group = faces[:count]
+    frames = [f.Placement for f in group]
+    offsets = []
+    for start in range(0, len(faces), count):
+        delta = faces[start].Placement.Base - frames[0].Base
+        for j, base in enumerate(group):
+            face = faces[start + j]
+            frame = face.Placement
+            if (not base.isPartner(face) or base.Orientation != face.Orientation
+                    or not frame.Rotation.isSame(frames[j].Rotation, 1e-12)
+                    or (frame.Base - frames[j].Base - delta).Length > 1e-9):
+                return None
+        offsets.append(delta)
+    return offsets
+
+
+def _pocket_mesh(feature, faces):
+    """Mesh many round bores together without changing the document's display mesh."""
+    if ((feature.TypeId not in ("PartDesign::Pocket", "PartDesign::Hole") and feature.TypeId not in PATTERNS)
+            or len(faces) < 24
+            or tuple(map(int, App.Version()[:2])) < (26, 3)):
+        return None
+    import Part
+    try:
+        # Use the same deflection as the per-face fallback. OCC can reuse
+        # the common edge samples and distribute this single meshing job.
+        walls = 0
+        for face in faces:
+            if isinstance(face.Surface, Part.Cylinder):
+                walls += 1
+            elif feature.TypeId == "PartDesign::Hole" and isinstance(face.Surface, Part.Cone):
+                continue
+            elif not isinstance(face.Surface, Part.Plane):
+                return None
+        if walls < 8:
+            return None
+        # Tessellate one complete bore once, then translate all three
+        # faces together. Keep the original batch path for mixed profiles.
+        offsets = _hole_copies(faces) if feature.TypeId == "PartDesign::Hole" else None
+        if offsets is None:
+            offsets = _bore_offsets(faces)
+        count = len(faces) // len(offsets) if offsets else len(faces)
+        batch = Part.makeCompound(faces[:count]).copy()
+        batch.tessellate(0.05)
+        mesh = [face.getFacesFromSubElement("Face", 1) for face in batch.childShapes()]
+        if offsets and len(mesh) == count and all(p and t for p, t in mesh):
+            return [([p + delta for p in points], triangles)
+                    for delta in offsets for points, triangles in mesh]
+        if len(mesh) == len(faces) and all(p and t for p, t in mesh):
+            return mesh
+    except (AttributeError, RuntimeError, IndexError, TypeError, ValueError, Part.OCCError):
+        pass
+    return None
+
+
+def _pad_layers(feature, faces):
+    """Separate the caps of a straight first pad from its translucent walls."""
+    try:
+        from . import style
+        if (feature.TypeId != "PartDesign::Pad" or feature.BaseFeature is not None
+                or tuple(map(int, App.Version()[:2])) < (26, 3) or style.scene_dark()):
+            return faces, None
+        import Part
+        from pivy import coin
+        axis = feature.Direction
+        if abs(axis.Length - 1) > 1e-5:
+            return faces, None
+        caps, walls = [], []
+        for face in faces:
+            surface = face.Surface
+            if isinstance(surface, Part.Cylinder) and abs(surface.Axis.dot(axis)) > 1 - 1e-6:
+                # A straight extruded arc has a constant axis but changing normals.
+                walls.append(face)
+                continue
+            if not isinstance(surface, Part.Plane):
+                return faces, None
+            parallel = abs(face.normalAt(0, 0).dot(axis))
+            if parallel > 1 - 1e-6:
+                caps.append(face)
+            elif parallel < 1e-6:
+                walls.append(face)
+            else:
+                return faces, None
+        if len(caps) != 2 or not walls:
+            return faces, None
+        front = coin.SoMaterial()
+        front.diffuseColor = (0.53, 0.53, 0.477)
+        front.emissiveColor = (0.08, 0.08, 0.08)
+        front.transparency = 0.4
+        back = coin.SoMaterial()
+        back.diffuseColor = (0.22, 0.22, 0.198)
+        back.emissiveColor = (0.89, 0.89, 0.59)
+        back.transparency = 0.12
+        if (len(walls) == 4 and style.model_lights()
+                and all(isinstance(w.Surface, Part.Plane) for w in walls)):
+            from . import realview
+            # Restrict additive back lighting to a straight rectangular boss.
+            # A concave profile could show more than one rear wall in a pixel.
+            axis0 = walls[0].normalAt(0, 0)
+            if realview.locked() and all(
+                    abs(axis0.dot(w.normalAt(0, 0))) < 1e-6
+                    or abs(axis0.dot(w.normalAt(0, 0))) > 1 - 1e-6 for w in walls[1:]):
+                front.ambientColor = back.ambientColor = (0., 0., 0.)
+                front.diffuseColor = (0.99, 0.99, 0.87)
+                front.emissiveColor = (0.24, 0.24, 0.18)
+                front.transparency = 0.11
+                back.diffuseColor = (0., 0., 0.)
+                back.emissiveColor = (0.90, 0.89, 0.32)
+                back.transparency = 0.68
+                # The rear faces are already in their own separator. Apply
+                # additive blending only there, keeping the outline unchanged.
+                rear = coin.SoGroup()
+                blend = coin.SoTransparencyType()
+                blend.value = coin.SoTransparencyType.DELAYED_ADD
+                rear.addChild(blend)
+                rear.addChild(back)
+                return caps + walls, (len(caps), front, rear, (0.195, 0.18, 0.17))
+        if len(walls) == 1 and isinstance(walls[0].Surface, Part.Cylinder) and style.model_lights():
+            from . import realview
+            if realview.locked():
+                # With the default scene's soft ambient light, let the
+                # near wall catch the key and keep the far wall warm
+                # through the translucent cap.
+                front.ambientColor = back.ambientColor = (0., 0., 0.)
+                front.diffuseColor = (0.40, 0.40, 0.36)
+                front.emissiveColor = (0.395, 0.395, 0.315)
+                front.transparency = 0.25
+                back.diffuseColor = (0.035, 0.035, 0.0315)
+                back.emissiveColor = (0.87, 0.87, 0.64)
+                back.transparency = 0.085
+        return caps + walls, (len(caps), front, back)
+    except Exception as exc:
+        _fw_log("pmpreview.pad_layers", exc)
+        return faces, None
+
+
 class Preview(QtCore.QObject):
     """One task view's live preview, polled."""
 
     def __init__(self, view):
         super().__init__(view)
         self.view = view
+        self._failed_key = None
         self.overlay = None
         self.key = None
         self.kind = None
@@ -136,33 +600,101 @@ class Preview(QtCore.QObject):
         if kind is None or _eye_on(self.view):
             self.clear()
             return
+        if feature.TypeId in ("PartDesign::Revolution", "PartDesign::Groove"):
+            from . import revolvepm
+            # FreeCAD can compute a temporary volume around V_Axis
+            # while the axis field is empty. Do not draw that volume.
+            if (revolvepm.waiting_for_axis(feature) or revolvepm.missing_end(feature)
+                    or revolvepm.excessive_sweep(feature) or not feature.isValid()):
+                self.clear()
+                return
         try:
-            shape = feature.Shape
-            key = (feature.Name, kind, shape.hashCode(), len(shape.Faces),     # not Volume: a mass sum every 250 ms
-                   id(Gui.ActiveDocument.ActiveView))
+            trim = (revolvepm.parallel_trim(feature) if feature.TypeId == "PartDesign::Revolution"
+                    and getattr(feature, "SWParallelOffset", False) else None)
+            shape = trim.Shape if trim is not None else feature.Shape
+            local_mesh = (feature.TypeId in ("PartDesign::Pad", "PartDesign::Pocket", "PartDesign::Hole")
+                          or feature.TypeId in PRIMITIVE_CUTS or feature.TypeId in PRIMITIVE_BOSSES
+                          or feature.TypeId in PATTERNS)
+            parent = (_pocket_parent(feature) if local_mesh or feature.TypeId in
+                      ("PartDesign::Revolution", "PartDesign::Groove") else None)
+            rgb = self._preferred_colour(kind)
+            # Default Pad layers and Pocket emission follow the viewport scene
+            # even when editing leaves the shape and its placement unchanged.
+            scene = None
+            if rgb is None and feature.TypeId in ("PartDesign::Pad", "PartDesign::Pocket"):
+                try:
+                    from . import style, realview
+                    warm = style.model_lights() and realview.locked()
+                    scene = (warm, feature.TypeId == "PartDesign::Pad" and style.scene_dark())
+                except Exception:
+                    pass
+            key = (feature.Name, kind, rgb, scene, shape.hashCode(), shape.countElement("Face"),
+                   id(Gui.ActiveDocument.ActiveView),
+                   (tuple(parent.Base), tuple(parent.Rotation.Q)) if parent is not None else None)
         except Exception:
             self.clear()
             return
         if key == self.key:
             return
+        retry = key == self._failed_key
         self.clear()
         self.key = key
-        faces = removed(feature) if kind == "cut" else added(feature)
+        faces = (list(shape.Faces) if trim is not None else
+                 removed(feature) if kind == "cut" else added(feature))
         if not faces:
             return
         try:
             from . import filletpm
+            move = parent is not None and not parent.isIdentity()
+            if move and not local_mesh:
+                faces = [face.transformed(parent.toMatrix()) for face in faces]
             self.overlay = filletpm.Overlay()
-            self.overlay.show_preview(faces, sections=False)    # an extrude's preview: no fillet cross-curves
+            layers = None
+            if kind == "boss" and rgb is None:
+                faces, layers = _pad_layers(feature, faces)
+            mesh = _pad_mesh(feature, faces) if kind == "boss" else _pocket_mesh(feature, faces)
+            options = {}
+            if (feature.TypeId in ("PartDesign::Pocket", "PartDesign::Hole")
+                    or feature.TypeId in PRIMITIVE_CUTS or feature.TypeId in PRIMITIVE_BOSSES):
+                options["outline"] = _pocket_outline(faces)
+            elif feature.TypeId == "PartDesign::Pad" or feature.TypeId in PATTERNS:
+                outline = _pocket_outline(faces, require_seam=True)
+                if outline is not None:
+                    options["outline"] = outline
+            self.overlay.show_preview(faces, sections=False, wall_layers=layers, mesh=mesh, **options)
+            if move and local_mesh:
+                # Keep shared edges, body-space directions and the display
+                # mesh together. Place faces and their outline once at scene root.
+                from pivy import coin
+                xf = coin.SoTransform()
+                xf.translation.setValue(*parent.Base)
+                xf.rotation.setValue(coin.SbRotation(*parent.Rotation.Q))
+                self.overlay.preview.insertChild(xf, 0)
             if kind == "cut":
                 self._see_through()
-            self._colour(kind)
+                if (feature.TypeId in PRIMITIVE_CUTS
+                        or feature.TypeId in ("PartDesign::Pocket", "PartDesign::Hole")):
+                    # Stock and cut can share a floor. Keep the fill just
+                    # ahead of it while retaining occlusion by nearer stock.
+                    from pivy import coin
+                    bias = coin.SoPolygonOffset()
+                    bias.factor = -0.1
+                    bias.units = -2.0
+                    bias.styles = coin.SoPolygonOffset.FILLED
+                    self.overlay.preview.insertChild(bias, 1 if move else 0)
+            self._colour(kind, rgb, layers[3] if layers and len(layers) > 3 else None)
             self.kind = kind
         except Exception as error:
             App.Console.PrintLog("FreeCAD: preview: %s\n" % error)
-            self.overlay = None
+            # A partially attached overlay must be detached. Retry once
+            # on the next poll without spinning on a permanent renderer error.
+            self.clear()
+            if retry:
+                self.key = key
+            else:
+                self._failed_key = key
 
-    def _colour(self, kind):
+    def _preferred_colour(self, kind):
         """optioncolors-1119: Options > Colors > Add Material (a boss) or Remove Material (a cut), else
         Temporary Graphics Shaded, else SolidWorks' yellow."""
         try:
@@ -171,24 +703,91 @@ class Preview(QtCore.QObject):
             rgb = rgb or optionspages.kept_color("Temporary Graphics Shaded")
         except Exception:
             rgb = None
+        return rgb
+
+    def _style_nodes(self):
+        nodes = getattr(self.overlay, "_preview_style_nodes", None)
+        if nodes is not None:
+            return nodes
+        sep = self.overlay.preview
+        return (sep.getChild(i) for i in range(sep.getNumChildren()))
+
+    def _colour(self, kind, rgb, cap_emission=None):
+        if (rgb is None and kind == "boss" and tuple(map(int, App.Version()[:2])) >= (26, 3)
+                and getattr(_edited(), "TypeId", "") == "PartDesign::Revolution"):
+            # Keep the shadowed side warm even when the profile is facing away
+            # from the key light. A user-specified material colour takes priority.
+            from pivy import coin
+            for node in self._style_nodes():
+                if isinstance(node, coin.SoMaterial):
+                    node.ambientColor.setValue(0.05, 0.05, 0.04)
+                    node.diffuseColor.setValue(0.20, 0.20, 0.18)
+                    node.emissiveColor.setValue(0.92, 0.90, 0.53)
+                    node.transparency = 0.23
+                    break
+            return None
+        # Pad already has a native tinted preview behind this layer. The
+        # fillet overlay's yellow emission would otherwise tint it twice.
+        if (rgb is None and kind == "cut" and tuple(map(int, App.Version()[:2])) >= (26, 3)
+                and getattr(_edited(), "TypeId", "") == "PartDesign::Pocket"):
+            from pivy import coin
+            from . import style, realview
+            warm = style.model_lights() and realview.locked()
+            for node in self._style_nodes():
+                if isinstance(node, coin.SoMaterial):
+                    node.diffuseColor.setValue(0.30, 0.30, 0.29)
+                    if warm:
+                        # Compensate for the cool ambient light on the cut floor.
+                        node.ambientColor.setValue(0.20, 0.20, 0.17)
+                        node.emissiveColor.setValue(0.143, 0.143, 0.0)
+                    else:
+                        node.emissiveColor.setValue(0.05, 0.05, 0.05)
+                    node.transparency = 0.62
+                elif (warm and isinstance(node, coin.SoSeparator) and node.getNumChildren()
+                      and isinstance(node.getChild(0), coin.SoBaseColor)):
+                    # Show the end outline through the stock. Keep depth testing
+                    # on the volume and isolate the line state in its separator.
+                    depth = coin.SoDepthBuffer()
+                    depth.test = False
+                    depth.write = False
+                    light = coin.SoLightModel()
+                    light.model = coin.SoLightModel.BASE_COLOR
+                    node.insertChild(depth, 0)
+                    node.insertChild(light, 1)
+            return None
+        if (rgb is None and kind == "boss" and tuple(map(int, App.Version()[:2])) >= (26, 3)
+                and getattr(_edited(), "TypeId", "") == "PartDesign::Pad"):
+            from pivy import coin
+            for node in self._style_nodes():
+                if isinstance(node, coin.SoMaterial):
+                    node.diffuseColor.setValue(0.4, 0.4, 0.38)
+                    node.emissiveColor.setValue(*(cap_emission or (0.15, 0.15, 0.15)))
+                    node.transparency = 0.4
+                    break  # Only the cap material. Separate wall materials are ready.
+            return None
         if rgb is None:
             return None
         from pivy import coin
-        sep = self.overlay.preview
-        for i in range(sep.getNumChildren()):
-            node = sep.getChild(i)
+        for node in self._style_nodes():
             if isinstance(node, coin.SoMaterial):
+                # The default overlay emits warm yellow. Tint all lighting
+                # terms with the chosen hue, including a true black override.
                 node.diffuseColor.setValue(*rgb)
+                node.ambientColor.setValue(*(0.2 * c for c in rgb))
+                node.emissiveColor.setValue(*(0.35 * c for c in rgb))
             elif isinstance(node, coin.SoBaseColor):
                 node.rgb.setValue(*rgb)
+            elif isinstance(node, coin.SoSeparator) and node.getNumChildren():
+                # The edge overlay owns its line colour in a separate group.
+                colour = node.getChild(0)
+                if isinstance(colour, coin.SoBaseColor):
+                    colour.rgb.setValue(*rgb)
         return rgb
 
     def _see_through(self):
         """The cut volume lets the part show through, and sits in place (no draw-over)."""
         from pivy import coin
-        sep = self.overlay.preview
-        for i in range(sep.getNumChildren()):
-            node = sep.getChild(i)
+        for node in self._style_nodes():
             if isinstance(node, coin.SoMaterial):
                 node.transparency = CUT_TRANSPARENCY
             elif isinstance(node, coin.SoDepthBuffer):
@@ -207,6 +806,7 @@ class Preview(QtCore.QObject):
         return n
 
     def clear(self):
+        self._failed_key = None
         if self.overlay is not None:
             try:
                 self.overlay.remove()
@@ -217,6 +817,8 @@ class Preview(QtCore.QObject):
         self.kind = None
 
     def stop(self, *args):
+        if _previews.get(id(self.view)) is self:
+            _previews.pop(id(self.view))
         try:
             self.timer.stop()
         except Exception as _fw_err:
@@ -231,6 +833,13 @@ def install(view):
     if id(view) in _previews and _alive(_previews[id(view)].view):
         return
     _previews[id(view)] = Preview(view)
+
+
+def show_now(view):
+    """Prime the existing task view. The regular poll will reuse the same key."""
+    preview = _previews.get(id(view))
+    if preview is not None and preview.view is view and _alive(view):
+        preview.poll()
 
 
 def active():

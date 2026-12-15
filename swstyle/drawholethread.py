@@ -144,8 +144,8 @@ def install(DA):
         return
     text0 = DA.hole_text
 
-    def hole_text(view, centre, radius, _text0=text0):
-        text = _text0(view, centre, radius)
+    def hole_text(view, centre, radius, digits=None, _text0=text0, *, measurements=None):
+        text = _text0(view, centre, radius, digits, measurements=measurements)
         if not enabled() or not text or DA.wizard_callout(view, centre, radius):
             return text
         try:

@@ -113,6 +113,28 @@ def alive(obj):
         return False
 
 
+def watch_target(widget, owner):
+    """PySide can return a stale layout item for a new viewport on activation.
+    Let Qt finish creating the view, then query it again once per filter.
+    """
+    if isinstance(widget, QtWidgets.QWidget) and alive(widget):
+        return True
+    if widget is not None and not getattr(owner, "_viewport_pending", False):
+        owner._viewport_pending = True
+
+        def retry():
+            try:
+                if alive(owner) and getattr(owner.shell, "enabled", True):
+                    owner.attach()
+            except RuntimeError as error:
+                _fw_log("widgets.py:viewport", error)
+            finally:
+                owner._viewport_pending = False
+
+        QtCore.QTimer.singleShot(60, retry)
+    return False
+
+
 def release_python_hooks():
     """Run when FreeCAD's event loop ends (QApplication.aboutToQuit), before FreeCAD shuts Python
     down. Qt keeps sending events to the add-on's application-wide event filters and firing its

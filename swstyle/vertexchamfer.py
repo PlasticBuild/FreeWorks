@@ -59,10 +59,38 @@ def _point_along(edge, vertex, d):
         return p + v * d
 
 
+def vertex_name(shape, vertex):
+    """Match topology first. Touching solids can have distinct coincident corners."""
+    try:
+        kind, index = shape.findSubShape(vertex)
+        if kind == "Vertex" and index:
+            return "Vertex%d" % index
+    except (AttributeError, TypeError, RuntimeError):
+        pass
+    # Earlier features may have rebuilt topology. Only a unique point is safe.
+    point = vertex.Point
+    matches = []
+    for i, candidate in enumerate(shape.Vertexes, 1):
+        if candidate.isSame(vertex):
+            return "Vertex%d" % i
+        if (candidate.Point - point).Length < 1e-7:
+            matches.append(i)
+    return "Vertex%d" % matches[0] if len(matches) == 1 else None
+
+
+def incident_edges(shape, vertex):
+    """Use the kernel's vertex-to-edge map for both preview and construction."""
+    import Part
+    try:
+        return list(shape.ancestorsOfType(vertex, Part.Edge))
+    except (AttributeError, TypeError, RuntimeError):
+        return [e for e in shape.Edges if any(v.isSame(vertex) for v in e.Vertexes)]
+
+
 def corner_cut(solid, vertex, distances):
     """The tetrahedron cut off at vertex, distances in the order of its edges."""
     import Part
-    edges = [e for e in solid.Edges if any(v.isSame(vertex) for v in e.Vertexes)]
+    edges = incident_edges(solid, vertex)
     # a seam or a degenerate edge is not a corner edge
     edges = [e for e in edges if e.Length > 1e-9 and not e.isClosed()]
     if len(edges) != 3:
@@ -124,9 +152,10 @@ class VertexChamferFeature:
                 g = source.Shape.getElement(sub.split(".")[-1].lstrip("?"))
             except Exception:
                 continue
-            v = next((v for v in base.Vertexes if (v.Point - g.Point).Length < 1e-7), None)
-            if v is not None:
-                vertices.append(v)
+            name = vertex_name(base, g)
+            if name is None:
+                raise RuntimeError("Select the corner on the current body to identify its solid.")
+            vertices.append(base.getElement(name))
         if not vertices:
             raise RuntimeError("Select vertices to chamfer.")
         d1 = obj.Distance1.Value

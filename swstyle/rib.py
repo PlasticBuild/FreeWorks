@@ -70,7 +70,7 @@ def _slab(side, thickness, normal):
 
 def rib_solid(part, wire, normal, thickness, flip=False, side="Both", direction="Parallel",
               draft=0.0, outward=False, extension="Linear", reference="At sketch plane",
-              reference_index=0, others=()):
+              reference_index=0, others=(), region_cache=None):
     """The rib for an open wire in a plane with this normal, or None.
 
     Parallel to Sketch (SolidWorks' default): the line's ends are carried on in their own
@@ -89,7 +89,10 @@ def rib_solid(part, wire, normal, thickness, flip=False, side="Both", direction=
     stop = _stops(wire, others)
     if direction == "Normal":
         return _normal_rib(part, wire, normal, thickness, flip, side, extension, stop)
-    pieces = _regions(part, wire, normal, extension, stop)
+    if region_cache is None:
+        pieces = _regions(part, wire, normal, extension, stop)
+    else:
+        pieces = region_cache.regions(part, wire, normal, extension, stop)
     if not pieces:
         return None
     sides = {}
@@ -309,6 +312,27 @@ def _carry_on(edge, point, reach, extension):
     return Part.LineSegment(point, point + _tangent(edge, point) * reach).toShape()
 
 
+class _PanelRegions:
+    """Keep one plane split during a straight web edit. Width and draft
+    only affect what happens after the split. Keep the located OCC shapes
+    alive for identity checks and give each build its own faces."""
+    entry = None
+
+    def regions(self, part, wire, normal, extension, stop):
+        edges = wire.OrderedEdges
+        if len(edges) != 1 or not isinstance(edges[0].Curve, Part.Line):
+            return _regions(part, wire, normal, extension, stop)
+        edge = edges[0]
+        key = (extension, stop, tuple(normal), tuple(tuple(v.Point) for v in wire.OrderedVertexes))
+        if self.entry is not None:
+            base, line, previous, pieces = self.entry
+            if key == previous and part.isEqual(base) and edge.isEqual(line):
+                return [(side, f.copy(False, False)) for side, f in pieces]
+        pieces = _regions(part, wire, normal, extension, stop)
+        self.entry = (part, edge, key, [(side, f.copy(False, False)) for side, f in pieces]) if pieces else None
+        return pieces
+
+
 def _regions(part, wire, normal, extension="Linear", stop=(False, False)):
     """[(side, face)]: closed-off pieces of the sketch plane between the line and the part."""
     vertexes = wire.OrderedVertexes
@@ -477,11 +501,15 @@ class RibFeature:
             sf.store(obj, hit[0], hit[1])
             return
         rib = None
+        panel = current()
+        cache = None
+        if (panel is not None and panel.obj is obj and len(wires) == 1 and not fcache.BYPASS[0]):
+            cache = panel.regions
         for wire in wires:
             one = rib_solid(base, wire, normal, float(obj.Thickness), obj.Flip, obj.ThicknessSide,
                             obj.ExtrusionDirection, float(obj.DraftAngle) if obj.DraftOn else 0.0,
                             bool(obj.DraftOutward), obj.Extension, obj.DraftReference,
-                            int(obj.DraftReferenceIndex), [w for w in wires if w is not wire])
+                            int(obj.DraftReferenceIndex), [w for w in wires if w is not wire], cache)
             if one is None:
                 continue
             rib = one if rib is None else rib.fuse(one)
@@ -494,7 +522,7 @@ class RibFeature:
             _fw_log("rib.py:461", _fw_err)
         solids = result.Solids
         final = solids[0] if len(solids) == 1 else Part.makeCompound(solids)
-        fcache.put(fcache.key(obj, base), final, rib)    # inputs as the build leaves them
+        fcache.put(ckey, final, rib)    # ensure() ran before lookup, no inputs changed during the build
         sf.store(obj, final, rib)
 
     def onDocumentRestored(self, obj):
@@ -506,6 +534,11 @@ class RibFeature:
 
     def loads(self, state):
         return None
+
+
+def is_rib(obj):
+    return (getattr(obj, "TypeId", None) == TYPE
+            and isinstance(getattr(obj, "Proxy", None), RibFeature))
 
 
 class RibView:
@@ -533,10 +566,19 @@ class RibView:
     def setEdit(self, vobj, mode=0):
         if mode != 0:
             return None
+        # A tree click selects the last build. Its old face numbers may
+        # mean something else as soon as the user changes the side.
+        selected = Gui.Selection.getSelection()
+        if len(selected) == 1 and selected[0] is vobj.Object:
+            Gui.Selection.clearSelection()
         Gui.Control.showDialog(RibPanel(vobj.Object, new=False))
         return True
 
     def unsetEdit(self, vobj, mode=0):
+        global _current
+        if _current is not None and _current.obj is vobj.Object:
+            _current._stop()
+            _current = None
         Gui.Control.closeDialog()
         return True
 
@@ -593,6 +635,108 @@ def current():
     return _current
 
 
+class _Guides:
+    """Width rails on the original line and an arrow pointing into the web.
+    Use the same temporary visibility mechanism as the sketch editor."""
+    def __init__(self, obj):
+        self.obj = obj
+        self.detail = False
+        self.overlay = self.tv = self.last = None
+        self.lines = None
+
+    def clear(self):
+        self.lines = None
+        if self.overlay is not None:
+            self.overlay.remove()
+            self.overlay = None
+        if self.tv is not None:
+            tv, self.tv = self.tv, None
+            try:
+                tv.restore()
+            except Exception as error:
+                _fw_log("rib:restore preview", error)
+
+    def segments(self):
+        obj = self.obj
+        sk = obj.Sketch
+        body = obj.getParentGeoFeatureGroup()
+        if (self.detail or obj.DraftOn or obj.ExtrusionDirection != "Parallel" or sk is None
+                or body is None or body.Tip is not obj or not body.Visibility
+                or obj.BaseFeature is None or (self.tv is None and not obj.Visibility)):
+            return None
+        edges = sk.Shape.Edges
+        if len(edges) != 1 or not isinstance(edges[0].Curve, Part.Line):
+            return None
+        edge = edges[0]
+        a, b = [v.Point for v in edge.Vertexes]
+        normal = sk.Placement.Rotation.multVec(App.Vector(0, 0, 1))
+        along = b - a
+        length = along.Length
+        if length < 1e-6:
+            return None
+        along.normalize()
+        across = normal.cross(along)
+        mid = (a + b) * .5
+        key = (sk.Name, tuple(a), tuple(b), tuple(normal))
+        if "Invalid" not in obj.State and not obj.AddSubShape.isNull():
+            centre = obj.Placement.multVec(obj.AddSubShape.CenterOfMass)
+            sign = 1 if (centre - mid).dot(across) > 0 else -1
+            self.last = (key, -sign if obj.Flip else sign)
+        elif (self.last is None or self.last[0] != key
+              or FLIPPED_AWAY not in obj.getStatusString()):
+            return None
+        sign = -self.last[1] if obj.Flip else self.last[1]
+        size = length * .05
+        tip = mid + across * (size * sign)
+        back = mid + across * (.62 * size * sign)
+        span = along * (.18 * size)
+        low, high = _slab(obj.ThicknessSide, float(obj.Thickness), normal)
+        place = body.getGlobalPlacement()
+        def pair(x, y):
+            return place.multVec(x), place.multVec(y)
+        rails = [pair(a + normal * d, b + normal * d) for d in (low, high) if d]
+        return [pair(a, b)], rails, [pair(mid, tip), pair(tip, back + span),
+                                     pair(tip, back - span), pair(back + span, back - span)]
+
+    def refresh(self):
+        try:
+            lines = self.segments()
+            if not lines:
+                self.clear()
+                return
+            from . import filletpm
+            from pivy import coin
+            if self.overlay is None:
+                self.overlay = filletpm.Overlay()
+                if self.overlay.root is None:
+                    self.clear()
+                    return
+            layer = self.overlay.hints
+            layer.removeAllChildren()
+            light = coin.SoLightModel()
+            light.model = coin.SoLightModel.BASE_COLOR
+            layer.addChild(light)
+            axis, rails, arrow = lines
+            self.overlay._lines(layer, [], (1., .94, 0.), 2, rails)
+            # Seen normal to the sketch, both rails project onto the
+            # sketch line. Give the original line and arrow priority.
+            depth = coin.SoDepthBuffer()
+            depth.test = False
+            depth.write = False
+            layer.addChild(depth)
+            self.overlay._lines(layer, [], (0., .05, 1.), 2, axis)
+            self.overlay._lines(layer, [], (.22, .22, .22), 3, arrow)
+            if self.tv is None:
+                from Show import TempoVis
+                self.tv = TempoVis(self.obj.Document)
+                self.tv.hide(self.obj, links_too=False)
+                self.tv.show(self.obj.BaseFeature, links_too=False)
+            self.lines = lines
+        except Exception as error:
+            self.clear()
+            _fw_log("rib:width guides", error)
+
+
 class RibPanel(QtCore.QObject):
     """The Rib PropertyManager (SolidWorks): Parameters - Thickness (first side / both sides /
     second side) and the thickness, Extrusion direction (parallel / normal to sketch), Flip
@@ -602,6 +746,8 @@ class RibPanel(QtCore.QObject):
     def __init__(self, obj, new):
         super().__init__()
         global _current
+        self.guides = _Guides(obj)
+        self.regions = _PanelRegions()
         _current = self
         self.obj = obj
         self.new = new
@@ -814,6 +960,8 @@ class RibPanel(QtCore.QObject):
             App.Console.PrintLog("FreeCAD: rib contour: %s\n" % error)
 
     def _stop(self):
+        self.guides.clear()
+        self.regions.entry = None
         try:
             Gui.Selection.removeObserver(self)
         except Exception as _fw_err:
@@ -859,13 +1007,13 @@ class RibPanel(QtCore.QObject):
         bad = "Invalid" in self.obj.State
         self.error.setText(self.obj.getStatusString() if bad else "")
         self.error.setVisible(bad)
+        self.guides.refresh()
 
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
 
     def accept(self):
         global _current
-        _current = None
         doc = self.obj.Document
         doc.recompute()
         if "Invalid" in self.obj.State:
@@ -874,7 +1022,9 @@ class RibPanel(QtCore.QObject):
         sketch = self.obj.Sketch
         if sketch is not None:
             sketch.Visibility = False
+        self.guides.clear()
         doc.commitTransaction()
+        _current = None
         self._stop()
         Gui.ActiveDocument.resetEdit()
         Gui.Control.closeDialog()

@@ -88,6 +88,7 @@ def _remember(path, files):
 class _Session:
     def __init__(self, doc):
         self.doc = doc.Name
+        self.source = doc
         self.label = doc.Label or doc.Name
         self.path = doc.FileName        # set a moment later on an open; empty on a new document
         self.t0 = time.time()
@@ -101,7 +102,7 @@ class _Session:
         self.painted = 0.0
         try:
             from PySide import QtCore
-            QtCore.QTimer.singleShot(0, finish)     # runs once FreeCAD is done and the screen gets a turn
+            QtCore.QTimer.singleShot(0, lambda: finish(self))
         except Exception as _fw_err:
             _fw_log("asmloadprogress.py:82", _fw_err)
 
@@ -223,9 +224,9 @@ def _close_done():
         _shown.pop(0).close()
 
 
-def finish():
+def finish(expected=None):
     s = S["on"]
-    if s is None:
+    if s is None or (expected is not None and expected is not s):
         return
     try:
         busy = any(d.Restoring for d in App.listDocuments().values())
@@ -234,7 +235,7 @@ def finish():
     if busy:
         # FreeCAD's own progress bar gives the screen turns while it reads: not done yet
         from PySide import QtCore
-        QtCore.QTimer.singleShot(50, finish)
+        QtCore.QTimer.singleShot(50, lambda: finish(s))
         return
     S["on"] = None
     _read_done()
@@ -289,6 +290,17 @@ def finish():
 
 
 class _Watch:
+    def slotDeletedDocument(self, doc):
+        # Temporary documents can close before the queued finish callback.
+        # A later document may already have the same name when it runs.
+        _READING.pop(doc.Name, None)
+        OPENS.pop(doc.Name, None)
+        session = S["on"]
+        if session is not None and session.source is doc:
+            S["on"] = None
+            if session.win is not None:
+                session.win.close()
+
     def slotCreatedDocument(self, doc):
         now = time.perf_counter()
         _read_done(now)

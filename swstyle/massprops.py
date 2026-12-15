@@ -34,9 +34,6 @@ from .widgets import ui_font
 
 DEFAULT_DENSITY = 1000.0   # kg/m^3, SolidWorks' density when no material is set
 INCLUDE_HIDDEN = False     # Include hidden bodies/components (the dialog's check box)
-DECIMALS = 2               # Options...: decimal places of the report
-SCIENTIFIC = False         # Options...: scientific notation
-NEGATIVE = False           # Options...: Inertia Tensor, Negative Tensor Notation (massprops-1119)
 OVERRIDE_META = "SWMassOverride"
 
 # SolidWorks unit systems: (length unit, its size in mm, plural name, mass unit, its size in g, plural name)
@@ -101,6 +98,10 @@ def report_system():
             return custom_system()
         if p.GetString("MassUnits", "") in SYSTEMS:
             return p.GetString("MassUnits", "")
+    return _document_system()
+
+
+def _document_system():
     system = unit_system()
     try:
         from . import unitspage
@@ -113,6 +114,17 @@ def report_system():
     except Exception as _fw_err:
         _fw_log("massprops.py:units page", _fw_err)
     return system
+
+
+def report_settings():
+    # Options can override the part's Mass/Section Properties. Two
+    # different length/mass combinations can both be called Custom.
+    p = paths.params()
+    custom = p.GetBool("MassCustomUnits", False)
+    system = report_system()
+    places = p.GetInt("MassDecimals", 2) if custom else units_page_decimals()
+    return (places, custom and p.GetBool("MassScientific", False),
+            p.GetBool("MassNegativeTensor", False), system, SYSTEMS[system], per_volume())
 
 
 def units_page_decimals():
@@ -303,29 +315,31 @@ def compute(objs, density):
     if not pairs:
         return None
     solids = [s for s, _ in pairs]
-    volume = sum(s.Volume for s in solids)
+    # Each access to an OCC volume or centroid can integrate the solid.
+    # Keep those values only for this calculation, never across edits.
+    volumes = [s.Volume for s in solids]
+    volume = sum(volumes)
     area = sum(s.Area for s in solids)
     if volume <= 0:
         return None
-    mass = sum(s.Volume * g for s, g in pairs)
+    centers = [s.CenterOfMass for s in solids]
+    mass = sum(v * g for v, (_, g) in zip(volumes, pairs))
     cx = cy = cz = 0.0
-    for s, g in pairs:
-        c = s.CenterOfMass
-        w = s.Volume * g
+    for c, v, (_, g) in zip(centers, volumes, pairs):
+        w = v * g
         cx += c.x * w
         cy += c.y * w
         cz += c.z * w
     cx, cy, cz = cx / mass, cy / mass, cz / mass
     inertia = [[0.0] * 3 for _ in range(3)]
-    for s, g in pairs:
+    for c, v, (s, g) in zip(centers, volumes, pairs):
         m = s.MatrixOfInertia
         local = [[m.A11, m.A12, m.A13], [m.A21, m.A22, m.A23], [m.A31, m.A32, m.A33]]
-        c = s.CenterOfMass
         d = (c.x - cx, c.y - cy, c.z - cz)
         d2 = d[0] ** 2 + d[1] ** 2 + d[2] ** 2
         for i in range(3):
             for j in range(3):
-                inertia[i][j] += (local[i][j] + s.Volume * ((d2 if i == j else 0.0) - d[i] * d[j])) * g
+                inertia[i][j] += (local[i][j] + v * ((d2 if i == j else 0.0) - d[i] * d[j])) * g
     origin = [[0.0] * 3 for _ in range(3)]
     c = (cx, cy, cz)
     c2 = cx * cx + cy * cy + cz * cz
@@ -498,45 +512,60 @@ def frames(doc):
     return out
 
 
-def _notation():
-    return "negative" if NEGATIVE else "positive"
-
-
-def _positive(tensor):
+def _positive(tensor, negative):
     """Inertia tensor (negative products, as OCC returns it) in SolidWorks' positive notation; Options... >
     Inertia Tensor > Negative Tensor Notation keeps OCC's signs."""
-    if NEGATIVE:
+    if negative:
         return [[tensor[i][j] for j in range(3)] for i in range(3)]
     return [[tensor[i][j] if i == j else -tensor[i][j] for j in range(3)] for i in range(3)]
 
 
-def _fmt(value):
+def set_report_text(box, text):
+    """Align both inertia matrices without changing the tab-separated copy."""
+    cells = []
+    for row in text.splitlines():
+        if row.startswith(("\tL", "\tI")) and row.count("\t") == 3:
+            cells.extend(row.split("\t")[1:])
+    if cells:
+        metrics = box.fontMetrics()
+        width = max(metrics.horizontalAdvance(cell) for cell in cells) + metrics.horizontalAdvance("000")
+        first = max(36, metrics.horizontalAdvance("0000"))
+        doc = box.document()
+        option = doc.defaultTextOption()
+        tabs = [first, first + width, first + 2 * width]
+        if option.tabArray() != tabs:
+            option.setTabArray(tabs)
+            doc.setDefaultTextOption(option)
+    box.setPlainText(text)
+
+
+def _fmt(value, places=None, scientific=None):
     """The number as the report prints it; a value that rounds to zero prints 0.00, never -0.00 (SolidWorks)."""
-    out = _fmt_raw(value)
+    out = _fmt_raw(value, places, scientific)
     if out.startswith("-") and not any(c in "123456789" for c in out.split("e")[0]):
         out = out[1:]
     return out
 
 
-def _fmt_raw(value):
-    if SCIENTIFIC:
-        return "%.*e" % (DECIMALS, value)
+def _fmt_raw(value, places=None, scientific=None):
+    if places is None or scientific is None:
+        decimals, use_scientific = report_settings()[:2]
+        if places is None:
+            places = decimals
+        if scientific is None:
+            scientific = use_scientific
+    if scientific:
+        return "%.*e" % (places, value)
     try:
         # Document Properties > Units: with "Only apply rounding method to dimensions" off, the
         # Decimal rounding method rounds the mass properties too
         from . import optionspages, docstyle
         doc = App.ActiveDocument
         if not optionspages.doc_value(doc, "Units", "Only apply rounding method to dimensions", True):
-            return docstyle.rounded(value, DECIMALS, docstyle.rounding(doc))
+            return docstyle.rounded(value, places, docstyle.rounding(doc))
     except Exception as _fw_err:
         _fw_log("massprops.py:418", _fw_err)
-    return "%.*f" % (DECIMALS, value)
-
-
-def _dens(value):
-    """The density as SolidWorks prints it: at the document's decimals like every other value of the report
-    ("Density = 0.00 grams per cubic millimeter" for 0.001 g/mm^3; the unit words say which)."""
-    return _fmt(value)
+    return "%.*f" % (places, value)
 
 
 def weld_beads(doc):
@@ -592,69 +621,141 @@ def _configuration(objs):
 
 def report(objs, label, density, system=None, over=None, frame=None, frame_label=None, weld=None, part_name=None):
     result = adjust(compute(objs, density), over, frame)
+    return _report(result, objs, label, density, system, frame_label, weld, part_name)
+
+
+def _report(result, objs, label, density, system=None, frame_label=None, weld=None, part_name=None, settings=None):
     if result is None:
         return "There are no solid bodies to measure.\n\nSelect a body or make one visible, then press Recalculate."
-    system = system or report_system()
-    _, mm, length, _, g, mass = SYSTEMS[system]
+    # Direct reports can run before the first dialog opens or after
+    # switching documents. Use a single set of options for every row.
+    places, scientific, negative, _, units, volume = settings or report_settings()
+    _, mm, length, _, g, mass = SYSTEMS[system] if system else units
     one_length, one_mass = SINGULAR[length], SINGULAR[mass]
-    vol_name, vol_mm = per_volume() or (one_length, mm)
+    vol_name, vol_mm = volume or (one_length, mm)
+    notation = "negative" if negative else "positive"
+
+    def number(value):
+        return _fmt(value, places, scientific)
+
     r = result
     lines = []
     lines.append("Mass properties of %s" % label)
     lines.append("     Configuration: %s" % _configuration(objs))
     lines.append("     Coordinate system: %s" % (frame_label or "-- default --"))
     lines.append("")
-    mats = assigned(objs, density, part_name)
+    # The single-body report only uses its density. Avoid another
+    # volume integration for a materials table which will not be shown.
+    if len(objs) == 1:
+        name, own = body_material(objs[0])
+        mats = [(objs[0].Label, name or part_name, own or density, r["volume"])]
+    else:
+        mats = assigned(objs, density, part_name)
     if len(set((m[1], m[2]) for m in mats)) > 1:
         # SolidWorks: bodies with different materials list each body's material and density
         lines.append("Assigned materials:")
         for body, name, value, vol in mats:
             lines.append("\t%s: %s, density = %s %s per cubic %s, mass = %s %s"
-                         % (body, name, _dens(value * 1e-6 * vol_mm ** 3 / g), mass, vol_name,
-                            _fmt(vol * value * 1e-6 / g), mass))
+                         % (body, name, number(value * 1e-6 * vol_mm ** 3 / g), mass, vol_name,
+                            number(vol * value * 1e-6 / g), mass))
     else:
-        lines.append("Density = %s %s per cubic %s" % (_dens((mats[0][2] if mats else density) * 1e-6 * vol_mm ** 3 / g),
+        lines.append("Density = %s %s per cubic %s" % (number((mats[0][2] if mats else density) * 1e-6 * vol_mm ** 3 / g),
                                                        mass, vol_name))
     lines.append("")
     marks = r.get("marks", set())
     tag = lambda key: " (user overridden)" if key in marks else ""
-    lines.append("Mass = %s %s%s" % (_fmt(r["mass"] / g), mass, tag("mass")))
+    lines.append("Mass = %s %s%s" % (number(r["mass"] / g), mass, tag("mass")))
     lines.append("")
     if weld is not None:
-        lines.append("Weld bead mass = %s %s" % (_fmt(weld / g), mass))
+        lines.append("Weld bead mass = %s %s" % (number(weld / g), mass))
         lines.append("")
-    lines.append("Volume = %s cubic %s" % (_fmt(r["volume"] / mm ** 3), length))
+    lines.append("Volume = %s cubic %s" % (number(r["volume"] / mm ** 3), length))
     lines.append("")
-    lines.append("Surface area = %s square %s" % (_fmt(r["area"] / mm ** 2), length))
+    lines.append("Surface area = %s square %s" % (number(r["area"] / mm ** 2), length))
     lines.append("")
     lines.append("Center of mass: ( %s )%s" % (length, tag("center")))
     for axis, value in zip("XYZ", r["center"]):
-        lines.append("\t%s = %s" % (axis, _fmt(value / mm)))
+        lines.append("\t%s = %s" % (axis, number(value / mm)))
     lines.append("")
     inertia_unit = "%s *  square %s" % (mass, length)
     scale = 1.0 / (g * mm * mm)
     lines.append("Principal axes of inertia and principal moments of inertia: ( %s )" % inertia_unit)
     lines.append("Taken at the center of mass.")
     for name, (moment, axis) in zip(("Ix", "Iy", "Iz"), r["principal"]):
-        lines.append("\t %s = (%s, %s, %s)   \tP%s = %s" % (name, "%.*f" % (DECIMALS, axis[0]), "%.*f" % (DECIMALS, axis[1]),
-                                                         "%.*f" % (DECIMALS, axis[2]), name[1], _fmt(moment * scale)))
+        lines.append("\t %s = (%s, %s, %s)   \tP%s = %s" % (name, "%.*f" % (places, axis[0]), "%.*f" % (places, axis[1]),
+                                                         "%.*f" % (places, axis[2]), name[1], number(moment * scale)))
     lines.append("")
     lines.append("Moments of inertia: ( %s )%s" % (inertia_unit, tag("inertia")))
-    lines.append("Taken at the center of mass and aligned with the output coordinate system. (Using %s tensor notation.)" % _notation())
+    lines.append("Taken at the center of mass and aligned with the output coordinate system. (Using %s tensor notation.)" % notation)
     names = "xyz"
-    m = _positive(r["inertia"])
+    m = _positive(r["inertia"], negative)
     for i in range(3):
-        lines.append("\t" + "\t".join("L%s%s = %s" % (names[i], names[j], _fmt(m[i][j] * scale)) for j in range(3)))
+        lines.append("\t" + "\t".join("L%s%s = %s" % (names[i], names[j], number(m[i][j] * scale)) for j in range(3)))
     lines.append("")
     lines.append("Moments of inertia: ( %s )" % inertia_unit)
-    lines.append("Taken at the output coordinate system. (Using %s tensor notation.)" % _notation())
-    m = _positive(r["origin"])
+    lines.append("Taken at the output coordinate system. (Using %s tensor notation.)" % notation)
+    m = _positive(r["origin"], negative)
     for i in range(3):
-        lines.append("\t" + "\t".join("I%s%s = %s" % (names[i], names[j], _fmt(m[i][j] * scale)) for j in range(3)))
+        lines.append("\t" + "\t".join("I%s%s = %s" % (names[i], names[j], number(m[i][j] * scale)) for j in range(3)))
     if r["solids"] > 1:
         lines.append("")
         lines.append("%d solid bodies." % r["solids"])
     return "\n".join(lines)
+
+
+def _density_text(value, factor, unit):
+    return "%.12g %s" % (value * factor, unit)
+
+
+def _density_control(parent):
+    # Keep the physical density in kg/m³. The units in the Options
+    # dialog can change several times before the user presses OK.
+    from .filletpm import _SizeSpin
+
+    class Density(_SizeSpin):
+        _invalid_example = "Enter a positive density, for example 7.85 g/cm³."
+        _fw_density = True
+        _factor = 1.
+        _unit_text = "kg/m³"
+
+        def __init__(self):
+            super().__init__(parent)
+            self.setObjectName("SWMassDensity")
+            self.setDecimals(12)
+            self.setRange(1.e-12, 1.e14)
+            self.setKeyboardTracking(False)
+            self.setMinimumWidth(self.fontMetrics().horizontalAdvance("0.000123456789012 lb/in³") + 32)
+
+        def units(self, factor, unit):
+            if (factor, unit) == (self._factor, self._unit_text):
+                return
+            # A bare value already being typed belongs to the previous unit.
+            if self._typed_size and self._valid_entry():
+                self.interpretText()
+            self._factor, self._unit_text = factor, unit
+            if not self._typed_size:
+                self.lineEdit().setText(self.textFromValue(self.value()))
+
+        def textFromValue(self, value):
+            return _density_text(value, self._factor, self._unit_text)
+
+        def parse(self, text):
+            import re
+            text = text.strip().replace("³", "^3").replace(",", ".")
+            text = re.sub(r"/\s*(mm|cm|m|in|ft)3\b", r"/\g<1>^3", text)
+            if not re.match(r"[+.(0-9]", text):
+                return None
+            try:
+                q = App.Units.Quantity(text)
+                if q.Unit == App.Units.Unit():
+                    value = float(q.Value) / self._factor
+                else:
+                    value = q.getValueAs("kg/m^3").Value
+            except Exception:
+                return None
+            return value if math.isfinite(value) and self.minimum() <= value <= self.maximum() else None
+
+    return Density()
 
 
 class OptionsBox(QtWidgets.QDialog):
@@ -705,25 +806,36 @@ class OptionsBox(QtWidgets.QDialog):
         try:
             from . import material
             value, name = material.current(App.ActiveDocument)
+            part_density = material.part_density(App.ActiveDocument) if not value else None
         except Exception:
-            value, name = None, None
+            value, name, part_density = None, None, None
         mat = QtWidgets.QGroupBox("Material Properties", self)
         ml = QtWidgets.QFormLayout(mat)
-        system = report_system()
-        _, mm, _length, unit, g, _mass = SYSTEMS[system]
-        self._factor = 1e-6 * mm ** 3 / g
+        self._material_value, self._material_name = value, name
+        self._density_doc = App.ActiveDocument
+        self._part_density = part_density
         self.density = None
         if value:
-            ml.addRow("Density:", QtWidgets.QLabel("%s %s/%s\u00b3 (%s)" % (_dens(value * self._factor), unit, SYSTEMS[system][0], name)))
+            self.material_density = QtWidgets.QLabel()
+            ml.addRow("Density:", self.material_density)
         else:
-            self.density = QtWidgets.QDoubleSpinBox(mat)
-            self.density.setObjectName("SWMassDensity")
-            self.density.setDecimals(6 if self._factor < 1e-3 else 3)
-            self.density.setRange(1e-6, 100000.0)
-            self.density.setSuffix(" %s/%s\u00b3" % (unit, SYSTEMS[system][0]))
-            self.density.setValue(p.GetFloat("Density", DEFAULT_DENSITY) * self._factor)
-            self.density.setToolTip("No material: right-click Material in the tree > Edit Material")
+            self.density = _density_control(mat)
+            self.density.setValue(self._part_density or p.GetFloat("Density", DEFAULT_DENSITY))
+            self._starting_value = self.density.value()
+            self.density.setToolTip("Density for this part" if self._part_density else "Density for parts without a material")
             ml.addRow("Density:", self.density)
+            # Let the standard input validator use this same message
+            # beside the field instead of adding a second one at the top.
+            from . import pmmessage
+            self.density_error = QtWidgets.QLabel(self.density._invalid_example)
+            self.density_error.setObjectName(pmmessage.BANNER)
+            self.density_error.setWordWrap(True)
+            self.density_error.setStyleSheet("color: #c00000")
+            self.density_error.hide()
+            self.density.lineEdit().textEdited.connect(self.density_error.hide)
+            ml.addRow(self.density_error)
+        self.custom.toggled.connect(self._density_units)
+        self._density_units()
         layout.addWidget(mat)
         acc = QtWidgets.QGroupBox("Accuracy level", self)
         al = QtWidgets.QGridLayout(acc)
@@ -766,8 +878,23 @@ class OptionsBox(QtWidgets.QDialog):
                     self.volume.currentTextChanged, self.decimals.valueChanged, self.scientific.toggled):
             sig.connect(self._to_custom)
 
+    def _density_units(self):
+        if self.custom.isChecked():
+            mass, g, _ = MASSES[self.mass.currentText()]
+            length, mm, _ = VOLUMES[self.volume.currentText()]
+        else:
+            length, mm, _, mass, g, _ = SYSTEMS[_document_system()]
+        factor = 1.e-6 * mm**3 / g
+        unit = "%s/%s³" % (mass, length)
+        if self.density is None:
+            text = _density_text(self._material_value, factor, unit)
+            self.material_density.setText("%s (%s)" % (text, self._material_name))
+        else:
+            self.density.units(factor, unit)
+
     def _to_custom(self, *args):
         self.custom.setChecked(True)
+        self._density_units()
 
     def _help(self):
         try:
@@ -779,6 +906,26 @@ class OptionsBox(QtWidgets.QDialog):
 
     def accept(self):
         p = paths.params()
+        if self.density is not None:
+            box = self.density
+            if not box._valid_entry():
+                self.density_error.setText(box._invalid_example)
+                self.density_error.show()
+                box.setFocus()
+                box.selectAll()
+                return
+            if box._typed_size or box.lineEdit().isModified():
+                box.interpretText()
+            if box.value() != self._starting_value:
+                if self._part_density:
+                    if self._density_doc is not App.ActiveDocument:
+                        self.density_error.setText("The part changed. Reopen Options to edit density.")
+                        self.density_error.show()
+                        return
+                    from . import material
+                    material.set_density(self._density_doc, box.value())
+                else:
+                    p.SetFloat("Density", box.value())
         p.SetBool("MassCustomUnits", self.custom.isChecked())
         p.SetString("MassUnits", self._system)
         p.SetInt("MassDecimals", self.decimals.value())
@@ -790,8 +937,6 @@ class OptionsBox(QtWidgets.QDialog):
         p.SetBool("MassNegativeTensor", self.negative.isChecked())
         if self.axis is not None:
             p.SetBool("MassShowAxis", self.axis.isChecked())
-        if self.density is not None:
-            p.SetFloat("Density", float(self.density.value() / self._factor))
         super().accept()
 
 
@@ -1099,6 +1244,10 @@ class MassPropertiesDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("SWMassProperties")
+        from . import pmlength
+        self._report_doc = None
+        self._report_units = None
+        pmlength.watch_view_editor(self)
         self.setWindowTitle("Mass Properties")
         self.setFont(ui_font())
         self.resize(600, 640)
@@ -1334,13 +1483,21 @@ class MassPropertiesDialog(QtWidgets.QDialog):
         self._units()
         return value
 
+    _refresh_without_document = True
+
+    def _refresh_document_units(self, active=None, display=None, precision=None):
+        if self._report_doc is not active or self._report_units != report_settings():
+            self.refresh()
+
     def refresh(self):
-        global INCLUDE_HIDDEN, DECIMALS, SCIENTIFIC, NEGATIVE
+        global INCLUDE_HIDDEN
+        self._needs_refresh = False
+        self._sel_timer.stop()
+        if self._report_doc is not App.ActiveDocument:
+            self._restore_axis()
+        self._report_doc = App.ActiveDocument
+        self._report_units = report_settings()
         INCLUDE_HIDDEN = self.hidden.isChecked()
-        p = paths.params()
-        DECIMALS = p.GetInt("MassDecimals", 2) if p.GetBool("MassCustomUnits", False) else units_page_decimals()
-        SCIENTIFIC = p.GetBool("MassScientific", False) and p.GetBool("MassCustomUnits", False)
-        NEGATIVE = p.GetBool("MassNegativeTensor", False)
         self._material()
         self.com.blockSignals(True)
         self.com.setChecked(self._has_com())
@@ -1367,10 +1524,17 @@ class MassPropertiesDialog(QtWidgets.QDialog):
                 part_name = material.current(doc)[1]
             except Exception:
                 part_name = None
-            self.text.setPlainText(report(objs, title, self._stored(), over=overrides(doc), part_name=part_name,
-                                          frame=frame, frame_label=label if frame is not None else None, weld=weld))
+            # The text and the triad measure the same selection. A
+            # report frame changes the text only, never the model axes.
+            density = self._stored()
+            measured = compute(objs, density)
+            over = overrides(doc)
+            result = adjust(measured, over, frame)
+            text = _report(result, objs, title, density, part_name=part_name,
+                           frame_label=label if frame is not None else None, weld=weld, settings=self._report_units)
+            set_report_text(self.text, text)
             if self.isVisible():
-                shown = adjust(compute(objs, self._stored()), overrides(doc), None)   # the triad stays in model space
+                shown = result if frame is None else adjust(measured, over)
                 if shown is not None:
                     shown["shapes"] = [o.Shape for o in objs]
                 self.triad.show(shown)
@@ -1383,7 +1547,9 @@ class MassPropertiesDialog(QtWidgets.QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
-        from . import safe_later as _sl; _sl.later(0, self.refresh, self, "com")
+        from . import safe_later
+        self._needs_refresh = True
+        safe_later.later(0, lambda: self.isVisible() and self._needs_refresh and self.refresh(), self, "com")
         self._axis(self._axis_on())
 
     def _items_menu(self, pos):
@@ -1430,8 +1596,9 @@ def show(parent=None):
     global _dialog
     if _dialog is None:
         _dialog = MassPropertiesDialog(parent)
-    _dialog.refresh()
+    # Refresh once after showing so this pass can also draw the triad.
     _dialog.show()
+    _dialog.refresh()
     _dialog.raise_()
     _dialog.activateWindow()
     return _dialog

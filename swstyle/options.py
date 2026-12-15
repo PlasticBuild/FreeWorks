@@ -258,7 +258,7 @@ def _own_system_pages():
         x.text = "Background"
         x.choices = [(t, v) for t, v in x.choices if v != "AMOLED" or _read_theme() == "AMOLED"]
     general = [(h, [x for x in xs if x not in looks]) for h, xs in general]
-    pack = Choice("Mod/FreeWorks", iconpacks.KEY, iconpacks.RECOLORED, "Icon pack", iconpacks.CHOICES,
+    pack = Choice("Mod/FreeWorks", iconpacks.KEY, iconpacks.DEFAULT, "Icon pack", iconpacks.CHOICES,
                   read=iconpacks.selection, write=iconpacks.select)
     colors = [(None, [pack] + looks)]
     return [

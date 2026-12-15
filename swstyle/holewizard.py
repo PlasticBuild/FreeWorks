@@ -39,9 +39,26 @@ MESSAGE = ("Select the flat face for the holes.\n"
            "Then click once for each hole, and exit the sketch when done.")
 
 _pending = {}
+_targets = {}  # Names can be reused before the next Positions timer fires.
 _own = set()  # sketch name -> document name, sketches whose close starts a Hole
 _specs = {}    # sketch name -> the Type tab's choices (SolidWorks order)
 _timer = None
+_choices = {}  # Options belong to the current new sketch, never to the saved hole type.
+
+
+class _Choices:
+    def __init__(self):
+        self.normal = True
+        self.construction = False
+        self.skipped = set()
+        self.rows = []
+        self.convert = []
+
+
+def choices(sketch):
+    if _pending.get(sketch.Name) == sketch.Document.Name:
+        return _choices.get(sketch.Name)
+    return None
 
 
 def handles(native):
@@ -51,7 +68,9 @@ def handles(native):
 def forget(name):
     """Another feature took the sketch over: no Hole follows its close."""
     _pending.pop(name, None)
+    _targets.pop(name, None)
     _specs.pop(name, None)
+    _choices.pop(name, None)
 
 
 def run(native):
@@ -67,6 +86,7 @@ def run(native):
         selection = Gui.Selection.getSelectionEx()
     except Exception:
         return False
+    _clicks.clear()  # no face click survives a previous wizard
     face = None
     if selection:
         entry = selection[-1]
@@ -149,11 +169,72 @@ _clicks = {}
 
 def note_click(obj, sub, point):
     """Where the face was clicked: SolidWorks puts the first hole there (pkg148)."""
-    _clicks[(obj.Document.Name, obj.Name, sub)] = App.Vector(point)
+    _clicks.clear()
+    # Selection without a 3D pick also reports (0, 0, 0). Ask for Positions in that case.
+    if point is not None and App.Vector(point).Length > 0:
+        _clicks[(obj.Document.Name, obj.Name, sub)] = App.Vector(point)
+
+
+def take_click(obj, sub):
+    return _clicks.pop((obj.Document.Name, obj.Name, sub), None)
+
+
+def type_pick(body, obj, sub):
+    """Consume only a point on the current body's flat support, in world coordinates."""
+    point = take_click(obj, sub)
+    if point is None or not sketchstart._is_flat(obj, sub) or holespec._body_of(obj) != body:
+        return None
+    try:
+        import Part
+        local = holespec._plane(body).inverse().multVec(point)
+        face = obj.Shape.getElement(sub)
+        # The displayed mesh and a floating point pick can differ slightly.
+        if face.distToShape(Part.Vertex(local))[0] <= 1e-3:
+            return point
+    except Exception as error:
+        _fw_log("holewizard.py:type-pick", error)
+    return None
+
+
+def make_at_pick(body, obj, sub, point, spec):
+    """Build an editable face-attached sketch and its hole as one native undo step."""
+    import Part
+    doc = body.Document
+    if doc != App.ActiveDocument or doc.HasPendingTransaction:
+        raise ValueError("Finish the current edit before creating the hole.")
+    if obj.Document != doc or holespec._body_of(obj) != body:
+        raise ValueError("Select a face on the current body.")
+    doc.openTransaction("Hole Wizard")
+    transaction_id = holespec.HoleSpecPanel._transaction_id
+    owner = transaction_id(doc)
+    try:
+        sketch = body.newObject(SKETCH, "Sketch")
+        sketch.AttachmentSupport = [(obj, sub)]
+        sketch.MapMode = "FlatFace"
+        doc.recompute()
+        local = holespec._plane(sketch).inverse().multVec(point)
+        if abs(local.z) > 1e-3 or not sketch.isValid():
+            raise ValueError("Select a point on a flat face.")
+        sketch.addGeometry(Part.Point(App.Vector(local.x, local.y, 0)))
+        doc.recompute()
+        hole = holespec.make(sketch, spec, in_transaction=True)
+        if (hole is None or not hole.isValid() or hole.Shape.isNull()
+                or not body.Tip.isValid() or body.Tip.Shape.isNull()
+                or body.Tip.Shape.Volume >= obj.Shape.Volume):
+            raise ValueError("The hole did not cut the part. Check the size, direction and position.")
+        if not owner or transaction_id(doc) != owner:
+            raise ValueError("The edit changed. Check the feature before trying again.")
+        doc.commitTransaction()
+    except Exception:
+        if owner and transaction_id(doc) == owner:
+            doc.abortTransaction()
+            doc.recompute()
+        raise
+    return hole
 
 
 def _first_point(obj, sub, sketch):
-    point = _clicks.pop((obj.Document.Name, obj.Name, sub), None)
+    point = take_click(obj, sub)
     if point is None or sketch is None or sketch.Name not in _own:
         return
     try:
@@ -165,9 +246,19 @@ def _first_point(obj, sub, sketch):
         App.Console.PrintLog("Hole Wizard first point: %s\n" % error)
 
 
-def start_on_face(obj, sub, spec=None):
+def finish_from_type(sketch, spec, options):
+    """Use the same conversion and grouped Undo as accepting the Positions tab."""
+    name = sketch.Name
+    _pending[name] = sketch.Document.Name
+    _targets[name] = sketch
+    _specs[name] = spec
+    _choices[name] = options
+    _watch()
+
+
+def start_on_face(obj, sub, spec=None, options=None):
     doc = obj.Document
-    if spec is not None:
+    if spec is not None and options is None:
         _start[doc.Name] = len(doc.UndoNames)   # pkg463: the wizard's steps from here undo as one
     Gui.Selection.clearSelection()
     if obj.TypeId == SKETCH and not sub:
@@ -189,18 +280,24 @@ def start_on_face(obj, sub, spec=None):
         _own.add(sketch.Name)   # made here: an empty one is discarded on exit
         _first_point(obj, sub, sketch)
     _pending[sketch.Name] = doc.Name
+    _targets[sketch.Name] = sketch
     if spec is not None:
         _specs[sketch.Name] = spec
+        if sketch.Name in _own and spec.get("kind") in holespec.KINDS:
+            _choices[sketch.Name] = options if options is not None else _Choices()
         Gui.getMainWindow().statusBar().showMessage(
             "Hole Position: click once for each hole, then exit the sketch.", 8000)
-    QtCore.QTimer.singleShot(300, lambda: Gui.runCommand("Sketcher_CreatePoint", 0))
+    def start_point(name=sketch.Name):
+        if _targets.get(name) is sketch and _editing() is sketch:
+            Gui.runCommand("Sketcher_CreatePoint", 0)
+    QtCore.QTimer.singleShot(300, start_point)
     _watch()
     if spec is not None:
         # SolidWorks keeps the Hole Specification PM (Positions tab, OK) in the pane meanwhile
-        def page(s=sketch, sp=spec):
+        def page(s=sketch, sp=spec, name=sketch.Name):
             try:
                 from . import holeposition
-                if _editing() is s:
+                if _targets.get(name) is s and _editing() is s:
                     holeposition.open_for(s, sp)
                     # hwpos-01: FreeWorks' Point tool places the holes (inference lines, model-edge snaps and their
                     # relations, as SolidWorks' Positions); the Hole Position page hosts it (HOSTS_TOOLS)
@@ -231,21 +328,35 @@ _observer = []
 _busy = []
 
 
-def _steps(doc_name, kind, count):
-    doc = App.listDocuments().get(doc_name)
-    if doc is None:
+def _queue_steps(doc, group, kind):
+    # A new edit or another undo may arrive before the event loop runs.
+    # Never apply the remainder of a group to a different history.
+    name = doc.Name
+    undo, redo = list(doc.UndoNames), list(doc.RedoNames)
+    group["state"] = "pending"
+    QtCore.QTimer.singleShot(0, lambda: _steps(doc, name, group, kind, undo, redo))
+
+
+def _steps(doc, name, group, kind, undo, redo):
+    if _groups.get(name) is not group:
         return
     _busy.append(1)
     try:
-        for _i in range(count):
-            names = doc.UndoNames if kind == "undo" else doc.RedoNames
-            if not names:
-                break
+        source, target = (undo, redo) if kind == "undo" else (redo, undo)
+        for _i in range(group["extra"]):
+            if (not source or App.listDocuments().get(name) is not doc
+                    or doc.HasPendingTransaction or list(doc.UndoNames) != undo
+                    or list(doc.RedoNames) != redo or _groups.get(name) is not group):
+                return
             doc.undo() if kind == "undo" else doc.redo()
+            target.insert(0, source.pop(0))
+        group["state"] = "undone" if kind == "undo" else "done"
     except Exception as _fw_err:
         _fw_log("holewizard.py:one-step", _fw_err)
     finally:
         _busy.pop()
+        if group["state"] == "pending" and _groups.get(name) is group:
+            _groups.pop(name, None)
     try:
         doc.recompute()
     except Exception as _fw_err:
@@ -260,15 +371,13 @@ class _UndoWatch:
         if not doc.RedoNames or doc.RedoNames[0] != "Hole Wizard" or doc.getObject(g["hole"]) is not None:
             _groups.pop(doc.Name, None)     # another step was undone: the group is gone
             return
-        g["state"] = "undone"
-        QtCore.QTimer.singleShot(0, lambda n=doc.Name, k=g["extra"]: _steps(n, "undo", k))
+        _queue_steps(doc, g, "undo")
 
     def slotRedoDocument(self, doc):
         g = _groups.get(doc.Name)
         if _busy or g is None or g["state"] != "undone":
             return
-        g["state"] = "done"
-        QtCore.QTimer.singleShot(0, lambda n=doc.Name, k=g["extra"]: _steps(n, "redo", k))
+        _queue_steps(doc, g, "redo")
 
     def slotDeletedDocument(self, doc):
         _groups.pop(doc.Name, None)
@@ -300,14 +409,20 @@ def _tick():
         _timer.stop()
         return
     editing = _editing()
-    editing_name = editing.Name if editing is not None else None
     for name in list(_pending):
-        if name == editing_name:
+        target = _targets.get(name)
+        if target is not None and target is editing:
             continue
-        doc = App.getDocument(_pending.pop(name))
+        doc_name = _pending.pop(name)
+        doc = App.listDocuments().get(doc_name)
+        _targets.pop(name, None)
         spec = _specs.pop(name, None)
+        options = _choices.pop(name, None)
         sketch = doc.getObject(name) if doc is not None else None
-        if sketch is None:
+        if (sketch is None or sketch is not target or doc != App.ActiveDocument
+                or editing is not None or doc.HasPendingTransaction):
+            _own.discard(name)
+            _start.pop(doc_name, None)
             continue
         if not sketch.Geometry:
             if name in _own:
@@ -317,7 +432,11 @@ def _tick():
         own = name in _own
         _own.discard(name)
         if own and spec is not None:
-            endpoint_positions(sketch)
+            if options is not None and not _position_plan(sketch, options=options)[0]:
+                App.Console.PrintWarning("No hole positions selected. The sketch was kept.\n")
+                _start.pop(doc.Name, None)
+                continue
+            endpoint_positions(sketch, options=options)
         try:
             if Gui.Control.activeDialog():
                 continue  # Something else opened on the sketch already.
@@ -330,49 +449,126 @@ def _tick():
                 _one_step(doc, hole, len(doc.UndoNames) - 1 - base)
             if hole is not None:
                 Gui.Selection.clearSelection()
-                Gui.Selection.addSelection(hole)
             continue
         Gui.Selection.clearSelection()
         Gui.Selection.addSelection(sketch)
         QtCore.QTimer.singleShot(0, lambda: Gui.runCommand(NATIVE, 0))
 
 
-def endpoint_positions(sketch, tol=1e-6):
+class _Nearby:
+    """Small sketches scan directly. Large ones test distances only in nearby cells."""
+
+    def __init__(self, source, tol, expected):
+        self.tol = tol
+        self.cells = None
+        if expected > 24 and tol > 0:
+            self.cells = {}
+            self.scale = 0.5 / tol
+            self.points = []
+            for p in source:
+                self.add(p)
+        else:
+            self.points = list(source)
+
+    def key(self, p):
+        from math import floor
+        return floor(p.x * self.scale), floor(p.y * self.scale)
+
+    def add(self, p):
+        if self.cells is None:
+            self.points.append(p)
+        else:
+            self.cells.setdefault(self.key(p), []).append(p)
+
+    def contains(self, p):
+        if self.cells is None:
+            return any((p - q).Length < self.tol for q in self.points)
+        x, y = self.key(p)
+        for i in (x, x - 1, x + 1):
+            for j in (y, y - 1, y + 1):
+                for q in self.cells.get((i, j), ()):
+                    if (p - q).Length < self.tol:
+                        return True
+        return False
+
+
+def _position_plan(sketch, tol=1e-6, options=None):
+    """Read the same centers for the live preview and for conversion on sketch exit."""
+    import Part
+    geos = list(sketch.Geometry)
+    taken, direct, arcs, curves, guides = [], [], [], [], []
+    normal = options is None or options.normal
+    construction = options is not None and options.construction
+    for i, g in enumerate(geos):
+        auxiliary = sketch.getConstruction(i)
+        enabled = construction if auxiliary else normal
+        if isinstance(g, (Part.Point, Part.Circle)):
+            p = App.Vector(g.X, g.Y, 0) if isinstance(g, Part.Point) else App.Vector(g.Center)
+            direct.append((p, i, auxiliary, enabled))
+            if enabled:
+                taken.append(p)
+        elif isinstance(g, Part.ArcOfCircle):
+            if enabled:
+                arcs.append(i)
+            if not auxiliary:
+                guides.append(i)
+        elif hasattr(g, "StartPoint") and hasattr(g, "EndPoint"):
+            if enabled:
+                curves.append(i)
+            if not auxiliary:
+                guides.append(i)
+    arc_ends = []
+    for i in arcs:
+        arc_ends += [App.Vector(geos[i].StartPoint), App.Vector(geos[i].EndPoint)]
+    wanted = [(App.Vector(geos[i].Center), i, 3) for i in arcs]
+    ends = _Nearby(arc_ends, tol, len(arc_ends)) if curves and arcs else None
+    for i in curves:
+        for pos, p in ((1, App.Vector(geos[i].StartPoint)), (2, App.Vector(geos[i].EndPoint))):
+            if ends is not None and ends.contains(p):
+                continue            # a slot's side meets its end arc there: the arc's centre drills
+            wanted.append((p, i, pos))
+    additions = []
+    used = _Nearby(taken, tol, len(taken) + len(wanted)) if wanted else None
+    for p, guide, pos in wanted:
+        if used.contains(p):
+            continue
+        used.add(p)
+        taken.append(p)
+        additions.append((p, guide, pos))
+    if options is None:
+        return taken, additions, guides, geos
+    # Key by geometry ID and end number, so edits to the driving dimensions
+    # retain the same skipped instances. Deduplicate before applying skips.
+    positions, included, rows, convert = [], [], [], []
+    def keep(p, i, pos):
+        key = (sketch.getGeometryId(i), pos)
+        rows.append((key, p))
+        if key in options.skipped:
+            return False
+        positions.append(p)
+        return True
+    for p, i, auxiliary, enabled in direct:
+        drill = enabled and keep(p, i, 0)
+        if auxiliary == drill:
+            convert.append((i, not drill))
+    for p, i, pos in additions:
+        if keep(p, i, pos):
+            included.append((p, i, pos))
+    options.rows, options.convert = rows, convert
+    return positions, included, guides, geos
+
+
+def endpoint_positions(sketch, tol=1e-6, options=None):
     """SolidWorks 2024's Hole Wizard positions from sketch geometry: each line, spline or open
     curve drawn in the Positions sketch puts a hole on its end points, each arc (a slot's ends
     too) on its centre, and the curve itself turns to construction so only the points drill.
     Circles and points stay holes as they are. Returns the number of points added."""
-    import Part
-    geos = list(sketch.Geometry)
-    taken = [App.Vector(g.X, g.Y, 0) for i, g in enumerate(geos)
-             if isinstance(g, Part.Point) and not sketch.getConstruction(i)]
-    taken += [App.Vector(g.Center) for i, g in enumerate(geos)
-              if isinstance(g, Part.Circle) and not sketch.getConstruction(i)]
-    arcs, curves = [], []
-    for i, g in enumerate(geos):
-        if sketch.getConstruction(i) or isinstance(g, (Part.Point, Part.Circle)):
-            continue
-        if isinstance(g, Part.ArcOfCircle):
-            arcs.append(i)
-        elif hasattr(g, "StartPoint") and hasattr(g, "EndPoint"):
-            curves.append(i)
-    arc_ends = []
-    for i in arcs:
-        arc_ends += [App.Vector(geos[i].StartPoint), App.Vector(geos[i].EndPoint)]
-    wanted = [App.Vector(geos[i].Center) for i in arcs]
-    for i in curves:
-        for p in (App.Vector(geos[i].StartPoint), App.Vector(geos[i].EndPoint)):
-            if any((p - q).Length < tol for q in arc_ends):
-                continue            # a slot's side meets its end arc there: the arc's centre drills
-            wanted.append(p)
-    added = 0
-    for p in wanted:
-        if any((p - q).Length < tol for q in taken):
-            continue
-        sketch.addGeometry(Part.Point(App.Vector(p.x, p.y, 0)))
-        taken.append(p)
-        added += 1
-    for i in arcs + curves:
+    import Part, Sketcher
+    _, additions, guides, geos = _position_plan(sketch, tol, options)
+    if options is not None:
+        for i, auxiliary in options.convert:
+            sketch.setConstruction(i, auxiliary)
+    for i in guides:
         try:
             sketch.setConstruction(i, True)
         except Exception:
@@ -380,6 +576,18 @@ def endpoint_positions(sketch, tol=1e-6):
                 sketch.toggleConstruction(i)
             except Exception as _fw_err:
                 _fw_log("holewizard.py:298", _fw_err)
-    if arcs or curves:
+    links = []
+    # Set the guides first, while the sketch is small. Insert all new
+    # centers in one geometry update and link the returned indices.
+    points = [Part.Point(App.Vector(p.x, p.y, 0)) for p, _, _ in additions]
+    indices = sketch.addGeometry(points) if points else ()
+    for point, (_, guide, pos) in zip(indices, additions):
+        # Keep the generated point on its source when the guide dimensions change.
+        # Existing independent points are left alone, including coincident ones.
+        if isinstance(geos[guide], (Part.LineSegment, Part.ArcOfCircle)):
+            links.append(Sketcher.Constraint("Coincident", point, 1, guide, pos))
+    if links:
+        sketch.addConstraint(links)
+    if guides or (options is not None and options.convert):
         sketch.Document.recompute()
-    return added
+    return len(additions)

@@ -27,6 +27,7 @@ def _fw_log(site, err):
 
 
 import math
+import struct
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -81,10 +82,13 @@ def concentric_distance_on():
 def _relation_glyph(sketch, sub):
     """True when sub (ConstraintN) is a relation, not a dimension."""
     try:
-        c = sketch.Constraints[int(sub[10:]) - 1]
+        index = int(sub[10:]) - 1
+        if index < 0:
+            return False
+        c = sketch.Constraints[index]
     except Exception:
         return False
-    return c.Type not in ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle", "Weight")
+    return c.Type not in DIMENSIONAL
 
 class Pick:
     """A sketch point or curve, with the original model target for an automatic reference."""
@@ -326,6 +330,26 @@ def distance_type_for(pnt1, pnt2, pos):
     return None
 
 
+def _arc_label_distance(arc, to):
+    # Arc parameters are angles in the circle's own coordinate frame.
+    center = arc.Location if hasattr(arc, 'Location') else arc.Center
+    radial = arc.value((arc.FirstParameter + arc.LastParameter) * 0.5) - center
+    return (to - center).dot(radial) / arc.Radius
+
+
+_label_float = struct.Struct("f")
+
+
+def _same_label(stored, wanted):
+    """Sketcher stores both label coordinates as single-precision floats."""
+    if stored == wanted:
+        return True
+    try:
+        return _label_float.pack(stored) == _label_float.pack(wanted)
+    except (OverflowError, struct.error):
+        return False
+
+
 def label_for(sketch, c, to_pos, offset=0.0):
     """(LabelDistance, LabelPosition or None) that puts dimension c at to_pos (moveConstraint)."""
     t = c.Type
@@ -359,7 +383,11 @@ def label_for(sketch, c, to_pos, offset=0.0):
                     between = v.Length
                     if between > 0:
                         v.normalize()
-                    if between >= r1 and between >= rad:
+                    if between == 0:
+                        # The Sketcher viewer takes both points on the positive
+                        # X ray for concentric circles, in constraint order.
+                        p1, p2 = ct1 + V(r1, 0, 0), ct + V(rad, 0, 0)
+                    elif between >= r1 and between >= rad:
                         p1, p2 = ct1 + v * r1, ct - v * rad
                     elif r1 > rad:
                         p1, p2 = ct1 + v * r1, ct + v * rad
@@ -381,12 +409,9 @@ def label_for(sketch, c, to_pos, offset=0.0):
             if is_line(g):
                 p1, p2 = g.StartPoint, g.EndPoint
             elif is_arc(g):
-                center = g.Center
-                a0, a1 = g.FirstParameter, g.LastParameter
                 if t == "Distance":  # arc length
-                    mid = (a0 + a1) / 2
-                    v = to - center
-                    return v.x * math.cos(mid) + v.y * math.sin(mid), None
+                    return _arc_label_distance(g, to), None
+                center = g.Location if hasattr(g, "Location") else g.Center
                 p1 = center
                 angle = math.atan2(to.y - p1.y, to.x - p1.x)
                 r = g.Radius
@@ -443,9 +468,20 @@ def label_for(sketch, c, to_pos, offset=0.0):
             p0 = (g.StartPoint + g.EndPoint) * 0.5
             return 0.5 * (to - p0).Length, None
         if is_arc(g):
-            mid = (g.FirstParameter + g.LastParameter) / 2
-            v = to - g.Center
-            return 0.5 * (v.x * math.cos(mid) + v.y * math.sin(mid)), None
+            return 0.5 * _arc_label_distance(g, to), None
+    return None
+
+
+def _target_bounds(g):
+    """Conservative sketch-plane bounds. Leave other curves to exact picking."""
+    if isinstance(g, Part.LineSegment):
+        a, b = g.StartPoint, g.EndPoint
+        return min(a.x, b.x), max(a.x, b.x), min(a.y, b.y), max(a.y, b.y)
+    if isinstance(g, (Part.Circle, Part.ArcOfCircle)):
+        c, r = g.Center, g.Radius
+        return c.x - r, c.x + r, c.y - r, c.y + r
+    if isinstance(g, Part.Point):
+        return g.X, g.X, g.Y, g.Y
     return None
 
 
@@ -455,7 +491,23 @@ def model_element_at(snapper, pos, radius):
     p = V(pos[0], pos[1], 0)
     best_corner = best_edge = radius
     corner = edge = None
-    for i, (_obj, el) in enumerate(snapper.model_targets()):
+    targets = snapper.model_targets()
+    # Snapper replaces the list whenever it rebuilds projected geometry.
+    # Keep original indices for the external reference added on click.
+    bounds = None
+    if len(targets) >= 32:
+        cached = getattr(snapper, "_dimension_bounds", None)
+        if cached is None or cached[0] is not targets or len(cached[1]) != len(targets):
+            cached = (targets, [_target_bounds(el.geometry) for _, el in targets])
+            snapper._dimension_bounds = cached
+        bounds = cached[1]
+    x, y = pos[0], pos[1]
+    pad = radius + 1e-7
+    for i, (_obj, el) in enumerate(targets):
+        if bounds is not None and bounds[i] is not None:
+            left, right, bottom, top = bounds[i]
+            if x < left - pad or x > right + pad or y < bottom - pad or y > top + pad:
+                continue
         gid = S.MODEL_BASE - i
         g = el.geometry
         ends = []
@@ -511,16 +563,19 @@ def same_place(sketch, geo1, pos1, geo2, pos2):
         return False
 
 
-def element_under(sketch, p, radius, skip=()):
+def element_under(sketch, p, radius, skip=(), *, points_only=False):
     """The sketch point or curve within radius of p (sketch coordinates) as a Pick: what lies
     under a dimension's label that follows the pointer (SolidWorks picks through the label of
     the dimension being made)."""
     at = V(p[0], p[1], 0)
     best = None
     try:
-        for v in range(10000):
+        from itertools import count
+        # FreeCAD terminates the vertex table with GEO_UNDEF. Large
+        # sketches can have more than 10,000 selectable endpoints.
+        for v in count():
             geo, pos = sketch.getGeoVertexIndex(v)
-            if geo == UNDEF or (geo == -2000):
+            if geo == UNDEF:
                 break
             if geo < 0 or geo in skip:
                 continue
@@ -531,11 +586,33 @@ def element_under(sketch, p, radius, skip=()):
         _fw_log("fwsketch/dimension.py:480", _fw_err)
     if best is not None:
         return best[1]
+    if points_only:
+        return None
+    vertex = None
     for i, g in enumerate(sketch.Geometry):
         if i in skip or isinstance(g, Part.Point):
             continue
         try:
-            d = g.toShape().distToShape(Part.Vertex(at))[0]
+            # Avoid constructing a pair of OCC shapes for every simple
+            # sketch edge. Keep arc limits and spline extrema with OCC.
+            if isinstance(g, Part.LineSegment):
+                start = g.StartPoint
+                span = g.EndPoint - start
+                squared = span.dot(span)
+                if not squared:
+                    continue
+                offset = at - start
+                t = max(0.0, min(1.0, offset.dot(span) / squared))
+                d = (offset - span * t).Length
+            elif isinstance(g, Part.Circle):
+                offset = at - g.Center
+                normal = g.Axis
+                height = offset.dot(normal)
+                d = math.hypot((offset - normal * height).Length - g.Radius, height)
+            else:
+                if vertex is None:
+                    vertex = Part.Vertex(at)
+                d = g.toShape().distToShape(vertex)[0]
         except Exception:
             continue
         if d <= radius and (best is None or d < best[0]):
@@ -547,7 +624,7 @@ def outline(g):
     if is_line(g):
         return [(g.StartPoint.x, g.StartPoint.y), (g.EndPoint.x, g.EndPoint.y)]
     if is_arc(g):
-        return geom.arc_points((g.Center.x, g.Center.y), g.Radius, g.FirstParameter, g.LastParameter - g.FirstParameter)
+        return geom.sketch_arc_points(g)
     if is_circle(g):
         return geom.circle_points((g.Center.x, g.Center.y), g.Radius)
     return []
@@ -562,6 +639,10 @@ def _close_tool_page():
         page = sketchtoolpm.current()
         if isinstance(page, nativepms._ToolOptionsPage):
             page.taken_over()
+        elif page is not None:
+            from .. import holeposition
+            if isinstance(page, holeposition.HolePositionPage):
+                page.yield_to_tool()
     except Exception as error:
         App.Console.PrintLog("FreeCAD Smart Dimension: old tool page: %s\n" % error)
 
@@ -588,6 +669,7 @@ class DimensionTool(SketchTool):
         self.picks = {k: [] for k in KINDS}
         self.mode = FIRST
         self.special = NO_SPECIAL
+        self._side_diameter = None
         self.indexes = []            # constraints being placed
         self.over_defining = []      # of those, the ones made driven because they would over-define
         self.last_pos = (0.0, 0.0)
@@ -596,6 +678,7 @@ class DimensionTool(SketchTool):
         self.model_highlight = None
         self.hover_pending = False
         self.open = False            # a transaction of ours is open
+        self._transaction_id = None
         self._finalizing = False
         self.initial = list(initial)
         self.placed = []             # (type, value, driving) per placed dimension, for tests
@@ -631,6 +714,8 @@ class DimensionTool(SketchTool):
     def _initial_later(self):
         if TB.active() is not self:
             return
+        if self._another_edit():
+            return
         self.ensure_open()
         self.handle_initial_selection()
         try:
@@ -646,7 +731,13 @@ class DimensionTool(SketchTool):
             self.model_highlight = None
         try:
             if self.open:
-                self.abort()
+                # slotResetEdit queues end(). Another tool can already own
+                # the active transaction, even in the very same document.
+                if self._transaction_id is not None and self._transaction_id == self._current_id():
+                    self.abort()
+                else:
+                    self.open = False
+                    return
         finally:
             super().end()       # crash hunt 12-10: always, so a closed document never leaves this tool "running"
         try:
@@ -664,11 +755,33 @@ class DimensionTool(SketchTool):
         self.reset_tool()
 
     # --- transactions ----------------------------------------------------------------------------
+    def _current_id(self):
+        try:
+            # App.getActiveTransaction only reports the foreground document.
+            # The document ID also covers a booked, still-empty preview.
+            if hasattr(self.doc, "getBookedTransactionID"):
+                return self.doc.getBookedTransactionID() or None
+            active = App.getActiveTransaction()
+            return active[1] if active else None
+        except Exception as error:
+            _fw_log("dimension.py:transaction id", error)
+            return None
+
+    def _another_edit(self):
+        if App.ActiveDocument != self.doc:
+            return True
+        active = self._current_id()
+        return active is not None and (not self.open or active != self._transaction_id)
+
     def open_command(self, name):
         if self.open:
             self.abort()
+        # A new preview can have identical picks after an unpick or
+        # a mode change. A right-click applies only to the old preview.
+        self.orient_lock = None
         self.doc.openTransaction(name)
         try:
+            self._transaction_id = self._current_id()
             self.open = True
         except BaseException:
             try:
@@ -690,6 +803,11 @@ class DimensionTool(SketchTool):
             self.open_command(name)
 
     def abort(self):
+        self.orient_lock = None
+        owner = self._transaction_id
+        if not self.open or owner is None or self._current_id() != owner:
+            self.open = False
+            return
         # abortCommand: close FreeCAD's active transaction too, even when nothing was changed yet,
         # otherwise the next change anywhere (a recompute) opens a "Dimension" undo step on its own
         if self.open:
@@ -699,7 +817,8 @@ class DimensionTool(SketchTool):
             except Exception as _fw_err:        # the document closed under the tool (crash hunt 12-10)
                 _fw_log("fwsketch/dimension.py:abort", _fw_err)
         try:
-            App.closeActiveTransaction(True)
+            if App.ActiveDocument == self.doc and self._current_id() == owner:
+                App.closeActiveTransaction(True, owner)
         except Exception as _fw_err:
             _fw_log("fwsketch/dimension.py:620", _fw_err)
         try:
@@ -708,11 +827,16 @@ class DimensionTool(SketchTool):
             _fw_log("fwsketch/dimension.py:624", _fw_err)
 
     def commit(self):
-        if self.open:
-            self.doc.commitTransaction()
+        self.orient_lock = None
+        owner = self._transaction_id
+        if not self.open or owner is None or self._current_id() != owner:
             self.open = False
+            return
+        self.doc.commitTransaction()
+        self.open = False
         try:
-            App.closeActiveTransaction(False)
+            if App.ActiveDocument == self.doc and self._current_id() == owner:
+                App.closeActiveTransaction(False, owner)
         except Exception as _fw_err:
             _fw_log("fwsketch/dimension.py:633", _fw_err)
 
@@ -723,10 +847,13 @@ class DimensionTool(SketchTool):
         self.unselect_model_picks()
         self.open_command(name)
         self.restore_model_picks()
+        self._side_diameter = None
         self.indexes = []
         self.over_defining = []
 
     def reset_tool(self):
+        if self._another_edit():
+            return
         self.diam_watch = None
         self.clear_hover()
         self.abort()
@@ -735,6 +862,7 @@ class DimensionTool(SketchTool):
         except Exception as _fw_err:
             _fw_log("fwsketch/dimension.py:652", _fw_err)
         self.open_command("Dimension")
+        self._side_diameter = None
         self.indexes = []
         self.over_defining = []
         self.special = NO_SPECIAL
@@ -763,7 +891,7 @@ class DimensionTool(SketchTool):
         if (obj is self.viewport or obj is self.quarter) and t == QtCore.QEvent.MouseMove:
             if self._other_down or TB.other_buttons(event):
                 return False
-            self._move()
+            self._move(self._global(event))
             return False  # FreeCAD still preselects what is under the pointer: the picks use it
         return super()._filter(obj, event)
 
@@ -774,7 +902,8 @@ class DimensionTool(SketchTool):
         if self._press is None:
             return
         self._press = None
-        pixel = self.view.getCursorPos()
+        at = getattr(self, "_release_at", None)
+        pixel = self.event_pixel(at) if at is not None else self.view.getCursorPos()
         p = self.plane_point(*pixel)
         if p is None:
             return
@@ -800,13 +929,19 @@ class DimensionTool(SketchTool):
             _close_dimension_page()
 
     def cycle_mode(self):
+        if self._another_edit():
+            return
         self.mode = {FIRST: SECOND, SECOND: THIRD, THIRD: FOURTH, FOURTH: FIFTH}.get(self.mode, FIRST)
         self.make_constraint(self.last_pos)
 
-    def _move(self):
-        if TB.active() is not self or self.scene is None:
+    def _move(self, at=None):
+        if TB.active() is not self or self.scene is None or self._another_edit():
             return
-        p, px = self.pointer()
+        if at is None:
+            p, px = self.pointer()
+        else:
+            pixel = self.event_pixel(at)
+            p, px = self.plane_point(*pixel), self.pixel_size(*pixel)
         if p is None:
             return
         self.last_pos, self.pixel = p, px
@@ -826,6 +961,7 @@ class DimensionTool(SketchTool):
             if now != getattr(self, "diam_now", False):
                 self.make_constraint(p)
         self.move_constraints(p)
+        return True
 
     # --- right-click lock --------------------------------------------------------------------------
     def _pick_key(self):
@@ -968,11 +1104,13 @@ class DimensionTool(SketchTool):
     def release(self, p, forced_pick=None, *, model_pos=None):
         """releaseButton: a pick, an unpick, the placing click, or a click on nothing.
         forced_pick (dragdim-1127): the element pressed at the start of a click-drag, picked as if clicked."""
+        if self._another_edit():
+            return
         self.ensure_open()
         if forced_pick is None and self.pick_count() >= 2 and self.indexes and \
                 not self.arc_other_end(preselected(self.sketch)) and not self.arc_three_points(preselected(self.sketch)):
             self.clear_hover()
-            self.finalize()
+            self._place_release(p, model_pos)
             return
         self.mode = FIRST
         pick = forced_pick if forced_pick is not None else preselected(self.sketch)
@@ -987,13 +1125,10 @@ class DimensionTool(SketchTool):
                 else:
                     # SolidWorks: a dimension's extension line stops short of its point, so the
                     # point it starts from stays pickable (FreeCAD preselects the dimension there)
-                    under = element_under(self.sketch, p, max(px * 6.0, 1e-6))
-                    if under is not None and under.name.startswith("Vertex"):
-                        pick = under
-                    elif under is not None and under.name.startswith("Edge") and _relation_glyph(self.sketch, subs[0]):
-                        # a relation glyph drawn on the entity (Equal on a polygon side): SolidWorks
-                        # keeps the entity pickable there (PC diag150b V8)
-                        pick = under
+                    # Geometric relation symbols can sit directly on an edge.
+                    # Existing dimension labels only allow points through.
+                    pick = element_under(self.sketch, p, max(px * 6.0, 1e-6),
+                                         points_only=not _relation_glyph(self.sketch, subs[0]))
         if pick is None:
             pick, new_reference = self.pick_model(p, model_pos)
         self.clear_hover()
@@ -1007,7 +1142,7 @@ class DimensionTool(SketchTool):
                 self.events.append(("miss", list(Gui.Selection.getPreselection().SubElementNames)))
             except Exception:
                 self.events.append(("miss", None))
-            self.finalize()
+            self._place_release(p, model_pos)
             return
         kind = kind_of(self.sketch, pick.geo, pick.pos)
         if kind is None:
@@ -1476,14 +1611,16 @@ class DimensionTool(SketchTool):
 
     def cts_1ellipse(self, p):
         pick = self.picks[ELLIPSE][0]
-        if pick.geo < 0 or self.forced or not isinstance(geometry_of(self.sketch, pick.geo), Part.Ellipse):
+        if pick.geo < 0 or self.forced or not isinstance(
+                geometry_of(self.sketch, pick.geo), (Part.Ellipse, Part.ArcOfEllipse)):
             return True  # Other conics can still be picked for a two-curve relation.
         self.restart("Dimension ellipse axis")
         sk = self.sketch
-        ellipse = sk.Geometry[pick.geo]
+        curve = sk.Geometry[pick.geo]
+        ellipse = curve.Ellipse if isinstance(curve, Part.ArcOfEllipse) else curve
         major = True  # A preselected curve has no click position.
         if pick.at is not None:
-            delta = V(*pick.at, 0) - ellipse.Center
+            delta = V(*pick.at, 0) - ellipse.Location
             major = (abs(delta.dot(ellipse.XAxis)) / ellipse.MajorRadius >=
                      abs(delta.dot(ellipse.YAxis)) / ellipse.MinorRadius)
         if self.mode == SECOND:
@@ -1493,8 +1630,20 @@ class DimensionTool(SketchTool):
         # Native Sketcher owns the link between the ellipse and its full diameter line.
         # Looking it up by owner and role also handles restored and reordered geometry.
         facades = sk.GeometryFacadeList
-        axis = next((c.First for c in sk.Constraints if c.Type == "InternalAlignment" and
-                     c.Second == pick.geo and 0 <= c.First < len(facades) and facades[c.First].InternalType == role), None)
+        constraints = sk.Constraints
+        axes = {(c.Second, facades[c.First].InternalType): c.First for c in constraints
+                if c.Type == "InternalAlignment" and 0 <= c.First < len(facades)}
+        axis = axes.get((pick.geo, role))
+        if axis is None and not major and isinstance(curve, Part.ArcOfEllipse):
+            # Segment links every arc to one major axis, with one tip of
+            # the source minor axis on each arc. Require both relations.
+            shared = axes.get((pick.geo, "EllipseMajorDiameter"))
+            if shared is not None:
+                tips = {c.First for c in constraints if c.Type == "PointOnObject"
+                        and c.Second == pick.geo and c.FirstPos in (1, 2)}
+                axis = next((line for (owner, kind), line in axes.items()
+                             if kind == role and line in tips
+                             and axes.get((owner, "EllipseMajorDiameter")) == shared), None)
         if axis is None:
             start = 0.0 if major else math.pi / 2
             line = Part.LineSegment(ellipse.value(start), ellipse.value(start + math.pi))
@@ -1508,6 +1657,18 @@ class DimensionTool(SketchTool):
     def cts_2ellipse(self):
         es = self.picks[ELLIPSE]
         types = {type(geometry_of(self.sketch, e.geo)) for e in es}
+        if types == {Part.ArcOfEllipse}:
+            # Segments of one ellipse already share its major diameter.
+            # Reject a redundant Equal before replacing the pending size.
+            selected = {e.geo for e in es}
+            owners = {}
+            facades = self.sketch.GeometryFacadeList
+            for c in self.sketch.Constraints:
+                if (c.Type == "InternalAlignment" and c.Second in selected
+                        and 0 <= c.First < len(facades)
+                        and facades[c.First].InternalType == "EllipseMajorDiameter"):
+                    if owners.setdefault(c.First, c.Second) != c.Second:
+                        return False
         if len(types) == 1:
             self.restart("Add Equality constraint")
             for e in es[1:]:
@@ -1527,8 +1688,14 @@ class DimensionTool(SketchTool):
         if same_place(self.sketch, geo1, pos1, geo2, pos2):
             return      # two points in one place (a point on the origin): no dimension, as SolidWorks
         made = distance_value(self.sketch, geo1, pos1, geo2, pos2)
-        if made is None or abs(made[0]) < 1e-7:
-            return      # a point on the curve, or touching curves: no 0 dimension (as same_place)
+        if made is None:
+            return
+        if made[0] < 1e-7:
+            # A signed overlap is not a gap. Setting a positive datum on
+            # it moves the centres and can change both radii.
+            if made[0] < -1e-7:
+                MB.status("The circle edges intersect. Pick the centers to dimension their spacing.")
+            return
         self.sketch.addConstraint(made[1])
         self.finish_dimension(geo1, geo2, p)
 
@@ -1570,16 +1737,14 @@ class DimensionTool(SketchTool):
         Shift held at the arc's pick, to its near edge (Min) or far edge (Max) by which side of the
         centre the arc was picked on."""
         sk = self.sketch
-        g = geometry_of(sk, c.geo)
         if not c.shift:
             if other.pos != I.NONE:
                 self.create_centre_distance(other.geo, other.pos, c.geo, I.MID, p)
             else:
-                ln = geometry_of(sk, other.geo)
-                value = point_line_distance((g.Center.x, g.Center.y), ln)
-                sk.addConstraint(Sketcher.Constraint("Distance", c.geo, I.MID, other.geo, value))
-                self.finish_dimension(c.geo, other.geo, p)
+                # Apply the same zero-distance check as a point on a line.
+                self.create_distance(c.geo, I.MID, other.geo, I.NONE, p)
             return
+        g = geometry_of(sk, c.geo)
         if other.pos != I.NONE:
             q = sk.getPoint(other.geo, other.pos)
         else:
@@ -1796,10 +1961,14 @@ class DimensionTool(SketchTool):
         fixed = is_fixed(sk, geo1) if geo2 == UNDEF else both_fixed(sk, geo1, geo2)
         if fixed:
             sk.setDriving(index, False)
-        elif self.make_driven_if_over_defining(index):
-            self.over_defining.append(index)
-        self.indexes.append(index)
+        # The same solve supplies the redundancy lists and the geometry
+        # for placement. Only a driving-state change needs another solve.
         sk.solve()
+        if not fixed and self.make_driven_if_over_defining(index):
+            self.over_defining.append(index)
+            sk.solve()
+        self.indexes.append(index)
+        self._labels_dirty = True
         self.place(index, p, offset=False)
 
     def make_driven_if_over_defining(self, index):
@@ -1813,7 +1982,7 @@ class DimensionTool(SketchTool):
         c = sk.Constraints[index]
         if c.Type not in DIMENSIONAL or not c.Driving:
             return False
-        sk.solve()
+        # finish_dimension has just solved this constraint.
         listed = index + 1
         if listed not in sk.RedundantConstraints and listed not in sk.ConflictingConstraints \
                 and listed not in getattr(sk, "PartiallyRedundantConstraints", []):
@@ -1837,14 +2006,26 @@ class DimensionTool(SketchTool):
             c = sk.Constraints[index]
         except Exception:
             return
+        if c.Type == "Diameter" and c.First >= 0 and offset:
+            from .. import dimdisplay
+            self._side_diameter = None
+            g = geometry_of(sk, c.First)
+            if is_circle(g) and dimdisplay.side_projection(V(p[0], p[1], 0) - g.Center, g.Radius):
+                # Keep the cursor position in polar form. The view offset is for
+                # text beyond a radial leader, not for a line between tangents.
+                self._side_diameter = index
+                offset = False
         found = label_for(sk, c, p, self.view_offset() if offset else 0.0)
         if found is None:
             return
         distance, position = found
         try:
-            sk.setLabelDistance(index, distance)
-            if position is not None:
+            if not _same_label(c.LabelDistance, distance):
+                sk.setLabelDistance(index, distance)
+                self._labels_dirty = True
+            if position is not None and not _same_label(c.LabelPosition, position):
                 sk.setLabelPosition(index, position)
+                self._labels_dirty = True
         except Exception as _fw_err:
             _fw_log("fwsketch/dimension.py:1613", _fw_err)
 
@@ -1865,9 +2046,16 @@ class DimensionTool(SketchTool):
                 a = self.picks[POINT][0]
                 q = sk.getPoint(a.geo, a.pos)
                 at = (p[0], q.y) if index == last else (q.x, p[1])
-            self.place(index, at, offset=True)
+            # A projected size follows the pointer on either side of
+            # the sketch. Applying the view offset here shifted both
+            # preview and placement by about 25 px, even at high zoom.
+            projected = c.Type in ("DistanceX", "DistanceY") and self.special != BLOCK
+            self.place(index, at, offset=not projected)
+        if not getattr(self, "_labels_dirty", False):
+            return
         try:
             sk.solve()   # FreeCAD redraws the dimensions on the solver's signal (moveConstraint's draw)
+            self._labels_dirty = False
         except Exception as _fw_err:
             _fw_log("fwsketch/dimension.py:1636", _fw_err)
 
@@ -1935,6 +2123,25 @@ class DimensionTool(SketchTool):
                 self.create_distance_xy(wanted, pts[0].geo, pts[0].pos, pts[1].geo, pts[1].pos, p)
 
     # --- the placing click ------------------------------------------------------------------------------
+    def _place_release(self, p, model_pos):
+        # The last move can be coalesced. A placing click must still pick
+        # the projection and label position at release. Leave programmatic
+        # picks and the right-click orientation lock alone.
+        if (model_pos is not None and self.indexes and not self.aborted()
+                and not self._finalizing and not MB.editor_open()):
+            if self.special == LINE_OR_POINTS_DISTANCE:
+                self.last_pos = p
+                if not self.orientation_locked():
+                    self.update_distance_type(p)
+                self.move_constraints(p)
+            elif len(self.indexes) == 1:
+                kind = self.sketch.Constraints[self.indexes[0]].Type
+                if kind == "Angle" and getattr(self, "angle_lines", None) and not self.orientation_locked():
+                    self.update_angle_quadrant(p)
+                if kind in ("Diameter", "Radius", "Distance", "Angle"):
+                    self.move_constraints(p)
+        self.finalize()
+
     def finalize(self):
         """Place the current dimension once, even if its dialog runs a nested event loop."""
         if self._finalizing or MB.editor_open():
@@ -1946,6 +2153,8 @@ class DimensionTool(SketchTool):
             self._finalizing = False
 
     def _finalize(self):
+        if self._another_edit():
+            return
         sk = self.sketch
         if self.aborted():
             self.reset_tool()
@@ -1958,6 +2167,11 @@ class DimensionTool(SketchTool):
                 return
             if choice == MB.DRIVING:
                 left_driving.append(index)
+        index = self._side_diameter
+        if index is not None and index in self.indexes and sk.Constraints[index].Type == "Diameter":
+            # Save the existing Linear display option once in the same Undo step.
+            from .. import dimdisplay
+            dimdisplay.change_kind(sk, index, "Linear")
         show = param_bool(SKETCHER_GROUP, "ShowDialogOnDistanceConstraint", True)
         keep = param_bool(SKETCHER_GROUP, "KeepDimensionOnCancel", True)
         for index in self.indexes:
@@ -1978,6 +2192,7 @@ class DimensionTool(SketchTool):
                 handled = True
                 if keep:
                     self.doc.openTransaction("Modify sketch constraints")
+                    self._transaction_id = self._current_id()
                     self.open = True
                 box = MB.ModifyBox(sk, index)
                 box.scale_first = True

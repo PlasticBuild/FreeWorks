@@ -37,20 +37,42 @@ def _target(doc, text):
 
 
 def _points(hole):
-    """The hole positions (global) and the sketch's normal."""
-    sketch = hole.Profile[0] if hole.Profile else None
-    if sketch is None:
-        return [], V(0, 0, 1)
-    pl = sketch.getGlobalPlacement()
-    pts = []
-    for i, g in enumerate(sketch.Geometry):
-        if sketch.getConstruction(i):
-            continue
-        if isinstance(g, Part.Point):
-            pts.append(pl.multVec(V(g.X, g.Y, g.Z)))
-        elif isinstance(g, (Part.Circle, Part.ArcOfCircle)):
-            pts.append(pl.multVec(g.Center))
-    return pts, pl.Rotation.multVec(V(0, 0, 1))
+    # position_depths also feeds the per-position fill solids in holeoptions.
+    # Those and BaseFeature.Shape are expressed in the owning body's frame.
+    if hasattr(hole, "Positions") and hasattr(hole, "WizardEnd"):
+        from . import holeslot
+        return holeslot.sketch_points(hole.Positions, hole)[:2]
+    from . import holeoptions
+    return holeoptions._points(hole)
+
+
+def _local_target(hole, obj, sub):
+    """Express a target plane or shape in the same frame as BaseFeature.Shape."""
+    body = hole.getParentGeoFeatureGroup()
+    if obj.TypeId in PLANES and not sub:
+        pl = obj.getGlobalPlacement()
+        if body is not None:
+            pl = body.getGlobalPlacement().inverse().multiply(pl)
+        return Part.Plane(pl.Base, pl.Rotation.multVec(V(0, 0, 1))).toShape(-FAR, FAR, -FAR, FAR)
+    shape = obj.Shape.getElement(sub) if sub else obj.Shape
+    parent = obj.getParentGeoFeatureGroup()
+    if parent != body:
+        # Shape already includes the object's placement. Convert only its
+        # parent frame and never move the original target.
+        pl = parent.getGlobalPlacement() if parent is not None else App.Placement()
+        if body is not None:
+            pl = body.getGlobalPlacement().inverse().multiply(pl)
+        shape = shape.copy()
+        shape.Placement = pl.multiply(shape.Placement)
+    return shape
+
+
+def _surface(hole, obj, sub):
+    face = _local_target(hole, obj, sub)
+    if getattr(face, "Faces", None) and isinstance(face.Faces[0].Surface, Part.Plane):
+        f = face.Faces[0]
+        return Part.Plane(f.CenterOfMass, f.normalAt(0, 0)).toShape(-FAR, FAR, -FAR, FAR)
+    return face
 
 
 def _ray(p, d):
@@ -69,6 +91,14 @@ def _into(solid, pts, n):
     return -n
 
 
+def _direction(hole, base, pts, normal):
+    # Material may exist on both sides of an internal sketch. Match
+    # PartDesign's actual cutter rather than guessing from the stock.
+    if hasattr(hole, "Reversed"):
+        return normal if hole.Reversed else -normal
+    return _into(base, pts, normal)
+
+
 def _surface_hits(face_shape, p, d):
     hits = []
     for v in _ray(p - d * 1e-6, d).section(face_shape).Vertexes:
@@ -82,14 +112,14 @@ def _surface_hits(face_shape, p, d):
 OWN_ENDS = ("Up To Next", "Up To Surface", "Offset From Surface")
 
 
-def position_depths(hole, end, target="", offset=0.0, reverse=False):
+def position_depths(hole, end, target="", offset=0.0, reverse=False, *, direction=None):
     """([(position, its own depth or None)], the way the holes go): where each position's hole
     ends by itself (Up To Next, Up To Surface, Offset From Surface)."""
     pts, n = _points(hole)
     if not pts:
         return [], -n
     base = hole.BaseFeature.Shape if hole.BaseFeature is not None else None
-    d = _into(base, pts, n)
+    d = _direction(hole, base, pts, n) if direction is None else direction
     rows = []
     if end == "Up To Next":
         if base is None or base.isNull():
@@ -104,14 +134,7 @@ def position_depths(hole, end, target="", offset=0.0, reverse=False):
     obj, sub = _target(hole.Document, target)
     if obj is None or end not in ("Up To Surface", "Offset From Surface"):
         return [(p, None) for p in pts], d
-    if obj.TypeId in PLANES and not sub:
-        pl = obj.getGlobalPlacement()
-        face = Part.Plane(pl.Base, pl.Rotation.multVec(V(0, 0, 1))).toShape(-FAR, FAR, -FAR, FAR)
-    else:
-        face = obj.Shape.getElement(sub) if sub else obj.Shape
-        if getattr(face, "Faces", None) and face.Faces and isinstance(face.Faces[0].Surface, Part.Plane):
-            f = face.Faces[0]
-            face = Part.Plane(f.CenterOfMass, f.normalAt(0, 0)).toShape(-FAR, FAR, -FAR, FAR)
+    face = _surface(hole, obj, sub)
     for p in pts:
         hits = _surface_hits(face, p, d)
         reach = min(hits) if hits else None
@@ -121,13 +144,13 @@ def position_depths(hole, end, target="", offset=0.0, reverse=False):
     return rows, d
 
 
-def depth(hole, end, target="", offset=0.0, reverse=False):
+def depth(hole, end, target="", offset=0.0, reverse=False, *, direction=None):
     """The depth the end condition gives the hole, or None when it can't be worked out."""
     pts, n = _points(hole)
     if not pts:
         return None
     base = hole.BaseFeature.Shape if hole.BaseFeature is not None else None
-    d = _into(base, pts, n)
+    d = _direction(hole, base, pts, n) if direction is None else direction
     out = []
     if end == "Up To Next":
         if base is None or base.isNull():
@@ -144,19 +167,12 @@ def depth(hole, end, target="", offset=0.0, reverse=False):
     if obj is None:
         return None
     if end == "Up To Vertex":
-        v = obj.Shape.getElement(sub) if sub else None
+        v = _local_target(hole, obj, sub) if sub else None
         if v is None or not hasattr(v, "Point"):
             return None
         reach = max((v.Point - p).dot(d) for p in pts)
         return reach if reach > 1e-6 else None
-    if obj.TypeId in PLANES and not sub:
-        pl = obj.getGlobalPlacement()
-        face = Part.Plane(pl.Base, pl.Rotation.multVec(V(0, 0, 1))).toShape(-FAR, FAR, -FAR, FAR)
-    else:
-        face = obj.Shape.getElement(sub) if sub else obj.Shape
-        if getattr(face, "Faces", None) and face.Faces and isinstance(face.Faces[0].Surface, Part.Plane):
-            f = face.Faces[0]
-            face = Part.Plane(f.CenterOfMass, f.normalAt(0, 0)).toShape(-FAR, FAR, -FAR, FAR)
+    face = _surface(hole, obj, sub)
     for p in pts:
         hits = _surface_hits(face, p, d)
         if hits:
@@ -176,6 +192,57 @@ PROPS = (("App::PropertyString", "HoleEnd", "Hole Wizard end condition"),
          ("App::PropertyBool", "HoleEndReverse", "Reverse offset"))
 
 
+def configure_custom(hole, spec):
+    """Keep non-blind end references on the custom feature for each rebuild."""
+    end = spec.get("end") or "Blind"
+    reverse = bool(spec.get("reverse"))
+    if reverse and "WizardReverse" not in hole.PropertiesList:
+        hole.addProperty("App::PropertyBool", "WizardReverse", "Hole Wizard", "Reverse cutting direction")
+    if "WizardReverse" in hole.PropertiesList:
+        hole.WizardReverse = reverse
+    simple = end in ("Blind", "Through All")
+    if simple and not hasattr(hole, "WizardEnd"):
+        return
+    if end not in ENDS:
+        raise ValueError("Choose a valid hole end condition.")
+    obj, sub = _target(hole.Document, spec.get("end_target"))
+    if needs(end):
+        if obj is None or obj == hole or obj in hole.InListRecursive:
+            raise ValueError("Select an earlier feature for the hole end.")
+        if not (sub.startswith(needs(end)) or (needs(end) == "Face" and not sub and obj.TypeId in PLANES)):
+            raise ValueError("Select a valid hole end target.")
+    for prop, name in (("String","WizardEnd"), ("LinkSub","WizardTarget"),
+                       ("Length","WizardOffset"), ("Bool","WizardFlip")):
+        if name not in hole.PropertiesList:
+            hole.addProperty("App::Property"+prop, name, "Hole Wizard")
+            hole.setEditorMode(name, 2)
+    hole.WizardEnd = "" if simple else end
+    hole.WizardTarget = (obj, [sub] if sub else []) if needs(end) else None
+    hole.WizardOffset = float(spec.get("end_offset") or 0.)
+    hole.WizardFlip = bool(spec.get("end_reverse"))
+
+
+def custom_depths(hole, points, normal, fallback):
+    end = getattr(hole, "WizardEnd", "")
+    direction = normal if getattr(hole, "WizardReverse", False) else -normal
+    if not end or hole.ThroughAll:
+        return [(point, fallback) for point in points], direction
+    target = ""
+    if needs(end):
+        ref = hole.WizardTarget
+        if not ref or ref[0] is None:
+            raise ValueError("Select a target for the hole end.")
+        target = target_text(ref[0], ref[1][0] if ref[1] else "")
+    if end == "Up To Vertex":
+        distance = depth(hole, end, target, direction=direction)
+        rows = [(p, distance) for p in points]
+    else:
+        rows, direction = position_depths(hole, end, target, float(hole.WizardOffset), hole.WizardFlip, direction=direction)
+    if len(rows) != len(points) or any(d is None or d <= 1e-6 for _, d in rows):
+        raise ValueError("The end condition cannot be reached from every hole position.")
+    return rows, direction
+
+
 def attach(hole, spec):
     """Gives a new or edited hole the end condition from the Hole Wizard choices."""
     end = spec.get("end", "Blind")
@@ -191,7 +258,7 @@ def attach(hole, spec):
     hole.HoleEndOffset = float(spec.get("end_offset") or 0.0)
     hole.HoleEndReverse = bool(spec.get("end_reverse"))
     hole.DepthType = "Dimension"
-    update(hole)
+    update(hole, strict=True)
     _watch()
 
 
@@ -207,7 +274,7 @@ def _follow_target(hole):
     return elementrefs.follow(hole, lambda: [(obj, sub)] if obj is not None and sub else [], apply)
 
 
-def update(hole):
+def update(hole, strict=False):
     """Sets the hole's depth from its end condition; True when it changed."""
     end = getattr(hole, "HoleEnd", "")
     if not end:
@@ -215,10 +282,19 @@ def update(hole):
     if end not in ("Up To Next",):
         _follow_target(hole)
     try:
-        value = depth(hole, end, hole.HoleEndTarget, float(hole.HoleEndOffset), bool(hole.HoleEndReverse))
+        args = (hole, end, hole.HoleEndTarget, float(hole.HoleEndOffset), bool(hole.HoleEndReverse))
+        if strict and end in OWN_ENDS:
+            rows, _ = position_depths(*args)
+            value = max(d for _, d in rows) if rows and all(d is not None for _, d in rows) else None
+        else:
+            value = depth(*args)
     except Exception as error:
+        if strict:
+            raise ValueError("Check the selected hole end and direction.") from error
         App.Console.PrintLog("FreeCAD: hole end condition: %s\n" % error)
         return False
+    if strict and (value is None or value <= 1e-6):
+        raise ValueError("The end condition cannot be reached from every hole position.")
     if value is None or abs(hole.Depth.Value - value) < 1e-6:
         return False
     hole.Depth = value
@@ -230,6 +306,96 @@ class _Follow:
 
     def __init__(self):
         self.busy = False
+        self._next = {}
+        self._pending = {}
+
+    def slotDeletedDocument(self, doc):
+        self._next.clear()
+        self._pending.pop(doc.Name, None)
+
+    def _refresh(self, hole):
+        # Up To Next depends only on the local solid, positions and normal.
+        # Remember the resolved depth, never a document object or a failed hit.
+        key = hole.Document.Name, hole.Name
+        if hole.HoleEnd != "Up To Next":
+            self._next.pop(key, None)
+            return update(hole)
+        try:
+            base = hole.BaseFeature.Shape
+            pts, normal = _points(hole)
+            signature = (tuple(normal), tuple(tuple(p) for p in pts), hole.Depth.Value,
+                         bool(getattr(hole, "Reversed", False)))
+            known = self._next.get(key)
+            if known and signature == known[1] and base.isEqual(known[0]):
+                return False
+        except Exception:
+            self._next.pop(key, None)
+            return update(hole)
+        self._next.pop(key, None)
+        try:
+            value = depth(hole, "Up To Next")
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: hole end condition: %s\\n" % error)
+            return False
+        if value is None:
+            return False
+        if abs(hole.Depth.Value - value) >= 1e-6:
+            hole.Depth = value
+            return True
+        if len(self._next) >= 16:
+            self._next.pop(next(iter(self._next)))
+        self._next[key] = (base, signature)
+        return False
+
+    def slotBeforeRecomputeDocument(self, doc):
+        # A different caller started the rebuild before our queued callback.
+        # Let this pass handle it, then recheck all end conditions.
+        self._pending.pop(doc.Name, None)
+        # When an upstream shape has already been replaced, the new depth
+        # can be used on this same rebuild. A parametric feature may only
+        # change later in the pass, so still verify the final result below.
+        if self.busy:
+            return
+        for hole in doc.findObjects("PartDesign::Hole"):
+            if getattr(hole, "HoleEnd", "") != "Up To Next":
+                continue
+            key = doc.Name, hole.Name
+            known = self._next.get(key)
+            if known is None:
+                continue
+            try:
+                base = hole.BaseFeature
+                if base is not None and not base.Shape.isEqual(known[0]):
+                    self._refresh(hole)
+            except Exception as error:
+                App.Console.PrintLog("FreeCAD: pre-rebuild hole: %s\\n" % error)
+
+    def _defer(self, doc):
+        # FreeCAD 26.3 rejects doc.recompute() within its recompute callback.
+        # Coalesce updates and discard a pending request if its document closes.
+        if not App.GuiUp or doc.Name in self._pending:
+            return
+        from PySide import QtCore
+        name = doc.Name
+        token = self._pending[name] = object()
+
+        def finish():
+            if self._pending.get(name) is not token:
+                return
+            current = App.listDocuments().get(name)
+            if current is None:
+                self._pending.pop(name, None)
+                return
+            if getattr(current, "Recomputing", False):
+                QtCore.QTimer.singleShot(25, finish)
+                return
+            self._pending.pop(name, None)
+            self.busy = True
+            try:
+                current.recompute()
+            finally:
+                self.busy = False
+        QtCore.QTimer.singleShot(0, finish)
 
     def slotRecomputedDocument(self, doc):
         if self.busy:
@@ -237,13 +403,9 @@ class _Follow:
         changed = False
         for obj in doc.findObjects("PartDesign::Hole"):
             if obj.TypeId == "PartDesign::Hole" and getattr(obj, "HoleEnd", ""):
-                changed = update(obj) or changed
+                changed = self._refresh(obj) or changed
         if changed:
-            self.busy = True
-            try:
-                doc.recompute()
-            finally:
-                self.busy = False
+            self._defer(doc)
 
 
 _follow = None

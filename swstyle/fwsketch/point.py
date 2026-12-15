@@ -19,6 +19,7 @@ def _fw_log(site, err):
 
 import FreeCAD as App
 import Part
+from PySide import QtCore
 
 from . import inference as I
 from . import relations as R
@@ -28,7 +29,24 @@ from .toolbase import SketchTool, edited_sketch
 class PointTool(SketchTool):
     def __init__(self, gdoc, sketch):
         super().__init__(gdoc, sketch)
+        from .. import sketchtoolpm, holeposition
+        page = sketchtoolpm.current()
+        self.rings = page._preview if isinstance(page, holeposition.HolePositionPage) and page.sketch is sketch else None
         self.reset()
+
+    def _filter(self, obj, event):
+        if self.rings is not None and obj is self.viewport:
+            if event.type() == QtCore.QEvent.Leave:
+                self.rings.hide_cursor()
+        return super()._filter(obj, event)
+
+    def end(self):
+        rings, self.rings = self.rings, None
+        try:
+            if rings is not None:
+                rings.hide_cursor()
+        finally:
+            super().end()
 
     def icon_name(self):
         return "Sketcher_Pointer_Create_Point"
@@ -43,9 +61,15 @@ class PointTool(SketchTool):
     def on_move(self, p, px):
         self.snapper.set_reference(None)
         d = self.snap(p, px)
+        center = self.snapper.ctrl_vertex(d, circle_center=True)
         self.preview([], points=[d.position])
+        if self.rings is not None:
+            self.rings.move_cursor(d.position)
         self.readout(d.position, "")
-        self.sug = self.seek(d.position, (0.0, 0.0), R.VERTEX)
+        if center:
+            self.sug = [R.Suggestion("Coincident", d.geo, d.pos)]
+        else:
+            self.sug = self.seek(d.position, (0.0, 0.0), R.VERTEX)
         return self.sug
 
     def on_click(self, d):

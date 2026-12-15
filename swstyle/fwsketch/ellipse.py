@@ -200,19 +200,72 @@ class EllipseTool(SketchTool):
             return ("Radius 2",), lambda v: (c[0] + n[0] * side * v[0], c[1] + n[1] * side * v[0]) if v[0] else None, ("b",)
         return None
 
+    def _typed_values(self, place, values, keys=None):
+        if keys == ("b",):
+            from ..paramedit import _ellipse_size_error
+            note = _ellipse_size_error(self.a, values[0] or 0.0)
+            if note:
+                from .toolbase import _retry_input
+                _retry_input(self.numeric.edits[0], note)
+                return
+        super()._typed_values(place, values, keys)
+
+    def typed_dimensions(self, geos, typed):
+        """Keep the typed radii as driving lengths on hidden diameter lines.
+        Add each alignment and size together so a rejected dimension cannot
+        leave an unattached line or a redundant constraint behind."""
+        from . import helpers as H
+        from ..paramedit import _ellipse_members
+        sk, owner = self.sketch, geos[0]
+        curve = sk.Geometry[owner]
+        el = curve.Ellipse if self.method == PARTIAL else curve
+        if abs(el.MajorRadius - el.MinorRadius) < 1.e-9:
+            return []
+        swapped = self.b > self.a
+        members = _ellipse_members(sk, owner)
+        for key, role, u in (("b" if swapped else "a", "EllipseMajorDiameter", 0.0),
+                             ("a" if swapped else "b", "EllipseMinorDiameter", math.pi / 2)):
+            if key not in typed:
+                continue
+            axis = members.get(role)
+            added = axis is None
+            size = None
+            try:
+                if added:
+                    line = Part.LineSegment(el.value(u), el.value(u + math.pi))
+                    axis = H.add_helper(sk, line, "ellsize", 1)
+                    alignment = sk.addConstraint(Sketcher.Constraint("InternalAlignment:" + role, axis, owner))
+                    H._hide_relations(sk, [alignment])
+                size = sk.addConstraint(Sketcher.Constraint("Distance", axis, 2.0 * typed[key]))
+                if sk.solve() != 0:
+                    raise ValueError("The axis is already constrained.")
+            except Exception as error:
+                if added and axis is not None:
+                    sk.delGeometry(axis)
+                elif size is not None:
+                    sk.delConstraint(size)
+                sk.solve()
+                App.Console.PrintWarning("FreeCAD: ellipse dimension not added (%s)\n" % error)
+        return []
+
     def on_click(self, d):
         if self.state == self.FIRST:
             self.center = d.position
             self.state = self.SECOND
             return
         if self.state == self.SECOND:
-            if self.a < 1e-9:
+            if self.a <= 1e-9:
                 return
             self.state = self.THIRD
             return
-        if self.state == self.THIRD and self.method == PARTIAL:
-            if self.b < 1e-9:
+        if self.state == self.THIRD:
+            from ..paramedit import _ellipse_size_error
+            note = _ellipse_size_error(self.a, self.b)
+            if note:
+                from PySide import QtGui, QtWidgets
+                QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), note, self.viewport)
                 return
+        if self.state == self.THIRD and self.method == PARTIAL:
             self.sweep, self.u1 = 0.0, None
             self.state = 3
             return

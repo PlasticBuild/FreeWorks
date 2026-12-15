@@ -170,6 +170,10 @@ def by_overflow(shape, pairs):
             rounded = all(multiradius._find(cur, multiradius._mid(shape.Edges[i - 1])) is None for i, _r in over)
             if cur.isValid() and len(cur.Solids) == 1 and rounded:     # the picked edges really rounded
                 return cur, "overflow " + kind
+        except conicfillet.ProfileLost:
+            # Do not silently squeeze a completely lost constant-radius arc
+            # to a different size. Explicit Keep edge is still available.
+            return None
         except Exception:
             continue
     return None

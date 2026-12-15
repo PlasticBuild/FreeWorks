@@ -468,18 +468,24 @@ def sheet_thickness(shape):
 
 
 # ------------------------------------------------------------------------------ rules
-def _inst(shape, subs, text):
+def _inst(shape, subs, text, *lengths):
     names = []
     for s in subs:
         kind = "Edge" if isinstance(s, Part.Edge) else "Face"
         n = _name(shape, s, kind)
         if n and n not in names:
             names.append(n)
-    return {"subs": names, "text": text}
+    result = {"subs": names, "text": text}
+    if lengths:
+        # Keep the original metric report for callers of check(). The
+        # pane needs the unrounded measurements for its display units.
+        result["measurements"] = (text, lengths)
+        result["text"] = text.format(*("%.2f mm" % v for v in lengths))
+    return result
 
 
-def _hole_text(g):
-    return "diameter %.2f mm, depth %.2f mm" % (2 * g["radius"], g["depth"])
+def _hole_inst(shape, subs, g, detail):
+    return _inst(shape, subs, "diameter {}, depth {}" + detail, 2 * g["radius"], g["depth"])
 
 
 def check(shape, proc=None, direction=None):
@@ -495,12 +501,12 @@ def check(shape, proc=None, direction=None):
             for g in hs:
                 ratio = g["depth"] / (2 * g["radius"])
                 if ratio > r + 1e-9:
-                    inst.append(_inst(shape, g["faces"], "%s: ratio %.2f (max %.2f)" % (_hole_text(g), ratio, r)))
+                    inst.append(_hole_inst(shape, g["faces"], g, ": ratio %.2f (max %.2f)" % (ratio, r)))
         elif rule == "flat_bottom":
             for g in hs:
                 b = _bottom(g)
                 if b is not None and isinstance(b.Surface, Part.Plane):
-                    inst.append(_inst(shape, g["faces"] + [b], "%s: flat bottom" % _hole_text(g)))
+                    inst.append(_hole_inst(shape, g["faces"] + [b], g, ": flat bottom"))
         elif rule == "entry_exit":
             lim = math.radians(value(rule, "angle"))
             for g in hs:
@@ -516,46 +522,46 @@ def check(shape, proc=None, direction=None):
                     elif not isinstance(n.Surface, Part.Cone):
                         bad.append((n, "a curved face"))
                 if bad:
-                    inst.append(_inst(shape, g["faces"] + [n for n, _t in bad],
-                                      "%s: enters or leaves %s" % (_hole_text(g), "; ".join(t for _n, t in bad))))
+                    inst.append(_hole_inst(shape, g["faces"] + [n for n, _t in bad], g,
+                                           ": enters or leaves " + "; ".join(t for _n, t in bad)))
         elif rule == "partial":
             pc = value(rule, "percent")
             for g in hs:
                 share = g["angle"] / (2 * math.pi) * 100
                 if share < pc - 1e-6:
-                    inst.append(_inst(shape, g["faces"], "%s: %.0f %% of the circle in the material (min %.0f %%)"
-                                      % (_hole_text(g), share, pc)))
+                    inst.append(_hole_inst(shape, g["faces"], g, ": %.0f %% of the circle in the material (min %.0f %%)"
+                                           % (share, pc)))
         elif rule in ("corner_radius", "im_corners"):
             rmin = value(rule, "radius")
             for e, fa, fb in sharp_inside_edges(shape):
                 if not (isinstance(fa.Surface, Part.Plane) and isinstance(fb.Surface, Part.Plane)):
                     continue
-                inst.append(_inst(shape, [e], "sharp inside corner (radius 0, min %.2f mm)" % rmin))
+                inst.append(_inst(shape, [e], "sharp inside corner (radius 0, min {})", rmin))
             for f, r in inside_radii(shape):
                 if r < rmin - 1e-9:
-                    inst.append(_inst(shape, [f], "inside radius %.2f mm (min %.2f mm)" % (r, rmin)))
+                    inst.append(_inst(shape, [f], "inside radius {} (min {})", r, rmin))
         elif rule == "min_wall":
             t = value(rule, "thickness")
             for a, b, d in walls(shape):
                 if d < t - 1e-9:
-                    inst.append(_inst(shape, [a, b], "wall %.2f mm (min %.2f mm)" % (d, t)))
+                    inst.append(_inst(shape, [a, b], "wall {} (min {})", d, t))
         elif rule == "deep_pocket":
             r = value(rule, "ratio")
             for floor, ws, depth, width in pockets(shape):
                 if depth / width > r + 1e-9:
-                    inst.append(_inst(shape, [floor] + ws, "depth %.2f mm, width %.2f mm: ratio %.2f (max %.2f)"
-                                      % (depth, width, depth / width, r)))
+                    inst.append(_inst(shape, [floor] + ws, "depth {}, width {}: ratio %.2f (max %.2f)"
+                                      % (depth / width, r), depth, width))
         elif rule == "keyway":
             for g, sides, blind, short in keyways(shape):
                 if blind or short:
                     why = "the bore is blind" if blind else "the keyway stops part way along the bore"
-                    inst.append(_inst(shape, g["faces"] + sides, "%s: %s" % (_hole_text(g), why)))
+                    inst.append(_hole_inst(shape, g["faces"] + sides, g, ": " + why))
         elif rule == "shoulder":
             rmin = value(rule, "radius")
             for e, fa, fb in sharp_inside_edges(shape):
                 kinds = {type(fa.Surface).__name__, type(fb.Surface).__name__}
                 if kinds == {"Cylinder", "Plane"} and e.Curve.TypeId == "Part::GeomCircle":
-                    inst.append(_inst(shape, [e], "sharp inside shoulder (min radius %.2f mm)" % rmin))
+                    inst.append(_inst(shape, [e], "sharp inside shoulder (min radius {})", rmin))
         elif rule.startswith("sm_"):
             T = sheet_thickness(shape)
             if T is None:
@@ -568,8 +574,8 @@ def check(shape, proc=None, direction=None):
                 k = value(rule, "factor")
                 for g in sm:
                     if 2 * g["radius"] < k * T - 1e-9:
-                        inst.append(_inst(shape, g["faces"], "diameter %.2f mm (min %.2f mm, T = %.2f mm)"
-                                          % (2 * g["radius"], k * T, T)))
+                        inst.append(_inst(shape, g["faces"], "diameter {} (min {}, T = {})",
+                                          2 * g["radius"], k * T, T))
             elif rule == "sm_edge":
                 k = value(rule, "factor")
                 hole_edges = [e for g in sm for f in g["faces"] for e in f.Edges]
@@ -585,24 +591,23 @@ def check(shape, proc=None, direction=None):
                         if best is None or d < best[0]:
                             best = (d, n)
                     if best is not None and best[0] < k * T - 1e-9:
-                        inst.append(_inst(shape, g["faces"], "%.2f mm from the edge (min %.2f mm)" % (best[0], k * T)))
+                        inst.append(_inst(shape, g["faces"], "{} from the edge (min {})", best[0], k * T))
             elif rule == "sm_spacing":
                 k = value(rule, "factor")
                 for i, g in enumerate(sm):
                     for h in sm[i + 1:]:
                         d = Part.Compound(g["faces"]).distToShape(Part.Compound(h["faces"]))[0]
                         if d < k * T - 1e-9:
-                            inst.append(_inst(shape, g["faces"] + h["faces"], "holes %.2f mm apart (min %.2f mm)"
-                                              % (d, k * T)))
+                            inst.append(_inst(shape, g["faces"] + h["faces"], "holes {} apart (min {})", d, k * T))
             elif rule == "sm_bend":
                 k = value(rule, "factor")
                 for f in inner:
                     if f.Surface.Radius < k * T - 1e-9:
-                        inst.append(_inst(shape, [f], "inside bend radius %.2f mm (min %.2f mm)"
-                                          % (f.Surface.Radius, k * T)))
+                        inst.append(_inst(shape, [f], "inside bend radius {} (min {})",
+                                          f.Surface.Radius, k * T))
                 for e, fa, fb in sharp_inside_edges(shape):
                     if isinstance(fa.Surface, Part.Plane) and isinstance(fb.Surface, Part.Plane):
-                        inst.append(_inst(shape, [e], "sharp bend (radius 0, min %.2f mm)" % (k * T)))
+                        inst.append(_inst(shape, [e], "sharp bend (radius 0, min {})", k * T))
             elif rule == "sm_hole_bend":
                 k = value(rule, "factor")
                 for g in sm:
@@ -610,14 +615,14 @@ def check(shape, proc=None, direction=None):
                         lim = k * T + f.Surface.Radius
                         d = Part.Compound(g["faces"]).distToShape(f)[0]
                         if d < lim - 1e-9:
-                            inst.append(_inst(shape, g["faces"] + [f], "%.2f mm from the bend (min %.2f mm)" % (d, lim)))
+                            inst.append(_inst(shape, g["faces"] + [f], "{} from the bend (min {})", d, lim))
         elif rule == "im_wall":
             lo, hi = value(rule, "minimum"), value(rule, "maximum")
             for a, b, d in walls(shape):
                 if d < lo - 1e-9:
-                    inst.append(_inst(shape, [a, b], "wall %.2f mm, thinner than %.2f mm" % (d, lo)))
+                    inst.append(_inst(shape, [a, b], "wall {}, thinner than {}", d, lo))
                 elif d > hi + 1e-9:
-                    inst.append(_inst(shape, [a, b], "wall %.2f mm, thicker than %.2f mm" % (d, hi)))
+                    inst.append(_inst(shape, [a, b], "wall {}, thicker than {}", d, hi))
         elif rule == "im_draft":
             amin = math.radians(value(rule, "angle"))
             d = direction or pull()
@@ -665,6 +670,26 @@ if Gui is not None:
         except RuntimeError:
             return False
 
+    def _rule_boxes():
+        # Only load the feature panel helpers when opening Configure Rules.
+        from . import filletpm, pmlength, pmvalues
+
+        class Length(filletpm._LengthSpin):
+            def textFromValue(self, value):
+                factor, unit = getattr(self, "_display_unit", None) or self._unit()
+                places = getattr(self, "_display_places", 2)
+                number = pmlength._shown(value / factor, max(8, places))
+                converted = float(number) * factor
+                if converted < self.minimum() or converted > self.maximum():
+                    number = pmvalues._limit_text(value, factor, converted < self.minimum())
+                if "." in number:
+                    whole, frac = number.split(".")
+                    frac = frac.rstrip("0").ljust(places, "0")
+                    number = whole + ("." + frac if frac else "")
+                return number + unit
+
+        return Length, filletpm._AngleSpin, filletpm._ScalarSpin
+
     class RulesDialog(QtWidgets.QDialog):
         """Configure Rules...: each rule's limits, a tab per process; Reset to defaults."""
 
@@ -674,7 +699,10 @@ if Gui is not None:
             self.setWindowTitle("Configure Rules")
             lay = QtWidgets.QVBoxLayout(self)
             self.tabs = QtWidgets.QTabWidget()
+            self.tabs.setUsesScrollButtons(False)
             self.spins = {}
+            self.notice = QtWidgets.QLabel()
+            Length, Angle, Scalar = _rule_boxes()
             for proc in PROCESSES:
                 page = QtWidgets.QWidget()
                 form = QtWidgets.QFormLayout(page)
@@ -685,11 +713,18 @@ if Gui is not None:
                     if not ps:
                         form.addRow(QtWidgets.QLabel("(no limits: every instance is reported)"))
                     for k, label, default, lo, hi, dec, suffix in ps:
-                        sp = QtWidgets.QDoubleSpinBox()
+                        if suffix.strip() == "mm":
+                            sp = Length()
+                        elif suffix.strip() == "deg":
+                            sp = Angle()
+                        else:
+                            sp = Scalar(suffix, dec)
                         sp.setObjectName("SWDFMRule_%s_%s" % (rule, k))
                         sp.setRange(lo, hi)
-                        sp.setDecimals(dec)
-                        sp.setSuffix(suffix)
+                        sp.setKeyboardTracking(False)
+                        sp.setProperty("fw_validate_hidden", True)
+                        sp.lineEdit().textEdited.connect(self.notice.hide)
+                        sp.setMinimumWidth(sp.fontMetrics().horizontalAdvance("0.00000000 mm") + 40)
                         sp.setValue(value(rule, k))
                         self.spins.setdefault((rule, k), []).append(sp)
                         sp.valueChanged.connect(lambda v, key=(rule, k), w=sp: self._sync(key, w, v))
@@ -698,6 +733,10 @@ if Gui is not None:
             if start in PROCESSES:
                 self.tabs.setCurrentIndex(PROCESSES.index(start))
             lay.addWidget(self.tabs)
+            self.notice.setWordWrap(True)
+            self.notice.setStyleSheet("color: #c00000")
+            self.notice.hide()
+            lay.addWidget(self.notice)
             bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
             reset = bb.addButton("Reset to Defaults", QtWidgets.QDialogButtonBox.ResetRole)
             reset.setObjectName("SWDFMRulesReset")
@@ -707,20 +746,58 @@ if Gui is not None:
             lay.addWidget(bb)
 
         def _sync(self, key, w, v):
+            self.notice.hide()
             for other in self.spins[key]:      # a rule shared by two processes shows one value
-                if other is not w and abs(other.value() - v) > 1e-12:
-                    other.blockSignals(True)
-                    other.setValue(v)
-                    other.blockSignals(False)
+                if other is not w and (abs(other.value() - v) > 1e-12 or other.property("swInvalid")):
+                    self._replace(other, v)
+
+        @staticmethod
+        def _replace(box, v):
+            from . import pmmessage
+            blocked = box.blockSignals(True)
+            try:
+                box.setValue(v)
+                box._clear_size()
+                pmmessage.valid(box)
+            finally:
+                box.blockSignals(blocked)
+
+        def _refuse(self, box, reason):
+            self.tabs.setCurrentWidget(box.parentWidget())
+            self.notice.setText(reason)
+            self.notice.show()
+            box.setFocus()
+            box.selectAll()
 
         def defaults(self):
             for (rule, k), ws in self.spins.items():
                 for kk, _l, default, *_ in RULES[rule][2]:
                     if kk == k:
                         for w in ws:
-                            w.setValue(default)
+                            self._replace(w, default)
+            self.notice.hide()
 
         def accept(self):
+            from . import pmvalues
+            # Check every tab before persisting any rule, including edits
+            # still in focus when the user presses the default button.
+            for ws in self.spins.values():
+                for box in ws:
+                    if not box._valid_entry():
+                        value = box.parse(box.text())
+                        reason = (pmvalues._range_text(box, value) if value is not None
+                                  else box._invalid_example)
+                        self._refuse(box, reason)
+                        return
+            for ws in self.spins.values():
+                for box in ws:
+                    if box.lineEdit().isModified():
+                        box.interpretText()
+            minimum = self.spins["im_wall", "minimum"][0]
+            maximum = self.spins["im_wall", "maximum"][0]
+            if minimum.value() > maximum.value():
+                self._refuse(minimum, "Minimum wall thickness cannot exceed maximum wall thickness.")
+                return
             for (rule, k), ws in self.spins.items():
                 set_value(rule, k, ws[0].value())
             super().accept()
@@ -730,6 +807,9 @@ if Gui is not None:
             super().__init__()
             self.setObjectName("SWDFMXpress")
             self.results, self.obj = None, None
+            self._detail = self._last_units = None
+            from . import pmlength
+            pmlength.watch_view_editor(self)
             lay = QtWidgets.QVBoxLayout(self)
             lay.setContentsMargins(6, 6, 6, 6)
             head = QtWidgets.QLabel("<b>DFMXpress</b>")
@@ -814,6 +894,7 @@ if Gui is not None:
                 self._stale()
 
         def run_check(self):
+            self._detail = self.obj = None
             self.tree.clear()
             self.info.clear()
             try:
@@ -841,8 +922,9 @@ if Gui is not None:
                         c = QtWidgets.QTreeWidgetItem(it, ["Instance %d" % k])
                         c.setData(0, QtCore.Qt.UserRole, ("inst", r["rule"], k - 1))
                 top.setExpanded(True)
-            self.status.setText("%s on %s: %d rules failed, %d passed." % (process(), self.obj.Label, len(failed),
-                                                                           len(passed)))
+            noun = "rule" if len(failed) == 1 else "rules"
+            self.status.setText("%s on %s — %d %s failed, %d passed." % (
+                process(), self.obj.Label, len(failed), noun, len(passed)))
 
         def _rule(self, key):
             for r in self.results or []:
@@ -850,7 +932,36 @@ if Gui is not None:
                     return r
             return None
 
+        _refresh_without_document = True
+
+        def _refresh_document_units(self, active=None, display=None, precision=None):
+            if self.obj is None:
+                return
+            from . import pmlength
+            try:
+                doc = self.obj.Document
+            except (RuntimeError, ReferenceError):
+                doc = None
+            if doc is None:
+                self._detail = self.obj = self.results = None
+                self.info.clear()
+                self.tree.clear()
+                self.status.setText("Run the check again on an open part.")
+                return
+            if self._detail is None:
+                return
+            sym, factor = display if active is doc and display else pmlength.unit(doc)
+            places = pmlength._places(doc, "length", precision)
+            key = (sym, factor, places)
+            if key == self._last_units:
+                return
+            prefix, (template, lengths) = self._detail
+            labels = [pmlength._shown(v / factor, places) + " " + sym for v in lengths]
+            self.info.setHtml(prefix + template.format(*labels))
+            self._last_units = key
+
         def _picked(self, item, _prev=None):
+            self._detail = self._last_units = None
             if item is None or self.obj is None:
                 return
             data = item.data(0, QtCore.Qt.UserRole)
@@ -863,10 +974,19 @@ if Gui is not None:
             insts = r["instances"] if data[0] == "rule" else [r["instances"][data[2]]]
             text = "<b>%s</b><br>%s" % (r["name"], r["description"])
             if data[0] == "inst":
-                text += "<br><br><b>Instance %d:</b> %s" % (data[2] + 1, insts[0]["text"])
+                text += "<br><br><b>Instance %d</b> — " % (data[2] + 1)
+                if "measurements" in insts[0]:
+                    self._detail = (text, insts[0]["measurements"])
+                else:
+                    text += insts[0]["text"]
             elif r["passed"]:
                 text += "<br><br>No instances: the part meets this rule."
-            self.info.setHtml(text)
+            if self._detail is not None:
+                self._refresh_document_units()
+                if self.obj is None:
+                    return
+            else:
+                self.info.setHtml(text)
             self.highlight(insts)
 
         def highlight(self, insts):

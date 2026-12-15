@@ -154,18 +154,8 @@ def tag_places(t, opts):
     view = doc.getObject(t.SWHoleView)
     origin = DT.hole_origin(t, view)
     more = DT.more_sets(t)
-    _rows, tags = DT.all_hole_rows(view, origin, more, **opts)
-    first = {k: v for k, v in opts.items() if k != "ansi"}
-    n_first = len(DT.hole_rows(view, origin, **first)[1])
-    places = [(view, tg) for tg in tags[:n_first]]
-    rest = tags[n_first:]
-    for name, org, pk in more:
-        v2 = doc.getObject(name)
-        if v2 is None:
-            continue
-        n2 = len(DT.hole_rows(v2, org, picked=pk or None)[1])
-        places += [(v2, tg) for tg in rest[:n2]]
-        rest = rest[n2:]
+    places = []
+    DT.all_hole_rows(view, origin, more, places=places, **opts)
     out = []
     for hv, (tag, c, r) in places:
         x0, y0 = D.view_position(hv)

@@ -37,7 +37,15 @@ def _points(hole):
     sketch = hole.Profile[0] if hole.Profile else None
     if sketch is None:
         return [], V(0, 0, 1)
-    placement = sketch.getGlobalPlacement() if hasattr(sketch, "getGlobalPlacement") else sketch.Placement
+    # Both the cut tools and the input solid must be in the owning body's
+    # frame, even when the part or body has been moved or rotated.
+    if hasattr(sketch, "getGlobalPlacement"):
+        placement = sketch.getGlobalPlacement()
+        body = hole.getParentGeoFeatureGroup()
+        if body is not None:
+            placement = body.getGlobalPlacement().inverse().multiply(placement)
+    else:
+        placement = sketch.Placement
     normal = placement.Rotation.multVec(V(0, 0, 1))
     out = []
     for index, geometry in enumerate(sketch.Geometry):
@@ -117,17 +125,22 @@ def own_end_fills(hole, before):
     for p, t in known:
         if t >= full - 1e-6:
             continue
-        crowded = False
+        fill_radius = wide
         for q, _t in rows:
             if q is p:
                 continue
             off = (q - p) - d * (q - p).dot(d)
-            if off.Length < 2.0 * wide:
-                crowded = True
-        if crowded:
+            # Let each fill take at most a quarter of the free space.
+            # Never overlap a neighboring bore or another fill.
+            gap = off.Length - 2.0 * radius
+            if gap <= 4e-6:
+                fill_radius = 0.
+                break
+            fill_radius = min(fill_radius, radius + gap * 0.25)
+        if not fill_radius:
             continue
         start = t - tip if for_depth else t          # where the full diameter ends
-        column = Part.makeCylinder(wide, reach - start, p + d * start, d)
+        column = Part.makeCylinder(fill_radius, reach - start, p + d * start, d)
         if tip > 1e-6:
             point = Part.makeCone(radius, 0.0, tip, p + d * start, d)
             column = column.cut(point)

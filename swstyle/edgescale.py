@@ -27,6 +27,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 
 SETTING = "ScaleEdgeWidth"
+PROFILE_STROKE = "FreeWorksProfileStroke"
 _observer = None
 _gui_observer = None
 _generation = 0
@@ -75,6 +76,10 @@ def _styles(root, want):
             width = float(node.lineWidth.getValue())
             if want <= 0 or not any(abs(width - want * f) < 1e-6
                                     for f in (1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0)):
+                continue
+            # Preview geometry lives under the same provider. Its sketch
+            # stroke has its own width and must not be kept as a model edge.
+            if node.getName() == PROFILE_STROKE:
                 continue
             node.ref()
         except Exception as error:
@@ -270,10 +275,38 @@ def _screen_changed(generation):
         return
     _swept.clear()
     _defer(0, scale_all)
+    try:
+        from . import previewstyle
+        previewstyle.scale_profiles(factor())
+    except Exception as error:
+        _fw_log("edgescale.py:profile-screen", error)
+
+
+def _connect_screen(retries=50):
+    global _screen_connection
+    if _observer is None or _screen_connection is not None:
+        return
+    try:
+        # FreeCAD can load the add-on before creating the native window.
+        window = Gui.getMainWindow()
+        handle = window.windowHandle() if window is not None else None
+        if handle is None:
+            if retries:
+                _defer(200, _connect_screen, retries - 1)
+            return
+        signal = handle.screenChanged
+        generation = _generation
+        callback = lambda *_: _screen_changed(generation)
+        signal.connect(callback)
+        _screen_connection = (signal, callback)
+        if retries < 50:
+            _screen_changed(generation)
+    except Exception as _fw_err:
+        _fw_log("edgescale.py:screen", _fw_err)
 
 
 def install():
-    global _observer, _gui_observer, _generation, _restore_callback, _screen_connection
+    global _observer, _gui_observer, _generation, _restore_callback
     if _observer is not None:
         return
     _generation += 1
@@ -293,15 +326,7 @@ def install():
         restorehook.on_restored(_restore_callback)
     except Exception as _fw_err:
         _fw_log("edgescale.py:restorehook", _fw_err)
-    try:
-        # the window dragged to a screen with another scale factor
-        signal = Gui.getMainWindow().windowHandle().screenChanged
-        generation = _generation
-        callback = lambda *_: _screen_changed(generation)
-        signal.connect(callback)
-        _screen_connection = (signal, callback)
-    except Exception as _fw_err:
-        _fw_log("edgescale.py:screen", _fw_err)
+    _connect_screen()
     scale_all()
 
 

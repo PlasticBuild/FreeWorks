@@ -33,14 +33,22 @@ NO_DIMENSION = "A dimension could not be created from the selected items."
 DRAG_STEP = "Drag Constraint"
 
 
-def _drop_step(doc):
+def _active_id():
+    import FreeCAD
+    active = FreeCAD.getActiveTransaction()
+    return active[1] if active else None
+
+
+def _drop_step(doc, owner):
     """abortTransaction leaves a step that recorded nothing armed in FreeCAD: the next change
     (anywhere) opens it under this tool's name and wipes Redo. Close it at application level too."""
+    if owner is None or _active_id() != owner:
+        return
     doc.abortTransaction()
     try:
         import FreeCAD
-        if FreeCAD.getActiveTransaction():
-            FreeCAD.closeActiveTransaction(True)
+        if _active_id() == owner:
+            FreeCAD.closeActiveTransaction(True, owner)
     except Exception as _fw_err:
         _fw_log("%s:drop step" % __name__, _fw_err)
 
@@ -58,6 +66,21 @@ def _pre(sketch):
     if sub.startswith(("Edge", "Vertex", "RootPoint", "H_Axis", "V_Axis", "ExternalEdge")):
         return ("geometry", sub)
     return None
+
+
+def _pick_identity(sketch, pick):
+    # Edge and vertex numbers can be reused after a deletion or undo.
+    if pick.geo >= 0:
+        if pick.geo >= sketch.GeometryCount:
+            return None
+        if pick.name.startswith("Vertex"):
+            vertex = sketch.getGeoVertexIndex(int(pick.name[6:]) - 1)
+            if tuple(vertex) != (pick.geo, pick.pos):
+                return None
+        return sketch.getGeometryId(pick.geo)
+    if pick.geo <= -3:
+        return tuple((obj.Name, tuple(names)) for obj, names in sketch.ExternalGeometry)
+    return pick.geo  # axes and origin
 
 
 def _sketch_under(sketch):
@@ -89,6 +112,7 @@ class _State:
         self.press = None        # (global point, preselection) of a press on geometry
         self.dragged = False
         self.tips = []           # tooltips shown, for tests
+        self.owner = None
         self.label = None        # (index, LabelDistance, LabelPosition) at the press
         self.ending = False      # the release went to FreeCAD; the step closes in a moment
         self.swallow = False     # the release kept from the tool (it comes twice)
@@ -102,15 +126,14 @@ def state(tool):
     return s
 
 
-def _point_under(tool):
-    """A sketch point within a few pixels of the pointer (under a dimension's extension line)."""
+def _pick_under(tool, points_only):
+    """Points under labels, or points and edges under relation symbols."""
     try:
         from . import dimension as D
         p, px = tool.pointer()
         if p is None or not px:
             return False
-        under = D.element_under(tool.sketch, p, px * 6.0)
-        return under is not None and under.name.startswith("Vertex")
+        return D.element_under(tool.sketch, p, px * 6.0, points_only=points_only) is not None
     except Exception:
         return False
 
@@ -124,21 +147,28 @@ def filter(tool, obj, event):
     if t == QtCore.QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
         if s.native:
             return False
+        s.gesture = object()
         pre = _pre(tool.sketch)
-        if pre is not None and pre[0] == "constraint" and _point_under(tool):
-            # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
-            pre = None
+        label = None
         if (tool.empty() and pre is not None and pre[0] == "constraint"
                 and 0 <= pre[1] < tool.sketch.ConstraintCount):
+            from . import dimension as D
+            candidate = tool.sketch.Constraints[pre[1]]
+            # Leave clicks over geometry to Smart Dimension, while a
+            # symbol away from its geometry can still be dragged.
+            if not _pick_under(tool, candidate.Type in D.DIMENSIONAL):
+                label = candidate
+        if label is not None:
             s.native = True
             s.native_start = _global(event)
             s.dragged = False
             from . import trace
             trace.note("dimdrag native press %d" % pre[1])
-            c = tool.sketch.Constraints[pre[1]]
+            c = label
             s.label = (pre[1], c.LabelDistance, c.LabelPosition)
             # stock FreeCAD drags the label without an undo step: SolidWorks' move is one
             tool.sketch.Document.openTransaction(DRAG_STEP)
+            s.owner = _active_id()
             return False                       # FreeCAD drags the dimension
         s.press = (_global(event), pre) if pre is not None and pre[0] == "geometry" else None
         s.drag_pick = None
@@ -146,7 +176,12 @@ def filter(tool, obj, event):
             # dragdim-1127: what a click-drag starts from (the pressed element and where), see _drag_place
             try:
                 from . import dimension as D
-                s.drag_pick = (D.preselected(tool.sketch), tool.pointer()[0])
+                start = tool.event_pixel(s.press[0])
+                pick = D.preselected(tool.sketch)
+                if pick is not None:
+                    identity = _pick_identity(tool.sketch, pick)
+                    if identity is not None:
+                        s.drag_pick = (pick, tool.plane_point(*start), identity, _active_id(), s.gesture)
             except Exception as _fw_err:
                 _fw_log("fwsketch/dimdrag.py:drag-pick", _fw_err)
         s.dragged = False
@@ -170,6 +205,9 @@ def filter(tool, obj, event):
             return True
         press, s.press = s.press, None
         drag_pick, s.drag_pick = getattr(s, "drag_pick", None), None
+        # Qt can deliver the release without an intervening mouse move.
+        if press is not None and drag_pick is not None and not s.dragged:
+            s.dragged = _past_drag_threshold(press[0], event)
         if press is not None and s.dragged and drag_pick is not None and drag_pick[0] is not None \
                 and drag_pick[1] is not None:
             # dragdim-1127 (GitHub #2): SolidWorks' click-drag: press on a line (or point, circle...), drag, release:
@@ -180,7 +218,7 @@ def filter(tool, obj, event):
             QtCore.QTimer.singleShot(0, lambda: setattr(s, "swallow", False))
             tool._press = None
             where = QtCore.QPoint(_global(event))      # the event is gone once this returns
-            QtCore.QTimer.singleShot(0, lambda: _drag_place(tool, drag_pick[0], drag_pick[1], where))
+            QtCore.QTimer.singleShot(0, lambda: _drag_place(tool, drag_pick, where))
             return True
         if press is not None and s.dragged and not _sketch_under(tool.sketch):
             s.dragged = False
@@ -195,25 +233,27 @@ def filter(tool, obj, event):
     return None
 
 
-def _drag_place(tool, pick, at, where):
+def _drag_place(tool, drag_pick, where):
     """dragdim-1127: the pressed element is picked as a click at the press would pick it, the new dimension
     follows to where the button came up, and that counts as the placing click (Modify box)."""
     from . import toolbase as TB
     s = state(tool)
     try:
-        if TB.active() is not tool:
+        pick, at, identity, owner, gesture = drag_pick
+        if (TB.active() is not tool or s.gesture is not gesture
+                or tool.pick_count() or tool.indexes or _active_id() != owner
+                or _pick_identity(tool.sketch, pick) != identity):
             return
         tool.release(at, forced_pick=pick)
         if not tool.indexes:
             s.tips.append(NO_DIMENSION)
             QtWidgets.QToolTip.showText(where + QtCore.QPoint(16, -36), NO_DIMENSION)
             return
-        tool._move()                    # the dimension (and its kind) follows the pointer, as on a plain move
-        p, px = tool.pointer()
-        if p is not None:
-            tool.pixel = px
+        # This runs on a timer. The pointer may already be on the next
+        # entity. Use the saved release for both projection and placement.
+        if tool._move(where) and tool.indexes:
             tool.clear_hover()
-            tool.finalize()             # the placing click
+            tool.finalize()
     except Exception as _fw_err:
         _fw_log("fwsketch/dimdrag.py:drag-place", _fw_err)
 
@@ -245,7 +285,15 @@ def _after_native(tool):
     s.native = s.ending = False
     s.native_start = None
     dragged, s.dragged = s.dragged, False
-    doc = tool.sketch.Document
+    owner, s.owner = s.owner, None
+    # The queued release can run after another edit has already started,
+    # even in this sketch. Leave that edit and its selection untouched.
+    if owner is None or _active_id() != owner:
+        return
+    try:
+        doc = tool.sketch.Document
+    except Exception:
+        return
     clicked = None
     try:
         index, distance, position = s.label
@@ -253,14 +301,19 @@ def _after_native(tool):
         moved = abs(c.LabelDistance - distance) > 1e-9 or abs(c.LabelPosition - position) > 1e-9
         if dragged and moved:
             _centre_text(tool, index)
+            if _active_id() != owner:
+                return
             doc.commitTransaction()
         else:
-            _drop_step(doc)
+            _drop_step(doc, owner)
             from .modifybox import DIMENSIONAL
             if not dragged and c.Type in DIMENSIONAL:
                 clicked = index
     except Exception:
-        _drop_step(doc)
+        _drop_step(doc, owner)
+    from . import toolbase as TB
+    if TB.active() is not tool or _active_id() is not None:
+        return
     try:
         Gui.Selection.clearSelection()
         if clicked is not None:
@@ -273,8 +326,17 @@ def _after_native(tool):
         sketch = tool.sketch
         s.clicked.append(clicked)
 
+        expected = c.Content
+
         def edit():
-            from . import dimedit, toolbase as TB
-            if TB.active() is tool and dimedit.edited_sketch()[1] == sketch:
+            if TB.active() is not tool or _active_id() is not None:
+                return
+            try:
+                if sketch.Constraints[clicked].Content != expected:
+                    return
+            except (IndexError, RuntimeError, ReferenceError):
+                return  # sketch closed or the dimension was removed
+            from . import dimedit
+            if dimedit.edited_sketch()[1] == sketch:
                 dimedit.edit(sketch, clicked)
         QtCore.QTimer.singleShot(0, edit)

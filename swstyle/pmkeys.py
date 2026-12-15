@@ -129,6 +129,11 @@ def no_axis():
     from . import revolvepm
     if revolvepm.waiting_for_axis(obj):
         return NO_AXIS
+    hint = revolvepm.missing_end(obj)
+    if hint:
+        return hint
+    if revolvepm.excessive_sweep(obj):
+        return revolvepm.SWEEP_LIMIT
     try:
         axis = obj.ReferenceAxis
         if not axis or axis[0] is None:
@@ -302,7 +307,6 @@ def failed_result():
     if obj is None or not getattr(obj, "TypeId", "").startswith("PartDesign::") or obj.TypeId == "PartDesign::Body":
         return None
     try:
-        take_typed()                # a value still being typed counts before the check
         if "Touched" in obj.State:
             obj.Document.recompute()
         if obj.isValid():
@@ -384,19 +388,31 @@ def accept(native):
     except Exception as _fw_err:
         _fw_log("pmkeys.py:219", _fw_err)
     try:
-        if pmmessage.blocked(window):
+        if pmmessage.blocked(window) or pmmessage.blocked(pmmessage._view_of(native)):
             Gui.getMainWindow().statusBar().showMessage(BLOCKED, 4000)
             return
     except Exception as _fw_err:
         _fw_log("pmkeys.py:214", _fw_err)
-    hint = nothing_picked() or no_axis() or half_specified() or empty_box(window) or bad_result()
+    hint = nothing_picked() or no_axis() or half_specified() or empty_box(window)
+    if hint is None:
+        # A click on the check may leave focus in the field. Its first
+        # validation can occur here. Check the newly built solid only
+        # after collecting that edit, and never accept an invalid value.
+        take_typed()
+        if not _alive(native):
+            return
+        if pmmessage.blocked(window) or pmmessage.blocked(pmmessage._view_of(native)):
+            Gui.getMainWindow().statusBar().showMessage(BLOCKED, 4000)
+            return
+        hint = bad_result()
     if hint is None and not native.isEnabled():
         hint = missing(window)
     if hint is None:
         hint = failed_result()
     if hint is None:
-        take_typed()
+        feature = _editing()
         native.click()
+        _release_axis(feature)
         return
     try:
         Gui.getMainWindow().statusBar().showMessage(hint, 4000)
@@ -406,6 +422,32 @@ def accept(native):
         pmmessage.notice(window, hint)
     except Exception as _fw_err:
         _fw_log("pmkeys.py:231", _fw_err)
+
+
+def _release_axis(feature):
+    """Drop only the accepted sketch axis, leaving other selections alone."""
+    if feature is None:
+        return
+    try:
+        if feature.TypeId not in REVOLVES or Gui.Control.activeDialog() or _editing() is not None:
+            return
+        axis = feature.ReferenceAxis
+        if not axis or len(axis[1]) != 1 or not axis[1][0].startswith("Edge"):
+            return
+        sk = axis[0]
+        if sk is None or sk.TypeId != "Sketcher::SketchObject":
+            return
+        doc, name, edge = sk.Document.Name, sk.Name, axis[1][0]
+        # The viewport can pick Body -> Sketch.Edge4. The resolved selection
+        # reads Sketch -> Edge4, but removal needs the original path.
+        for item in Gui.Selection.getSelectionEx(doc, 0):
+            for sub in item.SubElementNames:
+                # FreeCAD 26.3 can insert a persistent tag such as ;g4;SKT.
+                path = [item.ObjectName] + [s for s in sub.split(".") if not s.startswith(";")]
+                if path[-2:] == [name, edge]:
+                    Gui.Selection.removeSelection(doc, item.ObjectName, sub)
+    except (AttributeError, RuntimeError, TypeError) as error:
+        _fw_log("pmkeys.py:release axis", error)
 
 
 def take_typed():
@@ -619,6 +661,233 @@ def install(view):
         _start_depth(view, obj)
 
 
+class _InitialDepth:
+    """Seed a new extrusion after the command sets its default, before the first solid."""
+
+    def __init__(self, sketch, kind, depth):
+        self.sketch = sketch
+        self.kind = kind
+        self.depth = depth
+        self.feature = None
+        self._seeded = self._ready = self._writing = self._repeat = None
+
+    def slotCreatedObject(self, obj):
+        if obj.TypeId == self.kind and obj.Document is self.sketch.Document:
+            self.feature = obj
+
+    def _seed_normal(self, obj):
+        # 26.3 creates the first solid, writes N_Axis and computes the
+        # identical solid again, then computes the actual edit preview.
+        # Put the normal on the new feature before the first solve.
+        if (App.Version()[:2] != ["26", "3"] or self.sketch.TypeId != "Sketcher::SketchObject"
+                or obj.ReferenceAxis is not None or obj.UseCustomVector):
+            return
+        obj.ReferenceAxis = (self.sketch, ["N_Axis"])
+        self._seeded = obj
+
+    def _normal(self, obj):
+        return (obj.ReferenceAxis == (self.sketch, ["N_Axis"]) and not obj.UseCustomVector
+                and obj.Type == "Length" and obj.Length.Value == self.depth
+                and not obj.ExpressionEngine and obj.isValid() and not obj.Shape.isNull())
+
+    def slotRecomputedDocument(self, doc):
+        obj, self._seeded = self._seeded, None
+        if obj is None:
+            return
+        try:
+            if (doc is obj.Document and "Up-to-date" in obj.State and not obj.MustExecute
+                    and self._normal(obj)):
+                self._ready = obj
+        except Exception as error:
+            _fw_log("pmkeys.seed_result", error)
+
+    def slotBeforeChangeObject(self, obj, prop):
+        # A second edit, including a nested observer write, invalidates
+        # the candidate. Never clear pending work on another object.
+        if obj is self._repeat or obj is self._writing:
+            self._repeat = self._writing = None
+        if obj is not self._ready:
+            return
+        self._ready = None
+        try:
+            if (prop == "ReferenceAxis" and "Up-to-date" in obj.State
+                    and not obj.MustExecute and self._normal(obj)):
+                self._writing = obj
+        except Exception as error:
+            _fw_log("pmkeys.before_axis", error)
+
+    def slotChangedObject(self, obj, prop):
+        if obj is not self._writing:
+            return
+        self._writing = None
+        try:
+            if prop == "ReferenceAxis" and not obj.MustExecute and self._normal(obj):
+                self._repeat = obj
+        except Exception as error:
+            _fw_log("pmkeys.after_axis", error)
+
+    def _finish_normal(self, doc):
+        obj, self._repeat = self._repeat, None
+        if obj is None:
+            return
+        try:
+            if (obj.Document is doc and doc is App.ActiveDocument and self._normal(obj)
+                    and obj.MustExecute and "Touched" in obj.State
+                    and all("Up-to-date" in dep.State and not dep.MustExecute for dep in obj.OutList)):
+                # The only change since the successful solve was another
+                # assignment of exactly the same link. The native document
+                # recompute and subsequent edit-mode solve both still run.
+                obj.purgeTouched()
+        except Exception as error:
+            _fw_log("pmkeys.finish_axis", error)
+
+    def slotBeforeRecomputeDocument(self, doc):
+        self._finish_normal(doc)
+        obj = self.feature
+        if obj is None:
+            return
+        try:
+            if doc is not obj.Document or doc is not App.ActiveDocument:
+                return
+            profile = obj.Profile
+            if isinstance(profile, tuple):
+                profile = profile[0]
+            if profile is not self.sketch:
+                return
+            self.feature = None
+            if obj.Type != "Length" or not obj.Shape.isNull() or obj.ExpressionEngine:
+                return
+            if self.depth <= 0:
+                # No remembered depth. Keep the native command default.
+                self.depth = obj.Length.Value
+                if self.depth <= 0:
+                    return
+            if obj.Length.Value != self.depth:
+                obj.Length = self.depth
+            if obj.Length.Value == self.depth:
+                # Do not overwrite input typed before the first panel refresh.
+                _new.discard((doc.Name, obj.Name))
+                self._seed_normal(obj)
+        except Exception as exc:
+            _fw_log("pmkeys.initial_depth", exc)
+
+
+def _launch_extrusion(native, sketch):
+    """Batch intermediate window repaints during the native Pad/Pocket setup."""
+    window = Gui.getMainWindow()
+    if (native not in ("PartDesign_Pad", "PartDesign_Pocket")
+            or window is None or not window.isVisible() or not window.updatesEnabled()
+            or QtWidgets.QApplication.activeModalWidget() is not None
+            or sketch is None or App.ActiveDocument is not sketch.Document):
+        return Gui.runCommand(native, 0)
+
+    # Repainting the OpenGL widget alone still composites the whole window
+    # for every intermediate recompute. Keep all recomputes and observers.
+    # A nested event loop (e.g. a modal question) must be able to repaint
+    # even when the synchronous command has not returned.
+    pending = True
+
+    def resume():
+        nonlocal pending
+        if pending:
+            pending = False
+            try:
+                window.setUpdatesEnabled(True)
+            except RuntimeError as error:
+                _fw_log("pmkeys.resume", error)
+
+    # FreeCAD processes timers during a long rebuild even without a
+    # nested event loop. A single timeout can show the edge-on workpiece
+    # and an empty tree between recomputes. Check for an actual dialog
+    # or nested loop, with an upper bound when events are being serviced.
+    level = getattr(QtCore.QThread.currentThread(), "loopLevel", None)
+    start_level = level() if level else None
+    clock = QtCore.QElapsedTimer()
+    clock.start()
+
+    def check_dialog():
+        if not pending:
+            return
+        if (clock.elapsed() >= 1500 or QtWidgets.QApplication.activeModalWidget() is not None
+                or start_level is None or level() > start_level):
+            resume()
+        else:
+            QtCore.QTimer.singleShot(100, check_dialog)
+
+    window.setUpdatesEnabled(False)
+    try:
+        QtCore.QTimer.singleShot(100 if level else 450, check_dialog)
+        return Gui.runCommand(native, 0)
+    finally:
+        resume()
+
+
+def _first_layers(view, feature, sketch):
+    """Have the profile and shaded solid ready for the first panel paint."""
+    from . import pmpreview, previewstyle
+    if (view is None or not view.isVisible() or not feature.isValid()
+            or feature.Shape.isNull() or _editing() is not feature):
+        return
+    pmpreview.show_now(view)
+    previewstyle.show_now(feature, sketch)
+
+
+def _open_panel(sketch, kind):
+    """Prepare the new extrusion page before the first window composition."""
+    from . import propertymanager, shell
+    feature = _editing()
+    if (feature is None or feature.TypeId != kind or sketch is None
+            or App.ActiveDocument is not sketch.Document):
+        return
+    profile = feature.Profile
+    if (profile[0] if isinstance(profile, tuple) else profile) is not sketch:
+        return
+    host = shell.shell()
+    pane = getattr(host, "left_pane", None)
+    page = pane.pages.get("Tasks") if pane is not None else None
+    window = Gui.getMainWindow()
+    if (page is None or not page.isVisible() or not window.updatesEnabled()
+            or QtWidgets.QApplication.activeModalWidget() is not None):
+        return
+    # The header installs the camera and rows. Let Qt lay out its newly
+    # shown controls before repainting, without pumping a nested event loop.
+    def repaint():
+        if _alive(window):
+            window.setUpdatesEnabled(True)
+
+    queued = False
+    window.setUpdatesEnabled(False)
+    try:
+        if propertymanager.style(page):
+            _first_layers(propertymanager._view(page), feature, sketch)
+            QtCore.QTimer.singleShot(0, repaint)
+            queued = True
+    finally:
+        if not queued:
+            repaint()
+
+
+def run_extrusion(native, sketch):
+    """Only observe a Pad or Pocket command launched from an open sketch."""
+    kind = {"PartDesign_Pad": "PartDesign::Pad", "PartDesign_Pocket": "PartDesign::Pocket"}.get(native)
+    depth = paths.params().GetFloat(DEPTHS[kind], 0.0) if kind else 0.0
+    observe = kind and (depth > 0 or App.Version()[:2] == ["26", "3"])
+    seed = _InitialDepth(sketch, kind, depth) if observe else None
+    if seed is not None:
+        App.addDocumentObserver(seed)
+    try:
+        result = _launch_extrusion(native, sketch)
+    finally:
+        if seed is not None:
+            App.removeDocumentObserver(seed)
+    if kind is not None:
+        try:
+            _open_panel(sketch, kind)
+        except Exception as error:
+            _fw_log("pmkeys.open_panel", error)
+    return result
+
+
 def _start_depth(view, obj):
     key = (obj.Document.Name, obj.Name)
     if key not in _new:
@@ -706,6 +975,10 @@ class WheelGuard(QtCore.QObject):
             edit = box.lineEdit()
             if edit is not None:
                 box.setProperty("fw_deg_text", True)
+                def select_length(b=box):
+                    QtCore.QTimer.singleShot(0, lambda: _select_length(b))
+                edit.selectionChanged.connect(select_length)
+                select_length()
                 edit.textEdited.connect(lambda *_a, b=box: _typing(b, True))
                 edit.editingFinished.connect(lambda b=box: (_typing(b, False), QtCore.QTimer.singleShot(0, lambda: _deg_text(b))))
                 edit.textChanged.connect(lambda *_a, b=box: QtCore.QTimer.singleShot(0, lambda: _deg_text(b)))
@@ -786,6 +1059,28 @@ def _wrap_suffix():
         except Exception as _fw_err:
             _qt_set_suffix.pop(cls, None)
             _fw_log("pmkeys.py:suffix", _fw_err)
+
+
+def _select_length(box):
+    """Include the displayed length unit in a replacement of the complete number.
+
+    Qt selects just 12.00 in 12.00mm. Typing 10mm then produced 10mmmm.
+    Run after the native focus handler and unit formatting. Leave the caret,
+    partial selections, equations and in-progress edits alone.
+    """
+    try:
+        if not box.hasFocus() or box.property("fw_deg_typing"):
+            return
+        edit = box.lineEdit()
+        if edit is None or edit.selectionStart() != 0:
+            return
+        picked = edit.selectedText()
+        if (picked and any(ch.isdigit() for ch in picked)
+                and all(ch in "0123456789.,+-' " for ch in picked)
+                and edit.text()[len(picked):].strip() in ("mm", "cm", "m", "in", "ft", "um", "µm", "mil", "thou")):
+            edit.selectAll()
+    except RuntimeError:
+        pass  # The task panel closed during the focus change.
 
 
 def _deg_text(box):

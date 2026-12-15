@@ -146,6 +146,135 @@ INCH_BUTTON = {"#4": (.213, .059), "#6": (.262, .072), "#8": (.312, .093), "#10"
                "5/16": (.547, .166), "3/8": (.656, .205), "1/2": (.875, .275), "5/8": (1.0, .344)}
 INCH_PAN = {"#2": (.167, .053), "#4": (.219, .068), "#6": (.270, .082), "#8": (.322, .096), "#10": (.373, .110),
             "#12": (.425, .125), "1/4": (.492, .144), "5/16": (.615, .178), "3/8": (.740, .212)}
+# Finished dimensions displayed in inches, to four places. Fit changes
+# the drill only. Keep these separate from the fastener size tables
+# which still require head and depth allowances.
+_FINISHED_BORES = {
+    "#00": (0.0520, 0.0550, 0.0595),
+    "#0": (0.0635, 0.0700, 0.0730),
+    "#1": (0.0760, 0.0810, 0.0890),
+    "#2": (0.0890, 0.0960, 0.1065),
+    "#3": (0.1040, 0.1100, 0.1200),
+    "#4": (0.1160, 0.1285, 0.1360),
+    "#5": (0.1285, 0.1360, 0.1540),
+    "#6": (0.1440, 0.1495, 0.1695),
+    "#8": (0.1695, 0.1770, 0.1935),
+    "#10": (0.1960, 0.2010, 0.2210),
+    "#12": (0.2210, 0.2280, 0.2460),
+    "1/4": (0.2570, 0.2660, 0.2812),
+    "5/16": (0.3230, 0.3320, 0.3437),
+    "3/8": (0.3860, 0.3970, 0.4062),
+    "7/16": (0.4531, 0.4687, 0.4844),
+    "1/2": (0.5156, 0.5312, 0.5469),
+    "9/16": (0.5781, 0.5937, 0.6094),
+    "5/8": (0.6406, 0.6562, 0.6719),
+    "3/4": (0.7656, 0.7812, 0.7969),
+    "7/8": (0.8906, 0.9062, 0.9219),
+    "1": (1.0156, 1.0312, 1.0469),
+    "1 1/8": (1.1406, 1.1562, 1.1719),
+    "1 1/4": (1.2656, 1.2812, 1.2969),
+    "1 3/8": (1.3906, 1.4062, 1.4219),
+    "1 1/2": (1.5156, 1.5312, 1.5469),
+    "1 3/4": (1.7656, 1.7812, 1.7969),
+    "2": (2.0156, 2.0312, 2.0469),
+    "2 1/4": (2.2656, 2.2812, 2.2969),
+    "2 1/2": (2.5156, 2.5312, 2.5469),
+    "2 3/4": (2.7656, 2.7812, 2.7969),
+    "3": (3.0156, 3.0312, 3.0469),
+    "3 1/4": (3.2656, 3.2812, 3.2969),
+    "3 1/2": (3.5156, 3.5312, 3.5469),
+    "3 3/4": (3.7656, 3.7812, 3.7969),
+    "4": (4.0156, 4.0312, 4.0469),
+}
+
+# The round clearance-hole list includes two smaller gauges and
+# displays mixed fractions with hyphens. The other 35 sets of Close,
+# Normal and Loose diameters match the finished bores above.
+SCREW_CLEARANCES = {
+    "#0000": (0.0240, 0.0260, 0.0280),
+    "#000": (0.0370, 0.0410, 0.0430),
+    **{size.replace(" ", "-"): values for size, values in _FINISHED_BORES.items()},
+}
+
+
+def screw_clearance(size, fit):
+    return round(SCREW_CLEARANCES[size][_fit(fit)] * INCH, 5)
+
+
+# Finished ANSI Inch Socket Head Cap Screw seats in wizard order.
+# INCH_SHCS remains the fastener table used by earlier stored features.
+SOCKET_SEATS = {
+    "#0": (0.1250, 0.0600),
+    "#1": (0.1563, 0.0730),
+    "#2": (0.1875, 0.0860),
+    "#3": (0.2031, 0.0990),
+    "#4": (0.2188, 0.1120),
+    "#5": (0.2500, 0.1250),
+    "#6": (0.2813, 0.1380),
+    "#8": (0.3125, 0.1640),
+    "#10": (0.3750, 0.1900),
+    "1/4": (0.4375, 0.2500),
+    "5/16": (0.5313, 0.3125),
+    "3/8": (0.6250, 0.3750),
+    "7/16": (0.7188, 0.4375),
+    "1/2": (0.8125, 0.5000),
+    "5/8": (1.0000, 0.6250),
+    "3/4": (1.1875, 0.7500),
+    "7/8": (1.3750, 0.8750),
+    "1": (1.6250, 1.0000),
+    "1 1/8": (1.8125, 1.1250),
+    "1 1/4": (2.0000, 1.2500),
+    "1 3/8": (2.1875, 1.3750),
+    "1 1/2": (2.3750, 1.5000),
+    "1 3/4": (2.7500, 1.7500),
+    "2": (3.1250, 2.0000),
+    "2 1/4": (3.5000, 2.2500),
+    "2 1/2": (3.8750, 2.5000),
+    "2 3/4": (4.2500, 2.7500),
+    "3": (4.6250, 3.0000),
+    "3 1/4": (5.0000, 3.2500),
+    "3 1/2": (5.3750, 3.5000),
+    "3 3/4": (5.7500, 3.7500),
+    "4": (6.1250, 4.0000),
+}
+_BINDING_SEATS = {
+    "#00": (0.1250, 0.0280),
+    "#0": (0.1563, 0.0320),
+    "#1": (0.1875, 0.0410),
+    "#2": (0.2188, 0.0500),
+    "#3": (0.2344, 0.0590),
+    "#4": (0.2656, 0.0680),
+    "#5": (0.2969, 0.0780),
+    "#6": (0.3125, 0.0870),
+    "#8": (0.3750, 0.1050),
+    "#10": (0.4375, 0.1230),
+    "#12": (0.4688, 0.1410),
+    "1/4": (0.5625, 0.1650),
+    "5/16": (0.6875, 0.2090),
+    "3/8": (0.8125, 0.2530),
+}
+_FILLISTER_SEATS = {
+    "#0": (0.1094, 0.0550),
+    "#1": (0.1406, 0.0660),
+    "#2": (0.1563, 0.0830),
+    "#3": (0.1875, 0.0950),
+    "#4": (0.2031, 0.1070),
+    "#5": (0.2188, 0.1200),
+    "#6": (0.2500, 0.1320),
+    "#8": (0.2969, 0.1560),
+    "#10": (0.3280, 0.1800),
+    "#12": (0.3906, 0.2050),
+    "1/4": (0.4531, 0.2370),
+    "5/16": (0.5469, 0.2950),
+    "3/8": (0.6563, 0.3550),
+    "7/16": (0.6563, 0.3680),
+    "1/2": (0.7813, 0.4120),
+    "9/16": (0.8438, 0.4660),
+    "5/8": (0.9063, 0.5210),
+    "3/4": (1.0313, 0.6120),
+}
+INCH_SEATS = {"Binding Head Screw": _BINDING_SEATS, "Fillister Head Screw": _FILLISTER_SEATS}
+
 INCH_CBORE = [
     ("Socket Head Cap Screw", "Socket Head Cap Screw", INCH_SHCS, "cbore"),
     ("Hex Bolt", "Hex Bolt", None, "hex"),
@@ -158,6 +287,25 @@ INCH_CSK = [
     ("Flat Head Machine Screw (82)", "Flat Head Screw", INCH_FLAT, "csk82"),
     ("Flat Head Machine Screw (100)", "Flat Head Screw", INCH_FLAT, "csk100"),
 ]
+# Preserve the original keys and geometry when a saved feature is recomputed.
+INCH_CSK_LABELS = {
+    "Flat Head Socket Cap Screw (82)": "Socket Countersunk Head Cap Screw",
+    "Flat Head Machine Screw (82)": "Flat Head Screw (82)",
+    "Flat Head Machine Screw (100)": "Flat Head Screw (100)",
+}
+_FLAT_82 = dict(INCH_FLAT)
+_FLAT_82["9/16"] = 1.0
+_FLAT_82 = dict(sorted(_FLAT_82.items(), key=lambda r: NUMBERED.get(r[0]) or FRACTIONAL[r[0]]))
+_SOCKET_82 = dict(INCH_FLAT)
+_SOCKET_82["#10"] = .411
+INCH_CSK_2024 = [
+    ("Flat Head Screw (100)", "Flat Head Screw", INCH_FLAT, "csk100"),
+    ("Flat Head Screw (82)", "Flat Head Screw", _FLAT_82, "csk82"),
+    ("Oval Head", "Oval Head", INCH_FLAT, "csk82"),
+    ("Socket Countersunk Head Cap Screw", "Socket Countersunk Head Cap Screw", _SOCKET_82, "csk82"),
+]
+
+
 # pipe threads: size -> (threads per inch, tap drill mm)
 NPT = {"1/16": (27, 6.15), "1/8": (27, 8.43), "1/4": (18, 11.11), "3/8": (18, 14.68), "1/2": (14, 18.26),
        "3/4": (14, 23.42), "1": (11.5, 29.37), "1 1/4": (11.5, 38.1), "1 1/2": (11.5, 44.05), "2": (11.5, 56.36),
@@ -208,6 +356,91 @@ def fraction(text):
         a, b = text.split("/")
         return whole + float(a) / float(b)
     return whole + float(text)
+
+
+# 2024 ANSI Inch round drill menu. Keep NUMBER_DRILLS and the earlier
+# rounded dimensions for unmarked features and the Advanced Hole editor.
+_NUMBER_INCH = (
+    0.0059, 0.0063, 0.0067, 0.0071, 0.0075, 0.0079, 0.0083, 0.0087, 0.0091, 0.0095, 0.0100,
+    0.0105, 0.0110, 0.0115, 0.0120, 0.0125, 0.0130, 0.0135, 0.0145, 0.0160, 0.0180, 0.0200,
+    0.0210, 0.0225, 0.0240, 0.0250, 0.0260, 0.0280, 0.0292, 0.0310, 0.0320, 0.0330, 0.0350,
+    0.0360, 0.0370, 0.0380, 0.0390, 0.0400, 0.0410, 0.0420, 0.0430, 0.0465, 0.0520, 0.0550,
+    0.0595, 0.0635, 0.0670, 0.0700, 0.0730, 0.0760, 0.0785, 0.0810, 0.0820, 0.0860, 0.0890,
+    0.0935, 0.0960, 0.0980, 0.0995, 0.1015, 0.1040, 0.1065, 0.1100, 0.1110, 0.1130, 0.1160,
+    0.1200, 0.1285, 0.1360, 0.1405, 0.1440, 0.1470, 0.1495, 0.1520, 0.1540, 0.1570, 0.1590,
+    0.1610, 0.1660, 0.1695, 0.1730, 0.1770, 0.1800, 0.1820, 0.1850, 0.1890, 0.1910, 0.1935,
+    0.1960, 0.1990, 0.2010, 0.2040, 0.2055, 0.2090, 0.2130, 0.2210, 0.2280,
+)
+NUMBER_INCH = {"#%d" % (97 - i): d for i, d in enumerate(_NUMBER_INCH)}
+
+
+def _drill_table():
+    from fractions import Fraction
+    table = dict(NUMBER_INCH)
+    table.update(LETTER_DRILLS)
+    # Stable sort keeps E before 1/4. The two equal diameters have
+    # different drawing callouts, so never key the table by diameter.
+    table.update({str(Fraction(n, 64)) + '"': n / 64 for n in range(1, 65)})
+    return dict(sorted(table.items(), key=lambda row: row[1]))
+
+
+DRILL_INCH = _drill_table()
+
+# Plain drill holes. Each entry is the displayed drill diameter in inches,
+# not a threaded feature or the nominal pipe/fastener diameter.
+# The 2024 list has two entries called 1-7/8-8. Show the second
+# diameter explicitly to keep the two selections distinct on reopen.
+TAP_DRILL_INCH = {
+    "Dowel Holes": {
+        "1/16": 0.0625, "3/32": 0.09375, "1/8": 0.1250, "3/16": 0.1875,
+        "1/4": 0.2500, "5/16": 0.3125, "3/8": 0.3750, "7/16": 0.4375,
+        "1/2": 0.5000, "5/8": 0.6250, "3/4": 0.7500, "7/8": 0.8750,
+        "1": 1.0000,
+    },
+    "Tap Drills": {
+        "30 UNM": 0.0095, "35 UNM": 0.0110, "40 UNM": 0.0125, "#0000-160": 0.0145,
+        "45 UNM": 0.0145, "50 UNM": 0.0156, "55 UNM": 0.0177, "60 UNM": 0.0189,
+        "70 UNM": 0.0217, "80 UNM": 0.0250, "#000-120": 0.0260, "90 UNM": 0.0280,
+        "100 UNM": 0.0312, "110 UNM": 0.0350, "#00-90": 0.0360, "#00-96": 0.0370,
+        "120 UNM": 0.0390, "140 UNM": 0.0453, "#0-80": 0.0469, "#1-64": 0.0595,
+        "#1-72": 0.0595, "#2-56": 0.0700, "#2-64": 0.0700, "#3-48": 0.0785,
+        "#3-56": 0.0820, "#4-40": 0.0890, "#4-48": 0.0935, "#5-40": 0.1015,
+        "#5-44": 0.1040, "#6-32": 0.1065, "#6-40": 0.1130, "#8-32": 0.1360,
+        "#8-36": 0.1360, "#10-24": 0.1495, "#10-32": 0.1590, "#12-24": 0.1770,
+        "#12-28": 0.1820, "1/4-20": 0.2010, "1/4-28": 0.2130, "5/16-18": 0.2570,
+        "5/16-24": 0.2720, "3/8-16": 0.3125, "3/8-24": 0.3320, "7/16-14": 0.3680,
+        "7/16-20": 0.3906, "1/2-13": 0.4219, "1/2-20": 0.4531, "9/16-12": 0.4844,
+        "9/16-18": 0.5156, "5/8-11": 0.5312, "5/8-18": 0.5781, "3/4-10": 0.6562,
+        "3/4-16": 0.6875, "7/8-9": 0.7656, "7/8-14": 0.8125, "1-8": 0.8750,
+        "1-12": 0.9219, "1-14": 0.9375, "1-1/8-7": 0.9844, "1-1/8-12": 1.0469,
+        "1-1/4-7": 1.1094, "1-1/4-12": 1.1719, "1-3/8-6": 1.2188, "1-3/8-12": 1.2969,
+        "1-1/2-6": 1.3438, "1-1/2-12": 1.4219, "1-5/8-8": 1.5000, "1-5/8-12": 1.5320,
+        "1-3/4-5": 1.5625, "1-3/4-12": 1.6735, "1-3/4-16": 1.6925, "1-7/8-8": 1.7500,
+        "2-4.5": 1.7812, "1-7/8-8 (1.7985 in)": 1.7985, "2-12": 1.9235, "2-16": 1.9425,
+        "2-1/4-4.5": 2.0360, "2-1/4-12": 2.1735, "2-1/2-4": 2.2575, "2-1/2-12": 2.4350,
+        "2-3/4-4": 2.5075, "2-3/4-12": 2.6735, "3-4": 2.7575, "3-12": 2.9235,
+        "3-1/4-4": 3.0075, "3-1/4-12": 3.1735, "3-1/2-4": 3.2575, "3-1/2-12": 3.4235,
+        "3-3/4-4": 3.5075, "3-3/4-12": 3.6735, "4-4": 3.7575, "4-12": 3.9235,
+    },
+    "Helicoil Tap Drills": {
+        "#1-64": 0.0785, "#2-56": 0.0938, "#2-64": 0.0938, "#3-56": 0.1040,
+        "#3-48": 0.1065, "#4-40": 0.1200, "#4-48": 0.1200, "#5-40": 0.1360,
+        "#6-32": 0.1470, "#6-40": 0.1470, "#8-32": 0.1730, "#8-36": 0.1730,
+        "#10-32": 0.2010, "#10-24": 0.2031, "#12-24": 0.2280, "1/4-28": 0.2610,
+        "1/4-20": 0.2660, "5/16-24": 0.3281, "5/16-18": 0.3320, "3/8-24": 0.3906,
+        "3/8-16": 0.3970, "7/16-14": 0.4531, "7/16-20": 0.4531, "1/2-13": 0.5156,
+        "1/2-20": 0.5156, "9/16-12": 0.5781, "9/16-18": 0.5781, "5/8-18": 0.6406,
+        "5/8-11": 0.6562, "3/4-16": 0.7656, "3/4-10": 0.7812, "7/8-14": 0.8906,
+        "7/8-9": 0.9062, "1-12": 1.0156, "1-14": 1.0156, "1-8": 1.0312,
+        "1-1/8-12": 1.1406, "1-1/8-7": 1.1719, "1-1/4-12": 1.2656, "1-1/4-7": 1.2969,
+        "1-3/8-12": 1.3906, "1-3/8-6": 1.4219, "1-1/2-12": 1.5156, "1-1/2-6": 1.5469,
+    },
+    "Pipe Tap Drills": {
+        "1/16": 0.2420, "1/8": 0.3320, "1/4": 0.4380, "3/8": 0.5620,
+        "1/2": 0.7030, "3/4": 0.9060, "1": 1.1410, "1-1/4": 1.4840,
+        "1-1/2": 1.7190, "2": 2.1880, "2-1/2": 2.6090, "3": 3.2340,
+    },
+}
 
 
 def _msize(d):
@@ -262,7 +495,7 @@ def types(kind, standard):
 def _entry(kind, standard, type_name):
     """(table type tuple) for a counterbore / countersink type name of a standard."""
     if standard == "ANSI Inch":
-        rows = INCH_CBORE if kind == "Counterbore" else INCH_CSK
+        rows = INCH_CBORE if kind == "Counterbore" else INCH_CSK + INCH_CSK_2024
         return next((t for t in rows if t[0] == type_name), None)
     rows = METRIC_CBORE if kind == "Counterbore" else METRIC_CSK
     names = METRIC_TYPES.get(standard) or {}
@@ -415,6 +648,16 @@ def dims(kind, standard, type_name, size, fit="Normal"):
             elif how.startswith("csk"):
                 head, h = e[2].get(s, d * 2.0), 0.0
                 out["head_angle"] = 100.0 if how == "csk100" else 82.0
+                # For socket sizes yet to be checked, keep the existing sizing rule.
+                if e in INCH_CSK_2024 and (e[2] is not _SOCKET_82 or s == "#10"):
+                    # Fit applies to the bore. The countersink table already gives
+                    # the head diameter, without the counterbore allowance.
+                    out["head_d"] = head * INCH
+                    if s == "#10":
+                        out["hole"] = (.196, .201, .221)[k] * INCH
+                    elif k == 1 and s in ("#0", "1/4", "9/16"):
+                        out["hole"] = {"#0": .070, "1/4": .266, "9/16": .5937}[s] * INCH
+                    return out
             else:
                 head, h = e[2].get(s, (d * 1.5, d))
             out["head_d"] = round(head * INCH + CBORE_ALLOW[k] * (1 if d < .5 else 2), 3)
@@ -465,24 +708,28 @@ def dims(kind, standard, type_name, size, fit="Normal"):
     return out
 
 
-def callout(kind, standard, type_name, size, d, through, depth, tdepth=0.0, ends=None):
+def callout(kind, standard, type_name, size, d, through, depth, tdepth=0.0, ends=None, thread_through=None, length=None):
     """SolidWorks-style hole callout lines (our own wording of the usual drafting symbols)."""
     dia = "⌀"
     deep = "↧"
     cb = "⌴"
     cs = "⌵"
-    tail = " THRU ALL" if through else " %s %.2f" % (deep, depth)
+    if length is None:
+        length = lambda mm: "%.2f" % mm
+    tail = " THRU ALL" if through else " %s %s" % (deep, length(depth))
     if kind == "Counterbore":
-        return ["%s%.2f%s" % (dia, d["hole"], tail), "%s %s%.2f %s %.2f" % (cb, dia, d["head_d"], deep, d["head_depth"])]
+        return [dia + length(d["hole"]) + tail,
+                "%s %s%s %s %s" % (cb, dia, length(d["head_d"]), deep, length(d["head_depth"]))]
     if kind == "Countersink":
-        return ["%s%.2f%s" % (dia, d["hole"], tail), "%s %s%.2f X %g°" % (cs, dia, d["head_d"], d["head_angle"])]
+        return [dia + length(d["hole"]) + tail, "%s %s%s X %g°" % (cs, dia, length(d["head_d"]), d["head_angle"])]
     if kind in ("Straight Tap", "Tapered Tap"):
         cls = "2B" if standard == "ANSI Inch" else "6H"
-        lines = ["%s%.2f%s" % (dia, d["tap_drill"], tail)]
+        lines = [dia + length(d["tap_drill"]) + tail]
         thr = d["name"] + ("" if kind == "Tapered Tap" else " - " + cls)
-        lines.append(thr + (" THRU ALL" if through else " %s %.2f" % (deep, tdepth or depth)))
+        full = through if thread_through is None else thread_through
+        lines.append(thr + (" THRU ALL" if full else " %s %s" % (deep, length(tdepth or depth))))
         return lines
-    return ["%s%.2f%s" % (dia, d["hole"], tail)]
+    return [dia + length(d["hole"]) + tail]
 
 
 # ------------------------------------------------------------------ AS, PEM, Helicoil (SolidWorks' other standards)
@@ -510,6 +757,10 @@ def _pem(kind, standard, type_name):
 
 
 def types(kind, standard):
+    if kind == "Counterbore" and standard == "ANSI Inch":
+        return list(INCH_SEATS) + _cbore_types(standard)
+    if kind == "Countersink" and standard == "ANSI Inch":
+        return [row[0] for row in INCH_CSK_2024]
     if kind == "Hole" and standard in ("PEM Inch", "PEM Metric"):
         return list(PEM_TYPES)
     out = _types(kind, BASE.get(standard, standard))
@@ -519,6 +770,8 @@ def types(kind, standard):
 
 
 def sizes(kind, standard, type_name):
+    if kind == "Counterbore" and standard == "ANSI Inch" and type_name in INCH_SEATS:
+        return list(INCH_SEATS[type_name])
     if _pem(kind, standard, type_name):
         table = (PEM_INCH if standard == "PEM Inch" else PEM_METRIC)[type_name]
         return list(table) if standard == "PEM Inch" else [_msize(d) for d in sorted(table)]
@@ -527,7 +780,16 @@ def sizes(kind, standard, type_name):
     return _sizes(kind, BASE.get(standard, standard), type_name)
 
 
+def finished_bore(seats, size, fit):
+    head, depth = seats[size]
+    drill = _FINISHED_BORES[size][_fit(fit)]
+    return {"hole": round(drill * INCH, 5), "head_d": round(head * INCH, 5),
+            "head_depth": round(depth * INCH, 5), "head_angle": 90.0}
+
+
 def dims(kind, standard, type_name, size, fit="Normal"):
+    if kind == "Counterbore" and standard == "ANSI Inch" and type_name in INCH_SEATS:
+        return finished_bore(INCH_SEATS[type_name], size, fit)
     if _pem(kind, standard, type_name):
         out = {"hole": 0.0, "head_d": 0.0, "head_depth": 0.0, "head_angle": 90.0}
         if standard == "PEM Inch":
@@ -553,11 +815,14 @@ def clearance(standard, size, fit="Normal"):
     return _clearance(BASE.get(standard, standard), size, fit)
 
 
-def callout(kind, standard, type_name, size, d, through, depth, tdepth=0.0, ends=None):
-    return _callout(kind, BASE.get(standard, standard), type_name, size, d, through, depth, tdepth, ends)
+def callout(kind, standard, type_name, size, d, through, depth, tdepth=0.0, ends=None, thread_through=None, length=None):
+    return _callout(kind, BASE.get(standard, standard), type_name, size, d, through, depth, tdepth, ends,
+                    thread_through, length)
 
 
 def tree_word(kind, standard, type_name):
+    if kind == "Counterbore" and standard == "ANSI Inch" and type_name in INCH_SEATS:
+        return type_name
     if _pem(kind, standard, type_name):
         return "PEM " + type_name.replace("Self-Clinching ", "").rstrip("s")
     return _tree_word(kind, BASE.get(standard, standard), type_name)

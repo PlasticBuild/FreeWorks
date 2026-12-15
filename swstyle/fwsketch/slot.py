@@ -139,6 +139,10 @@ def add_slot_dimensions(sketch, first, axis, start, second, radius):
         App.Console.PrintLog("FreeCAD slot dimensions: %s\n" % e)
 
 
+class _UnsolvedSlot(Exception):
+    pass
+
+
 class SlotTool(SketchTool):
     def __init__(self, gdoc, sketch, method=STRAIGHT):
         super().__init__(gdoc, sketch)
@@ -153,6 +157,9 @@ class SlotTool(SketchTool):
 
     def reset(self):
         super().reset()
+        self._width_token = object()
+        self._panel_length = False
+        self.width_warning = ""
         self.anchor = None       # the first click: an end centre, or the centre
         self.start = None        # the first cap's centre
         self.second = None       # the second cap's centre
@@ -224,7 +231,48 @@ class SlotTool(SketchTool):
             out.append(Sketcher.Constraint("Diameter", first, typed["width"]))
         return out
 
-    def on_click(self, d):
+    def pending_length_target(self):
+        if (self.state == self.SECOND or self.state == self.THIRD and self._panel_length) and getattr(self, "numeric", None) is None:
+            return self._width_token
+
+    def accept_length(self, distance):
+        """Place the second cap along the indicated direction, then wait for width."""
+        if self.pending_length_target() is None:
+            raise ValueError("Pick the first slot point before entering the length.")
+        centerpoint = self.method == CENTERPOINT
+        previous = self.second
+        end = toward(self.anchor, previous, distance * (0.5 if centerpoint else 1.0))
+        start = sub(mul(self.anchor, 2.0), end) if centerpoint else self.anchor
+        if length(sub(end, start)) <= 2e-7:
+            raise ValueError("Enter a longer slot.")
+        if previous is None or length(sub(previous, end)) > EPS:
+            # Keep the direction only. A relation to the old hover point
+            # here would pull an existing endpoint along with the new cap.
+            self.sug[1] = [s for s in self.sug[1] if s.type in ("Parallel", "Perpendicular")
+                           or (s.type in ("Horizontal", "Vertical") and s.geo == I.GEO_UNDEF)]
+        self.start, self.second = start, end
+        self.length = length(sub(end, start))
+        if self.state == self.SECOND:
+            self.radius = self.length * 0.2
+        self._panel_length = True
+        self.width_warning = ""
+        self.state = self.THIRD
+        self.snapper.set_reference(None)
+        self.suggestions = []
+        self._preview()
+        self.readout(end, "Length = %s" % fmt_length(self.length))
+
+    def pending_width_target(self):
+        if self.state == self.THIRD and self.length > EPS and getattr(self, "numeric", None) is None:
+            return self._width_token
+
+    def accept_width(self, width):
+        if self.pending_width_target() is None:
+            raise ValueError("Finish picking the slot ends first.")
+        self.radius = width * 0.5
+        self.on_click(self.decision, panel_width=True)
+
+    def on_click(self, d, panel_width=False):
         if self.state == self.FIRST:
             self.anchor = d.position
             self.state = self.SECOND
@@ -264,10 +312,28 @@ class SlotTool(SketchTool):
             self.add_relations(rest, first + 1, I.MID)
             # alignments go to the side, not the cap; to the centerline as in SolidWorks (FwSlotAlignCenterline)
             self.add_relations(align, axis if align_on_centerline() else first + 2, I.NONE)
-            # solved by transaction() right after (review 1119 perf3: one solve a tool action)
+            # Check a typed width before committing the document transaction.
+            # The normal post-commit solve would be too late to retry it.
+            if panel_width or self._panel_length:
+                if sk.solve() != 0:
+                    raise _UnsolvedSlot
+                R.mark_solved(sk)
             return first
 
-        first = self.transaction("Add slot", body)
+        before = len(self.created)
+        try:
+            first = self.transaction("Add slot", body)
+        except _UnsolvedSlot:
+            del self.created[before:]
+            sk.solve()
+            self.snapper.sketch_changed()
+            self.width_warning = ("The sketch could not solve this slot. Try a different length or width."
+                                  if self._panel_length else
+                                  "The sketch could not solve this slot. Try a different width.")
+            if panel_width:
+                raise ValueError(self.width_warning) from None
+            self.readout(d.position, self.width_warning)
+            return
         self.select_new(range(first, first + 4))
         self.finish_or_continue()
 

@@ -116,4 +116,5 @@ def install():
     if app is None:
         return
     _state["filter"] = _Watch(app)
-    app.installEventFilter(_state["filter"])
+    from . import events
+    events.watch("dialogsgrey", (QtCore.QEvent.Show,), _state["filter"])

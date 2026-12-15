@@ -653,6 +653,9 @@ class Breadcrumbs(QtCore.QObject):
             QtCore.QTimer.singleShot(0, self.refresh)
 
     def wanted(self):
+        from . import measure
+        if measure.current() is not None:
+            return False
         if self.on() and App.ActiveDocument is not None and contextbar.sketch_in_edit() is not None:
             return True             # the sketch's own breadcrumbs (sketch_chain)
         return (self.on() and App.ActiveDocument is not None and not contextbar.dialog_open()

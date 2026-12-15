@@ -339,9 +339,12 @@ SKETCH = ("Sketch", [
              "Split Entities ties a split circle at both split points",
              "A circle split at two points becomes two arcs joined at both points (FreeCAD left them free at "
              "the first one, and could not split some circles at all)"),
+        Bool(GENERAL, "FwSplitCircleDeleteJoins", _param(GENERAL).GetBool("FwSplitPointDeleteJoins", True),
+             "Deleting a split point restores the circle",
+             "Combine two complementary arcs when their split points have no extra relations"),
         Bool(GENERAL, "FwSplitPointDeleteJoins", False,
-             "Deleting a split point combines the entities",
-             "Delete on a split point picked alone makes the two entities it joins one entity again"),
+             "Deleting a split point combines lines and open arcs",
+             "Combine two collinear segments or two arcs of an open curve at the selected point"),
         Bool(GENERAL, "FwJogLineDrag", False,
              "Jog Line: click, move the pointer, click",
              "Jog Line starts where the line is clicked; the pointer sets the jog's width and depth (previewed) "

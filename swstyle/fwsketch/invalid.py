@@ -59,6 +59,36 @@ def bad_name(name):
     return any(c in name for c in "@+-=")
 
 
+LINKED_NAME_TEXT = ("FreeCAD can lose this dimension's formula links when the file reopens. "
+                    "Use a name such as WallGap or Wall_Gap.")
+
+
+def unsafe_linked_name(sketch, index, name, pending=False):
+    """Renaming rewrites both named and indexed paths in saved expressions."""
+    if not name or name.isidentifier() or getattr(sketch, "TypeId", "") != "Sketcher::SketchObject":
+        return False
+    old = sketch.Constraints[index].Name
+    if old == name:
+        return False
+    if pending:
+        return True
+    import re
+    keys = [r"\[%d\]" % index]
+    if old:
+        keys.append(r"\." + re.escape(old) + r"(?!\w)")
+    ref = r"Constraints(?:" + "|".join(keys) + ")"
+    local = re.compile(r"(?<![\w.])\.?" + ref)
+    # Include references from features outside the sketch, without treating
+    # another sketch's dimension with the same name as a reference to ours.
+    sources = (re.escape(sketch.Name), re.escape("<<" + sketch.Label + ">>"))
+    external = re.compile(r"(?<!\w)(?:" + "|".join(sources) + r")\." + ref)
+    for path, expr in sketch.ExpressionEngine:
+        if local.fullmatch(path) or local.search(expr) or external.search(expr):
+            return True
+    return any(external.search(expr) for obj in sketch.InList
+               for _, expr in getattr(obj, "ExpressionEngine", ()))
+
+
 def name_box(parent=None):
     return _box(QtWidgets.QMessageBox.Warning, "Dimension Name", NAME_TEXT, "DimensionNameCharacters",
                 parent)

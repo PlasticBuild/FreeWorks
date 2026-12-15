@@ -37,7 +37,6 @@ from . import inference as I
 from . import invalid
 from . import snap as S
 from . import relations as R
-from . import topology as T
 from .scene import Scene
 from .cursor import drag_cursor, drag_tool_cursor, Tail, MERGE, ON_EDGE
 from .toolbase import ViewMath, active as tool_active, GENERAL_GROUP, param_bool, other_buttons, preselected_subs
@@ -70,20 +69,31 @@ def no_targets(sketch, geo, pos):
     points are held to it (they move along), and curves it already lies on (a relation there
     would over-define the sketch). The axes count when the point lies on them."""
     out = {geo}
-    joins = T.Joins(sketch, with_curves=False)
-    for g in range(sketch.GeometryCount):
-        for p in (I.START, I.END):
-            if joins.joined(geo, pos, g, p):
-                out.add(g)
+    # Follow only constrained points. Do not visit both endpoints of
+    # every unrelated sketch entity when starting a drag.
+    joins, contacts = {}, {}
     for c in sketch.Constraints:
-        if c.Type == "Coincident" or (c.Type in ("Tangent", "Perpendicular") and c.FirstPos != I.NONE
-                                      and c.SecondPos != I.NONE):
-            if (c.First, c.FirstPos) == (geo, pos):
-                out.add(c.Second)
-            elif (c.Second, c.SecondPos) == (geo, pos):
-                out.add(c.First)
-        elif c.Type == "PointOnObject" and (c.First, c.FirstPos) == (geo, pos):
-            out.add(c.Second)
+        if c.Type not in ("Coincident", "Tangent", "Perpendicular", "PointOnObject"):
+            continue
+        a, b = (c.First, c.FirstPos), (c.Second, c.SecondPos)
+        if a[1] != I.NONE and b[1] != I.NONE:
+            joins.setdefault(a, []).append(b)
+            joins.setdefault(b, []).append(a)
+        elif a[1] != I.NONE:
+            # Endpoint-to-curve normals and tangencies already constrain
+            # the point to the curve, just like PointOnObject.
+            contacts.setdefault(a, []).append(b[0])
+        elif b[1] != I.NONE:
+            contacts.setdefault(b, []).append(a[0])
+    todo, seen = [(geo, pos)], set()
+    while todo:
+        point = todo.pop()
+        if point in seen:
+            continue
+        seen.add(point)
+        out.add(point[0])
+        out.update(contacts.get(point, ()))
+        todo.extend(joins.get(point, ()))
     return out
 
 
@@ -173,9 +183,13 @@ def moving_geos(sketch, geo, pos):
 
 def ghost_outlines(sketch, geo, pos):
     out = []
+    try:
+        geometry = sketch.Geometry  # FreeCAD copies the whole list on each read.
+    except Exception:
+        return out
     for g in moving_geos(sketch, geo, pos):
         try:
-            line = outline(sketch.Geometry[g])
+            line = outline(geometry[g])
         except Exception:
             line = []
         if line:
@@ -190,8 +204,7 @@ def outline(g):
     if isinstance(g, Part.LineSegment):
         return [(g.StartPoint.x, g.StartPoint.y), (g.EndPoint.x, g.EndPoint.y)]
     if isinstance(g, Part.ArcOfCircle):
-        a0, a1 = g.FirstParameter, g.LastParameter
-        return geom.arc_points((g.Center.x, g.Center.y), g.Radius, a0, a1 - a0)
+        return geom.sketch_arc_points(g)
     if isinstance(g, Part.Circle):
         return geom.circle_points((g.Center.x, g.Center.y), g.Radius)
     return []
@@ -218,7 +231,7 @@ class DragSession(ViewMath):
         # (getPoint(geo, None) raised TypeError, tester SK9-02/05/15)
         self.watch_pos = pos
         if pos is None:
-            g = sketch.Geometry[geo] if 0 <= geo < len(sketch.Geometry) else None
+            g = sketch.Geometry[geo] if 0 <= geo < sketch.GeometryCount else None
             self.watch_pos = I.MID if isinstance(g, (Part.Circle, Part.Ellipse)) else I.START
         self.point_before = sketch.getPoint(geo, self.watch_pos)
         self.tries = 0

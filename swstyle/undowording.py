@@ -151,7 +151,8 @@ def settle(doc):
     rebuild kept the error flag and What's Wrong on a model that is fine again): rebuild them then.
     Not while a sketch or a PropertyManager is open, where the step belongs to that edit."""
     try:
-        if doc is None or _in_edit() or not enabled():
+        # Grouped steps can be followed by one rebuild already in progress.
+        if doc is None or getattr(doc, "Recomputing", False) or _in_edit() or not enabled():
             return False
         if not (doc.isTouched() or any("Touched" in o.State or "Invalid" in o.State for o in doc.Objects)):
             return False
@@ -170,8 +171,9 @@ class _Steps:
         name = getattr(doc, "Name", None)
 
         def run():
-            if rebuild and name and App.listDocuments().get(name) is not None:
-                settle(App.getDocument(name))
+            # A new document may already have reused the name.
+            if rebuild and name and App.listDocuments().get(name) is doc:
+                settle(doc)
             refresh()
         QtCore.QTimer.singleShot(0, run)
 
@@ -181,10 +183,27 @@ class _Steps:
     def slotAbortTransaction(self, doc):
         self._later()
 
+    @staticmethod
+    def _refresh_shortcut(doc, name):
+        """Avoid losing Ctrl+Y while the toolbar waits for its next idle update."""
+        try:
+            if (doc is not App.ActiveDocument or _in_edit() or not enabled()
+                    or QtWidgets.QApplication.activeModalWidget() is not None):
+                return
+            actions = _actions(name)
+            if actions and Gui.Command.get(name).isActive():
+                for action in actions:
+                    if not action.isEnabled():
+                        action.setEnabled(True)
+        except (RuntimeError, AttributeError, TypeError) as error:
+            App.Console.PrintLog("Undo action update: %s\n" % error)
+
     def slotUndoDocument(self, doc):
+        self._refresh_shortcut(doc, "Std_Redo")
         self._later(doc, True)
 
     def slotRedoDocument(self, doc):
+        self._refresh_shortcut(doc, "Std_Undo")
         self._later(doc, True)
 
     def slotActivateDocument(self, doc):

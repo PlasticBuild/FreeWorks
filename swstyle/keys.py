@@ -360,8 +360,7 @@ def _run_later(func):
 
 # --------------------------------------------------------------------------- shortcut bar
 class BarSearch(QtWidgets.QLineEdit):
-    """The bar's own "Search All Commands" box: what is typed goes on in the title row's search box,
-    whose list of matches drops down there, and the bar closes."""
+    """Keep the query and results at the pointer until a command is chosen."""
 
     def __init__(self, bar, parent):
         super().__init__(parent)
@@ -378,18 +377,28 @@ class BarSearch(QtWidgets.QLineEdit):
         self.textEdited.connect(self._typed)
 
     def _typed(self, text):
-        shell = self.bar.shell
-        self.bar.close()
+        if not hasattr(self, "results"):
+            from .shell import ShortcutSearch
+            self.results = ShortcutSearch(self.bar)
+        self.results.typed(text, self)
 
-        def hand_over(text=text):
-            try:
-                box = shell.topbar.qat.search
-            except Exception:
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Escape:
+            event.accept()
+            self.bar.close()
+            return
+        results = getattr(self, "results", None)
+        if results is not None and results.list_shown():
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                event.accept()
+                results.run_current()
                 return
-            box.setFocus(Qt.ShortcutFocusReason)
-            box.setText(text)
-            box._typed(text)
-        _run_later(hand_over)
+            if key in (Qt.Key_Down, Qt.Key_Up):
+                event.accept()
+                results.move_current(1 if key == Qt.Key_Down else -1)
+                return
+        super().keyPressEvent(event)
 
 
 class ShortcutBar(QtWidgets.QMenu):
@@ -416,8 +425,22 @@ class ShortcutBar(QtWidgets.QMenu):
             _fw_log("keys.py:394", _fw_err)
         grid_widget = QtWidgets.QWidget(self)
         column = QtWidgets.QVBoxLayout(grid_widget)
-        column.setContentsMargins(4, 4, 4, 4)
-        column.setSpacing(2)
+        # The 2024 part and sketch palettes use 33 px targets and
+        # separate 17 px flyout strips, with no gaps between cells.
+        measured = mode in ("part", "sketch")
+        self._button_size = (33, 33) if measured else BUTTON
+        self._arrow_width = 17 if measured else ARROW
+        if measured:
+            from . import style
+            self.setStyleSheet(style.fill("""
+                QMenu#SWShortcutBar { background: ${menu}; padding: 0px; border: 1px solid ${line_mid}; }
+                QLineEdit#SWShortcutBarSearch { background: ${base}; color: ${text}; border: 1px solid ${field_line}; }
+                QLineEdit#SWShortcutBarSearch:focus { border: 1px solid ${accent}; }
+            """))
+            column.setContentsMargins(4, 9, 3 if mode == "part" else 4, 4)
+        else:
+            column.setContentsMargins(4, 4, 4, 4)
+        column.setSpacing(0 if measured else 2)
         cells = [c for c in (self._cell(e, grid_widget) for e in entries) if c is not None]
         self.buttons = []
         self.flyouts = {}            # shown key -> the flyout's keys
@@ -432,7 +455,7 @@ class ShortcutBar(QtWidgets.QMenu):
             if not part:
                 break
             line = QtWidgets.QHBoxLayout()
-            line.setSpacing(2)
+            line.setSpacing(0 if measured else 2)
             for cell, button, flyout in part:
                 line.addWidget(cell)
                 self.buttons.append(button)
@@ -442,6 +465,9 @@ class ShortcutBar(QtWidgets.QMenu):
             column.addLayout(line)
             self.rows.append([b.entry.key for _, b, _ in part])
         self.search = BarSearch(self, grid_widget)
+        if measured:
+            self.search.setMinimumHeight(30)
+            column.addSpacing(4)
         column.addWidget(self.search)
         self._search_first = False
         try:
@@ -614,7 +640,7 @@ class ShortcutBar(QtWidgets.QMenu):
         entry, enabled = made
         first = spec[0] if not isinstance(spec, str) else spec
         b = contextbar.Button(entry, parent)
-        b.setFixedSize(*BUTTON)
+        b.setFixedSize(*self._button_size)
         b.setEnabled(enabled)
         b.clicked.connect(lambda checked=False, e=entry, f=first: self._chosen(e, f))
         if len(flyout) < 2:
@@ -625,12 +651,23 @@ class ShortcutBar(QtWidgets.QMenu):
         row.setSpacing(0)
         b.setParent(cell)
         row.addWidget(b)
-        arrow = QtWidgets.QToolButton(cell)
+        if self.mode in ("sketch", "part"):
+            # Keep the same small arrow as the ribbon inside the larger target.
+            from . import widgets
+
+            def triangle(painter, rect, widget):
+                widgets.draw_arrow(painter, widget.width() / 2, widget.height() / 2,
+                                   widgets.T.arrow)
+
+            arrow = widgets.FlatButton(parent=cell, glyph=triangle)
+        else:
+            arrow = QtWidgets.QToolButton(cell)
+            arrow.setArrowType(Qt.DownArrow)
+            arrow.setAutoRaise(True)
         arrow.setObjectName("SWShortcutBarArrow")
-        arrow.setArrowType(Qt.DownArrow)
-        arrow.setAutoRaise(True)
+        arrow.setAccessibleName(entry.label + " menu")
         arrow.setFocusPolicy(Qt.NoFocus)
-        arrow.setFixedSize(ARROW, BUTTON[1])
+        arrow.setFixedSize(self._arrow_width, self._button_size[1])
         arrow.setToolTip(entry.label)
         arrow.clicked.connect(lambda checked=False, a=arrow, f=flyout, k=first: self._open_flyout(a, f, k))
         row.addWidget(arrow)
@@ -710,8 +747,12 @@ def show_shortcut_bar(pos=None):
     bar = ShortcutBar(shell, mode)
     bar.setAttribute(Qt.WA_DeleteOnClose, True)
     pos = pos or QtGui.QCursor.pos()
-    # The pointer lands on the first button, as in SolidWorks.
-    bar.popup(pos - QtCore.QPoint(BUTTON[0] // 2 + 4, BUTTON[1] // 2 + 4))
+    # In parts and sketches the palette opens just to the right of
+    # the pointer. QMenu keeps it on screen near the work area edges.
+    if mode in ("part", "sketch"):
+        bar.popup(pos + QtCore.QPoint(5, 0))
+    else:
+        bar.popup(pos - QtCore.QPoint(BUTTON[0] // 2 + 4, BUTTON[1] // 2 + 4))
     return bar
 
 

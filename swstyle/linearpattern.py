@@ -268,7 +268,7 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
             view = filletpm._view_widget()
             if view is not None:
                 for k in (1, 2):
-                    c = filletpm.Callout(self, view)
+                    c = filletpm.Callout(self, view, self.view_callouts)
                     c.setObjectName("SWPatternCallout%d" % k)
                     self.view_callouts.append(c)
         except Exception as error:
@@ -569,8 +569,7 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
             n, sp, ang, rev, show = ((self.n1, self.s1, self.a1, self.rev1, self.count1) if k == 0 else
                                      (self.n2, self.s2, self.a2, self.rev2, self.count2))
             if base is None or not show.isChecked() or n.value() < 2:
-                c.anchor = None
-                c.hide()
+                c.set_rows([], None)
                 continue
             d = (-1.0 if rev.isChecked() else 1.0) * sp.value() * (n.value() - 1)
             a = math.radians(ang.value())
@@ -578,6 +577,11 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
             c.set_rows([("Spacing", sp.value(), "mm", sp.setValue),
                         ("Instances", float(n.value()), "", lambda v, box=n: box.setValue(int(round(v))))],
                        place.multVec(at))
+
+    def accept(self):
+        if self._take_pattern_edits(self.view_callouts):
+            return super().accept()
+        return False
 
     def finish(self):
         from . import patternedit
@@ -599,7 +603,7 @@ class LinearPatternPage(sketchtoolpm.ToolPage):
         for c in getattr(self, "view_callouts", []):
             try:
                 c.timer.stop()
-                c.hide()
+                c.set_rows([], None)
                 c.deleteLater()
             except Exception as _fw_err:
                 _fw_log("linearpattern.py:575", _fw_err)

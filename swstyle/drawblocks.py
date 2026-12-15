@@ -300,7 +300,8 @@ def _restored(doc):
         name = doc.Name
     except Exception:
         return
-    QtCore.QTimer.singleShot(200, lambda: _update_later(name))
+    from .restorehook import later_in_document
+    later_in_document(doc, 200, _update_later)
 
 
 def _update_later(name):

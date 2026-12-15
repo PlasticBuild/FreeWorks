@@ -103,6 +103,15 @@ def update(arrows):
     if not enabled():
         remove(arrows)
         return
+    if have:
+        # A replaced viewport destroys its child editors before the task
+        # panel stops polling. Rebuild both sides as they share one timer.
+        alive = _filletpm().alive
+        if any(not alive(c) for c in have.values()):
+            for c in have.values():
+                if alive(c):
+                    _drop(c)
+            have.clear()
     for arrow in getattr(arrows, "arrows", []):
         got = None if getattr(arrow, "drag", None) is not None else depth_of(arrow)
         c = have.get(arrow.side)
@@ -125,7 +134,7 @@ def _make(arrows, arrow):
     parent = fp._view_widget()
     if parent is None:
         return None
-    c = fp.Callout(arrows, parent)
+    c = fp.Callout(arrows, parent, getattr(arrows, ATTR, {}).values())
     c.setObjectName(NAME)
     c.setProperty("fw_side", arrow.side)
     c.setStyleSheet(c.styleSheet().replace("SWFilletCallout", NAME))
@@ -134,6 +143,8 @@ def _make(arrows, arrow):
 
 def _drop(c):
     try:
+        if not _filletpm().alive(c):
+            return
         for _label, edit in c.rows:
             edit.blockSignals(True)     # a value being typed would end on hide and call back
         c.timer.stop()

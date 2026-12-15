@@ -322,9 +322,53 @@ DARK_VIEW_LIGHTS = ((LIGHTS, "Boolean", "EnableBacklight", True),
                     (LIGHTS, "Unsigned Long", "BacklightColor", 0xFFFFFFFF))
 
 
+def model_lights(name=None):
+    """Default Light scene on the 26.3 renderer."""
+    return ((name or current_theme()) == "Light" and current_scene() in (-1, 0)
+            and tuple(map(int, App.Version()[:2])) >= (26, 3))
+
+
 def view_lights(name=None):
-    """The lights that differ with the 3D view: the left light on a dark view only."""
-    return DARK_VIEW_LIGHTS if scene_dark(name) else ((LIGHTS, "Boolean", "EnableBacklight", False),)
+    """Balance the native directional lights on the 26.3 renderer.
+
+    Adjust the key independently on dark scenes, which also have a left
+    light. Retain the old renderer's settings on earlier releases.
+    """
+    dark_view = scene_dark(name)
+    base = DARK_VIEW_LIGHTS if dark_view else ((LIGHTS, "Boolean", "EnableBacklight", False),)
+    if tuple(map(int, App.Version()[:2])) < (26, 3):
+        return base
+    if model_lights(name):
+        # World directions use Front = -Y, Top = +Z. The scene controller
+        # maps these into each camera's frame using native Coin engines.
+        # Use the scene's cool ambient floor and lower directional
+        # intensities. Strong opposing lights alone match flat faces
+        # but make a dark band where both graze a cylindrical wall.
+        # A narrow reflection from the fill light brightens the top at
+        # Trimetric without washing it out in Top or Isometric. Only change
+        # the defaults for new objects, never an existing shape's material.
+        return ((VIEW, "Unsigned Long", "DefaultSpecularColor", 0x838383FF),
+                (VIEW, "Integer", "DefaultShapeShininess", 71),
+                (LIGHTS, "Integer", "AmbientLightIntensity", 100),
+                (LIGHTS, "Unsigned Long", "AmbientLightColor", 0xDBE3FFFF),
+                (LIGHTS, "String", "HeadlightDirection", "(-0.705734,0.029273,-0.707872)"),
+                (LIGHTS, "Integer", "HeadlightIntensity", 51),
+                (LIGHTS, "String", "FillLightDirection", "(0.403533,-0.691833,-0.598772)"),
+                (LIGHTS, "Integer", "FillLightIntensity", 30),
+                (LIGHTS, "Boolean", "EnableBacklight", True),
+                (LIGHTS, "String", "BacklightDirection", "(0.963562,0.157251,0.216381)"),
+                (LIGHTS, "Integer", "BacklightIntensity", 25),
+                (LIGHTS, "Unsigned Long", "BacklightColor", 0xFFFFFFFF))
+    if dark_view:
+        key, level, fill, amount = "(-0.50,-0.497,-0.644)", 96, "(0,0,-1)", 38
+    else:
+        key, level, fill, amount = "(-0.56,-0.48,-0.346)", 81, "(0.07,-0.008,-0.699)", 70
+    return base + ((LIGHTS, "Integer", "AmbientLightIntensity", 20),
+                   (LIGHTS, "Unsigned Long", "AmbientLightColor", 0xFFFFFFFF),
+                   (LIGHTS, "String", "HeadlightDirection", key),
+                   (LIGHTS, "Integer", "HeadlightIntensity", level),
+                   (LIGHTS, "String", "FillLightDirection", fill),
+                   (LIGHTS, "Integer", "FillLightIntensity", amount))
 
 
 _applied_style = None     # the Qt style set_theme put in place (Qt hides it behind QStyleSheetStyle)
@@ -711,6 +755,7 @@ T = _Tokens()
 
 class _Signals(QtCore.QObject):
     theme_changed = QtCore.Signal(str)
+    light_directions = QtCore.Signal()
 
 
 signals = _Signals()
@@ -978,7 +1023,8 @@ _link_watch = []
 def _watch_links(app):
     if not _link_watch:
         _link_watch.append(_LinkWatch(app))
-        app.installEventFilter(_link_watch[0])
+        from . import events
+        events.watch("style.links", (QtCore.QEvent.ApplicationPaletteChange,), _link_watch[0])
 
 
 def _fix_links():
@@ -1013,6 +1059,9 @@ def _fix_links():
     # while the link colour was reset keep it until polished again (about 20 ms for the whole window)
     fixed = 0
     for widget in QtWidgets.QApplication.allWidgets():
+        # During a theme switch PySide can return a layout item in this list.
+        if not isinstance(widget, QtWidgets.QWidget):
+            continue
         try:
             if not off(widget.palette()):
                 continue

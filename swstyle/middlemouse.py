@@ -565,6 +565,9 @@ class MiddleMouse:
                     return False     # a late move from before the press, on the same spot
             self.finish()            # the release went elsewhere
             return False
+        return self._turn_to(obj, pos)
+
+    def _turn_to(self, obj, pos):
         if self.state == PRESSED:
             start = self.press[0]
             if math.hypot(pos.x() - start.x(), pos.y() - start.y()) < CLICK:
@@ -589,6 +592,10 @@ class MiddleMouse:
                 self.swallowed.discard(button)
                 return True
             return False
+        # Windows can coalesce the last moves before button-up. Use the
+        # same threshold and pivot for that final segment as for a move.
+        if self.state in (PRESSED, TURNING) and self.last != event.position():
+            self._turn_to(obj, QtCore.QPointF(event.position()))
         state, self.state = self.state, IDLE
         if state == PASSED:
             if not self.moved:
@@ -916,6 +923,9 @@ class RightTurn(MiddleMouse):
             return False
         if self.state == SWALLOW:
             return True
+        return self._right_turn_to(obj, pos)
+
+    def _right_turn_to(self, obj, pos):
         if self.state == PRESSED:
             start = self.press[0]
             if math.hypot(pos.x() - start.x(), pos.y() - start.y()) < RIGHT_START:
@@ -942,6 +952,10 @@ class RightTurn(MiddleMouse):
                 self.swallowed.discard(button)
                 return True
             return False
+        # A short right click still replays the original context click.
+        # A drag can reach its final position on button-up alone.
+        if self.state in (PRESSED, TURNING) and self.last != event.position():
+            self._right_turn_to(obj, QtCore.QPointF(event.position()))
         state, self.state = self.state, IDLE
         if state == RELAY:
             self._relay(QtCore.QEvent.MouseButtonRelease, event, Qt.MiddleButton, Qt.NoButton)

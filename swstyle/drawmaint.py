@@ -45,6 +45,8 @@ def _ref_ok(dim, view, sub):
 
 
 def is_dangling(dim):
+    if getattr(dim, "SWLinearMissing", False) and getattr(dim, "SWLinearOf", ""):
+        return True
     refs = list(getattr(dim, "References2D", []) or [])
     if not refs:
         return False                    # a 3D (model) dimension or one still being made
@@ -398,7 +400,9 @@ def dangling(doc):
                         for v, _s in (o.References2D or []))
         except Exception:
             drawn = False
-        state = keep_references(o) if drawn else "ok"
+        # Linear diameter endpoints are managed as a pair by drawdimtools.
+        # The general matcher can attach a missing endpoint to another hole.
+        state = keep_references(o) if drawn and not getattr(o, "SWLinearOf", "") else "ok"
         bad = state == "dangling" or is_dangling(o)
         _keep_value(o, bad)
         _paint(o, bad and not hide)
@@ -577,7 +581,6 @@ def mark_changed(doc):
 
 
 def _after_open(name, tries=0):
-    from PySide import QtCore
     try:
         doc = App.getDocument(name)
     except Exception:
@@ -587,7 +590,8 @@ def _after_open(name, tries=0):
         return
     views = {r[0].Name: r[0] for o in dims for r in (o.References2D or []) if r[0] is not None}
     if any(not (v.getVisibleEdges() or v.getHiddenEdges()) for v in views.values()) and tries < 30:
-        QtCore.QTimer.singleShot(300, lambda: _after_open(name, tries + 1))     # the views are still being drawn
+        from .restorehook import later_in_document
+        later_in_document(doc, 300, _after_open, tries + 1)     # the views are still being drawn
         return
     doc.recompute()
     mark_changed(doc)
@@ -614,8 +618,10 @@ def _marks_later(name, vname):
 _CHAMFERS_PENDING = set()
 
 
-def _chamfers_later(name):
-    _CHAMFERS_PENDING.discard(name)
+def _chamfers_later(name, doc):
+    _CHAMFERS_PENDING.discard((name, id(doc)))
+    if App.listDocuments().get(name) is not doc:
+        return
     try:
         from . import drawdimtools
         drawdimtools.refresh_chamfers(App.getDocument(name))
@@ -633,13 +639,18 @@ class _Observer:
                 page = _page_of(obj)
                 if page is not None and getattr(page, "KeepUpdated", True):
                     _store(obj)         # (an excluded view recomputes only when Update View touches it)
-                name = obj.Document.Name
+                doc = obj.Document
+                name, vname = doc.Name, obj.Name
                 from PySide import QtCore
-                if name not in _CHAMFERS_PENDING:       # one pass for all the views of this recompute
-                    _CHAMFERS_PENDING.add(name)
-                    QtCore.QTimer.singleShot(0, lambda: _chamfers_later(name))
-                vname = obj.Name
-                QtCore.QTimer.singleShot(0, lambda: _marks_later(name, vname))
+                key = (name, id(doc))
+                if key not in _CHAMFERS_PENDING:       # one pass for all the views of this recompute
+                    _CHAMFERS_PENDING.add(key)
+                    QtCore.QTimer.singleShot(0, lambda: _chamfers_later(name, doc))
+
+                def update_marks():
+                    if App.listDocuments().get(name) is doc and doc.getObject(vname) is obj:
+                        _marks_later(name, vname)
+                QtCore.QTimer.singleShot(0, update_marks)
             elif obj.TypeId == "TechDraw::DrawViewDimension" and not getattr(obj, "SWFrozen", False):
                 _remember_last(obj)     # the last value is known before a model edit takes its geometry away
         except Exception as _fw_err:
@@ -770,20 +781,21 @@ _TOUCH = {}
 def update_later(doc, views=()):
     """Recompute drawing doc once, after the model's rebuild has finished (never inside it). views are touched
     then, not now: touched inside the model's rebuild they were drawn again from its shape as it was (bench 11-13)."""
-    _TOUCH.setdefault(doc.Name, set()).update(v.Name for v in views)
-    if doc.Name in _LATER:
+    key = (doc.Name, id(doc))
+    _TOUCH.setdefault(key, set()).update(v.Name for v in views)
+    if key in _LATER:
         return
-    _LATER.add(doc.Name)
+    _LATER.add(key)
     from PySide import QtCore
 
     def go(name=doc.Name):
-        _LATER.discard(name)
-        try:
-            d = App.getDocument(name)
-        except Exception:
+        _LATER.discard(key)
+        pending = _TOUCH.pop(key, ())
+        d = App.listDocuments().get(name)
+        if d is not doc:
             return
         try:
-            objs = [d.getObject(n) for n in _TOUCH.pop(name, ())]
+            objs = [d.getObject(n) for n in pending]
             objs = [o for o in objs if o is not None]
             for o in objs:
                 o.touch()
@@ -801,7 +813,8 @@ def update_later(doc, views=()):
             names = [v.Name for v in views]
             # and once more a little later: without isWaitingForHlr (bench) the idle test above cannot tell that
             # the first projection still runs, and that one was made from the model as it was
-            QtCore.QTimer.singleShot(AGAIN_MS, lambda: _again(name, names))
+            from .restorehook import later_in_document
+            later_in_document(d, AGAIN_MS, _again, names)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: drawing update: %s\n" % error)
     QtCore.QTimer.singleShot(0, go)
@@ -1041,7 +1054,8 @@ def _restored(doc):
     except Exception as _fw_err:
         _fw_log("drawmaint.py:edgetags", _fw_err)
     QtCore.QTimer.singleShot(1500, lambda: check_models())     # held sheets: which views are out of date
-    QtCore.QTimer.singleShot(300, lambda: _after_open(name))
+    from .restorehook import later_in_document
+    later_in_document(doc, 300, _after_open)
 
 
 _INSTALLED = []
