@@ -365,10 +365,12 @@ def apply_add(panel):
 def _commit_and_reopen(panel, text, work):
     panel.doc.commitTransaction()       # the open page has nothing pending in Change
     panel.doc.openTransaction(text)
+    committed = False
     try:
         work()
         panel.doc.recompute()
         panel.doc.commitTransaction()
+        committed = True
     except Exception as error:
         panel.doc.abortTransaction()
         App.Console.PrintError("FreeCAD: FilletXpert: %s\n" % error)
@@ -379,6 +381,7 @@ def _commit_and_reopen(panel, text, work):
     _show_tip(panel)
     fill_existing(panel)
     _fill_change(panel)
+    return committed
 
 
 def _need_picks(panel):
@@ -421,16 +424,49 @@ def _carried(old_shape, name, new_shape):
         old = old_shape.getElement(name)
     except Exception:
         return None
+    # Surviving topology identifies the correct side of a shared boundary,
+    # even when reordering the solids changes every subelement number.
+    kind, index = new_shape.findSubShape(old)
+    if kind in ("Edge", "Face", "Vertex") and index > 0:
+        return kind + str(index)
+    # A rebuild can detach even unchanged solids. Coincident geometry at
+    # their boundary must stay on its original side if we can identify it.
+    def choose(kind, hits):
+        if len(hits) < 2 or len(new_shape.Solids) <= 1:
+            return kind + str(hits[0]) if hits else None
+        owners = [s for s in old_shape.Solids if s.findSubShape(old)[0] == kind]
+        if len(owners) == 1:
+            owner = owners[0]
+            found = []
+            for solid in new_shape.Solids:
+                if ((solid.CenterOfMass - owner.CenterOfMass).Length > 1e-6
+                        or abs(solid.Volume - owner.Volume) > 1e-7 * max(1, owner.Volume)):
+                    continue
+                for number in hits:
+                    candidate = kind + str(number)
+                    if solid.findSubShape(new_shape.getElement(candidate))[0] == kind:
+                        found.append(candidate)
+            if len(found) == 1:
+                return found[0]
+        raise RuntimeError("Several solids match the downstream selection. Check the selected feature.")
+
     if name.startswith("Vertex"):
         hits = [k for k, v in enumerate(new_shape.Vertexes, 1) if (v.Point - old.Point).Length < 1e-6]
-        return "Vertex%d" % hits[0] if hits else None
+        return choose("Vertex", hits)
     if name.startswith("Edge"):
-        for k, e in enumerate(new_shape.Edges, 1):
+        edges = new_shape.Edges
+        multiple = len(new_shape.Solids) > 1
+        hits = []
+        for k, e in enumerate(edges, 1):
             if multiradius._same_edge(e, old):
-                return "Edge%d" % k
+                if not multiple:
+                    return "Edge%d" % k
+                hits.append(k)
+        if hits:
+            return choose("Edge", hits)
         mid = Part.Vertex(old.valueAt(0.5 * (old.FirstParameter + old.LastParameter)))
-        near = [(e.Length, k) for k, e in enumerate(new_shape.Edges, 1) if e.distToShape(mid)[0] < 1e-6]
-        return "Edge%d" % max(near)[1] if near else None
+        near = [(e.Length, k) for k, e in enumerate(edges, 1) if e.distToShape(mid)[0] < 1e-6]
+        return choose("Edge", [k for _, k in sorted(near, reverse=True)])
     if name.startswith("Face"):
         u0, u1, v0, v1 = old.ParameterRange
         p = Part.Vertex(old.valueAt(0.5 * (u0 + u1), 0.5 * (v0 + v1)))
@@ -438,7 +474,7 @@ def _carried(old_shape, name, new_shape):
             p = Part.Vertex(old.CenterOfMass)
         near = [k for k, f in enumerate(new_shape.Faces, 1)
                 if f.Surface.TypeId == old.Surface.TypeId and f.distToShape(p)[0] < 1e-6]
-        return "Face%d" % near[0] if near else None
+        return choose("Face", near)
     return None
 
 
@@ -463,7 +499,9 @@ def _repoint(child, old, new):
 def delete_fillet(f):
     body = f.getParentGeoFeatureGroup()
     base = f.BaseFeature
-    for child in [o for o in f.InList]:
+    # A feature linked by both Base and BaseFeature occurs twice. Remapping
+    # its new subelement number again would interpret it on the old shape.
+    for child in {(o.Document.Name, o.Name): o for o in f.InList}.values():
         _repoint(child, f, base)
         if getattr(child, "BaseFeature", None) is f:
             child.BaseFeature = base
@@ -494,16 +532,22 @@ def fillet_pairs(f):
 
 def corner_vertices(f):
     """[(vertex name in the base, vertex)] where two or more of f's filleted edges meet."""
-    from . import setbackfillet
     base, pairs = fillet_pairs(f)
-    radius = dict(pairs)
-    out = []
-    for n, v in enumerate(base.Vertexes, 1):
-        edges = setbackfillet.vertex_edges(base, v)
-        idx = [next((i for i, g in enumerate(base.Edges, 1) if g.isSame(e)), None) for e in edges]
-        if len([i for i in idx if i in radius]) >= 2:
-            out.append(("Vertex%d" % n, v))
-    return out
+    if len(pairs) < 2:
+        return []
+    # Count selected edges at each endpoint. Unselected edges cannot
+    # contribute to a corner, even when they touch a picked edge.
+    counts = {}
+    for edge_index in dict(pairs):
+        edge = base.getElement("Edge%d" % edge_index)
+        if edge.isClosed() or edge.Length <= 1e-9:
+            continue
+        for vertex in edge.Vertexes:
+            kind, index = base.findSubShape(vertex)
+            if kind == "Vertex":
+                counts[index] = counts.get(index, 0) + 1
+    return [("Vertex%d" % i, base.getElement("Vertex%d" % i))
+            for i in sorted(counts) if counts[i] >= 2]
 
 
 def corner_picked(panel, obj, sub):
@@ -685,7 +729,8 @@ def _to_own(f):
         new.recompute()        # its shape, for the next feature's picks
     except Exception as _fw_err:
         _fw_log("filletxpert.py:_to_own", _fw_err)
-    for child in [o for o in f.InList + new.InList if o is not new and o is not f]:
+    children = {(o.Document.Name, o.Name): o for o in f.InList + new.InList if o is not new and o is not f}
+    for child in children.values():
         _repoint(child, f, new)         # (the body's insert has already moved some of them to new)
         if getattr(child, "BaseFeature", None) is f:
             child.BaseFeature = new
@@ -715,7 +760,10 @@ def _apply_corners(panel, jobs, text):
                 rows.append(vname + setbackfillet.SEP + key)
             own.CornerFirst = rows
             own.touch()
-    _commit_and_reopen(panel, text, work)
+    if not _commit_and_reopen(panel, text, work):
+        # The original feature names are live again after abortTransaction.
+        _fill_corners(panel)
+        return
     panel.corners = [(renamed.get(n, n), v) for n, v in panel.corners]
     panel.targets = [(renamed.get(n, n), v) for n, v in panel.targets]
     if panel.corner_choice is not None:

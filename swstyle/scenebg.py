@@ -277,6 +277,87 @@ def cover(view_aspect, image_aspect):
     return 0.5 - span / 2, 0.0, 0.5 + span / 2, 1.0
 
 
+_LIGHT_NAMES = (("", "Headlight"), ("filllight", "FillLight"), ("backlight", "Backlight"))
+
+
+def _native_lights(view):
+    """Read only the renderer lights. Avoid traversing the bodies in the view."""
+    from pivy import coin
+    root = view.getViewer().getSoRenderManager().getSceneGraph()
+    result = {}
+    for i in range(root.getNumChildren()):
+        node = root.getChild(i)
+        if isinstance(node, coin.SoDirectionalLight):
+            name = node.getName().getString()
+            if name in ("", "backlight"):
+                result[name] = node
+    search = coin.SoSearchAction()
+    search.setName("filllight")
+    search.setInterest(coin.SoSearchAction.FIRST)
+    search.apply(root)
+    if search.getPath() is not None:
+        node = search.getPath().getTail()
+        if isinstance(node, coin.SoDirectionalLight):
+            result["filllight"] = node
+    return result
+
+
+def _inverse_camera(camera):
+    # Invert the rotation only. No Python callback on orbit or redraw.
+    from pivy import coin
+    parts = coin.SoDecomposeRotation()
+    negate = coin.SoCalculator()
+    inverse = coin.SoComposeRotation()
+    matrix = coin.SoComposeMatrix()
+    negate.expression = "oa=-a"
+    for field, source in ((parts.rotation, camera.orientation),
+                          (negate.a, parts.getOutput("angle")),
+                          (inverse.angle, negate.getOutput("oa")),
+                          (inverse.axis, parts.getOutput("axis")),
+                          (matrix.rotation, inverse.getOutput("rotation"))):
+        if not field.connectFrom(source):
+            raise RuntimeError("camera rotation connection")
+    return matrix
+
+
+def _owned(field):
+    """Coin owns the engines for the lifetime of their output connections."""
+    from pivy import coin
+    if not field.isConnectedFromEngine():
+        return False
+    engine = coin.SoEngine.getByName("FWModelDirection_%x" % int(field.this))
+    if not isinstance(engine, coin.SoTransformVec3f):
+        return False
+    connections = coin.SoFieldList()
+    count = engine.getOutput("direction").getForwardConnections(connections)
+    return count == 1 and int(connections[0].this) == int(field.this)
+
+
+def _bind_lights(view, directions, locked):
+    from pivy import coin
+    nodes = _native_lights(view)
+    matrix = None
+    for (name, _), xyz in zip(_LIGHT_NAMES, directions):
+        if name not in nodes:
+            continue
+        field = nodes[name].direction
+        if _owned(field):
+            field.disconnect()
+            if xyz:
+                field.setValue(*xyz)
+        if not locked or not xyz or field.isConnected():
+            continue
+        if matrix is None:
+            matrix = _inverse_camera(view.getCameraNode())
+        transform = coin.SoTransformVec3f()
+        transform.setName("FWModelDirection_%x" % int(field.this))
+        transform.vector.setValue(*xyz)
+        if not transform.matrix.connectFrom(matrix.getOutput("matrix")):
+            raise RuntimeError("light matrix connection")
+        if not field.connectFrom(transform.getOutput("direction")):
+            raise RuntimeError("light direction connection")
+
+
 class SceneBackground(QtCore.QObject):
     """Keeps the patch first in every 3D view's scene while wanted(), takes it out otherwise."""
 
@@ -290,12 +371,14 @@ class SceneBackground(QtCore.QObject):
         self.photo_file = None      # the picture in it
         self.photo_size = None
         self.photo_aspect = None
+        self._frames = {}  # numeric identifiers only, no retained cameras or lights
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(700)
         self._timer.timeout.connect(self.sync)
         self._timer.start()
         try:
             style.signals.theme_changed.connect(self.sync)
+            style.signals.light_directions.connect(self._refresh_lights)
         except Exception as _fw_err:
             _fw_log("scenebg.py:signal", _fw_err)
         QtCore.QTimer.singleShot(0, self.sync)
@@ -374,10 +457,45 @@ class SceneBackground(QtCore.QObject):
             elif not want and at >= 0:
                 root.removeChild(at)
 
+    def _refresh_lights(self):
+        if self._timer.isActive():
+            self._sync_lights(self._views(), force=True)
+
+    def _sync_lights(self, views, force=False, removing=False):
+        if not views:
+            self._frames.clear()
+            return
+        try:
+            locked = (not removing and style.model_lights() and
+                      App.ParamGet(paths.PARAM_PATH + "/Scene").GetBool("LockEnvironment", True))
+            if not locked and not self._frames:
+                return
+            from . import displaymanager
+            p = App.ParamGet(style.LIGHTS)
+            directions = tuple(displaymanager._direction(p.GetString(prefix + "Direction"))
+                               for _, prefix in _LIGHT_NAMES)
+        except Exception as error:
+            _fw_log("scenebg.py:light settings", error)
+            return
+        frames = {}
+        for view in views:
+            try:
+                key = int(view.getSceneGraph().this)
+                signature = (int(view.getCameraNode().this), directions)
+                if force or not locked or self._frames.get(key) != signature:
+                    _bind_lights(view, directions, locked)
+                if locked:
+                    frames[key] = signature
+            except Exception as error:
+                _fw_log("scenebg.py:light binding", error)
+        self._frames = frames
+
     def sync(self, *args):
         self._mdi_background()
+        views = self._views()
+        self._sync_lights(views, force=bool(args))
         try:
-            self._sync_photo(self._views())
+            self._sync_photo(views)
         except Exception as _fw_err:
             _fw_log("scenebg.py:photo-sync", _fw_err)
         want = wanted()
@@ -395,7 +513,7 @@ class SceneBackground(QtCore.QObject):
             colours = [c for row in grid(theme) for c in row]
             self.material.diffuseColor.setValues(0, len(colours), colours)
             self.theme = theme
-        for view in self._views():
+        for view in views:
             try:
                 root = view.getSceneGraph()
             except Exception:
@@ -412,6 +530,11 @@ class SceneBackground(QtCore.QObject):
 
     def remove(self):
         self._timer.stop()
+        try:
+            style.signals.light_directions.disconnect(self._refresh_lights)
+        except (RuntimeError, TypeError):
+            pass
+        self._sync_lights(self._views(), removing=True)
         if self.photo is not None:
             for view in self._views():
                 try:

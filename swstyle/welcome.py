@@ -124,7 +124,8 @@ def forget_recent_file(path):
     except Exception as _fw_err:
         _fw_log("welcome.py:forget pin", _fw_err)
     p = App.ParamGet("User parameter:BaseApp/Preferences/RecentFiles")
-    keep = [f for f in recent_files() if f != path]
+    from . import taskpane
+    keep = [f for f in taskpane.recent_files(include_macros=True) if f != path]
     for i in range(max(p.GetInt("RecentFiles", 12) or 12, len(keep) + 1)):
         p.RemString("MRU%d" % i)
     for i, f in enumerate(keep):
@@ -1223,6 +1224,21 @@ class _CloseOnDocument:
 
     def __init__(self):
         self.on = False
+        self.owner = None
+
+    def watch(self, box):
+        # Qt may destroy the previous window *after* another one opens.
+        # Hold a token, not the QObject, in the callbacks.
+        token = self.owner = object()
+
+        def release(*_):
+            if token is self.owner:
+                self.owner = None
+                self.stop()
+
+        box.finished.connect(release)
+        box.destroyed.connect(release)
+
 
     def start(self):
         if not self.on:
@@ -1238,7 +1254,13 @@ class _CloseOnDocument:
                 _fw_log("welcome.py:682", _fw_err)
 
     def slotCreatedDocument(self, doc):
-        QtCore.QTimer.singleShot(0, close_for_document)
+        token = self.owner
+
+        def close_current():
+            if token is not None and token is self.owner:
+                close_for_document()
+
+        QtCore.QTimer.singleShot(0, close_current)
 
 
 _closer = _CloseOnDocument()
@@ -1261,7 +1283,7 @@ def show(tab=0):
     if box is None:
         box = WelcomeDialog()
         box.setAttribute(Qt.WA_DeleteOnClose, True)
-        box.destroyed.connect(lambda *_: _closer.stop())
+        _closer.watch(box)
         _open[:] = [box]
     _closer.start()
     box.tabs.setCurrentIndex(tab)

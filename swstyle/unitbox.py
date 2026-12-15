@@ -4,6 +4,7 @@ millimetre box is 25.4 mm, "2*15" is 30, "0.5rad" in an angle box is 28.65 deg. 
 takes digits only, so the PropertyManager pages use this one: the same box, with a unit-aware
 validator. A box's unit comes from its suffix (" mm", "°" or " deg"); a box without one takes
 arithmetic only."""
+import math
 import re
 
 import FreeCAD as App
@@ -21,21 +22,44 @@ def _units_of(suffix):
     return None
 
 
-def parse(text, suffix="", unit=None):
-    """The value of text in the box's unit, or None. A bare number is in the box's unit."""
+def parse(text, suffix="", unit=None, *, bare_scale=1.0):
+    """Value in the box's unit, or None. Scale only numbers with no explicit unit."""
     t = (text or "").strip()
     s = (suffix or "").strip()
     if s and t.endswith(s):
         t = t[:-len(s)].strip()
     if not t:
         return None
+    if not t.isascii() and (unit or _units_of(suffix)) == "mm":
+        t = length_text(t)
+        if not t:
+            return None
+        if "Å" in t or "µin" in t:
+            from .pmunits import native_lengths
+            try:
+                t = native_lengths(t)
+            except ValueError:
+                return None
     t = t.replace(",", ".") if t.count(",") == 1 and "." not in t else t
+    # FreeCAD accepts 1/2 in but not a mixed fraction. Apply the sign
+    # to the entire number before asking FreeCAD to convert its unit.
+    mixed = re.fullmatch(r'([+-]?)([0-9]+)\s+([0-9]+)\s*/\s*([0-9]+)\s*([a-zA-Z°"\'µ]*)', t)
+    if mixed:
+        sign, whole, numerator, denominator, units = mixed.groups()
+        try:
+            number = int(whole) + int(numerator) / int(denominator)
+        except (ValueError, ZeroDivisionError, OverflowError):
+            return None
+        t = sign + format(number, ".16g") + units
     try:
         q = App.Units.Quantity(t)
     except Exception:
         return None
+    if not math.isfinite(q.Value):
+        return None
     if q.Unit == App.Units.Unit():
-        return float(q.Value)
+        value = float(q.Value) * bare_scale
+        return value if math.isfinite(value) else None
     unit = unit or _units_of(suffix)
     if unit is None:
         return None
@@ -43,6 +67,189 @@ def parse(text, suffix="", unit=None):
         return float(q.getValueAs(unit))
     except Exception:
         return None
+
+
+def sketch_unit(sketch=None):
+    """Return the owning document's symbol and millimetres per displayed length."""
+    from . import pmlength
+    return pmlength.unit(getattr(sketch, "Document", None))
+
+
+def watch_input(edit, callback):
+    """Report a new entry even when Qt replaces a selection in a single edit."""
+    # textEdited sees the new text before selectionChanged reports the
+    # cleared selection. Retain the *previous* selection for this signal.
+    selected = False
+
+    def selection():
+        nonlocal selected
+        selected = edit.hasSelectedText() and edit.selectedText() == edit.text()
+
+    def edited(text):
+        nonlocal selected
+        replace = selected
+        selected = False
+        callback(text, replace)
+
+    selection()
+    edit.selectionChanged.connect(selection)
+    edit.textEdited.connect(edited)
+
+
+def bind_sketch_unit(edit, sketch):
+    """Keep the starting unit for a partial edit, rebind on full replacement."""
+    def started(text, replace):
+        if text and (replace or getattr(edit, "_fw_input_unit", None) is None):
+            edit._fw_input_unit = sketch_unit(sketch)
+
+    def changed(text):
+        if not text or not edit.isModified():
+            edit._fw_input_unit = None
+
+    watch_input(edit, started)
+    edit.textChanged.connect(changed)
+    edit.editingFinished.connect(lambda: changed(edit.text()))
+
+
+def sketch_length(edit, sketch=None):
+    sym, factor = getattr(edit, "_fw_input_unit", None) or sketch_unit(sketch)
+    return parse_length(edit.text(), sym, factor)
+
+
+_LENGTH_MARKS = str.maketrans({"㎜": "mm", "㎝": "cm", "㎛": "µm", "㎚": "nm",
+                              "″": '"', "”": '"', "′": "'", "’": "'", "−": "-",
+                              "⁄": "/", "μ": "µ"})
+_VULGAR = re.compile(r"""([+-]?)([0-9]*)\s*([¼½¾⅐-⅞])\s*([A-Za-zµÅ"']*)""")
+
+
+def length_text(text):
+    """Normalize common pasted length symbols before Quantity sees them.
+
+    The kernel can silently stop at an unknown character. In an inch
+    sketch that turned 63.43㎜ into 63.43 inches. Do not normalize all
+    Unicode indiscriminately: 1½ must not turn into 11/2.
+    """
+    if text.isascii():
+        return text
+    t = text.translate(_LENGTH_MARKS).strip()
+    mixed = _VULGAR.fullmatch(t)
+    if mixed:
+        import unicodedata
+        sign, whole, fraction, unit = mixed.groups()
+        try:
+            value = int(whole or "0") + unicodedata.numeric(fraction)
+        except (ValueError, OverflowError):
+            return None
+        t = sign + format(value, ".16g") + unit
+    t = re.sub(r"\s+", " ", t)
+    if not re.sub(r"(?:Å|µm|µin)\b", "", t).isascii():
+        return None
+    return t
+
+
+_SIZE_TOKEN = re.compile(
+    r"([+*/()-])|"
+    r"((?:[0-9]+\s+)?[0-9]+\s*/\s*[0-9]+(?=\s*[a-df-zA-DF-ZµÅ\"'])|"
+    r"(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)(?:[eE][+-]?[0-9]+)?)"
+    r"\s*([a-zA-ZµÅ]+|[\"'])?"
+)
+
+
+def _scaled_length(text, factor):
+    """Quantity accepts 63.43/2 mm but rejects 63.43 mm / 2.
+
+    Limit this fallback to short numeric calculations. Track the length
+    dimension, so a multiplier stays scalar and a bare addend follows
+    the document units. A fraction like 1/2 in is one measurement.
+    """
+    from . import pmlength
+    if len(text) > 256 or not ("*" in text or "/" in text):
+        return None
+    tokens = []
+    pos = 0
+    while pos < len(text):
+        if text[pos].isspace():
+            pos += 1
+            continue
+        match = _SIZE_TOKEN.match(text, pos)
+        if not match:
+            return None
+        pos = match.end()
+        op, number, unit = match.groups()
+        if op:
+            tokens.append(op)
+            continue
+        scale = pmlength._UNITS.get(unit.lower() if unit != "Å" else unit) if unit else 1.
+        # Decimal literals already matched the grammar above. Avoid a
+        # second and third trip through Quantity on every keystroke.
+        value = parse(number) if "/" in number else float(number.replace(",", "."))
+        if scale is None or value is None or not math.isfinite(value):
+            return None
+        tokens.append((value * scale, bool(unit)))
+
+    # Read sums and products in order, with parentheses and unary signs.
+    tokens.reverse()
+    priority = {"+": 1, "-": 1, "*": 2, "/": 2}
+
+    def read(level):
+        term = tokens.pop()
+        if term == "(":
+            a, length = read(1)
+            if tokens.pop() != ")":
+                raise ValueError
+        elif term in ("+", "-"):
+            a, length = read(3)
+            if term == "-":
+                a = -a
+        elif isinstance(term, tuple):
+            a, length = term
+        else:
+            raise ValueError
+        while tokens and priority.get(tokens[-1], 0) >= level:
+            op = tokens.pop()
+            b, other = read(priority[op] + 1)
+            if op in ("+", "-"):
+                if length != other:
+                    if length:
+                        b *= factor
+                    else:
+                        a *= factor
+                a = a + b if op == "+" else a - b
+            elif other and (length or op == "/"):
+                raise ValueError  # area, ratio or inverse length
+            else:
+                a = a * b if op == "*" else a / b
+            length = length or other
+        return a, length
+
+    try:
+        result, length = read(1)
+    except (ArithmeticError, IndexError, ValueError):
+        return None
+    return result if not tokens and length and math.isfinite(result) else None
+
+
+def parse_length(text, symbol, factor):
+    """Convert a plain sketch length or a mixed-unit expression to millimetres."""
+    from . import pmlength
+    text = length_text(text or "")
+    if not text:
+        return None
+    simple = pmlength.parse(text, symbol, factor)
+    if simple is not None:
+        return simple
+    if "Å" in text or "µin" in text or "uin" in text:
+        from .pmunits import native_lengths
+        try:
+            text = native_lengths(text)
+        except ValueError:
+            return None
+    if "Å" in text or "µ" in text.replace("µm", ""):
+        return None
+    result = parse(pmlength.bare_terms(text, symbol), unit="mm", bare_scale=factor)
+    if result is None and pmlength._LENGTH_TOKEN.search(text):
+        return _scaled_length(text, factor)
+    return result
 
 
 def _state(r):
@@ -56,9 +263,16 @@ class UnitSpinBox(QtWidgets.QDoubleSpinBox):
         return parse(text, self.suffix())
 
     def validate(self, text, pos):
-        r = super().validate(text, pos)
-        if _state(r) == QtGui.QValidator.Acceptable:
-            return r
+        suffix = self.suffix()
+        body = text[:-len(suffix)] if suffix and text.endswith(suffix) else text
+        # Qt trims the space after a whole number. During typing that
+        # silently turns 1 1/2 in into 11/2 in. Keep the original buffer.
+        if re.match(r"^\s*[+-]?[0-9]+\s", body):
+            r = (QtGui.QValidator.Intermediate, text, pos)
+        else:
+            r = super().validate(text, pos)
+            if _state(r) == QtGui.QValidator.Acceptable:
+                return r
         v = self._value_of(text)
         if v is not None and self.minimum() <= v <= self.maximum():
             return (QtGui.QValidator.Acceptable, text, pos)

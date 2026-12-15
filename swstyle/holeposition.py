@@ -33,6 +33,201 @@ Qt = QtCore.Qt
 TITLE = "Hole Position"
 
 
+def _diameters(spec):
+    from . import holespec
+    bore, head = holespec.hole_sizes(spec)[:2]
+    if spec.get("custom") and spec.get("cdia"):
+        if spec["kind"] == "Hole":
+            bore = head = float(spec["cdia"])
+        elif spec["kind"] in ("Counterbore", "Countersink"):
+            head = float(spec["cdia"])
+    if spec.get("near"):
+        head = max(head, float(spec.get("near_dia") or 0.0))
+    return sorted({d for d in (bore, head) if d > 0})
+
+
+def _plane(sketch):
+    from . import holespec
+    return holespec._plane(sketch)
+
+
+class _Rings:
+    """Non-selectable outlines in the active sketch plane. No document features."""
+
+    def __init__(self, sketch, spec):
+        import math
+        from pivy import coin
+        from . import camanim
+        self.previous = None
+        self._marker = self._edge = None
+        self._selecting = False
+        self.cursor = self.shift = None
+        self.node = None
+        self.plane = _plane(sketch)
+        self.circles = [[(d / 2 * math.cos(i * math.pi / 32), d / 2 * math.sin(i * math.pi / 32))
+                        for i in range(65)] for d in _diameters(spec)]
+        view = Gui.activeDocument().activeView()
+        self.scene = view.getSceneGraph()
+        view.stopAnimating()
+        cam = view.getCameraNode()
+        state = camanim._state(cam)
+        focus = camanim._focal_point(state)
+        rotation = self.plane.Rotation
+        direction = rotation.multVec(App.Vector(0, 0, -1))
+        cam.orientation.setValue(coin.SbRotation(*rotation.Q))
+        cam.position.setValue(*[p - state["focal"] * v for p, v in zip(focus, direction)])
+
+    def hide_cursor(self):
+        if self.cursor is not None:
+            if self.scene.findChild(self.cursor) >= 0:
+                self.scene.removeChild(self.cursor)
+            self.cursor = self.shift = None
+
+    def move_cursor(self, pos):
+        """Translate one reusable outline to the same snapped point that a click places."""
+        if not self.circles:
+            return
+        if self.cursor is None:
+            from pivy import coin
+            self.shift = coin.SoTranslation()
+            self.cursor = self._draw([(0, 0)], self.shift)
+        delta = self.plane.Rotation.multVec(App.Vector(pos[0], pos[1], 0))
+        self.shift.translation.setValue(delta.x, delta.y, delta.z)
+
+    def clear(self):
+        self.hide_cursor()
+        self._remove_fixed()
+
+    def selecting(self, on):
+        self._selecting = on
+        if self._marker is not None:
+            self._marker.whichChild = 0 if on else -1
+        if self._edge is not None:
+            self._edge.rgb.setValue(*((1., .94, .1) if on else (.72, .73, .28)))
+
+    def _remove_fixed(self):
+        self._marker = self._edge = None
+        if self.node is not None:
+            if self.scene.findChild(self.node) >= 0:
+                self.scene.removeChild(self.node)
+            self.node = None
+
+    def refresh(self, sketch, centers=None):
+        if centers is None:
+            centers = _centers(sketch)
+        if centers == self.previous:
+            return
+        self._remove_fixed()
+        self.previous = centers
+        if not centers or not self.circles:
+            return
+        self.node = self._draw(centers)
+
+    def _draw(self, centers, translation=None):
+        from pivy import coin
+        # Share one set of rotated rings. Each center needs only a translation.
+        coords = [tuple(self.plane.Rotation.multVec(App.Vector(dx, dy, 0)))
+                  for ring in self.circles for dx, dy in ring]
+        root = coin.SoSeparator()
+        if translation is not None:
+            root.addChild(translation)
+        pick = coin.SoPickStyle()
+        pick.style = coin.SoPickStyle.UNPICKABLE
+        depth = coin.SoDepthBuffer()
+        depth.test = False
+        depth.write = False
+        light = coin.SoLightModel()
+        light.model = coin.SoLightModel.BASE_COLOR
+        color = coin.SoBaseColor()
+        color.rgb.setValue(1, 0.88, 0.09)
+        style = coin.SoDrawStyle()
+        style.lineWidth = 2.0
+        points = coin.SoCoordinate3()
+        points.point.setValues(0, len(coords), coords)
+        lines = coin.SoLineSet()
+        count = len(self.circles)
+        lines.numVertices.setValues(0, count, [65] * count)
+        for child in (pick, depth, light):
+            root.addChild(child)
+        copies = coin.SoMultipleCopy()
+        matrices = []
+        for x, y in centers:
+            center = self.plane.multVec(App.Vector(x, y, 0))
+            m = coin.SbMatrix()
+            m.setTranslate(coin.SbVec3f(*center))
+            matrices.append(m)
+        copies.matrix.setValues(0, len(matrices), matrices)
+        root.addChild(copies)
+        copies.addChild(points)
+        if translation is None:
+            self._edge = color
+            fill = coin.SoSeparator()
+            mat = coin.SoMaterial()
+            mat.diffuseColor.setValue(.14, .2, .07)
+            mat.transparency.setValue(.66)
+            face = coin.SoFaceSet()
+            face.startIndex = (count - 1) * 65
+            face.numVertices.set1Value(0, 64)
+            # Delayed transparency can replay all copies once per face. Blend immediately.
+            blend = coin.SoTransparencyType()
+            blend.value = coin.SoTransparencyType.BLEND
+            fill.addChild(blend)
+            fill.addChild(mat)
+            fill.addChild(face)
+            copies.addChild(fill)
+        for child in (color, style, lines):
+            copies.addChild(child)
+        if translation is None:
+            # In selection mode each center gets its own high-contrast pick marker.
+            dot = coin.SoSeparator()
+            paint = coin.SoBaseColor()
+            paint.rgb.setValue(1., .14, .86)
+            marker = coin.SoDrawStyle()
+            marker.pointSize = 6.
+            origin = coin.SoCoordinate3()
+            origin.point.set1Value(0, coin.SbVec3f(0., 0., 0.))
+            for child in (paint, marker, origin, coin.SoPointSet()):
+                dot.addChild(child)
+            self._marker = coin.SoSwitch()
+            self._marker.addChild(dot)
+            self.selecting(self._selecting)
+            copies.addChild(self._marker)
+        self.scene.addChild(root)
+        return root
+
+
+def _centers(sketch):
+    from . import holewizard
+    if sketch.Name in holewizard._own and holewizard._pending.get(sketch.Name) == sketch.Document.Name:
+        return [(p.x, p.y) for p in holewizard._position_plan(sketch, options=holewizard.choices(sketch))[0]]
+    import Part
+    return [(g.X, g.Y) if isinstance(g, Part.Point) else (g.Center.x, g.Center.y)
+            for i, g in enumerate(sketch.Geometry)
+            if isinstance(g, (Part.Point, Part.Circle)) and not sketch.getConstruction(i)]
+
+
+def _resume(sketch, name, spec, rings):
+    """Keep the preview during a nested sketch tool. Never take its page or reset the view."""
+    from . import holewizard
+    from .fwsketch import toolbase
+    try:
+        if holewizard._specs.get(name) is spec and holewizard._editing() is sketch:
+            current = sketchtoolpm.current()
+            if not isinstance(current, HolePositionPage):
+                if current is None and toolbase.active() is None and not (
+                        QtWidgets.QApplication.activeModalWidget() or QtWidgets.QApplication.activePopupWidget()):
+                    open_for(sketch, spec, rings)
+                    return
+                if rings is not None:
+                    rings.refresh(sketch)
+                QtCore.QTimer.singleShot(230, lambda: _resume(sketch, name, spec, rings))
+                return
+    except Exception as error:
+        _fw_log("Hole Position resume", error)
+    if rings is not None:
+        rings.clear()
+
+
 class HolePositionPage(sketchtoolpm.ToolPage):
     TITLE = TITLE
     ICON = "FEATURES_HOLE_WIZARD"
@@ -40,8 +235,13 @@ class HolePositionPage(sketchtoolpm.ToolPage):
     TOOL_IS_PAGE = True     # pkg239: the Point tool runs for the whole tab; Enter is still the page's OK
     HOSTS_TOOLS = ("FreeWorks_Point",)     # hwpos-01: FreeWorks' Point tool runs inside this page (nativepms fix301)
 
-    def __init__(self, sketch, spec):
+    def __init__(self, sketch, spec, rings=None):
+        self._preview = None
+        from . import holewizard
         self.spec = spec
+        self.options = holewizard.choices(sketch)
+        self._viewport = None
+        self._listed = ()
         self.done = False
         super().__init__(sketch)
         self.setProperty("swstyle_pm_title", TITLE)
@@ -49,8 +249,18 @@ class HolePositionPage(sketchtoolpm.ToolPage):
         self.cancel.clicked.connect(self.cancel_holes)
         self.watch = QtCore.QTimer(self)
         self.watch.setInterval(300)
-        self.watch.timeout.connect(self._count)
+        from .holespec import _PreviewWatch
+        self._changes = _PreviewWatch()
+        self.destroyed.connect(self._changes.close)
+        self.watch.timeout.connect(self._poll)
         self.watch.start()
+        try:
+            from . import holespec
+            if spec.get("kind") in holespec.KINDS:
+                self._preview = rings if rings is not None else _Rings(sketch, spec)
+                self._count()
+        except Exception as error:
+            _fw_log("Hole Positions preview", error)
         # SolidWorks 2022: placing a slot, Tab turns it 90 degrees clockwise (each press)
         self._tab_filter = None
         if spec.get("kind") in SLOTS:
@@ -80,24 +290,152 @@ class HolePositionPage(sketchtoolpm.ToolPage):
         self.count_label = QtWidgets.QLabel("", g.body)
         self.count_label.setObjectName("SWHolePositionCount")
         g.content.addWidget(self.count_label)
+        if self.options is not None:
+            self._build_skip()
         self._count()
+
+    def _build_skip(self):
+        group = self.group("Instances To Skip")
+        self.skip_box = QtWidgets.QListWidget(group.body)
+        self.skip_box.setObjectName("SWHoleSkipPositions")
+        self.skip_box.setFixedHeight(58)
+        self.skip_box.setToolTip("Click here, then click a hole center to skip or restore it.")
+        self.skip_box.viewport().installEventFilter(self)
+        self.skip_box.itemDoubleClicked.connect(self._restore_skip)
+        group.content.addWidget(self.skip_box)
+        group = self.group("Sketch Options")
+        self.regular = QtWidgets.QCheckBox("Create instances on sketch geometry", group.body)
+        self.aux = QtWidgets.QCheckBox("Create instances on construction geometry", group.body)
+        for box, value in ((self.regular, self.options.normal), (self.aux, self.options.construction)):
+            box.setChecked(value)
+            box.toggled.connect(self._options_changed)
+            group.content.addWidget(box)
+
+    def _options_changed(self):
+        self.options.normal = self.regular.isChecked()
+        self.options.construction = self.aux.isChecked()
+        self._count()
+
+    def _show_skipped(self):
+        rows = tuple((i, key) for i, (key, p) in enumerate(self.options.rows, 1)
+                     if key in self.options.skipped) if self.options.skipped else ()
+        if rows == self._listed:
+            return
+        self._listed = rows
+        self.skip_box.clear()
+        for i, key in rows:
+            self.skip_box.addItem("(%d, 1)" % i)
+
+    def _restore_skip(self, item):
+        row = self.skip_box.row(item)
+        if 0 <= row < len(self._listed):
+            self.options.skipped.discard(self._listed[row][1])
+            self._count()
+
+    def _start_skip(self):
+        if self._viewport is not None or sketchtoolpm.current() is not self:
+            return
+        from .fwsketch import toolbase
+        tool = toolbase.active()
+        if tool is not None and getattr(tool, "sketch", None) is self.sketch:
+            tool.end()
+        self._viewport = Gui.activeDocument().activeView().graphicsView().viewport()
+        self._viewport.installEventFilter(self)
+        if self._preview is not None:
+            self._preview.selecting(True)
+        self.skip_box.setStyleSheet("QListWidget { border: 2px solid #3798dd; }")
+        self.show_note("Click a center to skip or restore it. Esc ends selection.")
+
+    def _end_skip(self):
+        if self._viewport is not None:
+            if alive(self._viewport):
+                self._viewport.removeEventFilter(self)
+            self._viewport = None
+            if self._preview is not None:
+                self._preview.selecting(False)
+            if alive(self.skip_box):
+                self.skip_box.setStyleSheet("")
+                self.show_note("")
+
+    def _pick_skip(self, at):
+        from . import holewizard
+        view = Gui.activeDocument().activeView()
+        plane = _plane(self.sketch)
+        vp = self._viewport
+        scale = vp.devicePixelRatioF()
+        best, radius2 = None, 12 ** 2
+        holewizard._position_plan(self.sketch, options=self.options)
+        for key, p in self.options.rows:
+            x, y = view.getPointOnViewport(plane.multVec(p))
+            d2 = (x / scale - at.x()) ** 2 + (vp.height() - y / scale - at.y()) ** 2
+            if d2 <= radius2:
+                best, radius2 = key, d2
+        if best is not None:
+            self.options.skipped.symmetric_difference_update((best,))
+            self._count()
+
+    def eventFilter(self, obj, event):
+        try:
+            kind = event.type()
+            if obj is self._viewport:
+                if kind in (QtCore.QEvent.ShortcutOverride, QtCore.QEvent.KeyPress) and event.key() == Qt.Key_Escape:
+                    if kind == QtCore.QEvent.KeyPress:
+                        self._end_skip()
+                    event.accept()
+                    return True
+                if kind in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease,
+                            QtCore.QEvent.MouseButtonDblClick) and event.button() == Qt.LeftButton:
+                    if kind == QtCore.QEvent.MouseButtonPress:
+                        self._pick_skip(event.pos())
+                    return True
+            elif kind == QtCore.QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                if obj is self.skip_box.viewport():
+                    self._start_skip()
+        except Exception as error:
+            _fw_log("Hole Position skip", error)
+        return False
 
     def points(self):
         try:
-            import Part
-            return sum(1 for i, g in enumerate(self.sketch.Geometry)
-                       if isinstance(g, (Part.Point, Part.Circle)) and not self.sketch.getConstruction(i))
+            return len(_centers(self.sketch))
         except Exception:
             return 0
+
+    def _poll(self):
+        # Explicit placement, skip and option changes still call _count.
+        # Avoid reading the entire sketch on every idle timer tick.
+        if self._changes.snapshot is None:
+            self._count()
 
     def _count(self):
         if not alive(self) or not hasattr(self, "count_label"):
             return
-        n = self.points()
+        try:
+            centers = _centers(self.sketch)
+            # build() runs before the timer and its observer are installed.
+            changes = getattr(self, "_changes", None)
+            if changes is not None:
+                changes.snapshot = True
+        except Exception:
+            return
+        if self.options is not None:
+            self._show_skipped()
+        n = len(centers)
         text = "Holes: %d" % n if n else "No hole placed yet."
         if self.spec.get("kind") in SLOTS:
             text += "\nSlot angle: %g\u00b0 (Tab turns it 90\u00b0 clockwise)" % slot_angle(self.spec)
         self.count_label.setText(text)
+        if self._preview is not None:
+            try:
+                self._preview.refresh(self.sketch, centers)
+            except Exception as error:
+                _fw_log("Hole Positions update", error)
+                self._remove_preview()
+
+    def _remove_preview(self):
+        rings, self._preview = self._preview, None
+        if rings is not None:
+            rings.clear()
 
     def turn_slot(self):
         self.spec["slot_angle"] = (slot_angle(self.spec) - 90.0) % 360.0
@@ -109,9 +447,13 @@ class HolePositionPage(sketchtoolpm.ToolPage):
 
     def accept(self):
         """The green check: the holes are made (holewizard makes them as the sketch closes)."""
+        if self.options is not None and self.sketch.GeometryCount and not self.points():
+            self.show_note("Select at least one hole position.", True)
+            return
         self.done = True
+        sketch = self.sketch
         super().accept()
-        QtCore.QTimer.singleShot(0, _leave_sketch)
+        QtCore.QTimer.singleShot(0, lambda: _accept_positions(sketch))
 
     def leave(self):
         self.done = True
@@ -121,33 +463,47 @@ class HolePositionPage(sketchtoolpm.ToolPage):
         """The host closes the page for another tool's page, or Esc: only Esc drops the holes."""
         if self.done:
             return super().reject()
-        sketch_name, doc = self.sketch.Name, self.doc
+        self.yield_to_tool(check_escape=True)
+
+    def yield_to_tool(self, check_escape=False):
+        self.done = True
+        sketch, spec, doc = self.sketch, self.spec, self.doc
+        name = sketch.Name
+        rings, self._preview = self._preview, None
+        if rings is not None:
+            rings.hide_cursor()
+            rings.selecting(False)
         sketchtoolpm.close(self)
 
         def after():
-            host = sketchtoolpm._host
-            if host is not None and host.page is not None:
-                return          # another tool's page took the pane: the points stay, the sketch is open
-            _cancel(doc, sketch_name)
+            if check_escape and sketchtoolpm.current() is None:
+                if rings is not None:
+                    rings.clear()
+                _cancel(doc, name, sketch)
+                return
+            _resume(sketch, name, spec, rings)
         QtCore.QTimer.singleShot(0, after)
 
     def cancel_holes(self):
         self.done = True
-        doc, name = self.doc, self.sketch.Name
+        doc, name, sketch = self.doc, self.sketch.Name, self.sketch
         sketchtoolpm.close(self)
-        QtCore.QTimer.singleShot(0, lambda: _cancel(doc, name))
+        QtCore.QTimer.singleShot(0, lambda: _cancel(doc, name, sketch))
 
     def _tab(self, index):
         if index != 0:
             return
         self.done = True
-        doc, name, spec = self.doc, self.sketch.Name, self.spec
+        doc, name, spec, sketch = self.doc, self.sketch.Name, self.spec, self.sketch
         sketchtoolpm.close(self)
-        QtCore.QTimer.singleShot(0, lambda: _back_to_type(doc, name, spec))
+        QtCore.QTimer.singleShot(0, lambda: _back_to_type(doc, name, spec, sketch))
 
     def closing(self):
+        self._end_skip()
+        self._remove_preview()
         try:
             self.watch.stop()
+            self._changes.close()
         except Exception as _fw_err:
             _fw_log("holeposition.py:150", _fw_err)
         if getattr(self, "_tab_filter", None) is not None:
@@ -195,6 +551,29 @@ class _SlotTab(QtCore.QObject):
             return False
 
 
+def _accept_positions(sketch):
+    """Keep the current Positions view when the user accepts the holes."""
+    from . import camanim, holewizard
+    if holewizard._editing() is not sketch:
+        return
+    doc = Gui.ActiveDocument
+    try:
+        view = doc.activeView()
+        state = camanim._state(view.getCameraNode())
+    except Exception:
+        _leave_sketch()
+        return
+    _leave_sketch()
+    try:
+        if Gui.ActiveDocument is doc and doc.getInEdit() is None:
+            current = doc.activeView()
+            if current.getCameraNode() == view.getCameraNode():
+                current.stopAnimating()
+                camanim._apply(current.getCameraNode(), state)
+    except Exception as error:
+        _fw_log("holeposition.accept_view", error)
+
+
 def _leave_sketch():
     try:
         gdoc = Gui.ActiveDocument
@@ -204,52 +583,72 @@ def _leave_sketch():
         _fw_log("holeposition.py:202", _fw_err)
 
 
-def _cancel(doc, name):
+def _current_target(doc, name, sketch):
+    # The page can close before its queued action runs. A document or
+    # object with the same name may already belong to another edit.
+    from . import holewizard
+    try:
+        return (doc is not None and App.ActiveDocument is doc
+                and doc.getObject(name) is sketch
+                and holewizard._targets.get(name, sketch) is sketch)
+    except (ReferenceError, RuntimeError, AttributeError):
+        return False
+
+
+def _cancel(doc, name, sketch):
     from . import holewizard, sketchstart
-    holewizard._pending.pop(name, None)
-    holewizard._specs.pop(name, None)
+    if not _current_target(doc, name, sketch):
+        return
+    editing = holewizard._editing()
+    if editing is not None and editing is not sketch:
+        return
+    holewizard.forget(name)
     own = name in holewizard._own
     holewizard._own.discard(name)
-    _leave_sketch()
-    if own and doc is not None and doc.getObject(name) is not None:
+    if editing is sketch:
+        _leave_sketch()
+    if (own and _current_target(doc, name, sketch) and not doc.HasPendingTransaction
+            and holewizard._editing() is None):
         try:
             sketchstart.discard(doc, name)
-        except Exception:
-            try:
-                doc.removeObject(name)
-            except Exception as _fw_err:
-                _fw_log("holeposition.py:219", _fw_err)
+        except Exception as _fw_err:
+            _fw_log("holeposition.py:219", _fw_err)
     try:
         Gui.getMainWindow().statusBar().showMessage("Hole Wizard canceled.", 3000)
     except Exception as _fw_err:
         _fw_log("holeposition.py:223", _fw_err)
 
 
-def _back_to_type(doc, name, spec):
+def _back_to_type(doc, name, spec, sketch):
     """Type tab: the points stay in their sketch; the Type page opens with it, and its Positions tab
     opens the same sketch again (holespec's 'sketch picked first' way)."""
     from . import holespec, holewizard, sketchstart
-    holewizard._pending.pop(name, None)
-    holewizard._specs.pop(name, None)
+    if not _current_target(doc, name, sketch) or holewizard._editing() is not sketch:
+        return
+    options = holewizard._choices.get(name)
+    holewizard.forget(name)
     _leave_sketch()
-    sketch = doc.getObject(name) if doc is not None else None
-    body = sketchstart._body()
-    if sketch is None or body is None:
+    if not _current_target(doc, name, sketch) or holewizard._editing() is not None:
+        return
+    body = holespec._body_of(sketch)
+    if body is None:
         return
     try:
         if spec:
             holespec.remember(dict(spec))
     except Exception as _fw_err:
         _fw_log("holeposition.py:241", _fw_err)
-    holespec.show(body, None, holewizard.start_on_face, sketch=sketch)
+    panel = holespec.show(body, None, holewizard.start_on_face, sketch=sketch)
+    panel.position_options = options
 
 
-def open_for(sketch, spec):
+def open_for(sketch, spec, rings=None):
     """The page for the Positions sketch just opened by holewizard.start_on_face."""
     if sketch is None or not App.GuiUp:
         return None
-    page = HolePositionPage(sketch, spec)
+    page = HolePositionPage(sketch, spec, rings)
     if not sketchtoolpm.open_page(page):
+        page.closing()
         page.deleteLater()
         return None
     return page

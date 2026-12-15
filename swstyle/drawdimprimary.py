@@ -9,7 +9,7 @@ Modify box) changed the part.
 On, for a model dimension (drawselect.model_sketch / model_feature find its sketch constraint or feature
 property):
 - the name box shows its model name, "<constraint>@<sketch>" or "<property>@<feature>";
-- the value box takes a new value (Enter or leaving the box). A plain number is in mm (degrees for an angle); a
+- the value box takes a new value (Enter or leaving the box). A plain number uses the displayed unit and a
   unit may be typed ("1 in", "30 deg"). The part takes it as one undo step ("Modify") in the part document, and
   the part and the drawing recompute;
 - Cancel puts the model value back (as SolidWorks' Cancel does), OK keeps it. With the part in the drawing's own
@@ -94,18 +94,17 @@ class Source:
             setattr(self.feature, self.prop, q)
 
 
-def parse(text, angle):
-    """A typed value as a Quantity: a plain number in mm (degrees for an angle), or with its own unit."""
-    t = str(text).strip().replace(",", ".")
-    if t.endswith("°"):
-        t = t[:-1].strip()
-        angle = True
-    try:
-        float(t)
-        t += " deg" if angle else " mm"
-    except ValueError:
-        pass
-    return App.Units.Quantity(t)
+def parse(text, angle, unit=("mm", 1.)):
+    """Parse in the displayed unit, with the same explicit units and fractions as sketch input."""
+    from . import unitbox
+    t = str(text).strip()
+    if angle:
+        value = unitbox.parse(t.replace("°", " deg"), unit="deg")
+    else:
+        value = unitbox.parse_length(t, *unit)
+    if value is None:
+        raise ValueError(t)
+    return App.Units.Quantity(value, App.Units.Angle if angle else App.Units.Length)
 
 
 def rebuild(src, drawing_doc):
@@ -144,9 +143,15 @@ def apply_value(panel, text=None):
     src = getattr(panel, "_fw_primary", None)
     if src is None or panel.closing:
         return False
-    text = panel.value.text() if text is None else text
+    unit = getattr(panel, "_fw_primary_input", None) if text is None else None
+    panel._fw_primary_input = None
+    if text is None:
+        text = panel.value.text()
+        if not panel.value.isModified() and text == getattr(panel, "_primary_display", None):
+            panel.show_value()  # leaving a rounded display must never round the actual constraint
+            return True
     try:
-        q = parse(text, src.is_angle())
+        q = parse(text, src.is_angle(), unit or panel.primary_unit())
     except Exception as error:
         _say(panel, "Not a value: %s" % error)
         panel.show_value()
@@ -205,8 +210,21 @@ def setup(panel):
     if not src.driving():
         panel.value.setToolTip(DRIVEN_TIP)
         return
+    if src.get().Unit not in (App.Units.Length, App.Units.Angle):
+        return
     panel._fw_primary = src
     panel._fw_primary_old = None
+    panel._fw_primary_input = None
+    panel.show_value()
+
+    from . import unitbox
+
+    def started(text, replace):
+        if not text:
+            panel._fw_primary_input = None
+        elif replace or panel._fw_primary_input is None:
+            panel._fw_primary_input = panel.primary_unit()
+    unitbox.watch_input(panel.value, started)
     panel.value.setReadOnly(False)
     panel.value.setToolTip("Type a new value to change the model; Enter applies it.")
     panel.value.editingFinished.connect(lambda: apply_value(panel))

@@ -82,11 +82,14 @@ def _is_hidden(path):
     return False
 
 
-def recent_files():
+def recent_files(include_macros=False):
+    """FreeCAD's recent list also contains executed macros. Keep those out of document tiles."""
     p = App.ParamGet("User parameter:BaseApp/Preferences/RecentFiles")
     out = []
     for i in range(p.GetInt("RecentFiles", 12) or 12):
         f = p.GetString("MRU%d" % i, "")
+        if not include_macros and f and f.casefold().endswith(".fcmacro"):
+            continue
         if f and f not in out:
             out.append(f)
     return out

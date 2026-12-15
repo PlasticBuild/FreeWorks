@@ -66,7 +66,19 @@ FLAT = 1e-7             # rv30: a line shorter or a radius smaller than this (mm
 FLAT_ERROR = "the value leaves a line with no length or a circle with no radius"
 
 
-def set_datum(sketch, index, quantity):
+def set_datum(sketch, index, quantity, kind=None):
+    from ..ordinatealign import keep_outside_rows
+    with keep_outside_rows(sketch):
+        if kind in (None, "Radius", "Diameter", "Distance"):
+            from . import holdstill
+            if kind in (None, "Distance") and holdstill.resize_free_gap(sketch, index, quantity):
+                return
+            if kind != "Distance" and holdstill.resize_free_arc(sketch, index, quantity):
+                return
+        _set_datum(sketch, index, quantity)
+
+
+def _set_datum(sketch, index, quantity):
     """A new value for dimension index. With Mod/FreeWorks NativeSketchDimHold on (swfiles.sw_dim_hold, off by
     default), the end SOLIDWORKS keeps stays put and the other end moves (featcap-08/09); otherwise, or without
     that module, FreeCAD's plain setDatum (its solver spreads the change over both ends)."""
@@ -164,13 +176,74 @@ def _configs():
         return None
 
 
-def unique_dimension_name(sketch):
+def unique_dimension_name(sketch, index=None):
     """SolidWorks' D1, D2, ... for a dimension with no name."""
     used = {c.Name for c in sketch.Constraints if c.Name}
     n = 1
-    while "D%d" % n in used:
+    # Reserve names for the unnamed dimensions that came before this one.
+    # These are display names only. Leave model constraints untouched.
+    prior = 0 if index is None else sum(
+        not c.Name and c.Type in DIMENSIONAL for c in sketch.Constraints[:index])
+    for _ in range(prior + 1):
+        while "D%d" % n in used:
+            n += 1
         n += 1
-    return "D%d" % n
+    return "D%d" % (n - 1)
+
+
+def _frame_scaled_sketch(sketch, factor=None):
+    """Keep the first scaled sketch in place on screen, fitting if it still clips."""
+    try:
+        if App.ActiveDocument != sketch.Document:
+            return
+        view = Gui.ActiveDocument.ActiveView
+        width, height = view.getSize()
+        if min(width, height) <= 0:
+            return
+        # The cached Shape may still have the pre-edit bounds until recompute.
+        # Project the solved local geometry through the sketch and its parent.
+        if hasattr(sketch, "getGlobalPlacementOf"):
+            owner, path = sketch, ""
+            while True:
+                parent = owner.getParentGeoFeatureGroup()
+                if parent is None:
+                    break
+                path = owner.Name + "." + path
+                owner = parent
+            placement = sketch.getGlobalPlacementOf(sketch, owner, path)
+        else:
+            placement = sketch.getGlobalPlacement()
+        if factor is not None and factor > 0:
+            try:
+                camera = view.getCameraOrientation()
+                node = view.getCameraNode()
+                if hasattr(node, "height"):
+                    # The sketch scales about its local origin. Scale only the
+                    # in-plane pan and orthographic field, keeping depth intact.
+                    normal = camera.multVec(App.Vector(0, 0, 1))
+                    old = App.Vector(*node.position.getValue().getValue())
+                    delta = old - placement.Base
+                    pan = delta - normal * delta.dot(normal)
+                    field_height = node.height.getValue() * factor
+                    if 1e-7 < field_height < 1e12:
+                        node.position.setValue(*tuple(old + pan * (factor - 1)))
+                        node.height.setValue(field_height)
+            except Exception as error:
+                _fw_log("modifybox.py:first scale camera", error)
+        for g in sketch.Geometry:
+            box = g.toShape().BoundBox
+            if not box.isValid():
+                continue
+            for x in (box.XMin, box.XMax):
+                for y in (box.YMin, box.YMax):
+                    point = placement.multVec(App.Vector(x, y, 0))
+                    px, py = view.getPointOnViewport(point)[:2]
+                    if not (0 <= px <= width and 0 <= py <= height):
+                        view.fitAll()
+                        return
+    except Exception as error:
+        _fw_log("modifybox.py:scaled sketch", error)
+
 
 # tests replace these with answers of their own
 ASK_DRIVEN = []       # callables() -> DRIVEN | DRIVING | CANCEL | None (None = show the box)
@@ -405,6 +478,7 @@ class UnitSuggest(QtCore.QObject):
         self.units = UNITS_ANGLE if angle else UNITS_LENGTH
         self.list = QtWidgets.QListWidget()
         self.list.setObjectName("SWUnitSuggest")
+        self.list.destroyed.connect(self._popup_closed)
         self.list.setWindowFlags(QtCore.Qt.ToolTip | QtCore.Qt.FramelessWindowHint)
         self.list.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
         self.list.setFocusPolicy(QtCore.Qt.NoFocus)
@@ -416,27 +490,32 @@ class UnitSuggest(QtCore.QObject):
             box.installEventFilter(self)      # the spin box has the focus and gets the keys
         edit.destroyed.connect(self.list.deleteLater)
 
+    def _popup_closed(self):
+        # Top-level suggestion windows can be destroyed before the editor.
+        self.list = None
+
     def typed(self, text):
+        if self.list is None:
+            return
         m = _NUMBER_TAIL.search(text or "")
         if not m or text.lstrip().startswith("="):
             self.list.hide()
             return
         number, unit = m.group(1), m.group(2).lower()
         head = text[:m.start()]
-        options = [u for u in self.units if u.startswith(unit)] if unit else list(self.units)
+        options = [u for u in self.units if u.startswith(unit)] if unit else []
         if not options or (unit in self.units and len(options) == 1):
             self.list.hide()
             return
         self.list.clear()
         rows = ["%s%s %s" % (head, number, u) for u in options]
-        if not unit and number.isdigit() and len(number) == 1 and "in" in self.units:
-            rows.insert(options.index("in") + 1, "%s%s/4in" % (head, number))     # a single digit: also a fraction of an inch (after "in", as pmvalues)
         for r in rows:
             self.list.addItem(r)
         self.list.setCurrentRow(-1)
         row = self.list.sizeHintForRow(0) if self.list.count() else 16
-        self.list.setFixedSize(max(self.edit.width(), 80), row * self.list.count() + 4)
-        self.list.move(self.edit.mapToGlobal(QtCore.QPoint(0, self.edit.height())))
+        from ..pmvalues import place_suggestions
+        place_suggestions(self.edit, self.list, max(self.edit.width(), 80), row * self.list.count() + 4,
+                          panel=self.edit.window())
         self.list.show()
 
     def chosen(self, text):
@@ -445,6 +524,8 @@ class UnitSuggest(QtCore.QObject):
 
     def eventFilter(self, obj, event):
         if not isinstance(event, QtCore.QEvent):
+            return False
+        if self.list is None:
             return False
         t = event.type()
         if t in (QtCore.QEvent.FocusOut, QtCore.QEvent.Hide):
@@ -495,6 +576,7 @@ class EquationList(QtCore.QObject):
         self.edit = box.line_edit()
         self.list = QtWidgets.QListWidget()
         self.list.setObjectName("SketcherModifyEquationList")
+        self.list.destroyed.connect(self._popup_closed)
         self.list.setWindowFlags(QtCore.Qt.ToolTip | QtCore.Qt.FramelessWindowHint)
         self.list.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
         self.list.setFocusPolicy(QtCore.Qt.NoFocus)
@@ -531,11 +613,18 @@ class EquationList(QtCore.QObject):
             _fw_log("fwsketch/modifybox.py:modifyeq-rows", _fw_err)
         return out
 
+    def _popup_closed(self):
+        # Top-level suggestion windows can be destroyed before the editor.
+        self.list = None
+
     def typed(self, text):
+        if self.list is None:
+            return
         if not text.lstrip().startswith("="):
             self.list.hide()
             return
-        self.box.unit_suggest.list.hide()
+        if self.box.unit_suggest.list is not None:
+            self.box.unit_suggest.list.hide()
         _at, word = self._word()
         key = word.lstrip('"').lower()
         self.list.clear()
@@ -562,8 +651,9 @@ class EquationList(QtCore.QObject):
             return
         self.list.setCurrentRow(-1)
         row = self.list.sizeHintForRow(0) or 16
-        self.list.setFixedSize(max(self.edit.width(), 150), row * min(self.list.count(), 12) + 4)
-        self.list.move(self.edit.mapToGlobal(QtCore.QPoint(0, self.edit.height())))
+        from ..pmvalues import place_suggestions
+        place_suggestions(self.edit, self.list, max(self.edit.width(), 150), row * min(self.list.count(), 12) + 4,
+                          panel=self.edit.window())
         self.list.show()
         self.list.raise_()
 
@@ -602,6 +692,8 @@ class EquationList(QtCore.QObject):
     def eventFilter(self, obj, event):
         if not isinstance(event, QtCore.QEvent):
             return False
+        if self.list is None:
+            return False
         t = event.type()
         if obj is self.list.viewport():
             if t == QtCore.QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
@@ -633,6 +725,129 @@ class EquationList(QtCore.QObject):
         if k in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
             self.list.hide()
         return False
+
+
+INCREMENT_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+                 '<path d="M1 4h6M4 1v6M1 11h5" stroke="#54728d" stroke-width="1.8"/>'
+                 '<path d="M9 6a4.5 4.5 0 1 1-1 6M8 3v4h4" stroke="#3196d6" fill="none" '
+                 'stroke-width="1.6" stroke-linejoin="round"/></svg>')
+_STEP_HISTORY = {}
+
+
+def _step_units(box):
+    from .. import optionsextras as options
+    if box.angle:
+        return "angle", 1., "°", options.SPIN_ANGLE
+    if box.quantity:
+        _, factor, unit = App.Units.Quantity(abs(box.initial) or 1., App.Units.Length).getUserPreferred()
+        if unit in options.ENGLISH_UNITS:
+            return "english", float(factor), unit, options.SPIN_ENGLISH
+        return "metric", float(factor), unit, options.SPIN_METRIC
+    from ..unitbox import sketch_unit
+    unit, factor = sketch_unit(box.sketch)
+    if unit in options.ENGLISH_UNITS:
+        return "english", factor, unit, options.SPIN_ENGLISH
+    return "metric", factor, unit, options.SPIN_METRIC
+
+
+def _step_value(text, angle, factor):
+    if not re.fullmatch(r"\+?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[Ee][+-]?\d+)?\s*[A-Za-z°µμ'\x22]*",
+                        text.strip()):
+        raise ValueError("Invalid increment")
+    target = "deg" if angle else "mm"
+    q = App.Units.Quantity(text.strip().replace("°", " deg"))
+    step = float(q.Value) * factor if q.Unit == App.Units.Unit() else float(q.getValueAs(target))
+    if not math.isfinite(step) or step <= 0:
+        raise ValueError("Invalid increment")
+    return step
+
+
+class IncrementPicker(QtWidgets.QFrame):
+    """A local spin increment unless Make Default is explicitly selected."""
+
+    def __init__(self, box):
+        super().__init__(box, QtCore.Qt.Popup)
+        self.setObjectName("SketcherModifyIncrementPicker")
+        self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        self.box = box
+        self.kind, self.factor, self.unit, self.key = _step_units(box)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(4, 3, 4, 4)
+        layout.setSpacing(2)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Increment", self), 1)
+        close = QtWidgets.QToolButton(self)
+        close.setIcon(svg_icon(CROSS_SVG))
+        close.setAutoRaise(True)
+        close.setToolTip("Cancel")
+        close.clicked.connect(self.close)
+        row.addWidget(close)
+        layout.addLayout(row)
+        active = box.increment()
+        self.edit = QtWidgets.QLineEdit(self.label(active), self)
+        self.edit.setAccessibleName("Increment")
+        self.edit.returnPressed.connect(self.commit)
+        layout.addWidget(self.edit)
+        self.list = QtWidgets.QListWidget(self)
+        self.list.setFixedHeight(94)
+        from .. import optionsextras as options
+        values = set(_STEP_HISTORY.get(self.kind, ()))
+        values.update((active, options.increment(self.kind)))
+        for value in sorted(values, reverse=True):
+            item = QtWidgets.QListWidgetItem(self.label(value), self.list)
+            item.setData(QtCore.Qt.UserRole, value)
+            if value == active:
+                self.list.setCurrentItem(item)
+        self.list.itemClicked.connect(self.choose)
+        self.list.itemActivated.connect(self.choose)
+        layout.addWidget(self.list)
+        self.warning = QtWidgets.QLabel("Enter a positive " + ("angle" if box.angle else "length"), self)
+        self.warning.hide()
+        layout.addWidget(self.warning)
+        self.default = QtWidgets.QCheckBox("Make Default", self)
+        layout.addWidget(self.default)
+        self.setFixedWidth(max(136, self.warning.sizeHint().width() + 12, self.default.sizeHint().width() + 12))
+
+    def label(self, value):
+        return "%.12g%s" % (value / self.factor, self.unit)
+
+    def open_at(self, button):
+        self.adjustSize()
+        p = button.mapToGlobal(button.rect().center()) - self.rect().center()
+        area = button.screen().availableGeometry()
+        self.move(max(area.left(), min(p.x(), area.right() - self.width() + 1)),
+                  max(area.top(), min(p.y(), area.bottom() - self.height() + 1)))
+        self.show()
+        self.edit.setFocus()
+        self.edit.selectAll()
+
+    def choose(self, item):
+        if self.isVisible():
+            self.commit(item.data(QtCore.Qt.UserRole))
+
+    def commit(self, value=None):
+        if value is None:
+            try:
+                value = _step_value(self.edit.text(), self.box.angle, self.factor)
+            except Exception:
+                self.warning.show()
+                self.adjustSize()
+                self.edit.selectAll()
+                return
+        from .. import optionsextras as options
+        history = _STEP_HISTORY.setdefault(self.kind, [])
+        for step in (self.box.increment(), value):
+            if step in history:
+                history.remove(step)
+            history.insert(0, step)
+        del history[12:]
+        if self.default.isChecked():
+            scale = options.MM_PER_INCH if self.kind == "english" else 1.
+            options._p().SetFloat(self.key, value / scale)
+        self.box.set_increment(value)
+        self.close()
+        self.box.select_number()
 
 
 class ModifyBox(QtWidgets.QDialog):
@@ -669,11 +884,14 @@ class ModifyBox(QtWidgets.QDialog):
         self.mark_button.setChecked(marked(sketch, index))
         self._mark0 = self.mark_button.isChecked()
         self.own_transaction = False   # True: the box's transaction holds only its own change (no empty undo step)
-        row.addWidget(self.mark_button)
         self.reverse_button = None
         if self.constraint.Type in ("DistanceX", "DistanceY"):
             self.reverse_button = self.button(REVERSE_SVG, "Reverse the sense of the dimension", self.reverse)
             row.addWidget(self.reverse_button)
+        self.increment_button = self.button(INCREMENT_SVG, "Reset spin increment value", self.show_increment)
+        self.increment_button.setObjectName("SketcherModifyIncrement")
+        row.addWidget(self.increment_button)
+        row.addWidget(self.mark_button)
         # SolidWorks' configurations button: only in a part with more than one configuration
         self.config_scope = None
         self.config_button = None
@@ -721,7 +939,11 @@ class ModifyBox(QtWidgets.QDialog):
                 from .. import equations
                 self.link_name = equations.linked_name(sketch, self.expr_path)
                 if self.link_name is None:
-                    self.line_edit().setText("=" + equations.to_sw(sketch.Document, self.expr0, owner=sketch))
+                    shown = self.expr0
+                    if getattr(self, "extra", 0.0):
+                        from .. import dimensionpm
+                        shown = dimensionpm._shown_edge_expression(sketch, index, shown)
+                    self.line_edit().setText("=" + equations.to_sw(sketch.Document, shown, owner=sketch))
             except Exception as _fw_err:
                 _fw_log("fwsketch/modifybox.py:expr", _fw_err)
         # Enter in the value keeps it and closes the box, also after arithmetic (25*2) that the
@@ -775,6 +997,27 @@ class ModifyBox(QtWidgets.QDialog):
         self._shown_text = edit.text().strip() if edit is not None else None
         self.initial = self.current_value()
 
+        from .. import optionsextras as options
+        self.set_increment(options.increment(_step_units(self)[0]))
+
+    def increment(self):
+        # QuantitySpinBox steps in display units, rawValue is always mm or degrees.
+        return float(self.value.property("singleStep")) * self._step_factor
+
+    def set_increment(self, step):
+        # The Qt fallback holds mm even when its displayed unit is inches.
+        self._step_factor = _step_units(self)[1] if self.quantity else 1.
+        edit = self.line_edit()
+        text = edit.text()
+        self.value.setProperty("swModifyStep", True)
+        self.value.setProperty("singleStep", step / self._step_factor)
+        if edit.text() != text:
+            edit.setText(text)
+
+    def show_increment(self):
+        picker = IncrementPicker(self)
+        picker.open_at(self.increment_button)
+
     def _expression_now(self):
         """(path, expression) of the expression on this dimension, else (None, None)."""
         name = self.constraint.Name or ""
@@ -793,7 +1036,10 @@ class ModifyBox(QtWidgets.QDialog):
         return text in (getattr(self, "_shown_text", None), getattr(self, "_box_text", None))
 
     def _typed_now(self, _text):
+        self._unit_preview = None
         self._user_typed = True
+        if self.quantity:
+            self._typed_raw = self.value.property("rawValue")
 
     def _equation_back(self):
         """The quantity box writes its number over the text when it is shown or takes the focus:
@@ -809,10 +1055,11 @@ class ModifyBox(QtWidgets.QDialog):
         if isinstance(event, QtCore.QEvent) and event.type() == QtCore.QEvent.KeyPress \
                 and event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter) and self.isVisible():
             for chooser in (self.unit_suggest.list, self.equation_list.list):
-                if chooser.isVisible() and chooser.currentRow() >= 0:
+                if chooser is not None and chooser.isVisible() and chooser.currentRow() >= 0:
                     return False        # Enter picks the row first
-            self.unit_suggest.list.hide()
-            self.equation_list.list.hide()
+            for chooser in (self.unit_suggest.list, self.equation_list.list):
+                if chooser is not None:
+                    chooser.hide()
             self.accept()
             return True
         return False
@@ -838,29 +1085,35 @@ class ModifyBox(QtWidgets.QDialog):
         else:
             # SolidWorks: a dimension to a circle's far edge (Arc Condition Max) shows and takes that
             # value; the sketch keeps the near-edge distance
-            self.extra = 0.0
             try:
                 from .. import dimensionpm
-                self.extra = float(dimensionpm.shown_value(self.sketch, self.index)) - float(value)
+                self.edge_sign, self.extra, _, self.edge_limit = dimensionpm._edge_measure(self.sketch, self.index)
             except Exception:
-                self.extra = 0.0
-            value += self.extra
+                self.edge_sign, self.extra, self.edge_limit = 1, 0.0, None
+            value = self.edge_sign * value + self.extra
         self._exact = value
         w = None
         try:
             w = Gui.UiLoader().createWidget("Gui::QuantitySpinBox")
             w.setParent(self)
             w.setProperty("unit", "deg" if self.angle else "mm")
+            # Match the precision of the Modify editor. Otherwise focusing or
+            # stepping repaints the spin box at the document's label precision.
+            w.setProperty("decimals", max(8, int(w.property("decimals") or 0)))
             w.setProperty("rawValue", value)
             self.quantity = True
         except Exception:
             w = None
         if w is None:
             w = QtWidgets.QDoubleSpinBox(self)
-            w.setDecimals(3)
+            w.setDecimals(8)
             w.setRange(-1e9, 1e9)
+            if self.angle:
+                w.setSuffix(" deg")
+            else:
+                from .. import pmlength
+                pmlength.sketch_length(w, self.sketch.Document)
             w.setValue(value)
-            w.setSuffix(" deg" if self.angle else " mm")
             self.quantity = False
         w.setObjectName("DatumValue")
         w.setKeyboardTracking(False)
@@ -879,11 +1132,28 @@ class ModifyBox(QtWidgets.QDialog):
         if not text or text.startswith("=") or self._as_opened(text):
             return None
         try:
+            if not self.angle:
+                from .. import unitbox
+                text = unitbox.length_text(text)
+                if not text:
+                    return None
+                symbol, factor = unitbox.sketch_unit(self.sketch)
+                if not self.quantity:
+                    symbol = self.value.property("fw_length_symbol") or symbol
+                    factor = self.value.property("fw_length_factor") or factor
+                parsed = unitbox.parse_length(text, symbol, factor)
+                if parsed is not None:
+                    return parsed
+            if "Å" in text or "in" in text:
+                from ..pmunits import native_lengths
+                text = native_lengths(text)
             q = App.Units.Quantity(text)
             if q.Unit == App.Units.Unit():
                 # a bare number is in the unit the box shows (SolidWorks: 3 in an IPS part is 3 in)
-                return float(q.Value) * (1.0 if self.angle else self.length_factor())
-            return float(q.getValueAs("deg" if self.angle else "mm"))
+                value = float(q.Value) * (1.0 if self.angle else self.length_factor())
+            else:
+                value = float(q.getValueAs("deg" if self.angle else "mm"))
+            return value if math.isfinite(value) else None
         except Exception as _fw_err:
             _fw_log("fwsketch/modifybox.py:614", _fw_err)
             return None
@@ -891,17 +1161,25 @@ class ModifyBox(QtWidgets.QDialog):
     def length_factor(self):
         """Millimetres per unit of the length the box shows (1 in MMGS, 25.4 in IPS)."""
         try:
-            shown = abs(float(self.constraint.Value)) or 1.0
-            q = App.Units.Quantity(shown, App.Units.Length)
-            factor = float(App.Units.schemaTranslate(q, App.Units.getSchema())[1])
-            return factor if factor > 0 else 1.0
+            from ..unitbox import sketch_unit
+            return sketch_unit(self.sketch)[1]
         except Exception:
             return 1.0
 
     def current_value(self):
         """The value in the box, in degrees for an angle, else in millimetres."""
+        preview = getattr(self, "_unit_preview", None)
+        if preview and self.line_edit().text().strip() == preview[0]:
+            return preview[1]
         typed = self.typed_value()
         if typed is not None:
+            if self.quantity and hasattr(self, "_step_factor"):
+                raw = float(self.value.property("rawValue"))
+                # The focused edit can only print eight decimal places. After
+                # a native step keep its raw result, including fractional inches.
+                was = getattr(self, "_typed_raw", self._exact)
+                if raw != was and abs(raw - typed) <= self._step_factor * 5.1e-9:
+                    return raw
             return typed
         edit = self.line_edit()
         if getattr(self, "_exact", None) is not None and edit is not None \
@@ -912,6 +1190,7 @@ class ModifyBox(QtWidgets.QDialog):
         return float(self.value.value())
 
     def set_value(self, v):
+        self._unit_preview = None
         if self.quantity:
             self.value.setProperty("rawValue", v)
         else:
@@ -925,12 +1204,12 @@ class ModifyBox(QtWidgets.QDialog):
             edit.selectAll()
 
     def step_value(self, steps):
-        step = float(self.value.property("singleStep") or 1.0) if self.quantity else self.value.singleStep()
+        step = self.increment()
         self.set_value(self.current_value() + steps * step)
 
     def quantity_text(self):
         v = self.current_value()
-        return "%.8g %s" % (v, "deg" if self.angle else "mm")
+        return "%.15g %s" % (v, "deg" if self.angle else "mm")
 
     def expression(self):
         edit = self.line_edit()
@@ -945,13 +1224,18 @@ class ModifyBox(QtWidgets.QDialog):
         edit = self.line_edit()
         if expr and self.expr0 and edit is not None and self._as_opened(edit.text().strip()):
             return          # the equation it opened with, untouched
+        sign = getattr(self, "edge_sign", 1)
+        limit = getattr(self, "edge_limit", None)
+        if not expr and (extra or limit is not None):
+            from .. import dimensionpm
+            raw = dimensionpm._edge_datum(self.current_value(), sign, extra, limit)
         if not expr and self.link_name:
             # a linked value: the new value is the shared one, so every dimension on it follows
             if edit is not None and self._as_opened(edit.text().strip()):
                 return
             from .. import equations
             equations.set_variable(self.sketch.Document, self.link_name, "%.12g %s" % (
-                self.current_value() - extra, "deg" if self.angle else "mm"))
+                raw if extra else self.current_value(), "deg" if self.angle else "mm"))
             return
         if self.expr0 and not getattr(self, "_expr_cleared", False):
             # a new value or a new equation replaces the one there (SolidWorks)
@@ -960,25 +1244,26 @@ class ModifyBox(QtWidgets.QDialog):
         if expr:
             path = self.expr_path or ("Constraints[%d]" % self.index)
             fc = freecad_expression(self.sketch.Document, expr, target=(self.sketch, "." + path.lstrip(".")))
-            if abs(extra) > 1e-12:
-                fc = "(%s) - %.12g mm" % (fc, extra)
-            from .. import equations
             try:
-                # SolidWorks refuses an equation it cannot solve (an unknown name, a circular reference)
-                equations.accept_expression(self.sketch.Document, self.sketch, path, fc,
-                                            self.constraint.Name or "the dimension")
+                name = self.constraint.Name or "the dimension"
+                if extra or limit is not None:
+                    from .. import dimensionpm
+                    dimensionpm._accept_dimension_expression(self.sketch, self.index, path, fc, name)
+                else:
+                    from .. import equations
+                    equations.accept_expression(self.sketch.Document, self.sketch, path, fc, name)
             except ValueError:
                 if self.expr0 and self.expr_path:
                     self.sketch.setExpression(self.expr_path, self.expr0)     # the old equation stays
                     self._expr_cleared = False
                 raise
-        elif abs(extra) > 1e-12:
-            set_datum(self.sketch, self.index, App.Units.Quantity("%.12g mm" % (self.current_value() - extra)))
+        elif extra or limit is not None:
+            dimensionpm._set_edge_datum(self.sketch, self.index, raw, setter=set_datum)
         else:
             if first and self.scale_first and not self.angle:
                 from . import firstdim
                 self.scaled_by = firstdim.on_first_dimension(self.sketch, self.index, self.current_value())
-            set_datum(self.sketch, self.index, App.Units.Quantity(self.quantity_text()))
+            set_datum(self.sketch, self.index, App.Units.Quantity(self.quantity_text()), self.constraint.Type)
 
     # --- the buttons ----------------------------------------------------------------------------
     def _no_flat_geometry(self, before):
@@ -1082,7 +1367,15 @@ class ModifyBox(QtWidgets.QDialog):
         v = self.current_value() if value is None else value
         try:
             from .. import equations
-            equations.set_variable(self.sketch.Document, name, "%.10g" % v)
+            # Create must not resize other features driven by an existing
+            # variable. Existing names can be selected in the same submenu.
+            if any(key == name for key, _, _ in equations.variables(self.sketch.Document)):
+                status('"%s" already exists. Select it under Global Variables or choose a new name.' % name)
+                return None
+            # The editor returns mm or degrees. Bare lengths in equations
+            # would instead be interpreted in the document's display unit.
+            equations.set_variable(self.sketch.Document, name,
+                                   "%.15g %s" % (v, "deg" if self.angle else "mm"))
         except Exception as error:
             status("Global Variable: %s" % error)
             return None
@@ -1106,9 +1399,9 @@ class ModifyBox(QtWidgets.QDialog):
                 if not ok or not (name or "").strip():
                     return False
             try:
-                if not self.expression() and not self.link_name:
-                    self.apply_value()      # the value typed so far is the one a new name takes
                 path = self.expr_path or ("Constraints[%d]" % self.index)
+                if equations.new_link_name(self.sketch, path, name) and not self.expression() and not self.link_name:
+                    self.apply_value()      # the value typed so far is the one a new name takes
                 equations.link_value(self.sketch, path, name.strip())
             except Exception as error:
                 status("Link Value: %s" % error)
@@ -1138,7 +1431,7 @@ class ModifyBox(QtWidgets.QDialog):
         except Exception:
             rcextras, flags = None, None
         if master is None:
-            set_datum(self.sketch, self.index, App.Units.Quantity(self.quantity_text()))
+            set_datum(self.sketch, self.index, App.Units.Quantity(self.quantity_text()), self.constraint.Type)
             sk.renameConstraint(self.index, safe)
             if rcextras is not None:
                 rcextras._set_flags(sk, rcextras.DISPLAY_PROP, flags + ["%s:LinkMaster" % safe])
@@ -1190,7 +1483,7 @@ class ModifyBox(QtWidgets.QDialog):
     def apply_to_configurations(self):
         """The kept value through the ConfigurationManager, for the scope picked on the button."""
         if not self.sketch.Constraints[self.index].Name:
-            self.sketch.renameConstraint(self.index, unique_dimension_name(self.sketch))
+            self.sketch.renameConstraint(self.index, unique_dimension_name(self.sketch, self.index))
             self.name.setText(self._name_text(self.sketch.Constraints[self.index].Name))
         name = self.sketch.Constraints[self.index].Name
         unit = "deg" if self.angle else "mm"
@@ -1200,13 +1493,20 @@ class ModifyBox(QtWidgets.QDialog):
     def show_in_unit(self, unit, factor):
         edit = self.line_edit()
         if edit is not None:
-            edit.setText("%s %s" % (("%.10g" % (self.current_value() / factor)), unit))
+            # Display conversion alone must never round a stored datum.
+            value = self.current_value()
+            text = "%.10g %s" % (value / factor, unit)
+            edit.setText(text)
+            # The compact spin suffix can change "36.99 deg" to "36.99deg"
+            # synchronously. Match the actual preview to retain the exact
+            # datum. A user edit clears it in _typed_now.
+            self._unit_preview = (edit.text().strip(), value)
             self.select_number()
 
     def _name_text(self, name):
         """D2@Sketch1: the dimension's name, or the D# it would get, and its sketch."""
         try:
-            return "%s@%s" % (name or unique_dimension_name(self.sketch), self.sketch.Label)
+            return "%s@%s" % (name or unique_dimension_name(self.sketch, self.index), self.sketch.Label)
         except Exception:
             return name or ""
 
@@ -1216,7 +1516,7 @@ class ModifyBox(QtWidgets.QDialog):
         tail = "@" + (getattr(self.sketch, "Label", "") or "")   # a feature's own dimension (Pad depth) has no sketch
         if text.endswith(tail):
             text = text[:-len(tail)].strip()
-        if not self.constraint.Name and text == unique_dimension_name(self.sketch):
+        if not self.constraint.Name and text == unique_dimension_name(self.sketch, self.index):
             return ""
         return text
 
@@ -1237,8 +1537,9 @@ class ModifyBox(QtWidgets.QDialog):
             if self.angle:
                 shown, unit = v, "°"
             else:
-                _text, factor, unit = App.Units.Quantity(v, App.Units.Length).getUserPreferred()
-                shown = v / float(factor or 1.0)
+                from ..unitbox import sketch_unit
+                unit, factor = sketch_unit(self.sketch)
+                shown = v / factor
             text = "%.8f" % shown
             whole, _, frac = text.partition(".")
             frac = frac.rstrip("0")
@@ -1251,7 +1552,22 @@ class ModifyBox(QtWidgets.QDialog):
 
     def accept(self):
         from . import invalid
-        if invalid.bad_name(self._typed_name()):
+        edit = self.line_edit()
+        if (not self.angle and self._user_typed and not self.expression() and not self.linked
+                and not self._as_opened(edit.text().strip()) and self.typed_value() is None):
+            invalid._box(QtWidgets.QMessageBox.Warning, "Modify", "Enter a length, for example 12.7 mm.",
+                         "InvalidDimensionLength", self)
+            self.select_number()
+            return
+        typed = self._typed_name()
+        pending = typed and not typed.isidentifier() and self.expression()
+        if invalid.unsafe_linked_name(self.sketch, self.index, typed, pending):
+            invalid._box(QtWidgets.QMessageBox.Warning, "Dimension Name", invalid.LINKED_NAME_TEXT,
+                         "LinkedDimensionName", self)
+            self.name.setFocus()
+            self.name.selectAll()
+            return
+        if invalid.bad_name(typed):
             # SolidWorks (package 38): the name is refused and the box stays open
             invalid.name_box(self)
             self.name.setFocus()
@@ -1285,6 +1601,10 @@ class ModifyBox(QtWidgets.QDialog):
                 self.sketch.Document.commitTransaction()
             self.sketch.solve()
             self.success = True
+            if self.scaled_by:
+                sketch = self.sketch
+                factor = self.scaled_by
+                QtCore.QTimer.singleShot(0, lambda: _frame_scaled_sketch(sketch, factor))
         except Exception as e:
             from . import invalid
             self.sketch.Document.abortTransaction()

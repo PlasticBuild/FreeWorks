@@ -209,8 +209,8 @@ class Keys(QtCore.QObject):
             return False
         if key == Qt.Key_Escape:
             try:
-                from . import pmhandles
-                if pmhandles.esc_cancels_drag(event):
+                from . import pmhandles, extrudepm
+                if pmhandles.esc_cancels_drag(event) or extrudepm.cancel_depth_drag():
                     # features-426: Esc while a page's handle is dragged (Shell thickness, pattern spacing) put the
                     # value back and then closed the page too; SolidWorks only puts the value back
                     self._swallow = key
@@ -477,7 +477,8 @@ def install():
 def _icon(family, tint=None):
     from . import icons
     icon = icons.family(family)
-    if icon.isNull():
+    fallback = icon.isNull()
+    if fallback:
         try:
             from .propertymanager import _drawn
             icon = _drawn(family)
@@ -486,7 +487,7 @@ def _icon(family, tint=None):
     if tint and not icon.isNull():
         try:
             from .propertymanager import _tinted
-            icon = _tinted(icon, tint)
+            icon = _tinted(icon, tint, None if fallback else family)
         except Exception as _fw_err:
             _fw_log("pmconfirm.py:262", _fw_err)
     return icon

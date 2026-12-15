@@ -135,6 +135,7 @@ CHAMFER_TYPES = (   # (tooltip, icon family, FreeCAD can make it)
     ("Face Face", "FEATURES_CHAMFER_FACE_FACE", True),
 )
 PICK_BLUE = "#cfe3ff"           # an active selection box
+FACE_BLUE = (0.0, 146 / 255.0, 1.0)
 EDGE_BLUE = (0.35, 0.65, 1.0)   # picked items in the view
 PREVIEW_YELLOW = (1.0, 0.93, 0.45)
 NEUTRAL_CYAN = (0.0, 0.85, 1.0)  # Draft's neutral plane, picked
@@ -196,18 +197,80 @@ def _edges_along(shape, sketch, sub):
     return out
 
 
-def _same_face(a, b):
+def _preview_face_name(shape, element):
+    """Prefer a complete copy, then a base face containing the trimmed preview."""
+    area = element.Area
+    bounds = element.BoundBox
+    tol = 1e-6 * max(1.0, area)
+    larger = []
+    for i, face in enumerate(shape.Faces, 1):
+        if not bounds.intersect(face.BoundBox):
+            continue
+        delta = face.Area - area
+        if abs(delta) <= tol:
+            if _contains_preview(face, element, area):
+                return "Face%d" % i
+        elif delta > tol:
+            larger.append((i, face))
+    if larger:
+        inside = _point_inside(element)
+        if inside is not None:
+            for i, face in larger:
+                if _on_face(face, inside) and _contains_preview(face, element, area):
+                    return "Face%d" % i
+    return None
+
+
+def _contains_preview(face, element, area):
+    # A point alone can also lie on a crossing wall. A face's centroid
+    # need not be on the surface at all (rings and curved faces).
     try:
-        if abs(a.Area - b.Area) > 1e-6 * max(1.0, a.Area):
-            return False
-        return b.distToShape(_vertex(a.CenterOfMass))[0] < 1e-6
-    except Exception:
+        common = face.common(element)
+        return common.countElement("Face") > 0 and abs(common.Area - area) < 1e-7
+    except Exception as error:
+        _fw_log("filletpm.py:preview overlap", error)
         return False
 
 
 def _vertex(p):
     import Part
     return Part.Vertex(p)
+
+
+def _owned_edges(base, shape, feature):
+    # A tool's AddSubShape can be in local coordinates or enclose edges
+    # made by later pockets. Use the same provenance as Edit Feature.
+    if not hasattr(base, "getElementHistory"):
+        return None
+    import Part
+    from . import contextbar
+    count = shape.countElement("Edge")
+    selected = []
+    for i in range(1, count + 1):
+        name = "Edge%d" % i
+        owner = contextbar.history_owner(base, name)
+        if owner is None:
+            return None
+        if owner is feature:
+            selected.append(i)
+    if len(selected) >= 96 and 3 * len(selected) >= count:
+        # Index incident faces once for a dense pick. A seam occurs twice
+        # on one face, so only count distinct faces.
+        wanted = set(selected)
+        seen, shared = set(), set()
+        for face in shape.Faces:
+            indices = {shape.findSubShape(edge)[1] for edge in face.Edges}
+            indices.intersection_update(wanted)
+            shared.update(seen.intersection(indices))
+            seen.update(indices)
+        return ["Edge%d" % i for i in selected if i in shared]
+    names = []
+    for i in selected:
+        name = "Edge%d" % i
+        faces = shape.ancestorsOfType(shape.getElement(name), Part.Face)
+        if len(faces) >= 2 and any(not f.isSame(faces[0]) for f in faces[1:]):
+            names.append(name)
+    return names
 
 
 def feature_edges(base, feature):
@@ -217,9 +280,16 @@ def feature_edges(base, feature):
     try:
         import Part
         own = feature.AddSubShape
-        if own is None or own.isNull() or not own.Faces:
+        if own is None or own.isNull() or not own.countElement("Face"):
             return None
         shape = base.Shape
+        try:
+            names = _owned_edges(base, shape, feature)
+        except Exception as error:
+            _fw_log("filletpm.py:feature edge history", error)
+            names = None
+        if names is not None:
+            return names
         names = []
         for i, e in enumerate(shape.Edges, 1):
             if len({f.hashCode() for f in shape.ancestorsOfType(e, Part.Face)}) < 2:
@@ -235,27 +305,50 @@ def feature_edges(base, feature):
 def to_base(base, obj, sub):
     """The base feature's own name for an edge or face picked on another feature's shape
     (the same edge drawn by a later feature or the fillet itself), else None."""
-    if obj is base:
+    if obj is base and not sub.startswith("Vertex"):
         return sub
     try:
         element = obj.Shape.getElement(sub)
     except Exception:
         return None
+    # A PartDesign Body exposes its Tip's indexed subshapes, but its copy
+    # can have a different placement and no shared topological identity.
+    if getattr(obj, "TypeId", "") == "PartDesign::Body" and obj.Tip is base:
+        try:
+            kind = element.ShapeType
+            if (kind in ("Vertex", "Edge", "Face") and sub.startswith(kind)
+                    and sub[len(kind):].isdigit() and base.Shape.getElement(sub).ShapeType == kind):
+                return sub
+        except Exception as error:
+            _fw_log("filletpm.py:body tip pick", error)
+    # A preview can reorder, shorten or split edges. Its same-type
+    # history distinguishes touching solids and excludes generated bevels.
+    source = obj.Tip if getattr(obj, "TypeId", "") == "PartDesign::Body" else obj
+    if (getattr(source, "TypeId", "") in ("PartDesign::Chamfer", "PartDesign::Fillet")
+            and getattr(source, "BaseFeature", None) is base):
+        try:
+            for owner, mapped, _ in source.getElementHistory(sub, sameType=True):
+                if owner is base:
+                    key = base.Shape.getElementIndexedName(mapped)
+                    if key and key.startswith(element.ShapeType) and key[len(element.ShapeType):].isdigit():
+                        return key
+        except (AttributeError, TypeError, ValueError, RuntimeError) as error:
+            _fw_log("filletpm.py:preview history", error)
+    if sub.startswith("Vertex"):
+        from .vertexchamfer import vertex_name
+        return vertex_name(base.Shape, element)
+    try:
+        kind, index = base.Shape.findSubShape(element)
+        if kind in ("Edge", "Face") and index and sub.startswith(kind):
+            return "%s%d" % (kind, index)
+    except (AttributeError, TypeError, RuntimeError):
+        pass
     if sub.startswith("Edge"):
         for i, e in enumerate(base.Shape.Edges, 1):
             if _same_edge(element, e):
                 return "Edge%d" % i
     elif sub.startswith("Face"):
-        for i, f in enumerate(base.Shape.Faces, 1):
-            if _same_face(element, f):
-                return "Face%d" % i
-        # a face the preview has trimmed (its neighbour's edges rounded): the base face it is part of,
-        # as SolidWorks takes a face picked on the previewed part
-        inside = _point_inside(element)
-        if inside is not None:
-            for i, f in enumerate(base.Shape.Faces, 1):
-                if f.Surface.TypeId == element.Surface.TypeId and _on_face(f, inside):
-                    return "Face%d" % i
+        return _preview_face_name(base.Shape, element)
     return None
 
 
@@ -272,6 +365,15 @@ def _point_inside(face):
                 u, v = u0 + fu * (u1 - u0), v0 + fv * (v1 - v0)
                 if face.isPartOfDomain(u, v):
                     return App.Vector(face.valueAt(u, v))
+        # A narrow flange or washer can surround the entire sampling grid.
+        # Probe toward the four sides before falling back to a point which
+        # may lie in the central opening and look like a newly cut face.
+        for margin in (0.05, 0.01, 0.002, 0.0004, 0.00008):
+            for t in (margin, 1.0 - margin):
+                for fu, fv in ((0.5, t), (t, 0.5)):
+                    u, v = u0 + fu * (u1 - u0), v0 + fv * (v1 - v0)
+                    if face.isPartOfDomain(u, v):
+                        return App.Vector(face.valueAt(u, v))
     except Exception as _fw_err:
         _fw_log("filletpm.py:point inside", _fw_err)
     return None
@@ -295,10 +397,39 @@ def _on_face(f, p):
         return False
 
 
-def new_faces(base_shape, result_shape):
-    """The faces of the result that the fillet or chamfer made (not on the base's faces)."""
-    import Part
-    made = []
+def _face_buckets(skin):
+    """Index enlarged bounds along the widest axis for copied preview shapes."""
+    try:
+        bounds = App.BoundBox()
+        for box, _face in skin:
+            bounds.add(box)
+        axis = max("XYZ", key=lambda a: getattr(bounds, a + "Length"))
+        low = getattr(bounds, axis + "Min")
+        span = getattr(bounds, axis + "Length")
+        if not math.isfinite(span) or span <= 0:
+            return None
+        count = min(64, max(4, len(skin) // 8))
+        bins = [[] for _ in range(count)]
+
+        def index(value):
+            return max(0, min(count - 1, int((value - low) / span * count)))
+
+        for pair in skin:
+            box = pair[0]
+            first = index(getattr(box, axis + "Min"))
+            last = index(getattr(box, axis + "Max"))
+            for i in range(first, last + 1):
+                bins[i].append(pair)
+        def candidates(point):
+            value = getattr(point, axis.lower())
+            return bins[index(value)] if math.isfinite(value) else skin
+
+        return candidates
+    except (AttributeError, ValueError, OverflowError):
+        return None
+
+
+def _base_face_index(base_shape):
     # only the base faces whose box holds the point can be at 1e-5 from it: a big part's result
     # face is measured against one or two faces, not the whole skin (1.3 s on a 60-feature part)
     skin = []
@@ -312,20 +443,57 @@ def new_faces(base_shape, result_shape):
             kept.setdefault(f.hashCode(), []).append(f)
         except Exception as _fw_err:
             _fw_log("filletpm.py:260", _fw_err)
-    for face in result_shape.Faces:
+    return skin, kept
+
+
+def _preview_faces(panel):
+    # Document Shape properties return independent handles. isEqual includes
+    # location and orientation, unlike a hash or a shared underlying surface.
+    base, result = panel.base.Shape, panel.feature.Shape
+    previous = getattr(panel, "_last_face_search", None)
+    if previous and base is not previous[0] and base.isEqual(previous[0]):
+        index = previous[1]
+        if result is not previous[2] and result.isEqual(previous[2]):
+            return list(previous[3])
+    else:
+        index = _base_face_index(base)
+    faces = new_faces(base, result, _index=index)
+    panel._last_face_search = (base, index, result, tuple(faces))
+    return faces
+
+
+def new_faces(base_shape, result_shape, names=False, *, _index=None):
+    """The faces of the result that the fillet or chamfer made (not on the base's faces)."""
+    import Part
+    made = []
+    skin, kept = _index if _index is not None else _base_face_index(base_shape)
+    # Tree selection uses the result index directly. A second pass over
+    # every result face against every bevel is expensive on perforated parts.
+    buckets = None
+    measured = 0
+    for i, face in enumerate(result_shape.Faces, 1):
         try:
             if any(face.isSame(f) for f in kept.get(face.hashCode(), ())):
                 continue
             u0, u1, v0, v1 = face.ParameterRange
-            p = face.valueAt((u0 + u1) / 2.0, (v0 + v1) / 2.0)
-            if not face.isInside(p, 1e-6, True):
+            u, v = (u0 + u1) / 2.0, (v0 + v1) / 2.0
+            # Both the parameter midpoint and centre of mass may be in a
+            # hole. Sample the trimmed face before comparing with the base.
+            p = face.valueAt(u, v) if face.isPartOfDomain(u, v) else _point_inside(face)
+            if p is None:
                 p = face.CenterOfMass
-            near = [f for box, f in skin if box.isInside(p)]
+            # Shared topology usually leaves only a handful of changed
+            # faces. Pay for an index only when many need measuring.
+            measured += 1
+            if measured == 12 and len(skin) >= 64:
+                buckets = _face_buckets(skin)
+            candidates = buckets(p) if buckets is not None else skin
+            near = [f for box, f in candidates if box.isInside(p)]
             if not near:
-                made.append(face)
+                made.append("Face%d" % i if names else face)
                 continue
             if not any(_on_face(f, p) for f in near):
-                made.append(face)
+                made.append("Face%d" % i if names else face)
         except Exception as _fw_err:
             _fw_log("filletpm.py:299", _fw_err)
             continue
@@ -333,16 +501,81 @@ def new_faces(base_shape, result_shape):
 
 
 # --------------------------------------------------------------------------- the view overlay
-def _self_crossing(shape, most=400):
+def _self_crossing(shape, most=400, *, inconclusive=False):
     """True when the solid folds through itself (OpenCascade's BOP check), on parts small
     enough to check while the page is open."""
     try:
-        if shape.isNull() or len(shape.Faces) > most:
+        if shape.isNull() or shape.countElement("Face") > most:
             return False
         shape.check(True)
         return False
     except Exception as error:
-        return "SelfIntersect" in str(error)
+        return True if "SelfIntersect" in str(error) else inconclusive
+
+
+def _round_trims(face, surface, u0, u1):
+    """Axial intervals where a circular section might need clipping.
+
+    On a cylindrical round the straight generators at the U limits only
+    touch the ends of the arc. Project all other boundary boxes on the
+    cylinder axis. Outside those intervals no trim can cross the arc.
+    """
+    if type(surface).__name__ != "Cylinder" or not 1e-5 < u1 - u0 < 6.28:
+        return None
+    try:
+        if face.countElement("Wire") != 1:
+            return None
+        start = surface.value(u0, 0.)
+        stop = surface.value(u1, 0.)
+        axis = surface.value(u0, 1.) - start
+        if abs(axis.Length - 1.) > 1e-9:
+            return None
+        trims = []
+        for edge in face.Edges:
+            curve = edge.Curve
+            if type(curve).__name__ == "Line" and curve.Direction.cross(axis).Length < 1e-10:
+                pt = edge.valueAt(edge.FirstParameter)
+                if min((pt - p).cross(axis).Length for p in (start, stop)) < 1e-7:
+                    continue
+            box = edge.BoundBox
+            mid = (box.Center - start).dot(axis)
+            extent = (abs(axis.x) * box.XLength + abs(axis.y) * box.YLength
+                      + abs(axis.z) * box.ZLength) * .5 + 1e-5
+            trims.append((mid - extent, mid + extent))
+        return trims or None
+    except Exception:
+        return None
+
+
+def _full_patch(face, surface, u0, u1, v0, v1):
+    """A four-sided blend can be curved in 3D but an exact rectangle
+    in parameter space. Prove all four sides before omitting any clip."""
+    if type(surface).__name__ != "BSplineSurface":
+        return False
+    try:
+        if (face.countElement("Wire") != 1 or face.countElement("Edge") != 4
+                or surface.isUPeriodic() or surface.isVPeriodic()
+                or min(u1 - u0, v1 - v0) < 1e-7):
+            return False
+
+        def corner(point):
+            i = 0 if abs(point.x - u0) < 1e-12 else 1 if abs(point.x - u1) < 1e-12 else None
+            j = 0 if abs(point.y - v0) < 1e-12 else 1 if abs(point.y - v1) < 1e-12 else None
+            return None if i is None or j is None else i + 2*j
+
+        sides = set()
+        for edge in face.Edges:
+            curve, a, b = face.curveOnSurface(edge)
+            if type(curve).__name__ not in ("Line2d", "Line2dSegment"):
+                return False
+            first, last = corner(curve.value(a)), corner(curve.value(b))
+            if first is None or last is None:
+                return False
+            sides.add((min(first, last), max(first, last)))
+        return (sides == {(0, 1), (0, 2), (1, 3), (2, 3)}
+                and face.isPartOfDomain((u0 + u1) * .5, (v0 + v1) * .5))
+    except Exception:
+        return False
 
 
 def _section_curves(faces, count=6):
@@ -359,17 +592,168 @@ def _section_curves(faces, count=6):
             mid_u = su.uIso((u0 + u1) / 2.0).toShape(v0, v1)
             mid_v = su.vIso((v0 + v1) / 2.0).toShape(u0, u1)
             across_u = mid_u.Length <= mid_v.Length
+            full = _full_patch(face, su, u0, u1, v0, v1)
+            trims = None if across_u else _round_trims(face, su, u0, u1)
             for k in range(1, count):
                 t = k / float(count)
                 if across_u:
                     c = su.uIso(u0 + (u1 - u0) * t).toShape(v0, v1)
                 else:
-                    c = su.vIso(v0 + (v1 - v0) * t).toShape(u0, u1)
+                    v = v0 + (v1 - v0) * t
+                    c = su.vIso(v).toShape(u0, u1)
+                    if trims and not any(lo <= v <= hi for lo, hi in trims):
+                        try:
+                            if face.isPartOfDomain((u0 + u1) / 2., v):
+                                out.append(c)
+                                continue
+                        except Exception:
+                            pass  # let the kernel clip uncertain cases
+                if full:
+                    out.append(c)
+                    continue
                 part = c.common(face)            # trimmed to the face
                 out += part.Edges or ([c] if face.isInside(c.valueAt((c.FirstParameter + c.LastParameter) / 2.0), 1e-3, True) else [])
         except Exception:
             continue
     return out
+
+
+def _partial_faces(faces, edges, reach):
+    """Keep faces within reach of the last item, preserving preview order."""
+    if not edges:
+        return []
+    if len(faces) * len(edges) < 16:
+        return [f for f in faces if any(f.distToShape(e)[0] < reach for e in edges)]
+
+    def bounds(shape):
+        try:
+            box = shape.BoundBox
+            if box.isValid():
+                return (box.XMin, box.XMax, box.YMin, box.YMax, box.ZMin, box.ZMax)
+        except Exception:
+            pass
+        return None
+
+    # Separated boxes rule out distant pairs. Only the original kernel
+    # distance can include a face, including for curved and trimmed edges.
+    boxes = [(e, bounds(e)) for e in edges]
+    out = []
+    for face in faces:
+        box = bounds(face)
+        if box is not None:
+            x0, x1, y0, y1, z0, z1 = box
+            x0 -= reach
+            x1 += reach
+            y0 -= reach
+            y1 += reach
+            z0 -= reach
+            z1 += reach
+        for edge, b in boxes:
+            if box is not None and b is not None and (
+                    b[0] > x1 or b[1] < x0 or b[2] > y1 or b[3] < y0 or b[4] > z1 or b[5] < z0):
+                continue
+            if face.distToShape(edge)[0] < reach:
+                out.append(face)
+                break
+    return out
+
+
+def _bevel_limits(edge, anchor, faces, distance):
+    """Find the two actual rims of a straight, equal-leg right-angle bevel."""
+    if not faces or anchor is None or distance <= 0:
+        return None
+    try:
+        if type(edge.Curve).__name__ != "Line":
+            return None
+        axis = edge.tangentAt(edge.FirstParameter)
+        tol = 1e-6 * max(1., distance)
+        reach = distance + tol
+        match = None
+        for face in faces:
+            box = face.BoundBox
+            box.enlarge(reach)
+            if not box.isInside(anchor) or type(face.Surface).__name__ != "Plane":
+                continue
+            points = []
+            for rim in face.Edges:
+                if rim.Degenerated or type(rim.Curve).__name__ != "Line":
+                    continue
+                a, b = rim.valueAt(rim.FirstParameter), rim.valueAt(rim.LastParameter)
+                along = b - a
+                if along.Length <= tol or along.cross(axis).Length > 1e-7 * along.Length:
+                    continue
+                fraction = (anchor - a).dot(along) / along.dot(along)
+                if not 0 <= fraction <= 1:
+                    continue
+                point = a + along * fraction
+                if abs((point - anchor).Length - distance) <= tol:
+                    points.append(point)
+            if len(points) == 2 and abs((points[0]-anchor).dot(points[1]-anchor)) <= tol * distance:
+                if match is not None:
+                    return None
+                match = tuple(points)
+        return match
+    except Exception as error:
+        _fw_log("filletpm.py:bevel limits", error)
+        return None
+
+
+def _bevel_lines(faces, edge_preview=False):
+    """Wire preview for flat four-sided bevels. Fall back on other topology."""
+    segments = []
+    for face in faces:
+        try:
+            if (type(face.Surface).__name__ != "Plane" or face.countElement("Wire") != 1
+                    or face.countElement("Edge") != 4
+                    or any(type(edge.Curve).__name__ != "Line" for edge in face.Edges)):
+                return None
+            p = [v.Point for v in face.OuterWire.OrderedVertexes]
+            if len(p) != 4:
+                return None
+            # Join corresponding points of the two parallel sides. Never draw
+            # across a trimmed opening or extend beyond the shorter side.
+            sides = []
+            for i in (0, 1):
+                a, b, c, d = p[i:] + p[:i]
+                u, v = b - a, c - d
+                if u.dot(v) > 0 and u.cross(v).Length < 1e-7 * u.Length * v.Length:
+                    sides.append((min(u.Length, v.Length), a, u, d, v))
+            if not sides:
+                return None
+            length, a, u, d, v = max(sides, key=lambda row: row[0])
+            span = (d - a).cross(u).Length / u.Length
+            if span < 1e-7:
+                return None
+            # Fewer divisions on short facets keep small openings legible.
+            count = max(1, min(10, round(length / span * 0.6)))
+            segments.extend(zip(p, p[1:] + p[:1]))
+            axis = u / u.Length
+            start = (d - a).dot(axis)
+            if edge_preview:
+                # Four stations across the longer rim. Clip each section to
+                # the sloping end walls, including narrow inside corners.
+                if v.Length > u.Length:
+                    a, u, d, v, start = d, v, a, u, -start
+                end = start + v.Length
+                for k in range(1, 5):
+                    pos = u.Length * k / 5
+                    if pos < start:
+                        tip = a + (d - a) * (pos / start)
+                    elif pos > end:
+                        tip = a + u + (d + v - a - u) * ((u.Length - pos) / (u.Length - end))
+                    else:
+                        tip = d + axis * (pos - start)
+                    segments.append((a + axis * pos, tip))
+                continue
+            lo, hi = max(0., start), min(u.Length, start + v.Length)
+            if hi - lo > 1.e-7:
+                for k in range(1, count):
+                    pos = lo + (hi - lo) * k / count
+                    segments.append((a + axis * pos, d + axis * (pos - start)))
+        except Exception as error:
+            _fw_log("filletpm.py:bevel lines", error)
+            return None
+    return segments
 
 
 class Overlay:
@@ -397,24 +781,48 @@ class Overlay:
         except Exception:
             self.root = None
 
-    def _lines(self, sep, edges, colour, width):
+    def _lines(self, sep, edges, colour, width, segments=()):
+        # One draw style per call. Each count starts a separate polyline,
+        # including curves and disconnected or repeated edges.
+        points, counts = [], []
+        for pair in segments:
+            counts.append(2)
+            points.extend((p.x, p.y, p.z) for p in pair)
         for edge in edges:
             try:
                 pts = edge.discretize(Deflection=0.02)
             except Exception:
                 continue
-            node = coin.SoSeparator()
-            mat = coin.SoBaseColor()
-            mat.rgb = colour
-            draw = coin.SoDrawStyle()
-            draw.lineWidth = width
-            coords = coin.SoCoordinate3()
-            coords.point.setValues(0, len(pts), [(p.x, p.y, p.z) for p in pts])
+            if len(pts) < 2:
+                continue
+            counts.append(len(pts))
+            points.extend((p.x, p.y, p.z) for p in pts)
+        if not counts:
+            return
+        node = coin.SoSeparator()
+        mat = coin.SoBaseColor()
+        mat.rgb = colour
+        draw = coin.SoDrawStyle()
+        draw.lineWidth = width
+        coords = coin.SoCoordinate3()
+        coords.point.setValues(0, len(points), points)
+        for n in (mat, draw, coords):
+            node.addChild(n)
+        if sep is self.preview:
+            # Coin sorts translucent geometry by shape. Keep the individual
+            # line bounds so front edges stay in front of the tinted faces.
+            start = 0
+            for count in counts:
+                line = coin.SoLineSet()
+                line.startIndex = start
+                line.numVertices.setValue(count)
+                node.addChild(line)
+                start += count
+        else:
             line = coin.SoLineSet()
-            line.numVertices.setValue(len(pts))
-            for n in (mat, draw, coords, line):
-                node.addChild(n)
-            sep.addChild(node)
+            line.numVertices.setValues(0, len(counts), counts)
+            node.addChild(line)
+        sep.addChild(node)
 
     def show_picks(self, edges):
         if self.root is None:
@@ -445,7 +853,9 @@ class Overlay:
             sep = coin.SoSeparator()
             setattr(self, name, sep)
             marks = getattr(self, "marks", None)
-            if name != "marks" and marks is not None:
+            if name == "face_picks":
+                self.root.insertChild(sep, self.root.findChild(self.preview))
+            elif name != "marks" and marks is not None:
                 self.root.insertChild(sep, self.root.findChild(marks))      # labels stay on top
             else:
                 self.root.addChild(sep)
@@ -479,11 +889,17 @@ class Overlay:
                 node.addChild(n)
             sep.addChild(node)
 
-    def show_paint(self, painted):
+    def show_paint(self, painted, flat=False, layer="paint"):
         """Faces filled each in its colour [(face, rgb)] (DraftXpert's Draft Analysis)."""
         if self.root is None:
             return
-        sep = self._layer("paint")
+        sep = self._layer(layer)
+        if not painted:
+            return
+        if flat:
+            model = coin.SoLightModel()
+            model.model = coin.SoLightModel.BASE_COLOR
+            sep.addChild(model)
         for face, rgb in painted:
             try:
                 points, triangles = face.tessellate(0.05)
@@ -509,18 +925,57 @@ class Overlay:
                 node.addChild(n)
             sep.addChild(node)
 
-    def show_preview(self, faces, sections=True):
+    def show_shell(self, removed, faces):
+        """Shell highlights openings even with preview off. Draw offsets over the fill."""
+        if self.root is None:
+            return
+        self.show_paint([(face, (0.39, 0.76, 1.0)) for face in removed], flat=True)
+        self._preview_style_nodes = None
+        self.preview.removeAllChildren()
+        if faces:
+            depth = coin.SoDepthBuffer()
+            depth.test = False
+            depth.write = False
+            self.paint.addChild(depth)
+            self._lines(self.paint, [e for f in faces for e in f.Edges], (1.0, 0.91, 0.37), 1)
+
+    def show_bevel(self, faces, faces_only):
+        """Keep the blue face visible between bright yellow preview lines."""
+        if self.root is None:
+            return
+        segments = _bevel_lines(faces, edge_preview=not faces_only)
+        if not segments:
+            self.show_preview(faces)
+            return
+        self._preview_style_nodes = None
+        self.preview.removeAllChildren()
+        wires = coin.SoSeparator()
+        depth = coin.SoDepthBuffer()
+        depth.test = False
+        depth.write = False
+        wires.addChild(depth)
+        model = coin.SoLightModel()
+        model.model = coin.SoLightModel.BASE_COLOR
+        wires.addChild(model)
+        self._lines(wires, [], (1.0, 1.0, 0.0), 2, segments)
+        self.preview.addChild(wires)
+        if faces_only:
+            # The wide blue outline would cover the outer yellow boundary.
+            self.picks.removeAllChildren()
+
+    def show_preview(self, faces, sections=True, wall_layers=None, draft=False, mesh=None, outline=None):
         """sections: the fillet's yellow cross-section curves (SolidWorks draws them on a fillet's
         round, not on an extrude's preview)."""
         if self.root is None:
             return
+        self._preview_style_nodes = None
         self.preview.removeAllChildren()
         if not faces:
             return
         mat = coin.SoMaterial()
         mat.diffuseColor = PREVIEW_YELLOW
         mat.emissiveColor = (0.35, 0.3, 0.05)
-        mat.transparency = 0.35
+        mat.transparency = 0.64 if draft else 0.35
         hints = coin.SoShapeHints()
         hints.vertexOrdering = coin.SoShapeHints.COUNTERCLOCKWISE
         self.preview.addChild(mat)
@@ -528,9 +983,27 @@ class Overlay:
         depth = coin.SoDepthBuffer()        # the new faces lie inside the part: draw them over it
         depth.test = False
         self.preview.addChild(depth)
-        for face in faces:
+        back = None
+        if wall_layers:
+            # Keep cap and wall order stable while rotating a transparent extrusion.
+            blend = coin.SoTransparencyType()
+            blend.value = coin.SoTransparencyType.DELAYED_BLEND
+            self.preview.addChild(blend)
+        for index_in_preview, face in enumerate(faces):
+            if wall_layers and index_in_preview == wall_layers[0]:
+                front_hint = coin.SoShapeHints()
+                front_hint.shapeType = coin.SoShapeHints.SOLID
+                front_hint.vertexOrdering = coin.SoShapeHints.COUNTERCLOCKWISE
+                self.preview.addChild(front_hint)
+                self.preview.addChild(wall_layers[1])
+                back = coin.SoSeparator()
+                back_hint = coin.SoShapeHints()
+                back_hint.shapeType = coin.SoShapeHints.SOLID
+                back_hint.vertexOrdering = coin.SoShapeHints.CLOCKWISE
+                back.addChild(back_hint)
+                back.addChild(wall_layers[2])
             try:
-                points, triangles = face.tessellate(0.05)
+                points, triangles = mesh[index_in_preview] if mesh is not None else face.tessellate(0.05)
             except Exception as _fw_err:
                 _fw_log("filletpm.py:504", _fw_err)
                 continue
@@ -545,8 +1018,24 @@ class Overlay:
             faceset.coordIndex.setValues(0, len(index), index)
             self.preview.addChild(coords)
             self.preview.addChild(faceset)
-        self._lines(self.preview, [e for f in faces for e in f.Edges] + (_section_curves(faces) if sections else []),
-                    (0.85, 0.7, 0.0), 1)
+            if back is not None:
+                # Reuse the tessellation. Coin selects the visible side per triangle.
+                back.addChild(coords)
+                back.addChild(faceset)
+        if back is not None:
+            self.preview.addChild(back)
+        if outline is None:
+            outline = [e for f in faces for e in f.Edges]
+        before_lines = self.preview.getNumChildren()
+        self._lines(self.preview, outline + (_section_curves(faces) if sections else []),
+                    (1.0, 0.96, 0.12) if draft else (0.85, 0.7, 0.0), 1)
+        if not wall_layers and not draft and not sections:
+            # Keep the styling nodes for this overlay only. A parent
+            # transform inserted later changes indices but not the nodes.
+            nodes = (mat, depth)
+            if self.preview.getNumChildren() > before_lines:
+                nodes += (self.preview.getChild(before_lines),)
+            self._preview_style_nodes = nodes
 
     def remove(self):
         if self.root is not None:
@@ -557,13 +1046,179 @@ class Overlay:
             self.root = None
 
 
+class _ChamferDistanceGrip(QtWidgets.QWidget):
+    """Drag along a projected bevel leg. Only release commits a rebuild."""
+    def __init__(self, callout):
+        super().__init__(callout.parentWidget())
+        self.setObjectName("SWChamferDistanceGrip")
+        self.setAccessibleName("Chamfer distance")
+        self.setToolTip("Drag to change chamfer distance")
+        self.setCursor(Qt.OpenHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setFixedSize(28, 28)
+        self.callout = callout
+        self.drag = None
+        self.direction = None
+        self.hide()
+        callout.destroyed.connect(self.deleteLater)
+
+    def place(self, origin, rims, box):
+        if self.drag is not None:
+            return
+        leg = max((p - origin for p in rims), key=lambda v: v.x()**2 + v.y()**2)
+        span = math.hypot(leg.x(), leg.y())
+        if span < 24:
+            self.hide()
+            return
+        unit = QtCore.QPointF(leg) / span
+        center = origin + (unit * min(23., span * .5)).toPoint()
+        rect = QtCore.QRect(0, 0, 28, 28)
+        rect.moveCenter(center)
+        if not self.parentWidget().rect().contains(rect) or box.intersects(rect):
+            self.hide()
+            return
+        scale = min(1., (span - 10) / 28.)
+        if self.direction != unit or self.scale != scale:
+            self.scale = scale
+            self.direction = unit
+            transform = QtGui.QTransform()
+            transform.translate(14, 14)
+            transform.rotate(math.degrees(math.atan2(unit.y(), unit.x())))
+            transform.scale(scale, scale)
+            self.setMask(QtGui.QRegion(transform.mapToPolygon(QtCore.QRect(-13, -8, 26, 16))))
+            self.update()
+        if any(self.mask().contains(p - rect.topLeft()) for p in [origin, *rims]):
+            self.hide()
+            return
+        self.span = span
+        self.setGeometry(rect)
+        if self.isHidden():
+            self.show()
+            self.raise_()
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.translate(14, 14)
+        p.rotate(math.degrees(math.atan2(self.direction.y(), self.direction.x())))
+        p.scale(self.scale, self.scale)
+        p.setPen(QtGui.QPen(QtGui.QColor("#68268e"), 1))
+        p.setBrush(QtGui.QColor("#c464ef" if self.drag is None else "#ecadff"))
+        p.drawPolygon(QtGui.QPolygon([QtCore.QPoint(x,y) for x,y in
+                                     ((-11,-2),(1,-2),(1,-6),(12,0),(1,6),(1,2),(-11,2))]))
+        p.end()
+
+    def mousePressEvent(self, event):
+        c = self.callout
+        if (event.button() != Qt.LeftButton or event.modifiers() != Qt.NoModifier
+                or any(edit.isModified() for _, edit in c.rows if edit.isVisible())):
+            event.ignore()
+            return
+        if c.edit.hasFocus():
+            c.edit.clearFocus()
+        self.drag = (event.globalPosition(), c.panel.size(), c.edit.text())
+        self.setCursor(Qt.ClosedHandCursor)
+        self.update()
+        event.accept()
+
+    def _value(self, event):
+        start, original, _ = self.drag
+        delta = event.globalPosition() - start
+        along = QtCore.QPointF.dotProduct(delta, self.direction)
+        if abs(along) < 2:
+            return original
+        return max(1e-6, original * (1.0 + along / self.span))
+
+    def mouseMoveEvent(self, event):
+        if self.drag is None:
+            event.ignore()
+            return
+        c = self.callout
+        c.edit.setText(_LengthSpin.text_of(self._value(event), c._length_unit(),
+                                          places=_LengthSpin._decimals(c._length_doc)))
+        event.accept()
+
+    def cancel(self):
+        if self.drag is not None:
+            text = self.drag[2]
+            self.drag = None
+            self.setCursor(Qt.OpenHandCursor)
+            if alive(self.callout) and alive(self.callout.edit):
+                self.callout.edit.setText(text)
+            self.update()
+
+    def hideEvent(self, event):
+        self.cancel()
+        super().hideEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton or self.drag is None:
+            event.ignore()
+            return
+        value, original = self._value(event), self.drag[1]
+        self.cancel()
+        event.accept()
+        if value != original and self.callout.panel.size() == original:
+            self.callout.panel.set_size(value)
+
+
+class _CalloutLeader(QtWidgets.QWidget):
+    """A click-through connector between a picked edge and its value."""
+    def __init__(self, callout):
+        super().__init__(callout.parentWidget())
+        self.setObjectName("SWFilletLeader")
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.hide()
+        self.lower()
+        self.ends = None
+        callout.destroyed.connect(self.deleteLater)
+
+    def connect_pick(self, point, box, offset=0):
+        if box.contains(point):
+            self.hide()
+            return
+        if point.y() < box.top() or point.y() > box.bottom():
+            x = min(box.right() - 5, max(box.left() + 5, point.x())) if box.height() < 32 else box.center().x()
+            end = QtCore.QPoint(x + offset, box.top() if point.y() < box.top() else box.bottom())
+        else:
+            end = QtCore.QPoint(box.left() if point.x() < box.left() else box.right(), box.center().y() + (offset // 3))
+        if self.ends != (point, end):
+            self.ends = (point, end)
+            self.setGeometry(QtCore.QRect(point, end).normalized().adjusted(-4, -4, 4, 4))
+            self.update()
+        if self.isHidden():
+            self.show()
+
+    def paintEvent(self, event):
+        if not self.ends:
+            return
+        a, b = (p - self.pos() for p in self.ends)
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 210), 2.5))
+        painter.drawLine(a, b)
+        painter.setPen(QtGui.QPen(QtGui.QColor(65, 70, 76), 1))
+        painter.drawLine(a, b)
+        painter.setBrush(QtGui.QColor(255, 255, 255))
+        painter.drawEllipse(a, 2, 2)
+        painter.end()
+
+
 class Callout(QtWidgets.QFrame):
     """SolidWorks' callout on the last picked item: "Radius: 10mm" (Fillet), "Distance: 10mm /
     Angle: 45deg" (Chamfer); click a value to type a new one."""
 
-    def __init__(self, panel, view_widget):
+    def __init__(self, panel, view_widget, prior=()):
         super().__init__(view_widget)
         self.panel = panel
+        self._length_doc = getattr(panel, "doc", None) or App.ActiveDocument
+        from . import pmlength
+        pmlength.watch_view_editor(self)
+        self._leader = _CalloutLeader(self)
+        self._second = None
+        self._grip = None
+        self.bevel_limits = None
         self.setObjectName("SWFilletCallout")
         self.setStyleSheet("QFrame#SWFilletCallout { background: white; border: 1px solid #7a7a7a; }"
                            "QLabel { color: black; padding: 0 3px; }"
@@ -578,7 +1233,14 @@ class Callout(QtWidgets.QFrame):
         self.hide()
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.place)
-        self.timer.start(60)
+        # Keep paired controls in the same placement pass. The first
+        # callout stays alive even when its own rows are temporarily hidden.
+        self._placed_rect = None
+        self._prior_callouts = tuple(prior)
+        if self._prior_callouts:
+            self._prior_callouts[0].timer.timeout.connect(self.place)
+        else:
+            self.timer.start(60)
 
     # the first row, kept for older callers and the tests
     @property
@@ -597,6 +1259,7 @@ class Callout(QtWidgets.QFrame):
             edit.setFixedWidth(64)
             n = len(self.rows)
             edit.editingFinished.connect(lambda n=n: self._typed(n))
+            edit.textEdited.connect(lambda text, box=edit: self._start_correction(box))
             self.grid.addWidget(label, n, 0)
             self.grid.addWidget(edit, n, 1)
             self.rows.append((label, edit))
@@ -605,24 +1268,143 @@ class Callout(QtWidgets.QFrame):
     def set(self, name, value, anchor, unit="mm"):
         self.set_rows([(name, value, unit, self.panel.set_size)], anchor)
 
+    def _length_unit(self, active=None, display=None):
+        if self._length_doc is None:
+            return _LengthSpin._unit()
+        if self._length_doc is not active or display is None:
+            from . import pmlength
+            display = pmlength.unit(self._length_doc)
+        symbol, factor = display
+        return factor, symbol
+
+    def _show_length(self, edit, value, display, places=None):
+        edit._size_mm = value
+        edit._shown_unit = display
+        if places is None:
+            places = _LengthSpin._decimals(self._length_doc)
+        edit._shown_places = places
+        edit.setText(_LengthSpin.text_of(value, display, places=places))
+        edit.setProperty("fw_callout_shown", edit.text())
+
+    def _show_angle(self, edit, value, unit, places=None):
+        from . import pmlength
+        edit._size_deg = value
+        if places is None:
+            places = pmlength._places(self._length_doc, "angle")
+        edit._shown_places = places
+        number = pmlength._shown(value, places)
+        check = getattr(self.panel, "_callout_range", None)
+        if (value and not float(number)) or (check and check(unit, float(number))):
+            number = "%.8f" % value
+        if "." in number:
+            number = number.rstrip("0").rstrip(".")
+        edit.setText(number + unit)
+        edit.setProperty("fw_callout_shown", edit.text())
+
+    def _refresh_document_units(self, active=None, display=None, precision=None):
+        if self._grip is not None and self._grip.drag is not None:
+            return
+        current = self._length_unit(active, display)
+        from . import pmlength
+        resized = False
+        for i, (unit, _) in enumerate(self.setters):
+            edit = self.rows[i][1]
+            if edit.isModified():
+                continue
+            if unit == "mm":
+                places = pmlength._places(self._length_doc, "length", precision)
+                if edit._shown_unit == current and edit._shown_places == places:
+                    continue
+                self._show_length(edit, edit._size_mm, current, places)
+            elif unit in ("deg", "°"):
+                places = pmlength._places(self._length_doc, "angle", precision)
+                if edit._shown_places == places:
+                    continue
+                self._show_angle(edit, edit._size_deg, unit, places)
+            else:
+                continue
+            resized = True
+        if resized:
+            self._fit_rows()
+            self.place()
+
+    def _start_correction(self, edit):
+        if edit.property("fw_callout_error"):
+            if edit.property("fw_callout_unit") == "mm":
+                edit._shown_unit = self._length_unit()
+            self._flag_input(edit)
+
+    @staticmethod
+    def _flag_input(edit, reason=""):
+        if not reason and not edit.property("fw_callout_error"):
+            return
+        edit.setProperty("fw_callout_error", reason)
+        edit.setToolTip(reason)
+        edit.setStyleSheet("QLineEdit { background-color: #ffe3e3; color: #8e1111; }" if reason else "")
+
     def set_rows(self, rows, anchor):
+        if self._grip is not None:
+            self._grip.cancel()
         self.setters = []
         for i, (name, value, unit, setter) in enumerate(rows):
             label, edit = self._row(i)
+            # Preserve unfinished input across preview refreshes, but never
+            # transfer an angle into a distance when a mode reuses the row.
+            changed = label.text() != name + ":" or edit.property("fw_callout_unit") != unit
             label.setText(name + ":")
-            if not edit.hasFocus():
-                # lengths in the document's units (inches in an IPS part), as the fields show them
-                edit.setText(_LengthSpin.text_of(value) if unit == "mm" else _number(value) + unit)
+            if (changed or (not edit.hasFocus() and not edit.property("fw_callout_error")) or
+                    (unit == "mm" and not edit.isModified() and edit._size_mm != value) or
+                    (unit in ("deg", "°") and not edit.isModified() and edit._size_deg != value)):
+                self._flag_input(edit)
+                edit.setProperty("fw_callout_unit", unit)
+                if unit == "mm":
+                    self._show_length(edit, value, self._length_unit())
+                elif unit in ("deg", "°"):
+                    self._show_angle(edit, value, unit)
+                else:
+                    edit.setText(_number(value) + unit)
+                    edit.setProperty("fw_callout_shown", edit.text())
             label.show()
             edit.show()
             self.setters.append((unit, setter))
         for label, edit in self.rows[len(rows):]:
+            # A hidden editor can retain focus. Force the next binding to
+            # display its own value even when the label and unit match.
+            edit.setProperty("fw_callout_unit", None)
             label.hide()
             edit.hide()
         self.unit = rows[0][2] if rows else "mm"
         self.anchor = anchor
-        self.adjustSize()
+        self._fit_rows()
         self.place()
+
+    def _fit_rows(self):
+        # Reserve the whole formatted number, unit and line-edit margins.
+        # Use one width so the two chamfer entries finish at the same edge.
+        active = self.rows[:len(self.setters)]
+        width = max((edit.fontMetrics().horizontalAdvance(edit.text()) + 16
+                     for _, edit in active), default=0)
+        for _, edit in active:
+            edit.setFixedWidth(max(64, width))
+        self.adjustSize()
+
+    @staticmethod
+    def take_pending(editors):
+        """Read the active viewport edit before the feature transaction ends."""
+        for c in editors:
+            if not alive(c) or not c.isVisible() or c.anchor is None:
+                continue
+            for i, (_, edit) in enumerate(c.rows):
+                if edit.isVisible() and edit.isEnabled() and edit.isModified():
+                    c._typed_now(i)
+                    if alive(edit) and edit.isModified():
+                        edit.setFocus()
+                        edit.selectAll()
+                        return False
+                    # Another row can still contain an earlier rejected edit.
+                    if not alive(c):
+                        break
+        return True
 
     def _typed(self, n=0):
         try:
@@ -635,17 +1417,110 @@ class Callout(QtWidgets.QFrame):
         if n >= len(self.setters):
             return
         unit, setter = self.setters[n]
+        edit = self.rows[n][1]
+        if not edit.isModified() and edit.text() == edit.property("fw_callout_shown"):
+            return
         if unit == "mm":
-            value = _LengthSpin.parse(self.rows[n][1].text())
-            if value is not None:
-                setter(value)
-            return
-        text = self.rows[n][1].text().replace(unit, "").strip()
-        try:
-            value = App.Units.Quantity(text if text else "0").Value if any(c.isalpha() for c in text) else float(text)
-        except Exception:
-            return
-        setter(value)
+            value = _LengthSpin._parse_length(edit.text(), edit._shown_unit)
+        else:
+            # Chamfer labels degrees as deg, Draft as °. Let the quantity
+            # parser check dimensions before taking the numeric result.
+            from . import pmvalues
+            try:
+                if unit in ("", "%"):
+                    # Pattern counts and variable fillet positions are
+                    # dimensionless. P is displayed in percentage points.
+                    text = edit.text().strip()
+                    if unit == "%" and text.endswith("%"):
+                        text = text[:-1].rstrip()
+                    if "%" in text:
+                        return
+                    quantity = pmvalues._quantity(text)
+                    if quantity.Unit != App.Units.Unit():
+                        return
+                    value = float(quantity.Value)
+                    # Instance setters round into a Qt signed int.
+                    if not unit and not -2147483648 <= value <= 2147483647:
+                        return
+                else:
+                    value = pmvalues.evaluate(edit.text(), "deg")
+            except (ValueError, OverflowError):
+                value = None
+        check = getattr(self.panel, "_callout_range", None)
+        if check is not None:
+            reason = check(unit, value)
+            self._flag_input(edit, reason)
+            if reason:
+                edit.setModified(True)
+                return
+        if value is not None and math.isfinite(value):
+            # A setter can synchronously refresh this row or move focus.
+            # Consume this edit first so editingFinished cannot replay it.
+            edit.setProperty("fw_callout_shown", edit.text())
+            edit.setModified(False)
+            if unit == "mm":
+                self._show_length(edit, value, self._length_unit())
+                self._fit_rows()
+            elif unit in ("deg", "°"):
+                self._show_angle(edit, value, unit)
+                self._fit_rows()
+            setter(value)
+
+    def _free_slot(self, left, top, x, y, w, h):
+        # Earlier rows have priority, independent of timer and stacking order.
+        # Each row has already recorded its bounds on this timer tick.
+        # Avoid querying Qt again for every pair of controls.
+        occupied = [c._placed_rect for c in self._prior_callouts
+                    if c._placed_rect is not None and c.anchor is not None]
+        width, height = self.width(), self.height()
+        key = (left, top, x, y, w, h, width, height, occupied)
+        if getattr(self, "_slot_key", None) == key:
+            return self._slot
+        # During a pan the pick and all preceding rows can translate
+        # together. Reuse the offset only if neither viewport boundary
+        # could have removed or added a closer slot in either frame.
+        margin = min(left, top, w - width - left, h - height - top)
+        relative = (x - left, y - top, width, height,
+                    [(a - left, b - top, c, d) for a, b, c, d in occupied])
+        if getattr(self, "_relative_key", None) == relative and margin > self._slot_radius:
+            dx, dy = self._slot_offset
+            self._slot_key, self._slot = key, (left + dx, top + dy)
+            return self._slot
+        best, score = (left, top), float("inf")
+        # Sweep the gaps in each column, preferring the side nearest the pick.
+        columns = [left, x - width - 12, x + 12, 0, w - width]
+        for a, _, c, _ in occupied:
+            columns.extend((a + c + 4, a - width - 4))
+        for col in dict.fromkeys(columns):
+            if col < 0 or col + width > w or (col - left)**2 >= score:
+                continue
+            spans = [(b - 4, b + d + 4) for a, b, c, d in occupied
+                     if col < a + c + 4 and col + width + 4 > a]
+            if col <= x < col + width:
+                spans.append((y - 2, y + 3))
+            start = 0
+            for end, after in sorted(spans) + [(h, h)]:
+                if end - start >= height:
+                    row = min(max(top, start), end - height)
+                    cost = (col - left)**2 + (row - top)**2
+                    if cost < score:
+                        best, score = (col, row), cost
+                start = max(start, after)
+        self._slot_radius = math.sqrt(score)
+        self._relative_key = relative if margin > self._slot_radius else None
+        self._slot_offset = best[0] - left, best[1] - top
+        self._slot_key, self._slot = key, best
+        return best
+
+    def hideEvent(self, event):
+        if alive(self._leader):
+            self._leader.hide()
+        if self._second is not None and alive(self._second):
+            self._second.hide()
+        if self._grip is not None and alive(self._grip):
+            self._grip.hide()
+        self._placed_rect = None
+        super().hideEvent(event)
 
     def place(self):
         if self.anchor is None or not alive(self):
@@ -660,10 +1535,65 @@ class Callout(QtWidgets.QFrame):
         parent = self.parentWidget()
         ratio = parent.devicePixelRatioF() if hasattr(parent, "devicePixelRatioF") else 1.0
         x, y = x / ratio, parent.height() - y / ratio
-        self.move(int(x + 12), int(y + 10))
+        w, h = parent.width(), parent.height()
+        if not (0 <= x <= w and 0 <= y <= h):
+            self.hide()
+            return
+        # Flip to the other side of a pick near the viewport border.
+        left = x + 12 if x + 12 + self.width() <= w else x - 12 - self.width()
+        top = y + 10 if y + 10 + self.height() <= h else y - 10 - self.height()
+        left = max(0, min(int(left), w - self.width()))
+        top = max(0, min(int(top), h - self.height()))
+        center = getattr(self, "_group_center", None)
+        if center is not None and x >= 12 + self.width():
+            try:
+                if x < view.getPointOnViewport(center)[0] / ratio:
+                    left = int(x - 12 - self.width())
+            except Exception:
+                pass
+        if (len(self.setters) == 2 and h >= 2 * (62 + self.height())
+                and self.setters[1][0] == "deg"):
+            # Keep the two-row Chamfer callout above the selection toolbar.
+            gap = 62
+            top = int(y - gap - self.height() if y >= gap + self.height() else y + gap)
+        rims = None
+        if self.bevel_limits and len(self.setters) == 2:
+            try:
+                projected = [view.getPointOnViewport(p) for p in self.bevel_limits]
+                pts = [QtCore.QPoint(round(u/ratio), round(h-v/ratio)) for u, v in projected]
+                if (all(parent.rect().contains(p) for p in pts)
+                        and (pts[0]-pts[1]).manhattanLength() >= 8):
+                    rims = sorted(pts, key=lambda p: (p.x(), p.y()))
+                    above = min(p.y() for p in pts) - self.height() - 30
+                    below = max(p.y() for p in pts) + 30
+                    if above >= 0:
+                        top = min(top, above)
+                    elif below + self.height() <= h:
+                        top = max(top, below)
+            except Exception as error:
+                _fw_log("filletpm.py:bevel projection", error)
+        if self._prior_callouts:
+            left, top = self._free_slot(left, top, int(x), int(y), w, h)
+        self.move(left, top)
         if not self.isVisible():
             self.show()
             self.raise_()
+        self._placed_rect = self.geometry().getRect() if self.isVisible() else None
+        if self.isVisible() and rims and not any(self.geometry().contains(p) for p in rims):
+            if self._second is None:
+                self._second = _CalloutLeader(self)
+            self._leader.connect_pick(rims[0], self.geometry(), -16)
+            self._second.connect_pick(rims[1], self.geometry(), 16)
+            if self._grip is None:
+                self._grip = _ChamferDistanceGrip(self)
+            self._grip.place(QtCore.QPoint(round(x), round(y)), rims, self.geometry())
+        else:
+            if self._grip is not None:
+                self._grip.hide()
+            if self._second is not None:
+                self._second.hide()
+            if self.isVisible():
+                self._leader.connect_pick(QtCore.QPoint(round(x), round(y)), self.geometry())
 
 
 def _number(value):
@@ -1008,7 +1938,102 @@ def _fw_retyped(spin):
         return True
 
 
-class _LengthSpin(QtWidgets.QDoubleSpinBox):
+class _SizeSpin(QtWidgets.QDoubleSpinBox):
+    """Validate typed sizes before Qt restores a previous value on focus loss."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._typed_size = False
+        self.lineEdit().textEdited.connect(self._mark_size)
+        self.editingFinished.connect(self._clear_size)
+
+    def _mark_size(self, text):
+        self._typed_size = True
+        if self.property("swInvalid"):
+            self._valid_entry(text)
+
+    def _clear_size(self):
+        self._typed_size = False
+
+    def _redisplay(self, places):
+        # The text and its precision must change together. Otherwise
+        # Enter can interpret an old rounded display as a new size.
+        from . import pmvalues
+        self._display_places = places
+        edit = self.lineEdit()
+        select = edit.hasSelectedText() and edit.selectedText() == edit.text()
+        prefix = pmvalues.MARK if edit.text().startswith(pmvalues.MARK) else ""
+        edit.setText(prefix + self.textFromValue(self.value()))
+        if select:
+            self.selectAll()
+
+    def _valid_entry(self, text=None):
+        """Validate before focus loss or OK can restore or clamp bad input."""
+        from . import pmmessage, pmvalues
+        if text is None:
+            if not self._typed_size and not _fw_retyped(self):
+                return True
+            text = self.text()
+            if not self.lineEdit().isModified() and text.startswith(pmvalues.MARK):
+                return True       # a linked result
+        value = self.parse(text)
+        problem = (pmvalues._range_text(self, value) if value is not None else
+                   self._invalid_example)
+        if problem:
+            pmmessage.invalid(self, problem)
+            return False
+        if self.property("swInvalid"):
+            pmmessage.valid(self)
+        return True
+
+    def showEvent(self, event):
+        if self.property("fw_validate_hidden") and self.lineEdit().isModified() and not self._valid_entry():
+            return
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        # An inactive Rules tab is still part of the settings being saved.
+        if self.property("fw_validate_hidden") and not self._valid_entry():
+            return
+        super().hideEvent(event)
+
+    def focusOutEvent(self, event):
+        if (self.isVisible() or self.property("fw_validate_hidden")) and not self._valid_entry():
+            return
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter) and not self._valid_entry():
+            self.selectAll()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def interpretText(self):
+        # The green check and the Enter shortcut both pre-read dock fields.
+        if self._valid_entry():
+            super().interpretText()
+            self._clear_size()
+
+    def valueFromText(self, text):
+        # Enter can reparse a rounded display (10 mm shown as 0.39in).
+        if not self._typed_size and text.strip() == self.textFromValue(self.value()):
+            return self.value()
+        v = self.parse(text)
+        return self.value() if v is None else v
+
+    def validate(self, text, pos):
+        from PySide import QtGui
+        if self.parse(text) is not None:
+            return (QtGui.QValidator.Acceptable, text, pos)
+        return (QtGui.QValidator.Intermediate, text, pos)
+
+    def fixup(self, text):
+        self._typed_size = False
+        return self.textFromValue(self.value())
+
+
+class _LengthSpin(_SizeSpin):
     """A length field in the document's units, as SolidWorks shows them (0.13in in an IPS part,
     tester run05): value() and setValue() stay in mm; the text is FreeCAD's user string for the
     active document's unit system, and typed text may carry any unit (0.125, 0.125in, 3mm).
@@ -1016,7 +2041,55 @@ class _LengthSpin(QtWidgets.QDoubleSpinBox):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._length_doc = App.ActiveDocument
+        self._display_unit = self._unit()
+        self._display_places = self._decimals(self._length_doc)
+        self.setProperty("fw_length_factor", self._display_unit[0])
         self.setDecimals(6)
+
+    _invalid_example = "Enter a length, for example 12.7 mm."
+
+    def _mark_size(self, text):
+        replacement = getattr(self, "_replacement_unit", None)
+        if replacement is not None:
+            self._display_unit = replacement
+            self.setProperty("fw_length_factor", replacement[0])
+            self._replacement_unit = None
+        super()._mark_size(text)
+
+    def _clear_size(self):
+        super()._clear_size()
+        self._refresh_document_units()
+
+    def _refresh_document_units(self, active=None, active_unit=None, precision=None):
+        from . import pmlength
+        owner = self._length_doc
+        if owner is None:
+            new = self._unit()
+        else:
+            symbol, factor = (active_unit if owner is active and active_unit is not None
+                              else pmlength.unit(owner))
+            new = factor, symbol
+        places = pmlength._places(owner, "length", precision)
+        if new == self._display_unit and places == self._display_places:
+            self._replacement_unit = None
+            return
+        if new == getattr(self, "_replacement_unit", None) and self.lineEdit().isModified():
+            return
+        self._replacement_unit = None
+        # An unfinished number belongs to the unit visible when typing
+        # began. Qt will confirm it before editingFinished refreshes us.
+        if self.lineEdit().isModified() and self._typed_size:
+            if not self._valid_entry():
+                # A rejected 0.0001 mm must not become a valid 0.0001 in
+                # solely because the document changed units.
+                self._replacement_unit = new
+                return
+            if self.hasFocus():
+                return
+        self._display_unit = new
+        self.setProperty("fw_length_factor", new[0])
+        self._redisplay(places)
 
     @staticmethod
     def _unit():
@@ -1024,6 +2097,13 @@ class _LengthSpin(QtWidgets.QDoubleSpinBox):
         names it: inch in an Imperial part, mm in a metric one. FreeCAD's preferred unit for a
         small value is thou in the Imperial schema (tester run07: {39.37 thou}, and a typed 0.125
         read as thou), so the unit is the one FreeCAD picks for one inch."""
+        try:
+            if App.ActiveDocument is not None:
+                from . import unitspage
+                symbol, scale = unitspage.length_unit(App.ActiveDocument)
+                return float(scale), symbol
+        except Exception as error:
+            _fw_log("filletpm.py:document unit", error)
         try:
             text, factor, unit = App.Units.Quantity(25.4, App.Units.Length).getUserPreferred()
             factor = float(factor) or 1.0
@@ -1035,80 +2115,162 @@ class _LengthSpin(QtWidgets.QDoubleSpinBox):
             return 1.0, "mm"
 
     @staticmethod
-    def _decimals():
-        try:
-            d = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
-        except Exception:
-            d = 2
-        return max(0, min(d, 6))
+    def _decimals(doc=None):
+        from . import pmlength
+        return pmlength._places(doc, "length")
 
     @staticmethod
-    def text_of(value):
+    def text_of(value, display_unit=None, box=None, places=None):
         """SolidWorks' way: the number in the document's unit, then the unit (0.125in, 10.00mm).
         The document's decimals, or more when the value needs them (0.125 is never 0.13)."""
-        factor, unit = _LengthSpin._unit()
+        factor, unit = display_unit or _LengthSpin._unit()
         try:
             v = float(value) / factor
         except Exception:
             return "%.2fmm" % value
-        d = _LengthSpin._decimals()         # SolidWorks' IPS default .12: 10 mm shows 0.39in
+        if places is None:
+            places = getattr(box, "_display_places", None)
+        d = _LengthSpin._decimals() if places is None else places
         for extra in range(d, 7):
             if abs(round(v, extra) - v) < 1e-9:
                 d = extra
                 break
-        return "%.*f%s" % (d, v, unit)
+        from . import pmlength
+        number = pmlength._shown(v, d)
+        rounded = float(number) * factor
+        outside = box is not None and (rounded < box.minimum() or rounded > box.maximum())
+        if (v and not rounded) or outside:
+            # The smallest legal edge radius (0.001 mm) read as zero
+            # in inch and foot documents. Match the input range message.
+            from . import pmvalues
+            lower = rounded < box.minimum() if outside else v > 0
+            return pmvalues._limit_text(float(value), factor, lower) + unit
+        return number + unit
 
     @staticmethod
-    def parse(text):
+    def _parse_length(text, display_unit=None):
         """mm from typed text: a bare number is in the document's unit, else any length unit."""
         text = text.strip()
         if not text:
             return None
+        from . import pmlength, pmvalues, unitbox
+        factor, symbol = display_unit or _LengthSpin._unit()
+        text = unitbox.length_text(text)
+        if not text:
+            return None
+        simple = unitbox.parse_length(text, symbol, factor)
+        if simple is not None:
+            return simple
         try:
-            return float(text) * _LengthSpin._unit()[0]
-        except ValueError:
-            pass            # "0.00mm": not a bare number, a quantity with its unit (next)
-        try:
-            q = App.Units.Quantity(text)
+            q = pmvalues._quantity(pmlength.bare_terms(text, symbol))
             if q.Unit == App.Units.Length:
-                return float(q.Value)
-        except Exception as _fw_err:
-            _fw_log("filletpm.py:859", _fw_err)
-        return None
+                value = float(q.Value)
+            elif q.Unit == App.Units.Unit() and all(c in "0123456789.eE,+-*/^() " for c in text):
+                value = float(q.Value) * factor
+            else:
+                return None
+            return value if math.isfinite(value) else None
+        except (ValueError, OverflowError):
+            return None
 
     def textFromValue(self, value):
-        return self.text_of(value)
+        return self.text_of(value, getattr(self, "_display_unit", None), self)
 
-    def _parse(self, text):
-        return self.parse(text)
+    def parse(self, text):
+        return self._parse_length(text, getattr(self, "_display_unit", None))
 
-    def valueFromText(self, text):
-        v = self._parse(text)
-        return self.value() if v is None else v
 
-    def validate(self, text, pos):
-        from PySide import QtGui
-        if self._parse(text) is not None:
-            return (QtGui.QValidator.Acceptable, text, pos)
-        return (QtGui.QValidator.Intermediate, text, pos)
+class _ScalarSpin(_SizeSpin):
+    """Dimensionless ratios and percentages, including conic fillet Rho."""
+    _fw_scalar = True
+    _invalid_example = "Enter a number without a length or angle unit."
 
-    def fixup(self, text):
-        return self.textFromValue(self.value())
+    def __init__(self, suffix, digits, parent=None):
+        self._mark = suffix.strip()
+        self._places = digits
+        super().__init__(parent)
+        self.setDecimals(8)
+
+    def textFromValue(self, value):
+        whole, frac = ("%.8f" % value).split(".")
+        frac = frac.rstrip("0").ljust(self._places, "0")
+        text = whole + ("." + frac if frac else "")
+        return text + (" " + self._mark if self._mark else "")
+
+    def parse(self, text):
+        from . import pmvalues
+        text = text.strip()
+        if self._mark and text.endswith(self._mark):
+            text = text[:-len(self._mark)].rstrip()
+        try:
+            q = pmvalues._quantity(text)
+            if q.Unit == App.Units.Unit() and math.isfinite(q.Value):
+                return float(q.Value)
+        except (ValueError, OverflowError):
+            pass
+        return None
+
+
+class _AngleSpin(_SizeSpin):
+    """Keep degrees in the model. Display the unit as part of the editable text."""
+    _invalid_example = "Enter an angle, for example 45 deg."
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._angle_doc = App.ActiveDocument
+        self._display_places = self._decimals()
+        self.setProperty("fw_inline_angle", True)
+        self.setDecimals(8)
+
+    def _decimals(self):
+        from . import pmlength
+        return pmlength._places(self._angle_doc, "angle")
+
+    def _refresh_document_units(self, active=None, active_unit=None, precision=None):
+        from . import pmlength
+        places = pmlength._places(self._angle_doc, "angle", precision)
+        if places != self._display_places and not (self._typed_size and self.lineEdit().isModified()):
+            self._redisplay(places)
+
+    def _clear_size(self):
+        super()._clear_size()
+        self._refresh_document_units()
+
+    def textFromValue(self, value):
+        from . import pmlength
+        places = getattr(self, "_display_places", 2)
+        number = pmlength._shown(value, places)
+        if (value and not float(number)) or not self.minimum() <= float(number) <= self.maximum():
+            number = ("%.8f" % value).rstrip("0").rstrip(".")
+        return number + "deg"
+
+    @staticmethod
+    def parse(text):
+        from . import pmvalues
+        try:
+            value = pmvalues.evaluate(text, "deg")
+            return value if math.isfinite(value) else None
+        except (ValueError, OverflowError):
+            return None
 
 
 def _spin(parent, name, suffix, low, high, decimals=2):
-    if suffix == "mm":
-        s = _LengthSpin(parent)
+    if suffix in ("mm", "°", "deg"):
+        s = _LengthSpin(parent) if suffix == "mm" else _AngleSpin(parent)
         s.setObjectName(name)
         s.setRange(low, high)
         s.setKeyboardTracking(False)
         s.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         return s
-    s = QtWidgets.QDoubleSpinBox(parent)
+    if name == "SWFilletRho":
+        s = _ScalarSpin("", decimals, parent)
+        s.setSingleStep(0.01)
+    else:
+        s = QtWidgets.QDoubleSpinBox(parent)
+        s.setDecimals(decimals)
+        s.setSuffix(suffix)
     s.setObjectName(name)
-    s.setDecimals(decimals)
     s.setRange(low, high)
-    s.setSuffix(suffix)
     s.setKeyboardTracking(False)
     s.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
     return s
@@ -1228,6 +2390,8 @@ class DressUpPanel:
 
     def missing(self):
         """What must still be picked (shown above the first box), else None."""
+        if not self.items and getattr(self, "_draft_hint", False):
+            return "Select the edges or faces to fillet."
         return None if self.items else "Select items."
 
     def __init__(self, doc, body, picks=(), feature=None, values=None, transaction=True):
@@ -1250,6 +2414,12 @@ class DressUpPanel:
         else:
             self.base = body.Tip
         self.before_tip = body.Tip
+        if not transaction and feature is not None and self.TYPE in (FILLET, CHAMFER):
+            # The Feature Type button handed this page a replacement in the
+            # same edit transaction. Keep checking the link during later edits.
+            child = self._next_dressup(body, feature)
+            if child is not None:
+                self._retyped_child = (child, list(child.Base[1]))
         if transaction and not App.getActiveTransaction():
             # the hidden scratch document the multi-radius, setback and offset fillets and chamfers
             # work in is made before this page's Undo step opens: a document made inside an open
@@ -1265,12 +2435,15 @@ class DressUpPanel:
         first = self.form[0]
         first.setProperty("swstyle_pm_title", feature.Label if feature is not None else self._new_title(doc))
         first.setProperty("swstyle_pm_icon", self.ICON)
-        self.message = QtWidgets.QLabel("", first)
+        # The tab row has a fixed height. Put errors inside the first
+        # resizable section so the message cannot collapse beneath the tabs.
+        host = self.form[1] if first.property("swstyle_pm_bare") and len(self.form) > 1 else first
+        self.message = QtWidgets.QLabel("", host)
         self.message.setObjectName("SWDressUpMessage")
         self.message.setWordWrap(True)
         self.message.setStyleSheet("color: #c00000;")
         self.message.hide()
-        first.layout().addWidget(self.message)
+        host.layout().addWidget(self.message)
         self._repair_row(first)
         if values:
             self.take_values(values)
@@ -1479,17 +2652,40 @@ class DressUpPanel:
         except Exception:
             return None
         best, name = reach, None
+        project = view.getPointOnViewport
+        try:
+            orthographic = view.getCameraType() == "Orthographic"
+        except Exception:
+            orthographic = False
         for i, e in enumerate(self.base.Shape.Edges, 1):
             try:
                 pts = e.discretize(24)
             except Exception:
                 continue
-            for k in range(len(pts) - 1):
-                a = view.getPointOnViewport(pts[k])
-                b = view.getPointOnViewport(pts[k + 1])
+            if len(pts) < 2:
+                continue
+            a = project(pts[0])
+            last = project(pts[-1])
+            # An orthographic line stays within its projected endpoints.
+            # Allow for pixel rounding and keep all original samples close
+            # to the pick, on curves, and with perspective cameras.
+            if orthographic:
+                pad = best + 2
+                if (click[0] < min(a[0], last[0]) - pad or click[0] > max(a[0], last[0]) + pad or
+                        click[1] < min(a[1], last[1]) - pad or click[1] > max(a[1], last[1]) + pad):
+                    try:
+                        if type(e.Curve).__name__ == "Line":
+                            continue
+                    except Exception:
+                        pass
+            for k in range(1, len(pts)):
+                b = last if k == len(pts) - 1 else project(pts[k])
                 d = _seg_dist(click, a, b)
                 if d < best:
                     best, name = d, "Edge%d" % i
+                    if d == 0:
+                        return name
+                a = b
         return name
 
     def _corner_near(self, obj, sub, pnt, pixels=8):
@@ -1512,7 +2708,8 @@ class DressUpPanel:
                     best = (d, v)
             if best is None:
                 return None
-            return next(("Vertex%d" % i for i, v in enumerate(shape.Vertexes, 1) if v.isSame(best[1])), None)
+            from .vertexchamfer import vertex_name
+            return vertex_name(shape, best[1])
         except Exception as _fw_err:
             _fw_log("filletpm.py:_corner_near", _fw_err)
         return None
@@ -1576,19 +2773,36 @@ class DressUpPanel:
             return False
         if self.other_pick(obj, sub):
             return True
+        if not sub and self.TYPE == CHAMFER and getattr(obj, "TypeId", "") == "PartDesign::FeatureAdditivePython":
+            from . import rib
+            if rib.is_rib(obj):
+                return False
         if not sub and self.FACES_ONLY:
+            return False
+        if not sub and self.TYPE in (FILLET, CHAMFER) and getattr(obj, "TypeId", None) == DRAFT:
+            # Covers whole-row picks made after the page opened as well.
+            # Avoid falling through to UseAllEdges on a dress-up feature.
+            if self.TYPE == FILLET and not self.items:
+                self._draft_hint = True
+                self.ASK_ALWAYS = True
+                return True
             return False
         if not sub:
             # A feature in the tree: the edges it made (SolidWorks' Features to Fillet); picked
             # again, they come out. The body, or a feature whose edges cannot be told: all edges.
             own = feature_edges(self.base, obj) if obj is not self.body and obj in _features(self.body) else None
+            if own == []:
+                # A feature with no surviving edges is not a whole-body pick.
+                return False
             if own:
                 if "" in self.items:
                     self.items.remove("")
-                if all(n in self.items for n in own):
-                    self.items = [n for n in self.items if n not in own]
+                existing = set(self.items)
+                if all(n in existing for n in own):
+                    removing = set(own)
+                    self.items = [n for n in self.items if n not in removing]
                 else:
-                    self.items += [n for n in own if n not in self.items]
+                    self.items += [n for n in own if n not in existing]
                 return True
             if obj is self.body or obj in _features(self.body):
                 if "" in self.items:
@@ -1649,6 +2863,63 @@ class DressUpPanel:
                 _fw_log("filletpm.py:1325", _fw_err)
         return self.feature
 
+    @staticmethod
+    def _next_dressup(body, old):
+        # Inserting a different feature class changes BaseFeature automatically
+        # but can turn Base.Edge1 into ?Edge1. Capture links before insertion.
+        if old.ExpressionEngine:
+            raise ValueError("Changing the feature type would remove an equation. Keep this type or cancel the edit.")
+        users = {o.Name: o for o in old.InList if o is not body}
+        if not users:
+            return None
+        child = body.Tip
+        if (len(users) != 1 or child is None or users.get(child.Name) is not child
+                or child.TypeId not in (FILLET, CHAMFER) or child.BaseFeature is not old
+                or not child.isValid() or not child.Base or child.Base[0] is not old
+                or (child.TypeId == CHAMFER and child.ChamferType != "Equal distance")
+                or child.ExpressionEngine or child.UseAllEdges or not child.Base[1]
+                or any(not n.startswith("Edge") or not n[4:].isdigit() for n in child.Base[1])
+                or any(o is not body for o in child.InList)
+                or any("PropertyLink" in child.getTypeIdOfProperty(k)
+                       for k in child.PropertiesList if k not in ("Base", "BaseFeature", "_Body"))):
+            raise ValueError("Changing the feature type could break linked features. Keep this type or cancel the edit.")
+        from . import dressrepair
+        if dressrepair.missing(child):
+            raise ValueError("Repair the next feature's missing references before changing the feature type.")
+        return child
+
+    @staticmethod
+    def _matching_edges(before, after, names):
+        from .multiradius import _same_edge
+        edges = after.Edges
+        mapped = []
+        for name in names:
+            edge = before.getElement(name)
+            matches = ["Edge%d" % i for i, other in enumerate(edges, 1)
+                       if _same_edge(edge, other)]
+            if len(matches) != 1 or matches[0] in mapped:
+                raise ValueError("The next feature needs %s. Keep this feature type or cancel the edit." % name)
+            mapped.append(matches[0])
+        return mapped
+
+    @staticmethod
+    def _check_link(f, link):
+        if link is None:
+            return
+        child, names = link
+        from . import dressrepair
+        if (not child.isValid() or child.Shape.isNull() or not child.Shape.isValid()
+                or not child.Base or child.BaseFeature is not f or child.Base[0] is not f
+                or list(child.Base[1]) != names or dressrepair.missing(child)):
+            raise ValueError("The next feature lost its edges. Adjust the size or cancel the edit.")
+
+    def _retype(self, old):
+        """Switch Fillet or Chamfer implementation in the open edit transaction."""
+        new, link = _swap_dressup(old, self.TYPE, self.base, self.items, self.apply, self._wanted())
+        self._retyped_child = link
+        self.edit = self.feature = new
+        return new
+
     def _new_native(self):
         """FreeCAD's own feature, named as SolidWorks (Draft1): the number is counted before
         it exists (FreeCAD labels it "Draft001" once a cancelled one held "Draft")."""
@@ -1685,10 +2956,46 @@ class DressUpPanel:
         """True when the part before the fillet already fails the fold check: OpenCascade flags some
         good PartDesign cuts (the triple clamp's slit), so only a fold the round makes counts."""
         shape = self.base.Shape if self.base is not None else None
-        key = (getattr(self.base, "Name", None), shape.hashCode() if shape is not None else None)
-        if getattr(self, "_base_check", (None, None))[0] != key:
-            self._base_check = (key, shape is not None and _self_crossing(shape))
-        return self._base_check[1]
+        return shape is not None and self._checked_crossing(shape, base=True)
+
+    def _checked_crossing(self, shape, *, base=False):
+        """A repeated redraw can keep the exact same solid after recompute.
+        Keep one result per shape role. A hash alone cannot identify a shape.
+        """
+        slot = "_base_check" if base else "_result_check"
+        record = getattr(self, slot, None)
+        if record is not None and shape.isEqual(record[0]):
+            return record[1]
+        result = _self_crossing(shape, inconclusive=None)
+        # Retry on the next update if the kernel stopped for another reason.
+        setattr(self, slot, None if result is None else (shape, result))
+        return bool(result)
+
+    def _preview_inputs_match(self, f):
+        return self._native_inputs_match(f)
+
+    def _native_inputs_match(self, f):
+        """Even an identical Base or Size assignment dirties a native dress-up.
+        Recompute the document as usual, but avoid rewriting unchanged inputs.
+        """
+        try:
+            if (f.TypeId not in (FILLET, CHAMFER) or f.TypeId != self.TYPE
+                    or not f.Base or f.ExpressionEngine or "Touched" in f.State
+                    or not f.isValid() or f.Shape.isNull()):
+                return False
+            owner, names = f.Base
+            all_edges = self.items == [""]
+            if (owner is not self.base or f.UseAllEdges != all_edges
+                    or list(names) != ([] if all_edges else list(self.items))):
+                return False
+            if self.TYPE == FILLET:
+                from . import pmvalues
+                return not pmvalues.pending(self.radius) and f.Radius.Value == self.radius.value()
+            return (f.ChamferType == self.kind() and f.Size.Value == self.d1.value()
+                    and f.Size2.Value == self.d2.value() and f.Angle.Value == self.angle.value()
+                    and f.FlipDirection == self.flip.isChecked())
+        except Exception:
+            return False
 
     def update(self):
         self.ok = False
@@ -1702,17 +3009,12 @@ class DressUpPanel:
         else:
             # an edit opening on the feature as it is: it is built already, nothing to rebuild
             same = getattr(self, "_opening", False) and self.edit is not None and self.feature is self.edit
-            f = self.feature if same else self._make()
             try:
+                f = self.feature if same else self._make()
                 if not same:
-                    if self.items == [""]:
-                        f.UseAllEdges = True
-                        f.Base = (self.base, [])
-                    else:
-                        if hasattr(f, "UseAllEdges"):
-                            f.UseAllEdges = False
-                        f.Base = (self.base, list(self.items))
-                    self.apply(f)
+                    if not self._preview_inputs_match(f):
+                        _dressup_base(f, self.base, self.items)
+                        self.apply(f)
                     self._build_preview()
                 bad = "Invalid" in f.State or not f.isValid() or f.Shape.isNull()
                 if bad and self.TYPE == FILLET and self._hair_less(f):
@@ -1725,7 +3027,7 @@ class DressUpPanel:
                     self._brep_fail = True
                     text = ("The %s could not be made with these items at this size: try a "
                             "smaller value, or fewer items." % self.TITLE.lower())
-                if not bad and not same and self.TYPE in (FILLET, CHAMFER) and _self_crossing(f.Shape) and \
+                if not bad and not same and self.TYPE in (FILLET, CHAMFER) and self._checked_crossing(f.Shape) and \
                         not self._base_crossing():
                     # OpenCascade's "valid" round wider than the wall folds through it (PM ff2):
                     # SolidWorks refuses it
@@ -1758,11 +3060,13 @@ class DressUpPanel:
                         # default 10 mm wall was too thick for the part (features walk 418)
                         text = ("The shell could not be made at this thickness: try a smaller thickness, "
                                 "or other faces to remove.")
+                if not bad and getattr(self, "_retyped_child", None) is not None:
+                    self._check_link(f, self._retyped_child)
                 self.ok = not bad
                 if self.ok and not text and self.TYPE in (FILLET, CHAMFER):
                     # FreeCAD leaves smooth picks out without a word (EX506: in Top view the upright's
                     # top edge, between a flat side and its round top, hides the foot edge under it)
-                    soft = smooth_edges(self.base.Shape if self.base is not None else None, self.items)
+                    soft = self._smooth_picks()
                     if soft:
                         text = ("%s %s between faces that meet tangentially (smooth), so %s nothing to round "
                                 "and %s left out. Rotate the view to pick the edge you meant."
@@ -1819,9 +3123,41 @@ class DressUpPanel:
         """True when the feature's solid is the base's: nothing was cut or added."""
         try:
             a, b = f.Shape, self.base.Shape
-            return abs(a.Volume - b.Volume) < 1e-9 and len(a.Faces) == len(b.Faces)
+            return abs(a.Volume - b.Volume) < 1e-9 and a.countElement("Face") == b.countElement("Face")
         except Exception:
             return False
+
+    def _pick_neighbours(self, shape, count):
+        # Small sets are cheaper to query directly. Dense groups share
+        # one topology index across the type and smooth-edge checks.
+        record = getattr(self, "_pick_index", None)
+        if record is not None and record[0].isEqual(shape):
+            return record[1]
+        if count < 96:
+            return None
+        try:
+            from . import selectiontoolbar
+            adjacent = selectiontoolbar._edge_faces(shape)
+            self._pick_index = shape, adjacent
+            return adjacent
+        except Exception as error:
+            _fw_log("filletpm.py:selection adjacency", error)
+            return None
+
+    def _smooth_picks(self):
+        if self.base is None:
+            return []
+        shape = self.base.Shape
+        names = tuple(n for n in self.items if n and n.startswith("Edge"))
+        if not names:
+            return []
+        record = getattr(self, "_smooth_check", None)
+        if record is not None and record[1] == names and record[0].isEqual(shape):
+            return list(record[2])
+        neighbours = self._pick_neighbours(shape, len(names))
+        result = smooth_edges(shape, names, neighbours)
+        self._smooth_check = shape, names, tuple(result)
+        return result
 
     def _flat_can(self):
         """conicfillet's profiles (the flat chamfer too) make straight edges between flat faces only."""
@@ -1829,7 +3165,20 @@ class DressUpPanel:
         if self.base is None:
             return False
         try:
-            return conicfillet.supported(self.base.Shape, self._edges_of_items())
+            shape = self.base.Shape
+            names = tuple(self.items)
+            record = getattr(self, "_flat_check", None)
+            if record is not None and record[1] == names and record[0].isEqual(shape):
+                return record[2]
+            edges = self._edges_of_items()
+            # A round rim can rule out this mode before building an index.
+            if len(edges) >= 96 and any(e.Degenerated or e.Curve.__class__.__name__ not in ("Line", "LineSegment")
+                                        for e in edges):
+                result = False
+            else:
+                result = conicfillet.supported(shape, edges, self._pick_neighbours(shape, len(edges)))
+            self._flat_check = shape, names, result
+            return result
         except Exception as _fw_err:
             _fw_log("filletpm.py:1539", _fw_err)
             return False
@@ -1877,21 +3226,51 @@ class DressUpPanel:
 
     def _draw(self):
         edges = self._edges_of_items()
-        self.overlay.show_picks(edges)
+        manual_draft = self.TYPE == DRAFT and self._manual_plane()
+        self.overlay.show_picks([] if manual_draft else edges)
+        painted = []
+        if self.TYPE in (CHAMFER, FILLET):
+            # Face selection stays visible even with the bevel preview off.
+            # Draw only the trimmed faces, behind the result and edge lines.
+            if self.base is not None:
+                for sub in self.items:
+                    if sub.startswith("Face"):
+                        try:
+                            painted.append((self.base.Shape.getElement(sub), FACE_BLUE))
+                        except Exception as error:
+                            _fw_log("filletpm.py:picked face", error)
+            if painted or hasattr(self.overlay, "face_picks"):
+                self.overlay.show_paint(painted, flat=True, layer="face_picks")
         faces = []
         mode = self.preview_mode()
         if getattr(self, "_preview_cancelled", False):
             mode = "No preview"
         if self.ok and self.feature is not None and mode != "No preview":
             try:
-                faces = new_faces(self.base.Shape, self.feature.Shape)
+                faces = _preview_faces(self)
             except Exception:
                 faces = []
             if mode == "Partial preview" and faces and self.items:
                 last = self._edges_of_items_for(self.items[-1])
                 reach = max(self.size(), 0.1) * 1.5
-                faces = [f for f in faces if any(f.distToShape(e)[0] < reach for e in last)]
-        self.overlay.show_preview(faces)
+                faces = _partial_faces(faces, last, reach)
+        if manual_draft:
+            self._paint_draft(faces)
+        elif self.TYPE == SHELL:
+            removed = []
+            if self.base is not None:
+                for sub in self.items:
+                    if sub.startswith("Face"):
+                        try:
+                            removed.append(self.base.Shape.getElement(sub))
+                        except Exception as error:
+                            _fw_log("filletpm.py:shell face", error)
+            self.overlay.show_shell(removed, faces)
+        elif (self.TYPE == CHAMFER and faces and hasattr(self.overlay, "show_bevel")
+              and (painted or (self.items and all(sub.startswith("Edge") for sub in self.items)))):
+            self.overlay.show_bevel(faces, len(painted) == len(self.items))
+        else:
+            self.overlay.show_preview(faces)
         if self.callout is not None:
             anchor = None
             if edges and self.items:
@@ -1899,6 +3278,11 @@ class DressUpPanel:
                 if last:
                     e = last[0]
                     anchor = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
+            if self.TYPE == SHELL and not self.multi:
+                anchor = None
+            self.callout.bevel_limits = None
+            if self.TYPE == CHAMFER and anchor is not None and faces and self.kind() == "Distance and Angle":
+                self.callout.bevel_limits = _bevel_limits(e, anchor, faces, self.size())
             self.callout.set_rows(self.callout_rows(), anchor)
             try:
                 from . import filletcallouts     # filletcallouts-050: a callout on every Multi Radius item
@@ -1993,6 +3377,7 @@ class DressUpPanel:
             filletcallouts.remove(self)          # filletcallouts-050
         except Exception as _fw_err:
             _fw_log("filletpm.py:itemcallouts-gone", _fw_err)
+        self._last_face_search = None
         for step in (lambda: self.overlay.remove(),
                      lambda: alive(self.strip) and self.strip.remove(),
                      lambda: alive(self.callout) and (self.callout.timer.stop(), self.callout.hide(),
@@ -2026,6 +3411,7 @@ class DressUpPanel:
             except Exception as _fw_err:
                 _fw_log("filletpm.py:1683", _fw_err)
         self._views = []
+        self._last_face_search = None
         self.overlay.remove()
         try:
             from . import filletcallouts
@@ -2038,10 +3424,29 @@ class DressUpPanel:
         self.strip = None
         if self.callout is not None and alive(self.callout):
             self.callout.timer.stop()
+            # Focus loss during teardown must never write after commit or abort.
+            for _, edit in self.callout.rows:
+                edit.blockSignals(True)
             self.callout.hide()
             self.callout.deleteLater()
         self.callout = None
         Gui.Control.closeDialog()
+
+    def _callout_range(self, unit, value):
+        """Use the same limits as the size controls before calling a setter."""
+        from . import pmvalues
+        if unit == "mm":
+            if value is None:
+                return "Enter a length, for example 12.7 mm."
+            size = (getattr(self, "radius", None) or getattr(self, "d1", None)
+                    or getattr(self, "thickness", None))
+        elif unit in ("°", "deg"):
+            if value is None:
+                return "Enter an angle, for example 45 deg."
+            size = getattr(self, "angle", None)
+        else:
+            return ""
+        return (pmvalues._range_text(size, value) or "") if size is not None else ""
 
     def _take_typed(self):
         """A number still being typed when the check is clicked counts, as in SolidWorks: the fields take
@@ -2058,15 +3463,31 @@ class DressUpPanel:
                 continue
             try:
                 for spin in box.findChildren(QtWidgets.QAbstractSpinBox):
-                    if not spin.keyboardTracking() and spin.isVisible() and spin.isEnabled() and _fw_retyped(spin):
+                    if spin.keyboardTracking() or not spin.isVisible() or not spin.isEnabled():
+                        continue
+                    if isinstance(spin, _SizeSpin):
+                        if not spin._valid_entry():
+                            spin.setFocus()
+                            spin.selectAll()
+                            return False
+                        if spin._typed_size or _fw_retyped(spin):
+                            spin.interpretText()
+                    elif _fw_retyped(spin):
                         spin.interpretText()
             except Exception as _fw_err:
                 _fw_log("filletpm.py:typed", _fw_err)
 
+        # Graphics callouts live in the viewport, outside the task forms.
+        # A check click can leave focus there without editingFinished.
+        editors = [getattr(self, "callout", None)]
+        editors.extend(getattr(self, "_fw_item_callouts", {}).values())
+        return Callout.take_pending(editors)
+
     def accept(self):
         if self.converted:
             return True
-        self._take_typed()
+        if self._take_typed() is False:
+            return False
         need = self.missing()
         if need:
             # SolidWorks keeps the PropertyManager open until the picks are made, and says what is missing
@@ -2084,6 +3505,10 @@ class DressUpPanel:
             return False
         self.remember()
         if self.feature is not None and self.feature.TypeId in (FILLET, CHAMFER):
+            try:
+                _store_tangent(self.feature, self.tangent.isChecked())
+            except Exception as error:
+                _fw_log("filletpm.py:store tangent", error)
             try:
                 from . import dressrepair
                 dressrepair.store(self.feature)     # Repair Missing References finds them again
@@ -2108,21 +3533,55 @@ class DressUpPanel:
     def convert(self, other):
         """Replaces the edited feature in place by the other kind, keeping the items. It stays
         in this page's Undo step: the other page's check keeps it, its cross takes it back."""
-        if self.edit is None:
+        if self.edit is None or self.converted:
             return
-        self.converted = True
-        old = self.edit
-        items, base = list(self.items), self.base
-        size = self.size()
-        self._close()
+
+        def stay(message):
+            name = "SWFeatureTypeFillet" if self.TYPE == FILLET else "SWFeatureTypeChamfer"
+            button = self.form[0].findChild(QtWidgets.QToolButton, name)
+            if button is not None:
+                button.setChecked(True)
+            self.message.setText(message)
+            self.message.setStyleSheet("color: #c00000;")
+            self.message.show()
+
+        if self._take_typed() is False:
+            stay("Finish entering the size before switching feature type.")
+            return
+        label = self.edit.Label
+        transaction = App.getActiveTransaction()
+
+        def close_source():
+            self.converted = True
+            self._close()
+
+        def rollback(error):
+            if App.getActiveTransaction() == transaction:
+                self.doc.abortTransaction()
+                self.doc.recompute()
+                _show_again(self.doc, self._vis_before)
+            App.Console.PrintError("FreeCAD: %s could not be converted: %s\n" % (label, error))
+
         try:
-            new = replace(old, other.TYPE, base, items, size)
+            new = replace(self.edit, other.TYPE, self.base, list(self.items), self.size(),
+                          before_insert=close_source)
         except Exception as error:
-            self.doc.abortTransaction()
-            self.doc.recompute()
-            App.Console.PrintError("FreeCAD: %s could not be converted: %s\n" % (old.Label, error))
+            if self.converted:
+                rollback(error)
+            else:
+                stay(str(error))
             return
-        QtCore.QTimer.singleShot(0, lambda: open_page(new, transaction=False))
+
+        def reopen():
+            if App.getActiveTransaction() != transaction:
+                return
+            try:
+                if not open_page(new, transaction=False):
+                    rollback("Could not open the replacement feature.")
+            except Exception as error:
+                rollback(error)
+
+        QtCore.QTimer.singleShot(0, reopen)
 
 
 def _shown_now(body):
@@ -2145,32 +3604,82 @@ def _show_again(doc, shown):
             _fw_log("filletpm.py:show_again", _fw_err)
 
 
-def replace(old, type_id, base, items, size):
-    """A new feature of type_id in old's place in the body (same base, same items, children
-    re-linked), old deleted. Returns the new feature."""
+def _dressup_base(feature, base, items):
+    # FreeCAD stores a body selection as an empty subelement list plus
+    # UseAllEdges. FeaturePython lacks that flag. Persist explicit body
+    # selections so reopening cannot confuse them with missing references.
+    whole = items == [""]
+    if whole and not hasattr(feature, "UseAllEdges"):
+        feature.addProperty("App::PropertyBool", "UseAllEdges", "FreeCAD", "Use all body edges")
+        feature.setEditorMode("UseAllEdges", 2)
+    if hasattr(feature, "UseAllEdges"):
+        feature.UseAllEdges = whole
+    feature.Base = (base, [] if whole else list(items))
+
+
+def _swap_dressup(old, type_id, base, items, apply, module=None, before_insert=None):
+    """Resolve dependent edges before changing the tree or closing the source page."""
     doc = old.Document
     body = old.getParentGeoFeatureGroup()
-    was_tip = body.Tip is old
-    label = old.Label
-    new = doc.addObject(type_id, "Chamfer" if type_id == CHAMFER else "Fillet")
-    body.insertObject(new, old, True)       # right after the old one
-    new.Base = (base, [] if items == [""] else [s for s in items if s])
-    new.UseAllEdges = items == [""]
-    if type_id == CHAMFER:
-        new.ChamferType = "Distance and Angle"     # SolidWorks' default chamfer type
-        new.Size = size
-        new.Angle = 45.0
-    else:
-        new.Radius = size
-    for child in [o for o in old.InList if o is not new]:
-        if getattr(child, "BaseFeature", None) is old:
-            child.BaseFeature = new
+    label, was_tip = old.Label, body.Tip is old
+    child = DressUpPanel._next_dressup(body, old)
+    stem = "Chamfer" if type_id == CHAMFER else "Fillet"
+    new = doc.addObject(module.TYPE if module is not None else type_id, stem)
+    link = None
+    try:
+        if module is not None:
+            module.setup_new(new)
+        if child is not None:
+            new.Visibility = False
+            new.BaseFeature = base
+            _dressup_base(new, base, items)
+            apply(new)
+            doc.recompute([new])
+            if not new.isValid() or new.Shape.isNull() or not new.Shape.isValid():
+                raise ValueError("Cannot build the new feature. Adjust the size or cancel the edit.")
+            names = list(child.Base[1])
+            mapped = DressUpPanel._matching_edges(old.Shape, new.Shape, names)
+            link = (child, mapped)
+        if before_insert is not None:
+            before_insert()
+    except Exception:
+        doc.removeObject(new.Name)
+        raise
+    body.insertObject(new, old, True)
+    _dressup_base(new, base, items)
+    if child is not None:
+        child.BaseFeature = new
+        child.Base = (new, mapped)
     if was_tip:
         body.Tip = new
     body.removeObject(old)
     doc.removeObject(old.Name)
+    new.Label = label
+    if child is not None and names != mapped:
+        from . import dressrepair
+        if dressrepair.PROP in child.PropertiesList:
+            dressrepair.store(child)
+    return new, link
+
+
+def replace(old, type_id, base, items, size, before_insert=None):
+    """Convert between Fillet and Chamfer within the caller's edit transaction."""
+    def set_size(obj):
+        if type_id == CHAMFER:
+            obj.ChamferType = "Distance and Angle"
+            obj.Size = size
+            obj.Angle = 45.0
+        else:
+            obj.Radius = size
+
+    doc = old.Document
+    body = old.getParentGeoFeatureGroup()
+    new, link = _swap_dressup(old, type_id, base, items, set_size, before_insert=before_insert)
+    if link is None:
+        set_size(new)
     new.Label = _next_label(doc, "Chamfer" if type_id == CHAMFER else "Fillet", new)
     doc.recompute()
+    DressUpPanel._check_link(new, link)
     try:
         tip = body.Tip
         for f in _features(body):
@@ -2200,6 +3709,10 @@ class _Escape(QtCore.QObject):
         if t in (QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride) and event.key() == Qt.Key_Escape \
                 and not (event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier)):
             if t == QtCore.QEvent.KeyPress and current() is self.panel:
+                grip = getattr(getattr(self.panel, "callout", None), "_grip", None)
+                if grip is not None and grip.drag is not None:
+                    grip.cancel()
+                    return True
                 QtCore.QTimer.singleShot(0, self.panel.reject)
             return True
         return False
@@ -2253,9 +3766,34 @@ def _round_of(feature):
     return False
 
 
+_NO_TANGENT = "FwNoTangentPropagation"
+
+
 def _tangent_of(feature):
-    """Tangent propagation as the edited feature has it (FreeCAD's own: always on)."""
-    return bool(getattr(feature, "TangentPropagation", True)) if feature is not None else True
+    """Native features have no flag when the choice leaves the shape unchanged."""
+    if feature is None:
+        return True
+    if hasattr(feature, "TangentPropagation"):
+        return bool(feature.TangentPropagation)
+    return not getattr(feature, _NO_TANGENT, False)
+
+
+def _store_tangent(feature, enabled):
+    """Remember a native feature's choice in its existing OK transaction.
+
+    No geometry depends on this metadata. The page still decides whether
+    a subsequent edit needs to switch to a custom feature.
+    """
+    if feature.TypeId not in (FILLET, CHAMFER) or hasattr(feature, "TangentPropagation"):
+        return
+    if _NO_TANGENT not in feature.PropertiesList:
+        if enabled:
+            return
+        feature.addProperty("App::PropertyBool", _NO_TANGENT, "FreeCAD",
+                            "Tangent propagation disabled in the feature editor")
+        feature.setPropertyStatus(_NO_TANGENT, ["Hidden", "Output", "NoRecompute"])
+    if getattr(feature, _NO_TANGENT) != (not enabled):
+        setattr(feature, _NO_TANGENT, not enabled)
 
 
 class _ChamferFlat:
@@ -2661,11 +4199,9 @@ class FilletPanel(DressUpPanel):
         if obj is not self.base and obj.TypeId != "PartDesign::Body" and obj not in _features(self.body):
             return None
         try:
-            p = obj.Shape.getElement(sub).Point
+            return to_base(self.base, obj, sub)
         except Exception:
             return None
-        return next(("Vertex%d" % i for i, v in enumerate(self.base.Shape.Vertexes, 1)
-                     if (v.Point - p).Length < 1e-7), None)
 
     def _edges_at(self, vname):
         """Names (in the base) of the edges that meet at the base's vertex vname."""
@@ -2677,7 +4213,12 @@ class FilletPanel(DressUpPanel):
             return []
         out = []
         for e in setbackfillet.vertex_edges(shape, v):
-            i = next((i for i, g in enumerate(shape.Edges, 1) if g.isSame(e)), None)
+            try:
+                kind, i = shape.findSubShape(e)
+            except (AttributeError, TypeError, RuntimeError):
+                kind, i = None, 0
+            if kind != "Edge" or not i:
+                i = next((i for i, g in enumerate(shape.Edges, 1) if g.isSame(e)), None)
             if i is not None:
                 out.append("Edge%d" % i)
         return out
@@ -2854,13 +4395,21 @@ class FilletPanel(DressUpPanel):
             return False
         from . import setbackfillet
         try:
-            r = self.radius.value()
+            shape = self.base.Shape
+            inputs = tuple(zip(self.items, self._item_radii()))
+            cached = getattr(self, "_reach_check", None)
+            if cached and cached[1] == inputs and shape.isEqual(cached[0]):
+                return cached[2]
             edges, radii = [], []
-            for sub in self.items:
+            for sub, radius in inputs:
                 found = self._edges_of_items_for(sub)
                 edges += found
-                radii += [self.radii.get(sub, r) if self.multi_radius() else r] * len(found)
-            return bool(setbackfillet.engulfed_faces(self.base.Shape, edges, radii))
+                radii += [radius] * len(found)
+            # Full feature expansion always retains the initial faces.
+            # Only the geometry builder needs their neighbors.
+            result = bool(setbackfillet.engulfed_faces(shape, edges, radii, whole=False))
+            self._reach_check = shape, inputs, result
+            return result
         except Exception:
             return False
 
@@ -3019,6 +4568,7 @@ class FilletPanel(DressUpPanel):
 
     def _multi_toggled(self, on):
         if on:
+            self._group_picks = None
             for sub in self.items:
                 self.radii.setdefault(sub, self.radius.value())
         self.update()
@@ -3026,6 +4576,8 @@ class FilletPanel(DressUpPanel):
     def _add(self, obj, sub):
         before = list(self.items)
         changed = super()._add(obj, sub)
+        if changed:
+            self._group_picks = None
         if changed and self.multi_radius():
             for name in self.items:
                 if name not in before:
@@ -3075,11 +4627,24 @@ class FilletPanel(DressUpPanel):
         sl.setStyleSheet("QListWidget { background: %s; }" % (PICK_BLUE if self.active == "setback" else "white"))
         self._partial_ref_rows()
 
+    def _single_feature(self):
+        return (getattr(self, "_group_picks", None) == tuple(self.items)
+                and not self.multi_radius())
+
+    def item_names(self):
+        if self._single_feature():
+            return [self._group_label]
+        return super().item_names()
+
     def remove_item(self, row):
+        if row == 0 and self._single_feature():
+            self.clear_items()
+            return
         self._row = None
         super().remove_item(row)
 
     def clear_items(self):
+        self._group_picks = None
         self._row = None
         super().clear_items()
 
@@ -3111,28 +4676,46 @@ class FilletPanel(DressUpPanel):
             self.feature = f
         return f
 
-    def _retype(self, old):
-        """The edited fillet becomes the other kind in its tree place (same label, children
-        re-linked), inside this page's Undo step."""
-        doc, body = self.doc, self.body
-        label, was_tip = old.Label, body.Tip is old
-        wanted = self._wanted()
-        if wanted is not None:
-            new = wanted.setup_new(doc.addObject(wanted.TYPE, "Fillet"))
-        else:
-            new = doc.addObject(self.TYPE, "Fillet")
-        body.insertObject(new, old, True)
-        new.Base = (self.base, [s for s in self.items if s])
-        for child in [o for o in old.InList if o is not new]:
-            if getattr(child, "BaseFeature", None) is old:
-                child.BaseFeature = new
-        if was_tip:
-            body.Tip = new
-        body.removeObject(old)
-        doc.removeObject(old.Name)
-        new.Label = label
-        self.edit = self.feature = new
-        return new
+    def _profile_inputs(self):
+        return dict(Kind="Fillet", TangentPropagation=self.tangent.isChecked(),
+                    Symmetric=not self.asymmetric(), Distance1=self.fd1.value(),
+                    Distance2=self.fd2.value(), Reverse=self.reverse.isChecked(),
+                    Profile=self.profile_name(), Overflow=self.overflow(),
+                    Rho=self.rho.value(), ConicRadius=self.conic_radius.value())
+
+    def _item_radii(self):
+        r = self.radius.value()
+        if not self.multi_radius():
+            return [float(r)] * len(self.items)
+        return [float(self.radii.get(sub, r)) for sub in self.items]
+
+    def _preview_inputs_match(self, f):
+        """Avoid dirtying a completed fillet, keeping recompute and all checks."""
+        if f.TypeId == FILLET:
+            return self._native_inputs_match(f)
+        from . import conicfillet, multiradius, pmvalues
+        try:
+            whole = self.items == [""]
+            if (not f.Base or f.BaseFeature is not self.base or f.Base[0] is not self.base
+                    or getattr(f, "UseAllEdges", False) != whole
+                    or list(f.Base[1]) != ([] if whole else self.items)
+                    or f.ExpressionEngine or "Touched" in f.State
+                    or "Touched" in self.base.State or not f.isValid() or f.Shape.isNull()
+                    or pmvalues.pending(self.radius) or f.Radius.Value != self.radius.value()):
+                return False
+            module = self._module_of(f)
+            if module is conicfillet:
+                for key, value in self._profile_inputs().items():
+                    current = getattr(f, key)
+                    if getattr(current, "Value", current) != value:
+                        return False
+                return True
+            if module is multiradius:
+                return (f.InPasses == (not self.multi_radius())
+                        and list(f.ItemRadii) == self._item_radii())
+        except Exception:
+            return False
+        return False
 
     def apply(self, f):
         from . import multiradius, conicfillet, simplefeature
@@ -3145,16 +4728,8 @@ class FilletPanel(DressUpPanel):
             _fw_log("filletpm.py:radius equation", error)
             simplefeature.put_value(f, "Radius", self.radius.value())
         if conicfillet.is_conic_fillet(f):
-            f.Kind = "Fillet"
-            f.TangentPropagation = self.tangent.isChecked()
-            f.Symmetric = not self.asymmetric()
-            f.Distance1 = self.fd1.value()
-            f.Distance2 = self.fd2.value()
-            f.Reverse = self.reverse.isChecked()
-            f.Profile = self.profile_name()
-            f.Overflow = self.overflow()
-            f.Rho = self.rho.value()
-            f.ConicRadius = self.conic_radius.value()
+            for key, value in self._profile_inputs().items():
+                setattr(f, key, value)
             return
         from . import setbackfillet
         if setbackfillet.is_setback_fillet(f):
@@ -3182,11 +4757,9 @@ class FilletPanel(DressUpPanel):
                 f.PartialFlip = self.partial_flip.isChecked()
             return
         if multiradius.is_multi_radius(f):
-            r = self.radius.value()
-            multi = self.multi_radius()
-            f.ItemRadii = [float(self.radii.get(sub, r)) if multi else float(r) for sub in self.items]
+            f.ItemRadii = self._item_radii()
             if hasattr(f, "InPasses"):
-                f.InPasses = not multi
+                f.InPasses = not self.multi_radius()
 
     def take_values(self, values):
         if "Radius" in values:
@@ -3402,13 +4975,40 @@ class ChamferPanel(DressUpPanel):
         """SolidWorks' chamfer type: Angle Distance, Distance Distance, Vertex, Offset Face, Face Face."""
         return CHAMFER_TYPES[self.type_index()][0]
 
+    def _mixed_chamfer_rim(self):
+        from . import conicfillet
+        if self.base is None or not self.items or self.items == [""]:
+            return False
+        angle = self.kind() == "Distance and Angle"
+        editing_flat = conicfillet.is_conic_fillet(getattr(self, "edit", None))
+        if not editing_flat:
+            if angle and abs(self.angle.value() - 45.) < 1.e-9:
+                return False
+            if not angle and (self.kind() != "Two distances" or abs(self.d1.value() - self.d2.value()) < 1.e-9):
+                return False
+        try:
+            return self._check_rim_sides(angle)
+        except Exception as error:
+            _fw_log("filletpm.py:chamfer sides", error)
+            return False
+
+    def _check_rim_sides(self, angle):
+        from . import conicfillet
+        shape, names = self.base.Shape, tuple(self.items)
+        cached = getattr(self, "_mixed_check", None)
+        if cached and cached[1:3] == (names, angle) and shape.isEqual(cached[0]):
+            return cached[3]
+        result = bool(conicfillet.rim_swaps(shape, self._edges_of_items(), angle))
+        self._mixed_check = shape, names, angle, result
+        return result
+
     def _wanted(self):
         """The Python feature module this type needs, else None (FreeCAD's Chamfer)."""
         from . import vertexchamfer, offsetchamfer, conicfillet
         wanted = {2: vertexchamfer, 3: offsetchamfer, 4: offsetchamfer}.get(self.type_index())
         if wanted is None and not self._flat_can():
             return None             # a round edge (a hole's rim): FreeCAD's Chamfer makes it
-        if wanted is None and self._engulfs_chamfer():
+        if wanted is None and (self._mixed_chamfer_rim() or self._engulfs_chamfer()):
             return _ChamferFlat
         if wanted is None and getattr(self, "tangent", None) is not None and not self.tangent.isChecked() \
                 and self.base is not None:
@@ -3424,11 +5024,27 @@ class ChamferPanel(DressUpPanel):
         (on: chamfered as if it were not there and put back; off: taken out), as in SolidWorks."""
         if getattr(self, "keep", None) is None or self.base is None:
             return False
-        from . import setbackfillet
+        from . import conicfillet, setbackfillet
         try:
+            # Use the same search radius as the actual chamfer. A hidden D2
+            # can remember a previous asymmetric edit and must not affect this.
+            kind = self.kind()
+            reach = self.d1.value()
+            if kind == "Two distances":
+                reach = max(reach, self.d2.value())
+            elif kind == "Distance and Angle":
+                reach = conicfillet._angle_reach(reach, self.angle.value())
+            shape, names = self.base.Shape, tuple(self.items)
+            cached = getattr(self, "_reach_check", None)
+            if cached and cached[1:3] == (names, reach) and shape.isEqual(cached[0]):
+                return cached[3]
             edges = self._edges_of_items()
-            reach = max(self.d1.value(), self.d2.value())
-            return bool(setbackfillet.engulfed_faces(self.base.Shape, edges, [reach] * len(edges)))
+            # Only presence matters here. Growing each seed to its full
+            # feature cannot turn a nonempty result into an empty one.
+            result = bool(setbackfillet.engulfed_faces(
+                shape, edges, [reach] * len(edges), whole=False))
+            self._reach_check = shape, names, reach, result
+            return result
         except Exception as _fw_err:
             _fw_log("filletpm.py:2843", _fw_err)
             return False
@@ -3471,7 +5087,7 @@ class ChamferPanel(DressUpPanel):
         # Vertex takes corners, Face Face faces, the other types edges and faces: the other kind
         # of item goes
         vertex = self.vertex_mode()
-        self.items = [s for s in self.items if s.startswith("Vertex") == vertex and s]
+        self.items = [s for s in self.items if s.startswith("Vertex") == vertex]
         if self.mode() == "Face Face":
             self.items = [s for s in self.items if s.startswith("Face")]
             self.ff_set = 2 if len(self.items) == 1 else 1
@@ -3525,11 +5141,9 @@ class ChamferPanel(DressUpPanel):
         if obj is not self.base and obj.TypeId != "PartDesign::Body" and obj not in _features(self.body):
             return False
         try:
-            p = obj.Shape.getElement(sub).Point
+            name = to_base(self.base, obj, sub)
         except Exception:
             return False
-        name = next(("Vertex%d" % i for i, v in enumerate(self.base.Shape.Vertexes, 1)
-                     if (v.Point - p).Length < 1e-7), None)
         if name is None:
             return False
         if name in self.items:
@@ -3572,8 +5186,9 @@ class ChamferPanel(DressUpPanel):
     def _edges_of_items_for(self, sub):
         if sub.startswith("Vertex"):
             try:
-                v = self.base.Shape.getElement(sub)
-                return [e for e in self.base.Shape.Edges if any(x.isSame(v) for x in e.Vertexes)]
+                from .vertexchamfer import incident_edges
+                shape = self.base.Shape
+                return incident_edges(shape, shape.getElement(sub))
             except Exception as _fw_err:
                 _fw_log("filletpm.py:2950", _fw_err)
                 return []
@@ -3597,27 +5212,6 @@ class ChamferPanel(DressUpPanel):
                 _fw_log("filletpm.py:2925", _fw_err)
             self.feature = f
         return f
-
-    def _retype(self, old):
-        doc, body = self.doc, self.body
-        label, was_tip = old.Label, body.Tip is old
-        wanted = self._wanted()
-        if wanted is not None:
-            new = wanted.setup_new(doc.addObject(wanted.TYPE, "Chamfer"))
-        else:
-            new = doc.addObject(self.TYPE, "Chamfer")
-        body.insertObject(new, old, True)
-        new.Base = (self.base, list(self.items))
-        for child in [o for o in old.InList if o is not new]:
-            if getattr(child, "BaseFeature", None) is old:
-                child.BaseFeature = new
-        if was_tip:
-            body.Tip = new
-        body.removeObject(old)
-        doc.removeObject(old.Name)
-        new.Label = label
-        self.edit = self.feature = new
-        return new
 
     def callout_name(self):
         return "Distance"
@@ -3653,12 +5247,43 @@ class ChamferPanel(DressUpPanel):
         if value > 0:
             self.d1.setValue(value)
 
+    def _preview_inputs_match(self, f):
+        """Skip identical assignments, never the document recompute or validity checks."""
+        if f.TypeId == CHAMFER:
+            return self._native_inputs_match(f)
+        try:
+            whole = self.items == [""]
+            if (not f.Base or f.BaseFeature is not self.base or f.Base[0] is not self.base
+                    or getattr(f, "UseAllEdges", False) != whole
+                    or list(f.Base[1]) != ([] if whole else self.items)
+                    or f.ExpressionEngine or "Touched" in f.State
+                    or "Touched" in self.base.State or not f.isValid() or f.Shape.isNull()
+                    or f.Distance1.Value != self.d1.value() or f.Distance2.Value != self.d2.value()):
+                return False
+            module = self._module_of(f)
+            if module is _ChamferFlat:
+                kind = self.kind()
+                angle = self.angle.value() if kind == "Distance and Angle" else 0.0
+                keep = self.keep.isChecked() if getattr(self, "keep", None) is not None else True
+                return (f.Kind == "Chamfer" and f.TangentPropagation == self.tangent.isChecked()
+                        and f.KeepFeatures == keep and f.Symmetric == (kind != "Two distances")
+                        and f.ChamferAngle.Value == angle and f.Reverse == self.flip.isChecked())
+            from . import offsetchamfer, vertexchamfer
+            if module is offsetchamfer:
+                return (f.Mode == self.mode() and f.Symmetric == (self.symmetric.currentIndex() == 0)
+                        and f.FlipDirection == self.flip.isChecked())
+            if module is vertexchamfer:
+                return f.EqualDistance == self.equal.isChecked() and f.Distance3.Value == self.d3.value()
+        except Exception:
+            return False
+        return False
+
     def apply(self, f):
         from . import vertexchamfer, offsetchamfer, conicfillet
         if conicfillet.is_conic_fillet(f):
             kind = self.kind()
             f.Kind = "Chamfer"
-            f.TangentPropagation = False
+            f.TangentPropagation = self.tangent.isChecked()
             if hasattr(f, "KeepFeatures"):
                 f.KeepFeatures = self.keep.isChecked() if getattr(self, "keep", None) is not None else True
             f.Symmetric = kind != "Two distances"
@@ -4043,14 +5668,30 @@ PROPAGATIONS = ("None", "Along Tangent", "All Faces", "Inner Faces", "Outer Face
 
 
 def _faces_at(shape, edge):
+    # Match the former face walk's index order, including a single entry
+    # for a seam that touches the same cylindrical face twice.
+    import Part
+    try:
+        indices = set()
+        for face in shape.ancestorsOfType(edge, Part.Face):
+            kind, index = shape.findSubShape(face)
+            if kind != "Face" or not index:
+                break
+            indices.add(index)
+        else:
+            return sorted(indices)
+    except Exception as error:
+        _fw_log("filletpm.py:incident faces", error)
     return [i for i, f in enumerate(shape.Faces, 1) if any(e.isSame(edge) for e in f.Edges)]
 
 
-def smooth_edges(shape, subs):
+def smooth_edges(shape, subs, adjacent=None):
     """The picked Edge names whose two faces meet tangentially: there is no corner there to round."""
+    import Part
     out = []
     if shape is None:
         return out
+    planes = {} if adjacent else None
     for sub in subs or ():
         if not sub or not sub.startswith("Edge"):
             continue
@@ -4059,20 +5700,34 @@ def smooth_edges(shape, subs):
         except Exception as _fw_err:
             _fw_log("filletpm.py:3408", _fw_err)
             continue
-        faces = _faces_at(shape, e)
-        if len(faces) == 2 and _tangent_across(shape, e, faces[0], faces[1]):
+        # Ask OCC for the two neighbours directly. Enumerating every
+        # trimmed face and edge for every previous pick stalls the panel.
+        try:
+            faces = adjacent(e) if adjacent else shape.ancestorsOfType(e, Part.Face)
+            if len(faces) == 2 and faces[0].isSame(faces[1]):
+                continue  # a seam on a single face
+        except Exception as error:
+            _fw_log("filletpm.py:edge neighbours", error)
+            faces = [shape.Faces[i-1] for i in _faces_at(shape, e)]
+        if len(faces) == 2 and _tangent_faces(e, faces, planes):
             out.append(sub)
     return out
 
 
-def _tangent_across(shape, edge, i, j):
+def _tangent_faces(edge, faces, planes=None):
     try:
         m = edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2.0)
         normals = []
-        for k in (i, j):
-            f = shape.Faces[k - 1]
-            u, v = f.Surface.parameter(m)
-            normals.append(f.normalAt(u, v))
+        for f in faces:
+            if planes is not None and id(f) in planes:
+                normals.append(planes[id(f)][1])
+                continue
+            surface = f.Surface
+            u, v = surface.parameter(m)
+            normal = f.normalAt(u, v)
+            if planes is not None and type(surface).__name__ == "Plane":
+                planes[id(f)] = (f, normal)
+            normals.append(normal)
         return normals[0].getAngle(normals[1]) < 1e-3
     except Exception as _fw_err:
         _fw_log("filletpm.py:3426", _fw_err)
@@ -4089,6 +5744,7 @@ def propagate(shape, picked, mode, plane=None):
     names = list(picked)
     if mode == "None":
         return names
+    faces = shape.Faces
     seeds = [int(n[4:]) for n in names if n.startswith("Face")]
     if mode in ("All Faces", "Inner Faces", "Outer Faces"):
         if plane is None:
@@ -4099,7 +5755,7 @@ def propagate(shape, picked, mode, plane=None):
         n = pf.normalAt(0, 0)
         p0 = pf.Vertexes[0].Point
         flat = []
-        for i, f in enumerate(shape.Faces, 1):
+        for i, f in enumerate(faces, 1):
             if f.Surface.__class__.__name__ != "Plane":
                 continue
             fn = f.normalAt(0, 0)
@@ -4107,7 +5763,7 @@ def propagate(shape, picked, mode, plane=None):
                 if abs((f.Vertexes[0].Point - p0).dot(n)) < 1e-6:
                     flat.append(i)
         for i in flat:
-            f = shape.Faces[i - 1]
+            f = faces[i - 1]
             outer = f.OuterWire
             for w in f.Wires:
                 is_outer = w.isSame(outer)
@@ -4115,7 +5771,7 @@ def propagate(shape, picked, mode, plane=None):
                     continue
                 for e in w.Edges:
                     for j in _faces_at(shape, e):
-                        g = shape.Faces[j - 1]
+                        g = faces[j - 1]
                         if j in flat or j in seeds:
                             continue
                         try:
@@ -4129,10 +5785,10 @@ def propagate(shape, picked, mode, plane=None):
     todo = list(seeds)
     while todo:
         i = todo.pop()
-        f = shape.Faces[i - 1]
+        f = faces[i - 1]
         for e in f.Edges:
             for j in _faces_at(shape, e):
-                if j != i and j not in seeds and _tangent_across(shape, e, i, j):
+                if j != i and j not in seeds and _tangent_faces(e, (f, faces[j - 1])):
                     seeds.append(j)
                     todo.append(j)
     out = list(names)
@@ -4141,6 +5797,9 @@ def propagate(shape, picked, mode, plane=None):
         if name not in out:
             out.append(name)
     return out
+
+
+DRAFT_MIN_DEG, DRAFT_MAX_DEG = 0.018, 89.0
 
 
 class DraftPanel(DressUpPanel):
@@ -4256,8 +5915,12 @@ class DraftPanel(DressUpPanel):
         kind.layout().addWidget(self.reduced)
         angle_box = _box("Draft Angle")
         self.angle_box = angle_box
-        self.angle = _spin(angle_box, "SWDraftAngle", "°", 0.01, 89.99)
-        self.angle.setValue(self.edit.Angle.Value if self.edit is not None else params().GetFloat("DraftAngle", 1.0))
+        value = self.edit.Angle.Value if self.edit is not None else params().GetFloat("DraftAngle", 1.0)
+        # Store more than the displayed decimals. In particular, 0.018°
+        # must survive a round trip through a two-decimal display.
+        self.angle = _spin(angle_box, "SWDraftAngle", "°", 0.01, 89.99, decimals=8)
+        self._angle_limits(parting_edit)
+        self.angle.setValue(value)
         self.angle.valueChanged.connect(lambda v: self.update())
         angle_box.layout().addWidget(self.angle)
         # parting types: Direction 2 with its own angle, Symmetrical Draft
@@ -4318,7 +5981,7 @@ class DraftPanel(DressUpPanel):
         faces.layout().addWidget(prop)
         self.show_preview = QtWidgets.QCheckBox("Show preview", faces)
         self.show_preview.setObjectName("SWDraftShowPreview")
-        self.show_preview.setChecked(params().GetBool("DraftPreview", False))   # SW read 040b: Draft opens with Show preview off
+        self.show_preview.setChecked(False)   # SW read 040b: Draft opens with Show preview off
         self.show_preview.toggled.connect(self._preview_toggled)
         faces.layout().addWidget(self.show_preview)
         # Parting Line / Step Draft: Direction of Pull (a plane, Reverse) and Parting Lines (edges,
@@ -4418,9 +6081,22 @@ class DraftPanel(DressUpPanel):
             self.angle2.setEnabled(d2 and not self.symmetric.isChecked())
             self.symmetric.setEnabled(d2)
 
+    def _angle_limits(self, parting):
+        lo, hi = (0.01, 89.99) if parting else (DRAFT_MIN_DEG, DRAFT_MAX_DEG)
+        if self.edit is not None:
+            # Opening a legacy feature must not silently change its angle.
+            old = self.edit.Angle.Value
+            lo, hi = min(old, lo), max(old, hi)
+        was = self.angle.blockSignals(True)
+        try:
+            self.angle.setRange(lo, hi)
+        finally:
+            self.angle.blockSignals(was)
+
     def _type_changed(self):
         # faces for Neutral Plane, edges for the parting types: the other kind of item goes
         on = self.parting()
+        self._angle_limits(on)
         self.FACES_ONLY = not on
         self.items = [x for x in self.items if x.startswith("Edge" if on else "Face")]
         self._boxes_for_type()
@@ -4492,15 +6168,39 @@ class DraftPanel(DressUpPanel):
         return "No preview" if box is not None and not box.isChecked() else "Full preview"
 
     def _preview_toggled(self, on):
-        params().SetBool("DraftPreview", on)
         self._draw()
 
     def _draw(self):
         super()._draw()
+        if not self._manual_plane() and hasattr(self.overlay, "face_picks"):
+            self.overlay.show_paint([], layer="face_picks")
         self._draw_neutral()
         if getattr(self, "dx_bar", None) is not None:
             from . import draftxpert
             draftxpert.paint(self)
+
+    def _manual_plane(self):
+        from . import draftxpert
+        return not self.parting() and (self.edit is not None or not draftxpert.on(self))
+
+    def _paint_draft(self, faces):
+        """Shade trimmed picks on an unpickable layer, leaving the model materials intact."""
+        plane = self._plane_shape() if self.plane and self.plane[1].startswith("Face") else None
+        picked = []
+        if plane is not None:
+            picked.append((plane, (0.50, 0.88, 0.89) if faces else (0.52, 1.0, 1.0)))
+            if faces:
+                faces = faces + [plane]
+        if self.base is not None:
+            base = self.base.Shape
+            for sub in self.items:
+                try:
+                    pink = (0.62, 0.34, 0.66) if faces else (1.0, 0.565, 0.89)
+                    picked.append((base.getElement(sub), pink))
+                except Exception as error:
+                    _fw_log("filletpm.py:draft face", error)
+        self.overlay.show_paint(picked, flat=True, layer="face_picks")
+        self.overlay.show_preview(faces, sections=False, draft=True)
 
     def _pull_arrow(self, shape, at):
         """SolidWorks: the direction-of-pull arrow on the neutral plane; Reverse Direction flips it."""
@@ -4514,8 +6214,12 @@ class DraftPanel(DressUpPanel):
             box = self.base.Shape.BoundBox if self.base is not None else shape.BoundBox
             size = max(box.DiagonalLength * 0.25, 5.0)
             button = self.pull_reverse if self.parting() else self.reverse
-            if button is None or not button.isChecked():
-                n = n * -1                  # a face's normal points out of the part: pull goes the other way
+            if self._manual_plane():
+                size = max(box.DiagonalLength * 0.043, 0.01)
+                if button.isChecked():
+                    n = n * -1
+            elif button is None or not button.isChecked():
+                n = n * -1
             tip = at + n * size
             side = n.cross(App.Vector(1, 0, 0))
             if side.Length < 1e-6:
@@ -4533,6 +6237,8 @@ class DraftPanel(DressUpPanel):
         """SolidWorks: the picked neutral plane's whole rim in cyan with a "Neutral Plane" label,
         and a "Faces to Draft" label on the faces (Parting Line: "Direction of Pull")."""
         edges, texts = [], []
+        manual = self._manual_plane()
+        ink = (0.20, 0.21, 0.24)
         try:
             shape = self._plane_shape()
             if self.plane is not None and shape is not None:
@@ -4545,15 +6251,26 @@ class DraftPanel(DressUpPanel):
                     edges = [e for e in getattr(shape, "Edges", [])]
                 else:
                     at = shape.BoundBox.Center
-                texts.append((at, "Direction of Pull" if self.parting() else "Neutral Plane", NEUTRAL_CYAN))
+                if manual:
+                    edges = []
+                    texts.append((shape.BoundBox.Center, "Neutral Plane", ink))
+                    if self.plane[1].startswith("Face") and longest.Vertexes and self.overlay.view is not None:
+                        vertices = shape.OuterWire.Vertexes
+                        project = self.overlay.view.getPointOnViewport
+                        at = min((v.Point for v in vertices), key=lambda p: project(p)[0])
+                else:
+                    texts.append((at, "Direction of Pull" if self.parting() else "Neutral Plane", NEUTRAL_CYAN))
                 edges += self._pull_arrow(shape, at)
             if self.items and not self.parting():
-                face = self.base.Shape.getElement(self.items[-1])
+                face = self.base.Shape.getElement(self.items[0 if manual else -1])
                 u0, u1, v0, v1 = face.ParameterRange
-                texts.append((face.valueAt((u0 + u1) / 2.0, (v0 + v1) / 2.0), "Faces to Draft", FACES_PINK))
+                spot = face.valueAt((u0 + u1) / 2.0, (v0 + v1) / 2.0)
+                if manual:
+                    spot.z -= face.BoundBox.ZLength * 0.12
+                texts.append((spot, "Faces to Draft", ink if manual else FACES_PINK))
         except Exception as error:
             App.Console.PrintLog("FreeCAD: Draft marks: %s\n" % error)
-        self.overlay.show_marks(edges, NEUTRAL_CYAN, texts)
+        self.overlay.show_marks(edges, ink if manual else NEUTRAL_CYAN, texts)
 
     def _fill(self):
         super()._fill()
@@ -4615,7 +6332,8 @@ class DraftPanel(DressUpPanel):
     def item_names(self):
         if getattr(self, "type_radios", None) and self.parting():
             return ["Edge<%d>" % (i + 1) for i in range(len(self.items))]
-        return ["Face<%d>" % (i + 1) for i in range(len(self.items))]
+        first = 2 if self.plane and self.plane[1].startswith("Face") else 1
+        return ["Face<%d>" % (i + first) for i in range(len(self.items))]
 
     UNIT = "°"
 
@@ -4711,6 +6429,41 @@ def _body_of(obj):
         return None
 
 
+def _show_page(panel):
+    """Lay out the selection group before the first visible checkbox paint."""
+    dress = panel.TYPE in (CHAMFER, FILLET)
+    if dress:
+        try:
+            # Reserve the glyph column before Qt measures the Items group.
+            from . import pmlayout
+            pmlayout._box_icons(panel.tangent.parentWidget())
+        except Exception as error:
+            _fw_log("filletpm.py:items glyph", error)
+    Gui.Control.showDialog(panel)
+    if not dress or panel.closing:
+        return
+    try:
+        from . import propertymanager
+        view = panel.tangent
+        while view is not None and not view.inherits("Gui::TaskView::TaskView"):
+            view = view.parentWidget()
+        if view is None or not panel.tangent.isVisible():
+            return
+        # FreeCAD has attached the task boxes. Place the header on this page
+        # now and let the normal styling pass use the actual field column.
+        propertymanager.style(view)
+        for box in panel.form:
+            w = box
+            while w is not None and w is not view:
+                if w.layout() is not None:
+                    w.layout().activate()
+                if w.inherits("QSint::ActionPanel"):
+                    break
+                w = w.parentWidget()
+    except Exception as error:
+        _fw_log("filletpm.py:initial layout", error)
+
+
 def open_page(feature, transaction=True):
     """Edit an existing fillet or chamfer on its SolidWorks page."""
     body = _body_of(feature)
@@ -4731,8 +6484,19 @@ def open_page(feature, transaction=True):
         panel = PANELS.get(feature.TypeId)
     if body is None or panel is None:
         return False
-    Gui.Control.showDialog(panel(feature.Document, body, feature=feature, transaction=transaction))
+    _show_page(panel(feature.Document, body, feature=feature, transaction=transaction))
     return True
+
+
+def _bore_wall(tip, name):
+    """Uninterrupted cylindrical wall with two circular rims and a seam."""
+    if not name.startswith("Face"):
+        return False
+    face = tip.Shape.getElement(name)
+    if type(face.Surface).__name__ != "Cylinder":
+        return False
+    rims = [e for e in face.Edges if not e.isSeam(face)]
+    return len(rims) == 2 and all(e.isClosed() and type(e.Curve).__name__ == "Circle" for e in rims)
 
 
 def start_new(type_id, doc=None, picks=None):
@@ -4754,13 +6518,48 @@ def start_new(type_id, doc=None, picks=None):
         body = solidbody.adopt(doc)
     if body is None or (body.Tip is None and getattr(body, "BaseFeature", None) is None):
         return False
+    group_row = None
     if picks is None:
         picks = []
-        for entry in Gui.Selection.getSelectionEx(doc.Name):
+        entries = Gui.Selection.getSelectionEx(doc.Name)
+        from . import fmtree
+        original = fmtree.history_row()
+        if original is not None and original.Document is doc:
+            # A through-cut row names a single Fillet target. Its wall on
+            # the current tip supplies both rims. Chamfer waits for a pick.
+            if (type_id == FILLET and original.TypeId == "PartDesign::Pocket"
+                    and len(entries) == 1 and entries[0].Object is body.Tip
+                    and len(entries[0].SubElementNames) == 1
+                    and _bore_wall(body.Tip, entries[0].SubElementNames[0])):
+                group_row = original
+            else:
+                entries = []
+        for entry in entries:
+            if type_id in (FILLET, CHAMFER) and entry.Object.TypeId == "PartDesign::FeatureAdditivePython":
+                from . import fmtree
+                if fmtree.is_rib_highlight(entry.Object, entry.SubElementNames):
+                    # The reference accepts a single Rib1 in Fillet and
+                    # ignores the same row in Chamfer. Preserve manual picks.
+                    if type_id == CHAMFER:
+                        continue
+                    if len(entries) == 1:
+                        group_row = entry.Object
+            if type_id in (FILLET, CHAMFER) and entry.Object.TypeId == DRAFT:
+                from . import fmtree
+                if fmtree.is_draft_outline(entry.Object, entry.SubElementNames):
+                    # The row outlines existing walls. It did not create these
+                    # edges or ask to round every one of them.
+                    picks.append((entry.Object, ""))
+                    continue
             for sub in (entry.SubElementNames or ("",)):
                 picks.append(refplane.resolve(entry.Object, sub))
     Gui.Selection.clearSelection()
-    Gui.Control.showDialog(PANELS[type_id](doc, body, picks))
+    panel = PANELS[type_id](doc, body, picks)
+    if group_row is not None and panel.base is entries[0].Object and panel.items:
+        panel._group_label = group_row.Label
+        panel._group_picks = tuple(panel.items)
+        panel._fill()
+    _show_page(panel)
     return True
 
 

@@ -120,14 +120,17 @@ def callout(view, centre, radius, D, DV):
     """The hole callout text of the assembly feature hole behind a view circle, or None."""
     from . import asmfeature as af
     from . import holespec
-    d, x, y = D.view_frame(view)
-    c3 = DV.model_centre(view) + x * centre.x + y * centre.y
     docs = []
     for o in DV.source_shapes(view):
         if o.Document not in docs:
             docs.append(o.Document)
     for doc in docs:
-        for feat in _features(doc):
+        features = _features(doc)
+        if not features:
+            continue
+        d, x, y = D.view_frame(view)
+        c3 = DV.model_centre(view) + x * centre.x + y * centre.y
+        for feat in features:
             try:
                 kind = getattr(feat, af.FEATURE_PROP)
                 pts = _points(feat)
@@ -161,14 +164,17 @@ def callout(view, centre, radius, D, DV):
 def owner(view, centre, radius, D, DV):
     """The assembly feature whose hole shows the circle (a drill circle or a counterbore / countersink rim), or None."""
     from . import asmfeature as af
-    d, x, y = D.view_frame(view)
-    c3 = DV.model_centre(view) + x * centre.x + y * centre.y
     docs = []
     for o in DV.source_shapes(view):
         if o.Document not in docs:
             docs.append(o.Document)
     for doc in docs:
-        for feat in _features(doc):
+        features = _features(doc)
+        if not features:
+            continue
+        d, x, y = D.view_frame(view)
+        c3 = DV.model_centre(view) + x * centre.x + y * centre.y
+        for feat in features:
             try:
                 if getattr(feat, af.FEATURE_PROP) == "Hole":
                     rs = [float(getattr(feat.Diameter, "Value", feat.Diameter)) / 2.0]

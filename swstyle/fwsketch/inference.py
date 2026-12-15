@@ -75,7 +75,7 @@ def is_axis(geo):
 
 class Shape:
     """Analytic form of the curve types the engine intersects: 'line' or 'circle'."""
-    __slots__ = ("type", "p0", "p1", "infinite", "center", "radius", "full", "a0", "a1", "box")
+    __slots__ = ("type", "p0", "p1", "infinite", "center", "radius", "full", "a0", "a1", "box", "strip")
 
     def __init__(self):
         self.type = None
@@ -290,7 +290,12 @@ def _projected(g, p):
         return None
     try:
         import FreeCAD as App
-        q = g.value(g.parameter(App.Vector(p[0], p[1], 0)))
+        cursor = App.Vector(p[0], p[1], 0)
+        q = g.value(g.parameter(cursor))
+        if type(g) in (Part.ArcOfEllipse, Part.BSplineCurve, Part.ArcOfHyperbola, Part.ArcOfParabola):
+            # A projected stationary point need not be the closest point
+            # on a bounded curve. Include both ends of the sketch entity.
+            q = min(q, g.StartPoint, g.EndPoint, key=cursor.distanceToPoint)
         return (q.x, q.y)
     except Exception:
         return None
@@ -340,15 +345,12 @@ def intersections(a, b):
 def _general(a, b, out):
     """Crossings where one curve is an ellipse, spline or conic (OpenCascade finds them)."""
     try:
-        import FreeCAD as App
-        ga, gb = a[1], b[1]
         if is_axis(a[0]) or is_axis(b[0]):
-            ax, other = (a, gb) if is_axis(a[0]) else (b, ga)
-            d = (1, 0, 0) if ax[0] == H_AXIS else (0, 1, 0)
-            line = Part.Line(App.Vector(0, 0, 0), App.Vector(*d))
-            pts = other.intersectCC(line)
-        else:
-            pts = ga.intersectCC(gb)
+            ax, other = (a, b) if is_axis(a[0]) else (b, a)
+            d = (1, 0) if ax[0] == H_AXIS else (0, 1)
+            out.extend(intersect_line((0, 0), d, other))
+            return
+        pts = a[1].intersectCC(b[1])
         for q in pts:
             out.append((q.X, q.Y) if hasattr(q, "X") else (q.x, q.y))
     except Exception as _fw_err:
@@ -367,6 +369,23 @@ def intersect_line(origin, direction, entry):
         _lines(line, other, out)
     elif other.type == "circle":
         _line_circle(line, other, out)
+    elif entry[1] is not None and not _is(entry[1], Part.Point):
+        # Keep the sketch curve trimmed, extending only the guide. Use
+        # a unit step so short direction vectors still define a line.
+        try:
+            import FreeCAD as App
+            # An infinite OCC line can lose later spline crossings.
+            # Span the curve's bounds with a finite segment instead.
+            unit = mul(direction, 1.0 / length(direction))
+            x0, y0, x1, y1 = _box(*entry)
+            center = ((x0 + x1) * .5, (y0 + y1) * .5)
+            foot = add(origin, mul(unit, dot(sub(center, origin), unit)))
+            span = mul(unit, max(1.0, math.hypot(x1 - x0, y1 - y0)))
+            guide = Part.LineSegment(App.Vector(*sub(foot, span)), App.Vector(*add(foot, span)))
+            for p in entry[1].intersectCC(guide):
+                out.append((p.X, p.Y) if hasattr(p, "X") else (p.x, p.y))
+        except Exception as error:
+            _fw_log("fwsketch/inference.py:guide intersection", error)
     return out
 
 
@@ -398,6 +417,16 @@ def virtual_points(entry, filt=None):
             m = on((s.a0 + s.a1) / 2)
             if not any(dist(q, m) <= tol for q in quadrants):
                 points.append(Candidate(MIDPOINT, m, geo_id))
+    elif filt.quadrants and _is(entry[1], Part.ArcOfEllipse):
+        # An elliptical arc uses the parent ellipse's parameter axes. Keep
+        # only interior quadrants, leaving both ends to endpoint snapping.
+        g = entry[1]
+        step = math.pi / 2
+        start, stop = g.FirstParameter, g.LastParameter
+        for k in range(math.floor(start / step) + 1, math.ceil(stop / step)):
+            t = k * step
+            if start + 1e-12 < t < stop - 1e-12:
+                points.append(Candidate(QUADRANT, xy(g.value(t)), geo_id))
     elif filt.quadrants and _is(entry[1], Part.Ellipse):
         # an ellipse's major and minor axis ends: SolidWorks shows them as points to snap to
         g = entry[1]
@@ -412,8 +441,8 @@ def virtual_points(entry, filt=None):
     return points
 
 
-NEARBY_MIN = 64          # fewer entries than this: no index, the plain loops are as fast
-_GRID = [None]           # (entries list, cell, {cell: [index]}, [index always looked at])
+NEARBY_MIN = 16          # amortize the index over successive pointer moves
+_GRID = [None]           # (entries list, cell, {cell: [index]}, [index always looked at], by_id, long lines, large circles, large ellipses, crossings, large splines)
 
 
 def _box(geo_id, g):
@@ -427,11 +456,36 @@ def _box(geo_id, g):
         return cx - r, cy - r, cx + r, cy + r
     if _is(g, Part.Point):
         return g.X, g.Y, g.X, g.Y
+    if _is(g, Part.BSplineCurve):
+        if s.box:
+            return s.box
+        try:
+            # With positive weights the entire spline is in its poles'
+            # convex hull. Bound it along the axes and across its chord.
+            if not g.isRational() or all(w > 0 for w in g.getWeights()):
+                poles = [(v.x, v.y) for v in g.getPoles()]
+                xs, ys = zip(*poles)
+                box = min(xs), min(ys), max(xs), max(ys)
+                pad = 1e-12 * max(1., *(abs(v) for v in box))
+                dx, dy = xs[-1]-xs[0], ys[-1]-ys[0]
+                size = math.hypot(dx, dy)
+                if size > pad:
+                    nx, ny = -dy/size, dx/size
+                    distances = [x*nx+y*ny for x,y in poles]
+                    s.strip = nx, ny, min(distances)-pad, max(distances)+pad
+                s.box = box[0]-pad, box[1]-pad, box[2]+pad, box[3]+pad
+                return s.box
+        except (AttributeError, RuntimeError, ValueError, TypeError):
+            pass
     try:
         if hasattr(g, "MajorRadius") and not isinstance(g, Part.ArcOfHyperbola):   # a hyperbola runs outside it
             c, r = g.Center, g.MajorRadius
             return c.x - r, c.y - r, c.x + r, c.y + r
         b = g.toShape().BoundBox
+        if isinstance(g, (Part.ArcOfHyperbola, Part.ArcOfParabola)):
+            # The trimmed edge need not contain its selectable reference point.
+            x, y = point_of(g, MID)
+            return min(x, b.XMin), min(y, b.YMin), max(x, b.XMax), max(y, b.YMax)
         return b.XMin, b.YMin, b.XMax, b.YMax
     except Exception:
         return None
@@ -449,47 +503,160 @@ def _grid(entries):
         boxes.append(b)
     known = [b for b in boxes if b is not None]
     if not known:
-        hit = (entries, 1.0, {}, always)
+        hit = (entries, 1.0, {}, always, dict(entries), [], [], [], {}, [])
         _GRID[0] = hit
         return hit
     w = max(max(b[2] for b in known) - min(b[0] for b in known), max(b[3] for b in known) - min(b[1] for b in known))
     cell = max(w / 128.0, 1e-9)
     cells = {}
+    lines, circles, ellipses, splines = [], [], [], []
     for i, b in enumerate(boxes):
         if b is None:
             continue
         i0, j0, i1, j1 = (int(math.floor(b[0] / cell)), int(math.floor(b[1] / cell)),
                           int(math.floor(b[2] / cell)), int(math.floor(b[3] / cell)))
         if (i1 - i0 + 1) * (j1 - j0 + 1) > 256:
+            # Avoid filling thousands of cells. Keep a cheap distance bound
+            # for long lines and circular curves in the sketch plane.
+            geo_id, g = entries[i]
+            s = shape_of(geo_id, g)
+            pad = 1e-12 * max(1.0, *(abs(v) for v in b))
+            if s.type == "line" and not s.infinite:
+                x, y = s.p0
+                dx, dy = s.p1[0] - x, s.p1[1] - y
+                size = math.hypot(dx, dy)
+                if size > 0:
+                    lines.append((i, x, y, dy / size, dx / size, pad))
+                    continue
+            elif s.type == "circle" and (s.full or (g.Axis.x == 0 and g.Axis.y == 0)):
+                circles.append((i, *s.center, s.radius, pad))
+                continue
+            elif _is(g, Part.BSplineCurve) and s.box:
+                splines.append((i, *b, getattr(s, "strip", None)))
+                continue
+            elif isinstance(g, (Part.Ellipse, Part.ArcOfEllipse)):
+                axis = g.Axis
+                if axis.x == 0 and axis.y == 0 and g.MinorRadius > 0:
+                    c = g.Location if hasattr(g, "Location") else g.Center
+                    u = g.XAxis
+                    ellipses.append((i, c.x, c.y, u.x, u.y, g.MinorRadius / g.MajorRadius, g.MinorRadius, pad))
+                    continue
             always.append(i)
             continue
         for ci in range(i0, i1 + 1):
             for cj in range(j0, j1 + 1):
                 cells.setdefault((ci, cj), []).append(i)
-    hit = (entries, cell, cells, always)
+    hit = (entries, cell, cells, always, dict(entries), lines, circles, ellipses, {}, splines)
     _GRID[0] = hit
     return hit
 
 
 def nearby(entries, p, r):
-    """The entries whose box comes within r of p, in their own order: a grid index over the
+    """Potential curve and vertex hits within r of p, in their own order: a grid index over the
     sketch, built once per entries list, so a pointer move in a sketch of thousands of entities
     looks at the few near it."""
     if len(entries) < NEARBY_MIN or not r > 0.0:
         return entries
-    _e, cell, cells, always = _grid(entries)
+    _e, cell, cells, always, _by_id, lines, circles, ellipses, _crossings, splines = _grid(entries)
     if (2.0 * r / cell + 1) ** 2 > 4096:
         return entries
     i0, j0 = int(math.floor((p[0] - r) / cell)), int(math.floor((p[1] - r) / cell))
     i1, j1 = int(math.floor((p[0] + r) / cell)), int(math.floor((p[1] + r) / cell))
     found = set(always)
+    x, y = p[0], p[1]
+    for i, x0, y0, nx, ny, pad in lines:
+        if abs((x - x0) * nx - (y - y0) * ny) <= r + pad:
+            found.add(i)
+    for i, cx, cy, radius, pad in circles:
+        d = math.hypot(x - cx, y - cy)
+        # Centres are selectable vertices even far from the perimeter.
+        if d <= r + pad or abs(d - radius) <= r + pad:
+            found.add(i)
+    for i, left, bottom, right, top, strip in splines:
+        if left-r <= x <= right+r and bottom-r <= y <= top+r:
+            if strip is not None:
+                nx, ny, lo, hi = strip
+                if not lo-r <= x*nx+y*ny <= hi+r:
+                    continue
+            found.add(i)
+    for i, cx, cy, ux, uy, ratio, minor, pad in ellipses:
+        # Compress the major direction until the ellipse is a circle.
+        # This cannot increase distances, so a miss here is a true miss.
+        # Keep the selectable center as well as the complete parent curve.
+        dx, dy = x - cx, y - cy
+        reach = r + pad
+        if ((abs(dx) <= reach and abs(dy) <= reach) or
+                abs(math.hypot((dx*ux + dy*uy)*ratio, dy*ux - dx*uy) - minor) <= reach):
+            found.add(i)
     for ci in range(i0, i1 + 1):
         for cj in range(j0, j1 + 1):
             found.update(cells.get((ci, cj), ()))
     return [entries[i] for i in sorted(found)]
 
 
-def find_point_candidate(entries, query):
+def _strip_overlap(strip, other, margin):
+    """Test the other spline's pole bounds along this spline's normal."""
+    if not _is(other[1], Part.BSplineCurve):
+        return True
+    shape = shape_of(*other)
+    second = getattr(shape, "strip", None)
+    if not second or not shape.box:
+        return True
+    nx, ny, low, high = strip
+    ux, uy, a, b = second
+    if nx * ux + ny * uy < 0:
+        ux, uy, a, b = -ux, -uy, -b, -a
+    # n dot point = u dot point + (n - u) dot point. Bound the
+    # second term using the axis-aligned box even for unequal slopes.
+    x0, y0, x1, y1 = shape.box
+    dx, dy = nx - ux, ny - uy
+    left = a + min(dx*x0, dx*x1) + min(dy*y0, dy*y1)
+    right = b + max(dx*x0, dx*x1) + max(dy*y0, dy*y1)
+    return left <= high + margin and right >= low - margin
+
+
+def crossing_candidates(entries, entry):
+    """Conservatively query the full hovered curve, not the pointer radius."""
+    if len(entries) < NEARBY_MIN:
+        return entries
+    try:
+        bounds = _box(*entry)
+        if bounds is None:
+            return entries
+        left, bottom, right, top = bounds
+        center = ((left + right) * .5, (bottom + top) * .5)
+        radius = math.hypot(right - left, top - bottom) * .5
+        # The grid spans the sketch in 128 cells. Cover analytic intersection
+        # tolerances even when the other curve is much longer than this one.
+        extent = 128. * _grid(entries)[1]
+        margin = max(1e-6, 4. * _tol(max(map(abs, bounds)) + extent))
+        nearby_entries = nearby(entries, center, radius + margin)
+        if _is(entry[1], Part.BSplineCurve):
+            strip = getattr(shape_of(*entry), "strip", None)
+            if strip:
+                return [other for other in nearby_entries if _strip_overlap(strip, other, margin)]
+        return nearby_entries
+    except (AttributeError, RuntimeError, TypeError, ValueError, OverflowError):
+        return entries
+
+
+def _near_crossings(entries, a, b):
+    # Only the kernel-based pairs need caching. Tie their lifetime to the
+    # exact same geometry snapshot as the grid, including empty results.
+    hit = _GRID[0]
+    if (len(entries) < NEARBY_MIN or hit is None or hit[0] is not entries or
+            (shape_of(*a).type is not None and shape_of(*b).type is not None)):
+        return intersections(a, b)
+    cache = hit[8]
+    key = a[0], id(a[1]), b[0], id(b[1])
+    if key not in cache:
+        if len(cache) >= 512:
+            cache.clear()
+        cache[key] = tuple(intersections(a, b))
+    return cache[key]
+
+
+def find_point_candidate(entries, query, *, vertex_allowed=None, near_curves=None, candidates=None):
     """entries: list of (geo_id, geometry). Best point within query.radius, or an invalid candidate.
     Nearest first; at equal distance Vertex > Midpoint > Intersection > Quadrant. An end point
     within query.radius of the nearest midpoint, quadrant or intersection wins over it."""
@@ -512,17 +679,25 @@ def find_point_candidate(entries, query):
 
     f = query.filter
     every = entries
-    entries = nearby(entries, query.cursor, query.radius)
+    # Virtual points use woken IDs, and a supplied intersection list has
+    # already been projected. Only the other cases need a local search.
+    if f.vertices or (f.intersections and near_curves is None):
+        entries = nearby(entries, query.cursor, query.radius) if candidates is None else candidates
     if f.vertices:
-        if query.include_axes:
+        if query.include_axes and (vertex_allowed is None or vertex_allowed(ROOT, None, START)):
             consider(Candidate(VERTEX, (0.0, 0.0), ROOT, START))
         for geo_id, g in entries:
             if g is None or is_axis(geo_id):
                 continue
             for pos in vertex_positions(g):
+                # Apply tool and snap switches before ranking. A disabled
+                # vertex must not displace an enabled point or midpoint.
+                if vertex_allowed is not None and not vertex_allowed(geo_id, g, pos):
+                    continue
                 consider(Candidate(VERTEX, point_of(g, pos), geo_id, pos))
-    if f.midpoints or f.quadrants:
-        by_id = dict(every)
+    if query.woken and (f.midpoints or f.quadrants):
+        # Use the same geometry snapshot as the spatial index.
+        by_id = _grid(every)[4] if len(every) >= NEARBY_MIN else dict(every)
         for geo_id in query.woken:
             if geo_id in by_id:
                 for c in virtual_points((geo_id, by_id[geo_id]), f):
@@ -533,17 +708,20 @@ def find_point_candidate(entries, query):
             for axis in (H_AXIS, V_AXIS):
                 if distance_to_curve(axis, None, query.cursor) <= query.radius:
                     near.append((axis, None))
-        for e in entries:
-            if len(near) >= MAX_NEAR_CURVES:
-                break
-            if is_axis(e[0]) or beyond(e[0], e[1], query.cursor, query.radius):
-                continue
-            d = distance_to_curve(e[0], e[1], query.cursor)
-            if 0.0 <= d <= query.radius:
-                near.append(e)
+        if near_curves is not None:
+            near.extend(near_curves[:MAX_NEAR_CURVES-len(near)])
+        else:
+            for e in entries:
+                if len(near) >= MAX_NEAR_CURVES:
+                    break
+                if is_axis(e[0]) or beyond(e[0], e[1], query.cursor, query.radius):
+                    continue
+                d = distance_to_curve(e[0], e[1], query.cursor)
+                if 0.0 <= d <= query.radius:
+                    near.append(e)
         for i in range(len(near)):
             for j in range(i + 1, len(near)):
-                for p in intersections(near[i], near[j]):
+                for p in _near_crossings(every, near[i], near[j]):
                     consider(Candidate(INTERSECTION, p, near[i][0], NONE, near[j][0]))
     b, v = best[0], vertex[0]
     if b.valid() and b.kind != VERTEX and v.valid() and dist(v.position, b.position) <= query.radius:
@@ -553,17 +731,21 @@ def find_point_candidate(entries, query):
     return b
 
 
-def find_curve_candidate(entries, query):
+def find_curve_candidate(entries, query, *, near_curves=None, candidates=None):
     best = Candidate()
     if not query.radius > 0.0:
         return best
-    for geo_id, g in nearby(entries, query.cursor, query.radius):
+    if candidates is None:
+        candidates = nearby(entries, query.cursor, query.radius)
+    for geo_id, g in candidates:
         if g is None or is_axis(geo_id) or beyond(geo_id, g, query.cursor, query.radius):
             continue
         c = closest_point(geo_id, g, query.cursor)
         if c is None:
             continue
         d = dist(c, query.cursor)
+        if near_curves is not None and len(near_curves) < MAX_NEAR_CURVES and d <= query.radius:
+            near_curves.append((geo_id, g))
         if d <= query.radius and (not best.valid() or d < best.distance):
             best = Candidate(CURVE, c, geo_id)
             best.distance = d

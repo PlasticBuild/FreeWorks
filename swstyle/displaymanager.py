@@ -71,13 +71,18 @@ def open_library(mode):
     return None
 
 
-def _params():
+def _params(prefix=None):
+    # 26.3's renderer and theme store the native lights in LightSources.
+    # The parent may still hold an older color, even while a white light is on.
+    if (prefix in ENABLE or prefix == "AmbientLight") and tuple(map(int, App.Version()[:2])) >= (26, 3):
+        from . import style
+        return App.ParamGet(style.LIGHTS)
     return App.ParamGet(VIEW)
 
 
-def _has(kind, key):
+def _has(p, kind, key):
     try:
-        return any(k == key for t, k, v in _params().GetContents() or () if t == kind)
+        return any(k == key for t, k, v in p.GetContents() or () if t == kind)
     except Exception:
         return False
 
@@ -150,29 +155,29 @@ def from_lonlat(lon, lat):
 def light(name):
     """{'on', 'brightness' (0-100), 'colour' (r, g, b), 'direction' or None} of a light."""
     prefix, node_name = next((p, n) for t, p, n in LIGHTS if t == name)
-    p = _params()
+    p = _params(prefix)
     lights, env = _nodes()
     node = lights.get(node_name) if node_name is not None else None
     out = {}
     if prefix == "AmbientLight":
         out["on"] = True
-        out["brightness"] = p.GetInt("AmbientLightIntensity", 0) if _has("Integer", "AmbientLightIntensity") else \
+        out["brightness"] = p.GetInt("AmbientLightIntensity", 0) if _has(p, "Integer", "AmbientLightIntensity") else \
             int(round((env.ambientIntensity.getValue() if env is not None else 0.2) * 100))
-        out["colour"] = _unpack(p.GetUnsigned("AmbientLightColor")) if _has("Unsigned Long", "AmbientLightColor") else \
+        out["colour"] = _unpack(p.GetUnsigned("AmbientLightColor")) if _has(p, "Unsigned Long", "AmbientLightColor") else \
             (tuple(env.ambientColor.getValue().getValue()) if env is not None else (1.0, 1.0, 1.0))
         out["direction"] = None
         return out
     key = ENABLE[prefix]
-    out["on"] = p.GetBool(key) if _has("Boolean", key) else (bool(node.on.getValue()) if node is not None
+    out["on"] = p.GetBool(key) if _has(p, "Boolean", key) else (bool(node.on.getValue()) if node is not None
                                                               else prefix != "Backlight")
     k = prefix + "Intensity"
-    out["brightness"] = p.GetInt(k, 0) if _has("Integer", k) else \
+    out["brightness"] = p.GetInt(k, 0) if _has(p, "Integer", k) else \
         int(round((node.intensity.getValue() if node is not None else 1.0) * 100))
     k = prefix + "Color"
-    out["colour"] = _unpack(p.GetUnsigned(k)) if _has("Unsigned Long", k) else \
+    out["colour"] = _unpack(p.GetUnsigned(k)) if _has(p, "Unsigned Long", k) else \
         (tuple(node.color.getValue().getValue()) if node is not None else (1.0, 1.0, 1.0))
     k = prefix + "Direction"
-    d = _direction(p.GetString(k)) if _has("String", k) else None
+    d = _direction(p.GetString(k)) if _has(p, "String", k) else None
     if d is None and node is not None:
         d = tuple(node.direction.getValue().getValue())
     out["direction"] = d
@@ -181,7 +186,7 @@ def light(name):
 
 def set_light(name, on=None, brightness=None, colour=None, direction=None):
     prefix = next(p for t, p, n in LIGHTS if t == name)
-    p = _params()
+    p = _params(prefix)
     if on is not None and prefix in ENABLE:
         p.SetBool(ENABLE[prefix], bool(on))
     if brightness is not None:
@@ -190,18 +195,20 @@ def set_light(name, on=None, brightness=None, colour=None, direction=None):
         p.SetUnsigned(prefix + "Color", _pack(colour))
     if direction is not None and prefix != "AmbientLight":
         p.SetString(prefix + "Direction", "(%.6f,%.6f,%.6f)" % tuple(direction))
+        from . import style
+        style.signals.light_directions.emit()
 
 
 def _saved(prefix):
     """The light's parameters as they are now (to put back on Cancel): [(kind, key, value or None)]."""
     keys = [("Boolean", ENABLE.get(prefix)), ("Integer", prefix + "Intensity"),
             ("Unsigned Long", prefix + "Color"), ("String", prefix + "Direction")]
-    have = {(t, k): v for t, k, v in _params().GetContents() or ()}
+    have = {(t, k): v for t, k, v in _params(prefix).GetContents() or ()}
     return [(t, k, have.get((t, k))) for t, k in keys if k]
 
 
-def _restore(saved):
-    p = _params()
+def _restore(saved, prefix=None):
+    p = _params(prefix)
     for kind, key, value in saved:
         if value is None:
             {"Boolean": p.RemBool, "Integer": p.RemInt, "Unsigned Long": p.RemUnsigned,
@@ -209,6 +216,9 @@ def _restore(saved):
         else:
             {"Boolean": p.SetBool, "Integer": p.SetInt, "Unsigned Long": p.SetUnsigned,
              "String": p.SetString}[kind](key, value)
+    if prefix in ENABLE:
+        from . import style
+        style.signals.light_directions.emit()
 
 
 class LightPanel:
@@ -312,7 +322,7 @@ class LightPanel:
         # (that brings FreeCAD's default, not what the view showed), so the values are set back.
         s = self.start
         set_light(self.name, on=s["on"], brightness=s["brightness"], colour=s["colour"], direction=s["direction"])
-        _restore([x for x in self.saved if x[2] is not None])
+        _restore([x for x in self.saved if x[2] is not None], self.prefix)
         if self.terms is not None:
             from . import lightterms
             lightterms.set_builtin_terms(self.prefix, ambient=self.terms[0], specularity=self.terms[1])

@@ -67,6 +67,11 @@ def _sketch_picked():
             obj, subs = child, []
     if subs or obj.TypeId != "Sketcher::SketchObject":
         return None
+    # The brief selection used to launch an extrusion isn't a request
+    # to move the sketch. Keep the drag handles out of the preview.
+    from . import featureflow
+    if featureflow.handing_off(obj):
+        return None
     return obj
 
 
@@ -196,13 +201,13 @@ class _Triad:
         self._hook()
 
     def clear(self):
-        if self.sep is not None and self.view is not None and _alive(self.view):
+        if self.sep is not None and self.view is not None:
             try:
-                self.view.getSceneGraph().removeChild(self.sep)
+                instant3d._detach_overlay(self.view, self.sep)
             except Exception as _fw_err:
                 _fw_log("sketchtriad.py:190", _fw_err)
         self._unhook()
-        self.sep = self.parts = self.sketch = self.key = None
+        self.view = self.sep = self.parts = self.sketch = self.key = None
         self.hover = None
 
     def _set_hover(self, arm):
@@ -229,7 +234,7 @@ class _Triad:
 
     # ---------------------------------------------------------------- the pointer
     def _hook(self):
-        widget = instant3d._viewport()
+        widget = instant3d._pointer_viewport(self)
         if widget is None or widget is self.widget:
             return
         self._unhook()

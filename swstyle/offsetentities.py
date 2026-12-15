@@ -107,41 +107,70 @@ def _same(a, b):
     return (a - b).Length < 1e-6
 
 
+def _endpoint_lookup(geometry, ids):
+    """Preserve pick order at branches. Cells only narrow the exact 3D test."""
+    ends = {g: _ends(geometry[g]) for g in ids}
+    if len(ends) <= 8:
+        def nearby(p, skip):
+            return [g for g, (a, b) in ends.items()
+                    if g not in skip and (_same(p, a) or _same(p, b))]
+        return nearby
+
+    def cell(p):
+        return math.floor(p.x * 5e5), math.floor(p.y * 5e5)
+
+    cells = {}
+    for rank, (g, pair) in enumerate(ends.items()):
+        for q in pair:
+            cells.setdefault(cell(q), []).append((rank, g, q))
+
+    def nearby(p, skip):
+        x, y = cell(p)
+        hits = set()
+        for i in (x-1, x, x+1):
+            for j in (y-1, y, y+1):
+                for rank, g, q in cells.get((i, j), ()):
+                    if g not in skip and _same(p, q):
+                        hits.add((rank, g))
+        return [g for _, g in sorted(hits)]
+    return nearby
+
+
 def connected(sketch, geos):
     """Select chain: the picked entities and every line or arc joined to them end to end."""
     geometry = sketch.Geometry
     out = list(dict.fromkeys(geos))
-    # model edges come as whole loops already (convertentities.expand); only sketch entities grow here
+    # Model edges come as whole loops. Only sketch entities grow here.
     todo = [g for g in out if g >= 0 and _kind(geometry[g]) in ("line", "arc")]
+    if not todo:
+        return out
+    nearby = _endpoint_lookup(geometry, (i for i, geo in enumerate(geometry)
+                                        if _kind(geo) in ("line", "arc")))
+    seen = set(out)
     while todo:
         g = todo.pop()
         for p in _ends(geometry[g]):
-            for h, other in enumerate(geometry):
-                if h in out or _kind(other) not in ("line", "arc"):
-                    continue
-                if sketch.getConstruction(h) != sketch.getConstruction(g):
-                    continue
-                if any(_same(p, q) for q in _ends(other)):
+            for h in nearby(p, seen):
+                if sketch.getConstruction(h) == sketch.getConstruction(g):
                     out.append(h)
+                    seen.add(h)
                     todo.append(h)
     return out
 
 
 def chains(sketch, geos):
     """The picked entities as chains: [(items, closed)], items [(geo, reversed)] in walking order."""
-    geometry = _Geometry(sketch)
+    geometry = sketch if isinstance(sketch, _Geometry) else _Geometry(sketch)
     out = []
     rest = []
-    for g in geos:
+    for g in dict.fromkeys(geos):
         kind = _kind(geometry[g])
         if kind == "circle":
             out.append(([(g, False)], True))
         elif kind in ("line", "arc"):
             rest.append(g)
 
-    def neighbours(p, skip):
-        return [h for h in rest if h not in skip and any(_same(p, q) for q in _ends(geometry[h]))]
-
+    neighbours = _endpoint_lookup(geometry, rest)
     used = set()
     while len(used) < len(rest):
         left = [g for g in rest if g not in used]
@@ -159,7 +188,7 @@ def chains(sketch, geos):
         first = _ends(geometry[start])[1 if rev else 0]
         here = _ends(geometry[start])[0 if rev else 1]
         while True:
-            nxt = [h for h in neighbours(here, used)]
+            nxt = neighbours(here, used)
             if not nxt:
                 break
             h = nxt[0]
@@ -177,10 +206,19 @@ class _Geometry:
     """sketch.Geometry indexed by geo id, model edges (negative ids) included."""
 
     def __init__(self, sketch):
+        # Each access to Sketch.Geometry copies every entity. Keep a
+        # snapshot for this read-only plan, never across sketch edits.
+        self.Geometry = sketch.Geometry
         self.sketch = sketch
 
+    @property
+    def ExternalGeo(self):
+        if not hasattr(self, "_external"):
+            self._external = self.sketch.ExternalGeo
+        return self._external
+
     def __getitem__(self, g):
-        return _geo(self.sketch, g)
+        return _geo(self, g)
 
 
 # --------------------------------------------------------------------------- offset curves
@@ -376,26 +414,46 @@ class FollowerWatch:
             return
         if not engine:
             return
-        prefix = ".Constraints." + DIMENSION_NAME
-        dangling = [(path, expr[len(".Constraints."):]) for path, expr in engine if expr.startswith(prefix)]
-        if not dangling:
+        # Only _tie_dimensions creates these direct, hidden distance links.
+        # A formula starting with .Constraints.Offset can be a user expression.
+        prefix = ".Constraints."
+        links = {}
+        for path, expr in engine:
+            if not path.startswith(prefix + DIMENSION_NAME) or not expr.startswith(prefix):
+                continue
+            # Renaming the visible dimension updates the expression but
+            # leaves the hidden follower's Offset[digits]_t[digits] name.
+            name = path[len(prefix):]
+            group, marker, number = name[len(DIMENSION_NAME):].partition("_t")
+            if not marker or not number.isdecimal() or (group and not group.isdecimal()):
+                continue
+            master = expr[len(prefix):]
+            # Accept a plain dimension name only, never a calculation.
+            if master.replace(" ", "_").isidentifier():
+                links[name] = (path, master)
+        if not links:
             return
-        names = {c.Name for c in obj.Constraints if c.Name}
-        gone = [(path, name) for path, name in dangling if name not in names]
-        if not gone:
+        constraints = obj.Constraints
+        names = {c.Name for c in constraints if c.Name}
+        if all(master in names for _, master in links.values()):
+            return
+        mine = [i for i, c in enumerate(constraints)
+                if c.Name in links and links[c.Name][1] not in names
+                and c.Type in ("Distance", "DistanceX", "DistanceY")
+                and c.Second is not None and c.Second > -2000
+                and getattr(c, "InVirtualSpace", False)]
+        if not mine:
             return
         self.busy = True
         try:
-            for path, _name in gone:
-                try:
-                    obj.setExpression(path, None)
-                except Exception as _fw_err:
-                    _fw_log("offsetentities.py:392", _fw_err)
-            lost = {name for _path, name in gone}
-            mine = sorted((i for i, c in enumerate(obj.Constraints)
-                           if c.Name and any(c.Name.startswith(n + "_t") for n in lost)), reverse=True)
-            if mine:
-                obj.delConstraints(mine) if hasattr(obj, "delConstraints") else [obj.delConstraint(i) for i in mine]
+            mine.reverse()
+            for i in mine:
+                obj.setExpression(links[constraints[i].Name][0], None)
+            if hasattr(obj, "delConstraints"):
+                obj.delConstraints(mine)
+            else:
+                for i in mine:
+                    obj.delConstraint(i)
         except Exception as error:
             App.Console.PrintLog("FreeCAD offset followers: %s\n" % error)
         finally:
@@ -436,6 +494,7 @@ def plan_offset(sketch, geos, distance, reverse=False, bidirectional=False, sele
     if distance <= TOL:
         raise OffsetError("The offset distance must be more than zero.")
     picked = connected(sketch, geos) if select_chain else list(geos)
+    sketch = _Geometry(sketch)
     groups = chains(sketch, picked)
     if not groups:
         raise OffsetError("Select lines, arcs or circles to offset.")
@@ -445,6 +504,26 @@ def plan_offset(sketch, geos, distance, reverse=False, bidirectional=False, sele
         sides = [s * distance] + ([-s * distance] if bidirectional else [])
         plans.append((items, closed, [(d, offset_chain(sketch, items, closed, d)) for d in sides]))
     return plans
+
+
+def _line_constraints(sketch, constraints):
+    # Parallel and point-to-line dimensions each remove one degree of
+    # freedom. Keep a group only when every member was independent.
+    before, bad = dimtools.state(sketch)
+    if not bad and before >= len(constraints):
+        start = len(sketch.Constraints)
+        try:
+            ids = list(sketch.addConstraint(constraints))
+            if (sketch.solve() == 0 and not dimtools._flagged(sketch)[0]
+                    and before - sketch.DoF == len(constraints)
+                    and ids == list(range(start, start + len(constraints)))):
+                return ids
+        except Exception as error:
+            _fw_log("offsetentities.batch", error)
+        # Restore the original order of individual attempts on a conflict.
+        dimtools._drop(sketch, range(start, len(sketch.Constraints)))
+        sketch.solve()
+    return [dimtools.attempt(sketch, c) for c in constraints]
 
 
 def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=None,
@@ -476,18 +555,27 @@ def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=
             if cons:
                 sketch.addConstraint(cons)
             # SolidWorks' Offset relation: parallel lines, shared centres
-            for (p, base, _r, _t), g in zip(parts, ids):
-                if _kind(p) == "line":
-                    held = dimtools.attempt(sketch, C("Parallel", g, base))
-                else:
-                    held = dimtools.attempt(sketch, C("Coincident", g, 3, base, 3))
-                if base < 0:        # offset from a model edge: SolidWorks' one Offset Entities relation
-                    _name_relation(sketch, held)
+            batch = n >= 4 and all(base >= 0 and _kind(p) == "line" and not tangent
+                                   for p, base, _, tangent in parts)
+            if batch:
+                _line_constraints(sketch, [C("Parallel", g, part[1]) for part, g in zip(parts, ids)])
+            else:
+                for (p, base, _r, _t), g in zip(parts, ids):
+                    if _kind(p) == "line":
+                        held = dimtools.attempt(sketch, C("Parallel", g, base))
+                    else:
+                        held = dimtools.attempt(sketch, C("Coincident", g, 3, base, 3))
+                    if base < 0:        # offset from a model edge: SolidWorks' one Offset Entities relation
+                        _name_relation(sketch, held)
             if not dimensions or (arc_caps and side_index == 1):
                 continue
-            dists = []
-            for (p, base, _r, _t), g in sorted(zip(parts, ids), key=lambda x: _kind(x[0][0]) != "line"):
-                dists.append(dimtools.attempt(sketch, _distance(sketch, base, g, abs(d))))
+            if batch:
+                dists = _line_constraints(sketch, [_distance(sketch, part[1], g, abs(d))
+                                                   for part, g in zip(parts, ids)])
+            else:
+                dists = []
+                for (p, base, _r, _t), g in sorted(zip(parts, ids), key=lambda x: _kind(x[0][0]) != "line"):
+                    dists.append(dimtools.attempt(sketch, _distance(sketch, base, g, abs(d))))
             if not closed:
                 for k, at_end in ((0, False), (n - 1, True)):
                     base, rev = items[k]

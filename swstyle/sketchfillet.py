@@ -26,7 +26,7 @@ import math
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
+from . import pmlength
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 
@@ -76,21 +76,50 @@ def _params():
     return App.ParamGet(PARAMS)
 
 
-def corner_at(sketch, point):
-    """(geo, pos) of a line end at point that meets another curve's end there, else None."""
-    ends = []
-    for g, geo in enumerate(sketch.Geometry):
+def _corner_groups(sketch, points, geometry):
+    # A single endpoint scan serves every selected corner. Only compare
+    # points close enough in X, then check the full distance.
+    from bisect import bisect_left, bisect_right
+    targets = sorted((p.x, i) for i, p in enumerate(points))
+    xs = [x for x, _ in targets]
+    groups = [[] for _ in targets]
+    if not targets:
+        return groups
+    for g, geo in enumerate(geometry):
         kind = dimtools._kind(geo)
         if kind not in ("line", "arc"):
             continue
         for pos in (1, 2):
-            if (sketch.getPoint(g, pos) - point).Length < TOL:
-                ends.append((g, pos, kind))
-    if len(ends) < 2:
+            end = sketch.getPoint(g, pos)
+            x = end.x
+            if x < xs[0] - TOL or x > xs[-1] + TOL:
+                continue
+            for k in range(bisect_left(xs, x - TOL), bisect_right(xs, x + TOL)):
+                i = targets[k][1]
+                if (end - points[i]).Length < TOL:
+                    groups[i].append((g, pos, kind))
+    return [_profile_pair(sketch, ends) for ends in groups]
+
+
+def _corner_edges(sketch, point, geometry):
+    return _corner_groups(sketch, [point], geometry)[0]
+
+
+def _profile_pair(sketch, ends):
+    visible = [e for e in ends if not sketch.getConstruction(e[0])]
+    # Construction diagonals and the sharp extensions of earlier fillets
+    # can meet the next corner. Prefer the two real profile edges.
+    if len(visible) == 2:
+        return visible, len(ends) > 2
+    # Never turn construction guides into disconnected profile arcs.
+    return [], False
+
+
+def corner_at(sketch, point):
+    ends, _ = _corner_edges(sketch, point, sketch.Geometry)
+    if not ends:
         return None
-    lines = [e for e in ends if e[2] == "line"]
-    g, pos, _ = (lines or ends)[0]
-    return g, pos
+    return next((e[:2] for e in ends if e[2] == "line"), ends[0][:2])
 
 
 def _corner_of_lines(sketch, a, b):
@@ -110,14 +139,10 @@ def too_large(sketch, corners, radius):
     20 mm side). FreeCAD makes them anyway and the sketch no longer solves; SolidWorks keeps the
     sketch as it was. Only corners where two lines meet are measured."""
     used = {}
-    for point in corners:
-        ends = []
-        for g, geo in enumerate(sketch.Geometry):
-            if dimtools._kind(geo) != "line":
-                continue
-            for pos in (1, 2):
-                if (sketch.getPoint(g, pos) - point).Length < TOL:
-                    ends.append((g, pos))
+    geometry = sketch.Geometry
+    corners = list(corners)
+    for point, (candidates, _) in zip(corners, _corner_groups(sketch, corners, geometry)):
+        ends = [e[:2] for e in candidates if e[2] == "line"]
         if len(ends) != 2:
             continue
         (a, pa), (b, pb) = ends
@@ -133,7 +158,7 @@ def too_large(sketch, corners, radius):
         used[a] = used.get(a, 0.0) + cut
         used[b] = used.get(b, 0.0) + cut
     for g, cut in used.items():
-        if cut >= sketch.Geometry[g].length() - 1e-6:
+        if cut >= geometry[g].length() - 1e-6:
             return True
     return False
 
@@ -148,24 +173,74 @@ def equal_chain():
         return False
 
 
+def _polygon_guides(sketch, corners):
+    import Part
+    from . import polygonpm
+    geometry = sketch.Geometry
+    if not any(isinstance(g, Part.Circle) for g in geometry):
+        return None
+    groups = _corner_groups(sketch, corners, geometry)
+    if not groups or any(len(pair) != 2 for pair, _ in groups):
+        return None
+    ends = [(i, pos) for pair, _ in groups for i, pos, _ in pair]
+    mapping = polygonpm.profile_guides(sketch, geometry, ends)
+    if mapping:
+        return ends, mapping
+
+
+def _guided_fillets(sketch, corners, radius, each, guides):
+    # Keep the polygon relations on full-length construction sides and
+    # attach the trimmed profile only after the tangent arcs are in place.
+    geometry = sketch.Geometry
+    import Part
+    guides, (source, release) = guides
+    for k in release:
+        sketch.delConstraint(k)
+    sides = {}
+    for i in sorted(source):
+        if source[i] != i:
+            sides[i] = i
+            continue
+        sketch.toggleConstruction(i)
+        sides[i] = sketch.addGeometry(Part.LineSegment(geometry[i].StartPoint, geometry[i].EndPoint), False)
+    C = dimtools._constraint
+    sketch.addConstraint([C("Coincident", sides[a], pa, sides[b], pb)
+                          for (a, pa), (b, pb) in zip(guides[::2], guides[1::2])])
+    arcs, failed = make_fillets(sketch, corners, radius, False, each)
+    if not failed:
+        sketch.addConstraint([C("PointOnObject", new, pos, source[i]) if (i, pos) in guides
+                              else C("Coincident", new, pos, i, pos)
+                              for i, new in sides.items() for pos in (1, 2)
+                              if i != new or (i, pos) in guides])
+    return arcs, failed
+
+
 def make_fillets(sketch, corners, radius, keep_corners=True, each=False):
     """Fillets every corner (points in sketch coordinates); (arcs made, corners that failed)."""
     arcs, failed = [], 0
     for point in corners:
-        found = corner_at(sketch, point)
-        if found is None:
+        geometry = sketch.Geometry
+        ends, explicit = _corner_edges(sketch, point, geometry)
+        if not ends:
             failed += 1
             continue
-        before = len(sketch.Geometry)
+        found = next((e for e in ends if e[2] == "line"), ends[0])
+        before = len(geometry)
         keep = bool(keep_corners)
         if keep and constrained_only() and not corner_constraints(sketch, point):
             keep = False            # nothing holds the corner: no point is left there (SolidWorks)
         try:
-            sketch.fillet(found[0], found[1], float(radius), True, keep)
+            if explicit:
+                (a, pa, _), (b, pb, _) = ends
+                sketch.fillet(a, b, sketch.getPoint(a, 3 - pa), sketch.getPoint(b, 3 - pb),
+                              float(radius), True, keep)
+            else:
+                sketch.fillet(found[0], found[1], float(radius), True, keep)
         except Exception:
             failed += 1
             continue
-        new = [g for g in range(before, len(sketch.Geometry)) if dimtools._kind(sketch.Geometry[g]) == "arc"]
+        geometry = sketch.Geometry
+        new = [g for g in range(before, len(geometry)) if dimtools._kind(geometry[g]) == "arc"]
         if new:
             arcs.append(new[-1])
         else:
@@ -196,6 +271,95 @@ def ask_losing(text=LOSING):
     return box.exec() == QtWidgets.QMessageBox.Yes
 
 
+def _selected_corners(sketch, subs, lines_only=False):
+    """Match picked profile edges at shared endpoints, preserving Direction 1."""
+    if not subs:
+        return [], None
+    geometry = sketch.Geometry
+    curves, vertices = {}, []
+    kinds = ("line",) if lines_only else ("line", "arc")
+    for item in relationspm.items_of(sketch, subs, geometry=geometry, edge_names=False):
+        if item.geo < 0:
+            continue
+        if item.pos in (1, 2):
+            vertices.append(sketch.getPoint(item.geo, item.pos))
+        elif item.pos == relationspm.NONE and not sketch.getConstruction(item.geo) and \
+                dimtools._kind(geometry[item.geo]) in kinds:
+            curves.setdefault(item.geo, len(curves))
+    points = vertices + [sketch.getPoint(g, pos) for g in curves for pos in (1, 2)]
+    matches = {}
+    for k, (pair, _) in enumerate(_corner_groups(sketch, points, geometry)):
+        if len(pair) != 2 or any(kind not in kinds for _, _, kind in pair):
+            continue
+        a, b = pair[0][0], pair[1][0]
+        if a == b:
+            continue
+        key = tuple(sorted((g, pos) for g, pos, _ in pair))
+        if k < len(vertices):
+            matches.setdefault(key, ((-1, k), points[k], None))
+        elif a in curves and b in curves:
+            if curves[a] > curves[b]:
+                a, b = b, a
+            matches.setdefault(key, ((curves[a], curves[b]), points[k], a))
+    ordered = sorted(matches.values(), key=lambda match: match[0])
+    pending = next(iter(curves)) if len(curves) == 1 else None
+    return [(point, first) for _, point, first in ordered], pending
+
+
+class _CornerList(QtWidgets.QListWidget):
+    """Keep original sketch coordinates when the part's units change."""
+
+    def __init__(self, parent, doc):
+        super().__init__(parent)
+        self._doc = doc
+        self._display = None
+        self.setProperty(pmlength.KEEP, True)
+        pmlength.watch_view_editor(self)
+
+    def _refresh_document_units(self, active=None, display=None, precision=None):
+        unit = display if active is self._doc and display else pmlength.unit(self._doc)
+        settings = (unit, pmlength._places(self._doc, "length", precision))
+        if self._display == settings:
+            return
+        self._display = settings
+        for i in range(self.count()):
+            self._describe(self.item(i))
+
+    def _describe(self, item):
+        (symbol, scale), digits = self._display
+        x, y, label = item.data(QtCore.Qt.UserRole)
+        values = [pmlength._shown(v / scale, digits, converted=True) + symbol for v in (x,y)]
+        corner = "Corner at (%s, %s)" % tuple(values)
+        item.setText(label or corner)
+        item.setToolTip(corner)
+
+    def add_point(self, point, label=""):
+        self._refresh_document_units()
+        item = QtWidgets.QListWidgetItem()
+        item.setData(QtCore.Qt.UserRole, [point.x, point.y, label])
+        self._describe(item)
+        self.addItem(item)
+
+
+def _take_sizes(page, *boxes):
+    # The check has NoFocus and can arrive without a focus-out event.
+    # With arithmetic enabled the line editor has no native validator.
+    for box in boxes:
+        if box.isHidden() or not box.isEnabled():
+            continue
+        if not box._valid_entry():
+            from . import pmvalues
+            reason = pmvalues._range_text(box, box.parse(box.text())) or box._invalid_example
+            page.show_note(reason, True)
+            box.setFocus()
+            box.selectAll()
+            return False
+        if box._typed_size or box.lineEdit().isModified():
+            box.interpretText()
+    page.show_note("")
+    return True
+
+
 class SketchFilletPage(sketchtoolpm.ToolPage):
     TITLE = "Sketch Fillet"
     ICON = "SKETCH_FILLET"
@@ -206,7 +370,7 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
         self.corners = []
         self._first_line = None
         g = self.group("Entities to Fillet")
-        self.list = QtWidgets.QListWidget(g.body)
+        self.list = _CornerList(g.body, self.doc)
         self.list.setObjectName("SWSelectedEntities")
         self.list.setFixedHeight(90)
         g.content.addWidget(self.list)
@@ -214,10 +378,9 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
         hint.setWordWrap(True)
         g.content.addWidget(hint)
         g = self.group("Fillet Parameters")
-        self.radius = unitbox.UnitSpinBox(g.body)
-        self.radius.setRange(0.001, 1e6)
-        self.radius.setDecimals(3)
-        self.radius.setSuffix(" mm")
+        from .filletpm import _spin
+        self.radius = _spin(g.body, "SWSketchFilletRadius", "mm", 0.001, 1e6)
+        self.radius.setDecimals(12)
         self.radius.setValue(p.GetFloat("Radius", 10.0))
         self.radius.setToolTip("Fillet radius")
         g.content.addWidget(self.radius)
@@ -234,26 +397,13 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
     def _preselected(self, subs):
         """Entities picked before the tool: every corner where two of the picked lines or arcs
         meet (a just-drawn rectangle, still picked, gets all four), and any picked vertex."""
-        curves = []
-        for sub in subs:
-            item = sketchtoolpm.item_of(self.sketch, sub)
-            if item is not None and item.geo >= 0 and item.pos == relationspm.NONE \
-                    and dimtools._kind(self.sketch.Geometry[item.geo]) in ("line", "arc"):
-                curves.append(item.geo)
-            else:
-                self.picked(sub)
-        if len(curves) == 1:
-            self.picked("Edge%d" % (curves[0] + 1))
+        corners, pending = _selected_corners(self.sketch, subs)
+        for point, _ in corners:
+            self.corners.append(point)
+            self._listed(point)
+        if pending is not None:
+            self.picked("Edge%d" % (pending + 1))
             return
-        for k, a in enumerate(curves):
-            for b in curves[k + 1:]:
-                point = _corner_of_lines(self.sketch, a, b)
-                if point is None or corner_at(self.sketch, point) is None:
-                    continue
-                if any((point - c).Length < TOL for c in self.corners):
-                    continue
-                self.corners.append(point)
-                self._listed(point)
         try:
             Gui.Selection.clearSelection()
         except Exception as _fw_err:
@@ -278,7 +428,7 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
             point = _corner_of_lines(self.sketch, self._first_line, item.geo)
             self._first_line = None
         if point is None or corner_at(self.sketch, point) is None:
-            self.show_note("That is not a corner where two sketch entities meet.", True)
+            self.show_note("Select a corner where two non-construction sketch edges meet.", True)
             return
         if any((point - c).Length < TOL for c in self.corners):
             return
@@ -289,9 +439,7 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
     def _listed(self, point):
         """SolidWorks lists each corner as the fillet it will be (Fillet<1>, Fillet<2>...) and asks
         for a look at them in the status bar."""
-        item = QtWidgets.QListWidgetItem("Fillet<%d>" % (self.list.count() + 1))
-        item.setToolTip("Corner at (%s, %s)" % (_num(point.x), _num(point.y)))
-        self.list.addItem(item)
+        self.list.add_point(point, "Fillet<%d>" % (self.list.count() + 1))
         try:
             Gui.getMainWindow().statusBar().showMessage("Please review your selection.", 8000)
         except Exception as _fw_err:
@@ -303,14 +451,8 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
     def _losing(self):
         """Relations SolidWorks warns about: a Midpoint on, or an Equal of, a line being filleted
         (indexes)."""
-        lines = set()
-        for point in self.corners:
-            for g, geo in enumerate(self.sketch.Geometry):
-                if dimtools._kind(geo) != "line":
-                    continue
-                for pos in (1, 2):
-                    if (self.sketch.getPoint(g, pos) - point).Length < TOL:
-                        lines.add(g)
+        groups = _corner_groups(self.sketch, self.corners, self.sketch.Geometry)
+        lines = {g for ends, _ in groups for g, pos, kind in ends if kind == "line"}
         out = []
         for i, c in enumerate(self.sketch.Constraints):
             if c.Type == "Equal" and (c.First in lines or c.Second in lines):
@@ -323,6 +465,8 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
     def accept(self):
         # a radius that would leave a line with no length: the page stays open with the reason,
         # nothing is made, so a smaller radius can be typed
+        if not _take_sizes(self, self.radius):
+            return False
         if self.corners and too_large(self.sketch, self.corners, self.radius.value()):
             self.show_note(TOO_LARGE, True)
             return
@@ -331,7 +475,8 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
     def finish(self):
         if not self.corners:
             return
-        losing = self._losing()
+        guides = _polygon_guides(self.sketch, self.corners) if self.keep.isChecked() else None
+        losing = [] if guides else self._losing()
         if losing and not ask_losing():
             return
         if constrained_only() and not self.keep.isChecked() and \
@@ -341,17 +486,25 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
             self.begin()
             for i in sorted(losing, reverse=True):
                 self.sketch.delConstraint(i)
+        self.begin()
+        try:
+            if guides:
+                arcs, failed = _guided_fillets(self.sketch, self.corners, self.radius.value(),
+                                               self.each.isChecked(), guides)
+            else:
+                arcs, failed = make_fillets(self.sketch, self.corners, self.radius.value(), self.keep.isChecked(),
+                                            self.each.isChecked())
+            if failed or len(arcs) != len(self.corners) or self.sketch.solve() != 0:
+                raise ValueError("Could not round all selected corners. The sketch was restored.")
+            sketchtoolpm._refresh(self.sketch)
+        except Exception as error:
+            self.undo_work()
+            self.show_note(str(error), True)
+            return False
         p = _params()
         p.SetFloat("Radius", self.radius.value())
         p.SetBool("KeepCorners", self.keep.isChecked())
         p.SetBool("DimensionEach", self.each.isChecked())
-        self.begin()
-        arcs, failed = make_fillets(self.sketch, self.corners, self.radius.value(), self.keep.isChecked(),
-                                    self.each.isChecked())
-        sketchtoolpm._refresh(self.sketch)
-        if failed:
-            Gui.getMainWindow().statusBar().showMessage(
-                "Sketch Fillet: %d corner%s could not take that radius." % (failed, "" if failed == 1 else "s"), 8000)
 
     def closing(self):
         try:
@@ -359,10 +512,6 @@ class SketchFilletPage(sketchtoolpm.ToolPage):
         except Exception as _fw_err:
             _fw_log("sketchfillet.py:256", _fw_err)
         self.observer.page = None
-
-
-def _num(v):
-    return ("%.3f" % v).rstrip("0").rstrip(".")
 
 
 class SketchFilletCommand:

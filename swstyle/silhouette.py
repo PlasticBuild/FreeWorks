@@ -384,6 +384,88 @@ def _full_cylinder(face, surf):
         return False
 
 
+def _round_corner(face, surf):
+    """A cylindrical patch bounded only by two arcs and two axial lines."""
+    try:
+        u0, u1, v0, v1 = face.ParameterRange
+        span = u1 - u0
+        if not 0.0 < span < math.tau or face.countElement("Wire") != 1 or face.countElement("Edge") != 4:
+            return None
+        radius = surf.Radius
+        # On a cylinder dA = radius * du * dv. A notch or oblique trim
+        # leaves less area than the UV rectangle, so keep clipping it.
+        if not math.isclose(face.Area, radius * span * (v1 - v0), rel_tol=1e-10):
+            return None
+        axis = App.Vector(surf.Axis).normalize()
+        start = surf.Center + axis * v0
+        end = surf.Center + axis * v1
+        # Test the angular interval about its middle. This also covers a
+        # reflex arc or a trim crossing the 0/2pi parameter seam.
+        mid = (surf.value((u0 + u1) * 0.5, v0) - start).normalize()
+        return start, end, axis, radius, mid, math.cos(span * 0.5)
+    except Exception:
+        return None
+
+
+def _frustum(face):
+    """Two circular rims and the straight seam of a complete truncated cone.
+
+    Cross-drilled, split, apex and partially revolved faces still need clipping.
+    """
+    try:
+        u0, u1, v0, v1 = face.ParameterRange
+        if abs(u1 - u0 - math.tau) > 1e-7 or len(face.Wires) != 1:
+            return None
+        edges = face.Edges
+        if len(edges) != 3:
+            return None
+        rims = []
+        for edge in edges:
+            curve = edge.Curve
+            kind = type(curve).__name__
+            if kind == "Circle" and edge.isClosed():
+                rims.append(curve)
+            elif kind not in ("Line", "LineSegment") or abs(edge.Length - (v1 - v0)) > 1e-6:
+                return None
+        if len(rims) != 2:
+            return None
+        a, b = rims
+        start, end = App.Vector(a.Center), App.Vector(b.Center)
+        axis = end - start
+        height = axis.Length
+        if height < 1e-8 or min(a.Radius, b.Radius) < 1e-8:
+            return None
+        axis.normalize()
+        if any(abs(axis.dot(r.Axis)) < 1.0 - 1e-8 for r in rims):
+            return None
+        return start, end, axis, a.Radius, b.Radius, (b.Radius - a.Radius) / height
+    except Exception:
+        return None
+
+
+def _frustum_lines(start, end, axis, r0, r1, slope, d, eye, ortho):
+    """Find the tangent generators directly, also for a perspective camera.
+
+    For a unit radial vector n, the surface normal is parallel to n - slope*axis.
+    Its dot product with the sight ray must vanish. In perspective that ray
+    starts at the eye and ends at start + r0*n.
+    """
+    ray = d if ortho else start - eye
+    axial = axis.dot(ray)
+    side = ray - axis * axial
+    distance = side.Length
+    if distance < 1e-10:
+        return []
+    cosine = (slope * axial - (0.0 if ortho else r0)) / distance
+    if abs(cosine) > 1.0:
+        return []
+    side.normalize()
+    along = side * cosine
+    across = axis.cross(side) * math.sqrt(1.0 - cosine * cosine)
+    normals = (along,) if across.Length < 1e-10 else (along + across, along - across)
+    return [[start + n * r0, end + n * r1] for n in normals]
+
+
 def _info(shape):
     key = shape.hashCode()
     got = _INFO.get(key)
@@ -400,7 +482,16 @@ def _info(shape):
             _u0, _u1, v0, v1 = face.ParameterRange
             out.append(("full", face, App.Vector(surf.Center), App.Vector(surf.Axis).normalize(), surf.Radius, v0, v1))
         elif kind in ("Cylinder", "Cone"):
-            out.append(("cyl_cone", face, surf))
+            if kind == "Cylinder":
+                bounds = _round_corner(face, surf)
+                tag = "corner"
+            else:
+                bounds = _frustum(face)
+                tag = "frustum"
+            if bounds is not None:
+                out.append((tag, face, *bounds))
+            else:
+                out.append(("cyl_cone", face, surf))
         elif kind == "Sphere":
             out.append(("sphere", face, surf))
     if len(_INFO) > 64:
@@ -410,10 +501,10 @@ def _info(shape):
 
 
 def _full_lines(centre, axis, r, v0, v1, d, eye, ortho):
-    dd = d if ortho else (centre - eye)
-    if dd.Length < 1e-9:
-        dd = d
-    dd = App.Vector(dd).normalize()
+    if not ortho:
+        return _frustum_lines(centre + axis * v0, centre + axis * v1,
+                              axis, r, r, 0.0, d, eye, False)
+    dd = App.Vector(d).normalize()
     side = dd - axis * dd.dot(axis)
     if side.Length < 1e-9:
         return []
@@ -446,6 +537,15 @@ def silhouettes(shape, d, eye, ortho):
         kind = item[0]
         if kind == "full":
             lines += _full_lines(*item[2:], d, eye, ortho)
+            continue
+        if kind == "corner":
+            start, end, axis, radius, mid, limit = item[2:]
+            for line in _frustum_lines(start, end, axis, radius, radius, 0.0, d, eye, ortho):
+                if (line[0] - start).dot(mid) >= (limit - 1e-10) * radius:
+                    lines.append(line)
+            continue
+        if kind == "frustum":
+            lines += _frustum_lines(*item[2:], d, eye, ortho)
             continue
         key = _face_key(item[1], item[2], d, eye, ortho)
         got = _LINES.get(key) if key is not None else None
@@ -507,7 +607,13 @@ class _Silhouette(QtCore.QObject):
         self.key = None
         self.pre = None      # the camera and document state the drawing was last checked for
         self.too_big = None  # (document, _GEN) when the shown model had more than MAX_FACES faces
-        self.settle = None   # the camera and document state seen on the last tick (drawn once it holds a tick)
+        self.settle = None   # the camera and document state seen on the last tick
+        self._sensors = []
+        self._camera = None
+        self._rest = QtCore.QTimer(self)
+        self._rest.setSingleShot(True)
+        self._rest.setInterval(POLL)
+        self._rest.timeout.connect(self._turned)
         _watch()
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(POLL)
@@ -520,16 +626,55 @@ class _Silhouette(QtCore.QObject):
         view = gdoc.ActiveView if gdoc is not None else None
         return view if view is not None and hasattr(view, "getSceneGraph") else None
 
-    def tick(self):
+    def _unfollow(self):
+        self._rest.stop()
+        for sensor in self._sensors:
+            sensor.detach()
+        self._sensors.clear()
+        self._camera = None
+
+    def _follow(self, view, ortho):
+        # A macro or a continuing animation can move the camera after all
+        # polling has paused. Watch just the fields that affect the outline.
+        from pivy import coin
+        camera = view.getCameraNode()
+        key = (id(view), int(getattr(camera, "this", 0)), ortho)
+        if self._camera == key:
+            return
+        self._unfollow()
+        try:
+            fields = [camera.orientation]
+            if not ortho:
+                fields.append(camera.position)
+            for field in fields:
+                sensor = coin.SoFieldSensor(self._turning, None)
+                sensor.setPriority(0)
+                sensor.attach(field)
+                self._sensors.append(sensor)
+            self._camera = key
+        except Exception as error:
+            self._unfollow()
+            _fw_log("silhouette.follow", error)
+
+    def _turning(self, *_args):
+        # Never edit the scene graph inside a Coin notification.
+        self._rest.start()
+
+    def _turned(self):
+        self.tick(settled=True)
+
+    def tick(self, settled=False):
         if _recomputing():
             return          # the drawing stands till the rebuild ends; the next tick redraws
         _view_look()
         view = self._view()
         if view is None or not enabled() or not _style_shows_edges():
+            self._unfollow()
             self.clear()
             return
         try:
             d, ortho, eye = _camera_dir(view)
+            self._follow(view, ortho)
             doc = Gui.ActiveDocument.Document
             # Same camera and nothing in any document changed: the drawing stands, without asking every
             # object for its shape (9 ms a tick on a 200-feature part, about 7 ticks a second)
@@ -545,7 +690,8 @@ class _Silhouette(QtCore.QObject):
                 if self.node is not None and self.settle is not None and pre[:4] != self.settle[:4]:
                     self.clear()
                 self.settle = pre
-                return
+                if not settled:
+                    return
             from . import ticks as _ticks
             if _ticks.dragging():
                 self.clear()
@@ -646,6 +792,7 @@ class _Silhouette(QtCore.QObject):
 
     def remove(self):
         self.timer.stop()
+        self._unfollow()
         self.clear()
 
 

@@ -171,6 +171,10 @@ def _form_rows(page):
 
 def _param_glyphs(page):
     for label, field in _param_rows(page) + _form_rows(page):
+        # Replacing a dynamic caption with a fixed 20 px glyph clips
+        # the text when the next unit refresh puts it back.
+        if label.property("fw_unit_caption"):
+            continue
         key = _PARAM_GLYPHS.get(label.text().replace("&", "").rstrip(":"))
         if key is None or label.pixmap() is not None and not label.pixmap().isNull():
             continue
@@ -207,15 +211,7 @@ class ToolPage(QtWidgets.QWidget):
         self.setObjectName("SWRelationsPM")     # the relations panel's style sheet
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setFont(ui_font())
-        self.setStyleSheet(relationspm._qss() + relationspm._checkbox_qss() + _TOGGLE_QSS % (
-            relationspm._tok("line_mid", "#a9a9a9").name(),
-            relationspm._tok("down", "#cce4f7").name(), relationspm._tok("accent", "#5a9bd5").name()))
-        if not relationspm._dark():
-            try:
-                from . import propertymanager
-                self.setPalette(propertymanager._light_palette(QtWidgets.QApplication.palette()))
-            except Exception as _fw_err:
-                _fw_log("sketchtoolpm.py:86", _fw_err)
+        self._apply_tool_theme()
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         scroll = QtWidgets.QScrollArea(self)
@@ -266,6 +262,71 @@ class ToolPage(QtWidgets.QWidget):
     # ------------------------------------------------------------------ build
     OK_ONLY = False     # SolidWorks shows no red X on the drawing tools' pages (Line, Rectangle, Circle)
 
+    def _apply_tool_theme(self):
+        self.setStyleSheet(relationspm._qss() + relationspm._checkbox_qss() + _TOGGLE_QSS % (
+            relationspm._tok("line_mid", "#a9a9a9").name(),
+            relationspm._tok("down", "#cce4f7").name(), relationspm._tok("accent", "#5a9bd5").name()))
+        if relationspm._dark():
+            self.setPalette(QtGui.QPalette())
+        else:
+            try:
+                from . import propertymanager
+                self.setPalette(propertymanager._light_palette(QtWidgets.QApplication.palette()))
+            except Exception as _fw_err:
+                _fw_log("sketchtoolpm.py:86", _fw_err)
+
+    def _tool_help_icon(self):
+        try:
+            from . import icons, propertymanager
+            help_icon = icons.family("PM_HELP")
+            if help_icon.isNull():
+                help_icon = propertymanager._drawn("PM_HELP")
+            if help_icon.isNull():
+                self.help.setText("?")
+            else:
+                self.help.setText("")
+                self.help.setIcon(help_icon)
+        except Exception:
+            self.help.setText("?")
+
+    def _tool_check_icon(self):
+        try:
+            from . import propertymanager
+            green = propertymanager.OK_GREEN
+        except Exception:
+            green = "#74a257"
+        return relationspm._pack_or("CHECK_MARK", relationspm._draw_check, green)
+
+    def retheme(self):
+        """The shell changed colours while a sketch tool is still running."""
+        relationspm._icons.clear()
+        self._apply_tool_theme()
+        self.refresh_icons()
+
+    def refresh_icons(self):
+        """Refresh pictures in place so a partly typed dimension survives."""
+        pix = self.title_icon()
+        if pix is not None and not pix.isNull():
+            self._tool_title_icon.setPixmap(pix.pixmap(16, 16))
+        else:
+            self._tool_title_icon.clear()
+        self._tool_help_icon()
+        self.ok.setIcon(self._tool_check_icon())
+        for group in self.findChildren(relationspm.Group):
+            group._update_fold()
+        for label in self.findChildren(QtWidgets.QLabel):
+            key = label.property("fw_param_glyph")
+            if key:
+                label.setPixmap(relationspm._parameter_icon(key).pixmap(16, 16))
+        for button in self.findChildren(QtWidgets.QToolButton):
+            source = getattr(button, "_fw_toggle_icon", None)
+            if source:
+                icon, key = source
+                button.setIcon(icon(key))
+        for button in self.findChildren(relationspm.RelationButton):
+            button.setIcon(relationspm.relation_icon(button.key))
+        self.update()
+
     def _build_header(self):
         header = QtWidgets.QWidget(self.body)
         header.setObjectName("SWStyle_PMHeader")
@@ -274,7 +335,7 @@ class ToolPage(QtWidgets.QWidget):
         outer.setSpacing(6)
         top = QtWidgets.QHBoxLayout()
         top.setSpacing(6)
-        icon = QtWidgets.QLabel(header)
+        icon = self._tool_title_icon = QtWidgets.QLabel(header)
         icon.setFixedSize(20, 20)
         pix = self.title_icon()
         if pix is not None and not pix.isNull():
@@ -292,28 +353,13 @@ class ToolPage(QtWidgets.QWidget):
         self.help.setIconSize(QtCore.QSize(20, 20))
         self.help.setToolTip("Help")
         self.help.setFocusPolicy(Qt.NoFocus)
-        try:
-            from . import icons, propertymanager
-            help_icon = icons.family("PM_HELP")
-            if help_icon.isNull():
-                help_icon = propertymanager._drawn("PM_HELP")
-            if help_icon.isNull():
-                self.help.setText("?")
-            else:
-                self.help.setIcon(help_icon)
-        except Exception:
-            self.help.setText("?")
+        self._tool_help_icon()
         self.help.clicked.connect(self.show_help)
         top.addWidget(self.help, 0, Qt.AlignTop)
         outer.addLayout(top)
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(2)
-        try:
-            from . import propertymanager
-            green = propertymanager.OK_GREEN
-        except Exception:
-            green = "#74a257"
-        self.ok = self._header_button(header, "OK", relationspm._pack_or("CHECK_MARK", relationspm._draw_check, green))
+        self.ok = self._header_button(header, "OK", self._tool_check_icon())
         self.cancel = self._header_button(header, "Cancel", relationspm._icon(_draw_cross))
         self.ok.setObjectName("SWToolOK")
         self.cancel.setObjectName("SWToolCancel")
@@ -404,6 +450,7 @@ class ToolPage(QtWidgets.QWidget):
             b.setCheckable(True)
             b.setChecked(checked(key))
             b.setIcon(icon(key))
+            b._fw_toggle_icon = icon, key
             if big:
                 b.setIconSize(QtCore.QSize(32, 32))
                 b.setFixedSize(46, 46)
@@ -443,7 +490,7 @@ class ToolPage(QtWidgets.QWidget):
             self.doc.openTransaction(self.TRANSACTION or self.TITLE)
             self._open = True
 
-    def undo_work(self):
+    def undo_work(self, refresh=True):
         """Takes back what the page did so far and leaves the entry closed. When the aborted
         history entry did not bring the sketch back (an edit committed it on the way: tester
         SK9-09 left a pattern, SK9-12 moved lines after Cancel), the sketch as it was when the
@@ -476,7 +523,8 @@ class ToolPage(QtWidgets.QWidget):
                 except Exception as error:
                     App.Console.PrintWarning("FreeCAD: %s: putting the sketch back: %s\n" % (self.TITLE, error))
             self._snapshot = None
-            _refresh(self.sketch)
+            if refresh:
+                _refresh(self.sketch)
 
     def keyPressEvent(self, event):
         """Enter in a field of the page (Radius, Distance ...) is OK, as in a SolidWorks PropertyManager: the
@@ -500,10 +548,48 @@ class ToolPage(QtWidgets.QWidget):
     def finish(self):
         """Called by the check before the work is kept; a page may calculate here."""
 
+    def _active_spin(self):
+        spin = QtWidgets.QApplication.focusWidget()
+        if isinstance(spin, QtWidgets.QLineEdit):
+            spin = spin.parentWidget()
+        if isinstance(spin, QtWidgets.QAbstractSpinBox) and self.isAncestorOf(spin):
+            return spin
+        return None
+
+    def _take_active_spin(self, spin=None):
+        # OK leaves the editor focused. A viewport click can move focus
+        # first, in which case the page passes its placement control.
+        if spin is None:
+            spin = self._active_spin()
+        if spin is not None and spin.isEnabled() and spin.isVisible() and spin.lineEdit().isModified():
+            valid = spin.hasAcceptableInput()
+            if valid and (spin.property("fw_sketch_length") or spin.property("fw_sketch_angle")):
+                # The arithmetic event filter removes the line editor's
+                # validator. Check the spin box as well before closing.
+                from PySide import QtGui
+                edit = spin.lineEdit()
+                valid = spin.validate(edit.text(), edit.cursorPosition())[0] == QtGui.QValidator.Acceptable
+            if not valid:
+                spin.selectAll()
+                return False
+            spin.interpretText()
+        return True
+
+    def _take_pattern_edits(self, callouts):
+        if callouts:
+            from . import filletpm
+            return filletpm.Callout.take_pending(callouts)
+        return True
+
     def accept(self):
+        if not self._take_active_spin():
+            return False
         self._deferred_commit()
         try:
-            self.finish()
+            # A tool that has already restored its failed edit may keep
+            # the page open for correction. Existing pages return None.
+            if self.finish() is False:
+                return False
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: %s: %s\n" % (self.TITLE, error))
         if self._open:
@@ -647,12 +733,14 @@ def _sketch_state(sketch):
         return None
 
 
-def _refresh(sketch):
+def _refresh(sketch, update_gui=True):
     try:
         sketch.solve()
         sketch.recompute()
     except Exception as _fw_err:
         _fw_log("sketchtoolpm.py:300", _fw_err)
+    if not update_gui:
+        return
     try:
         vp = sketch.ViewObject
         if vp is not None and hasattr(vp, "Proxy") is False:
@@ -701,6 +789,12 @@ class _Host(QtCore.QObject):
         self.timer.stop()
         shell = _shell()
         self._watch_view(shell, False)
+        # The check or cross already finished the history step. Hiding the
+        # outgoing page must not fire valueChanged and start another preview.
+        if alive(page) and hasattr(page, "_active_spin"):
+            spin = page._active_spin()
+            if spin is not None:
+                spin.blockSignals(True)
         try:
             page.closing()
         except Exception as _fw_err:
@@ -720,7 +814,11 @@ class _Host(QtCore.QObject):
         if shell is not None and getattr(shell, "relations_pm", None) is not None:
             shell.relations_pm.soon()
         view = shell.view_widget() if shell is not None else None
-        if view is not None and alive(view):
+        # A tool can finish on the idle timer after the user has
+        # already started typing into the S palette or another popup.
+        if (view is not None and alive(view)
+                and QtWidgets.QApplication.activePopupWidget() is None
+                and QtWidgets.QApplication.activeModalWidget() is None):
             view.setFocus(Qt.OtherFocusReason)
 
     def _check(self):
@@ -730,6 +828,9 @@ class _Host(QtCore.QObject):
             return
         if not alive(page):
             self.close(page)
+        elif hasattr(page, "part_dimension_active"):
+            if not page.part_dimension_active():
+                page.leave()
         elif contextbar.sketch_in_edit() is not page.sketch:
             page.leave()
 

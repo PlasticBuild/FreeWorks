@@ -43,7 +43,7 @@ Qt = QtCore.Qt
 
 DONE = "freeworks_extrudepm"
 GIZMOS = "User parameter:BaseApp/Preferences/Gui/Gizmos"
-ARROW_GREY = (0.45, 0.45, 0.45)     # SolidWorks' extrude handle
+ARROW_GREY = (0.78, 0.78, 0.78) if tuple(map(int, App.Version()[:2])) >= (26, 3) else (0.45, 0.45, 0.45)     # SolidWorks' extrude handle
 TYPES = ("PartDesign::Pad", "PartDesign::Pocket")
 
 
@@ -80,7 +80,7 @@ def _grid_of(widget):
     return None, None
 
 
-def _place_after(widget, new, own_row=True):
+def _place_after(widget, new, own_row=True, align_field=False):
     """Put new where widget is (a grid row of its own below it, or after it in a box)."""
     lay, index = _grid_of(widget)
     if isinstance(lay, QtWidgets.QGridLayout):
@@ -88,7 +88,14 @@ def _place_after(widget, new, own_row=True):
         if own_row:
             # shift every row below down one
             pmfields.put_grid_rows(lay, pmfields.take_grid_rows(lay, lambda ir: ir <= r))
-            lay.addWidget(new, r + 1, 0, 1, max(2, lay.columnCount()))
+            if align_field and c > 0:
+                # A leading glyph column is present. Anchor to the same grid
+                # column as Depth, even before Qt knows the final width.
+                from . import pmlayout
+                new.setProperty(pmlayout.INDENT, 0)
+                lay.addWidget(new, r + 1, c, 1, cs)
+            else:
+                lay.addWidget(new, r + 1, 0, 1, max(2, lay.columnCount()))
         else:
             lay.addWidget(new, r, c, rs, cs)
     elif isinstance(lay, QtWidgets.QBoxLayout):
@@ -329,7 +336,10 @@ class DirectionPick(QtCore.QObject):
         self.box.setObjectName("SWStyle_DirectionOfExtrusion")
         self.box.setProperty("swpickbox", True)     # a selection box: gets its colour strip
         self.box.setReadOnly(True)
-        self.box.setPlaceholderText("Direction of Extrusion")
+        # Reserve both rows before the first grid layout. Waiting for the
+        # next header refresh can overlap Depth and move it under the mouse.
+        self.box.setFixedHeight(54)
+        self.box.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.box.setToolTip("Direction of Extrusion: pick a line, edge, axis or planar face; "
                             "empty = normal to the sketch")
         self.box.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -424,6 +434,26 @@ class DirectionPick(QtCore.QObject):
         return False
 
 
+def finish_rows(view):
+    if not _alive(view):
+        return
+    length = view.findChild(QtWidgets.QAbstractSpinBox, "lengthEdit")
+    if length is not None and length.property("fwArrangeExtrusion"):
+        length.setProperty("fwArrangeExtrusion", False)
+        arrange(view)
+        # New widgets otherwise wait for a queued Show event. Give the
+        # strip and check-box alignment passes their actual columns now.
+        for name in ("SWStyle_DirectionOfExtrusion", "SWStyle_FlipSideToCut"):
+            field = view.findChild(QtWidgets.QWidget, name)
+            if field is not None:
+                field.show()
+        grid = length.parentWidget().layout()
+        if grid is not None:
+            grid.activate()
+        return True
+    return False
+
+
 def arrange(view):
     """SolidWorks' order in Boss-Extrude and Cut-Extrude (idempotent):
     Direction 1 = End Condition, Direction of Extrusion, Depth, Merge result, Draft; then the
@@ -490,7 +520,7 @@ def _flip_side(view, length):
             box.setChecked(flipside.is_flipped(pocket))
             box.blockSignals(False)
     box.toggled.connect(toggled)
-    _place_after(length, box)
+    _place_after(length, box, align_field=length.objectName() == "lengthEdit")
     # FreeCAD's Cancel on an edit does not undo the profile change: put it back as it was
     was = flipside.is_flipped(pocket)
     doc_name, name = pocket.Document.Name, pocket.Name
@@ -728,6 +758,71 @@ class PMArrow(instant3d._Instant3D):
         if self.parts is not None:
             self.parts[1].diffuseColor.setValue(*ARROW_GREY)
 
+    def _arrow_geometry(self, root, mat, light):
+        """Keep the shaft anchored at the profile as the end face moves."""
+        from pivy import coin
+        size = self.length
+        light.model.setValue(coin.SoLightModel.PHONG)
+        mat.ambientColor.setValue(.22, .22, .22)
+        mat.specularColor.setValue(.9, .9, .9)
+        mat.shininess.setValue(.31)
+        head = coin.SoSeparator()
+        cap = coin.SoTranslation()
+        cap.translation.setValue(0, .38 * size, 0)
+        cone = coin.SoCone()
+        cone.bottomRadius.setValue(.11 * size)
+        cone.height.setValue(.28 * size)
+        head.addChild(cap)
+        head.addChild(cone)
+        # A fine edge around the base makes the depth handle legible when
+        # looking into its shaded underside. The shaft draws over it.
+        import math
+        rim_light = coin.SoLightModel()
+        rim_light.model.setValue(coin.SoLightModel.BASE_COLOR)
+        rim_color = coin.SoBaseColor()
+        rim_color.rgb.setValue(.86, .87, .90)
+        points = coin.SoCoordinate3()
+        radius = .11 * size
+        circle = [(radius * math.cos(i * math.pi / 16), -.14 * size,
+                   radius * math.sin(i * math.pi / 16)) for i in range(32)]
+        points.point.setValues(0, 33, circle + circle[:1])
+        rim = coin.SoLineSet()
+        rim.numVertices.setValue(33)
+        for node in (rim_light, rim_color, points, rim):
+            head.addChild(node)
+        root.addChild(head)
+        shaft = coin.SoSeparator()
+        self._stem_pos = coin.SoTranslation()
+        self._stem = coin.SoCylinder()
+        self._stem.radius.setValue(.044 * size)
+        shaft.addChild(self._stem_pos)
+        shaft.addChild(self._stem)
+        root.addChild(shaft)
+        # The value following the arrow uses a flat text colour.
+        unlit = coin.SoLightModel()
+        unlit.model.setValue(coin.SoLightModel.BASE_COLOR)
+        root.addChild(unlit)
+        return .52 * size
+
+    def _extent(self):
+        feat, prop, _, _, factor = self.target
+        if self.drag is not None:
+            return self.drag["v0"] / factor + self.drag["shift"]
+        return getattr(feat, prop).Value / factor
+
+    def _place(self, xf, base, direction):
+        super()._place(xf, base, direction)
+        depth = self._extent()
+        neck = .24 * self.length
+        self._stem_pos.translation.setValue(0, (neck - depth) / 2, 0)
+        self._stem.height.setValue(neck + depth)
+
+    def tip_on_screen(self):
+        _, _, base, direction, _ = self.target
+        end = base + direction * (self.drag["shift"] if self.drag else 0.)
+        return (self.view.getPointOnScreen(end - direction * self._extent()),
+                self.view.getPointOnScreen(end + direction * (.52 * self.length)))
+
     def _set_hover(self, on):
         if self.parts is None or on == self.hover:
             return
@@ -833,6 +928,16 @@ class Arrows(QtCore.QObject):
         except Exception as _fw_err:
             _fw_log("extrudepm.py:callouts", _fw_err)
         owner.destroyed.connect(self.stop)
+        self._prime()
+
+    def _prime(self):
+        # Include the first depth handle in the initial paint when its field
+        # is visible. Keep the timers for hidden rows and subsequent changes.
+        for arrow in self.arrows:
+            try:
+                arrow.poll()
+            except Exception as error:
+                _fw_log("extrudepm.initial-arrow", error)
 
     def tidy(self):
         for r in self.rows:
@@ -844,6 +949,10 @@ class Arrows(QtCore.QObject):
             _hide_native_extras(self.view)
 
     def stop(self, *args):
+        # The length field owns this group. Do not retain the closed panel,
+        # its view and both stopped arrows for the life of the application.
+        if self in _arrows:
+            _arrows.remove(self)
         try:
             self.tidy_timer.stop()
         except Exception as _fw_err:
@@ -864,6 +973,16 @@ class Arrows(QtCore.QObject):
 
 
 _arrows = []
+
+
+def cancel_depth_drag():
+    """Restore the starting depth, leaving the feature panel open."""
+    for group in reversed(_arrows):
+        for arrow in group.arrows:
+            if arrow.drag is not None:
+                arrow.cancel()
+                return True
+    return False
 
 
 def startup():
@@ -895,13 +1014,21 @@ def restore():
         ours.SetBool("GizmosTaken", False)
 
 
+def _needs_turn(cosine):
+    # Both face-on and edge-on projections hide one of the three dimensions.
+    return abs(cosine) > 0.999 or abs(cosine) < 0.001
+
+
 def _looks_flat(feat):
-    """True when the 3D view looks straight at the feature's sketch (as after Exit Sketch)."""
+    """A sketch seen face-on, or edge-on after FreeCAD restored the prior view."""
     try:
         profile = feat.Profile[0] if isinstance(feat.Profile, (list, tuple)) else feat.Profile
         normal = profile.getGlobalPlacement().Rotation.multVec(App.Vector(0, 0, 1))
         look = App.Vector(*Gui.ActiveDocument.ActiveView.getViewDirection())
-        return abs(normal.dot(look)) > 0.999
+        cosine = normal.dot(look)
+        if feat.TypeId == "PartDesign::Pocket" and abs(cosine) > 0.999:
+            return False   # a face sketch stays normal when starting Cut
+        return _needs_turn(cosine)
     except Exception:
         return False
 
@@ -915,15 +1042,58 @@ def _profile_in_view(feat):
             return True
         view = Gui.ActiveDocument.ActiveView
         w, h = view.getSize()
+        # Shape bounds include the sketch placement but not parent placements.
+        parent = profile.getGlobalPlacement().multiply(profile.Placement.inverse())
         for x in (box.XMin, box.XMax):
             for y in (box.YMin, box.YMax):
                 for z in (box.ZMin, box.ZMax):
-                    px, py = view.getPointOnViewport(App.Vector(x, y, z))
+                    px, py = view.getPointOnViewport(parent.multVec(App.Vector(x, y, z)))
                     if not (0 <= px <= w and 0 <= py <= h):
                         return False
         return True
     except Exception:
         return True
+
+
+def _frame_depth(feat, opening_cut=False):
+    """Fit an opening cut to its stock, or a clipped first pad to its solid."""
+    if _edited() is not feat:
+        return
+    try:
+        if (feat.BaseFeature is not None and not opening_cut) or feat.Shape.isNull():
+            return
+        view = Gui.ActiveDocument.ActiveView
+        w, h = view.getSize()
+        # Fit to the uncut stock, including any material removed at the edges.
+        box = (feat.BaseFeature.Shape if opening_cut else feat.Shape).BoundBox
+        if not box.isValid() or min(w, h) <= 0:
+            return
+        parent = feat.getParentGeoFeatureGroup()
+        place = App.Placement()
+        while parent is not None:
+            place = parent.Placement.multiply(place)
+            parent = parent.getParentGeoFeatureGroup()
+        corners = [place.multVec(App.Vector(x, y, z))
+                   for x in (box.XMin, box.XMax) for y in (box.YMin, box.YMax)
+                   for z in (box.ZMin, box.ZMax)]
+        projected = [view.getPointOnViewport(pt)[:2] for pt in corners]
+        if all(0 <= x <= w and 0 <= y <= h for x, y in projected):
+            return
+        cam = view.getCameraNode()
+        if not hasattr(cam, "height"):
+            view.fitAll()
+            return
+        # Fit the actual extrusion. ViewFit can still be measuring the
+        # hidden sketch or an earlier preview while the editor is active.
+        center = place.multVec(box.Center)
+        relative = [view.getCameraOrientation().inverted().multVec(pt - center) for pt in corners]
+        extent = max(max(abs(pt.y), abs(pt.x) * h / w) for pt in relative)
+        direction = App.Vector(*view.getViewDirection())
+        view.stopAnimating()
+        cam.position.setValue(*tuple(center - direction * cam.focalDistance.getValue()))
+        cam.height.setValue(max(cam.height.getValue(), 2.35 * extent))
+    except Exception as error:
+        _fw_log("extrudepm.py:frame depth", error)
 
 
 def frame_profile(feat):
@@ -936,14 +1106,38 @@ def frame_profile(feat):
 
 
 def turn_trimetric(feat):
-    """SolidWorks turns the view to Trimetric when an Extrude or Cut opens on a sketch seen flat on
-    (Exit Sketch from Top straight into Extrude), so the preview and its arrow can be seen."""
-    def go():
-        if _edited() is feat and _looks_flat(feat):
-            from . import newdoc
-            newdoc._trimetric()
-    if _looks_flat(feat):
-        QtCore.QTimer.singleShot(300, go)
+    """Show depth as soon as the extrusion panel opens. Keep oblique views."""
+    if not _looks_flat(feat):
+        return
+    try:
+        from . import namedviews
+        view = Gui.ActiveDocument.ActiveView
+        # Standard-view commands can be disabled while the task is active.
+        view.stopAnimating()
+        from pivy import coin
+        from . import camanim
+        cam = view.getCameraNode()
+        state = camanim._state(cam)
+        focus = camanim._focal_point(state)
+        rotation = namedviews.standard_rotation("Trimetric", feat.Document)
+        direction = rotation.multVec(App.Vector(0, 0, -1))
+        cam.orientation.setValue(coin.SbRotation(*rotation.Q))
+        cam.position.setValue(*[p - state["focal"] * v for p, v in zip(focus, direction)])
+        if not _profile_in_view(feat):
+            # fitAll runs a nested event loop while the panel is being
+            # built. Use the known bounds for a first pad or a cut on one body.
+            cut = (feat.TypeId == "PartDesign::Pocket" and feat.BaseFeature is not None
+                   and len(feat.Document.findObjects("PartDesign::Body")) == 1)
+            if ((cut or (feat.TypeId == "PartDesign::Pad" and feat.BaseFeature is None))
+                    and hasattr(cam, "height") and not feat.Shape.isNull()):
+                _frame_depth(feat, opening_cut=cut)
+                if _profile_in_view(feat):
+                    return
+            view.fitAll()
+    except Exception as error:
+        _fw_log("extrudepm.py:trimetric", error)
+        from . import newdoc
+        newdoc._trimetric()
 
 
 def install(view):
@@ -984,6 +1178,11 @@ def install(view):
         _fw_log("extrudepm.py:963", _fw_err)
     turn_trimetric(feat)
     frame_profile(feat)
+    if feat.TypeId == "PartDesign::Pad" and feat.BaseFeature is None:
+        def depth_committed():
+            QtCore.QTimer.singleShot(0, lambda: _frame_depth(feat))
+        length.editingFinished.connect(depth_committed)
+        QtCore.QTimer.singleShot(750, depth_committed)
     rows = []
     for n, (taper, label) in enumerate((("taperEdit", "labelTaperAngle"), ("taperEdit2", "labelTaperAngle2")), 1):
         t = view.findChild(QtWidgets.QAbstractSpinBox, taper)
@@ -992,6 +1191,14 @@ def install(view):
     rev = view.findChild(QtWidgets.QCheckBox, "checkBoxReversed")
     if rev is not None and end is not None:
         ReverseButton(view, rev, end)
+    if feat.TypeId == "PartDesign::Pocket" and tuple(map(int, App.Version()[:2])) >= (26, 3):
+        # The native through-all tool extends far beyond the body. Display
+        # the actual result and the clipped removed volume from pmpreview.
+        final = view.findChild(QtWidgets.QCheckBox, "showFinalCheckBox")
+        overlay = view.findChild(QtWidgets.QCheckBox, "showTransparentPreviewCheckBox")
+        if final is not None and overlay is not None:
+            final.setChecked(True)
+            overlay.setChecked(False)
     _hide_native_extras(view)
     _arrows.append(Arrows(view, length, rows))
     try:
@@ -999,6 +1206,9 @@ def install(view):
         linkthick.install(view, feat)
     except Exception as _fw_err:
         _fw_log("extrudepm.py:linkthick", _fw_err)
-    # Merge result and Thin Feature come from other modules on the same refresh: after them
-    QtCore.QTimer.singleShot(0, lambda: arrange(view))
+    # Finish the rows in this refresh after Merge result and Thin Feature,
+    # before pmlayout sizes and aligns the selection box. Keep a fallback
+    # for panels installed outside the normal header refresh.
+    length.setProperty("fwArrangeExtrusion", True)
+    QtCore.QTimer.singleShot(0, lambda: finish_rows(view))
     QtCore.QTimer.singleShot(400, lambda: arrange(view))

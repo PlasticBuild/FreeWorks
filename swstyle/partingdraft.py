@@ -323,6 +323,7 @@ def parting_draft(solid, edges, pull_point, d, angle, mode, others=(), tangent=F
     drafted the other way; reduced: Allow reduced angle (a smaller angle when it cannot be
     made at the full one)."""
     import math
+    import Part
     jobs = []           # [face, pivot point, direction, angle]
     for e in edges:
         other = any(e.isSame(o) for o in others)
@@ -446,7 +447,13 @@ class PartingDraftFeature:
                 g = source.getElement(name)
             except Exception:
                 continue
-            b = next((b for b in base.Edges if multiradius._same_edge(b, g)), None)
+            if base.findSubShape(g)[0] == "Edge":
+                b = g
+            else:
+                matches = (e for e in base.Edges if multiradius._same_edge(e, g))
+                b = next(matches, None)
+                if next(matches, None) is not None:
+                    raise RuntimeError("More than one edge matches. Select the parting line on the current body.")
             if b is None:
                 continue
             edges.append(b)

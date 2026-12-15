@@ -335,15 +335,11 @@ class SplinePanel(_SketchPanel):
 # --------------------------------------------------------------------------- more SolidWorks sketch entities
 def circle_through(a, b, c):
     """(centre, radius) of the circle through three points, else None (in a line)."""
-    ax, ay = a
-    bx, by = b
-    cx, cy = c
-    d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-    if abs(d) < 1e-12:
+    from .fwsketch.geom import circumcenter
+    centre = circumcenter(a, b, c)
+    if centre is None:
         return None
-    ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d
-    uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d
-    return (ux, uy), math.hypot(ax - ux, ay - uy)
+    return centre, math.hypot(a[0] - centre[0], a[1] - centre[1])
 
 
 def arc_points(c, r, a0, a1, n=24):

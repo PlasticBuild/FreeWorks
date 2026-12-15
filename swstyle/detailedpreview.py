@@ -131,6 +131,11 @@ class DetailedPreview(QtWidgets.QWidget):
         """SolidWorks: Detailed Preview replaces the feature's controls until it is pressed off."""
         header = self.parentWidget()
         view = getattr(header, "view", None)
+        # In 26.3 the view layout holds whole document pages. Hiding
+        # the active page there also hides the eye, check and cancel.
+        page = header.parentWidget()
+        if alive(view) and isinstance(view, QtWidgets.QStackedWidget) and view.indexOf(page) >= 0:
+            view = page
         lay = view.layout() if alive(view) else None
         if not on:
             page, self.page = self.page, []
@@ -146,7 +151,7 @@ class DetailedPreview(QtWidgets.QWidget):
                 item = layout.itemAt(i)
                 w = item.widget()
                 if w is not None:
-                    if w is not header and not w.isHidden():
+                    if w is not header and not w.isAncestorOf(header) and not w.isHidden():
                         w.hide()
                         self.page.append(w)
                 elif item.layout() is not None:
@@ -154,6 +159,12 @@ class DetailedPreview(QtWidgets.QWidget):
         walk(lay)
 
     def start(self):
+        from . import rib
+        page = rib.current()
+        self._rib_guides = page.guides if page is not None else None
+        if self._rib_guides is not None:
+            self._rib_guides.detail = True
+            self._rib_guides.clear()
         self.show()
         self._page(True)
         self.timer.start()
@@ -166,6 +177,13 @@ class DetailedPreview(QtWidgets.QWidget):
         self._page(False)
         self._clear()
         self._show_bodies()
+        guides = getattr(self, "_rib_guides", None)
+        if guides is not None:
+            self._rib_guides = None
+            from . import rib
+            if rib.current() is not None and rib.current().guides is guides:
+                guides.detail = False
+                guides.refresh()
 
     def _clear(self):
         if self.overlay is not None:
@@ -196,7 +214,19 @@ class DetailedPreview(QtWidgets.QWidget):
         try:
             from . import filletpm
             self.overlay = filletpm.Overlay()
-            self.overlay.show_preview(changed_faces(feature, base))
+            changed = changed_faces(feature, base)
+            guides = getattr(self, "_rib_guides", None)
+            if guides is not None and guides.obj is feature and shape.countElement("Face") <= 256:
+                body = feature.getParentGeoFeatureGroup()
+                place = body.getGlobalPlacement()
+                marked = []
+                for face in shape.Faces:
+                    rgb = (1., 0., 1.) if any(face.isSame(f) for f in changed) else (1., 1., .51)
+                    face.Placement = place.multiply(face.Placement)
+                    marked.append((face, rgb))
+                self.overlay.show_paint(marked, flat=True)
+            else:
+                self.overlay.show_preview(changed)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: Detailed Preview: %s\n" % error)
 
@@ -259,7 +289,7 @@ EYE_TYPES = {"PartDesign::Pad", "PartDesign::Pocket", "PartDesign::Revolution", 
              "PartDesign::AdditivePipe", "PartDesign::SubtractivePipe",
              "PartDesign::AdditiveLoft", "PartDesign::SubtractiveLoft",
              "PartDesign::AdditiveHelix", "PartDesign::SubtractiveHelix"}
-EYE_KINDS = {"BoundaryBoss", "BoundaryCut", "BoundaryBase", "Boundary"}
+EYE_KINDS = {"RibFeature", "BoundaryBoss", "BoundaryCut", "BoundaryBase", "Boundary"}
 
 
 def feature_page():

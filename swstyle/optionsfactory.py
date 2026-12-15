@@ -7,6 +7,7 @@ Reset All (fh252). SolidWorks puts every system option back. Values as a fresh p
 theme is left out (a restyle, not an option SolidWorks resets)."""
 
 FACTORY = {
+    'IconPack': ('combo', 'recolored'),
     'FwLDRWhenOver': ('checknumber', (False, 5000)),
     'FwLightweightWhenOver': ('checknumber', (True, 500)),
     '3MFIncludeAppearances': ('bool', True),

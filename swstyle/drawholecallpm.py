@@ -46,7 +46,7 @@ def _circle_of(dim):
 
 
 def _digits(dim):
-    return int(getattr(dim, "SWCalloutDigits", 2) or 2)
+    return int(getattr(dim, "SWCalloutDigits", 2))
 
 
 def callout_values(dim):
@@ -55,7 +55,34 @@ def callout_values(dim):
     if hit is None:
         return {}
     view, c, r = hit
-    return A.callout_values(view, c, r, _digits(dim))
+    return A.callout_values(view, c, r, _digits(dim), getattr(dim, "SWCalloutCount", True), use_slots=A.saved_slot(dim))
+
+
+def write_note(dim, spec, digits):
+    """Apply a Dimension edit without confusing the selected rim's numeric value
+    with a Wizard note. Save the editable template separately from its expansion."""
+    from . import drawannot as A
+    if A.has_variables(spec):
+        hit = _circle_of(dim)
+        if hit is None:
+            return False
+        count = getattr(dim, "SWCalloutCount", True)
+        if spec == "<HOLE-TEXT>":
+            opts = {"use_slots": True} if A.saved_slot(dim) else {}
+            out = A.callout_text(*hit, digits, count, **opts)
+            fmt = ""
+        else:
+            out = A.expand_callout(spec, A.callout_values(*hit, digits, count, use_slots=A.saved_slot(dim)))
+            fmt = spec
+        if getattr(dim, "SWCalloutFormat", "") != fmt:
+            A.set_callout_format(dim, fmt)
+        A.set_text(dim, out)
+        A.mark_callout(dim, digits, count)
+    else:
+        if getattr(dim, "SWCalloutFormat", ""):
+            A.set_callout_format(dim, "")
+        A.set_text(dim, spec)
+    return True
 
 
 def follow_variables(dim):

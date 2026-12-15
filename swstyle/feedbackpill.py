@@ -241,7 +241,8 @@ def install():
     QtCore.QTimer.singleShot(1500, apply)
     try:
         f = _state["dialog_filter"] = _DialogWatch(QtWidgets.QApplication.instance())
-        QtWidgets.QApplication.instance().installEventFilter(f)     # pilldialog-1127
+        from . import events
+        events.watch("feedbackpill.dialog", (QtCore.QEvent.Show, QtCore.QEvent.Resize), f)
     except Exception as _fw_err:
         _fw_log("feedbackpill.py:dialogs", _fw_err)
     try:

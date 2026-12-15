@@ -53,7 +53,7 @@ TOL = 1e-7
 SHORT = {"Center Distance": "Center Dist", "Distance": "Dist", "Minimum Distance": "Min Dist",
          "Custom Distance": "Custom Dist",       # measarc-050
          "Maximum Distance": "Max Dist", "Normal Distance": "Normal Dist"}
-PICKED_RGB = (0.25, 0.85, 0.25)     # measured items are drawn green, as SolidWorks highlights them
+PICKED_RGB = (0.0, 1.0, 0.0)     # measured items are drawn green, as SolidWorks highlights them
 
 
 def picked_rgb():
@@ -483,6 +483,10 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
             lines.append(("Area", units.len(s.Area, 2)))
             if type(s.Surface).__name__ == "Cylinder":
                 lines.append(("Diameter", units.len(2 * s.Surface.Radius)))
+                # The seam closes a periodic surface but is not a physical boundary.
+                # On a partial wrap both straight sides are real edges.
+                perimeter = sum(e.Length for e in s.Edges if not e.isSeam(s))
+                lines.append(("Perimeter", units.len(perimeter)))
             elif _plane(s) is not None:
                 lines.append(("Perimeter", units.len(sum(e.Length for e in s.OuterWire.Edges))))
         elif s.ShapeType in ("Solid", "Shell", "Compound", "CompSolid"):
@@ -577,10 +581,13 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
     shown = delta.Length
     if angle is not None:
         lines.append(("Angle", units.angle(angle)))
+    parallel_faces = na is not None and nb is not None and normal_gap is not None
+    if parallel_faces:
+        lines.append(("Normal Distance", units.len(normal_gap)))
     if not (any(refs) and angle is not None and shown < 1e-6):
         # (a reference plane or axis crossing the other item: SolidWorks gives the angle alone)
         lines.append((name if projection is None else name + " (projected)", units.len(shown)))
-    if normal_gap is not None and abs(normal_gap - shown) > 1e-6:
+    if not parallel_faces and normal_gap is not None and abs(normal_gap - shown) > 1e-6:
         lines.append(("Normal Distance", units.len(normal_gap)))
     end = p + delta
     if shown > TOL:
@@ -593,7 +600,8 @@ def measure_shapes(shapes, units=None, arc_mode=ARC_MODES[0], xyz=False, project
         for s, e, value, rgb, axis in ((p, corner1, delta.x, (0.85, 0.1, 0.1), "dX"),
                                        (corner1, corner2, delta.y, (0.1, 0.65, 0.1), "dY"),
                                        (corner2, end, delta.z, (0.1, 0.25, 0.9), "dZ")):
-            if abs(value) > TOL:
+            # An axis-aligned component would cover the distance label.
+            if abs(value) > TOL and (e - s - delta).Length > TOL:
                 draw.append((s, e, "%s: %s" % (axis, units.len(abs(value))), rgb))
     return lines + total, draw
 
@@ -608,7 +616,8 @@ def summary_text(lines):
         main = [(n, v) for n, v in lines if (n, v) not in deltas][:1]
         return "  ".join(["%s: %s" % (n, v) for n, v in main] +
                          ["d%s: %s" % (n[-1], v) for n, v in deltas])
-    return "  ".join("%s: %s" % (n, v) for n, v in lines[:2])
+    count = 3 if [n for n, v in lines[:3]] == ["Area", "Diameter", "Perimeter"] else 2
+    return "  ".join("%s: %s" % (n, v) for n, v in lines[:count])
 
 
 def callout(shape, lines):
@@ -634,6 +643,8 @@ def callout(shape, lines):
     first = lines[0]
     if t == "Vertex":
         text = "X: %s  Y: %s  Z: %s" % tuple(v for _n, v in lines[:3])
+    elif t == "Face" and first[0] == "Area":
+        text = "\n".join("%s: %s" % pair for pair in lines if pair[0] in ("Area", "Diameter", "Perimeter"))
     else:
         text = "%s: %s" % first
     return at, text
@@ -648,6 +659,8 @@ def outline(shape):
         return [[shape.Point, shape.Point]]
     for e in (shape.Edges if shape.ShapeType != "Edge" else [shape]):
         try:
+            if shape.ShapeType == "Face" and e.isSeam(shape):
+                continue
             pts = e.discretize(Deflection=0.05) if e.Length > TOL else []
         except Exception:
             pts = [v.Point for v in e.Vertexes]
@@ -691,6 +704,13 @@ def element(doc_name, obj_name, sub):
         _fw_log("measure.py:midpoint", _fw_err)
     try:
         shape = Part.getShape(obj, sub, needSubElement=True) if sub else Part.getShape(obj)
+        # Part.getShape includes the root of this particular pick and its
+        # descendants. During Measure the observer may supply a resolved
+        # feature instead of the full path supplied by preselection.
+        if shape is not None and not shape.isNull() and hasattr(obj, "Placement"):
+            parent = obj.getGlobalPlacement().multiply(obj.Placement.inverse())
+            if not parent.isIdentity():
+                shape.Placement = parent.multiply(shape.Placement)
     except Exception as _fw_err:
         _fw_log("measure.py:532", _fw_err)
         return None
@@ -804,10 +824,17 @@ def label_image(text, scale=None):
     font.setStyleHint(QtGui.QFont.SansSerif)
     metrics = QtGui.QFontMetrics(font)
     pad_x, pad_y = int(round(5 * scale)), int(round(2 * scale))
-    w = metrics.horizontalAdvance(text) + 2 * pad_x + 2
-    h = metrics.height() + 2 * pad_y + 2
+    rows = [line.partition(": ") for line in text.splitlines()] if "\n" in text else []
+    row_h = metrics.height() + 2 * pad_y
+    if rows:
+        split = max(metrics.horizontalAdvance(k) for k, _, v in rows) + 2 * pad_x + 1
+        w = split + max(metrics.horizontalAdvance(v) for k, _, v in rows) + 2 * pad_x + 2
+        h = len(rows) * row_h + 2
+    else:
+        w = metrics.horizontalAdvance(text) + 2 * pad_x + 2
+        h = row_h + 2
     img = QtGui.QImage(w, h, QtGui.QImage.Format_RGBA8888)
-    img.fill(QtGui.QColor(*CALLOUT_FILL))
+    img.fill(QtGui.QColor("white") if rows else QtGui.QColor(*CALLOUT_FILL))
     painter = QtGui.QPainter(img)
     try:
         painter.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
@@ -817,7 +844,19 @@ def label_image(text, scale=None):
         painter.drawRect(0, 0, w - 1, h - 1)
         painter.setPen(QtGui.QColor(*CALLOUT_INK))
         painter.setFont(font)
-        painter.drawText(QtCore.QRect(0, 0, w, h), QtCore.Qt.AlignCenter, text)
+        if rows:
+            painter.setPen(QtGui.QColor(172, 172, 172))
+            painter.drawLine(split, 1, split, h - 2)
+            for i in range(1, len(rows)):
+                painter.drawLine(1, i * row_h + 1, w - 2, i * row_h + 1)
+            painter.setPen(QtGui.QColor(*CALLOUT_INK))
+            align = QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter
+            for i, (name, _, value) in enumerate(rows):
+                y = 1 + i * row_h
+                painter.drawText(QtCore.QRect(pad_x, y, split - pad_x, row_h), align, name)
+                painter.drawText(QtCore.QRect(split + pad_x, y, w - split - pad_x, row_h), align, value)
+        else:
+            painter.drawText(QtCore.QRect(0, 0, w, h), QtCore.Qt.AlignCenter, text)
     finally:
         painter.end()
     img = img.mirrored(False, True)      # Coin images start at the bottom row
@@ -912,9 +951,10 @@ class _Drawing:
             sep = coin.SoSeparator()
             sep.setName("SWMeasureCallout")
             colour = coin.SoBaseColor()
-            colour.rgb.setValue(0.9, 0.45, 0.0)
+            table = "\n" in text
+            colour.rgb.setValue(*((0.5, 0.5, 0.5) if table else (0.9, 0.45, 0.0)))
             sep.addChild(colour)
-            end = at + offset
+            end = at + (self._table_offset(view, at, text) if table else offset)
             coords = coin.SoCoordinate3()
             coords.point.setValues(0, 2, [(at.x, at.y, at.z), (end.x, end.y, end.z)])
             sep.addChild(coords)
@@ -922,10 +962,33 @@ class _Drawing:
             move = coin.SoTranslation()
             move.translation.setValue(end.x, end.y, end.z)
             sep.addChild(move)
-            sep.addChild(label_node(text))
+            sep.addChild(label_node(text, centred=table))
             root.addChild(sep)
         view.getSceneGraph().addChild(root)
         self.node, self.view = root, view
+
+    @staticmethod
+    def _table_offset(view, at, text):
+        # Keep the face visible. Prefer the outside of the model, flipping
+        # toward the middle if there is too little room at the viewport edge.
+        try:
+            x, y = view.getPointOnScreen(at)
+            w, h = view.getSize()
+            width, height = label_image(text)[:2]
+            gap = 82 * _label_scale()
+            reach = min(gap + width * 0.5, max(0, max(x, w - x) - width * 0.5 - 5))
+            left = x < w / 2
+            if (x if left else w - x) < reach + width * 0.5 + 5:
+                left = not left
+            dx = -reach if left else reach
+            dy = min(h - height / 2 - 5, max(height / 2 + 5, y - gap * 0.3)) - y
+            cam = view.getCameraNode()
+            rot = cam.orientation.getValue()
+            scale = cam.height.getValue() if hasattr(cam, "height") else (
+                2 * cam.focalDistance.getValue() * math.tan(cam.heightAngle.getValue() / 2))
+            return V(*rot.multVec(coin_vec(dx, dy, 0)).getValue()) * (scale / h)
+        except Exception:
+            return _Drawing._offset(view, 145)
 
     @staticmethod
     def _offset(view, pixels=45):
@@ -1119,7 +1182,7 @@ class MeasureWindow(QtWidgets.QDialog):
         self.units_button = button("Units", "Units", "Units/Precision")
         self.units_button.clicked.connect(self._units)
         self.xyz = button("XYZ", "XYZ", "Show XYZ Measurements", True)
-        self.xyz.setChecked(p.GetBool("ShowXYZ", False))
+        self.xyz.setChecked(p.GetBool("ShowXYZ", True))
         self.xyz.toggled.connect(self._options)
         self.p2p = button("PointToPoint", "Point-to-Point", "Point-to-Point: measures between the points you click", True)
         self.p2p.toggled.connect(self._point_mode)
@@ -1344,7 +1407,8 @@ class MeasureWindow(QtWidgets.QDialog):
         except Exception:
             views = []
         if views:
-            corner = views[0].mapToGlobal(QtCore.QPoint(20, 40))
+            corner = QtCore.QPoint(mw.mapToGlobal(QtCore.QPoint(20, 0)).x(),
+                                    views[0].mapToGlobal(QtCore.QPoint(0, 12)).y())
             self.move(corner)
 
     # selection: every click adds; a click on empty space starts again
@@ -1455,13 +1519,30 @@ class MeasureWindow(QtWidgets.QDialog):
             if len(shapes) == 1 and not self.p2p.isChecked():
                 c = callout(shapes[0], lines)
                 if c is not None:
+                    if len(self.items) == 1 and points and shapes[0].ShapeType == "Face":
+                        # Programmatic selections can carry a dummy origin.
+                        point = points[0]
+                        if point.Length > TOL:
+                            # A live Coin pick lands on the tessellated wall,
+                            # a little off the exact cylindrical surface.
+                            try:
+                                distance, pairs, _ = shapes[0].distToShape(Part.Vertex(point))
+                                if pairs and distance <= max(0.1, shapes[0].BoundBox.DiagonalLength * 0.001):
+                                    c = (pairs[0][0], c[1])
+                            except Exception as err:
+                                _fw_log("measure.py:anchor", err)
                     callouts.append(c)
         except Exception as error:
             lines, draw = [("Could not measure", str(error))], []
         outlines = [pts for sh in shapes for pts in outline(sh)]
         self.lines = lines
         if lines:
-            html = "<br>".join("<b>%s:</b> %s" % (name, value) for name, value in lines)
+            # The expanded dialog puts perimeter first. The floating table
+            # and compact summary put diameter immediately after area.
+            rows = lines
+            if [n for n, v in lines[:3]] == ["Area", "Diameter", "Perimeter"]:
+                rows = [lines[0], lines[2], lines[1]] + lines[3:]
+            html = "<br>".join("<b>%s:</b> %s" % (name, value) for name, value in rows)
             text = "\n".join("%s: %s" % (name, value) for name, value in lines)
             if not self.history or self.history[-1] != text:
                 self.history.append(text)
@@ -1543,6 +1624,19 @@ class MeasureWindow(QtWidgets.QDialog):
         self.drawing.clear()
         if _window is self:
             _window = None
+            _refresh_highlight()
+
+
+def _refresh_highlight():
+    # A preselection stays selected when opening and closing Measure.
+    from . import shell, featuredimshow
+    featuredimshow._pick_changed()
+    crumbs = getattr(shell.shell(), "breadcrumbs", None)
+    if crumbs is not None:
+        crumbs.soon()
+    flat = getattr(shell.shell(), "flat_select", None)
+    if flat is not None:
+        flat.later()
 
 
 _window = None
@@ -1561,6 +1655,7 @@ def toggle():
         return None
     _window = MeasureWindow()
     _window.show()
+    _refresh_highlight()
     return _window
 
 

@@ -38,10 +38,37 @@ UNITS = [
 ]
 
 _NUMBER = re.compile(
-    r"\s*([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)"
-    r"(?:[eE][+-]?\d+)?)\s*(?:[A-Za-zµμ.]+)?\s*\Z"
+    r"\s*([+-]?(?:(?:\d+\s+)?\d+\s*/\s*\d+|(?:\d+(?:[.,]\d*)?|[.,]\d+)"
+    r"(?:[eE][+-]?\d+)?))\s*(?:[A-Za-zµμÅ°.\x22']+)?\s*\Z"
 )
+
+
+def number_text(text):
+    """Retain the entire mantissa, exponent or fraction on a unit change."""
+    match = _NUMBER.fullmatch(text)
+    return match.group(1) if match else None
+
+
 _popup = None
+
+
+_SMALL_LENGTH = re.compile(
+    # Consume the whole fraction before rescaling. Converting just the
+    # denominator in 1/2 µin would give 1/(0.0000508 mm).
+    r"(?<![\w.])((?:\d+\s+)?\d+\s*/\s*\d+|\d+(?:[.,]\d*)?|[.,]\d+)"
+    r"(?:([eE][+-]?\d+))?\s*(Å|[uµμ]in)\b"
+)
+
+
+def native_lengths(text):
+    """FreeCAD ignores Å and µin or rejects uin. Convert before parsing."""
+    def convert(match):
+        number = match[1] + (match[2] or "")
+        value = to_mm(number, "Å" if match[3] == "Å" else "uin")
+        if value is None:
+            raise ValueError("Invalid length")
+        return "%.16gmm" % value
+    return _SMALL_LENGTH.sub(convert, text)
 
 
 def to_mm(text, unit):
@@ -52,6 +79,9 @@ def to_mm(text, unit):
     match = _NUMBER.fullmatch(text)
     if not match:
         return None
+    if "/" in match.group(1):
+        from . import unitbox
+        return unitbox.parse_length(match.group(1), unit, factor)
     try:
         value = float(match.group(1).replace(",", ".")) * factor
     except (ValueError, OverflowError):
@@ -69,7 +99,7 @@ def _spin_for(obj):
 
 
 def _is_length_field(spin):
-    if spin is None or not spin.isVisible():
+    if spin is None or not spin.isVisible() or spin.property("fw_inline_sizing"):
         return False
 
     parent = spin
@@ -170,6 +200,13 @@ class _UnitsPopup(QtWidgets.QWidget):
                 lambda checked=False, selected=name: self._choose(selected)
             )
         self.menu.aboutToHide.connect(self._menu_hidden)
+        spin.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        # Opening this field's own menu is not the end of the edit.
+        return (isinstance(event, QtGui.QFocusEvent) and event.type() == QtCore.QEvent.FocusOut
+                and event.reason() == QtCore.Qt.PopupFocusReason
+                and QtWidgets.QApplication.activePopupWidget() is self.menu)
 
     def _menu_hidden(self):
         QtCore.QTimer.singleShot(0, lambda: _check_focus(self.spin, self))
@@ -177,14 +214,25 @@ class _UnitsPopup(QtWidgets.QWidget):
     def _choose(self, unit):
         spin = self.spin
         try:
-            value = to_mm(spin.lineEdit().text(), unit)
-            if value is not None:
+            from . import pmvalues
+            edit = spin.lineEdit()
+            number = number_text(edit.text())
+            value = to_mm(edit.text(), unit)
+            if number and spin.property("fw_sketch_length"):
+                # The menu can resolve to the old stored value. In that
+                # case Qt emits no valueChanged, but the entry still needs
+                # to carry its explicit unit through editingFinished.
+                edit.selectAll()
+                edit.insert(number + unit)
+            if value is not None and not pmvalues._out_of_range(spin, value):
                 if "QuantitySpinBox" in spin.metaObject().className():   # Gui::QuantitySpinBox and Gui::PrefQuantitySpinBox
                     spin.setProperty("rawValue", value)      # Gui::QuantitySpinBox: sets the text and sends valueChanged
                     spin.lineEdit().setText(format(value, ".15g") + " mm")
                     spin.editingFinished.emit()
                 elif isinstance(spin, QtWidgets.QDoubleSpinBox):
                     spin.setValue(value)
+                    if spin.property("fw_sketch_length"):
+                        spin.editingFinished.emit()
             _hide_popup()
             spin.setFocus(QtCore.Qt.OtherFocusReason)
         except Exception as error:
@@ -218,8 +266,10 @@ def _handler(obj, event):
             if event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter, QtCore.Qt.Key_Escape):
                 if _popup is not None and spin is _popup.spin:
                     _hide_popup()
-            elif (len(event.text()) == 1 and event.text() in "0123456789.,"
-                  and _is_length_field(spin)):
+            elif (len(event.text()) == 1 and event.text().isalpha()
+                  and any(u.startswith(event.text()) for u, _ in UNITS)
+                  and _is_length_field(spin)
+                  and re.fullmatch(r"\s*[+-]?[\d.,]+\s*", spin.lineEdit().text())):
                 _show_popup(spin)
     except Exception as error:
         App.Console.PrintLog("FreeCAD pmunits: %s\n" % error)

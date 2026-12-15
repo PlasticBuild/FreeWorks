@@ -82,8 +82,25 @@ def feature_faces(obj):
     current shape. Body-local shapes."""
     body = obj.getParentGeoFeatureGroup()
     tip = getattr(body, "Shape", None)
-    if tip is None or tip.isNull() or len(tip.Faces) > MAX_FACES or len(obj.Shape.Faces) > MAX_FACES:
+    if (tip is None or tip.isNull() or tip.countElement("Face") > MAX_FACES
+            or obj.Shape.countElement("Face") > MAX_FACES):
         return []
+    # Reuse the tree click's provenance for mapped native solids. Avoid
+    # comparing each face against all of its predecessors on every hover.
+    current = body.Tip
+    if (obj.TypeId in ("PartDesign::Fillet", "PartDesign::Chamfer", "PartDesign::Pocket",
+                       "PartDesign::Hole", "PartDesign::Pad") and current is not None
+            and hasattr(current, "getElementHistory")):
+        try:
+            from . import fmtree
+            names = fmtree._history_faces(obj, current)
+            if names:
+                # Body.Shape already carries the body's local placement.
+                # _feature_lines applies the global placement exactly once.
+                local = current.Shape
+                return [local.getElement(name) for name in names]
+        except Exception as err:
+            _fw_log("treehover.py:history", err)
     base = getattr(obj, "BaseFeature", None)
     old = base.Shape.Faces if base is not None and not base.Shape.isNull() else []
     made = []
@@ -106,22 +123,26 @@ def feature_faces(obj):
 def _feature_lines(obj):
     body = obj.getParentGeoFeatureGroup()
     tip, own = body.Shape, obj.Shape
-    key = (obj.Document.Name, obj.Name, len(tip.Faces), round(tip.Area, 6), len(own.Faces), round(own.Area, 6),
-           tuple(round(v, 6) for v in body.getGlobalPlacement().Base))
+    placement = body.getGlobalPlacement()
+    # Area and face count are unchanged by rotating the part, and by
+    # moving a hole across its top. Include both topology and world pose.
+    key = (obj.Document.Name, obj.Name, tip.hashCode(), own.hashCode(),
+           tuple(placement.Base), tuple(placement.Rotation.Q))
     if key in _faces:
         return _faces[key]
-    lines, seen = [], []
+    lines, seen = [], {}
+    m = placement.toMatrix()
     for face in feature_faces(obj):
         for edge in face.Edges:
-            if any(edge.isSame(e) for e in seen):
+            bucket = seen.setdefault(edge.hashCode(), [])
+            if any(edge.isSame(e) for e in bucket):
                 continue
-            seen.append(edge)
+            bucket.append(edge)
             try:
                 straight = type(edge.Curve).__name__ in ("Line", "LineSegment")
                 pts = edge.discretize(2 if straight else STEP)
             except Exception:
                 continue
-            m = body.getGlobalPlacement().toMatrix()
             lines.append([m.multVec(p) for p in pts])
     if len(_faces) > 20:
         _faces.clear()

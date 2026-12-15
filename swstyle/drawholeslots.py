@@ -114,41 +114,37 @@ def slots(DA, view):
     return out
 
 
-def depth_of(DA, view, cap, r, digits):
-    """" THRU", " ↧ depth" or "" for the slot whose end cap is the circle cap, r: read from the model's cylinder
-    face at the cap as a hole's is (Document Properties' Show hole depth off: the depth is left out)."""
+def depth_key(measurements, cap, radius):
+    """Grouping uses the physical depth, independent of displayed precision."""
     try:
-        text = DA._hole_text(view, cap, r)
+        hit = measurements.measure(cap, radius)
+        if hit:
+            through, length = hit
+            return (" THRU", 0.) if through else (" ↧ ", round(length, 9))
     except Exception as error:
         _fw_log("drawholeslots depth", error)
-        return ""
-    if "THRU" in text:
-        return " THRU"
-    m = re.search(r"↧\s*([0-9.]+)", text)
-    if not m:
-        return ""
-    try:
-        if not bool(DA._doc_row(view.Document, "Hole Callout", "Show hole depth", True)):
-            return ""
-    except Exception as error:
-        _fw_log("drawholeslots depth row", error)
-    return " ↧ %.*f" % (digits, float(m.group(1)))
+    return "", 0.
 
 
-def size_text(key, digits):
-    f = lambda v: "%.*f" % (digits, v)
+def depth_text(DA, view, key, digits):
+    kind, length = key
+    if kind != " ↧ ":
+        return kind
+    if not DA._doc_row(view.Document, "Hole Callout", "Show hole depth", True):
+        return ""
+    return kind + DA._depth_display(view, length, digits)
+
+
+def depth_of(DA, view, cap, r, digits):
+    return depth_text(DA, view, depth_key(DA.HoleMeasurements(view), cap, r), digits)
+
+
+def size_text(key, digits, factor=1.):
+    from . import pmlength
+    f = lambda v: pmlength._shown(v / factor, digits, converted=factor != 1.)
     if key[0] == "line":
         return "%s X %s" % (f(key[1]), f(key[2])) + key[3]
     return "%s X R%s, %s°" % (f(key[1]), f(key[2]), ("%.2f" % key[3]).rstrip("0").rstrip(".")) + key[4]
-
-
-def _digits(rows):
-    """The decimals the table writes locations at (read off a row it wrote), None when it has no row yet."""
-    for r in rows:
-        if len(r) > 1 and r[0] != "TAG" and r[1]:
-            s = str(r[1])
-            return len(s.split(".", 1)[1]) if "." in s else 0
-    return None
 
 
 def _picked(pick, s):
@@ -164,14 +160,12 @@ def slot_rows(DA, DT, DV, view, origin, rows, tags, control="Alpha", start="A", 
     found = [s for s in slots(DA, view) if _picked(picked, s)]
     if not found:
         return [], []
+    from . import pmlength
     if digits is None:
-        digits = _digits(rows)
-    if digits is None:
-        try:
-            digits = DT.radius_digits(view.Document)
-        except Exception:
-            digits = 2
-    found = [(mid, key + (depth_of(DA, view, caps[0], key[1] / 2.0, digits),), caps) for mid, key, caps in found]
+        digits = DT._hole_format(view.Document)[0]
+    factor = DA._drawing_factor(view.Document)
+    measurements = DA.HoleMeasurements(view)
+    found = [(mid, key + (depth_key(measurements, caps[0], key[1] / 2.0),), caps) for mid, key, caps in found]
     numeric = control == "Numerical"
     used = [t for t, _c, _r in tags]
     if numeric:
@@ -180,13 +174,14 @@ def slot_rows(DA, DT, DV, view, origin, rows, tags, control="Alpha", start="A", 
     else:
         letters = [str(t).rstrip("0123456789") for t in used if t]
         letter = DV._next_letter(max(letters, key=lambda s: (len(s), s))) if letters else \
-            ((str(start) or "A")[:1].upper() if str(start)[:1].isalpha() else "A")
+            (str(start).upper() if str(start).isalpha() else "A")
     width = len(rows[0]) if rows else (5 if combine_sizes else 4)
-    fx = lambda v: "%.*f" % (digits, 0.0 if abs(v) < 0.5 * 10 ** -digits else v)
+    fx = lambda v: pmlength._shown(v / factor, digits, converted=factor != 1.)
     out, out_tags = [], []
     keys = sorted({s[1] for s in found}, key=lambda k: (k[0], k[1:]))
     for gi, key in enumerate(keys):
         same = sorted([s for s in found if s[1] == key], key=lambda s: (-s[0].y, s[0].x))
+        desc = size_text(key[:-1] + (depth_text(DA, view, key[-1], digits),), digits, factor)
         for n, (mid, _k, _caps) in enumerate(same):
             if combine_tags:
                 tag = str(count + gi) if numeric else letter
@@ -195,7 +190,7 @@ def slot_rows(DA, DT, DV, view, origin, rows, tags, control="Alpha", start="A", 
                 count += 1
             else:
                 tag = "%s%d" % (letter, n + 1)
-            row = [tag, fx(mid.x - origin.x), fx(mid.y - origin.y), size_text(key, digits)]
+            row = [tag, fx(mid.x - origin.x), fx(mid.y - origin.y), desc]
             if combine_sizes:
                 if n == 0:
                     row.append(str(len(same)))
@@ -217,22 +212,14 @@ def _wrap_tables(DA):
     rows0 = DT.hole_rows
 
     def hole_rows(view, origin, control="Alpha", start="A", combine_sizes=False, combine_tags=False, picked=None,
-                  ansi=False, header=True, _rows0=rows0):
-        if not enabled():
+                  ansi=False, header=True, _rows0=rows0, *, use_slots=None):
+        use_slots = enabled() if use_slots is None else use_slots
+        if not use_slots:
             return _rows0(view, origin, control, start, combine_sizes, combine_tags, picked, ansi, header)
-        circles0 = DA.circles
-
-        def circles(v, _circles0=circles0):
-            if v is not view:
-                return _circles0(v)
-            full = DA.round_edges(v)["holes"]
-            return [(i, c, r) for i, c, r in _circles0(v)
-                    if any(abs(r - rr) < 1e-6 and (c - cc).Length < 1e-6 for _j, cc, rr in full)]
-        DA.circles = circles                        # holes are full circles: fillets and slot caps left out
-        try:
-            rows, tags = _rows0(view, origin, control, start, combine_sizes, combine_tags, picked, ansi, header)
-        finally:
-            DA.circles = circles0
+        # Supply full circles to just this table. Nested calls must
+        # still be able to see the cap arcs through DA.circles.
+        rows, tags = _rows0(view, origin, control, start, combine_sizes, combine_tags, picked, ansi, header,
+                            circles=DA.round_edges(view)["holes"])
         try:
             more, more_tags = slot_rows(DA, DT, DV, view, origin, rows, tags, control, start, combine_sizes,
                                         combine_tags, picked)

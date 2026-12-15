@@ -237,6 +237,28 @@ def _digit(key):
     return None
 
 
+def _input_value(edit, *, angle=False):
+    """Read a floating sketch field. Only bare lengths use the document's unit."""
+    from ..unitbox import parse
+    text = edit.text().strip()
+    if angle:
+        value = parse(text.replace("°", " deg"), unit="deg")
+    else:
+        from ..unitbox import parse_length
+        factor, symbol = length_unit()
+        value = parse_length(text, symbol, factor)
+    if value is not None and math.isfinite(value) and (angle or value > 1.e-9):
+        return value
+    _retry_input(edit, "Enter an angle." if angle else "Enter a positive length.")
+    return None
+
+
+def _retry_input(edit, note):
+    edit.setFocus()
+    edit.selectAll()
+    QtWidgets.QToolTip.showText(edit.mapToGlobal(edit.rect().bottomLeft()), note, edit)
+
+
 class ValuesBox(QtCore.QObject):
     """SolidWorks' on-screen numeric input: one box per value beside the pointer; Tab goes to the
     next, Enter keeps them, Esc closes only the boxes."""
@@ -283,21 +305,14 @@ class ValuesBox(QtCore.QObject):
 
     def _accept(self):
         values = []
+        # One blank rectangle dimension follows the pointer. Require at least one value.
+        any_text = any(e.text().strip() for e in self.edits)
         for e in self.edits:
-            text = e.text().strip().replace(",", ".")
-            if not text:
+            if any_text and not e.text().strip():
                 values.append(None)
                 continue
-            angle = "Angle" in (e.placeholderText() or "")
-            try:
-                if angle:
-                    value = float(App.Units.Quantity(text.replace("°", " deg")).getValueAs("deg")) \
-                        if any(ch.isalpha() or ch == "°" for ch in text) else float(text)
-                elif any(ch.isalpha() or ch == '"' for ch in text):
-                    value = float(App.Units.Quantity(text).getValueAs("mm"))
-                else:
-                    value = float(text) * length_unit()[0]   # a bare number: the document's unit
-            except Exception:
+            value = _input_value(e, angle="Angle" in (e.placeholderText() or ""))
+            if value is None:
                 return
             values.append(value)
         self.accepted.emit(values)
@@ -315,6 +330,7 @@ class ValuesBox(QtCore.QObject):
     def close(self):
         self.frame.hide()
         self.frame.deleteLater()
+        self.deleteLater()
 
 
 def toward(origin, cur, dist):
@@ -371,6 +387,10 @@ def length_unit():
     """(mm per unit, symbol) of the document's length unit, the one the status bar shows: inches in an
     IPS part. FreeCAD's US customary schema changes unit with the size (thou below a tenth of an inch,
     yards above a yard); SolidWorks keeps the document unit, so take the unit of one inch."""
+    if App.ActiveDocument is not None and hasattr(App.ActiveDocument, "UnitSystem"):
+        from ..unitbox import sketch_unit
+        symbol, factor = sketch_unit()
+        return factor, symbol
     try:
         _text, factor, unit = App.Units.schemaTranslate(App.Units.Quantity(25.4, App.Units.Length), App.Units.getSchema())
         if factor > 0 and unit:
@@ -452,10 +472,26 @@ class ViewMath:
         margin = 0.1 * max(max(xs) - min(xs), max(ys) - min(ys))
         return (min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin)
 
+    def event_pixel(self, at):
+        """Map a recorded global mouse position to the view's device pixels."""
+        pos = self.viewport.mapFromGlobal(at)
+        scale = self.viewport.devicePixelRatioF()
+        x = int(pos.x() * scale + 0.5)
+        y = self.view.getSize()[1] - 1 - int(pos.y() * scale + 0.5)
+        return x, y
+
     def pointer(self):
         """(sketch point under the pointer or None, sketch units per pixel there)."""
         x, y = self.view.getCursorPos()
         return self.plane_point(x, y), self.pixel_size(x, y)
+
+
+def _ensure_cursor(viewport, cursor):
+    # setCursor dispatches CursorChange even for the same crosshair.
+    # Check the live widget so that a temporary replacement or an
+    # inherited cursor is corrected on the very next move.
+    if not viewport.testAttribute(QtCore.Qt.WA_SetCursor) or viewport.cursor() != cursor:
+        viewport.setCursor(cursor)
 
 
 class SketchTool(QtCore.QObject, ViewMath):
@@ -518,6 +554,7 @@ class SketchTool(QtCore.QObject, ViewMath):
         self.reset()
 
     def reset(self):
+        self._discard_numeric_input()
         self.state = self.FIRST
         self.suggestions = []
         self.snapper.set_reference(None)
@@ -530,10 +567,6 @@ class SketchTool(QtCore.QObject, ViewMath):
         stays, with no rubber band)."""
         self._press = None
         self._dragged = False
-        try:
-            self._close_values_box()
-        except Exception:
-            pass
         self.reset()
         self._count_after = None
         self.snapper.sketch_changed()
@@ -599,6 +632,7 @@ class SketchTool(QtCore.QObject, ViewMath):
 
     def end(self):
         global _active
+        self._discard_numeric_input()
         for w in (self.viewport, self.quarter):
             try:
                 w.removeEventFilter(self)
@@ -668,27 +702,57 @@ class SketchTool(QtCore.QObject, ViewMath):
         except Exception:
             return None
 
+    def _discard_numeric_input(self):
+        # In particular, a radius entered before Undo must not become a
+        # driving dimension on the next arc.
+        self.typed = {}
+        if getattr(self, "numeric", None) is not None:
+            self._close_values_box(focus=False)
+
+    def _bind_numeric(self, box, accept):
+        """Ignore delivery from an old editor, tool, step or document."""
+        from ..paramedit import document_ready
+        step = self.state
+        count = self.sketch.GeometryCount
+
+        def commit(value):
+            if self.numeric is not box:
+                return
+            if (active() is not self or self.state != step or not document_ready(self.sketch)
+                    or self.sketch.GeometryCount != count):
+                self._close_values_box(focus=False)
+                return
+            accept(value)
+
+        def cancel():
+            if self.numeric is box:
+                self._close_values_box(focus=active() is self)
+
+        self.numeric = box
+        box.accepted.connect(commit)
+        box.cancelled.connect(cancel)
+
     def _open_values_box(self, first):
         spec = self._numeric_spec_now()
         if spec is None:
             return False
         labels, place, keys = (tuple(spec) + (None,))[:3]
         box = ValuesBox(self.viewport, labels, first)
-        box.accepted.connect(lambda values, place=place, keys=keys: self._typed_values(place, values, keys))
-        box.cancelled.connect(self._close_values_box)
+        self._bind_numeric(box, lambda values: self._typed_values(place, values, keys))
         pos = self.viewport.mapFromGlobal(QtGui.QCursor.pos())
         box.move(pos.x() + 18, pos.y() + 18)
         box.show()
-        self.numeric = box
         return True
 
-    def _close_values_box(self):
+    def _close_values_box(self, *, focus=True):
         box, self.numeric = getattr(self, "numeric", None), None
         if box is not None:
             try:
                 box.close()
             except RuntimeError as _fw_err:
                 _fw_log("fwsketch/toolbase.py:537", _fw_err)
+        if not focus:
+            return
         try:
             self.quarter.setFocus()
         except (RuntimeError, AttributeError) as _fw_err:
@@ -749,6 +813,12 @@ class SketchTool(QtCore.QObject, ViewMath):
             return False     # PySide on Windows can hand a filter a stale wrapper (a QWidgetItem) instead
         # an exception out of a Qt override takes FreeCAD down: keep them in here
         try:
+            if (obj is self.viewport or obj is self.quarter) and isinstance(event, QtGui.QMouseEvent):
+                token = S.mouse_modifiers.set(event.modifiers())
+                try:
+                    return self._filter(obj, event)
+                finally:
+                    S.mouse_modifiers.reset(token)
             return self._filter(obj, event)
         except ReferenceError:
             # the sketch (or its document) is gone under the running tool: end it quietly
@@ -822,7 +892,11 @@ class SketchTool(QtCore.QObject, ViewMath):
             return False
         if t == QtCore.QEvent.MouseButtonRelease:
             if event.button() == QtCore.Qt.LeftButton:
-                self._left_release()
+                self._release_at = self._global(event)
+                try:
+                    self._left_release()
+                finally:
+                    self._release_at = None
                 return True
             if event.button() == QtCore.Qt.RightButton:
                 self._context_click()
@@ -869,10 +943,22 @@ class SketchTool(QtCore.QObject, ViewMath):
 
     def _left_press(self, event):
         self._entities_gone()
+        at = self._global(event)
+        # Qt can transfer focus before delivering this press, or leave
+        # the panel focused. Let the owning page handle either route once.
+        if _active is self:
+            from .. import sketchtoolpm
+            page = sketchtoolpm.current()
+            take = getattr(page, "_take_view_press", None)
+            if (take is not None and getattr(page, "_tool", None) is self
+                    and page.sketch is self.sketch and page.isVisible() and take(self, at)):
+                self._press = None
+                self._dragged = False
+                return
         first = self.starts_click_drag() and click_drag_drawing()
-        self._press = (self._global(event), first)
+        self._press = (at, first)
         self._dragged = False
-        self._move()
+        self._move(self._press[0])
         if self.decision is not None:
             self.on_click(self.decision)
             if _active is self:
@@ -882,9 +968,13 @@ class SketchTool(QtCore.QObject, ViewMath):
         press, self._press = self._press, None
         if press is None or _active is not self:
             return
+        end = getattr(self, "_release_at", None)
+        # Qt may coalesce the last move or send no move before release.
+        if press[1] and end is not None:
+            self._dragged |= (end - press[0]).manhattanLength() >= QtWidgets.QApplication.startDragDistance()
         if press[1] and self._dragged and not self.starts_click_drag():
             # dragged from the first point: the release places the next one, as a click would
-            self._move()
+            self._move(end)
             if self.decision is not None:
                 self.on_click(self.decision)
                 if _active is self:
@@ -917,9 +1007,9 @@ class SketchTool(QtCore.QObject, ViewMath):
                 self._move()
 
     # --- moves -------------------------------------------------------------------------------------
-    def _move(self):
+    def _move(self, at=None):
         try:
-            self._move_now()
+            self._move_now(at)
         except ReferenceError:
             try:
                 self.end()      # the sketch is gone (deleted, its document closed)
@@ -936,14 +1026,22 @@ class SketchTool(QtCore.QObject, ViewMath):
         except Exception:
             return False
 
-    def _move_now(self):
+    def _move_now(self, at=None):
         if _active is not self or self.scene is None:
             return
         if not self._still_editing():
             self.end()
             return
-        p, px = self.pointer()
+        if at is None:
+            p, px = self.pointer()
+        else:
+            # Clicks are queued. Read the recorded position, even if the
+            # system pointer has already moved on to the next corner.
+            x, y = self.event_pixel(at)
+            p, px = self.plane_point(x, y), self.pixel_size(x, y)
         if p is None:
+            if at is not None:
+                self.decision = None
             return
         self.pixel = px
         self.suggestions = list(self.on_move(p, px) or [])
@@ -977,14 +1075,14 @@ class SketchTool(QtCore.QObject, ViewMath):
         for g in getattr(self, "preview_glyphs", ()):     # what the segment itself is (a tangent arc's Tangent)
             if g not in glyphs:
                 glyphs.insert(0, g)
-        white = []
+        white = list(getattr(self, "preview_alignments", ()))
         h, v = self.snapper.last_alignments_at(d.position)
         if h:
             white.append(HORIZONTAL)
         if v:
             white.append(VERTICAL)
         try:
-            self.viewport.setCursor(self.cursor.cursor())
+            _ensure_cursor(self.viewport, self.cursor.cursor())
             if getattr(self, "tail", None) is not None:
                 self.tail.show(glyphs, white)
         except RuntimeError as _fw_err:
@@ -1042,7 +1140,8 @@ class SketchTool(QtCore.QObject, ViewMath):
                 self._add_typed_dimensions(self.created[before:])      # in the same undo step
             doc.commitTransaction()
             if len(self.created) > before:
-                self.placements.append(list(self.created[before:]))
+                from ..paramedit import Placement
+                self.placements.append(Placement(self.sketch, self.created[before:]))
         except Exception:
             doc.abortTransaction()
             raise
@@ -1060,6 +1159,16 @@ class SketchTool(QtCore.QObject, ViewMath):
             self._count_after = self.sketch.GeometryCount
         except Exception:
             self._count_after = None
+        # A second click in a chain can arrive before the 150 ms poll.
+        # Restore the user's snaps once this tool has committed geometry.
+        # Keep the timer for cancellation and geometry created elsewhere.
+        try:
+            from ..quicksnaps import ONE_SHOT
+            if (ONE_SHOT.key and ONE_SHOT.sketch is self.sketch
+                    and self._count_after is not None and self._count_after > ONE_SHOT.count):
+                ONE_SHOT.finish()
+        except Exception as error:
+            _fw_log("toolbase.py:finish quick snap", error)
         return result
 
     def add_geometry(self, geometry, construction=None):

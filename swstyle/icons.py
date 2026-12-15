@@ -145,6 +145,20 @@ def family(name, large=False):
     dark = _dark()
     key = (name + ("|dark|large" if large else "|dark")) if dark else name
     icon = _cache.get(key)
+    if icon is None and name == "PM_HELP" and _pack == iconpacks.CLASSIC:
+        # V2's dedicated panel file is a faint question mark at 16 px
+        # only. Its regular Help family has the circular outline and
+        # authored dark artwork up to 128 px. Leave toolbar Help alone.
+        source = family("STANDARD_HELP", large)
+        if not source.isNull():
+            try:
+                from .chrome import trimmed
+                icon = trimmed(source, fill=0.90)
+            except ImportError:
+                icon = source
+            if authored(source):
+                _authored.add(icon.cacheKey())
+            _cache[key] = icon
     if icon is None:
         icon = QtGui.QIcon()
         folder = _FAMILY_ROOT / "png" / name
@@ -669,6 +683,19 @@ def _command_pictures():
     """{command name: QIcon}: the pack's picture for a catalog command, else its FW_<key>, else our drawn one. Our own
     commands (FreeWorks_*, SWStyle_*) always; FreeCAD's own natives only for a command with no pack picture (first catalog entry wins)."""
     from . import catalog
+    # Icons already live in _cache. Reuse the name map only while the
+    # catalog, theme, pack and loaded commands are unchanged. Workbenches
+    # can register their commands long after the start-up window opens.
+    try:
+        import FreeCADGui as Gui
+        stamp = (_generation, _pack, _dark(), tuple(NATIVE_OWNER.items()),
+                 frozenset(Gui.listCommands()))
+    except Exception:
+        stamp = None
+    key = ("catalog command pictures",)
+    entry = _cache.get(key)
+    if stamp is not None and entry and entry[0] is catalog.ALL and entry[1] == stamp:
+        return entry[2].copy()
     out = {}
     owners = {}
     for cmd in catalog.ALL:
@@ -698,7 +725,10 @@ def _command_pictures():
             for name in names:
                 out.setdefault(name, pic)
         except Exception:
+            stamp = None  # A transient failure must not poison later retries.
             continue
+    if stamp is not None:
+        _cache[key] = (catalog.ALL, stamp, out.copy())
     return out
 
 
@@ -708,6 +738,13 @@ MENU_TITLES = ("Spline Tools", "Sketch Tools", "Sketch Entities")
 def _label_pictures():
     """{catalog label: QIcon} for the commands that have a picture, pack first."""
     from . import catalog
+    # Catalog artwork belongs to the same generation as the family cache.
+    # Revisit the live menu actions each time, keeping no menu references.
+    key = ("catalog label pictures",)
+    stamp = (_generation, _pack, _dark())
+    entry = _cache.get(key)
+    if entry and entry[0] is catalog.ALL and entry[1] == stamp:
+        return entry[2].copy()
     out = {}
     for cmd in catalog.ALL:
         try:
@@ -719,11 +756,14 @@ def _label_pictures():
             if paints(pic):
                 out.setdefault(cmd.label.replace("&", "").rstrip("."), pic)
         except Exception:
+            stamp = None
             continue
+    if stamp is not None:
+        _cache[key] = (catalog.ALL, stamp, out.copy())
     return out
 
 
-def _menu_icons_once():
+def _menu_icons_once(bar=None, pending=None):
     """icons-exact-1122h: Tools > Spline Tools / Sketch Tools / Sketch Entities keep FreeCAD's picture on their entries. Walks the menu
     bar's own menus (reachable from the window, no findChildren, no signal hooks, nothing kept) a single time and gives each entry named
     like a catalog command that command's picture. Set FREEWORKS_NO_MENUICONS=1 to skip it. Returns the number of entries changed."""
@@ -733,12 +773,13 @@ def _menu_icons_once():
     _cmd_icons["menus_busy"] = True
     n = 0
     try:
-        import FreeCADGui as Gui
-        mw = Gui.getMainWindow()
-        bar = mw.menuBar() if mw is not None else None
         if bar is None:
-            return 0
-        labels = _label_pictures()
+            import FreeCADGui as Gui
+            mw = Gui.getMainWindow()
+            bar = mw.menuBar() if mw is not None else None
+            if bar is None:
+                return 0
+        labels = None
         stack = [(a.menu(), False) for a in bar.actions() if a.menu() is not None]
         seen = 0
         while stack and seen < 400:
@@ -750,10 +791,12 @@ def _menu_icons_once():
                 if sub is not None:
                     stack.append((sub, inside or text in MENU_TITLES))
                 elif inside:
+                    if labels is None:
+                        labels = _label_pictures()
                     pic = labels.get(text)
                     if pic is not None:
                         _keep_action(a.objectName(), a)
-                        a.setIcon(pic)
+                        _assign_icon(a, pic, pending)
                         n += 1
     except Exception:
         pass
@@ -762,7 +805,7 @@ def _menu_icons_once():
     return n
 
 
-def apply_command_icons():
+def apply_command_icons(pending=None):
     """icons-exact-1122d: puts those pictures on the commands' actions, and on every action of that object name in the window
     (menus hold the command's own action, a copy keeps its object name). Retried a few times while the workbenches load."""
     n, found, missing = 0, 0, []
@@ -796,7 +839,7 @@ def apply_command_icons():
             found += 1
             for a in acts:
                 _keep_action(name, a)
-                a.setIcon(pic)
+                _assign_icon(a, pic, pending)
                 n += 1
         except Exception:
             continue
@@ -895,16 +938,32 @@ def _apply_later():
         refresh_command_icons()
 
 
+def _assign_icon(action, icon, pending=None):
+    if pending is not None:
+        pending[action] = icon
+    elif action.icon().cacheKey() != icon.cacheKey():
+        action.setIcon(icon)
+
+
 def refresh_command_icons():
     """Refresh the current actions after a theme, pack or workbench change."""
     if not _cmd_icons["timer"] or _cmd_icons.get("classic"):
         return 0
+    # A native command can have named artwork, a menu label picture and
+    # a catalog override. Only expose the final picture to Qt and observers.
+    pending = {}
     if native_style():
-        _restore_actions()
+        _restore_actions(pending)
     if not stock():
-        _apply_named_icons()
-        _menu_icons_once()
-    return apply_command_icons()
+        _apply_named_icons(pending)
+        _menu_icons_once(pending=pending)
+    count = apply_command_icons(pending)
+    for action, icon in pending.items():
+        try:
+            _assign_icon(action, icon)
+        except RuntimeError:
+            continue  # another action's changed handler removed it
+    return count
 
 
 def classic_icons():
@@ -1061,11 +1120,38 @@ def object_icon(obj):
     return None
 
 
+def _resource_paths(name, stem, filenames, dark, stock_only, use_v3):
+    """Keep lookup order, but build fallback paths only when needed."""
+    if _ROOT is not None and not stock_only and not stock():
+        if dark:
+            folder = _ROOT / "dark" / "fc"
+            for file in filenames:
+                yield str(folder / file)
+            cache = "" if native_style() else _dark_dir_text()
+            if cache:
+                yield f"{cache}/{stem}"
+        folder = _ROOT / "fc"
+        for file in filenames:
+            yield str(folder / file)
+    builtin = name.rsplit("/", 1)[0] + "/" if "/" in name else ""
+    for file in filenames:
+        yield ":/icons/" + builtin + file
+    if native_style() and not stock_only and use_v3 and _FAMILY_ROOT is not None:
+        if dark:
+            folder = _FAMILY_ROOT / "dark" / "fc"
+            for file in filenames:
+                yield str(folder / file)
+        folder = _FAMILY_ROOT / "fc"
+        for file in filenames:
+            yield str(folder / file)
+
+
 def native_resource(name, *, stock_only=False, use_v3=True):
     """Resolve the theme-selected file directly, bypassing FreeCAD's icon-name cache."""
     if not name:
         return None
-    key = ("native", name, stock_only, use_v3, _dark())
+    dark = _dark()
+    key = ("native", name, stock_only, use_v3, dark)
     if key in _cache:
         return _cache[key]
     if name.startswith(":/icons/"):
@@ -1073,32 +1159,18 @@ def native_resource(name, *, stock_only=False, use_v3=True):
     leaf = name.rsplit("/", 1)[-1]
     stem = leaf.rsplit(".", 1)[0] if leaf.lower().endswith((".png", ".svg")) else leaf
     filenames = (stem + ".svg", stem + ".png", stem)
-    candidates = []
-    if _ROOT is not None and not stock_only and not stock():
-        if _dark():
-            candidates += [str(_ROOT / "dark" / "fc" / file) for file in filenames]
-            folder = "" if native_style() else _dark_dir_text()
-            if folder:
-                candidates.append(f"{folder}/{stem}")
-        candidates += [str(_ROOT / "fc" / file) for file in filenames]
-    builtin = name.rsplit("/", 1)[0] + "/" if "/" in name else ""
-    candidates += [":/icons/" + builtin + file for file in filenames]
-    if native_style() and not stock_only and use_v3 and _FAMILY_ROOT is not None:
-        if _dark():
-            candidates += [str(_FAMILY_ROOT / "dark" / "fc" / file) for file in filenames]
-        candidates += [str(_FAMILY_ROOT / "fc" / file) for file in filenames]
-    for path in candidates:
+    for path in _resource_paths(name, stem, filenames, dark, stock_only, use_v3):
         if QtCore.QFile.exists(path):
             icon = QtGui.QIcon(path)
             if paints(icon):
-                if native_style() or (not stock_only and _dark() and not path.startswith(":/")):
+                if native_style() or (not stock_only and dark and not path.startswith(":/")):
                     _authored.add(icon.cacheKey())
                 _cache[key] = icon
                 return icon
     return None
 
 
-def _apply_named_icons():
+def _apply_named_icons(pending=None):
     import FreeCADGui as Gui
     from PySide import QtWidgets
 
@@ -1122,16 +1194,16 @@ def _apply_named_icons():
             image = images[name]
             if image is not None:
                 _keep_action(name, action)
-                action.setIcon(image)
+                _assign_icon(action, image, pending)
         except RuntimeError:
             continue
 
 
-def _restore_actions():
+def _restore_actions(pending=None):
     for key, (name, action, original) in list(_originals["by_ptr"].items()):
         try:
             icon = _stock_icon(name)
-            action.setIcon(original if icon is None else icon)
+            _assign_icon(action, original if icon is None else icon, pending)
         except RuntimeError:
             _originals["by_ptr"].pop(key, None)
 

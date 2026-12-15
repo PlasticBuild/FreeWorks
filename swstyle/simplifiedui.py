@@ -84,31 +84,15 @@ class Indicator(QtWidgets.QLabel):
 
 # Ati's SolidWorks 2026 status bar, right end: Editing Part, Simplified Interface, the units (IPS with its arrow),
 # then Tags and the last icon. These are the names of the ones FreeWorks has, in that order.
-ORDER = ("FW_AssemblyStatus", "SWStatusInfo", "SWSimplifiedInterface", "SWUnits", "SWStatusTags", "SWRebuildIndicator", "SWQuickTipsButton")
+ORDER = ("FW_AssemblyStatus", "SWStatusInfo", "SWSimplifiedInterface", "SWUnits", "SWStatusTags", "SWRebuildIndicator", "SWFeedbackPill", "SWQuickTipsButton")
 
 
 def order():
     """Puts the right end of the status bar in Ati's SolidWorks 2026 order, each widget keeping its visibility.
     True when anything moved."""
     sb = Gui.getMainWindow().statusBar()
-    found = [(n, sb.findChild(QtWidgets.QWidget, n)) for n in ORDER]
-    found = [(n, w) for n, w in found if w is not None and w.parent() is sb]
-    shown = [w for _n, w in found if not w.isHidden()]
-    xs = [w.x() for w in shown]
-    if xs == sorted(xs) and len(set(xs)) == len(xs):
-        return False
-    # the leftmost of ORDER that is there (FW_AssemblyStatus only exists in an assembly)
-    first = min((w.x() for _n, w in found), default=0)
-    right = sorted((w for w in sb.findChildren(QtWidgets.QWidget)
-                    if w.parent() is sb and w.x() >= first and not w.isHidden() and w not in [x for _n, x in found]),
-                   key=lambda w: w.x())
-    keep = [(w, not w.isHidden()) for _n, w in found] + [(w, True) for w in right]
-    for w, _v in keep:
-        sb.removeWidget(w)
-    for w, v in keep:
-        sb.addPermanentWidget(w)
-        w.setVisible(v)
-    return True
+    from . import chrome
+    return chrome.keep_status_last(sb, [sb.findChild(QtWidgets.QWidget, n) for n in ORDER])
 
 
 def _place(widget):

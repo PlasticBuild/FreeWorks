@@ -357,9 +357,16 @@ def _si(text, kind):
             return None
 
 
+# Approximate diffuse colours for the common grades, independent of the desktop theme.
+_GRADE_COLORS = {"1060-H18": (0.82, 0.84, 0.86), "Malleable Cast Iron": (0.31, 0.30, 0.29),
+                 "AISI 1020": (0.66, 0.64, 0.53)}
+
+
 def _library_entry(folder, name, density, uuid):
     entry = {"name": name, "category": folder, "values": {"Density": float(density)}, "uuid": uuid, "library": True}
     if not uuid:
+        if name in _GRADE_COLORS:
+            entry["color"] = list(_GRADE_COLORS[name])
         # the common names (material.COMMON) carry only a density here: show the full property table the study
         # solves with (simmaterial's values), as SolidWorks lists every property of its library materials
         try:
@@ -367,6 +374,8 @@ def _library_entry(folder, name, density, uuid):
             v = dict(simmaterial._table(name))
             v.update(simmaterial._library(name))
             v["Density"] = float(density)
+            if name == "1060-H18":
+                v["ShearModulus"] = 2.6e10
             e, nu = v.get("YoungsModulus"), v.get("PoissonRatio")
             if e and nu is not None and "ShearModulus" not in v:
                 v["ShearModulus"] = e / (2.0 * (1.0 + nu))
@@ -429,16 +438,19 @@ def give_part(doc, entry, use_colour=False, hatch=None):
         if hatch is not None:
             keep["hatch"] = hatch
         keep["use_color"] = bool(use_colour)
-        obj.MaterialData = json.dumps(keep, sort_keys=True)
-    if use_colour and entry.get("color"):
-        try:
+        keep.pop("_painted_parts", None)
+        if use_colour and entry.get("color"):
             from . import appearance
-            bodies = appearance.bodies(doc)
-            if bodies:
-                rgbt = tuple(entry["color"][:3]) + (0.0,)
-                appearance.apply([appearance.Target("part", bodies[0])], rgbt)
-        except Exception as error:
-            App.Console.PrintLog("FreeCAD: material colour: %s\n" % error)
+            paint = appearance.encode(tuple(entry["color"][:3]) + (0.0,))
+            for holder in appearance.bodies(doc) + appearance.loose_features(doc):
+                values = appearance.stored(holder)
+                if "part" in values:
+                    continue
+                values["part"] = paint
+                appearance.store(holder, values)
+                appearance._paint(holder)
+                keep.setdefault("_painted_parts", {})[holder.Name] = paint
+        obj.MaterialData = json.dumps(keep, sort_keys=True)
     doc.recompute()
 
 
@@ -616,6 +628,7 @@ class MaterialDialog(QtWidgets.QDialog):
         lay = QtWidgets.QVBoxLayout(page)
         self.use_colour = QtWidgets.QCheckBox("Use material color", page)
         self.use_colour.setObjectName("SWMaterialUseColor")
+        self.use_colour.clicked.connect(lambda on: setattr(self, "_use_colour", on))
         lay.addWidget(self.use_colour)
         self.swatch = QtWidgets.QPushButton("", page)
         self.swatch.setObjectName("SWMaterialColor")
@@ -733,8 +746,9 @@ class MaterialDialog(QtWidgets.QDialog):
             self.tree.setCurrentItem(chosen)
             chosen.parent().setExpanded(True)
         data = part_data(self.doc)
-        if data:
-            self.use_colour.setChecked(bool(data.get("use_color")))
+        self._use_colour = data.get("use_color")
+        if self._use_colour is not None:
+            self.use_colour.setChecked(bool(self._use_colour))
         self._show()
 
     def _filter(self, text):
@@ -804,6 +818,8 @@ class MaterialDialog(QtWidgets.QDialog):
             return
         self.lib, cat, e = data
         self.entry = copy.deepcopy(e)
+        if getattr(self, "_use_colour", None) is None:
+            self.use_colour.setChecked(self.lib == LIBRARY and not e.get("uuid") and e["name"] in _GRADE_COLORS)
         editable = self.lib != LIBRARY
         self._readonly = not editable
         self.note.setStyleSheet("")
@@ -1354,7 +1370,14 @@ def edit(doc=None, body=None):
 
 
 def apply_favorite(doc, name):
-    found = find(name)
-    if found is not None:
-        data = part_data(doc)
-        give_part(doc, found[2], bool(data.get("use_color")), (found[2].get("hatch") or None))
+    if name in _GRADE_COLORS:
+        # These entries are first in entries(). Avoid scanning unrelated libraries.
+        cat, _, density = next(row for row in material.COMMON if row[1] == name)
+        entry = _library_entry(cat, name, density, "")
+    else:
+        found = find(name)
+        if found is None:
+            return
+        entry = found[2]
+    data = part_data(doc)
+    give_part(doc, entry, bool(data.get("use_color", name in _GRADE_COLORS)), entry.get("hatch") or None)

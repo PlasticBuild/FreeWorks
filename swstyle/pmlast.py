@@ -38,14 +38,69 @@ NEW_WINDOW = 4.0                 # s: an object created this long before the pag
 SKIP_TITLES = ("Mate", "Move Component", "Rotate Component", "Insert Components", "Smart Dimension",
                "Model View", "Projected View", "Section View", "Detail View", "Note", "Balloon",
                "Bill of Materials", "Hole Callout", "Exploded View", "Measure", "Mass Properties")
-OWN_DEPTH = ("lengthEdit",)      # pmkeys: Extrude and Cut start at the last depth already
+# pmkeys and the Fillet, Chamfer and Draft panels load and commit these values
+# themselves. Replaying another copy on a later layout tick can replace a
+# typed value and start a second preview while the first one is visible.
+OWN_FIELDS = frozenset((
+    "lengthEdit", "SWDraftAngle",
+    "SWFilletRadius", "SWFilletDistance1", "SWFilletDistance2", "SWFilletRho",
+    "SWFilletConicRadius", "SWFilletSetbackDistance",
+    "SWChamferDistance", "SWChamferDistance2", "SWChamferDistance3", "SWChamferAngle",
+))
+
 
 _created = [0.0]
 
 
 class _Watch:
+    def __init__(self):
+        self.transaction = None
+        self.names = set()
+
     def slotCreatedObject(self, obj):
-        _created[0] = time.time()
+        # A file open emits this for every existing feature too.
+        try:
+            doc = obj.Document
+            if doc.Restoring or getattr(doc, "Transacting", False):
+                return
+            _created[0] = time.time()
+            active = App.getActiveTransaction()
+            if not active:
+                return
+            key = (doc.Name, active[1])
+            if key != self.transaction:
+                self.names.clear()
+                self.transaction = key
+            self.names.add(obj.Name)
+        except Exception as error:
+            _fw_log("pmlast.py:created", error)
+
+    def new_feature(self):
+        """A recent creation elsewhere must never reset a feature being edited."""
+        from . import editobj
+        import FreeCADGui as Gui
+        try:
+            gui = Gui.ActiveDocument
+            obj = editobj.of(gui.getInEdit()) if gui is not None else None
+            if obj is None:
+                return True    # standalone pages still use the time window
+            active = App.getActiveTransaction()
+            return bool(active and self.transaction == (obj.Document.Name, active[1])
+                        and obj.Name in self.names)
+        except Exception as error:
+            _fw_log("pmlast.py:new-feature", error)
+            return False
+
+    def slotFinishRestoreDocument(self, doc):
+        _created[0] = 0.0
+
+    # Transaction replay also emits slotCreatedObject. Restored features
+    # already own their dimensions, even when edited within four seconds.
+    def slotUndoDocument(self, doc):
+        _created[0] = 0.0
+
+    def slotRedoDocument(self, doc):
+        _created[0] = 0.0
 
 
 _watch = None
@@ -80,7 +135,10 @@ def _fields(view):
             continue
         n += 1
         name = w.objectName()
-        if name in OWN_DEPTH or name.startswith("qt_"):
+        # The wizard restores the whole specification together. The same
+        # spin box can mean a drill, a counterbore or a countersink. A file
+        # open also creates objects, so the new-feature timer can fire on edit.
+        if name in OWN_FIELDS or name.startswith(("qt_", "SWHoleSpec")):
             continue
         if isinstance(w, QtWidgets.QSpinBox):
             continue        # counts (pattern instances) start at the page's own: a count of 1 left from a
@@ -134,7 +192,7 @@ def restore(view, title):
     if not buttons or buttons[0].property(DONE):
         return          # once per page: a new page has a new button box
     buttons[0].setProperty(DONE, True)
-    if time.time() - _created[0] > NEW_WINDOW:
+    if time.time() - _created[0] > NEW_WINDOW or not _watch.new_feature():
         return          # Edit Feature (or a page that makes nothing): its own values stay
     from . import pmvalues
     g = _group(title)

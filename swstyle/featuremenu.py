@@ -37,7 +37,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import paths, rcmenus
-from .widgets import alive
+from .widgets import alive, watch_target
 
 Qt = QtCore.Qt
 
@@ -868,7 +868,7 @@ class FeatureMenu(QtCore.QObject):
         if view is None or not alive(view) or not hasattr(view, "viewport"):
             return
         widget = view.viewport()
-        if widget is None or widget in self._watched:
+        if not watch_target(widget, self) or widget in self._watched:
             return
         widget.installEventFilter(self)
         self._watched.append(widget)

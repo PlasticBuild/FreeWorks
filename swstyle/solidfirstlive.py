@@ -64,10 +64,13 @@ def _label(native):
 
 def _shapes(doc):
     for o in doc.Objects if doc is not None else []:
-        if o.TypeId.startswith(("Sketcher::", "App::")) or o.TypeId in DATUMS or not hasattr(o, "Shape"):
+        if o.TypeId.startswith(("Sketcher::", "App::")) or o.TypeId in DATUMS:
             continue        # sketches, the origin and datum planes, axes and points are no body
         try:
-            yield o.Shape
+            # The Shape getter itself can be expensive on a compound body.
+            shape = getattr(o, "Shape", None)
+            if shape is not None and not shape.isNull():
+                yield shape
         except Exception:
             continue
 
@@ -76,7 +79,9 @@ def has_solid(doc):
     """A solid (or a surface Intersect or Wrap could work on) anywhere in the part."""
     for shape in _shapes(doc):
         try:
-            if not shape.isNull() and (shape.Solids or shape.Faces):
+            # Button polling only needs existence. Enumerating every
+            # subshape creates Python objects and copies element maps.
+            if shape.countElement("Solid") or shape.countElement("Face"):
                 return True
         except Exception:
             continue
@@ -87,7 +92,7 @@ def has_surface(doc):
     """Surface bodies in the part (faces with no solid)."""
     for shape in _shapes(doc):
         try:
-            if not shape.isNull() and shape.Faces and not shape.Solids:
+            if not shape.countElement("Solid") and shape.countElement("Face"):
                 return True
         except Exception:
             continue
@@ -104,7 +109,7 @@ def _native_ready(native, doc):
         _fw_log("solidfirstlive.py:ready", _fw_err)
     for shape in _shapes(doc):
         try:
-            if not shape.isNull() and shape.Solids:
+            if shape.countElement("Solid"):
                 return True
         except Exception:
             continue

@@ -27,7 +27,7 @@ import Sketcher
 from .vec import add, sub, mul, dot, unit, perp, length
 from . import inference as I
 from . import geom
-from .snap import shift_held
+from .snap import FORCED, shift_held
 from .toolbase import SketchTool, fmt_length, fmt_angle, edited_sketch, GENERAL_GROUP, param_bool, toward, side_of, lines_of
 
 CORNER, CENTER = "corner", "center"
@@ -72,14 +72,17 @@ def centre_on_diagonals():
 
 def start_lines(method):
     """(add construction lines, From Corners / From Midpoints) a new tool starts with."""
-    if method in CENTERED:
-        on = param_bool(GENERAL_GROUP, "RectangleConstructionLinesCenter", True) and diagonals()
-    else:
-        on = param_bool(GENERAL_GROUP, "RectangleConstructionLines", False)
-    try:
-        frm = App.ParamGet(GENERAL_GROUP).GetString("RectangleConstructionLinesFrom", FROM_CORNERS)
-    except Exception:
-        frm = FROM_CORNERS
+    from .. import nativepms
+    prefs = nativepms._params()
+    center = method in CENTERED
+    flag = "RectangleConstructionLines" + ("Center" if center else "")
+    # Older pages stored only SketchTools. Respect any explicit sketch
+    # setting and use the previous page choice on an untouched profile.
+    on = param_bool(GENERAL_GROUP, flag, prefs.GetBool(flag, center))
+    if center and not diagonals():
+        on = False
+    key = "RectangleConstructionLinesFrom"
+    frm = App.ParamGet(GENERAL_GROUP).GetString(key, prefs.GetString(key, FROM_CORNERS))
     return on, (frm if frm in (FROM_CORNERS, FROM_MIDPOINTS) else FROM_CORNERS)
 
 
@@ -196,7 +199,9 @@ class RectangleTool(SketchTool):
         pos = d.position
         # SolidWorks 2025 SP2: Shift held while the rectangle is sized makes it a square (an
         # Equal relation on two sides); the Parallelogram gets equal sides at its own angle
-        self.square = shift_held()
+        # Explicit dimensions win over the Shift preview. Otherwise the
+        # Equal relation and two different lengths conflict in Sketcher.
+        self.square = getattr(self, "_typed_square", False) if FORCED[0] else shift_held()
         if self.square:
             pos = self._square_pos(pos)
         self.last_pos = pos
@@ -241,6 +246,47 @@ class RectangleTool(SketchTool):
             return ("Width",), lambda v: add(ref, mul(n, side * v[0] * k)) if v[0] else None, ("width",)
         return None
 
+    @staticmethod
+    def _valid_corners(c):
+        first, second = sub(c[1], c[0]), sub(c[2], c[1])
+        return (length(first) >= 1.e-9 and length(second) >= 1.e-9
+                and abs(_cross(first, second)) >= 1.e-9)
+
+    def _typed_values(self, place, values, keys=None):
+        # A blank side or the slope of a parallelogram comes from the
+        # pointer. Sample it again on each Enter, including after a retry.
+        from .toolbase import _retry_input
+        if self.decision is None:
+            _retry_input(self.numeric.edits[0], "Point in the sketch, then press Enter.")
+            return
+        square = len(values) == 2 and None in values and shift_held()
+        if self.method not in THREE_CLICKS or self.state == self.THIRD:
+            place = self.numeric_spec()[1]
+            # One number plus Shift gives a square of that size. Use only
+            # one driving distance together with the Equal relation.
+            if square:
+                side = next(v for v in values if v is not None)
+                pos = place((side, side))
+            else:
+                pos = place(values)
+            no_direction = (self.method == PARALLELOGRAM
+                            and length(sub(self.decision.position, self.second)) < 1.e-9)
+            if no_direction or pos is None or not self._valid_corners(self._corners(pos)):
+                if None in values:
+                    field = self.numeric.edits[values.index(None)]
+                    note = "Enter the other size or move the pointer, then press Enter."
+                else:
+                    field = self.numeric.edits[0]
+                    note = "Point away from the first side, then press Enter."
+                _retry_input(field, note)
+                return
+            place = lambda _values: pos
+        self._typed_square = square
+        try:
+            super()._typed_values(place, values, keys)
+        finally:
+            self._typed_square = False
+
     def typed_dimensions(self, geos, typed):
         lines = lines_of(self.sketch, geos)[:4]
         if len(lines) < 4:
@@ -276,12 +322,8 @@ class RectangleTool(SketchTool):
             return
         if self.corners is None:
             return
-        c = self.corners
-        if length(sub(c[1], c[0])) < 1e-9 or length(sub(c[2], c[1])) < 1e-9:
-            return  # no width or no height yet
-        if abs(_cross(sub(c[1], c[0]), sub(c[2], c[1]))) < 1e-9:
-            return  # the corners are in line
-        self._write(c)
+        if self._valid_corners(self.corners):
+            self._write(self.corners)
 
     def _write(self, c):
         sug0, sug1, sug2 = list(self.sug[0]), list(self.sug[1]), list(self.sug[2])
@@ -338,7 +380,10 @@ class RectangleTool(SketchTool):
                 if center is not None:
                     # the centre is the Midpoint of a construction line (package 29; the other one
                     # passes through it by the rectangle's own relations)
-                    point = self.add_geometry(Part.Point(App.Vector(center[0], center[1], 0)), True)
+                    from .. import holewizard
+                    # Hole Position includes the center instance until the user skips it.
+                    guide = self.construction or holewizard.choices(sk) is None
+                    point = self.add_geometry(Part.Point(App.Vector(center[0], center[1], 0)), guide)
                     if method == CENTER and frm != FROM_MIDPOINTS and centre_on_diagonals():
                         # SolidWorks: Coincident with each diagonal (FwCenterRectOnDiagonals)
                         cs.append(Sketcher.Constraint("PointOnObject", point, I.START, l1))
@@ -366,7 +411,27 @@ class RectangleTool(SketchTool):
 
         first = self.transaction("Add sketch box", body)
         self.select_new(range(first, first + 4))
+        self._auto_edges = ({"Edge%d" % (i + 1) for i in range(first, first + 4)}
+                            if param_bool(GENERAL_GROUP, "SelectNewRectangle", False) else set())
         self.finish_or_continue()
+
+    def _key(self, key):
+        from PySide import QtCore
+        from .toolbase import escape_ends_tool
+        edges = getattr(self, "_auto_edges", None)
+        if key == QtCore.Qt.Key_Escape and edges and (escape_ends_tool() or self.is_first_state()):
+            # Release just the automatic four-edge pick. Keep any new selection
+            # the user made, and retain the group during continuous drawing.
+            import FreeCADGui as Gui
+            try:
+                doc = self.sketch.Document.Name
+                picks = Gui.Selection.getSelectionEx(doc)
+                if (len(picks) == 1 and picks[0].ObjectName == self.sketch.Name
+                        and set(picks[0].SubElementNames) == edges):
+                    Gui.Selection.clearSelection(doc)
+            except (AttributeError, RuntimeError, TypeError) as error:
+                App.Console.PrintLog("Sketch rectangle selection: %s\n" % error)
+        return super()._key(key)
 
 
 def start_rectangle(method=CORNER):

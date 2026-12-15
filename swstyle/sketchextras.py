@@ -103,23 +103,78 @@ def segment(sketch, geo_id, count, mode="points"):
             made.append(pid)
         return made
     if closed:
-        # Sketcher cannot split a whole circle; make it arcs between the points
-        centre, radius = geo.Center, geo.Radius
-        sketch.delGeometry(geo_id)
-        angles = [math.atan2(p.y - centre.y, p.x - centre.x) for p in points]
-        for k in range(len(angles)):
-            a0 = angles[k]
-            a1 = angles[(k + 1) % len(angles)]
-            if a1 <= a0:
-                a1 += 2 * math.pi
-            made.append(sketch.addGeometry(Part.ArcOfCircle(Part.Circle(centre, App.Vector(0, 0, 1), radius), a0, a1), False))
-        for k in range(len(made)):
-            sketch.addConstraint(Sketcher.Constraint("Coincident", made[k], 2, made[(k + 1) % len(made)], 1))
+        from . import geomkeep
+        circular = isinstance(geo, Part.Circle)
+        if not circular and not isinstance(geo, Part.Ellipse):
+            raise ValueError("Choose a circle or ellipse to segment a closed curve.")
+        # Preserve the source index, dimensions, expressions and construction
+        # flags. FreeCAD parameterizes ellipses by angle, not arc length.
+        arc = Part.ArcOfCircle if circular else Part.ArcOfEllipse
+        parameters = params + [last]
+        pieces = [arc(geo, a, b) for a, b in zip(parameters, parameters[1:])]
+        construction = sketch.getConstruction(geo_id)
+        geos = geomkeep.read(sketch)
+        geos[geo_id] = geomkeep.like(geos[geo_id], pieces[0])
+        sketch.Geometry = geos
+        made = [geo_id] + list(sketch.addGeometry(pieces[1:], construction))
+        start, end = (1, 2) if geo.Axis.z >= 0 else (2, 1)
+        C = Sketcher.Constraint
+        links = []
+        if circular:
+            for i, current in enumerate(made):
+                # The last tangent closes the loop without a redundant radius.
+                kind = "Tangent" if i == count - 1 else "Coincident"
+                links.append(C(kind, current, end, made[(i + 1) % count], start))
+            links.extend(C("Coincident", geo_id, 3, j, 3) for j in made[1:-1])
+            links.extend(C("Angle", j, math.tau / count) for j in made[:-1])
+            link_ids = sketch.addConstraint(links)
+            sketch.setVirtualSpace(list(link_ids[-(count - 1):]), True)
+        else:
+            # The original major diameter fixes the centre, orientation and
+            # major radius of every piece. A minor tip fixes the other radius.
+            facades = sketch.GeometryFacadeList
+            axes = {facades[c.First].InternalType: c.First for c in sketch.Constraints
+                    if c.Type == "InternalAlignment" and c.Second == geo_id
+                    and 0 <= c.First < len(facades)}
+            for role, u in (("EllipseMajorDiameter", 0.0), ("EllipseMinorDiameter", math.pi / 2)):
+                if role not in axes:
+                    line = Part.LineSegment(geo.value(u), geo.value(u + math.pi))
+                    axes[role] = sketch.addGeometry(line, True)
+                    links.append(C("InternalAlignment:" + role, axes[role], geo_id))
+            major, minor = axes["EllipseMajorDiameter"], axes["EllipseMinorDiameter"]
+            for j in made[1:]:
+                links.append(C("InternalAlignment:EllipseMajorDiameter", major, j))
+                links.append(C("PointOnObject", minor, 1, j))
+            for i, u in enumerate(params):
+                prev, current = made[i - 1], made[i]
+                # Both endpoints already lie on the same ellipse. Put them
+                # on the same axis or construction ray to close the joint.
+                if abs(math.sin(u)) < 1e-9 or abs(math.cos(u)) < 1e-9:
+                    axis = major if abs(math.sin(u)) < 1e-9 else minor
+                    links.extend((C("PointOnObject", prev, end, axis), C("PointOnObject", current, start, axis)))
+                else:
+                    # Keep each non-cardinal joint on a ray relative to the
+                    # major axis so adjacent sections cannot swap on resize.
+                    origin, tip = geo.Location, geo.value(u)
+                    from .fwsketch import helpers
+                    ray = helpers.add_helper(sketch, Part.LineSegment(origin, tip), "ellray", 4)
+                    base = sketch.getPoint(major, 2) - sketch.getPoint(major, 1)
+                    delta = tip - origin
+                    angle = math.atan2(base.cross(delta).z, base.dot(delta))
+                    links.extend((C("Coincident", ray, 1, geo_id, 3),
+                                  C("Angle", major, ray, angle),
+                                  C("Coincident", ray, 2, prev, end),
+                                  C("PointOnObject", current, start, ray)))
+            link_ids = sketch.addConstraint(links)
+            sketch.setVirtualSpace(list(link_ids), True)
+        if sketch.solve() != 0:
+            raise ValueError("The segments conflict with existing sketch relations.")
         return made
     # open entity: split from the far end so the earlier points keep their geometry index
     ids = [geo_id]
+    from . import trimmodes
     for p in reversed(points):
-        sketch.split(geo_id, p)
+        trimmodes.split_at(sketch, geo_id, p)
     return ids
 
 

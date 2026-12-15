@@ -10,7 +10,7 @@
 - "Recompute on change" and FreeCAD's Preview box are hidden (SolidWorks always previews).
 - Axis of Revolution is a box of its own above Direction 1 (FreeCAD: inside the one box).
 - Direction 1's End Condition is SolidWorks' list: Blind, Up To Vertex, Up To Surface, Offset From
-  Surface (the angle to the face less the offset, as an arc at the profile's centre), Mid Plane
+  Surface (a first turn to a local datum can use a native end cut, otherwise an arc offset), Mid Plane
   (FreeCAD: Blind, Through All, Up To Next, Up To Surface, Two Directions + a Mid Plane box).
   Up To Vertex is a pick box: the angle to the picked vertex about the axis (FreeCAD has no such
   type). Up To Surface is a pick box over FreeCAD's Face button.
@@ -87,6 +87,29 @@ def _translated_reference_index(combo):
     labels.update(QtCore.QCoreApplication.translate(SELECT_CONTEXT, label) for label in SELECT_LABELS)
     matches = [index for index in range(combo.count()) if combo.itemText(index) in labels]
     return matches[0] if len(matches) == 1 else -1
+
+
+SWEEP_LIMIT = "The two revolution angles must add up to 360° or less."
+
+
+def excessive_sweep(feature):
+    """FreeCAD silently caps two blind angles at one full turn."""
+    try:
+        return (getattr(feature, "SideType", None) == "Two sides"
+                and feature.Type == "Angle" and feature.Type2 == "Angle"
+                and feature.Angle.Value + feature.Angle2.Value > 360.0 + 1e-9)
+    except (AttributeError, ReferenceError, RuntimeError):
+        return False
+
+
+def missing_end(feature):
+    """Validate only the pick boxes for this edit, even in collapsed groups."""
+    for axis in tuple(_AXIS_BOXES):
+        fields = getattr(axis, "fields", None)
+        if (fields is not None and axis.feature == feature and _alive(axis.combo)
+                and _alive(fields.end)):
+            return fields.missing_end()
+    return None
 
 
 def waiting_for_axis(feature):
@@ -207,6 +230,13 @@ class AxisBox(QtCore.QObject):
         self.box.setFixedHeight(26)
         self.box.setToolTip("Axis of Revolution: click a line, an edge or an axis")
         self.box.viewport().installEventFilter(self)
+        from . import pmtakeover
+        self._viewport = pmtakeover.view_widget()
+        self._blocked_preview = None
+        self.combo.destroyed.connect(lambda *_: self._preview_pickable(True))
+        self._press = None
+        if self._viewport is not None:
+            self._viewport.installEventFilter(self)
         lay = panel.layout()
         if isinstance(lay, QtWidgets.QBoxLayout):
             lay.insertWidget(0, self.title)
@@ -236,10 +266,76 @@ class AxisBox(QtCore.QObject):
         """A centreline in the sketch is the axis (SolidWorks); else wait for a click."""
         if not _alive(self.combo):
             return
-        if self._native_axis_row() > 5:
-            self._choose(2)   # First native construction axis after V/H.
+        # Two sketch axes, exactly one construction line, three body axes.
+        # With several candidates only the user knows which to revolve about.
+        if self._native_axis_row() == 6:
+            if self._choose(2):   # First native construction axis after V/H.
+                generation = self._axis_generation
+                QtCore.QTimer.singleShot(0, lambda: self._frame_profile(generation))
             return
         self.wait()
+        self._frame_profile()
+
+    def _frame_profile(self, generation=None):
+        """Frame the sketch, or the whole turn when one centreline was selected."""
+        try:
+            auto = generation is not None
+            if auto and (not _alive(self.combo) or self._axis_generation != generation
+                         or self.combo.currentIndex() != 2):
+                return
+            feat = self.feature
+            if (feat is None or feat.TypeId not in TYPES
+                    or (feat.TypeId == "PartDesign::Revolution" and feat.BaseFeature is not None)
+                    or extrudepm._edited() is not feat or (not auto and not self.is_select())):
+                return
+            from . import namedviews
+            from pivy import coin
+            view = Gui.ActiveDocument.ActiveView
+            cam = view.getCameraNode()
+            w, h = view.getSize()
+            sk = _profile(feat)
+            box = sk.Shape.BoundBox
+            if auto and feat.isValid() and not feat.Shape.isNull():
+                box.add(feat.Shape.BoundBox)
+            if not hasattr(cam, "height") or min(w, h) <= 0 or not box.isValid():
+                return
+            place = App.Placement()
+            parent = sk.getParentGeoFeatureGroup()
+            while parent is not None:
+                place = parent.Placement.multiply(place)
+                parent = parent.getParentGeoFeatureGroup()
+            center = place.multVec(box.Center)
+            corners = [place.multVec(App.Vector(x, y, z))
+                       for x in (box.XMin, box.XMax) for y in (box.YMin, box.YMax)
+                       for z in (box.ZMin, box.ZMax)]
+            if not extrudepm._looks_flat(feat):
+                pixels = [view.getPointOnViewport(pt)[:2] for pt in corners]
+                if all(0 <= x <= w and 0 <= y <= h for x, y in pixels):
+                    return
+            # Keep a useful oblique zoom above. When a cut needs reframing,
+            # include the uncut stock so the line can be located on the part.
+            if feat.TypeId == "PartDesign::Groove" and feat.BaseFeature is not None:
+                stock = feat.BaseFeature.Shape.BoundBox
+                if stock.isValid():
+                    box.add(stock)
+                    center = place.multVec(box.Center)
+                    corners.extend(place.multVec(App.Vector(x, y, z))
+                                   for x in (stock.XMin, stock.XMax)
+                                   for y in (stock.YMin, stock.YMax)
+                                   for z in (stock.ZMin, stock.ZMax))
+            rotation = namedviews.standard_rotation("Trimetric", feat.Document)
+            inverse = rotation.inverted()
+            points = [inverse.multVec(pt - center) for pt in corners]
+            extent = max(max(abs(pt.y), abs(pt.x) * h / w) for pt in points)
+            if extent <= 1e-7:
+                return
+            direction = rotation.multVec(App.Vector(0, 0, -1))
+            view.stopAnimating()
+            cam.orientation.setValue(coin.SbRotation(*rotation.Q))
+            cam.position.setValue(*tuple(center - direction * cam.focalDistance.getValue()))
+            cam.height.setValue(2.65 * extent)
+        except Exception as error:
+            _fw_log("revolvepm.py:frame profile", error)
 
     def _native_axis_row(self):
         # Native axesInList is populated once in this edit and later appends custom references.
@@ -268,6 +364,8 @@ class AxisBox(QtCore.QObject):
     def _selection_changed(self, _index):
         # Any real change, including away/back, invalidates older deferred callbacks.
         self._axis_generation = getattr(self, "_axis_generation", 0) + 1
+        if hasattr(self, "_blocked_preview"):
+            self._preview_pickable(not self.is_select())
 
     def _activate(self, index, generation):
         # Let first()/wait() return before FreeCAD's native activated handler runs.
@@ -309,12 +407,108 @@ class AxisBox(QtCore.QObject):
     def eventFilter(self, watched, event):
         if not isinstance(event, QtCore.QEvent):
             return False        # a stale PySide wrapper (QLayoutItem etc.) can arrive here
+        if watched is self._viewport:
+            kind = event.type()
+            if kind not in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease):
+                return False
+            try:
+                point = event.pos()
+                pressed, self._press = self._press, None
+                if (event.button() != QtCore.Qt.LeftButton or event.modifiers()
+                        or not self.box.isVisible() or not self.is_select()):
+                    return False
+                if kind == QtCore.QEvent.MouseButtonPress:
+                    candidate = self._edge_at(point)
+                    if candidate is not None:
+                        self._press = point, self._axis_generation, candidate
+                        return True
+                elif (pressed and (pressed[0] - point).manhattanLength() <= 3
+                      and pressed[1] == self._axis_generation):
+                    # Native release can take the transient Revolution edge
+                    # instead of the coincident sketch edge and fail on its index.
+                    QtCore.QTimer.singleShot(0, lambda: self._take_edge(*pressed[1:]))
+                    return True
+            except Exception as error:
+                _fw_log("revolvepm.py:axis press", error)
+            return False
         if event.type() == QtCore.QEvent.MouseButtonPress:
             try:
                 self.wait()
             except Exception as _fw_err:
                 _fw_log("revolvepm.py:192", _fw_err)
         return False
+
+    def _take_edge(self, generation, candidate):
+        try:
+            if (not _alive(self.combo) or not _alive(self.box) or not self.box.isVisible()
+                    or generation != self._axis_generation or not self.is_select()
+                    or extrudepm._edited() is not self.feature):
+                return
+            sk, edge = candidate
+            # Ending a typed angle can drop the native selection gate and
+            # queue a rearm that would discard the first click. Arm now.
+            self._activate(self._select_index(), generation)
+            if (_alive(self.combo) and self._axis_generation == generation
+                    and self.is_select() and _profile(self.feature) is sk):
+                Gui.Selection.addSelection(sk.Document.Name, sk.Name, edge)
+        except Exception as error:
+            _fw_log("revolvepm.py:take axis", error)
+
+    def _preview_pickable(self, on):
+        # FreeCAD exposes the same sketch edge through the temporary result.
+        # Hovering Edge4 through a three-edge cylinder then throws a native
+        # shape index error. Suppress just that duplicate while choosing an axis.
+        try:
+            if on:
+                vo, self._blocked_preview = self._blocked_preview, None
+                if vo is not None:
+                    vo.Selectable = True
+            elif self._blocked_preview is None and self.feature is not None:
+                vo = self.feature.ViewObject
+                if vo.Selectable:
+                    vo.Selectable = False
+                    self._blocked_preview = vo
+        except (AttributeError, RuntimeError, ReferenceError):
+            pass  # A cancelled new feature may have already been removed.
+
+    def _edge_at(self, point):
+        """A shaded contour can hide a pickable sketch line at the same pixel."""
+        try:
+            if (not _alive(self.combo) or not _alive(self.box) or not self.box.isVisible()
+                    or not self.is_select()
+                    or extrudepm._edited() is not self.feature):
+                return
+            sk = _profile(self.feature)
+            if sk is None or sk.TypeId != "Sketcher::SketchObject":
+                return
+            w = self._viewport
+            view = Gui.ActiveDocument.ActiveView
+            scale = w.devicePixelRatioF()
+            x = round(point.x() * scale)
+            y = round((w.height() - point.y()) * scale)
+            candidates = set()
+            # Probe two device pixels away only if the native hit list has no edge.
+            for ring in (((0, 0),), ((-2, 0), (2, 0), (0, -2), (0, 2))):
+                for dx, dy in ring:
+                    hits = view.getObjectsInfo((x + dx, y + dy)) or ()
+                    for hit in hits:
+                        if hit.get("Object") == self.feature.Name:
+                            continue
+                        if hit.get("Object") != sk.Name:
+                            break
+                        sub = hit.get("Component", "")
+                        if sub.startswith("Vertex"):
+                            return
+                        if sub.startswith("Edge") and sub[4:].isdigit():
+                            candidates.add(sub)
+                if candidates:
+                    break
+            if len(candidates) == 1:
+                edge = candidates.pop()
+                if sk.Shape.getElement(edge).Curve.TypeId == "Part::GeomLine":
+                    return sk, edge
+        except Exception as error:
+            _fw_log("revolvepm.py:axis recovery", error)
 
     def sync(self):
         if not _alive(self.combo) or not _alive(self.box):
@@ -328,7 +522,22 @@ class AxisBox(QtCore.QObject):
             self.box.clear()
             if shown:
                 self.box.addItem(shown)
-        self._preview(not self.waiting)
+        hint = missing_end(self.feature) or (SWEEP_LIMIT if excessive_sweep(self.feature) else None)
+        last = getattr(self, "_end_hint", None)
+        if last and hint != last:
+            from . import pmmessage
+            label = pmmessage._banner(self.view, make=False)
+            if label is not None and label.text() == last and not pmmessage.blocked(self.view):
+                label.hide()
+            bar = Gui.getMainWindow().statusBar()
+            if bar.currentMessage() == last:
+                bar.clearMessage()
+        self._end_hint = hint
+        # The native overlay only knows the covering half-turn. Show
+        # the actual end cut via pmpreview instead of drawing both.
+        trimmed = (getattr(self.feature, "SWNativeTrim", False)
+                   and getattr(self.feature, "SWParallelOffset", False))
+        self._preview(not trimmed and not self.waiting and not hint and self.feature.isValid())
         pmboxes.mark(self.box, self.waiting)
         if self.combo.isVisible():
             self.combo.hide()
@@ -391,6 +600,12 @@ def _index_of_layout(outer, inner):
     return -1
 
 
+def _offset_default(doc):
+    """Fresh Revolve offset in mm. The two templates have separate defaults."""
+    from . import pmlength
+    return 2.54 if pmlength.unit(doc)[0] in ("in", "ft") else 10.0
+
+
 def angle_to_vertex(feat, point):
     """The revolve angle (degrees, signed about the axis) from the profile to point."""
     import math
@@ -414,6 +629,157 @@ def angle_to_vertex(feat, point):
         return v
     u, v = across(c), across(point)
     return math.degrees(math.atan2(u.cross(v).dot(d), u.dot(v)))
+
+
+def _parallel_end(feat, face, offset, reverse):
+    """A first, one-sided turn to a plane normal to the starting radius.
+    For a detached rectangular profile every point must reach the plane.
+    Return the envelope angle, inward normal and plane position.
+    """
+    import math
+    import Part
+    if (feat.TypeId != "PartDesign::Revolution" or feat.BaseFeature is not None
+            or getattr(feat, "StartType", "Profile plane") != "Profile plane"
+            or getattr(feat, "SideType", "") != "One side" or feat.Type != "Angle"
+            or not isinstance(face.Surface, Part.Plane) or feat.ExpressionEngine
+            or abs(feat.StartOffset.Value) > 1e-8):
+        return None
+    sketch = _profile(feat)
+    if sketch is None or sketch.TypeId != "Sketcher::SketchObject":
+        return None
+    shape = sketch.Shape
+    if (shape.countElement("Edge") != 4 or shape.countElement("Vertex") != 4
+            or any(not isinstance(e.Curve, Part.Line) for e in shape.Edges)):
+        return None
+    base = App.Vector(feat.Base)
+    axis = App.Vector(feat.Axis)
+    axis.normalize()
+    n = App.Vector(face.Surface.Axis)
+    if abs(n.dot(axis)) > 1e-8:
+        return None
+    if (shape.BoundBox.Center - base).dot(n) < 0:
+        n = -n
+    radii = []
+    for v in shape.Vertexes:
+        delta = v.Point - base
+        if abs(delta.dot(axis.cross(n))) > 1e-6:
+            return None
+        radii.append(delta.dot(n))
+    inner = min(radii)
+    if inner <= 1e-6:
+        return None
+    distance = (face.Surface.Position - base).dot(n) + (-offset if reverse else offset)
+    if abs(distance) >= inner - 1e-6:
+        raise ValueError("The offset plane must cross the entire revolved profile.")
+    # Sweep just far enough to include the entire terminal section.
+    end = 90.0 + max(0.0, math.degrees(math.asin(-distance / inner)))
+    return min(180.0, end + 0.01), n, base + n * distance
+
+
+def parallel_trim(feat):
+    """Identify only the native cut created for this Revolution."""
+    if not getattr(feat, "SWNativeTrim", False):
+        return None
+    for obj in feat.InList:
+        if (obj.TypeId == "PartDesign::SubtractiveBox" and obj.BaseFeature is feat
+                and getattr(obj, "SWRevolveEnd", False)):
+            return obj
+    return None
+
+
+def _bind_trim(box, rev):
+    """A half turn and a native cut survive a rebuild with no add-on.
+
+    The box is two bounding diagonals wide, centered on the projection
+    of the sweep center onto the offset plane. The positive box Z axis
+    points away from the starting profile. Keep rotation-vector products
+    on the LEFT of dot products. FreeCAD drops some parentheses on save.
+    """
+    name = rev.Name
+    on = name + ".SWParallelOffset"
+    ref = name + ".SWEndRef[0].Placement"
+    prof = name + ".Profile[0].Shape"
+    center = name + ".Shape.BoundBox.Center"
+    span = f"({name}.Shape.BoundBox.DiagonalLength + 1)"
+    normal = f"({ref}.Rotation * vector(0; 0; 1))"
+    flip = f"({normal} * ({prof}.BoundBox.Center - {name}.Base) > 0)"
+    rot = f"({ref}.Rotation * ({flip} ? rotation(0; 0; 180) : rotation(0; 0; 0)))"
+    outward = f"({rot} * vector(0; 0; 1))"
+    offset = f"({name}.SWEndReverse ? 1 : -1) * {name}.SWEndOffset"
+    distance = f"({outward} * ({ref}.Base - {center}) + {offset})"
+    origin = f"{center} + {outward} * {distance} - {rot} * vector(1; 1; 0) * {span}"
+    for prop in ("Length", "Width"):
+        box.setExpression(prop, f"2 * {span} * 1 mm")
+    # Refuse a partial intersection after moving the datum. Native box
+    # validation fails and retains the last solid rather than silently
+    # cutting into the starting profile.
+    delta = f"abs({outward} * ({ref}.Base - {name}.Base) + {offset})"
+    radii = [f"({outward} * ({name}.Base - {prof}.Vertexes[{i}].Point))" for i in range(4)]
+    valid = delta + " < min(" + "; ".join(radii) + ")"
+    # An angle edit outside the panel or a tilted plane must not silently
+    # expose an abbreviated sweep. The axis need not be a unit vector.
+    axis = f"vnormalize({name}.Axis)"
+    across = f"vcross({axis}; {prof}.BoundBox.Center - {name}.Base)"
+    last = f"({prof}.Vertexes[3].Point - {prof}.Vertexes[-1].Point)"
+    error = (f"abs({name}.Angle / 1 deg - 180) + abs({name}.StartOffset / 1 deg)"
+             f" + {name}.SideType + {name}.StartType + {name}.Type"
+             f" + abs({outward} * {axis}) + abs({outward} * {across}) + {last} * {last}")
+    height = f"({on} ? ({error} < 0.000001 ? ({valid} ? 2 : 0) : 0) : 2)"
+    box.setExpression("Height", f"{height} * {span} * 1 mm")
+    # Leave the tool outside the solid in other modes to preserve links
+    # from downstream features. Native suppression resets Placement.
+    idle = f"placement({center} + vector(2; 0; 0) * {span}; rotation(0; 0; 0))"
+    box.setExpression("Placement", f"{on} ? placement({origin}; {rot}) : {idle}")
+
+
+def _prepare_trim(feat, ref):
+    body = feat.getParentGeoFeatureGroup()
+    plane, sub = ref
+    if (sub or plane.TypeId not in ("App::Plane", "PartDesign::Plane")
+            or body is None or plane.getParentGeoFeatureGroup() is not body):
+        raise ValueError("For a parallel offset, select a plane in this Body.")
+    box = parallel_trim(feat)
+    if box is not None:
+        return box
+    if body.Tip is not feat:
+        raise ValueError("Create the offset before adding features to this Revolution.")
+    if not hasattr(feat, "SWNativeTrim"):
+        feat.addProperty("App::PropertyBool", "SWNativeTrim", "End Condition")
+        feat.setEditorMode("SWNativeTrim", 2)
+    feat.SWNativeTrim = True
+    box = body.newObject("PartDesign::SubtractiveBox", "RevolveTrim")
+    box.Label = "Revolve end cut"
+    box.addProperty("App::PropertyBool", "SWRevolveEnd", "End Condition")
+    box.SWRevolveEnd = True
+    box.setEditorMode("SWRevolveEnd", 2)
+    box.Visibility = False
+    _bind_trim(box, feat)
+    return box
+
+
+def _trim_first_turn(feat):
+    """Finish the unmerged revolution before dependent features recompute."""
+    import Part
+    end = recall(feat, "")
+    if not end or end[0] != OFFSET or end[1] is None:
+        return
+    data = _parallel_end(feat, _ref_shape(*end[1], feat=feat), end[2], end[3])
+    if data is None:
+        return
+    angle, normal, point = data
+    if abs(feat.Angle.Value - angle) > 1e-4:
+        return
+    shape = feat.Shape
+    if shape.isNull():
+        return
+    box = shape.BoundBox
+    size = 2 * (box.DiagonalLength + (box.Center - point).Length + 1)
+    half = Part.makeBox(2*size, 2*size, size, App.Vector(-size, -size, 0))
+    half.Placement = App.Placement(point, App.Rotation(App.Vector(0, 0, 1), normal)).multiply(half.Placement)
+    exact = shape.common(half)
+    if len(exact.Solids) != 1 or not exact.isValid():
+        raise ValueError("No valid solid at the offset plane.")
+    feat.Shape = exact.Solids[0]
 
 
 def angle_to_face(feat, face, offset=0.0, reverse=False):
@@ -472,13 +838,42 @@ def angle_to_face_way(feat, face, sense, offset=0.0, reverse=False):
     return max(min(angles) + step, 0.01)
 
 
-def _ref_shape(o, sub):
-    """The vertex point or face shape a remembered pick stands for."""
+def _radial_angle(feat, face, which):
+    """A plane containing the entire axis gives a constant angular limit.
+    An offset, oblique or curved surface must stay with the native solver.
+    """
+    import Part
+    plane = face.Surface
+    if (not isinstance(plane, Part.Plane) or abs(plane.Axis.dot(feat.Axis)) > 1e-9 or
+            abs((plane.Position - feat.Base).dot(plane.Axis)) > 1e-7):
+        raise ValueError("The end plane must contain the axis of revolution.")
+    sense = -1 if feat.Reversed else 1
+    return angle_to_face_way(feat, face, -sense if which else sense)
+
+
+def _parent_frame(obj):
+    parent = obj.getParentGeoFeatureGroup()
+    return parent.getGlobalPlacement() if parent is not None else App.Placement()
+
+
+def _ref_shape(o, sub, feat=None):
+    """Express a pick in the frame used by Base, Axis and the profile.
+    Shape already includes the source object's own placement. A datum
+    plane instead supplies a complete world placement.
+    """
     import Part
     if sub:
         el = o.Shape.getElement(sub)
+        if feat is not None:
+            delta = _parent_frame(feat).inverse().multiply(_parent_frame(o))
+            if el.ShapeType == "Vertex":
+                return delta.multVec(el.Point)
+            el = el.copy()
+            el.Placement = delta.multiply(el.Placement)
         return el.Point if el.ShapeType == "Vertex" else el
     pl = o.getGlobalPlacement()
+    if feat is not None:
+        pl = _parent_frame(feat).inverse().multiply(pl)
     return Part.Plane(pl.Base, pl.Rotation.multVec(App.Vector(0, 0, 1))).toShape(-1e4, 1e4, -1e4, 1e4)
 
 
@@ -488,7 +883,9 @@ END_PROPS = ("SWEndCondition", "SWEndRef", "SWEndOffset", "SWEndReverse")
 def remember(feat, which, choice, ref=None, offset=0.0, reverse=False):
     """Keeps SolidWorks' end condition on the feature where FreeCAD has none of its own (Up To
     Vertex, Offset From Surface, and every Direction 2 one but Blind), so Edit Feature reads it back."""
-    kinds = ("App::PropertyString", "App::PropertyLinkSub", "App::PropertyFloat", "App::PropertyBool")
+    # A picked plane or vertex may be in a different body of the same
+    # document. Do not change the type of existing saved properties.
+    kinds = ("App::PropertyString", "App::PropertyLinkSubGlobal", "App::PropertyFloat", "App::PropertyBool")
     for name, kind in zip(END_PROPS, kinds):
         if not hasattr(feat, name + which):
             if not choice:
@@ -498,10 +895,14 @@ def remember(feat, which, choice, ref=None, offset=0.0, reverse=False):
                 feat.setEditorMode(name + which, 2)
             except Exception as _fw_err:
                 _fw_log("revolvepm.py:remember mode", _fw_err)
+    if not which and choice != OFFSET and getattr(feat, "SWParallelOffset", False):
+        feat.SWParallelOffset = False
     setattr(feat, "SWEndCondition" + which, choice or "")
     setattr(feat, "SWEndRef" + which, ref if (choice and ref) else None)
     setattr(feat, "SWEndOffset" + which, float(offset))
     setattr(feat, "SWEndReverse" + which, bool(reverse))
+    if choice and ref:
+        _watch(feat)
 
 
 def recall(feat, which):
@@ -569,6 +970,7 @@ class RevolveFields(QtCore.QObject):
         self.face_line2 = panel.findChild(QtWidgets.QLineEdit, "lineFaceName2") if self.sides is not None else None
         if self.sides is not None:
             self.midplane = None    # 26.3: Mid Plane is the Symmetric side type (the old box is legacy)
+        self.surface = None
         self.vertex = None          # (label, point) picked for Up To Vertex
         row, i = _row_of(panel.layout(), mode)
         self.end = QtWidgets.QComboBox(panel)
@@ -613,7 +1015,10 @@ class RevolveFields(QtCore.QObject):
         self.offset = QtWidgets.QDoubleSpinBox(panel)
         self.offset.setObjectName("SWStyle_OffsetDistance")
         self.offset.setRange(0.0, 1e5)
-        self.offset.setDecimals(2)
+        self.offset.setDecimals(8)
+        self.offset.setKeyboardTracking(False)
+        self.offset.setProperty("fw_fine_length", True)
+        self.offset.setValue(_offset_default(feat.Document))
         self.offset.setSuffix(" mm")
         self.offset.setToolTip("Offset distance from the face")
         pmboxes.bind(self.vertex_box, lambda row: self.take_out("vertex"), lambda: self.take_out("vertex"))
@@ -655,6 +1060,10 @@ class RevolveFields(QtCore.QObject):
         extrudepm.section_header(self.second)
         if self.label2 is not None:
             self.label2.setText("Angle")
+            self.label2.setProperty("swRevolveAngle", "angle2")
+        first_label = panel.findChild(QtWidgets.QLabel, "labelAngle")
+        if first_label is not None:
+            first_label.setProperty("swRevolveAngle", "angle1")
         # Direction 2's own End Condition (SolidWorks): Blind, Up To Vertex, Up To Surface, Offset From
         # Surface; FreeCAD's second angle is set from the pick
         self.choice2, self.ref2, self.arm2 = None, None, False      # ref2: (label, point or face, (object, sub))
@@ -670,7 +1079,9 @@ class RevolveFields(QtCore.QObject):
         self.offset2 = QtWidgets.QDoubleSpinBox(panel)
         self.offset2.setObjectName("SWStyle_OffsetDistance2")
         self.offset2.setRange(0.0, 1e5)
-        self.offset2.setDecimals(2)
+        self.offset2.setDecimals(8)
+        self.offset2.setProperty("fw_fine_length", True)
+        self.offset2.setValue(_offset_default(feat.Document))
         self.offset2.setSuffix(" mm")
         self.offset2.setToolTip("Offset distance from the face")
         self.reverse2 = QtWidgets.QCheckBox("Reverse offset", panel)
@@ -678,10 +1089,23 @@ class RevolveFields(QtCore.QObject):
         if g2 is not None:
             r2 = g2.getItemPosition(g2.indexOf(self.second))[0]
             _grid_rows(g2, r2 + 1, [self.end2, self.box2, self.offset2, self.reverse2])
+            # Keep the symbol column clear, as in Direction 1.
+            if self.angle2 is not None and g2.indexOf(self.angle2) >= 0:
+                _, col, _, span = g2.getItemPosition(g2.indexOf(self.angle2))
+                g2.removeWidget(self.end2)
+                g2.addWidget(self.end2, r2 + 1, col, 1, span)
         else:
             k2 = outer.indexOf(self.second) + 1
             for w in (self.reverse2, self.offset2, self.box2, self.end2):
                 outer.insertWidget(k2, w)
+        self.limit_labels = []
+        if grid is not None:
+            self._align_limits(grid, self.end, ((self.vertex_box, "point"), (self.face_box, "faces"),
+                                               (self.offset_box, "faces"), (self.offset, "depth1"),
+                                               (self.offset_reverse, None)))
+        if g2 is not None:
+            self._align_limits(g2, self.end2, ((self.box2, "faces"), (self.offset2, "depth2"),
+                                              (self.reverse2, None)))
         for w in (self.end2, self.box2, self.offset2, self.reverse2):
             w.hide()
         pmboxes.bind(self.box2, lambda row: self.take_out("ref2"), lambda: self.take_out("ref2"))
@@ -690,7 +1114,7 @@ class RevolveFields(QtCore.QObject):
         self.reverse2.toggled.connect(lambda on: self._apply2())
         rev = view.findChild(QtWidgets.QCheckBox, "checkBoxReversed")
         if rev is not None:
-            rev.toggled.connect(lambda on: QtCore.QTimer.singleShot(0, self._apply2))
+            rev.toggled.connect(lambda on: QtCore.QTimer.singleShot(0, self._reverse_ends))
         self.end.activated.connect(self._end_picked)
         self.second.toggled.connect(self._second_toggled)
         mode.currentIndexChanged.connect(lambda i: self.sync())
@@ -712,18 +1136,44 @@ class RevolveFields(QtCore.QObject):
             _fw_log("revolvepm.py:recall fields", _fw_err)
         self.sync()
 
+    def _align_limits(self, grid, combo, rows):
+        """Align the pick and distance fields with their own end condition."""
+        if grid.indexOf(combo) < 0:
+            return
+        _, col, _, span = grid.getItemPosition(grid.indexOf(combo))
+        if col < 1:
+            return
+        from . import pmlayout
+        for field, icon in rows:
+            index = grid.indexOf(field)
+            if index < 0:
+                continue
+            row, _, height, _ = grid.getItemPosition(index)
+            grid.removeWidget(field)
+            grid.addWidget(field, row, col, height, span)
+            if icon is None:
+                continue
+            label = QtWidgets.QLabel(field.parentWidget())
+            label.setObjectName("SWStyle_RefSymbol_" + field.objectName())
+            label.setFixedWidth(pmlayout.SIZE + 6)
+            label.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+            grid.addWidget(label, row, col - 1)
+            self.limit_labels.append((field, label, icon))
+
     def _recall(self):
         """Edit Feature: SolidWorks' end conditions kept on the feature come back."""
         r = recall(self.feat, "")
-        if r and r[0] in ("Up To Vertex", OFFSET) and self._fc() in ("Blind", TWO) and \
+        if r and r[0] in ("Up To Vertex", OFFSET, "Up To Surface") and self._fc() in ("Blind", TWO) and \
                 not (self.midplane is not None and self.midplane.isChecked()):
             choice, ref, off, rv = r
             self.choice = choice
             if ref is not None:
-                shape = _ref_shape(*ref)
+                shape = _ref_shape(*ref, feat=self.feat)
                 label = "%s@%s" % (ref[1] or "Plane", ref[0].Label)
                 if choice == "Up To Vertex":
                     self.vertex = (label, shape)
+                elif choice == "Up To Surface":
+                    self.surface = (label, shape, ref)
                 else:
                     self.offset_face = (label, shape)
                     self.offset_ref = ref
@@ -739,7 +1189,7 @@ class RevolveFields(QtCore.QObject):
             choice, ref, off, rv = r2
             self.choice2 = choice
             if ref is not None:
-                self.ref2 = ("%s@%s" % (ref[1] or "Plane", ref[0].Label), _ref_shape(*ref), ref)
+                self.ref2 = ("%s@%s" % (ref[1] or "Plane", ref[0].Label), _ref_shape(*ref, feat=self.feat), ref)
             for w, v in ((self.offset2, off), (self.reverse2, rv)):
                 w.blockSignals(True)
                 w.setValue(v) if w is self.offset2 else w.setChecked(v)
@@ -777,9 +1227,9 @@ class RevolveFields(QtCore.QObject):
     def current(self):
         if self._mid_plane():
             return "Mid Plane"
-        if self._fc() == "Up To Surface":
+        if self.mode.currentIndex() == UP_TO_FACE:
             return "Up To Surface"
-        if self.choice in ("Up To Vertex", OFFSET):
+        if self.choice in ("Up To Vertex", OFFSET, "Up To Surface"):
             return self.choice
         return "Blind"
 
@@ -791,8 +1241,56 @@ class RevolveFields(QtCore.QObject):
                 self.mode.activated.emit(i)
             return
 
+    def missing_end(self):
+        cur = self.current()
+        if cur == OFFSET and self.offset_face is not None and getattr(self, "_offset_error", ""):
+            return self._offset_error
+        if (cur == OFFSET and self.offset_face is not None
+                and getattr(self.feat, "SWNativeTrim", False) and getattr(self.feat, "SWParallelOffset", False)):
+            box = parallel_trim(self.feat)
+            if box is None or not box.isValid():
+                return "Check the Revolve end cut, plane and profile."
+        if cur == "Up To Vertex" and self.vertex is None:
+            return "Select a vertex away from the axis for Direction 1."
+        if ((cur == OFFSET and self.offset_face is None) or
+                (cur == "Up To Surface" and not self.face_box.count())):
+            return "Select a face or plane the profile reaches for Direction 1."
+        if self._fc() == TWO and self.choice2 and not self.box2.count():
+            if self.choice2 == "Up To Vertex":
+                return "Select a vertex away from the axis for Direction 2."
+            return "Select a face or plane the profile reaches for Direction 2."
+        return None
+
+    def _discard_pending_trim(self):
+        # Only a tool created in this edit, never an accepted feature.
+        box = getattr(self, "_pending_trim", None)
+        if box is None or box is not parallel_trim(self.feat):
+            return
+        body = self.feat.getParentGeoFeatureGroup()
+        if body.Tip is box and all(parent is body for parent in box.InList):
+            self._pending_trim = None
+            self.feat.SWParallelOffset = self.feat.SWNativeTrim = False
+            self.feat.Document.removeObject(box.Name)
+            body.Tip = self.feat
+
     def _end_picked(self, index):
         item = self.end.itemText(index)
+        if item != OFFSET:
+            self._discard_pending_trim()
+        # Both face-based modes refer to the same pick. Cache it before
+        # changing the native combo, which can clear the native face link.
+        previous = self.surface if self.current() == "Up To Surface" else None
+        if item == OFFSET and self.current() == "Up To Surface" and previous is None:
+            link = self.feat.UpToFace
+            if link and link[0] is not None and self.face_box.count() and self.feat.isValid():
+                obj, subs = link
+                sub = subs[0] if subs else ""
+                try:
+                    previous = ("%s@%s" % (sub or "Plane", obj.Label),
+                                _ref_shape(obj, sub, self.feat), (obj, sub))
+                except Exception as error:
+                    _fw_log("revolvepm.previous", error)
+        self.surface = None
         self.choice = item if item in ("Up To Vertex", OFFSET) else None
         self.arm2 = False
         if self.choice is None:
@@ -815,8 +1313,13 @@ class RevolveFields(QtCore.QObject):
             self._arm_face()
         if item in ("Up To Vertex", OFFSET):
             self.vertex = None
-            self.offset_face = None
-            self._arm_vertex()
+            self.offset_face = self.offset_ref = None
+            if item == OFFSET and previous is not None:
+                self.offset_face, self.offset_ref = previous[:2], previous[2]
+                self._disarm_vertex()
+                self._apply_offset()
+            else:
+                self._arm_vertex()
         else:
             self._disarm_vertex()
         self.sync()
@@ -829,6 +1332,15 @@ class RevolveFields(QtCore.QObject):
                     remember(self.feat, "", "")
                     self._set_mode("Blind")
                 self._set_sides(1)
+                # First Blind toggle mirrors angles below a half turn.
+                # Reserve 10 degrees when they fit strictly inside the
+                # remaining sweep. Keep an angle already set by the user.
+                if (self.current() == "Blind" and not self.choice2
+                        and self.angle2 is not None and self.mode2.currentIndex() == 0
+                        and self.angle2.property("rawValue") == 0):
+                    angle = self.feat.Angle.Value
+                    if 0.0 < angle < 350.0:
+                        self.angle2.setProperty("rawValue", angle if angle < 180.0 else 10.0)
             else:
                 self._set_sides(0)
                 self._set_mode2(0)
@@ -847,6 +1359,8 @@ class RevolveFields(QtCore.QObject):
             if self.arm2:
                 self.arm2 = False
                 self._disarm_vertex()
+        if self.current() == OFFSET and self.offset_face is not None:
+            self._apply_offset()
         self.sync()
 
     # --- Direction 2's end condition
@@ -882,12 +1396,12 @@ class RevolveFields(QtCore.QObject):
             if want == "Up To Vertex":
                 if not sub.startswith("Vertex"):
                     return
-                self.ref2 = ("%s@%s" % (sub, o.Label), o.Shape.getElement(sub).Point, (o, sub))
+                self.ref2 = ("%s@%s" % (sub, o.Label), _ref_shape(o, sub, self.feat), (o, sub))
             elif want in ("Up To Surface", OFFSET):
                 plane = not sub and o is not None and o.TypeId in ("App::Plane", "PartDesign::Plane")
                 if not (sub.startswith("Face") or plane):
                     return
-                self.ref2 = ("%s@%s" % (sub or "Plane", o.Label), _ref_shape(o, sub), (o, sub))
+                self.ref2 = ("%s@%s" % (sub or "Plane", o.Label), _ref_shape(o, sub, self.feat), (o, sub))
             else:
                 return
         except Exception as error:
@@ -895,9 +1409,27 @@ class RevolveFields(QtCore.QObject):
             return
         self.arm2 = False
         QtCore.QTimer.singleShot(0, Gui.Selection.clearSelection)
-        self._disarm_vertex()
+        # Keep the current observer on invalid picks. Removing then adding
+        # it again inside addSelection can re-dispatch that same pick forever.
         self._apply2()
+        if self.ref2 is not None:
+            self._disarm_vertex()
         self.sync()
+
+    def _reverse_ends(self):
+        if not _alive(self.end):
+            return
+        if self.surface is not None and self.choice == "Up To Surface":
+            try:
+                angle = _radial_angle(self.feat, self.surface[1], "")
+            except (ValueError, RuntimeError):
+                self._arm_face()
+            else:
+                spin = self.view.findChild(QtWidgets.QAbstractSpinBox, "revolveAngle")
+                if spin is not None:
+                    spin.setProperty("rawValue", angle)
+                    spin.editingFinished.emit()
+        self._apply2()
 
     def _apply2(self):
         """Direction 2's angle up to the picked vertex or face (less or past the offset)."""
@@ -913,7 +1445,11 @@ class RevolveFields(QtCore.QObject):
                 a = angle_to_face_way(self.feat, self.ref2[1], sense, self.offset2.value() if off else 0.0,
                                       off and self.reverse2.isChecked())
         except Exception as error:
-            App.Console.PrintError("FreeCAD: Direction 2 %s: %s\n" % (self.choice2, error))
+            self.ref2 = None
+            self.arm2 = True
+            self._arm_vertex()
+            self.sync()
+            Gui.getMainWindow().statusBar().showMessage(str(error), 4000)
             return
         if self.angle2 is not None and _alive(self.angle2):
             self.angle2.setProperty("rawValue", a)
@@ -925,6 +1461,10 @@ class RevolveFields(QtCore.QObject):
 
     # --- Up To Surface: FreeCAD's Face button takes the next face click
     def _arm_face(self):
+        if self.choice == "Up To Surface":
+            self.choice = self.surface = None
+            remember(self.feat, "", "")
+            self._set_mode("Up To Surface")
         if self.face_button is not None and not self.face_button.isChecked():
             self.face_button.click()
 
@@ -952,29 +1492,25 @@ class RevolveFields(QtCore.QObject):
             o = App.getDocument(doc).getObject(obj)
             if sub.startswith("Face") or (not sub and o is not None and o.TypeId in ("App::Plane", "PartDesign::Plane")):
                 try:
-                    if sub:
-                        face = o.Shape.getElement(sub)
-                    else:
-                        import Part
-                        pl = o.getGlobalPlacement()
-                        face = Part.Plane(pl.Base, pl.Rotation.multVec(App.Vector(0, 0, 1))).toShape(-1e4, 1e4, -1e4, 1e4)
+                    face = _ref_shape(o, sub, self.feat)
                     self.offset_face = ("%s@%s" % (sub or "Plane", o.Label), face)
                     self.offset_ref = (o, sub)
                     self._apply_offset()
                 except Exception as error:
                     App.Console.PrintError("FreeCAD: Offset From Surface: %s\n" % error)
                 QtCore.QTimer.singleShot(0, Gui.Selection.clearSelection)
-                self._disarm_vertex()
+                if self.offset_face is not None:
+                    self._disarm_vertex()
                 self.sync()
             return
         if not sub.startswith("Vertex") or not _alive(self.end):
             return
         try:
             o = App.getDocument(doc).getObject(obj)
-            p = o.Shape.getElement(sub).Point
+            p = _ref_shape(o, sub, self.feat)
             angle = angle_to_vertex(self.feat, p)
         except Exception as error:
-            App.Console.PrintError("FreeCAD: Up To Vertex: %s\n" % error)
+            Gui.getMainWindow().statusBar().showMessage(str(error), 4000)
             return
         self.vertex = ("%s@%s" % (sub, o.Label), p)
         remember(self.feat, "", "Up To Vertex", (o, sub))
@@ -997,9 +1533,50 @@ class RevolveFields(QtCore.QObject):
         if self.offset_face is None or not _alive(self.end):
             return
         try:
-            angle = angle_to_face(self.feat, self.offset_face[1], self.offset.value(), self.offset_reverse.isChecked())
+            feat = self.feat
+            off, past = self.offset.value(), self.offset_reverse.isChecked()
+            self._offset_error = ""
+            try:
+                exact = _parallel_end(feat, self.offset_face[1], off, past)
+            except ValueError as error:
+                # A partially typed unit like 10m in 10mm can temporarily
+                # exceed the inner radius. Keep the pick and block OK.
+                self._offset_error = str(error)
+                Gui.getMainWindow().statusBar().showMessage(str(error), 4000)
+                return
+            if exact and self.offset_ref is not None:
+                if not hasattr(feat, "SWParallelOffset"):
+                    feat.addProperty("App::PropertyBool", "SWParallelOffset", "End Condition",
+                                     "Trim first revolution to a parallel plane during recompute")
+                    feat.setEditorMode("SWParallelOffset", 2)
+                try:
+                    create = parallel_trim(feat) is None
+                    box = _prepare_trim(feat, self.offset_ref)
+                    if create:
+                        self._pending_trim = box
+                except Exception as error:
+                    self._offset_error = str(error)
+                    Gui.getMainWindow().statusBar().showMessage(str(error), 4000)
+                    return
+                remember(feat, "", OFFSET, self.offset_ref, off, past)
+                spin = self.view.findChild(QtWidgets.QAbstractSpinBox, "revolveAngle")
+                spin.setProperty("rawValue", 180.0)
+                spin.editingFinished.emit()
+                feat.SWParallelOffset = True
+                feat.touch()
+                feat.Document.recompute()
+                if not box.isValid() or box.Shape.isNull() or len(box.Shape.Solids) != 1:
+                    self._offset_error = "Check the offset plane and the profile."
+                return
+            self._discard_pending_trim()
+            if getattr(feat, "SWParallelOffset", False):
+                feat.SWParallelOffset = False
+            angle = angle_to_face(feat, self.offset_face[1], off, past)
         except Exception as error:
-            App.Console.PrintError("FreeCAD: Offset From Surface: %s\n" % error)
+            self.offset_face = self.offset_ref = None
+            self._arm_vertex()
+            self.sync()
+            Gui.getMainWindow().statusBar().showMessage(str(error), 4000)
             return
         spin = self.view.findChild(QtWidgets.QAbstractSpinBox, "revolveAngle")
         rev = self.view.findChild(QtWidgets.QCheckBox, "checkBoxReversed")
@@ -1026,7 +1603,10 @@ class RevolveFields(QtCore.QObject):
     def take_out(self, which):
         """Delete / Clear Selections in a pick box: the pick goes, the box takes the next one."""
         try:
-            if which == "ref2" and self._native_face2():
+            if which == "ref2" and self.choice2 == "Up To Surface" and self._native():
+                self.ref2 = None
+                remember(self.feat, "2", "")
+                self._set_mode2(UP_TO_FACE)
                 if self.face_button2 is not None and _alive(self.face_button2) and not self.face_button2.isChecked():
                     self.face_button2.click()
             elif which == "ref2":
@@ -1054,9 +1634,7 @@ class RevolveFields(QtCore.QObject):
         if event.type() == QtCore.QEvent.MouseButtonPress:
             try:
                 if watched is self.box2.viewport():
-                    self.ref2 = None
-                    self.arm2 = True
-                    self._arm_vertex()
+                    self.take_out("ref2")
                 elif watched is self.vertex_box.viewport():
                     self.arm2 = False
                     self.vertex = None
@@ -1073,11 +1651,50 @@ class RevolveFields(QtCore.QObject):
                 _fw_log("revolvepm.py:557", _fw_err)
         return False
 
+    def _radial_limit(self, which):
+        # The native task can retain the last Blind shape after rejecting
+        # a radial plane. Recover only when an exact angle exists.
+        link = getattr(self.feat, "UpToFace" + which, None)
+        if not link or link[0] is None:
+            return
+        obj, subs = link
+        sub = subs[0] if subs else ""
+        if not sub and obj.TypeId not in ("App::Plane", "PartDesign::Plane"):
+            return
+        try:
+            face = _ref_shape(obj, sub, self.feat)
+            angle = _radial_angle(self.feat, face, which)
+        except Exception:
+            return
+        label = "%s@%s" % (sub or "Plane", obj.Label)
+        item = (label, face, (obj, sub))
+        spin = self.view.findChild(QtWidgets.QAbstractSpinBox, "revolveAngle" + which)
+        if spin is None:
+            return
+        if which:
+            self.ref2 = item
+            self.choice2 = "Up To Surface"
+            self._set_mode2(0)
+        else:
+            self.surface = item
+            self.choice = "Up To Surface"
+            self._set_mode("Blind")
+        spin.setProperty("rawValue", angle)
+        spin.editingFinished.emit()
+        remember(self.feat, which, "Up To Surface", item[2])
+        self.sync()
+
     def _tick(self):
         if not _alive(self.end):
             self.timer.stop()
             self._disarm_vertex()
             return
+        if self._native() and not self.feat.isValid() and not waiting_for_axis(self.feat):
+            for which, box, button in (("", self.mode, self.face_button), ("2", self.mode2, self.face_button2)):
+                if (box is not None and box.currentIndex() == UP_TO_FACE and
+                        button is not None and not button.isChecked() and
+                        (not which or self._native_face2())):
+                    self._radial_limit(which)
         # FreeCAD re-shows its Mid Plane box and re-labels the angle on every mode change
         for w in (self.face_button, self.face_line, self.midplane):
             if w is not None and not w.isHidden():
@@ -1121,14 +1738,16 @@ class RevolveFields(QtCore.QObject):
             text = self.vertex[0] if self.vertex else ""
             waiting = not self.vertex
             self._fill(self.vertex_box, text, waiting)
-        if cur == "Up To Surface":
+        if cur == "Up To Surface" and self.choice == "Up To Surface":
+            self._fill(self.face_box, self.surface[0] if self.surface else "", not self.surface)
+        elif cur == "Up To Surface":
             text = self.face_line.text() if self.face_line is not None else ""
             if ":" in text:
                 a, b = text.split(":", 1)
                 text = "%s@%s" % (b, a)
             self._fill(self.face_box, text, not text or (self.face_button is not None and self.face_button.isChecked()))
         # Up To Vertex / Offset From Surface: the angle comes from the pick (SolidWorks shows no angle)
-        picked = cur in ("Up To Vertex", OFFSET)
+        picked = cur in ("Up To Vertex", OFFSET, "Up To Surface")
         for name in ("revolveAngle", "labelAngle"):
             w = self.view.findChild(QtWidgets.QWidget, name)
             if w is not None and _alive(w):
@@ -1158,6 +1777,17 @@ class RevolveFields(QtCore.QObject):
         for w in (self.label2, self.angle2):
             if w is not None:
                 pmfields.set_shown(w, two and c2 == "Blind")
+        if self.limit_labels:
+            from . import pmlayout
+            for field, label, icon in self.limit_labels:
+                show = not field.isHidden()
+                if show:
+                    if field is self.box2 and c2 == "Up To Vertex":
+                        icon = "point"
+                    label.setProperty(pmlayout.GLYPH, icon)
+                    label.setToolTip(field.toolTip())
+                    label.setPixmap(pmlayout.pixmap(icon))
+                label.setVisible(show)
 
     def _fill(self, box, text, waiting):
         if box.count() != (1 if text else 0) or (text and box.item(0).text() != text):
@@ -1206,7 +1836,7 @@ def install(view):
     if rev is not None and mode is not None:
         extrudepm.ReverseButton(view, rev, mode)
     if mode is not None:
-        RevolveFields(view, mode, feat)
+        axis_box.fields = RevolveFields(view, mode, feat)
     try:
         _own_box(view, axis_box)
     except Exception as error:
@@ -1228,15 +1858,128 @@ _made = {}
 
 
 def _just_made(feat):
-    t = _made.get(feat.Document.Name + "." + feat.Name)
+    # The command owns only the first panel. A quick second edit must
+    # preserve the axis the user just accepted.
+    t = _made.pop(feat.Document.Name + "." + feat.Name, None)
     import time
     return t is not None and time.time() - t < 5.0
 
 
+# Track only constraints created with global links. Legacy LinkSub fields
+# recorded a one-time decision and may have been edited independently.
+_follow = {}
+
+
+def _watch(feat):
+    _follow.setdefault(feat.Document.Name, {}).setdefault(feat.Name, {})
+
+
+def _key(obj, frame):
+    pl = _parent_frame(obj) if hasattr(obj, "Shape") else obj.getGlobalPlacement()
+    delta = frame.inverse().multiply(pl)
+    return (obj.Name, tuple(delta.Base), tuple(delta.Rotation.Q),
+            obj.Shape.hashCode() if hasattr(obj, "Shape") else None)
+
+
+def _refresh_ends(feat, seen):
+    if (feat.TypeId not in TYPES or getattr(feat, "SideType", "") == "Symmetric"
+            or any(axis.feature == feat and _alive(axis.combo) for axis in tuple(_AXIS_BOXES))):
+        return
+    updates = {}
+    keys = {}
+    two = getattr(feat, "SideType", "") == "Two sides"
+    for which in (("", "2") if two else ("",)):
+        end = recall(feat, which)
+        if not end or end[0] not in ("Up To Vertex", OFFSET, "Up To Surface"):
+            continue
+        if (getattr(feat, "Type" + which, "") != "Angle" or
+                feat.getTypeIdOfProperty("SWEndRef" + which) != "App::PropertyLinkSubGlobal"):
+            continue
+        prop = "Angle" + which
+        if any(name.split(".")[0] == prop for name, expr in feat.ExpressionEngine):
+            continue
+        if not end[1]:
+            raise ValueError("Missing reference for " + end[0])
+        choice, (obj, sub), off, reverse = end
+        frame = _parent_frame(feat)
+        key = (choice, sub, off, reverse, _key(obj, frame), tuple(feat.Base),
+               tuple(feat.Axis), feat.Profile[0].Shape.hashCode(), feat.Reversed)
+        keys[which] = key
+        if key == seen.get(which):
+            continue
+        ref = _ref_shape(obj, sub, feat)
+        if (not which and choice == OFFSET and getattr(feat, "SWParallelOffset", False)
+                and not two):
+            exact = _parallel_end(feat, ref, off, reverse)
+            if not exact:
+                raise ValueError("The profile or reference no longer permits a parallel offset.")
+            angle = 180.0 if getattr(feat, "SWNativeTrim", False) else exact[0]
+        elif choice == "Up To Surface":
+            angle = _radial_angle(feat, ref, which)
+        elif which:
+            sense = 1 if feat.Reversed else -1
+            angle = (angle_round(feat, ref, sense) if choice == "Up To Vertex"
+                     else angle_to_face_way(feat, ref, sense, off, reverse))
+        else:
+            angle = (angle_to_vertex(feat, ref) if choice == "Up To Vertex"
+                     else angle_to_face(feat, ref, off, reverse))
+            angle *= -1 if feat.Reversed else 1
+            if angle < 0:
+                angle += 360
+        if angle <= 1e-6 or angle > 360:
+            raise ValueError("Invalid revolve end angle")
+        if abs(getattr(feat, prop).Value - angle) > 1e-6:
+            updates[prop] = angle
+    if (updates and two and feat.Type == "Angle" and feat.Type2 == "Angle" and
+            updates.get("Angle", feat.Angle.Value) + updates.get("Angle2", feat.Angle2.Value) > 360.000001):
+        raise ValueError(SWEEP_LIMIT)
+    for prop, value in updates.items():
+        setattr(feat, prop, value)
+    seen.clear()
+    seen.update(keys)
+
+
 class _AppObserver:
+    def slotRecomputedObject(self, feat):
+        # Only legacy offsets without a native end cut used observer trimming.
+        if (feat.TypeId != "PartDesign::Revolution" or not getattr(feat, "SWParallelOffset", False)
+                or getattr(feat, "SWNativeTrim", False)):
+            return
+        try:
+            _trim_first_turn(feat)
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: check the Revolve offset: %s\n" % error)
+
+    def slotDeletedDocument(self, doc):
+        _follow.pop(doc.Name, None)
+
+    def after_restore(self, doc):
+        for type_id in TYPES:
+            for obj in doc.findObjects(type_id):
+                if hasattr(obj, "SWEndRef") or hasattr(obj, "SWEndRef2"):
+                    _watch(obj)
+
+    def slotBeforeRecomputeDocument(self, doc):
+        entries = _follow.get(doc.Name)
+        if not entries or doc.Restoring or getattr(doc, "Transacting", False):
+            return
+        for name, seen in tuple(entries.items()):
+            feat = doc.getObject(name)
+            if feat is None:
+                continue
+            try:
+                _refresh_ends(feat, seen)
+            except Exception as exc:
+                message = str(exc)
+                if seen.get("warning") != message:
+                    seen["warning"] = message
+                    App.Console.PrintWarning("FreeCAD: %s retained its previous angle. "
+                                             "Check the end reference. %s\n" % (feat.Label, message))
+
     def slotCreatedObject(self, obj):
         try:
-            if obj.TypeId in TYPES and not obj.Document.Restoring:
+            if (obj.TypeId in TYPES and not obj.Document.Restoring
+                    and not getattr(obj.Document, "Transacting", False)):
                 import time
                 _made[obj.Document.Name + "." + obj.Name] = time.time()
         except Exception as _fw_err:
@@ -1251,3 +1994,8 @@ def startup():
         o = _AppObserver()
         App.addDocumentObserver(o)
         _observers.append(o)
+        from . import restorehook
+        restorehook.on_restored(o.after_restore)
+        for doc in App.listDocuments().values():
+            if not doc.Restoring and restorehook.fired(doc.Name):
+                o.after_restore(doc)

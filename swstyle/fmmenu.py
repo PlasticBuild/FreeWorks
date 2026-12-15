@@ -459,20 +459,32 @@ def unused_features(doc):
 
 # ---- materials -----------------------------------------------------------------------------------
 
-def _material(names):
+def _material_index():
     try:
         import Materials
         mm = Materials.MaterialManager()
         by_name = {}
         for uuid, m in mm.Materials.items():
             by_name.setdefault(m.Name, m)
-        for n in names:
-            m = by_name.get(n)
-            if m is not None:
-                return m
+        return by_name
     except Exception as _fw_err:
         _fw_log("fmmenu.py:363", _fw_err)
-    return None
+        return {}
+
+
+def _material(names, by_name=None):
+    if by_name is None:
+        by_name = _material_index()
+    return next((by_name[n] for n in names if n in by_name), None)
+
+
+def _menu_favorites():
+    # Each menu sees the latest library. Resolve aliases in preference order.
+    by_name = _material_index()
+    for label, names in material_favorites():
+        m = _material(names, by_name)
+        if m is not None or favorite_density(label) is not None or _dialog_material(label) is not None:
+            yield label, names, m
 
 
 def material_targets(doc):
@@ -499,6 +511,11 @@ def set_material(doc, names, label=None):
     m = _material(names)
     label = label or (m.Name if m is not None else (names[0] if names else ""))
     value = favorite_density(label, m)
+    from . import materialdlg
+    if label in materialdlg._GRADE_COLORS:
+        # Use the same grade, colour and undo path as the part Material dialog.
+        materialdlg.apply_favorite(doc, label)
+        return True
     if m is None and value is None:
         if _dialog_material(label) is None:
             return False
@@ -1139,6 +1156,12 @@ def folder_visible(folder, on):
 def set_suppressed(obj, on):
     if "Suppressed" not in obj.PropertiesList:
         return False
+    # Suppressing or restoring the row replaces the selectable faces.
+    # Only drop a selection belonging exclusively to this feature.
+    from . import fmtree
+    if bool(obj.Suppressed) != bool(on) and fmtree.history_row() is obj:
+        Gui.Selection.clearSelection()
+    clear_row = bool(obj.Suppressed) != bool(on) and Gui.Selection.getSelection() == [obj]
     obj.Document.openTransaction("Suppress" if on else "Unsuppress")
     try:
         obj.Suppressed = on
@@ -1150,6 +1173,8 @@ def set_suppressed(obj, on):
         raise
     obj.Document.commitTransaction()
     obj.Document.recompute()
+    if clear_row and Gui.Selection.getSelection() == [obj]:
+        Gui.Selection.clearSelection()
     return True
 
 
@@ -1515,9 +1540,7 @@ def _body_material_menu(menu, body):
     from . import massprops
     menu.addAction("Edit Material").triggered.connect(lambda: _later(lambda: massprops.edit_body_material(body)))
     now = massprops.body_material(body)[0] or ""
-    for label, names in material_favorites():
-        if not usable_favorite(label, names):
-            continue
+    for label, names, m in _menu_favorites():
         a = menu.addAction(label)
         a.setCheckable(True)
         a.setChecked(label == now)
@@ -1783,13 +1806,13 @@ def folder_entries(shell, folder, view=None):
     if folder.kind == "material":
         add((None, heading(folder), None, False))
         add(("EditMaterial", "Edit Material", lambda: _edit_material(shell, doc), bool(material_targets(doc))))
+        if current_material(doc):
+            from . import material
+            add(("RemoveMaterial", "Remove Material", lambda: material.apply(doc, "", 0), True))
         add(("ManageFavorites", "Manage Favorites", lambda: manage_favorites(doc), True))
         add(("-", None, None, False))
         current = current_material(doc)
-        for label, names in material_favorites():
-            m = _material(names)
-            if not usable_favorite(label, names):
-                continue
+        for label, names, m in _menu_favorites():
             tick = bool(current) and (label == current or (m is not None and m.Name == current))
             if tick:
                 current = ""         # several favourites can share one FreeCAD material: tick the first
@@ -1851,8 +1874,10 @@ def _show_bodies(bodies, on):
 
 # dupdef-1126: the first _select_all (no error guard) was replaced by the one further down; removed
 def _edit_material(shell, doc):
-    _select_all(material_targets(doc))
-    _binding(shell, "EditMaterial") or Gui.runCommand("Std_SetMaterial", 0)
+    # Part scope is explicit. Selecting every body masks the material preview in blue.
+    from . import material
+    Gui.Selection.clearSelection()
+    return material.edit(doc)
 
 
 class FavoritesDialog(QtWidgets.QDialog):
@@ -2051,16 +2076,8 @@ def _appearance_menu(menu, shell, doc):
 
 
 def _material_menu(menu, shell, doc):
-    def edit():
-        Gui.Selection.clearSelection()
-        for b in material_targets(doc):
-            Gui.Selection.addSelection(doc.Name, b.Name)
-        _binding(shell, "EditMaterial")
-    menu.addAction("Edit Material").triggered.connect(lambda: _later(edit))
-    for label, names in material_favorites():
-        m = _material(names)
-        if not usable_favorite(label, names):
-            continue
+    menu.addAction("Edit Material").triggered.connect(lambda: _later(lambda: _edit_material(shell, doc)))
+    for label, names, m in _menu_favorites():
         a = menu.addAction(label)
         a.setToolTip("FreeCAD material: %s" % m.Name if m is not None else "%g kg/m^3" % favorite_density(label))
         a.triggered.connect(lambda checked=False, n=names, l=label: _later(lambda: set_material(doc, n, l)))
@@ -2369,6 +2386,18 @@ def _tree_row(shell, target, kind, row_entries):
         row_entries = [e for e in row_entries if e.key not in ("Suppress", "Unsuppress")]
         row_entries.append(contextbar.Entry("Suppress", key, icon, key,
                                             lambda target=target, on=on: set_suppressed(target, not on)))
+    if (kind == "sketch" and getattr(target, "TypeId", "") == "Sketcher::SketchObject"
+            and Gui.Control.activeDialog() and len(Gui.Selection.getSelection()) <= 1):
+        # A panel can consume the selection before the menu action runs.
+        # Bind the eye to the clicked row, never to a later model pick.
+        key = "HideSelection" if target.Visibility else "ShowSelection"
+        row_entries = [e for e in row_entries if e.key not in ("ShowSelection", "HideSelection")]
+        binding = shell.binding(key)
+        from .i18n import command_label
+        label = command_label(binding.cmd)
+        row_entries.append(contextbar.Entry(
+            key, label, binding.icon(), contextbar._tip(label, target.Label),
+            lambda obj=target, on=not target.Visibility: setattr(obj, "Visibility", on)))
     if kind == "sketch" and not any(e.key == "Rollback" for e in row_entries):
         owner = sketch_owner(target)
         try:
@@ -2567,7 +2596,8 @@ def show(shell, target, global_pos, view=None):
     if isinstance(target, CutBody) and not Gui.Selection.isSelected(target.obj):
         _select(target.obj)
     if target is not None and not isinstance(target, (App.Document, Folder)):
-        if not Gui.Selection.isSelected(target):
+        from . import fmtree
+        if not Gui.Selection.isSelected(target) and fmtree.history_row() is not target:
             _select(target)
     try:
         menu = build(shell, target, view)

@@ -1177,8 +1177,9 @@ def _regrown_by(feature, move, move_dir, longer=0.0):
         except Exception:
             faces = [Part.Face(w) for w in closed]
             face = faces[0] if len(faces) == 1 else Part.makeCompound(faces)
-        normal = sketch.getGlobalPlacement().Rotation.multVec(V(0, 0, 1)) if hasattr(sketch, "getGlobalPlacement") \
-            else sketch.Placement.Rotation.multVec(V(0, 0, 1))
+        # sketch.Shape and the pattern transforms both use body coordinates.
+        # A global normal here tilts the new holes when the Body is rotated.
+        normal = sketch.Placement.Rotation.multVec(V(0, 0, 1))
         normal = move_dir(normal)
         if feature.Reversed:
             normal = normal * -1
@@ -1524,13 +1525,18 @@ CIRCULAR = sf.Spec(
 UP_TO_KINDS = ("ThroughAll", "UpToFace", "UpToLast", "UpToFirst")
 
 
-def mirror_plane(obj, sub):
+def mirror_plane(obj, sub, body=None):
     """(point, normal) of a mirror face, or an origin / datum plane."""
     if sub:
         f = obj.Shape.getElement(sub)
         return App.Vector(f.Surface.Position), App.Vector(f.normalAt(0, 0)).normalize()
     if obj.TypeId in ("App::Plane", "PartDesign::Plane"):
         place = obj.getGlobalPlacement() if hasattr(obj, "getGlobalPlacement") else obj.Placement
+        # The profile, feature tools and stock are in Body coordinates.
+        # Datum and origin planes supply a world placement, unlike a face
+        # picked directly on the stock. Free-body mirrors stay in world space.
+        if body is not None:
+            place = body.getGlobalPlacement().inverse().multiply(place)
         return App.Vector(place.Base), place.Rotation.multVec(V(0, 0, 1))
     f = Part.getShape(obj).Faces[0]
     return App.Vector(f.Surface.Position), App.Vector(f.normalAt(0, 0)).normalize()
@@ -1542,7 +1548,7 @@ def _planes_of(obj, field):
         source, subs = item
         subs = subs if isinstance(subs, (list, tuple)) else [subs]
         for sub in (subs or [""]):
-            out.append(mirror_plane(source, sub))
+            out.append(mirror_plane(source, sub, obj.getParentGeoFeatureGroup()))
     return out
 
 

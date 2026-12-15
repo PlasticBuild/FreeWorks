@@ -34,6 +34,28 @@ EPS = 1e-7
 TWO_PI = 2.0 * math.pi
 
 
+def _midpoint_ids(sketch, geo):
+    """Endpoints of one segment made symmetric about a separate point."""
+    result = []
+    for i, c in enumerate(sketch.Constraints):
+        if (c.Type == "Symmetric" and c.First == c.Second == geo
+                and {c.FirstPos, c.SecondPos} == {1, 2}
+                and c.Third is not None and 0 <= c.Third < sketch.GeometryCount):
+            if H.tag_of(sketch.Geometry[c.Third]) is not None:
+                continue  # internal construction helper, handled by drop_middle
+            if c.ThirdPos in (1, 2, 3):
+                result.append(i)
+    return result
+
+
+def _confirm_midpoint():
+    from PySide import QtWidgets
+    box = QtWidgets.QMessageBox
+    return box.warning(Gui.getMainWindow(), "Extend Entities",
+                       "Extending this segment will remove its midpoint relation. Continue?",
+                       box.Yes | box.No, box.No) == box.Yes
+
+
 def drop_middle(sketch, geo):
     """Delete the hidden Midpoint Line helper that holds geo's middle on a curve (fix223): the
     extension moves the middle, and the solver would drag the curve it sits on (reviewer 11-19).
@@ -55,7 +77,7 @@ def _shift(i, gone):
 
 def _endpoint_attachments(sketch, geo, pos):
     for index, constraint in enumerate(sketch.Constraints):
-        if (constraint.Type in ("Coincident", "PointOnObject", "Tangent")
+        if (constraint.Type in ("Coincident", "PointOnObject", "Tangent", "Perpendicular")
                 and constraint.IsActive and constraint.Driving
                 and (geo, pos) in ((constraint.First, constraint.FirstPos),
                                    (constraint.Second, constraint.SecondPos))):
@@ -74,8 +96,8 @@ def _can_keep_attachment(sketch, constraint, point):
     return T.near_curve(target, point, EPS)
 
 
-def _others(sketch, geo):
-    out = [(i, h) for i, h in enumerate(sketch.Geometry) if i != geo]
+def _others(sketch, geo, geometry):
+    out = [(i, h) for i, h in enumerate(geometry) if i != geo]
     try:
         out += [(-(k + 1), h) for k, h in enumerate(sketch.ExternalGeo) if k >= 2]
     except Exception as _fw_err:
@@ -83,8 +105,8 @@ def _others(sketch, geo):
     return out
 
 
-def _hits(curve, sketch, geo):
-    for i, h in _others(sketch, geo):
+def _hits(curve, sketch, geo, geometry):
+    for i, h in _others(sketch, geo, geometry):
         try:
             points = curve.intersect(h)
         except Exception:
@@ -93,12 +115,15 @@ def _hits(curve, sketch, geo):
             yield i, ((p.X, p.Y) if hasattr(p, "X") else (p.x, p.y))
 
 
-def extension(sketch, geo, pointer):
+def extension(sketch, geo, pointer, geometry=None):
     """(end pos 1/2, increment, reached point, target geo, end point before) for extending geo at
     its end nearest pointer, or None when nothing is met. A line's increment is a length, an arc's
     an angle (SketchObject.extend)."""
-    g = sketch.Geometry[geo]
-    s, e = T.pt(g.StartPoint), T.pt(g.EndPoint)
+    geometry = sketch.Geometry if geometry is None else geometry
+    g = geometry[geo]
+    # Sketcher numbers circular endpoints counterclockwise even if the
+    # underlying OCC curve runs about the negative Z axis.
+    s, e = T.pt(sketch.getPoint(geo, 1)), T.pt(sketch.getPoint(geo, 2))
     pos = 1 if length(sub(pointer, s)) < length(sub(pointer, e)) else 2
     end = s if pos == 1 else e
     best = None
@@ -110,16 +135,17 @@ def extension(sketch, geo, pointer):
             return None
         u = (d[0] / n, d[1] / n)
         ray = Part.Line(T.V(end), T.V((end[0] + u[0], end[1] + u[1])))
-        for i, q in _hits(ray, sketch, geo):
+        for i, q in _hits(ray, sketch, geo, geometry):
             t = dot(sub(q, end), u)
             if t > 1e-6 and (best is None or t < best[1]):
                 best = (pos, t, q, i, end)
         return best
     if g.TypeId == "Part::GeomArcOfCircle":
-        c, r = T.pt(g.Center), g.Radius
-        circle = Part.Circle(g.Center, App.Vector(0, 0, 1), r)
-        a_end = g.FirstParameter if pos == 1 else g.LastParameter
-        for i, q in _hits(circle, sketch, geo):
+        center = g.Location if hasattr(g, "Location") else g.Center
+        c = T.pt(center)
+        circle = Part.Circle(center, App.Vector(0, 0, 1), g.Radius)
+        a_end = math.atan2(end[1] - c[1], end[0] - c[0])
+        for i, q in _hits(circle, sketch, geo, geometry):
             a = math.atan2(q[1] - c[1], q[0] - c[0])
             # away from the arc: clockwise from its start, counter-clockwise from its end
             sweep = T.ccw(a, a_end) if pos == 1 else T.ccw(a_end, a)
@@ -130,16 +156,26 @@ def extension(sketch, geo, pointer):
     return None
 
 
-def _preview_points(sketch, geo, ext):
-    g = sketch.Geometry[geo]
+def _preview_points(sketch, geo, ext, geometry=None):
+    g = (sketch.Geometry if geometry is None else geometry)[geo]
     pos, inc, q, _, end = ext
     if g.TypeId == "Part::GeomLineSegment":
         return [end, q]
-    c, r = T.pt(g.Center), g.Radius
-    a0 = g.FirstParameter if pos == 1 else g.LastParameter
+    c, r = T.pt(g.Location if hasattr(g, "Location") else g.Center), g.Radius
+    a0 = math.atan2(end[1] - c[1], end[0] - c[0])
     sign = -1.0 if pos == 1 else 1.0
     return [(c[0] + r * math.cos(a0 + sign * inc * k / 24.0), c[1] + r * math.sin(a0 + sign * inc * k / 24.0))
             for k in range(25)]
+
+
+def _target_end(sketch, target, point):
+    if target < 0 or not hasattr(sketch.Geometry[target], "StartPoint"):
+        return None
+    for pos in (1, 2):
+        v = sketch.getPoint(target, pos)
+        if math.hypot(v.x - point[0], v.y - point[1]) < 1e-6:
+            return pos
+    return None
 
 
 def _end_under(sketch):
@@ -157,7 +193,7 @@ def _end_under(sketch):
     if pos not in (1, 2) or geo < 0:
         return None
     for c in sketch.Constraints:            # a corner shared with another curve is not a free end
-        if c.Type in ("Coincident", "Tangent") and ((c.First == geo and c.FirstPos == pos) or
+        if c.Type in ("Coincident", "Tangent", "Perpendicular") and ((c.First == geo and c.FirstPos == pos) or
                                                      (c.Second == geo and c.SecondPos == pos)):
             return None
     return geo
@@ -200,13 +236,12 @@ class ExtendTool(SketchTool):
         geo = T.hovered_edge(sk)
         if geo is None:
             geo = _end_under(sk)
-        ok = geo is not None and 0 <= geo < sk.GeometryCount and \
-            sk.Geometry[geo].TypeId in ("Part::GeomLineSegment", "Part::GeomArcOfCircle")
-        if ok and not T.near_curve(sk.Geometry[geo], d.position, 8.0 * px):
-            ok = False
+        geometry = sk.Geometry if geo is not None and 0 <= geo < sk.GeometryCount else None
+        ok = (geometry is not None and geometry[geo].TypeId in ("Part::GeomLineSegment", "Part::GeomArcOfCircle")
+              and T.near_curve(geometry[geo], d.position, 8.0 * px))
         self.hover = geo if ok else None
-        self.ext = extension(sk, geo, d.position) if ok else None
-        self.preview([_preview_points(sk, geo, self.ext)] if self.ext else [])
+        self.ext = extension(sk, geo, d.position, geometry) if ok else None
+        self.preview([_preview_points(sk, geo, self.ext, geometry)] if self.ext else [])
         return []
 
     def on_click(self, d):
@@ -218,16 +253,12 @@ class ExtendTool(SketchTool):
 
         def body():
             stationary = sk.getPoint(geo, 3 - pos)
-            if replace is not None:
-                sk.delConstraint(replace)
+            remove = midpoints + ([replace] if replace is not None else [])
+            for index in sorted(remove, reverse=True):
+                sk.delConstraint(index)
             gone = drop_middle(sk, geo)
             g, tgt = _shift(geo, gone), _shift(target, gone)
-            tg = sk.Geometry[tgt] if tgt >= 0 else None
-            at_end = None
-            if tg is not None and hasattr(tg, "StartPoint"):
-                for tp, v in ((1, tg.StartPoint), (2, tg.EndPoint)):
-                    if math.hypot(v.x - q[0], v.y - q[1]) < 1e-6:
-                        at_end = tp
+            at_end = _target_end(sk, tgt, q)
             sk.extend(g, inc, pos)
             if at_end is not None:
                 constraint = Sketcher.Constraint("Coincident", g, pos, tgt, at_end)
@@ -251,9 +282,24 @@ class ExtendTool(SketchTool):
                     replace = index
                 elif not _can_keep_attachment(sk, constraint, q):
                     raise ValueError("Existing sketch relations prevent extending this endpoint.")
+            midpoints = _midpoint_ids(sk, geo)
+            if midpoints:
+                # The modal dialog takes the mouse release from the viewport.
+                self._press = None
+            if midpoints and not _confirm_midpoint():
+                self.hover = self.ext = None
+                self.preview([])
+                return
             self._attachments[key] = self.transaction("Extend edge", body)
             self.last = (geo, target, q)
         except Exception as e:
+            # Refresh the edit display after an aborted transaction, which
+            # otherwise keeps showing the rejected extension until the next solve.
+            try:
+                sk.solve()
+                self.snapper.sketch_changed()
+            except Exception as error:
+                _fw_log("extend.rollback", error)
             App.Console.PrintError("FreeCAD Extend: %s\n" % e)
         self.hover = self.ext = None
         self.preview([])
@@ -278,12 +324,7 @@ def extend_end(sketch, geo, pointer):
     stationary = sk.getPoint(geo, 3 - pos)
     gone = drop_middle(sk, geo)
     g, tgt = _shift(geo, gone), _shift(target, gone)
-    tg = sk.Geometry[tgt] if tgt >= 0 else None
-    at_end = None
-    if tg is not None and hasattr(tg, "StartPoint"):
-        for tp, v in ((1, tg.StartPoint), (2, tg.EndPoint)):
-            if math.hypot(v.x - q[0], v.y - q[1]) < 1e-6:
-                at_end = tp
+    at_end = _target_end(sk, tgt, q)
     sk.extend(g, inc, pos)
     if at_end is not None:
         sk.addConstraint(Sketcher.Constraint("Coincident", g, pos, tgt, at_end))

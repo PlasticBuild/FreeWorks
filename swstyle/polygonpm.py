@@ -33,25 +33,28 @@ from . import contextbar, dimtools, relationspm, sketchtoolpm
 from . import geomkeep
 
 
-def _is_line(sketch, g):
-    return g >= 0 and dimtools._kind(sketch.Geometry[g]) == "line"
+def _is_line(geometry, g):
+    return 0 <= g < len(geometry) and dimtools._kind(geometry[g]) == "line"
 
 
-def find_polygon(sketch, line):
+def find_polygon(sketch, line, geometry=None):
     """(circle, [sides in order], mode) for the polygon that line belongs to, else None.
     mode, SolidWorks' meaning: 'inscribed' (the circle inside, touching the sides) or
     'circumscribed' (the circle through the corners, FreeCAD's polygon)."""
-    if not _is_line(sketch, line):
+    # Each Geometry access copies all entities. Keep one snapshot for this lookup.
+    if geometry is None:
+        geometry = sketch.Geometry
+    if not _is_line(geometry, line):
         return None
     on_circle, tangent = {}, {}
     for c in sketch.Constraints:
-        if c.Type == "PointOnObject" and c.Second >= 0 and sketch.getConstruction(c.Second) \
-                and dimtools._kind(sketch.Geometry[c.Second]) == "circle" and _is_line(sketch, c.First):
+        if c.Type == "PointOnObject" and 0 <= c.Second < len(geometry) and sketch.getConstruction(c.Second) \
+                and dimtools._kind(geometry[c.Second]) == "circle" and _is_line(geometry, c.First):
             on_circle.setdefault(c.Second, set()).add(c.First)
         if c.Type == "Tangent" and c.SecondPos == 0 and c.FirstPos == 0:
             for a, b in ((c.First, c.Second), (c.Second, c.First)):
-                if a >= 0 and b >= 0 and dimtools._kind(sketch.Geometry[a]) == "circle" \
-                        and sketch.getConstruction(a) and _is_line(sketch, b):
+                if 0 <= a < len(geometry) and b >= 0 and dimtools._kind(geometry[a]) == "circle" \
+                        and sketch.getConstruction(a) and _is_line(geometry, b):
                     tangent.setdefault(a, set()).add(b)
     for table, mode in ((on_circle, "circumscribed"), (tangent, "inscribed")):
         for circle, lines in table.items():
@@ -60,13 +63,30 @@ def find_polygon(sketch, line):
     return None
 
 
+def profile_guides(sketch, geometry, ends):
+    """Resolve a trimmed side through its uncut endpoint on the original polygon."""
+    if not ends or any(sketch.getConstruction(i) for i, _ in ends):
+        return None
+    held = {}
+    for k, c in enumerate(sketch.Constraints):
+        if c.Type == "Coincident" and c.FirstPos == c.SecondPos and (c.First, c.FirstPos) in ends \
+                and _is_line(geometry, c.Second) and sketch.getConstruction(c.Second):
+            held[c.First, c.FirstPos] = (c.Second, k)
+    source = {i: held.get((i, pos), (i, None))[0] for i, pos in ends}
+    polygon = find_polygon(sketch, source[ends[0][0]], geometry)
+    if not polygon or not set(source.values()).issubset(polygon[1]):
+        return None
+    return source, sorted({k for _, k in held.values()}, reverse=True)
+
+
 def _ordered(sketch, lines):
     """The sides in drawing order, following shared corners from the first."""
     left = list(lines)
     out = [left.pop(0)]
+    starts = {g: sketch.getPoint(g, 1) for g in left}
     while left:
         end = sketch.getPoint(out[-1], 2)
-        nxt = min(left, key=lambda g: (sketch.getPoint(g, 1) - end).Length)
+        nxt = min(left, key=lambda g: (starts[g] - end).Length)
         out.append(nxt)
         left.remove(nxt)
     return out
@@ -80,10 +100,26 @@ def describe(sketch, circle, sides):
             "angle": math.degrees(math.atan2(first.y - c.y, first.x - c.x)) % 360.0}
 
 
+def _check_side_links(sketch, circle, sides):
+    # Replacing the sides would silently erase any relation to a neighbour.
+    members = set(sides)
+    for constraint in sketch.Constraints:
+        refs = {constraint.First, constraint.Second, constraint.Third} - {-2000}
+        if not members.intersection(refs):
+            continue
+        internal = (refs <= members and (constraint.Type in ("Coincident", "Equal") or
+                    (constraint.Type == "Angle" and constraint.InVirtualSpace)))
+        guide = (circle in refs and refs <= members | {circle} and
+                 constraint.Type in ("PointOnObject", "Tangent"))
+        if not (internal or guide):
+            raise ValueError("Changing the side count or circle mode would remove a side relation.")
+
+
 def rebuild(sketch, circle, sides, n, mode, angle_deg, construction=False):
     """Deletes the old sides and draws n new ones about the circle; their ids."""
     import Part
     C = dimtools._constraint
+    _check_side_links(sketch, circle, sides)
     sketch.delGeometries(sorted(sides))
     shift = sum(1 for g in sides if g < circle)
     circle -= shift
@@ -164,7 +200,7 @@ class EditPolygonPage(sketchtoolpm.ToolPage):
         self.diameter = self._length(g, values["diameter"], 1e-3)
         self.angle = unitbox.UnitSpinBox(g.body)
         self.angle.setRange(-360.0, 360.0)
-        self.angle.setDecimals(2)
+        self.angle.setDecimals(8)
         self.angle.setSuffix("°")
         self.angle.setValue(values["angle"])
         form.addRow("Center X:", self.cx)
@@ -184,7 +220,7 @@ class EditPolygonPage(sketchtoolpm.ToolPage):
     def _length(self, g, value, low):
         box = unitbox.UnitSpinBox(g.body)
         box.setRange(low, 1e6)
-        box.setDecimals(3)
+        box.setDecimals(8)
         box.setSuffix(" mm")
         box.setValue(value)
         return box
@@ -192,19 +228,39 @@ class EditPolygonPage(sketchtoolpm.ToolPage):
     def changed(self, *args):
         if self._filling:
             return
+        from . import paramedit
+        mode = "inscribed" if self.inscribed.isChecked() else "circumscribed"
+        if self.count.value() != len(self.sides) or mode != self.mode:
+            try:
+                _check_side_links(self.sketch, self.circle, self.sides)
+            except ValueError as error:
+                self._fill_back()
+                self.show_note(str(error), True)
+                return
+        if not self._open:
+            self._original = (self.circle, list(self.sides), self.mode)
         self.begin()
         try:
-            values = describe(self.sketch, self.circle, self.sides)
-            if (abs(values["cx"] - self.cx.value()) > 1e-9 or abs(values["cy"] - self.cy.value()) > 1e-9
-                    or abs(values["diameter"] - self.diameter.value()) > 1e-9):
-                _set_circle(self.sketch, self.circle, self.cx.value(), self.cy.value(), self.diameter.value())
-            mode = "inscribed" if self.inscribed.isChecked() else "circumscribed"
-            construction = all(self.sketch.getConstruction(g) for g in self.sides)
-            self.circle, self.sides = rebuild(self.sketch, self.circle, self.sides, self.count.value(), mode,
-                                              self.angle.value(), construction)
-            self.mode = mode
+            if self.count.value() == len(self.sides) and mode == self.mode:
+                # Numeric edits keep every edge, including its external relations.
+                values = describe(self.sketch, self.circle, self.sides)
+                for key in ("cx", "cy", "diameter", "angle"):
+                    value = getattr(self, key).value()
+                    delta = value - values[key]
+                    if abs(math.remainder(delta, 360.) if key == "angle" else delta) > 1e-8:
+                        paramedit.write("polygon", self.sketch, self.sides + [self.circle], key, value)
+            else:
+                construction = all(self.sketch.getConstruction(g) for g in self.sides)
+                self.circle, self.sides = rebuild(self.sketch, self.circle, self.sides, self.count.value(), mode,
+                                                  self.angle.value(), construction)
+                self.mode = mode
+                if self.sketch.solve() != 0:
+                    raise ValueError("The new sides conflict with the sketch.")
         except Exception as error:
-            self.show_note("Could not redraw the polygon: %s" % error, True)
+            self.undo_work()
+            self.circle, self.sides, self.mode = self._original
+            self._fill_back()
+            self.show_note("Polygon edits reverted. %s" % error, True)
             return
         sketchtoolpm._refresh(self.sketch)
         self._fill_back()
@@ -215,8 +271,10 @@ class EditPolygonPage(sketchtoolpm.ToolPage):
         values = describe(self.sketch, self.circle, self.sides)
         self._filling = True
         try:
-            for box, key in ((self.cx, "cx"), (self.cy, "cy"), (self.diameter, "diameter")):
-                if abs(box.value() - values[key]) > 1e-6:
+            self.count.setValue(len(self.sides))
+            (self.inscribed if self.mode == "inscribed" else self.circumscribed).setChecked(True)
+            for box, key in ((self.cx, "cx"), (self.cy, "cy"), (self.diameter, "diameter"), (self.angle, "angle")):
+                if abs(box.value() - values[key]) > 1e-8:
                     box.setValue(values[key])
         finally:
             self._filling = False

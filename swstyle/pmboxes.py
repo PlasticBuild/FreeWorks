@@ -363,6 +363,9 @@ _names = {}         # id(list) -> (list, delegate)
 
 
 def _name_box(box):
+    if box.objectName() == "SWDraftFaces":
+        # Already numbered together with the neutral plane on the Draft page.
+        return
     if id(box) in _names and _names[id(box)][0] is box:
         return
     if type(box.itemDelegate()) is not QtWidgets.QStyledItemDelegate:

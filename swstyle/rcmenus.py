@@ -783,6 +783,11 @@ def zoom_to_selection():
     Selection ignores sketch geometry while the sketch is open), elsewhere FreeCAD's Fit Selection."""
     sketch = editing_sketch()
     box = _sketch_pick_box(sketch) if sketch is not None else _model_pick_box()
+    zoom_box(box)
+
+
+def zoom_box(box):
+    """Fit a world-space extent with the same margin and easing as a selection."""
     if _eased_zoom(box):
         return
     if box is None:
@@ -1025,20 +1030,9 @@ def hide_dimension(sketch, index):
 
 def radius_diameter(sketch, index):
     """Display As Diameter / Display As Radius: the same circle size as the other kind of dimension."""
-    import Sketcher
-    c = sketch.Constraints[index]
-    kind = "Diameter" if c.Type == "Radius" else "Radius"
-    value = c.Value * 2.0 if kind == "Diameter" else c.Value / 2.0
-    name, driving = c.Name, sketch.getDriving(index)
-
-    def body():
-        sketch.delConstraint(index)
-        new = sketch.addConstraint(Sketcher.Constraint(kind, c.First, value))
-        if name:
-            sketch.renameConstraint(new, name)
-        if not driving:
-            sketch.setDriving(new, False)
-    _sketch_transaction(sketch, T_AS_DIAMETER if kind == "Diameter" else T_AS_RADIUS, body)
+    from . import dimdisplay
+    kind = "Diameter" if sketch.Constraints[index].Type == "Radius" else "Radius"
+    dimdisplay.set_kind(sketch, index, kind)
 
 
 def grid_shown(sketch):
@@ -1529,13 +1523,17 @@ def stable_key(sketch, index):
         k += 1
         name = "%s_%d" % (wanted, k)
     sketch.renameConstraint(index, name)
-    old = "#%d" % index
+    move_dimension_keys(sketch, "#%d" % index, name)
+    return name
+
+
+def move_dimension_keys(sketch, old, name):
+    """Carry the renamed dimension's display, drawing and view choices with it."""
     for prop in KEPT_PROPS:
         values = list(getattr(sketch, prop, []) or [])
         moved = [name + v[len(old):] if v == old or v.startswith(old + ":") else v for v in values]
         if moved != values:
             setattr(sketch, prop, moved)
-    return name
 
 
 def marked_for_drawing(sketch, index):

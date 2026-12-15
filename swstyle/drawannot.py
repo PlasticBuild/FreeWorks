@@ -430,27 +430,23 @@ def pattern_circle(view, centres):
     """The circle through three or more centres (Circular center mark), else None."""
     if len(centres) < 3:
         return None
-    (x1, y1), (x2, y2), (x3, y3) = [(c.x, c.y) for c in centres[:3]]
-    d = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-    if abs(d) < 1e-9:
+    found = _circle_through(centres)
+    if found is None:
         return None
-    ux = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
-    uy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
-    r = math.hypot(x1 - ux, y1 - uy)
-    tag = _styled(view, view.makeCosmeticCircle(V(ux, uy, 0), r))
+    tag = _styled(view, view.makeCosmeticCircle(*found))
     _keep(view, "SWCenterMarks", [tag])
-    return V(ux, uy, 0), r
+    return found
 
 
 def _circle_through(centres):
     """(centre, radius) of the circle through the first three centres, else None."""
-    (x1, y1), (x2, y2), (x3, y3) = [(c.x, c.y) for c in centres[:3]]
-    d = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-    if abs(d) < 1e-9:
+    from .fwsketch.geom import circumcenter
+    a, b, c = [(pt.x, pt.y) for pt in centres[:3]]
+    centre = circumcenter(a, b, c, min_det=1e-9)
+    if centre is None:
         return None
-    ux = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
-    uy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
-    return V(ux, uy, 0), math.hypot(x1 - ux, y1 - uy)
+    x, y = centre
+    return V(x, y, 0), math.hypot(a[0] - x, a[1] - y)
 
 
 def marked(view, centre):
@@ -915,19 +911,20 @@ def model_sketches(view, hidden=True):
     return out
 
 
-def part_of_hole(view, c, r, others):
+def part_of_hole(view, c, r, others, *, measurements=None):
     """True for a circle that is the counterbore / countersink rim of a hole whose drill circle (a smaller
     circle on its centre, of the same hole feature) is among others: SolidWorks calls such a hole out once."""
     smaller = [rr for q, rr in others if abs(q.x - c.x) < 1e-6 and abs(q.y - c.y) < 1e-6 and rr < r - 1e-6]
     if not smaller:
         return False
     try:
-        h = wizard_hole(view, c, r)
+        lookup = measurements.owner if measurements is not None else lambda c, r: wizard_hole(view, c, r)
+        h = lookup(c, r)
         if h is None:       # extapps109: the rim of a hole an assembly feature made
             from . import asmholecallout as AH
             a = AH.owner(view, c, r, D, DV)
             return a is not None and any(AH.owner(view, c, rr, D, DV) is a for rr in smaller)
-        return h is not None and any(wizard_hole(view, c, rr) is h for rr in smaller)
+        return h is not None and any(lookup(c, rr) is h for rr in smaller)
     except Exception as _fw_err:
         _fw_log("drawannot.py:754", _fw_err)
         return False
@@ -3036,12 +3033,65 @@ def part_styled(made):
 
 
 # --------------------------------------------------------------------------- Hole Callout
+def _hole_features(view):
+    """Walk only the material represented by the view, starting at its tip.
+
+    Two bodies can have identical rims at the origin but different depths.
+    The document's first matching feature need not even be on this sheet.
+    """
+    seen = set()
+    for source in DV.source_shapes(view):
+        if source.TypeId.startswith("PartDesign::"):
+            obj = source.Tip if source.TypeId == "PartDesign::Body" else source
+            while obj is not None and obj not in seen:
+                seen.add(obj)
+                yield source, obj
+                obj = getattr(obj, "BaseFeature", None)
+        else:
+            # A Boolean, group, link or compound can contain several bodies.
+            for obj in (source, *getattr(source, "OutListRecursive", ())):
+                if obj not in seen:
+                    seen.add(obj)
+                    yield source, obj
+
+
+def _hole_axis(view, centre):
+    d, x, y = D.view_frame(view)
+    if view.TypeId == "TechDraw::DrawViewPart" and hasattr(view, "getGeometricCenter"):
+        # TechDraw includes placements above a body or feature, even if
+        # that feature's own Shape is still expressed in body coordinates.
+        origin = view.getGeometricCenter()
+    else:
+        origin = DV.model_centre(view)
+    return origin + x * centre.x + y * centre.y, d
+
+
+def _hole_tool(obj, source, patterned=False, side=False):
+    tool = _pattern_new_faces(obj) if patterned else obj.AddSubShape
+    owner = obj.getParentGeoFeatureGroup()
+    if owner is None:
+        return tool
+    if side:
+        # The comparison face comes directly from source.Shape. A
+        # feature's shape is local, a body's already includes its placement.
+        if source.TypeId.startswith("PartDesign::") and source.TypeId != "PartDesign::Body":
+            return tool
+        placement = owner.Placement
+    else:
+        from . import holespec
+        placement = holespec._plane(owner)
+    if placement.isIdentity():
+        return tool
+    moved = tool.copy()
+    moved.transformShape(placement.toMatrix())
+    return moved
+
+
 def wizard_hole(view, centre, radius):
     """The PartDesign::Hole behind a view circle: its own cut (AddSubShape) has a cylinder of that radius on
     the circle's axis."""
-    d, x, y = D.view_frame(view)
-    c3 = DV.model_centre(view) + x * centre.x + y * centre.y
-    for o in _model_objects(view):
+    c3, d = _hole_axis(view, centre)
+    for source, o in _hole_features(view):
         # PartDesign Holes, and the Hole Wizard's own features (slots, legacy holes) that keep its choices;
         # a pattern / mirror of a hole: its copies are that hole (SolidWorks calls them out with it, "2X")
         src = o
@@ -3053,13 +3103,7 @@ def wizard_hole(view, centre, radius):
         elif o.TypeId != "PartDesign::Hole" and not getattr(o, "HoleWizardSpec", ""):
             continue
         try:
-            if o is not src:
-                tool = _pattern_new_faces(o)
-            else:
-                tool = o.AddSubShape.copy()
-            body = o.getParentGeoFeatureGroup()
-            if body is not None and not body.Placement.isIdentity():
-                tool.transformShape(body.Placement.toMatrix())     # body coordinates to the part's
+            tool = _hole_tool(o, source, patterned=o is not src)
         except Exception:
             continue
         for f in tool.Faces:
@@ -3117,27 +3161,39 @@ def pattern_copies(hole):
     return n
 
 
-def wizard_callout(view, centre, radius):
+def _drawing_factor(doc):
+    """Millimetres per drawing unit. Projected radii are already independent of sheet scale."""
+    from . import drawdocprops
+    return {"mm": 1., "cm": 10., "m": 1000., "in": 25.4}[drawdocprops.units(doc)]
+
+
+def _wizard_text(hole, view, digits):
+    from . import holespec
+    # Keep the model-space interface for callers such as older tables.
+    options = {} if digits is None else dict(factor=_drawing_factor(view.Document), digits=digits)
+    return (holespec.callout_text(hole, **options) or thread_callout(hole, **options)
+            or legacy_callout(hole, **options))
+
+
+def wizard_callout(view, centre, radius, digits=None, *, measurements=None):
     """The Hole Wizard's own callout ("4X ⌀6.60 THRU ALL", "⌴ ⌀11.00 ↧ 6.40", "M6x1 - 6H ↧ 12.00") from
     features' holespec, as dimension text; None for a hole the Hole Wizard did not make."""
     try:
         from . import holespec
-        hole = wizard_hole(view, centre, radius)
+        hole = measurements.owner(centre, radius) if measurements is not None else wizard_hole(view, centre, radius)
         if hole is None:        # extapps109: a hole an assembly feature made (Hole Wizard, Simple Hole, Hole Series)
             from . import asmholecallout
             text = asmholecallout.callout(view, centre, radius, D, DV)
             return text
-        text = holespec.callout_text(hole) if hole is not None else None
-        if text is None and hole is not None:
-            text = thread_callout(hole)
-        if text is None and hole is not None:
-            text = legacy_callout(hole)
+        if measurements is not None:
+            return measurements.note(hole, digits)
+        text = _wizard_text(hole, view, digits)
     except Exception:
         return None
     return text.replace("%", "%%") if text else None
 
 
-def thread_callout(hole):
+def thread_callout(hole, *, factor=1., digits=2):
     """A PartDesign::Hole made outside the Hole Wizard, called out as SolidWorks does: the drill line
     "⌀5.00 THRU ALL" (or "↧ 12.00"), a thread "M6x1.0 - 6H THRU ALL", a counterbore "⌴ ⌀11.00 ↧ 6.40" or a
     countersink "⌵ ⌀12.00 X 90°". None for a plain hole (the model's own depth then)."""
@@ -3148,7 +3204,9 @@ def thread_callout(hole):
         return None
     val = lambda prop, f=0.0: float(getattr(getattr(hole, prop, f), "Value", getattr(hole, prop, f)))
     through = str(getattr(hole, "DepthType", "")).replace(" ", "").lower() == "throughall"
-    first = "⌀%.2f %s" % (val("Diameter"), "THRU ALL" if through else "↧ %.2f" % val("Depth"))
+    from . import pmlength
+    fmt = lambda v: pmlength._shown(v / factor, digits, converted=factor != 1.)
+    first = "⌀%s %s" % (fmt(val("Diameter")), "THRU ALL" if through else "↧ %s" % fmt(val("Depth")))
     lines = [first]
     if getattr(hole, "Threaded", False):
         size = str(getattr(hole, "ThreadSize", "")).strip()
@@ -3157,12 +3215,12 @@ def thread_callout(hole):
             tdepth = val("ThreadDepth", val("Depth"))
             full = str(getattr(hole, "ThreadDepthType", "")).lower() in ("hole depth", "")
             second = size + (" - " + cls if cls and cls.lower() != "none" else "")
-            second += " THRU ALL" if through and full else " ↧ %.2f" % (val("Depth") if full else tdepth)
+            second += " THRU ALL" if through and full else " ↧ %s" % (fmt(val("Depth")) if full else fmt(tdepth))
             lines.append(second)
     if cut in ("Counterbore", "Counterdrill"):
-        lines.append("⌴ ⌀%.2f ↧ %.2f" % (val("HoleCutDiameter"), val("HoleCutDepth")))
+        lines.append("⌴ ⌀%s ↧ %s" % (fmt(val("HoleCutDiameter")), fmt(val("HoleCutDepth"))))
     elif cut == "Countersink":
-        lines.append("⌵ ⌀%.2f X %g°" % (val("HoleCutDiameter"), val("HoleCutCountersinkAngle", 90.0)))
+        lines.append("⌵ ⌀%s X %g°" % (fmt(val("HoleCutDiameter")), val("HoleCutCountersinkAngle", 90.0)))
     if len(lines) == 1 and cut == "None":
         return None
     try:
@@ -3176,20 +3234,22 @@ def thread_callout(hole):
     return "\n".join(lines)
 
 
-def legacy_callout(hole):
+def legacy_callout(hole, *, factor=1., digits=2):
     """A Legacy Hole's callout, as the Hole Wizard writes the others: "⌀10.00 ↧ 20.00" or "⌀10.00 THRU ALL",
     and the counterbore / countersink line under it."""
     if not hasattr(hole, "Diameter") or not hasattr(hole, "HoleType"):
         return None
     val = lambda prop: float(getattr(getattr(hole, prop), "Value", getattr(hole, prop)))
-    first = "⌀%.2f %s" % (val("Diameter"), "THRU ALL" if getattr(hole, "ThroughAll", False)
-                          else "↧ %.2f" % val("Depth"))
+    from . import pmlength
+    fmt = lambda v: pmlength._shown(v / factor, digits, converted=factor != 1.)
+    first = "⌀%s %s" % (fmt(val("Diameter")), "THRU ALL" if getattr(hole, "ThroughAll", False)
+                          else "↧ %s" % fmt(val("Depth")))
     lines = [first]
     kind = str(hole.HoleType)
     if kind in ("Counterbored", "Counterdrilled", "Counterbore"):
-        lines.append("⌴ ⌀%.2f ↧ %.2f" % (val("HeadDiameter"), val("HeadDepth")))
+        lines.append("⌴ ⌀%s ↧ %s" % (fmt(val("HeadDiameter")), fmt(val("HeadDepth"))))
     elif kind in ("Countersunk", "Countersink"):
-        lines.append("⌵ ⌀%.2f X %g°" % (val("HeadDiameter"), val("HeadAngle")))
+        lines.append("⌵ ⌀%s X %g°" % (fmt(val("HeadDiameter")), val("HeadAngle")))
     elif kind == "Tapered" and hasattr(hole, "TaperAngle"):
         lines[0] += " TAPER %g°" % val("TaperAngle")
     try:
@@ -3202,48 +3262,89 @@ def legacy_callout(hole):
     return "\n".join(lines)
 
 
-def hole_text(view, centre, radius):
+def hole_text(view, centre, radius, digits=None, *, measurements=None):
     """THRU or the depth of the hole behind a view circle (from the model's cylinder faces); a Hole Wizard
     hole's own callout first (Document Properties > Dimensions > Hole Callout: Use per standard; Show hole depth)."""
     doc = view.Document
     depth = bool(_doc_row(doc, "Hole Callout", "Show hole depth", True))
-    wiz = wizard_callout(view, centre, radius) if _doc_row(doc, "Hole Callout", "Use per standard", True) else None
+    wiz = None
+    if _doc_row(doc, "Hole Callout", "Use per standard", True):
+        wiz = wizard_callout(view, centre, radius, digits, measurements=measurements)
     if wiz:
         return wiz if depth else _no_depth(wiz)
-    text = _hole_text(view, centre, radius)
+    text = _hole_text(view, centre, radius, digits, measurements)
     return text if depth else _no_depth(text)
 
 
 def _no_depth(text):
     """A callout without its depths (Show hole depth off): every "↧ value" left out."""
-    lines = [re.sub(r"\s*↧\s*[^\s]+", "", ln).rstrip() for ln in text.split("\n")]
+    # A depth tolerance must disappear with its nominal value. Leave
+    # the comma and the angle of a following taper untouched.
+    depth = r"\s*↧\s*[^,\s]+(?:\s+(?:±[0-9.]+|\+[0-9.]+/-[0-9.]+|MIN\b|MAX\b))?"
+    lines = [re.sub(depth, "", ln).rstrip() for ln in text.split("\n")]
     return "\n".join(ln for ln in lines if ln.strip())
 
 
-def _hole_text(view, centre, radius):
-    d, x, y = D.view_frame(view)
-    c3 = DV.model_centre(view) + x * centre.x + y * centre.y
-    best = None
-    for o in DV.source_shapes(view):
-        try:
-            shape = o.Shape
-        except Exception:
-            continue
-        for f in shape.Faces:
-            s = f.Surface
-            if type(s).__name__ != "Cylinder" or abs(s.Radius - radius) > 1e-4:
+class HoleMeasurements:
+    """The geometry for one synchronous table read. Never retain shapes between updates."""
+
+    def __init__(self, view):
+        self.view = view
+        self.faces = None
+        self.spans = {}
+        self.lengths = {}
+        self.owners = {}
+        self.notes = {}
+
+    def owner(self, centre, radius):
+        key = (centre.x, centre.y, radius)
+        if key not in self.owners:
+            self.owners[key] = wizard_hole(self.view, centre, radius)
+        return self.owners[key]
+
+    def note(self, hole, digits):
+        key = (hole, digits)
+        if key not in self.notes:
+            text = _wizard_text(hole, self.view, digits)
+            self.notes[key] = text.replace("%", "%%") if text else None
+        return self.notes[key]
+
+    def _collect(self):
+        d, self.x, self.y = D.view_frame(self.view)
+        self.origin = DV.model_centre(self.view)
+        self.faces = []
+        for idx, obj in enumerate(DV.source_shapes(self.view)):
+            try:
+                shape = obj.Shape
+            except Exception:
                 continue
-            ax = D._unit(s.Axis)
-            if abs(abs(ax.dot(d)) - 1) > 1e-4:
+            for f in shape.Faces:
+                s = f.Surface
+                if type(s).__name__ == "Cylinder":
+                    ax = D._unit(s.Axis)
+                    if abs(abs(ax.dot(d)) - 1) <= 1e-4:
+                        self.faces.append((idx, shape, f, s, ax))
+
+    def measure(self, centre, radius):
+        key = (centre.x, centre.y, radius)
+        if key in self.lengths:
+            return self.lengths[key]
+        if self.faces is None:
+            self._collect()
+        c3 = self.origin + self.x * centre.x + self.y * centre.y
+        best = None
+        for idx, shape, f, s, ax in self.faces:
+            if abs(s.Radius - radius) > 1e-4:
                 continue
             off = (s.Center - c3) - ax * (s.Center - c3).dot(ax)
-            if off.Length > 1e-3:
+            if off.Length > 1e-3 or not _is_hole(f):
                 continue
-            if not _is_hole(f):
-                continue                                # a boss's outer face, not a hole
             ts = [ax.dot(v.Point) for v in f.Vertexes] or [0.0]
             length = max(ts) - min(ts)
-            span = [ax.dot(v.Point) for v in shape.Vertexes]
+            axis = (idx, ax.x, ax.y, ax.z)
+            if axis not in self.spans:
+                self.spans[axis] = [ax.dot(v.Point) for v in shape.Vertexes]
+            span = self.spans[axis]
             through = length >= (max(span) - min(span)) - 1e-4
             if not through:
                 # THRU: both ends of the hole open to air (a hole through a base under a taller boss). A drilled
@@ -3256,10 +3357,26 @@ def _hole_text(view, centre, radius):
                 except Exception:
                     pass
             best = (through, length)
+        self.lengths[key] = best
+        return best
+
+
+def _hole_text(view, centre, radius, digits=None, measurements=None):
+    best = (measurements or HoleMeasurements(view)).measure(centre, radius)
     if best is None:
         return "⌀%.2w"
     through, length = best
-    return "⌀%.2w THRU" if through else "⌀%%.2w ↧ %g" % round(length, 4)
+    if through:
+        return "⌀%.2w THRU"
+    if digits is None:  # existing geometry API returns millimetres
+        return "⌀%%.2w ↧ %g" % round(length, 4)
+    return "⌀%.2w ↧ " + _depth_display(view, length, digits)
+
+
+def _depth_display(view, length, digits):
+    from . import pmlength
+    factor = _drawing_factor(view.Document) if view is not None else 1.
+    return pmlength._shown(length / factor, digits, converted=factor != 1.)
 
 
 class SideHole:
@@ -3271,7 +3388,7 @@ class SideHole:
 
     def text(self, digits=2, view=None):
         # SolidWorks calls out a Hole Wizard hole in a section view as in the top view (its whole callout)
-        wiz = self.wizard_text(view) if view is not None else None
+        wiz = self.wizard_text(view, digits) if view is not None else None
         if wiz:
             return wiz
         ax = D._unit(self.face.Surface.Axis)
@@ -3292,24 +3409,21 @@ class SideHole:
                 pass
         if through:
             return "⌀%s THRU" % w
-        return "⌀%s ↧ %.*f" % (w, digits, length)
+        return "⌀%s ↧ %s" % (w, _depth_display(view, length, digits))
 
-    def wizard_text(self, view):
+    def wizard_text(self, view, digits=None):
         """The Hole Wizard callout of the hole this side face belongs to (its cut has a cylinder of the same
         radius on the same axis line), else None."""
         s0 = self.face.Surface
         a0 = D._unit(s0.Axis)
-        for o in _model_objects(view):
+        for source, o in _hole_features(view):
             src = o
             if o.TypeId in PATTERNS:
                 continue                       # a pattern's copies: the original hole's line is checked itself
             if o.TypeId != "PartDesign::Hole" and not getattr(o, "HoleWizardSpec", ""):
                 continue
             try:
-                tool = o.AddSubShape.copy()
-                body = o.getParentGeoFeatureGroup()
-                if body is not None and not body.Placement.isIdentity():
-                    tool.transformShape(body.Placement.toMatrix())
+                tool = _hole_tool(o, source, side=True)
             except Exception:
                 continue
             for f in tool.Faces:
@@ -3321,7 +3435,7 @@ class SideHole:
                 if abs(abs(ax.dot(a0)) - 1) < 1e-4 and off.Length < 1e-3:
                     try:
                         from . import holespec
-                        text = holespec.callout_text(src) or thread_callout(src) or legacy_callout(src)
+                        text = _wizard_text(src, view, digits)
                     except Exception:
                         text = None
                     return text.replace("%", "%%") if text else None
@@ -3430,25 +3544,40 @@ def apply_tolerance(dim, kind, upper=0.0, lower=0.0):
 
 def callout_text(view, centre, radius, digits=2, count=False):
     """A hole callout's text: the hole's own (hole_text) at digits decimals, "nX" in front for count."""
-    own = hole_text(view, centre, radius)
+    own = hole_text(view, centre, radius, digits)
     text = own.replace("%.2w", "%%.%dw" % digits)
-    if not wizard_callout(view, centre, radius):
+    if "%.2w" in own:
         # a plain hole's depth at the callout's precision, as its diameter (SolidWorks: "⌀8.00 ↧ 10.00")
         text = re.sub(r"↧ (\d+(?:\.\d+)?)", lambda m: "↧ %.*f" % (digits, float(m.group(1))), text)
-    if count and not re.match(r"\d+X ", text):      # the Hole Wizard's callout has its own count
+    if not count:
+        return re.sub(r"^\d+X ", "", text)  # Wizard notes already include the pattern size
+    if not re.match(r"\d+X ", text):
         same = []
         for i, cc, rr in circles(view):
             if abs(rr - radius) < 1e-6 and not any((cc - q).Length < 1e-6 for q in same):
                 # the same hole only: a counterbore's or a countersink's drill circle is not one of them
-                if (cc - centre).Length < 1e-6 or hole_text(view, cc, rr) == own:
+                if (cc - centre).Length < 1e-6 or hole_text(view, cc, rr, digits) == own:
                     same.append(cc)
         if len(same) > 1:
             text = "%dX %s" % (len(same), text)
     return text
 
 
+def slot_note(text):
+    """Recognize the generated straight or arc slot size in drawings predating the flag."""
+    return bool(re.match(r"^(?:\d+X )?\d+(?:\.\d+)? X R?\d+(?:\.\d+)?(?:, | ↧ | THRU|$)", text or ""))
+
+
+def saved_slot(dim):
+    return getattr(dim, "SWSlotCallout", False) or slot_note(getattr(dim, "SWCalloutAuto", ""))
+
+
 def mark_callout(dim, digits=2, count=False):
     """Remembers how a callout's text was made, so it follows the hole (refresh_hole_callouts)."""
+    if (saved_slot(dim) or slot_note(dim.FormatSpec)) and "SWSlotCallout" not in dim.PropertiesList:
+        dim.addProperty("App::PropertyBool", "SWSlotCallout", "FreeCAD", "Slot callout")
+        dim.setPropertyStatus("SWSlotCallout", "Hidden")
+        dim.SWSlotCallout = True
     for name, kind, value in (("SWCalloutAuto", "App::PropertyString", dim.FormatSpec),
                               ("SWCalloutDigits", "App::PropertyInteger", int(digits)),
                               ("SWCalloutCount", "App::PropertyBool", bool(count))):
@@ -3483,15 +3612,23 @@ THREAD_RE = (r"(\bM[\d.]+(?:\s*[x×X]\s*[\d.]+)?(?:\s*-\s*\w+)?"
              r"(?:UN(?:EF|C|F|S|J|R)?|NPTF?|NPSM?|BSP[PT]?)(?:\s*-\s*\d[AB])?)")
 
 
-def callout_values(view, centre, radius, digits=2):
+def callout_values(view, centre, radius, digits=2, count=True, *, use_slots=False):
     """{variable: value} of the hole behind a view circle, for the callout variables."""
-    text = callout_text(view, centre, radius, digits, True)
+    text = (callout_text(view, centre, radius, digits, True, use_slots=True) if use_slots
+            else callout_text(view, centre, radius, digits, True))
     plain = text.replace("%%", "%")
     lines = plain.split("\n")
     m = re.match(r"(\d+)X ", plain)
     vals = {"<NUM_INST>": m.group(1) + "X" if m else "", "<MOD-DIAM>": "⌀", "<MOD-DEPTH>": "",
             "<HOLE-DIAM>": "%%.%dw" % digits, "<THRU>": "THRU" if "THRU" in plain else "", "<HOLE-TEXT>": text}
+    if not count:  # explicit <NUM_INST> remains available independently
+        vals["<HOLE-TEXT>"] = re.sub(r"^\d+X ", "", text)
     first = re.sub(r"^\d+X ", "", lines[0])
+    # An outer rim selection measures the head. Use the actual drill
+    # number for a wizard variable, retaining %w on geometric callouts.
+    drill = re.match(r"⌀\s*\[?([0-9.]+)", first)
+    if drill:
+        vals["<HOLE-DIAM>"] = drill.group(1)
     d = re.search(r"↧\s*([\d.]+)", first)
     vals["<HOLE-DEPTH>"] = d.group(1) if d else ""
     vals["<MOD-DEPTH>"] = "↧" if d else ""          # the depth symbol goes with a depth
@@ -3571,6 +3708,7 @@ _CALLOUT_SIG = {}
 def refresh_hole_callouts(doc):
     """SolidWorks: a placed hole callout follows its hole (M8 made M10 updates the callout). A callout whose text
     the user typed over is left alone. Returns the callouts changed."""
+    settings = None
     changed = []
     for dim in doc.Objects:
         if not getattr(dim, "SWHoleCallout", False) or dim.TypeId != "TechDraw::DrawViewDimension":
@@ -3594,14 +3732,19 @@ def refresh_hole_callouts(doc):
                     shapes.append(o.Shape.hashCode())
                 except Exception as _fw_err:
                     _fw_log("drawannot.py:2485", _fw_err)
-            sig = (round(cv.Radius, 6), round(cv.Center.x, 6), round(cv.Center.y, 6), tuple(shapes))
+            if settings is None:
+                settings = (_drawing_factor(doc), _doc_row(doc, "Hole Callout", "Show hole depth", True),
+                            _doc_row(doc, "Hole Callout", "Use per standard", True))
+            sig = (round(cv.Radius, 6), round(cv.Center.x, 6), round(cv.Center.y, 6), tuple(shapes),
+                   settings, dim.SWCalloutDigits, dim.SWCalloutCount, fmt, view.Name, sub)
             key = (doc.Name, dim.Name)
             if _CALLOUT_SIG.get(key) == sig:
                 continue
             _CALLOUT_SIG[key] = sig
             c0 = V(cv.Center.x, cv.Center.y, 0)
-            text = expand_callout(fmt, callout_values(view, c0, cv.Radius, dim.SWCalloutDigits)) if fmt else \
-                callout_text(view, c0, cv.Radius, dim.SWCalloutDigits, dim.SWCalloutCount)
+            opts = {"use_slots": True} if saved_slot(dim) else {}
+            args = view, c0, cv.Radius, dim.SWCalloutDigits, dim.SWCalloutCount
+            text = expand_callout(fmt, callout_values(*args, **opts)) if fmt else callout_text(*args, **opts)
             if text != dim.FormatSpec:
                 set_text(dim, text)
                 dim.SWCalloutAuto = text
@@ -3700,7 +3843,8 @@ class HoleCalloutPanel(D._Panel):
 
     def callout_text(self, view, c, r):
         if isinstance(c, SideHole):
-            return c.text(len(self.precision.currentText()) - 1, view)
+            text = c.text(len(self.precision.currentText()) - 1, view)
+            return text if self.count.isChecked() else re.sub(r"^\d+X ", "", text)
         return callout_text(view, c, r, len(self.precision.currentText()) - 1, self.count.isChecked())
 
     def restyle(self, *_):
@@ -3709,14 +3853,22 @@ class HoleCalloutPanel(D._Panel):
         dim = self.dims[-1]
         view, c, r = self.refs[dim.Name]
         apply_tolerance(dim, self.tol_type.currentText(), self.tol_max.value(), self.tol_min.value())
-        set_text(dim, self.callout_text(view, c, r))
-        mark_callout(dim, len(self.precision.currentText()) - 1, self.count.isChecked())
+        # Preserve both a typed replacement and an unsent edit in the PM.
+        draft = self.text.toPlainText() != self._shown_text
+        if dim.FormatSpec == dim.SWCalloutAuto:
+            fmt = getattr(dim, "SWCalloutFormat", "")
+            text = expand_callout(fmt, self.values()) if fmt else self.callout_text(view, c, r)
+            set_text(dim, text)
+            mark_callout(dim, len(self.precision.currentText()) - 1, self.count.isChecked())
         self.doc.recompute()
-        self.show_text(dim)
+        if not draft:
+            self.show_text(dim)
 
     def show_text(self, dim):
         self.text.blockSignals(True)
-        self.text.setPlainText(dim.FormatSpec)
+        fmt = getattr(dim, "SWCalloutFormat", "") if dim.FormatSpec == dim.SWCalloutAuto else ""
+        self._shown_text = fmt or dim.FormatSpec
+        self.text.setPlainText(self._shown_text)
         self.text.blockSignals(False)
         for w in (self.text, self.text_apply, self.variables):
             w.show()
@@ -3725,12 +3877,12 @@ class HoleCalloutPanel(D._Panel):
         dim = self.dims[-1]
         view, c, r = self.refs[dim.Name]
         if isinstance(c, SideHole):
-            t = c.text(len(self.precision.currentText()) - 1, view)
+            t = self.callout_text(view, c, r)
             return {"<NUM_INST>": "", "<MOD-DIAM>": "⌀", "<HOLE-DIAM>": "%%.%dw" % (len(self.precision.currentText()) - 1),
                     "<THRU>": "THRU" if "THRU" in t else "", "<HOLE-TEXT>": t, "<MOD-DEPTH>": "↧" if "↧" in t else "",
                     "<HOLE-DEPTH>": t.split("↧")[1].strip() if "↧" in t else "", "<THREAD>": "",
                     "<CBORE-DIAM>": "", "<CBORE-DEPTH>": "", "<CSK-DIAM>": "", "<CSK-ANGLE>": ""}
-        return callout_values(view, c, r, len(self.precision.currentText()) - 1)
+        return callout_values(view, c, r, len(self.precision.currentText()) - 1, self.count.isChecked())
 
     def insert_variable(self):
         if not self.dims:
@@ -3753,10 +3905,11 @@ class HoleCalloutPanel(D._Panel):
             set_callout_format(dim, t)
             out = expand_callout(t, self.values())
             set_text(dim, out)
-            dim.SWCalloutAuto = out
+            mark_callout(dim, len(self.precision.currentText()) - 1, self.count.isChecked())
         elif t != dim.FormatSpec:
             set_callout_format(dim, "")
             set_text(dim, t)
+        self._shown_text = t
         self.doc.recompute()
 
     def sheet_click(self, p):
@@ -10209,10 +10362,21 @@ try:    # SolidWorks: the feature control frame's full composite / stacked secon
     _fw_gtoledit.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawannot.py:gtoledit install", _fw_err)
+def _install_with_tables(install):
+    # When drawtables imports this module first, its panel and row
+    # provider do not exist until this module has returned.
+    import sys
+    tables = sys.modules.get(__package__ + ".drawtables")
+    pending = getattr(tables, "_pending_annotation_hooks", None)
+    if pending is not None:
+        pending.append(install)
+    else:
+        install(sys.modules[__name__])
+
+
 try:    # SolidWorks: a picked revision symbol or stacked balloon opens its PM; one weld edit path (drawsymedit, off)
     from . import drawsymedit as _fw_symedit
-    import sys as _fw_sys
-    _fw_symedit.install(_fw_sys.modules[__name__])
+    _install_with_tables(_fw_symedit.install)
 except Exception as _fw_err:
     _fw_log("drawannot.py:symedit install", _fw_err)
 try:    # SolidWorks: a picked caterpillar or end treatment opens its PM to edit it (drawbeadedit, off by default)
@@ -10373,8 +10537,7 @@ except Exception as _fw_err:
     _fw_log("drawannot.py:miangle install", _fw_err)
 try:    # SolidWorks: Hole Tables list holes and slots, not fillets (drawholeslots, off by default)
     from . import drawholeslots as _fw_holeslots
-    import sys as _fw_sys
-    _fw_holeslots.install(_fw_sys.modules[__name__])
+    _install_with_tables(_fw_holeslots.install)
 except Exception as _fw_err:
     _fw_log("drawannot.py:holeslots install", _fw_err)
 try:    # SolidWorks: the revision table's ZONE follows the revision symbols (drawrevzone, off by default)
@@ -10397,8 +10560,7 @@ except Exception as _fw_err:
     _fw_log("drawannot.py:tablelink install", _fw_err)
 try:    # SolidWorks: Child component display when used as subassembly (drawbomchild, off by default)
     from . import drawbomchild as _fw_bomchild
-    import sys as _fw_sys
-    _fw_bomchild.install(_fw_sys.modules[__name__])
+    _install_with_tables(_fw_bomchild.install)
 except Exception as _fw_err:
     _fw_log("drawannot.py:bomchild install", _fw_err)
 try:    # SolidWorks: table equations and links follow Insert / Delete / Move / Sort (drawtableshift, off by default)
@@ -10415,7 +10577,6 @@ except Exception as _fw_err:
     _fw_log("drawannot.py:slotcallout install", _fw_err)
 try:    # SolidWorks: an Equation column in a Bill of Materials (drawbomeqcol, off by default)
     from . import drawbomeqcol as _fw_bomeqcol
-    import sys as _fw_sys
-    _fw_bomeqcol.install(_fw_sys.modules[__name__])
+    _install_with_tables(_fw_bomeqcol.install)
 except Exception as _fw_err:
     _fw_log("drawannot.py:bomeqcol install", _fw_err)

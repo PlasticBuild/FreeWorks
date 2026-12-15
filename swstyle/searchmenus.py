@@ -90,9 +90,10 @@ def install():
     cls = getattr(S, "CommandSearch", None)
     if cls is None or getattr(cls, "_fw_menus", False):
         return
-    build, runnable, run_item, where, typed, locate = (cls._build_index, cls._runnable, cls._run_item, cls._where, cls.typed,
-                                                       cls._locate_clicked)
-    Role = QtCore.Qt.UserRole
+    # Both the title field and the S palette dispatch by name. The popup
+    # and its list items can already be gone when the command runs.
+    build, runnable, execute, where, typed, locate = (cls._build_index, cls._runnable, cls._execute, cls._where,
+                                                      cls.typed, cls._locate_name)
 
     def _bar(self):
         try:
@@ -100,15 +101,16 @@ def install():
         except Exception:
             return None
 
-    def _build_index(self):
+    def _build_index(self, populate=True):
         build(self)
         self._menu_actions = {}
         self._menu_paths = {}
         bar = _bar(self)
         if bar is None:
             return
-        for top in bar.actions():
-            _fill_ours(top.menu())
+        if populate:
+            for top in bar.actions():
+                _fill_ours(top.menu())
         self._menu_sig = _signature(bar)
         have = {_norm(e[0]) for e in self._index}
         found = []
@@ -132,14 +134,7 @@ def install():
         App.Console.PrintLog("FreeCAD: Search Commands also lists %d menu commands\n" % added)
 
     def _live(self, name):
-        """The entry's menu item; found again when its menu made its items anew (a SolidWorks menu does as it opens)."""
-        act = getattr(self, "_menu_actions", {}).get(name)
-        try:
-            if act is not None:
-                act.isEnabled()
-                return act
-        except RuntimeError:
-            pass
+        """Resolve the current path, even if a detached action is still alive."""
         top_name, path = getattr(self, "_menu_paths", {}).get(name, (None, None))
         bar = _bar(self)
         if not path or bar is None:
@@ -147,10 +142,13 @@ def install():
         for top in bar.actions():
             menu = top.menu()
             if menu is not None and menu.objectName() == top_name and _text(top) == path[0]:
-                _fill_ours(menu)
+                # Reopening a dynamic menu already replaced all its actions.
+                # Emitting aboutToShow again for every result would invalidate
+                # the other matches and could recreate a removed command.
+                if not menu.actions():
+                    _fill_ours(menu)
                 act = _find(menu, path[1:])
-                if act is not None:
-                    self._menu_actions[name] = act
+                self._menu_actions[name] = act
                 return act
         return None
 
@@ -163,52 +161,45 @@ def install():
                 return False
         return runnable(self, name)
 
-    def _run_item(self, item):
-        name = item.data(Role)
+    def _execute(self, name):
         if isinstance(name, str) and name.startswith("menu:"):
-            if not item.data(Role + 1):
-                return
             act = _live(self, name)
-            self.hide()
-            box = self.box
             try:
-                box.clear()
-                box.clearFocus()
-            except Exception as _fw_err:
-                _fw_log("searchmenus.py:126", _fw_err)
-            self.runs += 1
-            self.last_run = name
-            try:
-                if act is not None:
+                if act is not None and act.isEnabled():
+                    self.runs += 1
+                    self.last_run = name
                     act.trigger()
             except Exception as error:
                 App.Console.PrintError("%s: %s\n" % (name, error))
             return
-        run_item(self, item)
+        execute(self, name)
 
-    def _where(self, name):
+    def _where(self, name, locations=None):
         if isinstance(name, str) and name.startswith("menu:"):
             return name[5:].rsplit(" > ", 1)[0] if " > " in name else ""
-        return where(self, name)
+        return where(self, name, locations)
 
-    def _locate_clicked(self):
-        item = getattr(self, "_located", None)
-        name = item.data(Role) if item is not None else None
+    def _locate_name(self, name):
         if isinstance(name, str) and name.startswith("menu:"):
-            self.hide()
             try:
                 self.shell.window.statusBar().showMessage("In the menu: " + name[5:], 8000)
             except Exception as _fw_err:
                 _fw_log("searchmenus.py:150", _fw_err)
             return
-        locate(self)
+        locate(self, name)
 
     def _typed(self, text, box):
         bar = _bar(self)
         if self._index is not None and bar is not None and getattr(self, "_menu_sig", None) != _signature(bar):
             self._index = None          # another menu set: the index is made again
+        elif self._index is not None and text and getattr(self, "_search_names", None) is not None:
+            # Resolving a result can register a command group after the
+            # original snapshot. Re-index the existing menus on the next
+            # query, without reopening or replacing their actions.
+            if self._search_names != frozenset(Gui.listCommands()):
+                _build_index(self, populate=False)
         return typed(self, text, box)
 
-    cls._build_index, cls._runnable, cls._run_item, cls._where, cls._locate_clicked, cls.typed = (
-        _build_index, _runnable, _run_item, _where, _locate_clicked, _typed)
+    cls._build_index, cls._runnable, cls._execute, cls._where, cls._locate_name, cls.typed = (
+        _build_index, _runnable, _execute, _where, _locate_name, _typed)
     cls._fw_menus = True

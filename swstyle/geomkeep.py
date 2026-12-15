@@ -49,3 +49,46 @@ def like(old, new):
     except Exception:
         pass
     return new
+
+
+# The sketch kernel has no infinite line. Record the explicit choice on
+# the simulated segment itself, so a long finite part is never mistaken
+# for one. Geometry extensions follow undo, save and sketch reordering.
+_INFINITE = "fw-infinite-line"
+
+
+DRAWN_INFINITE = "drawn"
+
+
+def mark_infinite(segment, restore=DRAWN_INFINITE):
+    span = restore if restore == DRAWN_INFINITE else "%.17g" % restore
+    marker = Part.GeometryStringExtension("%.17g:%s" % (segment.length(), span))
+    marker.Name = _INFINITE
+    segment.setExtension(marker)
+    return segment
+
+
+def clear_infinite(segment):
+    if segment.hasExtensionOfName(_INFINITE):
+        segment.deleteExtensionOfName(_INFINITE)
+
+
+def finite_span(segment):
+    """Saved length, DRAWN_INFINITE for a new infinite line, or None for a finite line."""
+    import math
+    if not segment.hasExtensionOfName(_INFINITE):
+        return None
+    try:
+        original, restore = segment.getExtensionOfName(_INFINITE).Value.split(":")
+        original = float(original)
+        if restore != DRAWN_INFINITE:
+            restore = float(restore)
+            if not math.isfinite(restore) or restore <= 0.:
+                return None
+    except (AttributeError, TypeError, ValueError):
+        return None
+    # A trim or an explicit length edit may have shortened the segment
+    # without removing the extension. The old marker no longer applies.
+    if math.isfinite(original) and abs(original - segment.length()) <= 1e-5:
+        return restore
+    return None

@@ -232,6 +232,7 @@ class _Tidier(QtCore.QObject):
         super().__init__(scene)
         self.scene = scene
         self.doc = doc
+        self._document_name = doc.Name if doc is not None else None
         self.rest = 0.0
         self.last = 0.0
         self.timer = QtCore.QTimer(self)
@@ -260,6 +261,12 @@ class _Tidier(QtCore.QObject):
 
     def run(self):
         import time
+        # The sheet can still receive paint events during teardown, after
+        # its document is gone. A reused document name is not sufficient.
+        if self._document_name is not None:
+            import FreeCAD as App
+            if App.listDocuments().get(self._document_name) is not self.doc:
+                return
         t0 = time.perf_counter()
         try:
             n = tidy(self.scene, self.doc)

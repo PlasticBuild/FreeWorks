@@ -517,10 +517,10 @@ STEPS.update({
     "QuickSnaps": ["Click it (or press F3) to switch all sketch snapping off or on; the status bar says which.",
                    "Its arrow lists the Quick Snaps, each one the only snap for the next entity."],
 })
-for _k, _what in (("QSPoint", "end points and sketch points"), ("QSCenterPoint", "the centers of circles and arcs"),
-                  ("QSMidpoint", "the middles of lines and arcs"), ("QSQuadrant", "the quadrants of circles"),
+for _k, _what in (("QSPoint", "end points and sketch points"), ("QSCenterPoint", "the centers of circles, arcs and ellipses"),
+                  ("QSMidpoint", "the middles of lines and arcs"), ("QSQuadrant", "the quadrants of circles, arcs and ellipses"),
                   ("QSIntersection", "where two curves cross"), ("QSNearest", "the nearest point on a curve"),
-                  ("QSTangent", "tangent to circles and arcs"), ("QSPerpendicular", "square to lines"),
+                  ("QSTangent", "tangent to circles, arcs and ellipses"), ("QSPerpendicular", "perpendicular to lines, circles, arcs and ellipses"),
                   ("QSParallel", "parallel to lines"), ("QSHV", "horizontal and vertical directions"),
                   ("QSHVPoint", "level or plumb with woken points"), ("QSLength", "lengths in grid steps"),
                   ("QSGrid", "the grid"), ("QSAngle", "angles in steps (45 degrees by default)")):

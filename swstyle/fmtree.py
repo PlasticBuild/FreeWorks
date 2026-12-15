@@ -1024,6 +1024,115 @@ def _memo_forget_all(*args):
             pass
 
 
+_row_highlight = None
+_source_overlay = None
+
+
+def _clear_source():
+    global _source_overlay
+    if _source_overlay is not None:
+        _source_overlay.remove()
+        _source_overlay = None
+
+
+def _remember_highlight(obj, faces, source=None):
+    global _row_highlight, _source_overlay
+    _row_highlight = (obj.Document.Name, obj.Name, obj.Shape.hashCode(), frozenset(faces),
+                      source.Name if source is not None else None)
+    _clear_source()
+    if source is not None:
+        return
+    if obj.TypeId == "PartDesign::Mirrored" or getattr(obj, "SWStyleKind", None) == "Mirror":
+        try:
+            from . import mirrorpm
+            _source_overlay = mirrorpm.source_highlight(obj, faces)
+        except Exception as error:
+            _fw_log("fmtree.py:mirror source", error)
+    elif obj.TypeId == "PartDesign::PolarPattern" or getattr(obj, "SWStyleKind", None) == "CircularPattern":
+        try:
+            from . import patternpm
+            _source_overlay = patternpm.circular_highlight(obj, faces)
+        except Exception as error:
+            _fw_log("fmtree.py:circular source", error)
+
+
+def history_row(picks=None):
+    """The earlier feature behind a single unchanged row click, never a manual pick."""
+    mark = _row_highlight
+    if not mark or mark[4] is None:
+        return None
+    if picks is None:
+        from . import contextbar
+        picks = contextbar.picks()
+    if not picks or frozenset(n for o, n in picks) != mark[3]:
+        return None
+    tip = picks[0][0]
+    if _key(tip) != mark[:2] or any(o is not tip for o, n in picks):
+        return None
+    return tip.Document.getObject(mark[4])
+
+
+def highlighted_hole(selection=None):
+    """Return a visible Hole row while its generated faces remain selected."""
+    mark = _row_highlight
+    if not mark or mark[4] is not None:
+        return None
+    if selection is None:
+        selection = Gui.Selection.getSelectionEx()
+    if len(selection) != 1:
+        return None
+    obj = selection[0].Object
+    if (obj.TypeId == "PartDesign::Hole" and mark[:2] == _key(obj)
+            and mark[3] == frozenset(selection[0].SubElementNames)):
+        return obj
+    return None
+
+
+def is_rib_highlight(obj, subs):
+    mark = _row_highlight
+    if not mark or mark[:2] != (obj.Document.Name, obj.Name) or mark[3] != frozenset(subs):
+        return False
+    from . import rib
+    return rib.is_rib(obj)
+
+
+def is_draft_outline(obj, subs):
+    """Recognize the original row selection even after an angle rebuild.
+
+    A subsequent manual pick (even the very same edges) clears the mark.
+    """
+    mark = _row_highlight
+    return bool(mark and obj.TypeId == "PartDesign::Draft"
+                and mark[:2] == (obj.Document.Name, obj.Name) and mark[3] == frozenset(subs))
+
+
+def _check_highlight(doc):
+    """Face numbers may refer to entirely different walls after Undo or Redo."""
+    mark = _row_highlight
+    if mark is None or doc.Name != mark[0]:
+        return
+
+    def settled():
+        if _row_highlight is not mark:
+            return  # already cleared or the user made a different selection
+        try:
+            if App.ActiveDocument is None or App.ActiveDocument.Name != mark[0]:
+                return
+            obj = App.ActiveDocument.getObject(mark[1])
+            # Undo can move the rollback bar without changing the hidden
+            # feature's own shape. Its old face is no longer selectable.
+            if obj is None or (obj.Visibility and obj.Shape.hashCode() == mark[2]):
+                return
+            picks = Gui.Selection.getSelectionEx()
+            if (len(picks) == 1 and picks[0].Object is obj
+                    and frozenset(picks[0].SubElementNames) == mark[3]):
+                Gui.Selection.clearSelection()
+        except Exception as error:
+            _fw_log("fmtree.py:history highlight", error)
+
+    QtCore.QTimer.singleShot(0, settled)
+
+
 class _MemoObserver:
     """Any document change forgets every model's answers (cheap: one dict clear)."""
 
@@ -1032,6 +1141,8 @@ class _MemoObserver:
 
     def slotDeletedObject(self, obj):
         _memo_forget_all()
+        if _source_overlay is not None:
+            _clear_source()
 
     def slotChangedObject(self, obj, prop):
         _memo_forget_all()
@@ -1041,21 +1152,35 @@ class _MemoObserver:
 
     def slotRecomputedDocument(self, doc):
         _memo_forget_all()
+        if _row_highlight and _row_highlight[4] is not None:
+            _check_highlight(doc)
+        if _source_overlay is not None:
+            _clear_source()
 
     def slotChangedDocument(self, doc, prop):
         _memo_forget_all()
 
     def slotUndoDocument(self, doc):
         _memo_forget_all()
+        if _source_overlay is not None:
+            _clear_source()
+        _check_highlight(doc)
 
     def slotRedoDocument(self, doc):
         _memo_forget_all()
+        if _source_overlay is not None:
+            _clear_source()
+        _check_highlight(doc)
 
     def slotDeletedDocument(self, doc):
         _memo_forget_all()
+        if _source_overlay is not None:
+            _clear_source()
 
     def slotActivateDocument(self, doc):
         _memo_forget_all()
+        if _source_overlay is not None:
+            _clear_source()
 
 
 # fh268 (PERF-1127): FreeCAD lets the event loop run while a document rebuilds or opens, so the FeatureManager tree
@@ -2201,6 +2326,10 @@ def pick_owners():
     except Exception as _fw_err:
         _fw_log("fmtree.py:pick_owners", _fw_err)
         return out
+    if len(sels) == 1 and _row_highlight and _row_highlight[4] is not None:
+        row = history_row([(sels[0].Object, sub) for sub in sels[0].SubElementNames])
+        if row is not None:
+            return {_key(sels[0].Object): [row]}
     asked = 0
     for sel in sels:
         try:
@@ -2239,6 +2368,9 @@ class _SelectionObserver:
         self.timer = timer
 
     def _soon(self, *args):
+        global _row_highlight
+        _row_highlight = None
+        _clear_source()
         try:
             self.timer.start()
         except RuntimeError as _fw_err:
@@ -2287,6 +2419,144 @@ def part_suffix(doc):
     return out
 
 
+def _dressup_target(obj):
+    """The hole row represents its countersinks and cosmetic threads too.
+
+    Select faces only on a visible tip made exclusively from this hole
+    and its own helper features. Never cross a later modelling operation.
+    """
+    if obj is None or obj.TypeId != "PartDesign::Hole":
+        return obj
+    body = obj.getParentGeoFeatureGroup()
+    tip = getattr(body, "Tip", None)
+    if tip is None or tip is obj:
+        return obj
+    from . import holespec, holeoptions
+    options = holeoptions.existing(obj)
+    threads = holespec.threads_of(obj)
+    node = tip
+    for _ in range(len(threads) + 1):
+        if node is None or (node is not options and node not in threads):
+            break
+        node = getattr(node, "BaseFeature", None)
+        if node is obj:
+            return tip
+    return obj
+
+
+def _visible_dressup(obj):
+    if obj is None:
+        return False
+    if obj.TypeId == "PartDesign::FeaturePython":
+        # Recognize only the same proxies that the dress-up editors accept.
+        # Large inside rounds can end up here after a native build fails.
+        from .filletpm import FilletPanel, ChamferPanel
+        from . import multishell
+        if (not multishell.is_multi_shell(obj) and FilletPanel._module_of(obj) is None
+                and ChamferPanel._module_of(obj) is None):
+            return False
+    elif obj.TypeId == "PartDesign::FeatureAdditivePython":
+        # A pattern can remove material even though its Python feature
+        # inherits from the additive class. Only select faces it created.
+        if getattr(obj, "SWStyleKind", "") not in ("LinearPattern", "CircularPattern", "Mirror"):
+            from . import rib
+            if not rib.is_rib(obj):
+                return False
+    elif obj.TypeId not in ("PartDesign::LinearPattern", "PartDesign::PolarPattern", "PartDesign::Mirrored",
+                            "PartDesign::Chamfer", "PartDesign::Fillet",
+                            "PartDesign::Pocket", "PartDesign::Hole", "PartDesign::Thickness", "PartDesign::Draft"):
+        return False
+    body = obj.getParentGeoFeatureGroup()
+    target = _dressup_target(obj)
+    return (getattr(body, "Tip", None) is target and target.Visibility and body.Visibility
+            and obj.BaseFeature is not None)
+
+
+# Clicks allow more work than hover. Keep both the geometric comparison
+# and the batch of native selection notifications bounded independently.
+_CLICK_FACE_LIMIT = 512
+_CLICK_PICK_LIMIT = 256
+
+
+def _history_target(obj):
+    """Only earlier, active native features in the same displayed body."""
+    if (obj.TypeId not in ("PartDesign::Fillet", "PartDesign::Chamfer", "PartDesign::Pocket",
+                           "PartDesign::Hole", "PartDesign::Pad") or obj.Visibility
+            or getattr(obj, "Suppressed", False) or "Invalid" in obj.State):
+        return None
+    body = obj.getParentGeoFeatureGroup()
+    tip = getattr(body, "Tip", None)
+    if (tip is None or tip is obj or not body.Visibility or not tip.Visibility
+            or not hasattr(tip, "getElementHistory") or "Invalid" in tip.State):
+        return None
+    return tip
+
+
+def _history_faces(obj, tip):
+    """Resolve faces on the displayed solid. An old pocket floor may now have holes.
+    Ignore inherited faces, even if this operation trimmed them or changed their IDs.
+    Never run a geometric search for every face on a history click.
+    """
+    from . import contextbar
+    count = tip.Shape.countElement("Face")
+    if count > _CLICK_FACE_LIMIT:
+        return []
+    faces = []
+    for i in range(1, count + 1):
+        sub = "Face%d" % i
+        for item in tip.getElementHistory(sub) or ():
+            owner, mapped = item[:2]
+            if not contextbar._solid_feature(owner):
+                break
+            if contextbar._created_here(str(mapped)):
+                if owner is obj:
+                    faces.append(sub)
+                    if len(faces) > _CLICK_PICK_LIMIT:
+                        return []
+                break
+            if owner is obj:
+                break
+    return faces if len(faces) < count else []
+
+
+def _row_picks(obj):
+    """Select the perimeter of drafted walls, leaving shaded faces visible."""
+    names = _dressup_faces(obj)
+    if not names or obj.TypeId != "PartDesign::Draft":
+        return names
+    shape = obj.Shape
+    if shape.countElement("Edge") > _CLICK_FACE_LIMIT * 4:
+        return names
+    edges = {}
+    for name in names:
+        for edge in shape.getElement(name).Edges:
+            edges.setdefault(edge.hashCode(), []).append(edge)
+    picks = []
+    for i, edge in enumerate(shape.Edges, 1):
+        if any(edge.isSame(e) for e in edges.get(edge.hashCode(), ())):
+            picks.append("Edge%d" % i)
+            if len(picks) > _CLICK_PICK_LIMIT:
+                return names
+    return picks or names
+
+
+def _dressup_faces(obj):
+    """Return the new face names on a visible tip for a single row click."""
+    from . import filletpm
+    if not _visible_dressup(obj):
+        return []
+    base, shape = obj.BaseFeature.Shape, _dressup_target(obj).Shape
+    if base.isNull() or shape.isNull():
+        return []
+    count = shape.countElement("Face")
+    if max(base.countElement("Face"), count) > _CLICK_FACE_LIMIT:
+        return []
+    names = filletpm.new_faces(base, shape, names=True)
+    if len(names) > _CLICK_PICK_LIMIT or len(names) == count:
+        return []
+    return names
+
+
 class FeatureTree(QtWidgets.QTreeView):
     """The SolidWorks-ordered view, laid over FreeCAD's tree in the same place."""
 
@@ -2321,6 +2591,22 @@ class FeatureTree(QtWidgets.QTreeView):
         except Exception as _fw_err:
             _fw_log("fmtree.py:part-suffix", _fw_err)
 
+    def _finish_tree_step(self, checked=False):
+        """Finish native tree removals before another command restores the same objects.
+
+        The document observer runs too early. FreeCAD 26.3 normally flushes the
+        pending changes on a timer. A quick Redo can beat it and strand a
+        feature and its solid at the document root, even after a model reset.
+        """
+        try:
+            if (self.fm.doc is None or self.fm.doc is not App.ActiveDocument
+                    or not alive(self.tree) or _busy_docs() or Gui.Control.activeDialog()
+                    or Gui.activeDocument().getInEdit() is not None):
+                return
+            QtCore.QMetaObject.invokeMethod(self.tree, "onUpdateStatus", Qt.DirectConnection)
+        except Exception as error:
+            _fw_log("fmtree.py:step-tree", error)
+
     def dragLeaveEvent(self, event):
         self.fm._tag("")
         super().dragLeaveEvent(event)
@@ -2331,6 +2617,16 @@ class FeatureTree(QtWidgets.QTreeView):
         self.shell = shell
         self.tree = tree
         self.fm = Model(tree, self)
+        self._step_actions = []
+        if tree.metaObject().indexOfSlot("onUpdateStatus()") >= 0:
+            for command in ("Std_Undo", "Std_Redo"):
+                try:
+                    for action in Gui.Command.get(command).getAction():
+                        action.triggered.connect(self._finish_tree_step)
+                        self._step_actions.append(action)
+                except Exception as error:
+                    _fw_log("fmtree.py:step-hook", error)
+
         _hold_watch(self)           # fh268: held, not painted again and again, while a rebuild runs
         self.setModel(self.fm)
         self.setHeaderHidden(True)
@@ -2566,6 +2862,33 @@ class FeatureTree(QtWidgets.QTreeView):
             self.tree.selectionModel().select(selection, flags)
             if first is not None:
                 self.tree.selectionModel().setCurrentIndex(first, QtCore.QItemSelectionModel.NoUpdate)
+            clicked = getattr(self, "_plain_click", None)
+            if clicked is not None and len(self.selectionModel().selectedRows()) == 1:
+                try:
+                    if (not Gui.Control.activeDialog() and Gui.ActiveDocument.getInEdit() is None
+                            and Gui.Selection.getSelection() == [clicked]):
+                        faces = _row_picks(clicked)
+                        original = None
+                        target = _dressup_target(clicked)
+                        if not faces:
+                            tip = _history_target(clicked)
+                            if tip is not None:
+                                faces = _history_faces(clicked, tip)
+                                original, target = clicked, tip
+                        if faces:
+                            _tree_hover(None)
+                            Gui.Selection.clearPreselection()
+                            Gui.Selection.clearSelection()
+                            Gui.Selection.addSelection(target, faces)
+                            if not Gui.Selection.getSelection():
+                                Gui.Selection.addSelection(clicked)
+                            else:
+                                _remember_highlight(target, faces, original)
+                                if clicked.TypeId == "PartDesign::Pocket" and original is None:
+                                    from . import featuredimshow
+                                    featuredimshow.picked_cut_row(clicked, faces)
+                except Exception as error:
+                    _fw_log("fmtree.py:feature selection", error)
         finally:
             self._syncing = False
 
@@ -2638,7 +2961,8 @@ class FeatureTree(QtWidgets.QTreeView):
         if obj is not None:
             # as FreeCAD's tree does on its rows (its own way reads the pointer over its rows)
             try:
-                Gui.Selection.setPreselection(obj, "", 0, 0, 0, 1)
+                if not _visible_dressup(obj) and _history_target(obj) is None:
+                    Gui.Selection.setPreselection(obj, "", 0, 0, 0, 1)
             except Exception as _fw_err:
                 _fw_log("fmtree.py:1655", _fw_err)
         _tree_hover(obj)
@@ -2654,13 +2978,21 @@ class FeatureTree(QtWidgets.QTreeView):
         # SolidWorks' slow double click: a second, slower click on the one selected row renames it
         index = self.indexAt(event.position().toPoint())
         self._slow = None
-        if event.button() == Qt.LeftButton and index.isValid() and \
-                not (event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier)):
+        self._plain_click = None
+        if (event.button() in (Qt.LeftButton, Qt.RightButton) and index.isValid()
+                and not (event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier))):
             obj = self._row_obj(index)
-            picked = {self._row_obj(i) for i in self.selectionModel().selectedIndexes()}
-            if obj is not None and picked == {obj}:
-                self._slow = obj
-        super().mousePressEvent(event)
+            # Opening the feature menu should select the same faces as a
+            # plain left click. Only a second left click starts renaming.
+            self._plain_click = obj
+            if event.button() == Qt.LeftButton:
+                picked = {self._row_obj(i) for i in self.selectionModel().selectedIndexes()}
+                if obj is not None and picked == {obj}:
+                    self._slow = obj
+        try:
+            super().mousePressEvent(event)
+        finally:
+            self._plain_click = None
 
     def _row_obj(self, index):
         node = self.fm.node(index) if index.isValid() else None
@@ -2841,6 +3173,13 @@ class FeatureTree(QtWidgets.QTreeView):
             self.tree.selectionModel().selectionChanged.disconnect(self._pull_soon)
         except Exception as _fw_err:
             _fw_log("fmtree.py:1846", _fw_err)
+        for action in self._step_actions:
+            if alive(action):
+                try:
+                    action.triggered.disconnect(self._finish_tree_step)
+                except (RuntimeError, TypeError) as error:
+                    _fw_log("fmtree.py:step-unhook", error)
+        self._step_actions.clear()
         self.fm.disconnect_source()
         self.hide()
         self.setParent(None)

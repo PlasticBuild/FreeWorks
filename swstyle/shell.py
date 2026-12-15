@@ -24,6 +24,7 @@ def _fw_log(site, err):
 
 import time
 
+import sys
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
@@ -463,14 +464,28 @@ class CommandSearch(QtCore.QObject):
             return
         name = item.data(Qt.UserRole)
         self.hide()
+        self._locate_name(name)
+
+    def _locate_name(self, name):
         self.located.append((name, cmdlocate.show(self.shell, name)))
+
+    def _copy_index(self, source):
+        # searchmenus attaches the signature and menu action lookup to
+        # this index. Sharing just the rows rebuilds every menu on the
+        # first keystroke and leaves the other box with stale actions.
+        # Never share the result widget, selection or query.
+        for field in ("_index", "_tabs", "_search_names", "_menu_sig", "_menu_actions", "_menu_paths"):
+            if hasattr(source, field):
+                setattr(self, field, getattr(source, field))
 
     def _build_index(self):
         """(label, name, tip, pixmap, SolidWorks?, also) for every command, each once: a FreeCAD
         command the CommandManager carries is listed under its SolidWorks name, and its FreeCAD
         name (also) still finds it."""
         infos = {}
-        for name in Gui.listCommands():
+        names = Gui.listCommands()
+        self._search_names = frozenset(names)
+        for name in names:
             try:
                 info = Gui.Command.get(name).getInfo()
             except Exception:
@@ -516,11 +531,16 @@ class CommandSearch(QtCore.QObject):
         group = name.split("_", 1)[0]
         return "" if group in ("SWStyle", "FreeWorks", "FW", "Std") or group == name else group
 
-    def _where(self, name):
+    def _where(self, name, locations=None):
         """The menu a search result sits in, as "View > Set Current View As", or ""."""
         try:
             native = self.shell.binding(name[3:]).native if name.startswith("sw:") else name
-            path = cmdlocate.menu_path(self.shell.native_menubar(), native) if native else []
+            if locations is not None:
+                return locations.get(native, "")
+            # searchmenus has already filled the current menu set for this
+            # index. Reading a duplicate label must not open every menu again.
+            path = cmdlocate.menu_path(self.shell.native_menubar(), native,
+                                       populate=getattr(self, "_menu_sig", None) is None) if native else []
             return " > ".join(a.text().replace("&", "") for a in path[:-1])
         except Exception:
             return ""
@@ -530,6 +550,12 @@ class CommandSearch(QtCore.QObject):
             if sw:
                 cmd = catalog.BY_KEY[name[3:]]
                 return icons.command_icon(cmd, self.shell.binding(cmd.key).action)
+            if name.startswith("menu:"):
+                # _runnable just resolved this menu path. Reuse the current
+                # QAction artwork, including its selected pack and theme.
+                action = getattr(self, "_menu_actions", {}).get(name)
+                if action is not None and alive(action):
+                    return action.icon()
             if pixmap:
                 return Gui.getIcon(pixmap)
         except Exception as _fw_err:
@@ -580,6 +606,18 @@ class CommandSearch(QtCore.QObject):
             "speedpak": "FW_Comp_AddSpeedPak",
             "flatten": "sw:SM_Flatten",
         }.get(text)
+        if text in ("ch", "cha") and Gui.ActiveDocument is not None:
+            # In a part, Enter should bevel the solid. The assembly pattern
+            # and dimension tools sort ahead of Chamfer alphabetically.
+            # The shared preference handling below keeps user shortcuts first.
+            try:
+                from . import asmui
+                if (asmui._showing == "part" and Gui.ActiveDocument.getInEdit() is None
+                        and Gui.ActiveDocument.ActiveView.getActiveObject("pdbody") is not None
+                        and not flyouttree.is_drawing(App.ActiveDocument)):
+                    preferred = "sw:Chamfer"
+            except Exception as error:
+                _fw_log("shell.py:part command search", error)
         sketch_preferences = {
             "point": "sw:SketchPoint",
             "line": "sw:Line",
@@ -660,16 +698,55 @@ class CommandSearch(QtCore.QObject):
                 # the user's own Search Shortcut picks (Customize > Keyboard) stay first
                 rest = [e for e in hits if e[1] != preferred and e not in pinned]
                 hits = pinned + ([] if target in pinned else [target]) + rest
+        # Short searches such as "move en" also match the drawing command
+        # with exactly the same label. Swap only those duplicates, leaving
+        # custom shortcuts and unrelated rows in their original positions.
+        start = len(pinned)
+        shown = hits[start:self.MOST]
+        if any(e[1].startswith("sw:Draw") for e in shown):
+            try:
+                from .fwsketch import commands as fwsketch_commands
+                editing = bool(fwsketch_commands.sketch_in_edit())
+            except Exception:
+                editing = False
+            if editing:
+                wanted = set(sketch_preferences.values())
+                targets = {e[0].casefold(): j for j, e in enumerate(hits[start:], start)
+                           if e[1] in wanted}
+                for i, row in enumerate(shown, start):
+                    if row[1].startswith("sw:Draw"):
+                        j = targets.pop(row[0].casefold(), -1)
+                        if j > i:
+                            hits[i], hits[j] = hits[j], hits[i]
+        if getattr(getattr(self, "bar", None), "mode", None) == "sketch":
+            # The drawing sheet has separate tools with identical labels.
+            # In a sketch palette keep the matching sketch command and any
+            # explicit user shortcut. The title search retains the full list.
+            sketch_ids = set(sketch_preferences.values())
+            sketch_ids.update(("sw:CornerRectangle", "sw:ThreePointCornerRectangle",
+                               "sw:CenterRectangle", "sw:ThreePointCenterRectangle"))
+            labels = {entry[0].casefold() for entry in hits if entry[1] in sketch_ids}
+            if labels:
+                hits = hits[:start] + [entry for entry in hits[start:]
+                    if not (entry[1].startswith(("sw:Draw", "FreeWorks_DrawSketch"))
+                            and entry[0].casefold() in labels)]
         hits = hits[:self.MOST]
         dim = QtGui.QBrush(style.T.text_disabled)
         seen = {}
         for entry in hits:
             seen[entry[0].lower()] = seen.get(entry[0].lower(), 0) + 1
+        locations = None
+        if getattr(self, "_menu_sig", None) is not None and any(n > 1 for n in seen.values()):
+            try:
+                locations = cmdlocate.menu_locations(self.shell.native_menubar())
+            except Exception as error:
+                # Fall back to the per-item lookup if a menu was replaced.
+                _fw_log("shell.py:menu locations", error)
         for label, name, tip, pixmap, sw, _also in hits:
             item = QtWidgets.QListWidgetItem(label)
             if seen[label.lower()] > 1:
                 # two commands of one name (Front, and Set Current View As > Front): the menu says which
-                where = self._where(name) or self._tab_of(name)     # searchdup-1121: else the tab it is on
+                where = self._where(name, locations) or self._tab_of(name)     # searchdup-1121: else the tab it is on
                 if where:
                     item.setText("%s  (%s)" % (label, where))
             item.setData(Qt.UserRole, name)
@@ -683,12 +760,12 @@ class CommandSearch(QtCore.QObject):
             if not runnable:
                 # SolidWorks keeps a command that cannot run now in the list, greyed
                 item.setForeground(dim)
-            self.list.addItem(item)
+            self._add_result(item)
         if not self.list.count():
             item = QtWidgets.QListWidgetItem(self.NO_RESULTS)
             item.setFlags(Qt.NoItemFlags)
             item.setForeground(dim)
-            self.list.addItem(item)
+            self._add_result(item)
             # SolidWorks sends a search with no command to the help and the knowledge base: the same
             # words, searched in FreeWorks Help and on the FreeCAD forum
             words = text
@@ -696,7 +773,7 @@ class CommandSearch(QtCore.QObject):
                 row = QtWidgets.QListWidgetItem(label)
                 row.setData(Qt.UserRole, key + words)
                 row.setData(Qt.UserRole + 1, True)
-                self.list.addItem(row)
+                self._add_result(row)
             self.list.setCurrentRow(1)
         else:
             self.list.setCurrentRow(0)
@@ -704,6 +781,9 @@ class CommandSearch(QtCore.QObject):
         self.place()
         self.list.raise_()
         self.list.show()
+
+    def _add_result(self, item):
+        self.list.addItem(item)
 
     def place(self):
         box, mw = self.box, self.shell.window
@@ -742,6 +822,9 @@ class CommandSearch(QtCore.QObject):
         if box is not None and alive(box):
             box.clear()
             box.clearFocus()
+        self._execute(name)
+
+    def _execute(self, name):
         self.runs += 1
         self.last_run = name
         if name.startswith("help:") or name.startswith("community:"):
@@ -795,6 +878,74 @@ class CommandSearch(QtCore.QObject):
 FLYOUT_GROUPS = {"SplitLine": {"SplitLine": 0, "*": 1},
                  "QuickSnaps": {"QSTangent": 1, "QSHVPoint": 1, "QSGrid": 2, "*": 0}}
 SKETCH3D_ONLY = ("OffsetOnSurface", "SplineOnSurface", "Sketch3D", "Sketch3DOnPlane")   # nodead-1126: 3D Sketch cannot start in a 2D sketch
+
+
+class ShortcutSearch(CommandSearch):
+    """Same index and dispatch as title search, with results inside the S menu."""
+
+    WIDTH = 275
+    ROWS = 8
+
+    def __init__(self, bar):
+        super().__init__(bar.shell)
+        self.setParent(bar)
+        self.bar = bar
+        self.list.setParent(bar)
+        self.original = bar.geometry()
+
+    def typed(self, text, box):
+        shared = self.shell.command_search()
+        self._copy_index(shared)
+        super().typed(text, box)
+        shared._copy_index(self)
+
+    def _add_result(self, item):
+        # Size the item before handing it to Qt. Allow larger text and icons.
+        height = max(24, self.list.fontMetrics().height() + 4, self.list.iconSize().height() + 4)
+        item.setSizeHint(QtCore.QSize(self.WIDTH - 4, height))
+        self.list.addItem(item)
+
+    def place(self):
+        area = self.bar.screen().availableGeometry()
+        width = max(self.WIDTH, self.box.width())
+        height = min(self.list.count(), self.ROWS) * max(22, self.list.sizeHintForRow(0)) + 4
+        expanded = QtCore.QRect(self.original)
+        expanded.setSize(QtCore.QSize(width + 10, self.original.height() + height))
+        if expanded.right() > area.right():
+            expanded.moveRight(area.right())
+        if expanded.bottom() > area.bottom():
+            expanded.moveBottom(area.bottom())
+        self.bar.setGeometry(expanded)
+        self.list.setGeometry(5, self.original.height() - 5, width, height)
+        if sys.platform == "win32":
+            # The results are wider than the palette. Leave the sketch
+            # visible beside it while keeping one popup for mouse grabs.
+            palette = QtGui.QRegion(QtCore.QRect(QtCore.QPoint(), self.original.size()))
+            self.bar.setMask(palette.united(QtGui.QRegion(self.list.geometry())))
+
+    def hide(self):
+        super().hide()
+        if alive(self.bar) and self.bar.isVisible():
+            if sys.platform == "win32":
+                self.bar.clearMask()
+            self.bar.setGeometry(self.original)
+
+    def _run_item(self, item):
+        name = item.data(Qt.UserRole)
+        if not name or not item.data(Qt.UserRole + 1):
+            return
+        from .keys import _run_later
+        shared = self.shell.command_search()
+        self.bar.close()
+        _run_later(lambda: shared._execute(name))
+
+    def _locate_clicked(self):
+        name = self._located.data(Qt.UserRole) if self._located is not None else None
+        if name:
+            from .keys import _run_later
+            shared = self.shell.command_search()
+            self.bar.close()
+            _run_later(lambda: shared._locate_name(name))
 
 
 class Shell(QtCore.QObject):

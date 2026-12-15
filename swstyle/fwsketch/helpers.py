@@ -309,14 +309,47 @@ def refers_to_helper(sketch, c, helpers=None):
 # --- deleted with their owner ------------------------------------------------------------------
 def orphans(sketch):
     """Helpers held by fewer relations than they need (their owner was deleted)."""
-    geos = sketch.Geometry
+    helpers = {}
+    for i, g in enumerate(sketch.Geometry):
+        tag = tag_of(g)
+        if tag is not None:
+            helpers[i] = tag
+    if not helpers:
+        return []
+    # Sketcher copies every constraint on each property read. Count each
+    # relation once per helper, even if it mentions two ends of the same line.
+    if len(helpers) == 1:
+        # The common single-helper case needs no index.
+        i, (kind, needs) = next(iter(helpers.items()))
+        if kind != "ellsize":
+            for c in sketch.Constraints:
+                if i in (c.First, c.Second, c.Third):
+                    needs -= 1
+                    if needs <= 0:
+                        return []
+            return [i] if needs > 0 else []
+    held = {}
+    aligned = set()
+    for c in sketch.Constraints:
+        if c.Type == "InternalAlignment":
+            aligned.add(c.First)
+        for i in {c.First, c.Second, c.Third}:
+            if i in helpers:
+                held[i] = held.get(i, 0) + 1
+    facades = None
     out = []
-    for i, g in enumerate(geos):
-        t = tag_of(g)
-        if t is None:
-            continue
-        held = sum(1 for c in sketch.Constraints if i in (c.First, c.Second, c.Third))
-        if held < t[1]:
+    for i, (kind, needs) in helpers.items():
+        if kind == "ellsize":
+            # Removing just the dimension is a constraints-only undo step.
+            # Keep its internal axis so Undo can put the size back on it.
+            # On owner deletion Sketcher drops the alignment but retains
+            # the internal type, even if the size is still present.
+            if i not in aligned:
+                if facades is None:
+                    facades = sketch.GeometryFacadeList
+                if facades[i].InternalType in ("EllipseMajorDiameter", "EllipseMinorDiameter"):
+                    out.append(i)
+        elif held.get(i, 0) < needs:
             out.append(i)
     return out
 

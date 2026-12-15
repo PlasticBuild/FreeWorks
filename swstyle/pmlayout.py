@@ -201,6 +201,13 @@ def _draw(name, p):
         p.setPen(GREY)
         p.drawText(QtCore.QRectF(7, 8, 11, 10), Qt.AlignRight | Qt.AlignBottom,
                    {"depth1": "D1", "depth2": "D2"}.get(name, "D"))      # fieldglyph-1121: "distance" reads D
+    elif name in ("angle1", "angle2"):
+        p.drawLine(QtCore.QPointF(1, 16), QtCore.QPointF(17, 16))
+        p.drawLine(QtCore.QPointF(1, 16), QtCore.QPointF(5, 2))
+        p.drawArc(QtCore.QRectF(-5, 10, 12, 12), 0, 74 * 16)
+        p.setPen(GREY)
+        _font(p, 8)
+        p.drawText(QtCore.QRectF(5, 0, 13, 11), Qt.AlignRight | Qt.AlignTop, "A" + name[-1])
     elif name == "angle":
         p.drawLine(QtCore.QPointF(2, 16), QtCore.QPointF(16, 16))
         p.drawLine(QtCore.QPointF(2, 16), QtCore.QPointF(12, 3))
@@ -291,6 +298,10 @@ def _draw(name, p):
         _cube(p, 2, 2, 14)
         p.setPen(QtGui.QPen(QtGui.QColor(0x3a, 0x8f, 0xe0), 2.4))
         p.drawLine(QtCore.QPointF(2, 7.6), QtCore.QPointF(10.4, 7.6))
+    elif name == "point":
+        _cube(p, 2, 2, 14)
+        p.setBrush(BLUE)
+        p.drawEllipse(QtCore.QPointF(2, 7.6), 2.5, 2.5)
     elif name == "faces":
         _cube(p, 2, 2, 14)
         p.fillRect(QtCore.QRectF(2.6, 8.2, 8, 8), QtGui.QColor(0x3a, 0x8f, 0xe0, 170))
@@ -495,6 +506,16 @@ def _box_icons(view):
 
 def _label_icons(view):
     for label in view.findChildren(QtWidgets.QLabel):
+        indexed = label.property("swRevolveAngle")
+        if indexed:
+            if label.text() or label.property(GLYPH) != indexed:
+                label.setProperty(DONE, "Angle")
+                label.setProperty(GLYPH, indexed)
+                label.setToolTip("Angle " + indexed[-1])
+                label.setPixmap(pixmap(indexed))
+                label.setFixedWidth(SIZE + 6)
+                label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            continue
         done = label.property(DONE)
         if done and label.text():
             # someone re-labelled it (Corner Trim swaps D and R): the glyph follows the new text

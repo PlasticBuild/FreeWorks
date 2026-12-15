@@ -43,7 +43,7 @@ def outline(g):
     if isinstance(g, Part.LineSegment):
         return [(g.StartPoint.x, g.StartPoint.y), (g.EndPoint.x, g.EndPoint.y)]
     if isinstance(g, Part.ArcOfCircle):
-        return geom.arc_points((g.Center.x, g.Center.y), g.Radius, g.FirstParameter, g.LastParameter - g.FirstParameter)
+        return geom.sketch_arc_points(g)
     if isinstance(g, Part.Circle):
         return geom.circle_points((g.Center.x, g.Center.y), g.Radius)
     if hasattr(g, "discretize"):
@@ -54,12 +54,17 @@ def outline(g):
     return []
 
 
-def geometry_of(sketch, geo):
+def geometry_of(sketch, geo, snapshot=None):
     try:
-        if geo >= 0:
-            return sketch.Geometry[geo]
-        if geo <= -3:
-            return sketch.ExternalGeo[-geo - 1]
+        if geo >= 0 or geo <= -3:
+            # FreeCAD copies the entire property, even for one subscript.
+            # Reuse it only within this paint, never across sketch edits.
+            name = "Geometry" if geo >= 0 else "ExternalGeo"
+            if snapshot is None:
+                snapshot = {}
+            if name not in snapshot:
+                snapshot[name] = getattr(sketch, name)
+            return snapshot[name][geo if geo >= 0 else -geo - 1]
     except Exception as _fw_err:
         _fw_log("fwsketch/overdefined.py:63", _fw_err)
     return None
@@ -166,6 +171,10 @@ class Overlay(ViewMath):
 
     def __init__(self, gdoc, sketch):
         self.setup_view(gdoc, sketch)
+        self._owner = sketch.Document
+        self._doc_name = self._owner.Name
+        self._name = sketch.Name
+        self._retired = False
         self.scene = None
         self.state = ([], [])        # the last (yellow, red) geo ids, for tests
         self.brown = []              # the last dangling geo ids
@@ -173,17 +182,29 @@ class Overlay(ViewMath):
         self._pending = False
         self.repaint = glyphs.SelectionRepaint(self.paint_nodes)
 
+    def _live(self):
+        if self._retired:
+            return False
+        try:
+            doc = App.getDocument(self._doc_name)
+        except NameError:
+            return False
+        return doc is self._owner and doc.getObject(self._name) is self.sketch
+
     def paint_nodes(self):
-        glyphs.paint(self.view, self.sketch, *self.clash)
+        if self._live():
+            glyphs.paint(self.view, self.sketch, *self.clash)
 
     def schedule(self):
-        if self._pending:
+        if self._retired or self._pending:
             return
         self._pending = True
         QtCore.QTimer.singleShot(DELAY_MS, self.refresh)
 
     def refresh(self):
         self._pending = False
+        if not self._live():
+            return
         try:
             yellow_c, red_c = clashing(self.sketch)
         except Exception:
@@ -216,10 +237,11 @@ class Overlay(ViewMath):
                 self.scene = Scene(self.view, self.matrix, self.ratio)
             except Exception:
                 return
+        snapshot = {}
         for name, geos in (("conflict", yellow), ("unsolvable", red), ("dangling", brown)):
             lines, points = [], []
             for geo in geos:
-                g = geometry_of(self.sketch, geo)
+                g = geometry_of(self.sketch, geo, snapshot)
                 if isinstance(g, Part.Point):
                     points.append((g.X, g.Y))
                 elif g is not None:
@@ -247,6 +269,8 @@ class Overlay(ViewMath):
             _fw_log("fwsketch/overdefined.py:show pm", _fw_err)
 
     def remove(self):
+        # Queued singleShot callbacks survive observer removal.
+        self._retired = True
         self.repaint.stop()
         try:        # fix317: the sketch left edit: no dangling dots
             from . import danglingdrag
@@ -336,6 +360,8 @@ class Watcher:
         "Invalid Solution Found". SolidWorks shows the new state at once: rebuild the sketch when the
         solve is clean again (fix154)."""
         self._settling = False
+        if self.overlay is None or self.overlay.sketch is not sketch or not self.overlay._live():
+            return
         try:
             if "Invalid" not in sketch.State or sketch.ConflictingConstraints or sketch.RedundantConstraints \
                     or sketch.MalformedConstraints:
@@ -356,7 +382,10 @@ class Watcher:
 
     def slotDeletedDocument(self, doc):
         o = self.overlay
-        if o is not None and o.sketch.Document == doc:
+        if o is not None and o._owner is doc:
+            # The scene may already be gone. Only detach the selection observer.
+            o._retired = True
+            o.repaint.stop()
             self.overlay = None
 
 

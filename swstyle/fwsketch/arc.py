@@ -43,10 +43,10 @@ class ArcTool(SketchTool):
         self.radius = 0.0
         self.start_angle = 0.0
         self.arc_angle = 0.0
+        self._last_sweep = 0.0
         self.arc = None            # (start, end) angles of the arc to add, counter-clockwise
         self.pos1 = self.pos2 = I.START
         self.sug = [[], [], []]
-        self.first_free = False
         self.tangent_end = None    # (end index, geo) when the 3 point arc snapped tangent to that curve
         self.preview_glyphs = []
 
@@ -73,14 +73,23 @@ class ArcTool(SketchTool):
             if self.radius > 1e-9:
                 self.preview([geom.circle_points(self.center, self.radius)], construction=[[self.center, pos]],
                              points=[self.center])
+            else:
+                self.preview([])
             seg = sub(pos, self.center)
             self.readout(pos, "%s, %s" % (fmt_length(self.radius),
                                           fmt_angle(math.degrees(math.atan2(seg[1], seg[0])) % 360.0)))
-            self.sug[1] = _level_glyph(self.seek(pos, (0.0, 0.0)), self.center, pos, self.radius)
+            self.sug[1] = _rim_relations(self.seek(pos, (0.0, 0.0)), self.center, pos, self.radius)
             return self.sug[1]
         self.second = pos
-        cursor_angle = math.atan2(pos[1] - self.center[1], pos[0] - self.center[0])
-        self.arc_angle = geom.center_arc_angle(self.start_angle, cursor_angle, self.arc_angle)
+        self.arc_angle = geom.center_arc_pick(self.center, self.start_angle, pos, self._last_sweep)
+        if not self.arc_angle:
+            self.arc = None
+            self.sug[2] = []
+            self.preview([])
+            self.readout(pos, "Pick a different end direction.")
+            return []
+        self._last_sweep = self.arc_angle
+        cursor_angle = self.start_angle + self.arc_angle
         self.arc = geom.center_arc_range(self.start_angle, self.arc_angle)
         if self.radius > 1e-9 and abs(self.arc_angle) > 1e-9:
             a0 = self.arc[0]
@@ -91,6 +100,8 @@ class ArcTool(SketchTool):
                                    self.center[1] + math.sin(cursor_angle) * scale * self.radius)]]
             self.preview([geom.arc_points(self.center, self.radius, a0, self.arc[1] - a0)], construction=legs,
                          points=[self.center])
+        else:
+            self.preview([])
         self.readout(pos, fmt_angle(math.degrees(self.arc_angle)))
         # the end lies on the circle from the second click, along the pointer's direction: what the
         # pointer snapped to holds the end only when the end is there (within the snap distance), or
@@ -98,7 +109,7 @@ class ArcTool(SketchTool):
         end = (self.center[0] + math.cos(cursor_angle) * self.radius, self.center[1] + math.sin(cursor_angle) * self.radius)
         near = max(2.0 * self.snapper.pixel_size, 1e-6 * max(1.0, self.radius))
         found = self.seek(pos, (0.0, 0.0)) if length(sub(end, pos)) <= near else []
-        self.sug[2] = _level_glyph(found, self.center, pos, self.radius)
+        self.sug[2] = _rim_relations(found, self.center, pos, self.radius)
         return self.sug[2]
 
     def _move_three_point(self, p, px):
@@ -111,6 +122,8 @@ class ArcTool(SketchTool):
             self.radius = length(sub(pos, self.center))
             if self.radius > 1e-9:
                 self.preview([[self.first, pos]])      # the chord, not a circle
+            else:
+                self.preview([])
             # SolidWorks: the chord while the end is placed, "L = 1.26"
             self.readout(pos, "L = %s" % fmt_length(length(sub(pos, self.first))))
             self.sug[1] = self.seek(pos, (0.0, 0.0))
@@ -126,11 +139,19 @@ class ArcTool(SketchTool):
         if found is not None:
             self.center, self.radius, a0, a1, self.pos1, self.pos2 = found
             self.arc = (a0, a1)
+            # Match the counter-clockwise endpoints stored by the sketch.
+            self.start_angle, self.arc_angle = a0, a1 - a0
             self.preview([geom.arc_points(self.center, self.radius, a0, a1 - a0)])
             # SolidWorks: then the sweep and radius, "A = 90° R = 1.27"
             self.readout(pos, "A = %s R = %s" % (fmt_angle(abs(math.degrees(a1 - a0))), fmt_length(self.radius)))
         else:
-            self.readout(pos, "")
+            self.arc, self.arc_angle = None, 0.0
+            self.center, self.radius = None, 0.0
+            self.tangent_end, self.preview_glyphs = None, []
+            self.sug[2] = []
+            self.preview([])
+            self.readout(pos, "Pick a point off the line.")
+            return []
         self.sug[2] = self.seek(pos, (0.0, 0.0), R.CURVE)
         return self.sug[2]
 
@@ -210,6 +231,17 @@ class ArcTool(SketchTool):
             return ("Length",), lambda v: toward(self.first, cur, v[0]) if v[0] else None, ("chord",)
         return None
 
+    def _typed_values(self, place, values, keys=None):
+        # OCC wraps a sweep past one turn but Sketcher keeps the full
+        # driving value. Preserve the radius and let the user correct it.
+        if keys == ("angle",):
+            sweep = math.radians(values[0] or 0.0)
+            if not 1.e-9 < abs(sweep) < math.tau:
+                from .toolbase import _retry_input
+                _retry_input(self.numeric.edits[0], "Enter a nonzero arc angle smaller than one full turn.")
+                return
+        super()._typed_values(place, values, keys)
+
     def after_typed_move(self, values):
         t = getattr(self, "_typed_sweep", None)
         self._typed_sweep = None
@@ -241,9 +273,9 @@ class ArcTool(SketchTool):
                 if self.radius < 1e-9:
                     return
                 self.first = d.position
-                from .snap import all_suppressed
-                self.first_free = all_suppressed()
             else:
+                if length(sub(d.position, self.first)) <= 1e-9:
+                    return
                 self.second = d.position
             self.state = self.THIRD
             self.arc_angle = 0.0
@@ -259,26 +291,12 @@ class ArcTool(SketchTool):
             positions = [I.MID, I.START if self.arc_angle > 0 else I.END, I.END if self.arc_angle > 0 else I.START]
         else:
             positions = [self.pos1, self.pos2, I.NONE]
-        sk = self.sketch
 
         def body():
             circle = Part.Circle(App.Vector(center[0], center[1], 0), App.Vector(0, 0, 1), radius)
             geo = self.add_geometry(Part.ArcOfCircle(circle, a0, a1))     # For construction on the page
-            level = []
-            if self.method == CENTER:
-                sugs[1], sugs[2], level = _level_ends(sugs, center, (self.first, self.second), radius)
-                from .snap import all_suppressed
-                # Ctrl held at an end's click: no Horizontal/Vertical to the centre (option)
-                free = {1: getattr(self, "first_free", False), 2: all_suppressed()}
-                level = [(k, kind) for k, kind in level if not free[k]]
-                from .snap import ctrl_all_on
-                from .toolbase import automatic_relations
-                if ctrl_all_on() and not automatic_relations():
-                    level = []       # Automatic relations off: none of these either (sw-snap-01 s08 auto_off)
             for s, pos in zip(sugs, positions):
                 self.add_relations(s, geo, pos)
-            for k, kind in level:
-                _add_unless_redundant(sk, Sketcher.Constraint(kind, geo, positions[k], geo, I.MID))
             # solved by transaction() right after (review 1119 perf3: one solve a tool action)
             return geo
 
@@ -301,6 +319,8 @@ class TangentArcTool(LineTool):
 
     def on_click(self, d):
         if self.state == self.FIRST:
+            if self.snapper.ctrl_vertex(d):
+                self.sug1 = [R.Suggestion("Coincident", d.geo, d.pos)]
             self._first_click(d)
             if self.previous_curve == -1 and curve_ends_on():
                 self._curve_first_click()
@@ -497,47 +517,17 @@ def start_tangent_arc():
     return tool
 
 
-def _level_ends(sugs, center, ends, radius):
-    """SolidWorks' Centerpoint Arc: an end level with the centre (the dotted line from it shows) gets
-    Horizontal (or Vertical) to the centre, not On Entity to the sketch axis it also lies on.
-    Returns the end suggestions without those axis relations and [(end index, kind)]."""
-    tol = 1e-9 * max(1.0, radius)
-    out, level = [sugs[1], sugs[2]], []
-    for k, end in ((1, ends[0]), (2, ends[1])):
-        if end is None:
-            continue
-        kind = "Horizontal" if abs(end[1] - center[1]) <= tol else "Vertical" if abs(end[0] - center[0]) <= tol else None
-        if kind is None:
-            continue
-        axis = I.H_AXIS if kind == "Horizontal" else I.V_AXIS
-        out[k - 1] = [s for s in sugs[k] if not (s.type == "PointOnObject" and s.geo == axis)
-                      and not (s.type in ("Horizontal", "Vertical") and s.geo == I.GEO_UNDEF)]
-        if not any(s.type in ("Coincident", "PointOnObject") for s in out[k - 1]):
-            level.append((k, kind))
-    return out[0], out[1], level
-
-
-def _add_unless_redundant(sk, constraint):
-    i = sk.addConstraint(constraint)
-    sk.solve()
-    if i + 1 in sk.RedundantConstraints or i + 1 in sk.ConflictingConstraints:
-        sk.delConstraint(i)
-
-
-def _level_glyph(sug, center, pos, radius):
-    """While the end is level with the centre, the pointer shows Horizontal (Vertical), the
-    relation the click adds, in place of On Entity to the axis."""
-    tol = 1e-9 * max(1.0, radius)
+def _rim_relations(suggestions, center, pos, radius):
+    """A radial guide sets the initial angle only. Keep actual picks on existing geometry."""
     if center is None or pos is None:
-        return sug
-    from .snap import all_suppressed
-    if all_suppressed():
-        return sug
-    kind = "Horizontal" if abs(pos[1] - center[1]) <= tol else "Vertical" if abs(pos[0] - center[0]) <= tol else None
-    if kind is None:
-        return sug
-    axis = I.H_AXIS if kind == "Horizontal" else I.V_AXIS
-    out = [s for s in sug if not (s.type == "PointOnObject" and s.geo == axis)]
-    if not any(s.type in ("Coincident", "PointOnObject") for s in out):
-        out.append(R.Suggestion(kind))
-    return out
+        return suggestions
+    tol = 1e-9 * max(1.0, radius)
+    if abs(pos[1] - center[1]) <= tol:
+        axis = I.H_AXIS
+    elif abs(pos[0] - center[0]) <= tol:
+        axis = I.V_AXIS
+    else:
+        return suggestions
+    return [s for s in suggestions
+            if not (s.type == "PointOnObject" and s.geo == axis)
+            and not (s.type in ("Horizontal", "Vertical") and s.geo == I.GEO_UNDEF)]

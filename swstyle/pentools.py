@@ -657,7 +657,8 @@ def _page_class():
                 done = []
                 for g, q in sorted(hits, key=lambda h: -h[0]):
                     if g < len(self.sketch.Geometry):
-                        self.sketch.trim(g, V(q[0], q[1], 0))
+                        from . import trimmodes
+                        trimmodes.trim_native(self.sketch, g, V(q[0], q[1], 0))
                         done.append(g)
                 return done
             return self.pm_apply("Trim", work, "Power Modify: trimmed.")

@@ -39,9 +39,30 @@ from . import inference as I
 from . import relations as R
 from . import geom
 from . import topology
-from .toolbase import SketchTool, continuous_mode, fmt_length, fmt_angle, edited_sketch, param_bool, GENERAL_GROUP, length_unit
+from .snap import NORMAL_POINT, ANGLE_STEP, AXIS_ALIGN, PARALLEL, PERPENDICULAR
+from .toolbase import SketchTool, continuous_mode, fmt_length, fmt_angle, edited_sketch, param_bool, GENERAL_GROUP
 
 TOOL_PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchTools"   # the Insert Line page's
+
+
+def _snap_angle(seg, incoming, prefs, winner):
+    """RO-1 measures from the ray back to the last vertex, initially left.
+
+    Only annotate a direction snap that lies on a step in that frame.
+    A screen-level line after a slanted one need not be on such a step.
+    """
+    if winner not in (ANGLE_STEP, AXIS_ALIGN, PARALLEL, PERPENDICULAR):
+        return None
+    step = prefs.angle
+    if not prefs.guides.angles or not math.isfinite(step) or step <= 1e-9:
+        return None
+    x, y = incoming
+    dx, dy = seg
+    angle = math.atan2(abs(x * dy - y * dx), -(x * dx + y * dy))
+    nearest = round(angle / step) * step
+    if abs(angle - nearest) <= 1e-6:
+        return math.degrees(nearest)
+    return None
 
 
 def orientation():
@@ -142,6 +163,8 @@ class LineTool(SketchTool):
         self.snap45 = False
         self.suppress_transition = False
         self.preview_glyphs = []
+        self._first_axis = None
+        self._chain_token = object()    # a new chain can start at the same coordinates after Undo
         self.start = None               # the segment's start (EditCurve[0])
         self.end_point = None                 # its end as last drawn
         self.first_curve = -1
@@ -161,6 +184,7 @@ class LineTool(SketchTool):
 
     # --- moves -----------------------------------------------------------------------------
     def on_move(self, p, px):
+        self.preview_alignments = ()
         if self.state == self.FIRST:
             self.snapper.set_reference(None)
             self.preview_glyphs = []
@@ -224,18 +248,27 @@ class LineTool(SketchTool):
             self.preview([[self.start, self.end_point]])
             seg = sub(self.end_point, self.start)
             n = length(seg)
-            if n > 0.0 and min(abs(seg[0]), abs(seg[1])) <= 1e-9 * n:
-                # level or plumb: SolidWorks adds the direction ("23.14, 90°"); a free line shows the length only
-                self.readout(self.end_point, "%s, %s" % (fmt_length(n),
-                                                   fmt_angle(round(math.degrees(math.atan2(seg[1], seg[0]))) % 360.0)))
-            else:
-                self.readout(self.end_point, fmt_length(n))
+            label = fmt_length(n)
+            if n > 0 and free_line and self.transition == FREE and fixed is None and not self.typed_entry:
+                angle = _snap_angle(seg, self.dir_vec, self.snapper.p, d.winner)
+                if angle is not None:
+                    label += ", " + fmt_angle(angle)
+                    if d.winner == ANGLE_STEP:
+                        self.preview_alignments = (ANGLE_STEP,)
+            self.readout(self.end_point, label)
             if self.transition == FREE and orientation() is not None and not self.typed_entry:
                 # held to the page's orientation: only the end's relations, when the pointer is on it
                 on_end = length(sub(pos, self.end_point)) < 1e-7
                 self.sug2 = [s for s in self.seek(self.end_point, (0.0, 0.0)) if on_end] if on_end else []
             elif self.transition == FREE:
                 self.sug2 = self.seek(pos, sub(pos, self.start))
+                # R1: a radial line end lies on the rim and the circle center
+                # lies on the line. Quadrants retain their separate H/V rules.
+                if (d.winner == NORMAL_POINT and d.geo >= 0
+                        and isinstance(self.snapper.geometry(d.geo), Part.Circle)):
+                    self.sug2 = [R.Suggestion("CenterOnLine", d.geo, I.MID)
+                                 if s.type == "Perpendicular" and s.geo == d.geo else s
+                                 for s in self.sug2]
             elif point_on_tangent and not self.suppress_transition:
                 self.sug2 = [s for s in self.seek(pos, (0.0, 0.0)) if s.type == "Coincident"]
             elif on_curve:
@@ -250,7 +283,9 @@ class LineTool(SketchTool):
         self.end_point = pos
         if self.arc is None:
             self.preview([[self.start, pos]])
-            self.readout(pos, "")
+            self.readout(pos, "Pick another endpoint or release Shift." if self.snap45 else "")
+            self.sug2 = []
+            return []
         else:
             center, radius, a0, a1, arc_angle = self.arc
             # SolidWorks: the radius to both ends shown while the arc is placed, and the arc's own
@@ -260,6 +295,14 @@ class LineTool(SketchTool):
             from .cursor import TANGENT as _T, PERPENDICULAR as _P
             self.preview_glyphs = [_T] if self.transition == TANGENT else [_P] if self.transition in (PERP_L, PERP_R) else []
             self.readout(pos, "A = %s R = %s" % (fmt_angle(abs(math.degrees(arc_angle))), fmt_length(abs(radius))))
+            # Shift can round the sweep away from the object under the
+            # pointer. Do not attach that object to the displaced endpoint.
+            if self.snap45 and length(sub(pts[-1], pos)) > 1e-7:
+                from .snap import Decision
+                self.end_point = pts[-1]
+                self.decision = Decision(self.end_point)
+                self.sug2 = []
+                return []
         self.sug2 = self.seek(pos, (0.0, 0.0))
         return self.sug2
 
@@ -454,7 +497,15 @@ class LineTool(SketchTool):
             return
         self._place_segment(d)
 
+    @staticmethod
+    def _axis_pick(d):
+        from . import snap
+        if getattr(d, "winner", None) in (snap.AXIS, snap.AXIS_GRID):
+            return d.geo
+        return None
+
     def _first_click(self, d):
+        self._first_axis = self._axis_pick(d)
         self.start = d.position
         self.virtual_sug1 = list(self.sug1)
         # a start on an end point of a line or arc: the new segment leaves it (transition data)
@@ -543,6 +594,7 @@ class LineTool(SketchTool):
         reversed_arc = segment == ARC and arc[2] > arc[3]
         fixed = orientation() if segment == LINE and transition == FREE and not self.typed_entry else None
         endless = segment == LINE and infinite()
+        end_axis = self._axis_pick(d) if self._first_axis is not None else None
 
         def body():
             if endless:
@@ -552,9 +604,18 @@ class LineTool(SketchTool):
                 if d.Length < 1e-9:
                     return None, I.END
                 d.normalize()
-                geo = self.add_geometry(Part.LineSegment(a - d * INFINITE_REACH, b + d * INFINITE_REACH))
+                from .. import geomkeep
+                if fixed is not None:
+                    # The one-click tool supplies a synthetic second point
+                    # to indicate direction. Keep the real click centered.
+                    segment_geo = Part.LineSegment(a - d * INFINITE_REACH, a + d * INFINITE_REACH)
+                else:
+                    segment_geo = Part.LineSegment(a - d * INFINITE_REACH, b + d * INFINITE_REACH)
+                geo = self.add_geometry(geomkeep.mark_infinite(segment_geo))
                 if fixed is not None and fixed[0] in ("Horizontal", "Vertical"):
                     sk.addConstraint(Sketcher.Constraint(fixed[0], geo))
+                elif fixed is not None and fixed[0] == "Angle":
+                    sk.addConstraint([Sketcher.Constraint("Angle", geo, math.atan2(d.y, d.x))])
                 else:
                     # the Horizontal / Vertical the pointer showed, as for a line with ends
                     self.add_relations([s for s in sug1 + sug2 if s.type in ("Horizontal", "Vertical")][:1],
@@ -624,7 +685,20 @@ class LineTool(SketchTool):
             else:
                 if sug1:
                     self.add_relations(sug1, geo, I.START)
-                self.add_relations(sug2, geo, end_pos)
+                # Two free clicks snapped to the same axis hold the origin
+                # on the line extension. Neither endpoint is fixed. Batch
+                # with the direction so the usual solver checks apply once.
+                if (self._first_axis is not None and self.first_segment and segment == LINE
+                        and self.previous_pos == I.NONE and not sug1 and not virtual_sug1
+                        and not self.typed_entry and fixed is None and transition == FREE
+                        and end_axis == self._first_axis and len(sug2) == 1
+                        and sug2[0].geo == I.GEO_UNDEF
+                        and sug2[0].type == ("Horizontal" if self._first_axis == I.H_AXIS else "Vertical")
+                        and automatic_relations()):
+                    R.add_without_redundancy(sk, [R.Pending(sug2[0].type, geo),
+                                                  R.Pending("PointOnObject", I.ROOT, I.START, geo)])
+                else:
+                    self.add_relations(sug2, geo, end_pos)
             if dimension_clicked:
                 seg = sk.Geometry[geo]
                 k = sk.ConstraintCount
@@ -738,15 +812,7 @@ class LineTool(SketchTool):
 
     # --- on-screen numeric input (packages 22, 27) ------------------------------------------
     def _open_numeric_input(self, first):
-        from PySide import QtGui, QtWidgets
-        box = _LengthBox(self.viewport, first)
-        box.accepted.connect(self._accept_typed_length)
-        box.cancelled.connect(self._close_numeric_input)
-        pos = self.viewport.mapFromGlobal(QtGui.QCursor.pos())
-        box.move(pos.x() + 18, pos.y() + 18)  # beside the pointer, never under it
-        box.show()
-        box.setFocus()
-        self.numeric = box
+        _LengthBox.open_for(self, first, self._accept_typed_length)
 
     def _close_numeric_input(self):
         box, self.numeric = getattr(self, "numeric", None), None
@@ -761,13 +827,29 @@ class LineTool(SketchTool):
         except RuntimeError as _fw_err:
             _fw_log("fwsketch/line.py:682", _fw_err)
 
+    def pending_length_target(self):
+        if self.segment != LINE:
+            return None
+        return self._chain_token, self.start, self.previous_curve, self.sketch.GeometryCount
+
+    def pending_length_direction(self):
+        return sub(self.end_point, self.start) if self.end_point is not None else (0.0, 0.0)
+
     def _accept_typed_length(self, value):
-        self._close_numeric_input()
-        if self.state != self.SECOND or self.segment != LINE or not value > 0 or self.start is None:
+        from ..paramedit import document_ready
+        from . import toolbase
+        if (toolbase.active() is not self or not document_ready(self.sketch)
+                or self.state != self.SECOND or self.segment != LINE or not value > 0 or self.start is None):
+            self._close_numeric_input()
             return
-        d = sub(self.end_point, self.start) if self.end_point is not None else (0.0, 0.0)
+        d = self.pending_length_direction()
         if length(d) < 1e-9:
+            # Enter immediately after the start point has no direction yet.
+            # Keep the value while the pointer moves, then accept Enter again.
+            if self.numeric is not None:
+                toolbase._retry_input(self.numeric.edit, "Point along the line, then press Enter.")
             return
+        self._close_numeric_input()
         end = add(self.start, mul(unit(d), value))
         # the segment's own relations (Horizontal, Vertical) still apply; nothing under the
         # pointer is joined to the typed end, and a typed segment never closes the chain
@@ -776,9 +858,11 @@ class LineTool(SketchTool):
         self.sug2 = [s for s in self.sug2 if s.type in ("Horizontal", "Vertical") and s.geo == I.GEO_UNDEF
                      and s.pos == I.NONE]
         self.typed_length = value
-        self._place_segment(self.decision)
-        self.typed_length = 0.0
-        self.typed_entry = False
+        try:
+            self._place_segment(self.decision)
+        finally:
+            self.typed_length = 0.0
+            self.typed_entry = False
         self._move()
 
 
@@ -786,6 +870,16 @@ class _LengthBox(QtCore.QObject):
     """The small box the typed length goes into; Enter accepts, Esc closes only the box."""
     accepted = QtCore.Signal(float)
     cancelled = QtCore.Signal()
+
+    @classmethod
+    def open_for(cls, tool, first, accept):
+        from PySide import QtGui
+        box = cls(tool.viewport, first)
+        tool._bind_numeric(box, accept)
+        pos = tool.viewport.mapFromGlobal(QtGui.QCursor.pos())
+        box.move(pos.x() + 18, pos.y() + 18)
+        box.show()
+        box.setFocus()
 
     def __init__(self, parent, first):
         from PySide import QtWidgets
@@ -806,12 +900,9 @@ class _LengthBox(QtCore.QObject):
         return False
 
     def _accept(self):
-        text = self.edit.text().strip().replace(",", ".")
-        try:
-            # a bare number is in the document's unit (3 in an IPS part is 3 in), as the Modify box
-            value = float(App.Units.Quantity(text).getValueAs("mm")) if any(ch.isalpha() or ch == '"' for ch in text) \
-                else float(text) * length_unit()[0]
-        except Exception:
+        from .toolbase import _input_value
+        value = _input_value(self.edit)
+        if value is None:
             return
         self.accepted.emit(value)
 
@@ -823,6 +914,10 @@ class _LengthBox(QtCore.QObject):
 
     def hide(self):
         self.edit.hide()
+
+    def close(self):
+        self.hide()
+        self.deleteLater()
 
     def setFocus(self):
         self.edit.setFocus()
@@ -852,9 +947,66 @@ class MidpointLineTool(SketchTool):
         super().reset()
         self.mid = None
         self.ends = None
+        self._chain_token = object()
         self.sug1, self.sug2 = [], []
 
+    def pending_length_target(self):
+        return self._chain_token, self.mid, self.sketch.GeometryCount
+
+    def pending_length_direction(self):
+        return sub(self.ends[1], self.mid) if self.ends is not None else (0.0, 0.0)
+
+    def _accept_typed_length(self, value):
+        from ..paramedit import document_ready
+        from . import toolbase
+        if (toolbase.active() is not self or not document_ready(self.sketch)
+                or self.state != self.SECOND or not value > 0 or infinite() or orientation() is not None):
+            if getattr(self, "numeric", None) is not None:
+                self._close_values_box(focus=False)
+            return
+        if length(self.pending_length_direction()) < 1e-9:
+            if getattr(self, "numeric", None) is not None:
+                toolbase._retry_input(self.numeric.edit, "Point along the line, then press Enter.")
+            return
+        if getattr(self, "numeric", None) is not None:
+            self._close_values_box()
+        self._place_midpoint(self.ends[1], value)
+
+    def numeric_input_wanted(self):
+        return (self.state == self.SECOND and getattr(self, "numeric", None) is None
+                and param_bool(GENERAL_GROUP, "OnScreenNumericInput", False)
+                and orientation() is None and not infinite())
+
+    def claims_key(self, key):
+        if LineTool._typed_character(key) is not None and self.numeric_input_wanted():
+            return True
+        return super().claims_key(key)
+
+    def on_key(self, key):
+        first = LineTool._typed_character(key)
+        if first is None or not self.numeric_input_wanted():
+            return False
+        _LengthBox.open_for(self, first, self._accept_typed_length)
+        return True
+
+    def _span(self, pos, fixed, size, endless):
+        # Parameters measures the whole line. The pointer chooses its side
+        # and each arm extends half the specified distance from the center.
+        half = sub(pos, self.mid)
+        if fixed is not None:
+            x, y = fixed[1]
+            projection = x * half[0] + y * half[1]
+            if size > 0:
+                projection = .5 * size if projection >= 0 else -.5 * size
+            half = mul(fixed[1], projection)
+        elif size > 0 and length(half) > 0:
+            half = mul(unit(half), .5 * size)
+        if endless and length(half) > 1e-9:
+            half = add(half, mul(unit(half), INFINITE_REACH))
+        return sub(self.mid, half), add(self.mid, half)
+
     def on_move(self, p, px):
+        self.preview_alignments = ()
         if self.state == self.FIRST:
             self.snapper.set_reference(None)
             d = self.snap(p, px)
@@ -864,12 +1016,14 @@ class MidpointLineTool(SketchTool):
             return self.sug1
         self.snapper.set_reference(self.mid)
         d = self.snap(p, px)
-        end = d.position
-        start = (2 * self.mid[0] - end[0], 2 * self.mid[1] - end[1])
-        self.ends = (start, end)
+        fixed, endless = orientation(), infinite()
+        size = fixed_length() if fixed is not None and not endless else 0.0
+        start, end = self.ends = self._span(d.position, fixed, size, endless)
         self.preview([[start, end]], points=[self.mid])
         self.readout(end, "(%s)" % fmt_length(length(sub(end, start))))
-        self.sug2 = self.seek(end, sub(end, start))
+        self.sug2 = []
+        if length(sub(d.position, end)) < 1e-7:
+            self.sug2 = self.seek(end, (0., 0.) if fixed else sub(end, start))
         return self.sug2
 
     def on_click(self, d):
@@ -878,14 +1032,36 @@ class MidpointLineTool(SketchTool):
             self.state = self.SECOND
             self.snapper.set_reference(self.mid)
             return
-        if self.ends is None or length(sub(self.ends[1], self.ends[0])) < 1e-9:
+        if self.ends is not None:
+            self._place_midpoint(d.position)
+
+    def _place_midpoint(self, pos, typed_length=0.0):
+        fixed, endless = orientation(), infinite()
+        size = fixed_length() if fixed is not None and not endless else typed_length
+        start, end = self._span(pos, fixed, size, endless)
+        if length(sub(end, start)) < 1e-9:
             return
-        start, end = self.ends
         sug1, sug2 = list(self.sug1), list(self.sug2)
+        if typed_length > 0 or endless or length(sub(end, self.ends[1])) > 1e-7:
+            # The old pointer contact is not at the resized endpoint.
+            sug2 = [s for s in sug2 if not fixed and s.type in ("Horizontal", "Vertical")
+                    and s.geo == I.GEO_UNDEF and s.pos == I.NONE]
         sk = self.sketch
 
         def body():
-            geo = self.add_geometry(Part.LineSegment(App.Vector(start[0], start[1], 0), App.Vector(end[0], end[1], 0)))
+            segment = Part.LineSegment(App.Vector(start[0], start[1], 0), App.Vector(end[0], end[1], 0))
+            if endless:
+                from .. import geomkeep
+                geomkeep.mark_infinite(segment)
+            geo = self.add_geometry(segment)
+            if fixed is not None:
+                if fixed[0] == "Angle":
+                    angle = math.atan2(end[1]-start[1], end[0]-start[0])
+                    sk.addConstraint([Sketcher.Constraint("Angle", geo, angle)])
+                else:
+                    sk.addConstraint([Sketcher.Constraint(fixed[0], geo)])
+            if size > 0 and param_bool(GENERAL_GROUP, "NumericInputAddsDimension", True):
+                sk.addConstraint([Sketcher.Constraint("Distance", geo, size)])
             R.remove_redundant_hv(sk, sug1, sug2, self.snapper.geometry)
             from .toolbase import automatic_relations
             held = False

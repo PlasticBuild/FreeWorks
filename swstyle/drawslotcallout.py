@@ -61,11 +61,9 @@ def slot_at(DA, HS, view, centre, radius):
     return None
 
 
-def size_of(key, digits):
-    f = lambda v: "%.*f" % (digits, v)
-    if key[0] == "line":
-        return "%s X %s" % (f(key[1]), f(key[2]))
-    return "%s X R%s, %s°" % (f(key[1]), f(key[2]), ("%.2f" % key[3]).rstrip("0").rstrip("."))
+def size_of(key, digits, factor=1.):
+    from . import drawholeslots
+    return drawholeslots.size_text(key + ("",), digits, factor)
 
 
 def slot_text(DA, HS, view, centre, radius, digits=2, count=False):
@@ -74,10 +72,11 @@ def slot_text(DA, HS, view, centre, radius, digits=2, count=False):
     if hit is None:
         return None
     s, every = hit
-    depth = HS.depth_of(DA, view, s[2][0], radius, digits)
-    text = size_of(s[1], digits) + depth
+    measurements = DA.HoleMeasurements(view)
+    depth = HS.depth_key(measurements, s[2][0], radius)
+    text = size_of(s[1], digits, DA._drawing_factor(view.Document)) + HS.depth_text(DA, view, depth, digits)
     if count:
-        same = sum(1 for o in every if o[1] == s[1] and HS.depth_of(DA, view, o[2][0], radius, digits) == depth)
+        same = sum(1 for o in every if o[1] == s[1] and HS.depth_key(measurements, o[2][0], radius) == depth)
         if same > 1:
             text = "%dX %s" % (same, text)
     return text
@@ -113,8 +112,8 @@ def install(DA):
     from . import drawholeslots as HS
     text0 = DA.callout_text
 
-    def callout_text(view, centre, radius, digits=2, count=False, _text0=text0):
-        if enabled():
+    def callout_text(view, centre, radius, digits=2, count=False, _text0=text0, *, use_slots=False):
+        if use_slots or enabled():
             try:
                 t = slot_text(DA, HS, view, centre, radius, digits, count)
                 if t:

@@ -27,6 +27,10 @@ import string
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
+# drawannot can be reached through several import paths. Let extensions
+# that need this module wait for its definitions on a tables-first load.
+_pending_annotation_hooks = []
+
 from . import drawlive as DL
 
 from . import drawings as D
@@ -711,7 +715,7 @@ def bom_items(view, bom_type="Top-level only", grouping=CONFIG_GROUPING[0], filt
     index = {}
     view_doc = [None, False]
 
-    def add(obj, depth):
+    def add(obj, depth, assembly=None):
         # SolidWorks: a BOM item is a source document in a configuration, its PART NUMBER the
         # document's name (or the configuration's Bill of Materials part number), never the
         # body's label: two parts whose bodies are both "Body" stay two items
@@ -722,7 +726,9 @@ def bom_items(view, bom_type="Top-level only", grouping=CONFIG_GROUPING[0], filt
         source = base.Document
         key_doc = source.FileName or source.Name
         home = getattr(view_doc[0], "Document", None)
-        if source is home and view_doc[1]:
+        # Local components in a linked subassembly have one document
+        # but distinct identities. Keep repeated instances grouped.
+        if (source is home and view_doc[1]) or (assembly is not None and source is assembly.Document):
             # a body of the drawn document itself (a multibody part, a virtual component): its own item;
             # a single-body part's drawing lists the part by its document name (SolidWorks)
             name = base.Label
@@ -758,15 +764,15 @@ def bom_items(view, bom_type="Top-level only", grouping=CONFIG_GROUPING[0], filt
                         walk(getattr(c, "LinkedObject", None) or c, depth)     # Dissolve: its components instead
                         continue
                     if bom_type == "Top-level only":
-                        add(c, depth)
+                        add(c, depth, o)
                         continue
                     if BOM_NEVER_EXPAND and never_expand(c):     # $NEVER_EXPAND_IN_BOM: one item, not walked
-                        add(c, 0 if bom_type == "Flattened" else depth)
+                        add(c, 0 if bom_type == "Flattened" else depth, o)
                         continue
                     if bom_type == "Indented":
-                        add(c, depth)
+                        add(c, depth, o)
                     if bom_type == "Flattened":
-                        add(c, 0)
+                        add(c, 0, o)
                         walk(getattr(c, "LinkedObject", None) or c, 0)
                         continue
                     walk(getattr(c, "LinkedObject", None) or c, depth + 1)
@@ -781,7 +787,7 @@ def bom_items(view, bom_type="Top-level only", grouping=CONFIG_GROUPING[0], filt
                 except Exception as _fw_err:
                     _fw_log("drawtables.py:468", _fw_err)
                     continue
-                add(c, depth)
+                add(c, depth, o)
         else:
             add(o, depth)
     srcs = list(DV.source_shapes(view))
@@ -1427,15 +1433,39 @@ def _property_signature(view):
     return tuple(sorted(out))
 
 
+def _hole_signature(t, view):
+    """Drawing format plus geometry from every view used by the table.
+
+    A deeper blind cut need not move a single projected edge or change
+    the stock bounds. Shape identity is useful only within this session.
+    """
+    doc = t.Document
+    fmt = (DA._drawing_factor(doc), _hole_format(doc)[0],
+           _row(doc, "Hole Callout", "Show hole depth", True),
+           _row(doc, "Hole Callout", "Use per standard", True))
+    shapes = []
+    for v in [view] + [doc.getObject(name) for name, org, pk in more_sets(t)]:
+        if v is None or not _drawn(v):
+            # During opening or reprojection do not replace a complete
+            # spreadsheet with a partial one. Try again on the next tick.
+            return None
+        sources = tuple((o.Name, o.Shape.hashCode()) for o in DV.source_shapes(v) if hasattr(o, "Shape"))
+        rims = tuple(sorted((round(c.x, 8), round(c.y, 8), round(r, 8)) for _, c, r in DA.circles(v)))
+        shapes.append((v.Name, sources, rims))
+    return fmt, tuple(shapes), (id(doc), id(t))
+
+
 def table_signature(t, view):
     """model_signature, and for a weldment cut list its items themselves: the members' lengths can change while
     the view's bodies keep their size and faces (PC 11-11: frame edited to 280, the cut list kept 220)."""
+    if getattr(t, "SWTable", "") == "Hole":
+        return _hole_signature(t, view)
     sig = model_signature(view)
     if getattr(t, "SWTable", "") == "BOM":
         sig = sig + (_property_signature(view),)    # a part's Description, Part Number or BOM quantity edited
     if getattr(t, "SWTable", "") == "Bend":
         sig = sig + (bend_signature(view),)     # a bend moved or opened keeps the flat pattern's size
-    if getattr(t, "SWTable", "") in ("Hole", "Punch"):
+    if getattr(t, "SWTable", "") == "Punch":
         try:                                    # the rows come from the view's drawn circles: once the view
             sig = sig + (tuple(sorted((round(c[1].x, 3), round(c[1].y, 3), round(c[2], 3))   # has drawn
                                       for c in DA.circles(view))),)     # the edited model, update again
@@ -1590,16 +1620,28 @@ def auto_update_tables(doc):
         except Exception:
             continue
         key = (doc.Name, t.Name)
-        kept = getattr(t, "SWModelSignature", "")        # a bend table: what it was made for, kept in the file
-        if key not in _SIGS and not (kept and kept != repr(sig)):
+        if sig is None:
+            continue
+        kept = getattr(t, "SWModelSignature", "")
+        if t.SWTable == "Hole":
+            kept = getattr(t, "SWHoleFormat", "")
+            mismatch = bool(kept and kept != repr(sig[0]))
+            previous = _SIGS.get(key)
+            if previous is not None and previous[-1:] != sig[-1:]:
+                # A reopened document may reuse both names and the saved UUID.
+                # Its shape hashes cannot be compared with a previous session.
+                _SIGS.pop(key, None)
+        else:
+            mismatch = bool(kept and kept != repr(sig))
+        if key not in _SIGS and not mismatch:
             _SIGS[key] = sig
             continue
         if _SIGS.get(key) == sig:
             continue
-        _SIGS[key] = sig
         try:
             update_table(t)
             _keep_table_signature(t, sig)
+            _SIGS[key] = sig
             done.append(t)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: table update: %s\n" % error)
@@ -2414,36 +2456,9 @@ def ansi_drill(diameter_mm, tol=0.0006):
     return best[1] if best else ""
 
 
-def hole_rows(view, origin, control="Alpha", start="A", combine_sizes=False, combine_tags=False, picked=None,
-              ansi=False, header=True):
-    """TAG, X LOC, Y LOC, SIZE of the view's holes, measured from origin (view geometry). control "Alpha":
-    A1, A2, ... B1 by size (start: the first letter); "Numerical": 1, 2, 3 ... (start: the first number).
-    combine_sizes: SolidWorks' Combine same sizes, the size written once per size (with a QTY column).
-    combine_tags: Combine same tags, the holes of a size share one tag (A, B... or 1, 2...), its cell merged
-    over their rows (see tag_merges)."""
-    holes = []
-    every = [(c, r) for _i, c, r in DA.circles(view)]
-    for i, c, r in DA.circles(view):
-        if any((c - h[1]).Length < 1e-6 and abs(r - h[2]) < 1e-6 for h in holes):
-            continue
-        if DA.part_of_hole(view, c, r, every):
-            continue                       # a counterbore's rim: the hole is listed once, by its drill
-        if picked and not any((V(c.x, c.y, 0) - V(q.x, q.y, 0)).Length < 1e-3 for q in picked):
-            continue                       # SolidWorks' Holes box: only the picked holes
-        holes.append((i, c, r))
-    sizes = sorted({round(2 * r, 6) for _, _, r in holes})
-    rows = [["TAG", "X LOC", "Y LOC", "SIZE"] + (["QTY"] if combine_sizes else [])]
-    tags = []
-    numeric = control == "Numerical"
-    try:
-        n0 = int(start) if numeric else 0
-    except Exception:
-        n0 = 1
-    letter = (str(start) or "A")[:1].upper() if not numeric else "A"
-    if not letter.isalpha():
-        letter = "A"
-    count = n0
-    doc = getattr(view, "Document", None)
+def _hole_format(doc):
+    """Keep geometry, picks and drill identifiers in mm. Convert only the displayed lengths."""
+    from . import pmlength
     # SolidWorks writes locations and sizes at the document's dimension precision ("15.00", "⌀6.00 THRU" at the
     # default .12; drawings-land279); an explicit Tables > Hole precision wins
     digits = radius_digits(doc) if doc is not None else 2
@@ -2455,8 +2470,51 @@ def hole_rows(view, origin, control="Alpha", start="A", combine_sizes=False, com
         except (TypeError, ValueError):
             digits = 2
         digits = max(0, min(12, digits))
-    for si, size in enumerate(sizes):
-        same = sorted([h for h in holes if abs(2 * h[2] - size) < 1e-6], key=lambda h: (-h[1].y, h[1].x))
+    factor = DA._drawing_factor(doc) if doc is not None else 1.
+    return digits, lambda v: pmlength._shown(v / factor, digits, converted=factor != 1.)
+
+
+def hole_rows(view, origin, control="Alpha", start="A", combine_sizes=False, combine_tags=False, picked=None,
+              ansi=False, header=True, *, circles=None):
+    """TAG, X LOC, Y LOC, SIZE of the view's holes, measured from origin (view geometry). control "Alpha":
+    A1, A2, ... B1 by size (start: the first letter); "Numerical": 1, 2, 3 ... (start: the first number).
+    combine_sizes: SolidWorks' Combine same sizes, the size written once per size (with a QTY column).
+    combine_tags: Combine same tags, the holes of a size share one tag (A, B... or 1, 2...), its cell merged
+    over their rows (see tag_merges)."""
+    holes = []
+    measurements = DA.HoleMeasurements(view)
+    if circles is None:
+        circles = DA.circles(view)
+    every = [(c, r) for _i, c, r in circles]
+    for i, c, r in circles:
+        if any((c - h[1]).Length < 1e-6 and abs(r - h[2]) < 1e-6 for h in holes):
+            continue
+        if DA.part_of_hole(view, c, r, every, measurements=measurements):
+            continue                       # a counterbore's rim: the hole is listed once, by its drill
+        if picked and not any((V(c.x, c.y, 0) - V(q.x, q.y, 0)).Length < 1e-3 for q in picked):
+            continue                       # SolidWorks' Holes box: only the picked holes
+        holes.append((i, c, r))
+    rows = [["TAG", "X LOC", "Y LOC", "SIZE"] + (["QTY"] if combine_sizes else [])]
+    tags = []
+    numeric = control == "Numerical"
+    try:
+        n0 = int(start) if numeric else 0
+    except Exception:
+        n0 = 1
+    letter = (str(start) or "A").upper() if not numeric else "A"
+    if not letter.isalpha():
+        letter = "A"
+    count = n0
+    doc = getattr(view, "Document", None)
+    digits, fx = _hole_format(doc)
+    groups = {}
+    for i, c, r in sorted(holes, key=lambda h: (round(2 * h[2], 6), -h[1].y, h[1].x)):
+        # Equal drills can have different heads, threads or depths. Compare
+        # before rounding to the sheet precision, even if both read 0.38.
+        detail = DA.hole_text(view, c, r, 10, measurements=measurements)
+        key = (round(2 * r, 6), re.sub(r"^\d+X ", "", detail))
+        groups.setdefault(key, []).append((i, c, r))
+    for si, same in enumerate(groups.values()):
         for n, (i, c, r) in enumerate(same):
             if combine_tags:
                 tag = str(n0 + si) if numeric else letter
@@ -2465,13 +2523,13 @@ def hole_rows(view, origin, control="Alpha", start="A", combine_sizes=False, com
                 count += 1
             else:
                 tag = "%s%d" % (letter, n + 1)
-            text = DA.hole_text(view, c, r).replace("%.2w", "%.*f" % (digits, 2 * r)).replace("%%", "%")
+            text = DA.hole_text(view, c, r, digits, measurements=measurements)
+            text = text.replace("%.2w", fx(2 * r)).replace("%%", "%")
             text = re.sub(r"^\d+X ", "", text)      # one row per hole: the callout's "2X" count is not written
             if ansi:
                 drill = ansi_drill(2 * r)
                 if drill:
                     text += " (%s)" % drill
-            fx = lambda v: "%.*f" % (digits, 0.0 if abs(v) < 0.5 * 10 ** -digits else v)    # no "-0.00"
             row = [tag, fx(c.x - origin.x), fx(c.y - origin.y), text]
             if combine_sizes:
                 if n == 0:
@@ -2498,7 +2556,7 @@ def _next_start(tags, control):
         except Exception as _fw_err:
             _fw_log("drawtables.py:1765", _fw_err)
             return "1"
-    last = max(t.rstrip("0123456789") for t, c, r in tags)
+    last = max((t.rstrip("0123456789") for t, c, r in tags), key=lambda s: (len(s), s))
     return DV._next_letter(last)
 
 
@@ -2516,9 +2574,11 @@ def more_sets(t):
     return out
 
 
-def all_hole_rows(view, origin, more=(), **opts):
+def all_hole_rows(view, origin, more=(), *, places=None, **opts):
     """The rows of a Hole Table over its view and the views added with Next View (tags go on from view to view)."""
     rows, tags = hole_rows(view, origin, **opts)
+    if places is not None:
+        places.extend((view, tag) for tag in tags)
     doc = view.Document
     for name, org, picked in more:
         v = doc.getObject(name)
@@ -2528,11 +2588,22 @@ def all_hole_rows(view, origin, more=(), **opts):
         r2, t2 = hole_rows(v, org, **o2)
         rows += r2
         tags += t2
+        if places is not None:
+            places.extend((v, tag) for tag in t2)
     return rows, tags
 
 
+def _saved_slots(t):
+    if hasattr(t, "SWHoleSlots"):
+        return t.SWHoleSlots
+    # Older slot-aware tables saved a size string but no switch.
+    if any(len(row) > 3 and DA.slot_note(row[3]) for row in rows_of(t)[1:]):
+        return True
+    return None
+
+
 def hole_options(t):
-    return {"control": getattr(t, "SWHoleControl", "Alpha"), "start": getattr(t, "SWHoleStart", "A"),
+    return {"use_slots": _saved_slots(t), "control": getattr(t, "SWHoleControl", "Alpha"), "start": getattr(t, "SWHoleStart", "A"),
             "combine_sizes": getattr(t, "SWHoleCombineSizes", False),
             "combine_tags": getattr(t, "SWHoleCombineTags", False),
             "picked": list(getattr(t, "SWHolePicked", []) or []) or None,
@@ -2615,13 +2686,18 @@ def make_hole_table(page, view, origin, at, control="Alpha", start="A", combine_
                     combine_tags=False, datum="Vertex", picked=None, ansi=False, more=()):
     """A Hole Table of view's holes (picked: only those centres, view geometry; else all) measured from origin;
     more: Next View's [(view name, origin, picked)]."""
-    rows, tags = all_hole_rows(view, origin, more, control=control, start=start, combine_sizes=combine_sizes,
+    places = []
+    rows, _ = all_hole_rows(view, origin, more, places=places, control=control, start=start, combine_sizes=combine_sizes,
                                combine_tags=combine_tags, picked=picked, ansi=ansi)
     t = make_table(page, rows, at, "Hole Table%d" % (1 + len(
         [o for o in page.Document.Objects if getattr(o, "SWTable", "") == "Hole"])), "Hole",
         hole_widths(combine=combine_sizes))
     t.addProperty("App::PropertyString", "SWHoleView", "FreeCAD", "Hole Table view")
     t.SWHoleView = view.Name
+    from . import drawholeslots
+    t.addProperty("App::PropertyBool", "SWHoleSlots", "FreeCAD", "Group slot ends as one slot")
+    t.setPropertyStatus("SWHoleSlots", "Hidden")
+    t.SWHoleSlots = drawholeslots.enabled()
     t.addProperty("App::PropertyVector", "SWHoleOrigin", "FreeCAD", "Hole Table origin (view geometry)")
     t.SWHoleOrigin = origin
     keep_origin(t, view, origin)
@@ -2644,19 +2720,6 @@ def make_hole_table(page, view, origin, at, control="Alpha", start="A", combine_
         if HOLE_ORIGIN_DRAG:
             watch_hole_origins()
     # the tags beside the holes, as SolidWorks puts them
-    x0, y0 = D.view_position(view)
-    k = DV.view_scale(view)
-    n_first = len(hole_rows(view, origin, control=control, start=start, combine_sizes=combine_sizes,
-                            combine_tags=combine_tags, picked=picked)[1])
-    places = [(view, tg) for tg in tags[:n_first]]
-    rest = tags[n_first:]
-    for name, org, pk in more:
-        v2 = page.Document.getObject(name)
-        if v2 is None:
-            continue
-        n2 = len(hole_rows(v2, org, picked=pk or None)[1])
-        places += [(v2, tg) for tg in rest[:n2]]
-        rest = rest[n2:]
     for hv, (tag, c, r) in places:
         x0, y0 = D.view_position(hv)
         k = DV.view_scale(hv)
@@ -2723,20 +2786,9 @@ def _tag_hole(s):
 
 def hole_tag_places(t, view):
     """[(view, tag, centre, radius)] of every hole in the table now, over its view and Next View's views."""
-    opts = hole_options(t)
-    origin = hole_origin(t, view)
-    rows, tags = hole_rows(view, origin, **opts)
-    out = [(view, tg, c, r) for tg, c, r in tags]
-    doc = view.Document
-    for name, org, picked in more_sets(t):
-        v = doc.getObject(name)
-        if v is None:
-            continue
-        o2 = dict(opts, picked=picked or None, start=_next_start(tags, opts.get("control", "Alpha")), header=False)
-        r2, t2 = hole_rows(v, org, **o2)
-        tags += t2
-        out += [(v, tg, c, r) for tg, c, r in t2]
-    return out
+    places = []
+    all_hole_rows(view, hole_origin(t, view), more_sets(t), places=places, **hole_options(t))
+    return [(v, tg, c, r) for v, (tg, c, r) in places]
 
 
 def table_hole_tags(t, page=None):
@@ -3021,6 +3073,10 @@ class HoleTablePanel(D._Panel):
         self.hole_list = QtWidgets.QListWidget(box)
         self.hole_list.setObjectName("SWHoleList")
         self.hole_list.setMaximumHeight(110)
+        from . import pmlength
+        self.hole_list.setProperty(pmlength.KEEP, True)
+        self.hole_list._refresh_document_units = self._refresh_locations
+        pmlength.watch_view_editor(self.hole_list)
         lay.addWidget(self.hole_list)
         self.next_view = QtWidgets.QPushButton("Next View", box)
         self.next_view.setObjectName("SWHoleNextView")
@@ -3064,15 +3120,33 @@ class HoleTablePanel(D._Panel):
         if close:
             QtCore.QTimer.singleShot(0, self.accept)
 
+    def _refresh_locations(self, active=None, display=None, precision=None):
+        if active is not self.doc or not self.hole_list.count() or self.table is not None:
+            return
+        key = DA._drawing_factor(self.doc), _hole_format(self.doc)[0]
+        if key == getattr(self, "_location_format", None):
+            return
+        row = self.hole_list.currentRow()
+        scroll = self.hole_list.verticalScrollBar().value()
+        blocked = self.hole_list.blockSignals(True)
+        try:
+            self.refresh_holes()
+            self.hole_list.setCurrentRow(row)
+            self.hole_list.verticalScrollBar().setValue(scroll)
+        finally:
+            self.hole_list.blockSignals(blocked)
+
     def refresh_holes(self):
         self.hole_list.clear()
+        digits, fx = _hole_format(self.doc)
+        self._location_format = DA._drawing_factor(self.doc), digits
         for name, org, pk in self.more + ([(self.view.Name, self.origin, self.picked)] if self.view else []):
             v = self.doc.getObject(name)
             label = v.Label if v is not None else name
             if not pk:
                 self.hole_list.addItem("%s: all holes" % label)
             for q in pk:
-                self.hole_list.addItem("%s: hole at %g, %g" % (label, round(q.x - org.x, 2), round(q.y - org.y, 2)))
+                self.hole_list.addItem("%s: hole at %s, %s" % (label, fx(q.x - org.x), fx(q.y - org.y)))
         self.next_view.setVisible(self.view is not None and self.origin is not None)
 
     def pick_hole(self, v, p):
@@ -3086,8 +3160,22 @@ class HoleTablePanel(D._Panel):
         if hit is not None:
             c = hit[1]
             circle = V(c.x, c.y, 0)
+        from . import drawholeslots
+        use_slots = self.KIND == "Hole" and drawholeslots.enabled()
+        if use_slots:
+            slots = drawholeslots.slots(DA, v)
+            if circle is not None:
+                # Either cap toggles the same centre that the table lists.
+                circle = next((mid for mid, key, caps in slots
+                               if any((circle - cap).Length < 1e-3 for cap in caps)), circle)
         if circle is None:
-            self.picked = [c for i, c, r in DA.circles(v)]
+            # Selection is by centre. Separate drill and head rims at
+            # the same point should toggle together and appear only once.
+            self.picked = [mid for mid, key, caps in slots] if use_slots else []
+            rims = DA.round_edges(v)["holes"] if use_slots else DA.circles(v)
+            for i, c, r in rims:
+                if not any((c - q).Length < 1e-3 for q in self.picked):
+                    self.picked.append(c)
             self.say("All holes of the face picked. Pick more holes, Next View, or click where the table goes.")
         else:
             same = [q for q in self.picked if (q - circle).Length < 1e-3]
@@ -5365,7 +5453,18 @@ def remember_signature(t):
         prop = TABLE_VIEW.get(getattr(t, "SWTable", ""))
         view = t.Document.getObject(getattr(t, prop, "") or "") if prop else None
         if view is not None:
-            _SIGS[(t.Document.Name, t.Name)] = table_signature(t, view)
+            sig = table_signature(t, view)
+            if sig is None:
+                return
+            _SIGS[(t.Document.Name, t.Name)] = sig
+            if t.SWTable == "Hole":
+                # Keep only the stable format in the file, so reopening can
+                # detect a unit change made just before the drawing closed.
+                if "SWHoleFormat" not in t.PropertiesList:
+                    t.addProperty("App::PropertyString", "SWHoleFormat", "FreeCAD", "Format of the hole table")
+                    t.setPropertyStatus("SWHoleFormat", "Hidden")
+                if t.SWHoleFormat != repr(sig[0]):
+                    t.SWHoleFormat = repr(sig[0])
         if getattr(t, "SWTable", "") == "CutList":
             part = cut_list_part(t)
             if part is not None:
@@ -5401,3 +5500,17 @@ try:    # SolidWorks: table templates keep the table's look; every table PM offe
     _fw_tabletmpl.install(_fw_sys.modules[__name__])
 except Exception as _fw_err:
     _fw_log("drawtables.py:tabletmpl install", _fw_err)
+
+
+# A saved table can refresh as soon as its view loads, before the first
+# sheet-scale timer. Install the row provider once the module is complete.
+from . import drawholeslots as _fw_hole_rows
+_fw_hole_rows._wrap_tables(DA)
+
+
+for _hook in _pending_annotation_hooks:
+    try:
+        _hook(DA)
+    except Exception as _fw_err:
+        _fw_log("drawtables.py:install " + _hook.__module__, _fw_err)
+del _pending_annotation_hooks

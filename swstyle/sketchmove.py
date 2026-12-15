@@ -434,7 +434,7 @@ def copy(sketch, entities, placement, keep_relations=False):
     _helpers.hide_new(sketch, first_geo)
     sketch.solve()
     if outside:
-        _add_if_copy_only(sketch, outside, set(mapping.values()))
+        _add_if_copy_only(sketch, outside, mapping)
     return mapping
 
 
@@ -455,15 +455,25 @@ def _where(geo):
     return out
 
 
-def _add_if_copy_only(sketch, items, copies):
+def _add_if_copy_only(sketch, items, mapping):
     """fix310: each relation from the copy to the rest of the sketch stays only when, solved, nothing but
     the copy moved (and the sketch still solves)."""
     def bad():
         return len(sketch.ConflictingConstraints) + len(sketch.RedundantConstraints)
+
+    def same(coords, geo):
+        other = _where(geo)
+        return len(coords) == len(other) and all(abs(a-b) < 1e-6 for a, b in zip(coords, other))
+
+    copies = set(mapping.values())
     sketch.solve()
     base = bad()
     for c in items:
-        before = {g: _where(geo) for g, geo in enumerate(sketch.Geometry) if g not in copies}
+        # Trial solving may already have moved the source and its neighbours.
+        # Removing a rejected relation does not put their coordinates back.
+        # Save each trial separately so earlier valid relations survive.
+        saved = [geo.clone() for geo in geomkeep.read(sketch)]
+        before = {g: _where(geo) for g, geo in enumerate(saved) if g not in copies}
         try:
             i = sketch.addConstraint(c)
         except Exception as _fw_err:
@@ -472,14 +482,17 @@ def _add_if_copy_only(sketch, items, copies):
         ok = sketch.solve() == 0 and bad() <= base
         if ok:
             geos = sketch.Geometry
-            ok = all(len(v) == len(_where(geos[g])) and all(abs(a - b) < 1e-6 for a, b in zip(v, _where(geos[g])))
-                     for g, v in before.items())
+            ok = all(same(v, geos[g]) for g, v in before.items())
+            # The solver can also leave the originals alone by collapsing a
+            # translated line back onto its source. Reject only new overlaps.
+            if ok:
+                ok = not any(isinstance(saved[src], Part.LineSegment)
+                             and same(before[src], geos[dst]) and not same(before[src], saved[dst])
+                             for src, dst in mapping.items())
         if not ok:
-            try:
-                sketch.delConstraint(i)
-                sketch.solve()
-            except Exception as _fw_err:
-                _fw_log("sketchmove.py:copy drop", _fw_err)
+            sketch.delConstraint(i)
+            sketch.Geometry = saved
+            sketch.solve()
 
 
 def _block_hv(sketch, mapping):
@@ -523,6 +536,17 @@ def _tidy(args):
     if kind == "PointOnObject" and len(rest) >= 4:
         return [kind, rest[0], rest[1], rest[2]]
     return args
+
+
+class _DeltaBox(unitbox.UnitSpinBox):
+    """Show mm in the editable value. A fixed Qt suffix is reinserted
+    after each keystroke, so entering units manually produced 10mmmm.
+    """
+    def textFromValue(self, value):
+        return super().textFromValue(value) + "mm"
+
+    def _value_of(self, text):
+        return unitbox.parse(text, unit="mm")
 
 
 class _EntitiesPage(sketchtoolpm.ToolPage):
@@ -590,8 +614,8 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
     def follow(self, point):
         pass
 
-    def number(self, g, value, suffix, low, high, tip):
-        box = unitbox.UnitSpinBox(g.body)
+    def number(self, g, value, suffix, low, high, tip, box_type=unitbox.UnitSpinBox):
+        box = box_type(g.body)
         box.setRange(low, high)
         box.setDecimals(3)
         box.setSuffix(suffix)
@@ -660,21 +684,37 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
     def changed(self, *args):
         if self._filling:
             return
-        self.undo_work()
+        # Between From and To the next preview immediately replaces the
+        # previous one. Recompute once at its new location, without pumping
+        # another mouse event in the middle of the current event handler.
+        tracking = getattr(self, "_hover", None) is not None and self._follows()
+        self.undo_work(refresh=not tracking)
         if not self.entities or not self.ready():
             return
-        self.begin()
         try:
             placement = self.placement()
+            # Opening X/Y, choosing the same point twice or typing zero
+            # must not detach neighbours or add a coincident duplicate.
+            # Test after undo_work so resetting a nonzero preview restores
+            # the original constraints and does not create an Undo entry.
+            target = placement if self.COPY else _power(placement, self.times)
+            if target.Base.Length < 1e-9 and abs(math.remainder(target.Rotation.Angle, 2*math.pi)) < 1e-12:
+                if tracking:
+                    sketchtoolpm._refresh(self.sketch, update_gui=False)
+                self.show_note("", False)
+                return
+            self.begin()
             if self.COPY:
                 for k in range(1, self.times + 1):
                     copy(self.sketch, self.entities, _power(placement, k), self.keep.isChecked())
             else:
-                move(self.sketch, self.entities, _power(placement, self.times), self.keep.isChecked())
+                move(self.sketch, self.entities, target, self.keep.isChecked())
         except Exception as error:
+            if tracking:
+                sketchtoolpm._refresh(self.sketch, update_gui=False)
             self.show_note("Could not %s: %s" % (self.VERB.lower(), error), True)
             return
-        sketchtoolpm._refresh(self.sketch)
+        sketchtoolpm._refresh(self.sketch, update_gui=not tracking)
         bad = list(self.sketch.ConflictingConstraints) + list(self.sketch.RedundantConstraints)
         self.show_note("This over-defines the sketch." if bad else "", bool(bad))
 
@@ -807,7 +847,10 @@ class _FreeClick(QtCore.QObject):
                     QtCore.QTimer.singleShot(0, lambda: alive(page) and page.wants_point()
                                              and page.point_picked(point, None))
             elif t == QtCore.QEvent.MouseMove and not event.buttons():
-                page.follow(self._sketch_point(obj, event.pos()))
+                # Rotation and From/To are the only pages with live
+                # pointer previews. Click-only pages still snap on release.
+                if hasattr(page, "_follows") and page._follows():
+                    page.follow(self._sketch_point(obj, event.pos()))
         except Exception as _fw_err:
             _fw_log("sketchmove.py:399", _fw_err)
         return False
@@ -826,6 +869,82 @@ class MovePage(_EntitiesPage):
     ICON = "SKETCH_MOVE_ENTITIES"
     PIXMAP = "Sketcher_Translate"
     TRANSACTION = "Move Entities"
+    _outline = None
+
+    def _remove_outline(self):
+        entry, self._outline = self._outline, None
+        if entry is not None:
+            try:
+                graph, node, _ = entry
+                if graph.findChild(node) >= 0:
+                    graph.removeChild(node)
+            except Exception as err:
+                _fw_log("sketchmove.py:remove outline", err)
+
+    def closing(self):
+        self._remove_outline()
+        super().closing()
+
+    def changed(self, *args):
+        super().changed(*args)
+        if self._filling or self.COPY:
+            return
+        try:
+            if self._open and self._snapshot is not None:
+                self._show_origin()
+            else:
+                self._remove_outline()
+        except Exception as err:
+            self._remove_outline()
+            _fw_log("sketchmove.py:preview outline", err)
+
+    def _show_origin(self):
+        """Faint original curves during Move, including joined ends that follow."""
+        from .fwsketch.dragwatch import outline, drag_ghost_wanted
+        if not drag_ghost_wanted():
+            self._remove_outline()
+            return
+        before = self._snapshot[0]
+        after = self.sketch.Geometry
+        candidates = set(self.entities)
+        if self.keep.isChecked():
+            candidates.update(tie[2] for tie in _outside_ties(self.sketch, self.entities))
+        curves = {}
+        for i in sorted(candidates):
+            original = outline(before[i])
+            current = outline(after[i])
+            if original and len(original) == len(current) and any(
+                    math.dist(p, q) > 1e-7 for p, q in zip(original, current)):
+                curves[i] = original
+        ids = tuple(curves)
+        # During pointer follow the originals stay in the same place.
+        if self._outline is not None and self._outline[2] == ids:
+            return
+        self._remove_outline()
+        if not curves:
+            return
+        from pivy import coin
+        gui = Gui.getDocument(self.doc.Name)
+        graph = gui.activeView().getSceneGraph()
+        matrix = gui.EditingTransform
+        pts = [tuple(matrix.multVec(App.Vector(x, y, 0))) for line in curves.values() for x, y in line]
+        node = coin.SoSeparator()
+        pick = coin.SoPickStyle()
+        pick.style = coin.SoPickStyle.UNPICKABLE
+        light = coin.SoLightModel()
+        light.model = coin.SoLightModel.BASE_COLOR
+        color = coin.SoBaseColor()
+        color.rgb = (0.71, 0.70, 0.94)
+        style = coin.SoDrawStyle()
+        style.lineWidth = 1.5
+        xyz = coin.SoCoordinate3()
+        xyz.point.setValues(0, len(pts), pts)
+        lines = coin.SoLineSet()
+        lines.numVertices.setValues(0, len(ids), [len(line) for line in curves.values()])
+        for child in (pick, light, color, style, xyz, lines):
+            node.addChild(child)
+        graph.addChild(node)
+        self._outline = graph, node, ids
 
     def parameters(self, g):
         self.from_to = QtWidgets.QRadioButton("From/To", g.body)
@@ -842,8 +961,8 @@ class MovePage(_EntitiesPage):
         g.content.addWidget(self.points)
         g.content.addWidget(self.by_xy)
         form = QtWidgets.QFormLayout()
-        self.dx = self.number(g, 0.0, " mm", -1e6, 1e6, "Distance along X")
-        self.dy = self.number(g, 0.0, " mm", -1e6, 1e6, "Distance along Y")
+        self.dx = self.number(g, 0.0, "", -1e6, 1e6, "Distance along X", _DeltaBox)
+        self.dy = self.number(g, 0.0, "", -1e6, 1e6, "Distance along Y", _DeltaBox)
         form.addRow("ΔX:", self.dx)
         form.addRow("ΔY:", self.dy)
         g.content.addLayout(form)
@@ -862,6 +981,13 @@ class MovePage(_EntitiesPage):
                 label.setVisible(not ft)
         self._show_points()
         self.changed()
+        if not ft:
+            QtCore.QTimer.singleShot(0, self._focus_x)
+
+    def _focus_x(self):
+        if alive(self.dx) and self.dx.isVisible() and self.entities and not self._filling:
+            self.dx.setFocus(QtCore.Qt.OtherFocusReason)
+            self.dx.lineEdit().selectAll()
 
     def _show_points(self):
         if not self.from_to.isChecked():
@@ -891,9 +1017,13 @@ class MovePage(_EntitiesPage):
     def placed(self):
         return not self.from_to.isChecked() or self._to_point is not None
 
+    def _follows(self):
+        return (bool(self.entities) and self.from_to.isChecked() and self._base_point is not None
+                and self._to_point is None)
+
     def follow(self, point):
         """After the base point, the entities ride with the pointer until the To click."""
-        if self.from_to.isChecked() and self._base_point is not None and self._to_point is None and self.entities:
+        if self._follows():
             if self._hover is not None and (self._hover - point).Length < 1e-9:
                 return
             self._hover = point

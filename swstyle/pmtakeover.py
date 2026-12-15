@@ -234,6 +234,40 @@ def kind_of(feature):
     return None
 
 
+def _hold_later_features(body, feature):
+    """Hold downstream work before opening Edit Feature.
+
+    Std_ToggleFreeze closes the active transaction. Running it inside a
+    preview would leave Cancel with no transaction to abort.
+    """
+    from . import freezebar, rollbackhold
+    if App.getActiveTransaction():
+        return []
+    later = rollbackhold.below_bar(body)
+    if not later or feature in later:
+        return []
+    hold = [obj for obj in later if not freezebar.frozen(obj)]
+    if hold:
+        try:
+            freezebar._toggle(hold)
+        except Exception:
+            _release_later_features(hold)
+            raise
+    return hold
+
+
+def _release_later_features(hold):
+    from . import freezebar
+    while hold:
+        obj = hold.pop()
+        try:
+            if freezebar.frozen(obj):
+                freezebar._toggle([obj])
+            obj.touch()
+        except (RuntimeError, ReferenceError) as error:
+            _fw_log("pmtakeover.py:release later features", error)
+
+
 def edit_panel(feature):
     """The FreeWorks page for an existing mirror or pattern (FreeCAD's or FreeWorks' own), filled
     from it: the same page Create opened. Shown by open_edit, or by the feature's own setEdit."""
@@ -257,8 +291,12 @@ def edit_panel(feature):
         panel.pattern = feature
     panel.before = feature.BaseFeature
     panel.edited = feature
-    doc.openTransaction("Edit " + feature.Label)
+    hold = _hold_later_features(body, feature)
     try:
+        if kind == "mirror":
+            panel._begin_mirror("Edit " + feature.Label)
+        else:
+            panel._begin_pattern("Edit " + feature.Label)
         panel.opened = True
         # never delete the feature being edited when its picks are cleared
         panel._drop = lambda: None
@@ -268,12 +306,20 @@ def edit_panel(feature):
         hook_escape(panel)
         close = panel._close
 
-        def close_and_reset():
-            close()
+        def close_and_reset(external=False):
+            try:
+                if external:
+                    close(external=True)
+                else:
+                    close()
+            finally:
+                _release_later_features(hold)
             try:
                 # an own feature's Edit Feature went through FreeCAD's edit mode: leave it
                 gdoc = Gui.getDocument(doc.Name)
                 edit = gdoc.getInEdit()
+                if external and getattr(edit, "Object", None) is not feature:
+                    return
                 if edit is not None and getattr(edit, "Object", None) is not None:
                     gdoc.resetEdit()
             except Exception as _fw_err:
@@ -285,6 +331,7 @@ def edit_panel(feature):
             doc.abortTransaction()
         except Exception:
             pass
+        _release_later_features(hold)
         raise
 
 

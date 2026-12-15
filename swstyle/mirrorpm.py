@@ -215,6 +215,116 @@ def check(plane, features, whole, faces=(), solids=()):
     return None
 
 
+def _pocket_wall(seed, mirror):
+    """Find the single, unchanged cylindrical seed wall on the final solid."""
+    import Part
+    from . import filletpm
+    if seed is None or seed.TypeId != "PartDesign::Pocket" or seed.BaseFeature is None:
+        return None
+    base, result, final = seed.BaseFeature.Shape, seed.Shape, mirror.Shape
+    if max(s.countElement("Face") for s in (base, result, final)) > 512:
+        return None
+    walls = [f for f in filletpm.new_faces(base, result) if isinstance(f.Surface, Part.Cylinder)]
+    if len(walls) != 1:
+        return None
+    wall = walls[0]
+    centre, area, cyl = wall.CenterOfMass, wall.Area, wall.Surface
+    for face in final.Faces:
+        other = face.Surface
+        if (isinstance(other, Part.Cylinder) and abs(other.Radius - cyl.Radius) < 1.e-6
+                and (face.CenterOfMass - centre).Length < 1.e-6
+                and other.Axis.cross(cyl.Axis).Length < 1.e-6 and abs(face.Area - area) < 1.e-5):
+            rims = [e for e in face.Edges if e.isClosed() and isinstance(e.Curve, Part.Circle)]
+            if len(rims) == 2:
+                return face, rims
+    return None
+
+
+def _wall_node(body, pair, rgb):
+    """Shade only visible wall triangles. Both rim outlines show through the stock."""
+    face, rims = pair
+    frame = body.getGlobalPlacement().toMatrix()
+    # An intact cylindrical pocket has matching circular ends. Sample one
+    # ring and translate it, keeping the seam aligned even on reversed edges.
+    # Retain the trimmed face tessellation for walls pierced by other cuts.
+    if len(face.Wires) == 1 and len(face.Edges) == 3:
+        rise = rims[1].Curve.Location - rims[0].Curve.Location
+        ring = rims[0].discretize(Number=129)
+        points = ring + [p + rise for p in ring]
+        triangles = [tri for i in range(128) for tri in
+                     ((i, i + 1, i + 129), (i + 1, i + 130, i + 129))]
+    else:
+        points, triangles = face.copy().tessellate(0.01)
+    if not triangles:
+        return None
+    group = coin.SoSeparator()
+    group.setName("FWMirrorSource")
+    light = coin.SoLightModel()
+    light.model = coin.SoLightModel.BASE_COLOR
+    color = coin.SoBaseColor()
+    color.rgb.setValue(*rgb)
+    offset = coin.SoPolygonOffset()
+    offset.factor, offset.units = -1.0, -2.0
+    coords = coin.SoCoordinate3()
+    coords.point.setValues(0, len(points), [tuple(frame.multVec(v)) for v in points])
+    mesh = coin.SoIndexedFaceSet()
+    ids = [index for i, j, k in triangles for index in (i, j, k, -1)]
+    mesh.coordIndex.setValues(0, len(ids), ids)
+    lines = coin.SoLineSet()
+    lines.numVertices.setValues(0, 2, [65, 65])
+    path = coin.SoCoordinate3()
+    path.point.setValues(0, 130, [tuple(frame.multVec(v)) for rim in rims for v in rim.discretize(Number=65)])
+    depth = coin.SoDepthBuffer()
+    depth.function.setValue(coin.SoDepthBuffer.ALWAYS)
+    depth.write = False
+    for child in (light, color, offset, coords, mesh, depth, path, lines):
+        group.addChild(child)
+    return group
+
+
+def source_highlight(mirror, names):
+    """A tree pick also marks the original pocket, without selecting the seed."""
+    if coin is None:
+        return None
+    seed = mirror.BaseFeature
+    native = mirror.TypeId in ("PartDesign::Mirrored", "PartDesign::PolarPattern")
+    features = mirror.Originals if native else mirror.Features
+    if list(features) != [seed]:
+        return None
+    pair = _pocket_wall(seed, mirror)
+    if not pair:
+        return None
+    node = _wall_node(mirror.getParentGeoFeatureGroup(), pair, (1.0, 0.65, 0.92))
+    if node is None:
+        return None
+    import Part
+    frame = mirror.getParentGeoFeatureGroup().getGlobalPlacement().toMatrix()
+    points = []
+    for name in names:
+        face = mirror.Shape.getElement(name)
+        if isinstance(face.Surface, Part.Cylinder):
+            for edge in face.Edges:
+                if edge.isClosed() and isinstance(edge.Curve, Part.Circle):
+                    points.extend(tuple(frame.multVec(v)) for v in edge.discretize(Number=65))
+    if points:
+        # At this point the group is in outline mode. The selected wall
+        # remains FreeCAD's own selection, with just its rims added here.
+        blue = coin.SoBaseColor()
+        blue.rgb.setValue(0.35, 0.66, 0.98)
+        path = coin.SoCoordinate3()
+        path.point.setValues(0, len(points), points)
+        lines = coin.SoLineSet()
+        count = len(points) // 65
+        lines.numVertices.setValues(0, count, [65] * count)
+        for child in (blue, path, lines):
+            node.addChild(child)
+    overlay = _Ghost()
+    if overlay.root is not None:
+        overlay.source.addChild(node)
+        return overlay
+    return None
+
+
 class _Ghost:
     """Partial preview: the copies drawn see-through over the part as it was."""
 
@@ -229,6 +339,11 @@ class _Ghost:
             style = coin.SoPickStyle()
             style.style = coin.SoPickStyle.UNPICKABLE
             self.root.addChild(style)
+            self.guides = coin.SoSeparator()
+            self.guides.setName("FWMirrorPlanes")
+            self.root.addChild(self.guides)
+            self.source = coin.SoSeparator()
+            self.root.addChild(self.source)
             self.body = coin.SoSeparator()
             self.root.addChild(self.body)
             self.view.getSceneGraph().addChild(self.root)
@@ -238,6 +353,7 @@ class _Ghost:
     def show(self, shapes):
         if self.root is None:
             return
+        self.source.removeAllChildren()
         self.body.removeAllChildren()
         if not shapes:
             return
@@ -325,6 +441,32 @@ class _PickBox(QtWidgets.QWidget):
             label.setEnabled(False)
             lay.addWidget(label)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.key == "bodies" and not getattr(self, "_fold_checked", False):
+            self._fold_checked = True
+            QtCore.QTimer.singleShot(0, self._default_fold)
+
+    def _default_fold(self):
+        # 26.3 can expose showHide without the expandable property checked
+        # by the page-wide fold helper. Only initialize an empty group once.
+        try:
+            from . import pmlayout, propertymanager
+            if current() is not self.panel or self.list.count() or not self.list.isVisible():
+                return
+            group = self.parentWidget()
+            while group is not None and not group.inherits("QSint::ActionGroup"):
+                group = group.parentWidget()
+            if group is None or group.property("expandable") is not None:
+                return
+            key = (TITLE, "Bodies to Mirror")
+            if (not propertymanager.FOLDS.get(key, False) and pmlayout._group_open(group)
+                    and not propertymanager._settling(group)):
+                propertymanager.settle_fold(group)
+                pmlayout._show_hide(group)
+        except RuntimeError:
+            return  # page already closed
+
     def eventFilter(self, watched, event):
         if not isinstance(event, QtCore.QEvent):
             return False        # a stale PySide wrapper (QLayoutItem etc.) can arrive here
@@ -338,6 +480,21 @@ class _PickBox(QtWidgets.QWidget):
         for n in names:
             self.list.addItem(n)
         pmboxes.mark(self.list, active, need=(self.key == "plane" and not names))
+
+
+# Session-only display state. Keep no document wrappers or saved properties.
+_FULL_PREVIEWS = {}
+
+
+def _remember_preview(feature, full):
+    from . import patterns
+    key = patterns._stamp(feature)
+    if key is not None:
+        _FULL_PREVIEWS.pop(key, None)
+        if full:
+            _FULL_PREVIEWS[key] = True
+            if len(_FULL_PREVIEWS) > 256:
+                _FULL_PREVIEWS.pop(next(iter(_FULL_PREVIEWS)))
 
 
 class MirrorPanel:
@@ -400,13 +557,15 @@ class MirrorPanel:
         # SolidWorks has no Message box here: what is missing shows above the first pick box
         self.message = QtWidgets.QLabel("", first)
         self.message.setObjectName("SWMirrorMessage")
+        self.message.destroyed.connect(self._page_destroyed)
         self.message.setWordWrap(True)
         first.layout().insertWidget(0, self.message)
         # SolidWorks: Mirror seed only under the secondary plane, greyed until one is picked (pkg125)
         self.seed_only = QtWidgets.QCheckBox("Mirror seed only", self.boxes["plane2"])
         self.seed_only.setObjectName("SWMirrorSeedOnly")
-        self.seed_only.setToolTip("Mirror only the original features about the secondary plane, not the first copy")
-        self.seed_only.setVisible(False)
+        # The secondary pick enables this option. Keep the prerequisite visible.
+        self.seed_only.setProperty("fw_keep_grey", True)
+        self.seed_only.setEnabled(False)
         self.seed_only.toggled.connect(lambda on: self.update())
         seed_row = QtWidgets.QHBoxLayout()
         seed_row.setContentsMargins(30, 0, 0, 0)       # in line with the box (SolidWorks 2024)
@@ -463,6 +622,9 @@ class MirrorPanel:
 
     # --- picks
     def addSelection(self, doc, name, sub, pnt):
+        from . import freezebar
+        if freezebar.selecting():
+            return
         if doc != self.doc.Name:
             return
         try:
@@ -783,6 +945,15 @@ class MirrorPanel:
         return (plane in self.body.Group and plane.TypeId == "PartDesign::Plane"
                 and bool(support) and support[0][0] == plane)
 
+    def _begin_mirror(self, title):
+        if not self.opened:
+            previous = App.getActiveTransaction()
+            self.doc.openTransaction(title)
+            self.opened = True
+            step = App.getActiveTransaction()
+            if step and step != previous and step[0] == title:
+                self._own_step = step
+
     def _make(self, native_pattern=False):
         from . import patterns
         from swfiles.native_pattern_mirror import create, is_pattern_mirror
@@ -794,9 +965,7 @@ class MirrorPanel:
             else:
                 self._drop()
         if self.mirror is None:
-            if not self.opened:
-                self.doc.openTransaction(TITLE)
-                self.opened = True
+            self._begin_mirror(TITLE)
             self.before = self.body.Tip
             if native_pattern:
                 from . import naming
@@ -831,11 +1000,11 @@ class MirrorPanel:
         if self.plane is None:
             return out
         try:
-            point, normal = patterns.mirror_plane(*self.plane)
+            point, normal = patterns.mirror_plane(*self.plane, body=self.body)
             from swfiles.native_pattern_mirror import is_pattern_mirror, removed_material
             if is_pattern_mirror(self.mirror):
                 return [removed_material(self.mirror.BaseFeature).mirror(point, normal)]
-            planes2 = [patterns.mirror_plane(*self.plane2)] if self.plane2 is not None else []
+            planes2 = [patterns.mirror_plane(*self.plane2, body=self.body)] if self.plane2 is not None else []
             tools = []
             for f in self.features:
                 shape = patterns._tool_shape(f) if hasattr(f, "AddSubShape") else None
@@ -936,8 +1105,7 @@ class MirrorPanel:
                 _fw_log("mirrorpm.py:753", _fw_err)
         self.free_made = self.free_made[:len(sources)]
         if not self.opened and sources:
-            self.doc.openTransaction(TITLE)
-            self.opened = True
+            self._begin_mirror(TITLE)
         point, normal = patterns.mirror_plane(*self.plane)
         ok = True
         for k, src in enumerate(sources):
@@ -988,6 +1156,13 @@ class MirrorPanel:
         return self.ref_seeds
 
     def update(self):
+        edited = getattr(self, "edited", None)
+        if edited is not None and not getattr(self, "_preview_restored", False):
+            from . import patterns
+            self._preview_restored = True
+            if patterns._stamp(edited) in _FULL_PREVIEWS:
+                with QtCore.QSignalBlocker(self.partial):
+                    self.full.setChecked(True)
         missing = check(self.plane, list(self.features) + list(self.free), self.whole, self.faces, self.solids)
         from swfiles.native_pattern_mirror import is_pattern_mirror
         native_pattern = self._native_pattern_selection()
@@ -995,6 +1170,7 @@ class MirrorPanel:
             self.ok = False
             self.message.setText(missing or "Select the original datum plane and the linear pattern, optionally followed by its Pocket.")
             self.message.setStyleSheet(_error_css())
+            self._plane_guides()
             self._preview()
             self._show()
             return
@@ -1073,8 +1249,140 @@ class MirrorPanel:
                 self.ok = True
                 self._colour(m)
                 self._apply_scope(m)
+        self._plane_guides()
         self._preview()
         self._show()
+
+    def _plane_bounds(self, plane):
+        """Fit an origin plane to the seed in its own coordinates, even on a moved body."""
+        from . import planes
+        if self.before is None or planes.is_datum(plane) or planes.manual_box(plane):
+            return None
+        box = self.before.Shape.BoundBox
+        if not box.isValid():
+            return None
+        world = plane.getGlobalPlacement()
+        frame = world.inverse().multiply(self.body.getGlobalPlacement())
+        corners = [frame.multVec(App.Vector(x, y, z)) for x in (box.XMin, box.XMax)
+                   for y in (box.YMin, box.YMax) for z in (box.ZMin, box.ZMax)]
+        def span(values):
+            low, high = min(values), max(values)
+            pad = max(0.05 * (high - low), 0.5)
+            return low - pad, high + pad
+        u = world.Rotation.multVec(App.Vector(1, 0, 0))
+        v = world.Rotation.multVec(App.Vector(0, 1, 0))
+        return (world.Base, u, v) + span([p.x for p in corners]) + span([p.y for p in corners])
+
+    def _plane_guides(self):
+        # Selection is cleared after each pick. Keep the chosen planes visible
+        # in the unpickable overlay until the page closes or the pick is removed.
+        if self.ghost.root is None:
+            return
+        try:
+            from . import planes, treehover
+            guides = self.ghost.guides
+            guides.removeAllChildren()
+            picked = []
+            for pair in (self.plane, self.plane2):
+                if pair and not pair[1] and is_datum_plane(pair[0]) and pair[0] not in picked:
+                    picked.append(pair[0])
+            if not picked or not planes.enabled():
+                return
+            for plane in picked:
+                if treehover.drawn() == (plane.Document.Name, plane.Name):
+                    treehover.clear()
+            fitted = {p.Name: self._plane_bounds(p) for p in picked}
+            shape = planes._read(planes.inventor(picked, fitted=fitted))
+            depth = coin.SoDepthBuffer()
+            depth.function.setValue(coin.SoDepthBuffer.ALWAYS)
+            depth.write = False
+            guides.addChild(depth)
+            guides.addChild(shape)
+        except Exception as error:
+            _fw_log("mirrorpm.py:plane guide", error)
+
+    def _cut_rims(self, mirror, partial):
+        """Outline the finished pocket walls, never the untrimmed Through All tool."""
+        if self.ghost.root is None:
+            return False
+        try:
+            import Part
+            from . import filletpm
+            seed = self.before
+            tool = seed.AddSubShape
+            if (tool.isNull() or tool.countElement("Face") != 3 or
+                    not any(isinstance(f.Surface, Part.Cylinder) for f in tool.Faces)):
+                return False
+            # Toggling Full/Partial changes only the overlays. Reuse at most
+            # one pair for this panel, invalidated by any changed input or frame.
+            shapes = (seed.BaseFeature.Shape, seed.Shape, mirror.Shape, tool)
+            place = self.body.getGlobalPlacement()
+            view_key = (tuple(place.Base), place.Rotation.Q, Gui.getMainWindow().devicePixelRatioF())
+            saved = getattr(self, "_cut_cache", None)
+            if (saved is None or saved[0] != view_key or
+                    not all(a.isSame(b) and a.Orientation == b.Orientation for a, b in zip(shapes, saved[1]))):
+                self._cut_cache = (view_key, shapes, {})
+            nodes = self._cut_cache[2]
+            if partial in nodes:
+                outline, source = nodes[partial]
+                self.ghost.show([])
+                self.ghost.body.addChild(outline)
+                if source is not None:
+                    self.ghost.source.addChild(source)
+                return True
+            pairs = [(shapes[1], shapes[2])]
+            if not partial:
+                pairs.append((shapes[0], shapes[1]))
+            points, lengths = [], []
+            frame = self.body.getGlobalPlacement().toMatrix()
+            for base, result in pairs:
+                if max(base.countElement("Face"), result.countElement("Face")) > 512:
+                    return False
+                walls = [face for face in filletpm.new_faces(base, result)
+                         if isinstance(face.Surface, Part.Cylinder)]
+                if not walls:
+                    return False
+                for wall in walls:
+                    rims = [e for e in wall.Edges if e.isClosed() and isinstance(e.Curve, Part.Circle)]
+                    if len(rims) != 2 or len(lengths) >= 64:
+                        return False
+                    for rim in rims:
+                        loop = rim.discretize(Number=65)
+                        points.extend(tuple(frame.multVec(v)) for v in loop)
+                        lengths.append(len(loop))
+            node = coin.SoSeparator()
+            node.setName("FWMirrorCutRims")
+            color = coin.SoBaseColor()
+            color.rgb.setValue(1.0, 0.91, 0.08)
+            style = coin.SoDrawStyle()
+            style.lineWidth = 1.5 * Gui.getMainWindow().devicePixelRatioF()
+            depth = coin.SoDepthBuffer()
+            depth.function.setValue(coin.SoDepthBuffer.ALWAYS)
+            depth.write = False
+            coords = coin.SoCoordinate3()
+            coords.point.setValues(0, len(points), points)
+            lines = coin.SoLineSet()
+            lines.numVertices.setValues(0, len(lengths), lengths)
+            for child in (color, style, depth, coords, lines):
+                node.addChild(child)
+            self.ghost.show([])
+            self.ghost.body.addChild(node)
+            source = None
+            if partial:
+                try:
+                    pair = _pocket_wall(seed, mirror)
+                    if pair:
+                        source = _wall_node(self.body, pair, (0.0, 0.68, 1.0))
+                        if source is not None:
+                            self.ghost.source.addChild(source)
+                except Exception as error:
+                    _fw_log("mirrorpm.py:source wall", error)
+                    return True
+            nodes[partial] = (node, source)
+            return True
+        except Exception as error:
+            _fw_log("mirrorpm.py:cut preview", error)
+            return False
 
     def _preview(self):
         """Partial preview: the part as it was with the copies as a ghost; Full: the result."""
@@ -1084,8 +1392,22 @@ class MirrorPanel:
             if m is None or not self.ok:
                 self.ghost.show([])
                 return
+            if (self.before is not None and self.before.TypeId == "PartDesign::Pocket"
+                    and self.features == [self.before] and not self.faces and not self.whole
+                    and not self.solids and not self.free):
+                if self._cut_rims(m, partial):
+                    m.ViewObject.Visibility = False
+                    self.before.ViewObject.Visibility = True
+                    return
+                # For other single pockets, show the real result in either mode.
+                partial = False
             if partial:
-                self.ghost.show(self.copies())
+                copies = self.copies()
+                frame = self.body.getGlobalPlacement()
+                if not frame.isIdentity():
+                    for copy in copies:
+                        copy.Placement = frame.multiply(copy.Placement)
+                self.ghost.show(copies)
                 m.ViewObject.Visibility = False
                 if self.before is not None:
                     self.before.ViewObject.Visibility = True
@@ -1156,8 +1478,9 @@ class MirrorPanel:
             return ["%s@%s" % (sub, obj.Label) if sub else obj.Label]
         self.boxes["plane"].fill(name(self.plane), self.active == "plane")
         self.boxes["plane2"].fill(name(self.plane2), self.active == "plane2")
-        # shown only with a secondary plane (a greyed box would be a dead control)
-        self.seed_only.setVisible(self.plane2 is not None)
+        self.seed_only.setEnabled(self.plane2 is not None)
+        self.seed_only.setToolTip("Mirror only the original features about the secondary plane, not the first copy"
+                                  if self.plane2 is not None else "Select a secondary mirror plane first.")
         self.boxes["features"].fill([f.Label for f in self.features] + [f.Label for f in self._ref_seeds()],
                                     self.active == "features")
         self.boxes["faces"].fill([n for pick in self.faces for n in name(pick)], self.active == "faces")
@@ -1199,9 +1522,34 @@ class MirrorPanel:
     def getStandardButtons(self):
         return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
 
-    def _close(self):
+    def _page_destroyed(self, *args):
+        # A direct closeDialog bypasses both accept and reject. Wait for
+        # Qt to finish deleting the page before touching the document.
+        if not getattr(self, "_finished", False):
+            QtCore.QTimer.singleShot(0, self._abandoned)
+
+    def _abandoned(self):
+        if getattr(self, "_finished", False):
+            return
+        self._finished = True
+        try:
+            step = getattr(self, "_own_step", None)
+            if (step and current() in (None, self) and self.doc in App.listDocuments().values()
+                    and self.doc.HasPendingTransaction and step == App.getActiveTransaction()):
+                self._rollback()
+        except Exception as error:
+            _fw_log("mirrorpm.py:abandoned mirror", error)
+        finally:
+            self._close(external=True)
+
+    def _close(self, external=False):
         global _current
-        _current = None
+        self._finished = True
+        if external:
+            self.ok = self.opened = False
+        if _current is self:
+            _current = None
+        self._cut_cache = None
         self.ghost.remove()
         for w in self._views:
             try:
@@ -1213,7 +1561,8 @@ class MirrorPanel:
             Gui.Selection.removeObserver(self)
         except Exception as _fw_err:
             _fw_log("mirrorpm.py:1009", _fw_err)
-        Gui.Control.closeDialog()
+        if not external:
+            Gui.Control.closeDialog()
 
     def accept(self):
         if not self.ok:
@@ -1245,10 +1594,16 @@ class MirrorPanel:
         except Exception as _fw_err:
             _fw_log("mirrorpm.py:1031", _fw_err)
         self.doc.commitTransaction()
+        _remember_preview(self.mirror, self.full.isChecked())
         self._close()
         return True
 
     def reject(self):
+        self._rollback()
+        self._close()
+        return True
+
+    def _rollback(self):
         from . import patternpm
         names = patternpm._names(self.mirror, getattr(self, "edited", None))
         if self.opened:
@@ -1262,8 +1617,6 @@ class MirrorPanel:
             self.body.Tip.ViewObject.Visibility = True
         except Exception as _fw_err:
             _fw_log("mirrorpm.py:1045", _fw_err)
-        self._close()
-        return True
 
 
 def _alive_panel(panel):
@@ -1438,6 +1791,10 @@ def preselected(doc):
     """What was picked before the tool, in order. A feature picked in the tree and then one of its
     own edges or faces in the view stay two picks, as in SolidWorks: FreeCAD's resolved selection
     folds them into one entry (the edge only), so the complete selection is read first."""
+    from . import fmtree
+    row = fmtree.history_row()
+    if row is not None and row.Document is doc:
+        return [(row, "")]
     picks = []
     try:
         entries = [e for e in Gui.Selection.getCompleteSelection() if getattr(e, "Object", None) is not None

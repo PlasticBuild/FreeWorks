@@ -932,8 +932,9 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
             return
         a = self._anchor_point() if self.entities and self.show_count.isChecked() else None
         if a is None:
-            c.anchor = None
-            c.hide()
+            # Detach both setters before hiding the focused editor. A late
+            # editingFinished must not apply to a different selection.
+            c.set_rows([], None)
             return
         if spacing is None:
             spacing = _spacing(self.count.value(), self.angle.value(), self.equal.isChecked())
@@ -954,6 +955,11 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
         else:
             self.angle.setValue(value * (n - 1))
 
+    def accept(self):
+        if self._take_pattern_edits([self.view_callout] if self.view_callout is not None else []):
+            return super().accept()
+        return False
+
     def finish(self):
         from . import patternedit
         patternedit.remember(self)
@@ -970,7 +976,7 @@ class CircularPatternPage(sketchtoolpm.ToolPage):
         if c is not None:
             try:
                 c.timer.stop()
-                c.hide()
+                c.set_rows([], None)
                 c.deleteLater()
             except Exception as _fw_err:
                 _fw_log("sketchpattern.py:707", _fw_err)

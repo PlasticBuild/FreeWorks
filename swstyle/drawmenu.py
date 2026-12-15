@@ -26,7 +26,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import rcmenus
-from .widgets import alive
+from .widgets import alive, watch_target
 
 Qt = QtCore.Qt
 RES = 10.0         # TechDraw's scene units per mm (Rez::guiX); scene y runs down
@@ -1641,7 +1641,7 @@ def hook_pick_bar():
         out = original_attach(self, *args, **named)
         try:
             vp = _drawing_viewport(self.shell)      # a drawing's page: clicks there bring the bar too
-            if vp is not None and vp not in self._watched:
+            if watch_target(vp, self) and vp not in self._watched:
                 vp.installEventFilter(self)
                 self._watched.append(vp)
         except Exception as error:
@@ -1679,7 +1679,7 @@ class DrawMenu(QtCore.QObject):
             if view.inherits("QOpenGLWidget"):
                 continue
             vp = view.viewport()
-            if vp is None or vp in self._watched:
+            if not watch_target(vp, self) or vp in self._watched:
                 continue
             vp.installEventFilter(self)
             self._watched.append(vp)

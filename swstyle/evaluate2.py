@@ -897,7 +897,9 @@ def measured_value(obj):
             except Exception as _fw_err:
                 _fw_log("evaluate2.py:673", _fw_err)
     units = measure.Units(obj.Unit or "Millimeters", 6)
-    lines, _draw = measure.measure(shapes, units, obj.ArcMode or measure.ARC_MODES[0])
+    # A saved delta remains a delta regardless of the live XYZ toggle.
+    xyz = obj.Measurement in ("Delta X", "Delta Y", "Delta Z")
+    lines, _draw = measure.measure(shapes, units, obj.ArcMode or measure.ARC_MODES[0], xyz=xyz)
     for n, v in lines:
         if n == obj.Measurement:
             x = units.value(v)

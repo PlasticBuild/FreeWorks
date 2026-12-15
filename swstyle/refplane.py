@@ -196,8 +196,17 @@ def datum_ref(obj, sub, body):
                 return obj, sub         # the same coordinates: FreeCAD attaches to it as it is
         for o in body.Group:
             if o.TypeId == "PartDesign::SubShapeBinder" and getattr(o, "FwDatumRef", "") == obj.Name:
+                # Do not change an existing binder that another feature may
+                # already reference by its old, reordered edge numbers.
+                if centerlines and getattr(o, "MakeFace", False):
+                    continue
                 return o, sub
         binder = body.newObject("PartDesign::SubShapeBinder", "Reference")
+        if centerlines and hasattr(binder, "MakeFace"):
+            # Making wires from touching construction lines can swap Edge1
+            # and Edge2 and merge coincident endpoints. Retain the original
+            # compound so a pick still refers to the same line and vertex.
+            binder.MakeFace = False
         owner = obj.getParentGeoFeatureGroup()
         holders = []
         up = body.getParentGeoFeatureGroup()
@@ -216,6 +225,8 @@ def datum_ref(obj, sub, body):
         binder.recompute()
         try:
             binder.ViewObject.Visibility = False
+            if centerlines and hasattr(binder.ViewObject, "ShowInTree"):
+                binder.ViewObject.ShowInTree = False
         except Exception as _fw_err:
             _fw_log("refplane.py:datum_ref-hide", _fw_err)
         return binder, sub
@@ -840,6 +851,7 @@ class _RefBox(QtWidgets.QWidget):
             else:
                 suffix, top, dec, k = "°", 360.0, 3, 1.0
             self._k = k
+            self.value.setProperty("swmm", k)
             if self.value.decimals() != dec:
                 self.value.setDecimals(dec)
             if self.value.suffix() not in (suffix, {" mm": "mm", " in": "in", "°": "deg"}.get(suffix)):   # pkg106: each setter re-renders the edit

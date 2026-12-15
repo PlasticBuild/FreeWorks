@@ -127,7 +127,47 @@ def ribbon_button(shell, key):
     return None, None
 
 
-def menu_path(bar, name):
+def menu_locations(bar):
+    """First menu label for each command in the currently populated menus.
+
+    A single search can display many duplicate labels. Walk the live menus
+    once for the whole result list, in the same order as menu_path. Store
+    text only so opening or replacing a menu cannot leave stale QActions.
+    """
+    from . import keys
+    found = {}
+    if bar is None:
+        return found
+    groups = [(name, getattr(cls, "MENU", "")) for name, cls in keys.COMMANDS
+              if hasattr(cls, "GetCommands")]
+
+    def walk(menu, path):
+        for action in menu.actions():
+            sub = action.menu()
+            names = (action.objectName(), action.data())
+            if sub is None:
+                for name in names:
+                    if isinstance(name, str) and name:
+                        found.setdefault(name, path)
+                continue
+            label = action.text().replace("&", "")
+            next_path = path + " > " + label
+            for group, title in groups:
+                if group in names or (title and label == title):
+                    # Some group commands have anonymous QAction children.
+                    count = sum(not a.isSeparator() for a in sub.actions())
+                    for name in keys.group_commands(group)[:count]:
+                        found.setdefault(name, next_path)
+            walk(sub, next_path)
+
+    for action in bar.actions():
+        menu = action.menu()
+        if menu is not None:
+            walk(menu, action.text().replace("&", ""))
+    return found
+
+
+def menu_path(bar, name, populate=True):
     """[QAction, ...] from the menu bar down to the action of FreeCAD command name, or []."""
     def group_entry(action, sub):
         # a group command's submenu (View > Set Current View As): its entries carry no command name
@@ -146,7 +186,7 @@ def menu_path(bar, name):
         return []
 
     def walk(menu, trail):
-        if menu.objectName().startswith("SWMenu_"):
+        if populate and menu.objectName().startswith("SWMenu_"):
             try:
                 menu.aboutToShow.emit()      # the SolidWorks menus fill themselves as they open
             except Exception as _fw_err:

@@ -43,11 +43,12 @@ TICK = 1000
 S = "-"                                # a separator
 
 
-def _new_action(menu, text):
+def _new_action(menu, text, insert=True):
     """menu.addAction(text), with the QAction made here: PySide can hand back a stale layout-item wrapper from
     menu.addAction ("'QLayoutItem' object has no attribute 'setCheckable'"), and the rest of the menu was left out."""
     action = (getattr(QtGui, "QAction", None) or QtWidgets.QAction)(text, menu)
-    menu.addAction(action)
+    if insert:
+        menu.addAction(action)
     return action
 
 
@@ -1279,7 +1280,9 @@ def _add_item(menu, item):
     if cmd is not None:
         if cmd.key.startswith("MacroBtn_") or item.label == cmd.label:
             display = i18n.command_label(cmd)
-    act = _new_action(menu, _label(display if display is not None else i18n.tr(item.label), item.key))
+    # Configure first. A menu receives an ActionChanged event for
+    # each property set on an action that already belongs to it.
+    act = _new_action(menu, _label(display if display is not None else i18n.tr(item.label), item.key), insert=False)
     act.setProperty("swSourceLabel", item.label)
     pic = item.icon if item.icon is not None and not item.icon.isNull() else _menu_icon(item.label)
     from . import menunoicon, menurowart
@@ -1305,6 +1308,7 @@ def _add_item(menu, item):
         act.setData(item.command)
     if getattr(item, "catkey", None):
         act.setProperty("swCatKey", item.catkey)        # tooltips-1126
+    menu.addAction(act)
     return act
 
 

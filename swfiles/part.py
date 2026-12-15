@@ -781,6 +781,10 @@ def rebuild_tree(doc, tree, bodies, base, quiet=False, *, exact_configuration=Fa
                 r.ref, r.ref_vol = ref, abs(ref.Volume)
         final = r.tip_shape()
         err = float("inf") if sheet else r.mismatch(final)
+        # A noisy intersection can exceed the smaller solid. The symmetric
+        # difference cannot be less than the absolute volume difference.
+        if not sheet and r.ref is not None and final is not None and not final.isNull():
+            err = max(err, abs(abs(final.Volume) - r.ref_vol))
         good = err <= TOLERANCE * r.ref_vol
         failed = [row for row in r.log if row["status"] in ("failed", "not rebuilt", "deferred")]
         # a fillet OpenCASCADE cannot roll, or a modelled thread, only changes details: keep the

@@ -35,11 +35,8 @@ def V(p):
 def arc_through_three_points(a, b, c):
     """The arc from a to b through c (arcThroughThreePoints): (centre, radius, start angle of a,
     signed sweep from a passing c), None when the three are in a line."""
-    d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]))
     size = max(length(sub(b, a)), length(sub(c, a)), length(sub(c, b)))
-    if abs(d) < 1e-7 * max(1.0, size):
-        return None
-    centre = geom.circumcenter(a, b, c)
+    centre = geom.circumcenter(a, b, c, min_det=1e-7 * max(1.0, size))
     if centre is None:
         return None
     radius = length(sub(a, centre))
@@ -137,24 +134,29 @@ def add_arc_slot(sketch, method, pieces, reversed_, construction=False, add_geom
     return first
 
 
+class _UnsolvedSlot(Exception):
+    """The slot failed its own solve inside the placement transaction."""
+
+
 def drop_redundant(sketch, since):
     """With the centre arc in, a reversed slot's own concentric relation (the first one it adds,
     at index since) is implied: take it out when the solver finds the set redundant. The solver
     does not always name that one, so it is the one taken out, and only when that clears it."""
-    sketch.solve()
+    status = sketch.solve()
     if not list(sketch.RedundantConstraints):
-        return
+        return status
     c = sketch.Constraints[since]
     if c.Type != "Coincident":
-        return
+        return status
     sketch.delConstraint(since)
-    sketch.solve()
+    status = sketch.solve()
     if list(sketch.RedundantConstraints):
         sketch.addConstraint(c)      # not that: put it back as it was
-        sketch.solve()
+        status = sketch.solve()
+    return status
 
 
-def add_centre_arc(sketch, pieces, first, add_geometry=None, since=None):
+def add_centre_arc(sketch, pieces, first, add_geometry=None, since=None, dimensions=False):
     """SolidWorks' construction centre arc of an arc slot: round the slot's centre, from one cap
     centre to the other (tester SK7-06: no curved centerline). Returns its geo id, or None."""
     add_geometry = add_geometry or (lambda g, c: sketch.addGeometry(g, c))
@@ -168,7 +170,7 @@ def add_centre_arc(sketch, pieces, first, add_geometry=None, since=None):
     cs = [C("Coincident", g, I.MID, first, I.MID)]     # one add: each add solves and redraws (review 1119 perf2)
     ends = {}
     for cap in (first + 1, first + 2):
-        q = sketch.Geometry[cap].Center
+        q = sketch.getPoint(cap, I.MID)
         ends[cap] = I.START if (sketch.getPoint(g, I.START) - q).Length <= (sketch.getPoint(g, I.END) - q).Length else I.END
     # one end on a hidden line from the slot centre to its cap centre, not Coincident with it: the
     # cap centres are already as far from the slot centre, so a second Coincident is one equation
@@ -180,30 +182,28 @@ def add_centre_arc(sketch, pieces, first, add_geometry=None, since=None):
     else:
         cs.append(C("Coincident", g, ends[first + 1], first + 1, I.MID))
     cs.append(C("Coincident", g, ends[first + 2], first + 2, I.MID))
+    if dimensions:
+        # The preview already gives both dimensions. Include them in the
+        # centre arc batch rather than solving the whole sketch twice more.
+        cs.append(C("Radius", g, rc))
+        cs.append(C("Distance", first + 1, I.START, first + 1, I.END, 2 * r))
     sketch.addConstraint(cs)
+    if dimensions and len(pieces) == 3:
+        # Both cap ends meet at the centre. Width is then determined by
+        # the driving path radius and must be a reference dimension.
+        sketch.setDriving(sketch.ConstraintCount - 1, False)
     if line is not None:
         helpers.hide_helper_relations(sketch, line)
     if since is not None:
-        drop_redundant(sketch, since)    # leaves the sketch solved (review 1119 perf3: one solve less)
+        status = drop_redundant(sketch, since)
     else:
-        sketch.solve()
-    if list(sketch.RedundantConstraints) or list(sketch.ConflictingConstraints):
-        sketch.delGeometries(sorted([g] + ([line] if line is not None else [])))   # rather no centre arc than a slot the solver complains about
-        sketch.solve()
-        return None
+        status = sketch.solve()
+    # Failed convergence can have empty conflict and redundancy lists.
+    # Deleting the centre arc alone could leave an unsolved outline behind.
+    if status or list(sketch.RedundantConstraints) or list(sketch.ConflictingConstraints):
+        raise _UnsolvedSlot
     R.mark_solved(sketch)
     return g
-
-
-def add_arc_slot_dimensions(sketch, first, centre_arc):
-    """The Slot page's Add dimensions on an arc slot: the centre arc's radius and the slot width."""
-    try:
-        if centre_arc is not None:
-            sketch.addConstraint(Sketcher.Constraint("Radius", centre_arc, sketch.Geometry[centre_arc].Radius))
-        cap = sketch.Geometry[first + 1]
-        sketch.addConstraint(Sketcher.Constraint("Distance", first + 1, I.START, first + 1, I.END, 2 * cap.Radius))
-    except Exception as e:
-        App.Console.PrintLog("FreeCAD arc slot dimensions: %s\n" % e)
 
 
 class ArcSlotTool(SketchTool):
@@ -230,8 +230,12 @@ class ArcSlotTool(SketchTool):
         self.start_angle_backup = 0.0
         self.end_angle = 0.0
         self.arc_angle = 0.0
+        self._last_sweep = 0.0
         self.reversed = False
         self.pieces = []
+        self.width_warning = ""
+        self._failed_width = None
+        self._width_token = object()
         self.sug = [[], [], []]
 
     # --- the pointer ---------------------------------------------------------------------------
@@ -269,12 +273,19 @@ class ArcSlotTool(SketchTool):
             self.sug[1] = self.seek(pos, (0.0, 0.0))
             return self.sug[1]
         if self.state == self.THIRD:
-            if self.radius > EPS:
-                self.end_point = add(self.centre, mul(unit(sub(pos, self.centre)), self.radius))
-            self.r = self.radius / 10.0 if self.method == ARC_ENDS else self.radius * 1.2
             self.start_angle = self.start_angle_backup
-            cursor_angle = math.atan2(pos[1] - self.centre[1], pos[0] - self.centre[0])
-            self.arc_angle = geom.center_arc_angle(self.start_angle, cursor_angle, self.arc_angle)
+            self.arc_angle = geom.center_arc_pick(self.centre, self.start_angle, pos, self._last_sweep)
+            if not self.arc_angle:
+                self.end_point = None
+                self.r = 0.0
+                self.pieces = []
+                self.sug[2] = []
+                self.preview([])
+                self.readout(pos, "Pick a different end direction.")
+                return []
+            self._last_sweep = self.arc_angle
+            self.end_point = add(self.centre, mul(unit(sub(pos, self.centre)), self.radius))
+            self.r = self.radius / 10.0 if self.method == ARC_ENDS else self.radius * 1.2
             self._reverse_if_necessary()
             self._preview()
             self.readout(pos, fmt_angle(math.degrees(self.arc_angle)))
@@ -289,7 +300,7 @@ class ArcSlotTool(SketchTool):
         else:
             self.r = length(sub(pos, self.centre))
         self._preview()
-        self.readout(pos, "R = %s" % fmt_length(self.r))
+        self.readout(pos, self.width_warning or "R = %s" % fmt_length(self.r))
         return []
 
     def _move_three_point(self, p, px):
@@ -310,9 +321,11 @@ class ArcSlotTool(SketchTool):
         if self.state == self.THIRD:
             found = arc_through_three_points(self.start, self.end_point, pos)
             if found is None:
-                self.arc_angle = 0.0
+                self.centre = None
+                self.arc_angle = self.radius = self.r = 0.0
+                self.pieces = []
                 self.preview([], construction=[[self.start, self.end_point]])
-                self.readout(pos, "")
+                self.readout(pos, "Pick a point off the line.")
                 return []
             self.centre, self.radius, self.start_angle, self.arc_angle = found
             self.start_angle_backup = self.start_angle
@@ -323,7 +336,7 @@ class ArcSlotTool(SketchTool):
             return []
         self.r = min(self.radius, abs(self.radius - length(sub(pos, self.centre))))
         self._preview()
-        self.readout(pos, "R = %s" % fmt_length(self.r))
+        self.readout(pos, self.width_warning or "R = %s" % fmt_length(self.r))
         return []
 
     def _reverse_if_necessary(self):
@@ -338,15 +351,52 @@ class ArcSlotTool(SketchTool):
     def _shape(self):
         if self.radius < EPS or abs(self.arc_angle) < EPS:
             return []
-        if self.state == FOURTH and self.method != FLAT_ENDS and self.r < EPS:
-            return []
+        self.width_warning = ""
+        if self.method != FLAT_ENDS:
+            spacing = length(sub(self.start, self.end_point))
+            if geom.slot_ends_overlap(self.arc_angle, spacing, self.r):
+                if self.state == FOURTH:
+                    self.width_warning = "The slot ends overlap. Pick a smaller width."
+                    return []
+                # Width is still only a suggestion while choosing the sweep.
+                self.r = spacing * 0.25
+            if self.state == FOURTH:
+                if self._failed_width == self.r:
+                    self.width_warning = "The sketch could not solve this slot. Try a different width."
+                    return []
+                self._failed_width = None
+                if self.r <= 1e-7 or EPS < self.radius - self.r <= 1e-7:
+                    self.width_warning = "The slot edge is too small. Pick a different width."
+                    return []
+            if self.r < EPS:
+                return []
         return arc_slot_shape(self.method, self.centre, self.start, self.end_point, self.radius, self.r,
                               self.start_angle, self.end_angle, self.reversed)
 
     def _preview(self):
         self.pieces = self._shape()
         points = [self.centre] if self.centre is not None else []
-        self.preview([piece_points(piece) for piece in self.pieces], points=points)
+        if self.width_warning:
+            path = geom.arc_points(self.centre, self.radius, self.start_angle, abs(self.arc_angle))
+            self.preview([], construction=[path], points=points + [self.start, self.end_point])
+        else:
+            self.preview([piece_points(piece) for piece in self.pieces], points=points)
+
+    def pending_width_target(self):
+        if self.state == FOURTH and self.method in (ARC_ENDS, THREE_POINT):
+            return self._width_token
+
+    def accept_width(self, width):
+        """The panel specifies the full width, independent of the hover point."""
+        if self.pending_width_target() is None:
+            raise ValueError("Finish picking the slot path first.")
+        if width > 2 * self.radius + 1e-9:
+            raise ValueError("The slot width cannot exceed the path diameter.")
+        self.r = min(width * 0.5, self.radius)
+        before = self.sketch.GeometryCount
+        self.on_click(self.decision)
+        if self.sketch.GeometryCount == before:
+            raise ValueError(self.width_warning or "Choose a different slot width.")
 
     # --- the clicks ----------------------------------------------------------------------------
     def on_click(self, d):
@@ -384,10 +434,8 @@ class ArcSlotTool(SketchTool):
             since = len(sk.Constraints)
             first = add_arc_slot(sk, method, pieces, reversed_, self.construction, self.add_geometry)
             if method in (THREE_POINT, ARC_ENDS):
-                centre_arc = add_centre_arc(sk, pieces, first, self.add_geometry, since)
                 from .slot import slot_add_dimensions
-                if slot_add_dimensions():
-                    add_arc_slot_dimensions(sk, first, centre_arc)
+                add_centre_arc(sk, pieces, first, self.add_geometry, since, slot_add_dimensions())
             if method == THREE_POINT:
                 self.add_relations(sugs[0], first + 1, I.MID)
                 self.add_relations(sugs[1], first + 2, I.MID)
@@ -402,7 +450,19 @@ class ArcSlotTool(SketchTool):
             # solved by transaction() right after (review 1119 perf3: one solve a tool action)
             return first
 
-        first = self.transaction("Add sketch arc slot", body)
+        before = len(self.created)
+        try:
+            first = self.transaction("Add sketch arc slot", body)
+        except _UnsolvedSlot:
+            # transaction() has aborted the document changes. Keep the
+            # previous placements, and stay on width for the next pick.
+            del self.created[before:]
+            sk.solve()
+            self.snapper.sketch_changed()
+            self._failed_width = self.r
+            self._preview()
+            self.readout(d.position, self.width_warning)
+            return
         self.select_new(range(first, first + len(pieces)))
         self.finish_or_continue()
 

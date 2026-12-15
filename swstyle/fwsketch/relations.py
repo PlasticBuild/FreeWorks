@@ -38,10 +38,11 @@ _NAMES = {"Symmetric": "Midpoint", "MidpointOf": "Midpoint", "PointOnObject": "O
 
 
 class Suggestion:
-    __slots__ = ("type", "geo", "pos")
+    __slots__ = ("type", "geo", "pos", "ellipse_tangent_jump")
 
-    def __init__(self, type, geo=I.GEO_UNDEF, pos=I.NONE):
+    def __init__(self, type, geo=I.GEO_UNDEF, pos=I.NONE, *, ellipse_tangent_jump=False):
         self.type, self.geo, self.pos = type, geo, pos
+        self.ellipse_tangent_jump = ellipse_tangent_jump
 
     def __repr__(self):
         return "Suggestion(%s, %s, %s)" % (self.type, self.geo, self.pos)
@@ -271,7 +272,7 @@ def from_decision(snapper, d, target, direction):
             if not S.is_model_geo(d.geo):
                 # on a model edge SolidWorks keeps the end on the edge (Coincident) and adds no
                 # Tangent, even where the line meets it tangent (tester E14B-03, rib line to a crown)
-                out.append(Suggestion("Tangent", d.geo))
+                out.append(Suggestion("Tangent", d.geo, ellipse_tangent_jump=d.ellipse_tangent_jump))
     elif w == S.NORMAL_POINT:
         if vertex:
             out.append(Suggestion("PointOnObject", d.geo))
@@ -452,6 +453,8 @@ class Pending:
         t = self.type
         if t in ("Horizontal", "Vertical") and self.second == I.GEO_UNDEF:
             return Sketcher.Constraint(t, self.first)
+        if t == "Perpendicular" and self.first_pos in START_OR_END:
+            return Sketcher.Constraint(t, self.first, self.first_pos, self.second)
         if t in ("Parallel", "Perpendicular", "Equal"):
             return Sketcher.Constraint(t, self.first, self.second)
         if t == "Symmetric":
@@ -496,6 +499,8 @@ def generate(pending, suggestions, geo1, pos1, geometry_of):
                 tan.first_pos, tan.second_pos = p1, pos2
             else:
                 pending.append(Pending("Coincident", g1, p1, geo2, pos2))
+        elif t == "CenterOnLine":
+            pending.append(Pending("PointOnObject", geo2, I.MID, g1))
         elif t == "PointOnObject":
             if p1 == I.NONE:
                 g1, geo2 = geo2, g1
@@ -524,6 +529,16 @@ def generate(pending, suggestions, geo1, pos1, geometry_of):
         elif t in ("Parallel", "Perpendicular"):
             if geo2 == I.GEO_UNDEF or g1 == I.GEO_UNDEF or geo2 == g1:
                 continue
+            if (t == "Perpendicular" and p1 in START_OR_END
+                    and isinstance(geometry_of(g1), Part.LineSegment)
+                    and isinstance(geometry_of(geo2), (Part.Ellipse, Part.ArcOfEllipse))):
+                # The endpoint form enforces contact and normal direction
+                # together. Edge-to-edge perpendicular is not equivalent.
+                contact = next((c for c in pending if c.type == "PointOnObject" and c.first == g1
+                                and c.first_pos == p1 and c.second == geo2), None)
+                if contact is not None:
+                    contact.type = "Perpendicular"
+                    continue
             pending.append(Pending(t, g1, I.NONE, geo2))
         elif t == "Tangent":
             geom1, geom2 = geometry_of(g1), geometry_of(geo2)
@@ -531,6 +546,15 @@ def generate(pending, suggestions, geo1, pos1, geometry_of):
                 continue
             conic = (Part.Ellipse, Part.ArcOfEllipse, Part.ArcOfParabola, Part.ArcOfHyperbola)
             if isinstance(geom1, conic) or isinstance(geom2, conic):
+                # A Quick Snap can finish before the tool commits. Only
+                # promote the contact on the endpoint that actually jumped.
+                if (s.ellipse_tangent_jump and p1 in START_OR_END and isinstance(geom1, Part.LineSegment)
+                        and isinstance(geom2, (Part.Ellipse, Part.ArcOfEllipse))):
+                    contact = next((c for c in pending if c.type == "PointOnObject" and c.first == g1
+                                    and c.first_pos == p1 and c.second == geo2), None)
+                    if contact is not None:
+                        contact.type = "Tangent"
+                    continue
                 # FwTangentSnapCurves: a line end snapped onto an ellipse's or a conic's tangent point gets
                 # endpoint-to-curve Tangent (FreeCAD solves that one); edge-to-edge stays left out
                 on_end = next((c for c in pending if c.type == "PointOnObject" and c.involves(g1) and c.involves(geo2)

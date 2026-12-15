@@ -127,8 +127,69 @@ def regions(sketch):
     return out
 
 
+def _clear_corner(first, second):
+    """Two straight segments meeting at a right or obtuse angle
+    cannot intersect again. Allow only roundoff at a shared endpoint. Defer acute angles to OCC.
+    """
+    if first is None or second is None:
+        return False
+    for i, p in enumerate(first):
+        for j, q in enumerate(second):
+            if math.dist(p, q) <= 1e-10:
+                a, b = first[1-i], second[1-j]
+                return (a[0]-p[0])*(b[0]-p[0]) + (a[1]-p[1])*(b[1]-p[1]) <= 0
+    return False
+
+
+def _clearly_separate(sketch):
+    """Only reject crossings when XY bounds or simple shared corners prove
+    separation. Use the original sketch geometry, as _local does. No cache.
+    """
+    gap = 1e-5
+    boxes = []
+    try:
+        for i, g in enumerate(sketch.Geometry):
+            if sketch.getConstruction(i) or g.TypeId == "Part::GeomPoint":
+                continue
+            if isinstance(g, Part.LineSegment):
+                a, b = g.StartPoint, g.EndPoint
+                if a.z != 0 or b.z != 0 or (b-a).Length < gap:
+                    return False
+                ends = ((a.x, a.y), (b.x, b.y))
+                box = min(a.x,b.x), max(a.x,b.x), min(a.y,b.y), max(a.y,b.y)
+            elif isinstance(g, Part.Circle):
+                p, r = g.Center, g.Radius
+                if r < gap:
+                    return False
+                ends = None
+                box = p.x-r, p.x+r, p.y-r, p.y+r
+            else:
+                return False
+            if not all(math.isfinite(v) and abs(v) < 1e7 for v in box):
+                return False
+            boxes.append((*box, ends))
+    except (AttributeError, RuntimeError, TypeError, ValueError, IndexError):
+        return False
+    if not boxes:
+        return False
+    active = []
+    for left, right, bottom, top, ends in sorted(boxes, key=lambda b: b[0]):
+        active = [row for row in active if row[0]+gap >= left]
+        if len(active) > 64:
+            return False  # bound the work for a column of aligned holes
+        for _, low, high, other in active:
+            if high+gap < bottom or low > top+gap:
+                continue
+            if not _clear_corner(ends, other):
+                return False
+        active.append((right, bottom, top, ends))
+    return True
+
+
 def crossing(sketch):
     """True when sketch geometry crosses or overlaps (SolidWorks then asks for contours)."""
+    if _clearly_separate(sketch):
+        return False
     edges = _local(sketch).Edges
     if len(edges) < 2:
         return False
@@ -137,6 +198,11 @@ def crossing(sketch):
     except Exception:
         return False
     return len(pieces.Edges) > len(edges)
+
+
+def _needs_contours(picks, feature, sketch):
+    """Only partition the plane when the tool may need a contour selection."""
+    return bool(not picks and (not feature.isValid() or crossing(sketch)) and regions(sketch))
 
 
 def region_at(faces, point):
@@ -1269,7 +1335,7 @@ class Contours(QtCore.QObject):
         self.box.destroyed.connect(lambda *a, s=self: s.closed())
         self.fill()
         sketch = sketch_of(feature)
-        waiting = not self.picks and regions(sketch) and (not feature.isValid() or crossing(sketch))
+        waiting = _needs_contours(self.picks, feature, sketch)
         self.header.setChecked(bool(self.picks or waiting))
         self.opened(self.header.isChecked())
         if not self.header.isChecked() and _no_body(feature) and App.GuiUp:

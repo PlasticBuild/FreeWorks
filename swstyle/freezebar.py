@@ -107,10 +107,28 @@ def bar(body):
     return last
 
 
+_selecting = False
+
+
+def selecting():
+    """Std_ToggleFreeze is temporarily using the selection, including its restore."""
+    return _selecting
+
+
 def _toggle(objs):
     """FreeCAD's Std_ToggleFreeze on these objects only."""
     if not objs:
         return
+    global _selecting
+    previous = _selecting
+    _selecting = True
+    try:
+        _toggle_selection(objs)
+    finally:
+        _selecting = previous
+
+
+def _toggle_selection(objs):
     sel = Gui.Selection.getSelectionEx("*", 0)
     Gui.Selection.clearSelection()
     try:

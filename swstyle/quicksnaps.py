@@ -34,13 +34,13 @@ MASTER = "SnapToObjects"       # the older single switch: kept on while a Quick 
 # key -> (menu text, tooltip, switches left on)
 SNAPS = {
     "Point": ("Point Snap", "Snaps to endpoints and sketch points of the next entity only.", ("SnapToEndPoints",)),
-    "CenterPoint": ("Center Point Snap", "Snaps to centers of arcs and circles for the next entity only.", ("SnapToCenterPoints",)),
+    "CenterPoint": ("Center Point Snap", "Snaps to centers of arcs, circles and ellipses for the next entity only.", ("SnapToCenterPoints",)),
     "Midpoint": ("Midpoint Snap", "Snaps to midpoints for the next entity only.", ("SnapToMidpoints",)),
-    "Quadrant": ("Quadrant Snap", "Snaps to quadrant points of arcs and circles for the next entity only.", ("SnapToQuadrants",)),
+    "Quadrant": ("Quadrant Snap", "Snaps to quadrant points of arcs, circles and ellipses for the next entity only.", ("SnapToQuadrants",)),
     "Intersection": ("Intersection Snap", "Snaps to intersections for the next entity only.", ("SnapToIntersections",)),
     "Nearest": ("Nearest Snap", "Snaps to the nearest point on an entity for the next entity only.", ("SnapToNearest",)),
-    "Tangent": ("Tangent Snap", "Snaps tangent to arcs and circles for the next entity only.", ("SnapToTangent",)),
-    "Perpendicular": ("Perpendicular Snap", "Snaps perpendicular to lines for the next entity only.", ("SnapToPerpendicular",)),
+    "Tangent": ("Tangent Snap", "Snaps tangent to arcs, circles and ellipses for the next entity only.", ("SnapToTangent",)),
+    "Perpendicular": ("Perpendicular Snap", "Snaps perpendicular to lines, arcs, circles and ellipses for the next entity only.", ("SnapToPerpendicular",)),
     "Parallel": ("Parallel Snap", "Snaps parallel to lines for the next entity only.", ("SnapToParallel",)),
     "HV": ("Horizontal/Vertical Snap", "Leaves only the horizontal and vertical guides for the next entity.", ("SnapToHVLines",)),
     "HVPoint": ("Horizontal/Vertical to Points Snap", "Lines up with existing points for the next entity only.", ("SnapToAlignments",)),
@@ -62,10 +62,29 @@ def read_switches():
     return out
 
 
+def _snapshot():
+    # Missing switches inherit defaults from the active sketch preferences,
+    # including the older SnapToParallels setting. Preserve absence exactly.
+    p = _params()
+    values = {}
+    for k in SWITCHES + (MASTER,):
+        value = p.GetBool(k, True)
+        values[k] = value if value == p.GetBool(k, False) else None
+    return values
+
+
 def write_switches(values):
     p = _params()
     for k, v in values.items():
-        p.SetBool(k, bool(v))
+        if v is None:
+            p.RemBool(k)
+        else:
+            p.SetBool(k, bool(v))
+
+
+def _geometry_count(sketch):
+    count = getattr(sketch, "GeometryCount", None)
+    return count if count is not None else len(sketch.Geometry)
 
 
 class _OneShot:
@@ -83,15 +102,16 @@ class _OneShot:
     def start(self, key, sketch):
         if self.key is not None:
             self.finish()
-        self.saved = read_switches()
+        self.saved = _snapshot()
         # kept on disk too, so a FreeCAD that closes mid-snap gets the snaps back next start
-        _params().SetString("QuickSnapSaved", ",".join("%s=%d" % (k, v) for k, v in self.saved.items()))
+        _params().SetString("QuickSnapSaved", ",".join(
+            "%s=%s" % (k, "-" if v is None else int(v)) for k, v in self.saved.items()))
         keep = set(SNAPS[key][2])
         values = {k: (k in keep) for k in SWITCHES}
         values[MASTER] = True
         write_switches(values)
         self.key, self.sketch = key, sketch
-        self.count = len(sketch.Geometry)
+        self.count = _geometry_count(sketch)
         self.tool_seen = _tool_running()
         self.timer.start()
         _refresh_tool()
@@ -108,7 +128,7 @@ class _OneShot:
         from .sketchextras import sketch_in_edit
         try:
             current = sketch_in_edit()
-            if current is None or current != self.sketch or len(self.sketch.Geometry) > self.count:
+            if current is None or current != self.sketch or _geometry_count(self.sketch) > self.count:
                 # the next entity is drawn, or the sketch closed: every snap goes back
                 self.finish()
                 return
@@ -153,8 +173,8 @@ def recover():
     values = {}
     for item in text.split(","):
         k, _, v = item.partition("=")
-        if k in SWITCHES or k == MASTER:
-            values[k] = v == "1"
+        if (k in SWITCHES or k == MASTER) and v in ("0", "1", "-"):
+            values[k] = None if v == "-" else v == "1"
     write_switches(values)
     _params().RemString("QuickSnapSaved")
     return True

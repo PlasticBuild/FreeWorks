@@ -69,9 +69,11 @@ def set_radius(panel, sub, value):
     panel.radii[sub] = float(value)
     try:
         if panel._highlighted() == sub:
-            panel.radius.blockSignals(True)
-            panel.radius.setValue(float(value))
-            panel.radius.blockSignals(False)
+            blocked = panel.radius.blockSignals(True)
+            try:
+                panel.radius.setValue(float(value))
+            finally:
+                panel.radius.blockSignals(blocked)
     except Exception as _fw_err:
         _fw_log("filletcallouts.py:highlighted", _fw_err)
     panel.update()
@@ -98,25 +100,36 @@ def update(panel):
     if main is None or not wanted(panel):
         remove(panel)
         return False
-    items = [s for s in panel.items if s]
+    # The page's hidden callout owns the timer even when the first
+    # selected edge is removed. Retain creation order for its slots.
+    main.set_rows([], None)
+    order = {s: i for i, s in enumerate(s for s in panel.items if s)}
     for sub in list(have):
-        if sub not in items:
+        if sub not in order:
             _drop(have.pop(sub))
     cls = type(main)
     parent = main.parentWidget()
-    for i, sub in enumerate(items):
+    for sub in order:
         c = have.get(sub)
         if c is None:
-            c = cls(panel, parent)
+            c = cls(panel, parent, (main,))
             c.setObjectName("SWFilletItemCallout")
             c.setStyleSheet(main.styleSheet().replace("SWFilletCallout", "SWFilletItemCallout"))
             have[sub] = c
         c.setProperty("fw_item", sub)
+    # Fan out the leaders to opposite sides of the selected geometry.
+    anchors = {sub: _anchor(panel, sub) for sub in have}
+    points = [p for p in anchors.values() if p is not None]
+    center = sum(points[1:], points[0]) * (1.0 / len(points)) if points else None
+    prior = []
+    for sub, c in have.items():
+        c._group_center = center
+        c._prior_callouts = tuple(prior)
+        prior.append(c)
         c.set_rows([("Radius", radius_of(panel, sub), "mm", lambda v, s=sub: set_radius(panel, s, v))],
-                   _anchor(panel, sub))
+                   anchors[sub])
         for _label, edit in c.rows:
-            edit.setObjectName("SWFilletItemCalloutValue%d" % (i + 1))
-    main.set_rows([], None)         # the page's single callout would repeat one of them
+            edit.setObjectName("SWFilletItemCalloutValue%d" % (order[sub] + 1))
     return True
 
 
@@ -124,6 +137,7 @@ def _drop(c):
     try:
         for _label, edit in c.rows:
             edit.blockSignals(True)     # a value being typed would end on hide and call back in here
+        c.anchor = None
         c.timer.stop()
         c.hide()
         c.deleteLater()

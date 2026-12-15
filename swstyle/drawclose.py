@@ -199,15 +199,23 @@ def install():
     orig = getattr(App, "closeDocument", None)
     if orig is not None and not getattr(orig, "_fw_calm", False):
         def closeDocument(name, *args, **kw):
+            # A timer can run inside a native recompute. Neither a task panel
+            # nor the document can be destroyed until that call unwinds.
+            doc = App.listDocuments().get(name)
+            if getattr(doc, "Recomputing", False):
+                raise RuntimeError("Cannot close a document while it is rebuilding. Retry after the rebuild.")
             try:
-                end_pm_of(App.listDocuments().get(name))
+                end_pm_of(doc)
             except Exception as _fw_err:
                 _fw_log("drawclose.py:end pm", _fw_err)
             try:
-                calm_document(App.listDocuments().get(name))
+                if App.listDocuments().get(name) is not doc:
+                    return
+                calm_document(doc)
             except Exception as _fw_err:
                 _fw_log("drawclose.py:139", _fw_err)
-            return orig(name, *args, **kw)
+            if App.listDocuments().get(name) is doc:
+                return orig(name, *args, **kw)
         closeDocument._fw_calm = True
         closeDocument.__doc__ = getattr(orig, "__doc__", None)
         try:

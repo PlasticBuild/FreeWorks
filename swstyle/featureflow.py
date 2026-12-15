@@ -393,7 +393,7 @@ def run(native):
     elif native in SKETCH_FEATURES:
         Gui.Selection.addSelection(doc.getObject(name))
     # Let the closed sketch's task panel go before the feature opens its own.
-    _start_when_free(native)
+    _start_when_free(native, profile=sketch if not empty and native in ("PartDesign_Pad", "PartDesign_Pocket") else None)
     return True
 
 
@@ -514,17 +514,115 @@ def _leave_sketch_then(native):
     return True
 
 
-def _start_when_free(native, tries=20):
+def _resume_sketch(gdoc, name):
+    """Reopen a cancelled extrusion's sketch without a nested camera event loop."""
+    # In 26.3 the animated camera turn pumps events inside setEdit. A quick
+    # Leave Sketch or document close can then destroy the editor mid-entry.
+    view = gdoc.activeView()
+    toggle = getattr(view, "setAnimationEnabled", None)
+    if toggle is None or not getattr(view, "isAnimationEnabled", lambda: False)():
+        return gdoc.setEdit(name)
+    toggle(False)
+    try:
+        return gdoc.setEdit(name)
+    finally:
+        try:
+            toggle(True)
+        except Exception as exc:
+            _fw_log("featureflow.cancel.restoreAnimation", exc)
+
+
+class _ReturnToSketch:
+    """Remember only new Pad/Pocket transactions launched from an open sketch."""
+
+    def __init__(self):
+        self.pending = {}
+
+    def remember(self, sketch):
+        feature = editobj.of(Gui.ActiveDocument.getInEdit())
+        if feature is None or feature.TypeId not in ("PartDesign::Pad", "PartDesign::Pocket"):
+            return
+        profile = feature.Profile
+        if isinstance(profile, tuple):
+            profile = profile[0]
+        if profile is sketch and feature.Document is sketch.Document:
+            self.pending[sketch.Document.Name] = (sketch.Name, sketch, feature.Name)
+
+    def slotCommitTransaction(self, doc):
+        self.pending.pop(doc.Name, None)
+
+    def slotDeletedDocument(self, doc):
+        self.pending.pop(doc.Name, None)
+
+    def slotAbortTransaction(self, doc):
+        entry = self.pending.pop(doc.Name, None)
+        if entry is None:
+            return
+        # Cancel removes the temporary feature before aborting its transaction.
+        # Wait until the old task dialog has been destroyed before entering edit.
+        name, sketch, feature = entry
+
+        def resume():
+            try:
+                if (App.ActiveDocument is not doc or doc.getObject(name) is not sketch or
+                        doc.getObject(feature) is not None or Gui.Control.activeDialog() or
+                        Gui.ActiveDocument.getInEdit() is not None or
+                        QtWidgets.QApplication.activeModalWidget() is not None):
+                    return
+                _resume_sketch(Gui.ActiveDocument, name)
+            except Exception as exc:
+                _fw_log("featureflow.cancel.resume", exc)
+        QtCore.QTimer.singleShot(100, resume)
+
+
+_return_to_sketch = _ReturnToSketch()
+App.addDocumentObserver(_return_to_sketch)
+
+
+_pending_profiles = {}
+
+
+def handing_off(sketch):
+    """The temporary selection of a profile between sketch exit and Pad or Pocket."""
+    return any(obj is sketch for obj in _pending_profiles.values())
+
+
+def _start_when_free(native, tries=20, profile=None):
     """pkg108: the feature command runs once the sketch's task panel is really gone (on the PC a
     0 ms timer still found it there and FreeCAD crashed in the new command, pmsw2 Helix Boss);
     checked every 100 ms, two seconds at most."""
+    ticket = object()
+    if profile is not None:
+        _pending_profiles[ticket] = profile
+
     def go():
+        nonlocal tries
         try:
             busy = bool(Gui.Control.activeDialog()) or editing_sketch() is not None
         except Exception:
             busy = False
         if busy and tries > 0:
-            _start_when_free(native, tries - 1)
+            tries -= 1
+            schedule()
             return
-        Gui.runCommand(native, 0)
-    QtCore.QTimer.singleShot(100, go)
+        try:
+            if profile is None:
+                Gui.runCommand(native, 0)
+            else:
+                from . import pmkeys
+                pmkeys.run_extrusion(native, profile)
+                try:
+                    _return_to_sketch.remember(profile)
+                except Exception as exc:
+                    _fw_log("featureflow.cancel.remember", exc)
+        finally:
+            _pending_profiles.pop(ticket, None)
+
+    def schedule():
+        try:
+            QtCore.QTimer.singleShot(100, go)
+        except Exception:
+            _pending_profiles.pop(ticket, None)
+            raise
+
+    schedule()

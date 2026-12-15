@@ -14,14 +14,14 @@ Surface holes pierced their face by r tan(31 deg).
 With this on:
 - End Condition gets two toggle buttons above the depth: Depth to shoulder (default) and Depth to
   tip. They are shown only for the end conditions above, and only when the hole has a drill point
-  (not Bottoming Tapped Hole, slots or Legacy holes), so no control is shown that does nothing;
+  (not saved flat bottom taps, slots or Legacy holes), so no control is shown that does nothing;
 - the choice is kept with the hole's Hole Wizard data (depth_to) and remembered for the next hole;
 - on the hole it is FreeCAD's own "Drill for depth" (PartDesign Hole DrillForDepth): the depth runs
   to the tip. A thread depth that would reach into the drill point is cut back to the shoulder;
   when the depth leaves no straight wall below a counterbore, the hole stays "to shoulder" and the
   Report view says so.
 
-Off by default: User parameter:BaseApp/Preferences/Mod/FreeWorks/HoleDepthToTip (bool; read at start-up).
+On by default: User parameter:BaseApp/Preferences/Mod/FreeWorks/HoleDepthToTip (bool; read at start-up).
 holespec.py is not edited: apply, HoleSpecPanel._type_page and HoleSpecPanel._load are wrapped at start-up.
 """
 import math
@@ -48,7 +48,7 @@ def _fw_log(site, err):
 
 def enabled():
     try:
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, False)
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(PARAM, True)
     except Exception:
         return False
 
@@ -60,7 +60,7 @@ def offered(spec):
     kind = spec.get("kind")
     if kind == holespec.LEGACY or kind in holespec.BASE:
         return False
-    if spec.get("type") == "Bottoming Tapped Hole":
+    if spec.get("type") == "Bottoming Tapped Hole" and not holespec.tap_point(spec):
         return False            # a flat bottom: no drill point
     return spec.get("end", "Blind") in ENDS
 
@@ -102,10 +102,22 @@ def post(hole, spec):
     return tip
 
 
-def _apply(hole, spec):
-    out = ORIGINAL["apply"](hole, spec)
+def _apply(hole, spec, sizes_only=False):
+    out = ORIGINAL["apply"](hole, spec, sizes_only=sizes_only)
+    if sizes_only:
+        return out
     try:
-        post(hole, spec)
+        active = post(hole, spec)
+        if wants_tip(spec) and spec.get("end") == "Blind":
+            # Reopen the feature with the dimensions actually cut.
+            from . import holespec
+            actual = dict(spec)
+            if not active:
+                actual["depth_to"] = SHOULDER
+            elif hole.Threaded and str(hole.ThreadDepthType) == "Dimension":
+                actual["tdepth"] = hole.ThreadDepth.Value
+            if actual != spec:
+                holespec.store(hole, actual)
     except Exception as _fw_err:
         _fw_log("holetipdepth.post", _fw_err)
     return out

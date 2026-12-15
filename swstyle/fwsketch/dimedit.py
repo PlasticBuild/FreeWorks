@@ -112,6 +112,7 @@ class DimensionEditWatcher(QtCore.QObject):
     def __init__(self):
         super().__init__()
         self.release_view = None
+        self._pending_edit = None
         self.opened = []                 # (sketch name, index) per box, for tests
         self._app = QtWidgets.QApplication.instance()
         from . import appevents
@@ -142,12 +143,14 @@ class DimensionEditWatcher(QtCore.QObject):
         if t == QtCore.QEvent.MouseButtonRelease and obj is self.release_view:
             if event.button() == QtCore.Qt.LeftButton:
                 self.release_view = None
+                if self._pending_edit is not None:
+                    QtCore.QTimer.singleShot(0, self, self._pending_edit)
                 return True
             return False
         if t != QtCore.QEvent.MouseButtonDblClick or event.button() != QtCore.Qt.LeftButton:
             return False
         from . import appevents, modifybox, tool
-        if tool.active() is not None or modifybox.editor_open() or self.release_view is not None:
+        if tool.active() is not None or modifybox.editor_open() or self._pending_edit is not None:
             return False
         gdoc, sketch = edited_sketch()
         if sketch is None:
@@ -164,11 +167,18 @@ class DimensionEditWatcher(QtCore.QObject):
         self.opened.append((sketch.Name, index))
 
         def open_selected():
+            if self._pending_edit is not open_selected:
+                return
+            self._pending_edit = None
             self.release_view = None
             if appevents.listening(self) and edited_sketch()[1] == sketch:
                 edit(sketch, index)
 
-        QtCore.QTimer.singleShot(0, self, open_selected)
+        # Opening a modal box on the second press can lose the release.
+        # Qt then reports a continuous drag and shaded contours stop updating.
+        # Prefer the release, with a bounded fallback for synthetic double-clicks.
+        self._pending_edit = open_selected
+        QtCore.QTimer.singleShot(350, self, open_selected)
         return True
 
 

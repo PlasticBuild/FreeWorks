@@ -112,6 +112,8 @@ PARENS = re.compile(r"\(\s*<DIM>\s*\)")
 
 # --------------------------------------------------------------------------- styles kept in the sketch
 def styles(sketch):
+    if isinstance(sketch, _Snapshot):
+        return sketch.entries
     try:
         return json.loads(getattr(sketch, PROPERTY, "") or "{}")
     except Exception:
@@ -132,15 +134,25 @@ def unit_of(st, doc=None):
         return "mm", 1.0
 
 
+def _document_precision(doc, angle):
+    from . import docstyle
+    if angle:
+        angular = docstyle._v(doc, "Angle", "Primary precision", None)
+        if angular is not None:
+            return docstyle._decimals(angular)
+    return int(docstyle.part_style(doc)["precision"])
+
+
 def style_of(sketch, index):
     c = sketch.Constraints[index]
     out = dict(DEFAULT)
     own = styles(sketch).get(c.Name or "", {})
-    if "precision" not in own and not is_angle(c):
+    if "precision" not in own:
         # SolidWorks: a dimension's precision is the document's (Document Properties > Units decimals) until set
         try:
-            from . import docstyle
-            out["precision"] = int(docstyle.part_style(sketch.Document)["precision"])
+            angle = is_angle(c)
+            out["precision"] = (sketch.precision(angle) if isinstance(sketch, _Snapshot)
+                                else _document_precision(sketch.Document, angle))
         except Exception as _fw_err:
             _fw_log("dimensionpm.py:style_of", _fw_err)
     out.update(own)
@@ -157,7 +169,8 @@ def next_name(sketch):
 
 def shown_name(sketch, index):
     """SolidWorks' name of the dimension: its own, else the D# it will get."""
-    return sketch.Constraints[index].Name or next_name(sketch)
+    from .fwsketch.modifybox import unique_dimension_name
+    return sketch.Constraints[index].Name or unique_dimension_name(sketch, index)
 
 
 def _named(sketch, index):
@@ -165,7 +178,7 @@ def _named(sketch, index):
     c = sketch.Constraints[index]
     if c.Name:
         return c.Name
-    name = next_name(sketch)
+    name = shown_name(sketch, index)
     sketch.renameConstraint(index, name)
     return name
 
@@ -207,11 +220,21 @@ def text_of(sketch, index):
     if is_angle(c):
         value, unit = math.degrees(c.Value), "°"
     else:
-        factor = unit_of(st, sketch.Document)[1]
-        value, unit = shown_value(sketch, index) / factor, ""
+        symbol, factor = (sketch.length_unit if isinstance(sketch, _Snapshot) and not st["override"]
+                          else unit_of(st, sketch.Document))
+        # Only edge conditions can have an offset from the stored datum.
+        measured = (shown_value(sketch, index) if c.Type == "Distance" and (st.get("arc") or st.get("arc2"))
+                    else c.Value)
+        value, unit = measured / factor, ""
     p = int(st["precision"])
     tp = int(st["tol_precision"])
     main = ("%%.%df" % p) % value + unit
+    if is_angle(c) and st["tolerance"] == "None" and "precision" not in styles(sketch).get(c.Name or "", {}):
+        # Smart trailing zeros keep fractional precision but trim whole angles.
+        from . import docstyle
+        doc = sketch.Document
+        trailing = docstyle._v(doc, "Dimensions", "Trailing zeroes, dimensions", "Smart")
+        main = docstyle.number(value, p, trailing=trailing, how=docstyle.rounding(doc)) + unit
     prefix = {"Radius": "R", "Diameter": "Ø"}.get(c.Type, "")
     if st["leader"] == "Radius":
         prefix = "R"
@@ -230,7 +253,7 @@ def text_of(sketch, index):
     elif t in ("MIN", "MAX"):
         main += " " + t
     elif t in FITS and not is_angle(c):
-        fit, devs = fit_parts(shown_value(sketch, index), st, unit_of(st, sketch.Document)[1])
+        fit, devs = fit_parts(measured, st, factor)
         tol = " %s/%s" % (("%%+.%df" % tp) % devs[0], ("%%+.%df" % tp) % devs[1]) if devs else ""
         if t == "Fit":
             main += " " + fit if fit else ""
@@ -240,8 +263,8 @@ def text_of(sketch, index):
             main += tol
     out = prefix + main
     if st["dual"] and not is_angle(c):
-        dual = 1.0 if unit_of(st, sketch.Document)[0] in ("in", "ft") else 25.4     # the other unit: mm for inches
-        out += " [%s]" % (("%%.%df" % int(st["dual_precision"])) % (shown_value(sketch, index) / dual))
+        dual = 1.0 if symbol in ("in", "ft") else 25.4     # the other unit: mm for inches
+        out += " [%s]" % (("%%.%df" % int(st["dual_precision"])) % (measured / dual))
     out = _around(st["before"], out, st["after"])
     lines = [s for s in (st["above"], out, st["below"]) if s]
     text = "\n".join(lines)
@@ -270,15 +293,28 @@ class Labels(QtCore.QObject):
         self.timer.start()
         self.written = {}
 
+    def after_edit(self, doc):
+        """Refresh angular and round dimensions after a commit, Undo or Redo, outside the solver."""
+        page = current()
+        if page is not None and page.doc is doc and getattr(page, "_radial", None):
+            QtCore.QTimer.singleShot(0, page.refresh_radial)
+        if ((getattr(self, "angles", False) or getattr(self, "round_labels", False))
+                and self.texts_for[1] == doc.Name
+                and self.timer.remainingTime() > 15):
+            self.timer.start(15)
+
     def apply(self):
+        if self.timer.interval() != 250:
+            self.timer.setInterval(250)
         sketch = contextbar.sketch_in_edit()
         if sketch is None:
+            self.angles = self.round_labels = False
             return
         # fix233 (look audit U3): with units hidden, FreeCAD writes every dimension at full precision
         # ("64.9106"); SolidWorks draws the document's (Units decimals, "64.91"). Plain numbers are
         # rewritten too, not only dimensions with settings of their own.
         plain = _hide_units()
-        if not plain and not (getattr(sketch, PROPERTY, "") or "").strip("{} "):
+        if not plain and not getattr(self, "angles", False) and not (getattr(sketch, PROPERTY, "") or "").strip("{} "):
             return
         try:
             from pivy import coin
@@ -303,18 +339,32 @@ class Labels(QtCore.QObject):
             entries = styles(sketch)
             own_names = {name for name, entry in entries.items()
                          if any(key in STYLE_KEYS and v != DEFAULT[key] for key, v in entry.items())}
+            # Edge selection changes what is measured. It is independent
+            # of the cosmetic options saved in dimension favorites.
+            edges = {name for name, st in entries.items() if st.get("arc") == "Max" or st.get("arc2")}
             now = time.time()
             cache = self.__dict__.setdefault("texts", {})
-            look = (getattr(sketch, PROPERTY, "") or "", sketch.Document.Name, sketch.Name)
-            if now - self.__dict__.get("texts_at", 0.0) > 3.0 or look != self.__dict__.get("texts_for"):
+            snap = _Snapshot(sketch, cons, entries)
+            decimals = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
+            look = (getattr(sketch, PROPERTY, "") or "", sketch.Document.Name, sketch.Name,
+                    getattr(sketch.Document, "Meta", None), snap.length_unit, plain, decimals)
+            changed = look != self.__dict__.get("texts_for")
+            if changed:
+                # A label we wrote is no longer authoritative after a change
+                # to its precision or to the document's dimension settings.
+                self.written.clear()
+            if now - self.__dict__.get("texts_at", 0.0) > 3.0 or changed:
                 cache.clear()       # a style changed (or another sketch): every text again
                 self.texts_at, self.texts_for = now, look
 
-            snap = _Snapshot(sketch, cons)
+            self.angles = self.round_labels = False
 
-            def text_for(k):
+            def datum_key(k):
                 c = cons[k]
-                key = (k, c.Name, c.Type, c.Value, c.First, c.FirstPos, c.Second, c.SecondPos)
+                return (k, c.Name, c.Type, c.Value, c.First, c.FirstPos, c.Second, c.SecondPos, c.Driving)
+
+            def text_for(k, key=None):
+                key = key or datum_key(k)
                 text = cache.get(key)
                 if text is None:
                     text = cache[key] = text_of(snap, k)
@@ -330,27 +380,70 @@ class Labels(QtCore.QObject):
                 field = path.getTail().getField("string")
                 if field is None:
                     continue
-                own = (cons[k].Name or "") in own_names
+                name = cons[k].Name or ""
+                own = name in own_names
+                if name in edges and cons[k].Type == "Distance":
+                    # A changed radius can alter the displayed span while
+                    # the solver's near-edge distance remains unchanged.
+                    text = " ".join(text_of(snap, k).split("\n"))
+                    if not own:
+                        if not plain:
+                            text += " " + snap.length_unit[0]
+                        if not cons[k].Driving:
+                            text = "(" + text + ")"
+                    if field.getNum() != 1 or str(field[0]) != text:
+                        field.setValue(text)
+                    self.written.pop(k, None)
+                    continue
+                if cons[k].Type in ("Radius", "Diameter"):
+                    self.round_labels = True
+                    # The native diameter draws two arc extensions. For an
+                    # outside value the reference has only the extension
+                    # towards the text. Keep param4 on that side, including
+                    # when the value lies beyond the end of the sketch arc.
+                    if cons[k].Type == "Diameter" and cons[k].LabelDistance > 0:
+                        label = path.getTail()
+                        far = label.getField("param6")
+                        if far is not None and far.getValue() and str(label.datumtype.get()) == "DIAMETER":
+                            far.setValue(0.0)
+                if cons[k].Type == "Angle" and field.getNum() == 1:
+                    try:
+                        from . import dimdisplay
+                        raw = str(field[0]).strip()
+                        simple = plain and (not raw or PLAIN.fullmatch(raw))
+                        value = text_for(k) if simple else ""
+                        if not PLAIN.fullmatch(value):
+                            value = ""
+                        if dimdisplay.angle_label(view, snap, cons[k], path.getNodeFromTail(1),
+                                                  path.getTail(), value):
+                            self.angles = True
+                            self.written.pop(k, None)
+                            continue
+                    except Exception as error:
+                        _fw_log("dimensionpm.angle", error)
                 if not own:
                     if not plain or field.getNum() != 1:
                         continue
                     shown = str(field.get()).strip().strip('"')
-                    if shown == self.written.get(k):
+                    # A delayed native redraw can leave our old string on
+                    # the same node after the dimension itself has changed.
+                    key = datum_key(k)
+                    if (shown, key) == self.written.get(k):
                         continue
                     m = PLAIN.match(shown)
                     if m is None:
                         continue        # a name, an expression or a format of the user's own: left as it is
-                    text = text_for(k)
-                    if m.group(1):
-                        text = "(%s)" % text     # a driven dimension keeps its brackets
+                    text = text_for(k, key)
+                    if not cons[k].Driving:
+                        text = "(%s)" % text     # follow changes in reference state too
                     if shown != text:
                         field.setValue(text)
-                    self.written[k] = text
+                    self.written[k] = (text, key)
                     continue
                 text = " ".join(text_for(k).split("\n"))
-                if field.getNum() != 1 or text not in str(field.get()):
+                if field.getNum() != 1 or str(field[0]) != text:
                     field.setValue(text)
-                    self.written[k] = text
+                    self.written.pop(k, None)
         except Exception as _fw_err:
             _fw_log("dimensionpm.py:220", _fw_err)
 
@@ -359,11 +452,19 @@ class _Snapshot:
     """fix238: the sketch for reading only, with its Constraints and Geometry read once (each read
     of those properties copies the whole list: 1100 constraints and 1000 lines per dimension)."""
 
-    def __init__(self, sketch, cons):
+    def __init__(self, sketch, cons, entries=None):
         self._sketch = sketch
         self.Constraints = cons
+        self.entries = styles(sketch) if entries is None else entries
+        self.length_unit = unit_of({}, sketch.Document)
+        self._precision = {}
         self._geometry = None
         setattr(self, PROPERTY, getattr(sketch, PROPERTY, "") or "")
+
+    def precision(self, angle):
+        if angle not in self._precision:
+            self._precision[angle] = _document_precision(self.Document, angle)
+        return self._precision[angle]
 
     @property
     def Geometry(self):
@@ -395,7 +496,9 @@ def arc_condition(sketch, index):
     centre or edge to a point; None for any other dimension."""
     import Part
     c = sketch.Constraints[index]
-    if c.Type not in ("Distance", "DistanceX", "DistanceY"):
+    # Edge distance is radial. Switching a horizontal or vertical
+    # dimension to that constraint would silently change its direction.
+    if c.Type != "Distance":
         return None
     geos = sketch.Geometry
 
@@ -408,8 +511,6 @@ def arc_condition(sketch, index):
         return "Center", c.First, (c.Second, c.SecondPos)
     if c.SecondPos == 3 and round_(c.Second) and c.FirstPos in (1, 2, 3):
         return "Center", c.Second, (c.First, c.FirstPos)
-    if c.Type != "Distance":
-        return None     # a horizontal/vertical centre distance (placed so, as SW): Center only
     if c.FirstPos == 3 and round_(c.First) and c.SecondPos == 0 and line_(c.Second):
         return "Center", c.First, (c.Second, 0)
     if round_(c.Second) and c.SecondPos == 0 and c.FirstPos in (1, 2, 3):
@@ -438,39 +539,245 @@ def _radius(sketch, g):
     return sketch.Geometry[g].Radius
 
 
-def pair_extra(sketch, index):
-    """Two circles dimensioned edge to edge (Shift at both): the diameter of each one whose Arc
-    Condition is Max (its far edge); the sketch keeps the near-edge distance."""
+def _pair_measure(sketch, index):
+    """Return datum sign, offset, signed diameter terms and nested gap limit."""
     import Part
+    plain = 1, 0., (), None
     c = sketch.Constraints[index]
-    if c.Type != "Distance" or c.FirstPos != 0 or c.SecondPos != 0:
-        return 0.0
+    if c.Type != "Distance" or c.FirstPos or c.SecondPos:
+        return plain
     gs = sketch.Geometry
-
-    def round_(g):
-        return 0 <= g < len(gs) and isinstance(gs[g], (Part.Circle, Part.ArcOfCircle))
-    if not (round_(c.First) and round_(c.Second)):
-        return 0.0
+    ids = (c.First, c.Second)
+    if not all(0 <= g < len(gs) and isinstance(gs[g], (Part.Circle, Part.ArcOfCircle)) for g in ids):
+        return plain
     st = style_of(sketch, index)
-    return 2.0 * gs[c.First].Radius * (st.get("arc") == "Max") + 2.0 * gs[c.Second].Radius * (st.get("arc2") == "Max")
+    sides = {c.First: st.get("arc"), c.Second: st.get("arc2")}
+    if not any(sides.values()):
+        return plain
+    inner, outer = sorted(ids, key=lambda g: gs[g].Radius)
+    limit = gs[outer].Radius - gs[inner].Radius
+    d = (gs[outer].Location - gs[inner].Location).Length
+    if 1e-7 < d < limit and all(sides.values()):
+        # The solver measures the gap on the same side of both circles.
+        # The inner point nearest the outer center is across the bore
+        # from that gap. Selecting the opposite outer edge reverses the
+        # direction in which the displayed span changes.
+        sign = -1 if sides[outer] == "Max" else 1
+        terms = [(outer, 1)] if sign < 0 else []
+        if sides[inner] == "Min":
+            terms.append((inner, sign))
+    else:
+        sign, limit = 1, None
+        terms = [(g, 1) for g in sorted(ids) if sides[g] == "Max"]
+    return sign, sum(2. * gs[g].Radius * weight for g, weight in terms), terms, limit
+
+
+def pair_extra(sketch, index):
+    return _pair_measure(sketch, index)[1]
+
+
+def _edge_measure(sketch, index):
+    cond = arc_condition(sketch, index)
+    if cond and cond[0] == "Max":
+        circle = sketch.Geometry[cond[1]]
+        gap = _partner_gap(sketch, circle.Location, *cond[2])
+        return (-1 if gap < circle.Radius else 1), 2.0 * circle.Radius, [(cond[1], 1)], None
+    return _pair_measure(sketch, index)
+
+
+def _edge_offset(sketch, index):
+    """Return sign and offset for converting a near-edge datum to the displayed distance."""
+    return _edge_measure(sketch, index)[:2]
 
 
 def shown_value(sketch, index):
-    """The dimension's value as the page shows it (Max adds the diameter)."""
-    c = sketch.Constraints[index]
-    cond = arc_condition(sketch, index)
-    if cond and cond[0] == "Max":
-        return c.Value + 2.0 * _radius(sketch, cond[1])
-    return c.Value + pair_extra(sketch, index)
+    sign, extra = _edge_offset(sketch, index)
+    return sign * sketch.Constraints[index].Value + extra
 
 
-def set_shown_value(sketch, index, value):
-    cond = arc_condition(sketch, index)
-    if cond and cond[0] == "Max":
-        value -= 2.0 * _radius(sketch, cond[1])
-    else:
-        value -= pair_extra(sketch, index)
-    sketch.setDatum(index, App.Units.Quantity("%.12g mm" % value))
+def _edge_datum(value, sign, extra, limit=None):
+    raw = sign * (value - extra)
+    if limit is not None and not 1e-7 < raw < limit - 1e-7:
+        raise ValueError("This dimension would move the circles through contact or past their common center.")
+    if extra and (raw < 0 or (sign < 0 and raw > extra * .5)):
+        raise ValueError("The value would cross the circle edge or centre. Change the centre distance first.")
+    return raw
+
+
+def _radius_group(constraints, geo):
+    """Circles and arcs linked by active equal-radius relations."""
+    group = {geo}
+    links = [(c.First, c.Second) for c in constraints if c.Type == "Equal" and c.IsActive]
+    while links:
+        size = len(group)
+        for a, b in links:
+            if a in group or b in group:
+                group.update((a, b))
+        if size == len(group):
+            break
+    return group
+
+
+def _with_edge_radii(sketch, index, apply):
+    """Hold otherwise free radii during a far-edge edit so the offset stays accurate."""
+    import Sketcher
+    constraints = sketch.Constraints
+    c = constraints[index]
+    geos = sketch.Geometry
+    held, visited = [], set()
+    try:
+        for g, pos in ((c.First, c.FirstPos), (c.Second, c.SecondPos)):
+            if pos or g < 0 or geos[g].TypeId not in ("Part::GeomCircle", "Part::GeomArcOfCircle"):
+                continue
+            if g in visited:
+                continue
+            group = _radius_group(constraints, g)
+            visited.update(group)
+            # An equal-radius group needs only one temporary radius.
+            # Do not overconstrain a group tied to another feature.
+            if any(j != index and other.IsActive and other.Type != "Equal"
+                   and ((other.First in group and other.FirstPos != 3)
+                        or (other.Second in group and other.SecondPos != 3)
+                        or (other.Third in group and other.ThirdPos != 3))
+                   for j, other in enumerate(constraints)):
+                continue
+            held.append(sketch.addConstraint(Sketcher.Constraint("Radius", g, geos[g].Radius)))
+        return apply()
+    finally:
+        for j in reversed(held):
+            sketch.delConstraint(j)
+
+
+def _edge_terms(sketch, index, references=None, stored='', *, measure=None):
+    """Use a driving radius or diameter for each far edge when available."""
+    sign, extra, diameters, _ = measure or _edge_measure(sketch, index)
+    if not extra:
+        return sign, ""
+    constraints = sketch.Constraints
+    terms = []
+    for g, weight in diameters:
+        group = _radius_group(constraints, g)
+        for j, c in enumerate(constraints):
+            if c.First in group and c.Type in ("Radius", "Diameter") and c.IsActive and c.Driving:
+                if references is not None:
+                    if c.Name and not c.Name.isidentifier():
+                        raise ValueError("Rename the radius or diameter before linking it. Use a name such as Rim_Size.")
+                    references.add(j)
+                ref = ".Constraints[%d]" % j
+                if c.Name and c.Name.isidentifier() and ref not in stored:
+                    ref = ".Constraints." + c.Name
+                terms.append(("2 * " if c.Type == "Radius" else "") + ref)
+                break
+        else:
+            terms.append("%.12g mm" % (2 * sketch.Geometry[g].Radius))
+        if len(terms) > 1:
+            terms[-1] = (" - " if weight < 0 else " + ") + terms[-1]
+    return sign, "".join(terms)
+
+
+def _shown_edge_expression(sketch, index, expr):
+    sign, offset = _edge_terms(sketch, index, stored=expr)
+    if not offset:
+        return expr
+    # The stored expression drives the near edge. Show its equivalent
+    # measured from the far side, including equations created elsewhere.
+    # Undo our own conversion when the solver kept its grouping. Otherwise
+    # use the full inverse, including for formulas supplied by other tools.
+    token = "(" + offset + ")" if " + " in offset or " - " in offset else offset
+    if sign < 0:
+        # FreeCAD drops redundant parentheses around the left operand.
+        prefix = (offset if expr.startswith(offset + " - ") else token) + " - "
+        if expr.startswith(prefix):
+            rhs = expr[len(prefix):]
+            if rhs.startswith("(") and rhs.endswith(")") and ") " not in rhs[:-1]:
+                return rhs[1:-1]
+            if not any(op in rhs for op in (" + ", " - ", "?")):
+                return rhs
+        return "(%s) - (%s)" % (offset, expr)
+    suffix = " - " + token
+    if expr.endswith(suffix) and "?" not in expr:
+        return expr[:-len(suffix)]
+    return "(%s) + (%s)" % (expr, offset)
+
+
+def _accept_dimension_expression(sketch, index, path, expr, name):
+    from . import equations
+    references = set()
+    measure = _edge_measure(sketch, index)
+    sign, offset = _edge_terms(sketch, index, references, measure=measure)
+    doc = sketch.Document
+    _, extra, _, limit = measure
+    if limit is not None:
+        try:
+            result = sketch.evalExpression(expr)
+            _edge_datum(float(getattr(result, "Value", result)), sign, extra, limit)
+        except Exception as error:
+            raise ValueError(str(error)) from error
+    if not offset and limit is None:
+        return equations.accept_expression(doc, sketch, path, expr, name)
+    converted = expr
+    if offset:
+        converted = ("(%s) - (%s)" % (offset, expr) if sign < 0 else "(%s) - (%s)" % (expr, offset))
+
+    def apply():
+        equations.accept_expression(doc, sketch, path, converted, name)
+        # FreeCAD can leave an unnamed target at its old index when an
+        # earlier constraint is removed. Name it only after acceptance.
+        for j in sorted(references):
+            _named(sketch, j)
+        doc.recompute()
+    _with_edge_radii(sketch, index, apply)
+
+
+def _set_edge_datum(sketch, index, raw, setter=None):
+    quantity = App.Units.Quantity("%.12g mm" % raw)
+
+    def apply():
+        if setter is None:
+            sketch.setDatum(index, quantity)
+        else:
+            setter(sketch, index, quantity)
+    _with_edge_radii(sketch, index, apply)
+
+
+def set_shown_value(sketch, index, value, kind=None):
+    sign, extra, _, limit = _edge_measure(sketch, index)
+    if extra or limit is not None:
+        return _set_edge_datum(sketch, index, _edge_datum(value, sign, extra, limit))
+    quantity = App.Units.Quantity("%.12g mm" % value)
+    if kind in (None, "Radius", "Diameter", "Distance"):
+        from .fwsketch import holdstill
+        if kind in (None, "Distance") and holdstill.resize_free_gap(sketch, index, quantity):
+            return
+        if kind != "Distance" and holdstill.resize_free_arc(sketch, index, quantity):
+            return
+    sketch.setDatum(index, quantity)
+
+
+def _replace_arc_distance(sketch, index, new):
+    """Keep the index and label when changing the measured geometry."""
+    from . import dimdisplay
+    constraints = sketch.Constraints
+    old = constraints[index]
+    if dimdisplay._linked_value(sketch, index, old.Name):
+        raise ValueError("Changing the arc condition would affect an equation. The dimension is unchanged.")
+    new.Name = old.Name
+    constraints[index] = new
+    sketch.Constraints = constraints
+    if not old.Driving:
+        sketch.setDriving(index, False)
+    if not old.IsActive:
+        sketch.setActive(index, False)
+    if old.InVirtualSpace:
+        sketch.setVirtualSpace(index, True)
+    sketch.setLabelDistance(index, old.LabelDistance)
+    sketch.setLabelPosition(index, old.LabelPosition)
+
+
+def _require_span(value):
+    """Reject a zero displayed distance before replacing the old constraint."""
+    if value < 1e-7:
+        raise ValueError("The selected points or edges coincide. Choose a different arc condition.")
 
 
 def set_arc_condition(sketch, index, kind):
@@ -480,14 +787,17 @@ def set_arc_condition(sketch, index, kind):
     cond = arc_condition(sketch, index)
     if cond is None or cond[0] == kind:
         return index
-    old = sketch.Constraints[index]
+    if cond[0] != "Center" and kind != "Center":
+        if kind == "Min":
+            _require_span(sketch.Constraints[index].Value)
+        set_style(sketch, index, arc=kind)
+        return index
     circle, (pg, pp) = cond[1], cond[2]
     centre = sketch.Geometry[circle].Center
     gap = _partner_gap(sketch, centre, pg, pp)
     r = _radius(sketch, circle)
-    name, driving = old.Name, old.Driving
-    st = style_of(sketch, index)
-    sketch.delConstraint(index)
+    if kind != "Max":
+        _require_span(gap if kind == "Center" else abs(gap - r))
     if kind == "Center" and pp == 0:
         new = Sketcher.Constraint("Distance", circle, 3, pg, gap)
     elif kind == "Center":
@@ -496,13 +806,9 @@ def set_arc_condition(sketch, index, kind):
         new = Sketcher.Constraint("Distance", circle, pg, abs(gap - r))
     else:
         new = Sketcher.Constraint("Distance", pg, pp, circle, abs(gap - r))
-    k = sketch.addConstraint(new)
-    if not driving:
-        sketch.setDriving(k, False)
-    if name:
-        sketch.renameConstraint(k, name)
-    set_style(sketch, k, **dict(st, arc=kind if kind != "Center" else ""))
-    return k
+    _replace_arc_distance(sketch, index, new)
+    set_style(sketch, index, arc=kind if kind != "Center" else "")
+    return index
 
 
 SECOND_ARC = "FwDimSecondArcCondition"     # Sketcher/General, off by default
@@ -562,13 +868,11 @@ def set_pair_condition(sketch, index, which, kind):
     gs = sketch.Geometry
     r1, r2 = gs[g1].Radius, gs[g2].Radius
     d = (gs[g2].Center - gs[g1].Center).Length
-    if k1 != "Center" and k2 != "Center" and d <= r1 + r2 + 1e-9:
-        raise ValueError("FreeCAD can measure side to side only between circles that do not overlap")
+    gap = max(d - r1 - r2, abs(r1 - r2) - d)
+    if k1 != "Center" and k2 != "Center" and gap < 1e-7:
+        raise ValueError("Choose a center distance when the circle edges touch or intersect.")
     if d <= 1e-9 and (k1, k2) != ("Center", "Center"):
         raise ValueError("FreeCAD can't measure to the side of a circle from its own centre")
-    old = sketch.Constraints[index]
-    name, driving = old.Name, old.Driving
-    st = {key: v for key, v in styles(sketch).get(name or "", {}).items() if key not in ("arc", "arc2")}
     if k1 == "Center" and k2 == "Center":
         new, arcs = Sketcher.Constraint("Distance", g1, 3, g2, 3, d), {}
     elif k1 == "Center":
@@ -576,36 +880,24 @@ def set_pair_condition(sketch, index, which, kind):
     elif k2 == "Center":
         new, arcs = Sketcher.Constraint("Distance", g2, 3, g1, 0, abs(d - r1)), {"arc": k1}
     else:
-        new, arcs = Sketcher.Constraint("Distance", g1, 0, g2, 0, d - r1 - r2), {"arc": k1, "arc2": k2}
-    sketch.delConstraint(index)
-    k = sketch.addConstraint(new)
-    if not driving:
-        sketch.setDriving(k, False)
-    if name:
-        sketch.renameConstraint(k, name)
-    set_style(sketch, k, **dict(st, arc=arcs.get("arc", ""), arc2=arcs.get("arc2", "")))
-    return k
+        new = Sketcher.Constraint("Distance", g1, 0, g2, 0, gap)
+        # Changing a side alone retains the original constraint order.
+        if pair[which][1] != "Center" and sketch.Constraints[index].First == g2:
+            arcs = {"arc": k2, "arc2": k1}
+        else:
+            arcs = {"arc": k1, "arc2": k2}
+    if "Max" not in (k1, k2):
+        _require_span(new.Value)
+    if "Center" in (pair[which][1], kind):
+        _replace_arc_distance(sketch, index, new)
+    set_style(sketch, index, arc=arcs.get("arc", ""), arc2=arcs.get("arc2", ""))
+    return index
 
 
 def set_leader(sketch, index, kind):
     """Radius or Diameter switches the dimension itself, as SolidWorks' leader buttons do."""
-    import Sketcher
-    c = sketch.Constraints[index]
-    if c.Type not in ("Radius", "Diameter"):
-        return index
-    want = "Radius" if kind == "Radius" else "Diameter"
-    if c.Type != want:
-        value = c.Value * (2.0 if want == "Diameter" else 0.5)
-        name, driving = c.Name, c.Driving
-        st = style_of(sketch, index)
-        sketch.delConstraint(index)
-        index = sketch.addConstraint(Sketcher.Constraint(want, c.First, value))
-        if not driving:
-            sketch.setDriving(index, False)
-        if name:
-            sketch.renameConstraint(index, name)
-        set_style(sketch, index, **st)
-    set_style(sketch, index, leader=kind)
+    from . import dimdisplay
+    dimdisplay.change_kind(sketch, index, kind)
     return index
 
 
@@ -697,6 +989,224 @@ def _fav_glyph(button, key):
         button.setProperty("fw_fav_icon", key)
     except Exception as _fw_err:
         _fw_log("dimensionpm.py:_fav_glyph", _fw_err)
+
+
+def _depth_target(dim):
+    """An editable blind extrusion length on the currently displayed feature."""
+    from . import featuredimshow as shown
+    try:
+        obj = dim.obj
+        return (shown.SHOWN.root is not None and shown.SHOWN.feature == obj.Name
+                and obj.Document is App.ActiveDocument and not shown._busy()
+                and obj.TypeId in ("PartDesign::Pad", "PartDesign::Pocket")
+                and dim.prop == "Length" and dim.driving and str(obj.Type).lstrip("?") == "Length"
+                and getattr(obj, "SideType", "One side") != "Two sides"
+                and not getattr(obj, "SWUpToNext", False) and not shown._equation_driven(dim)
+                and "ReadOnly" not in obj.getEditorMode("Length"))
+    except (AttributeError, ReferenceError, RuntimeError):
+        return False
+
+
+class _PartValuePage(sketchtoolpm.ToolPage):
+    """The Primary Value of a selected part dimension, outside sketch edit."""
+    TITLE = "Dimension"
+    ICON = "LAYOUT_SMART_DIM"
+    PIXMAP = "Sketcher_Dimension"
+    OK_ONLY = True
+
+    def __init__(self, dim):
+        self.dim = dim
+        super().__init__(dim.obj)
+
+    def build(self):
+        from . import featuredimshow as shown
+        group = self.group("Primary Value")
+        form = QtWidgets.QFormLayout()
+        self.name = QtWidgets.QLineEdit(shown.dim_name(self.dim), group.body)
+        self.name.setObjectName("SWDimensionName")
+        self.name.setReadOnly(True)
+        self.name.setAccessibleName("Dimension name")
+        form.addRow(_dim_spacer(group.body), self.name)
+        self.value = QtWidgets.QLineEdit(group.body)
+        self.value.setObjectName("SWDimensionValue")
+        self.value.setAccessibleName(self.FIELD)
+        from . import unitbox
+        unitbox.bind_sketch_unit(self.value, self.dim.obj)
+        self.value.setToolTip("Enter a value and press Enter or click the green check.")
+        self.value.returnPressed.connect(self.accept)
+        self.value.textEdited.connect(self.note.hide)
+        form.addRow(_dim_glyph(group.body, "value", self.FIELD, self.value), self.value)
+        group.content.addLayout(form)
+        self.refresh_value()
+
+    def refresh_value(self):
+        self.mm = self.read_mm()
+        unit, self.factor = unit_of({}, self.doc)
+        self.value.setText("%.12g %s" % (self.mm / self.factor, unit))
+        self.value.setModified(False)
+
+    def part_dimension_active(self):
+        if not self.target_active():
+            return False
+        if not self.value.isModified() and (self.mm != self.read_mm()
+                                            or self.factor != unit_of({}, self.doc)[1]):
+            self.refresh_value()
+        return True
+
+    def _apply(self):
+        if not self.value.isModified():
+            return
+        if self.mm != self.read_mm():
+            self.refresh_value()
+            raise ValueError("The model changed. Enter the value again.")
+        # Keep the first keystroke's scale if a unit change arrives
+        # before Enter. An explicit unit always wins.
+        from . import unitbox
+        mm = unitbox.sketch_length(self.value, self.dim.obj)
+        if mm is None:
+            raise ValueError("Enter a length, for example 10 mm.")
+        error = self.input_error(mm)
+        if error:
+            raise ValueError(error)
+        if math.isclose(mm, self.mm, rel_tol=1e-12):
+            return
+        if App.getActiveTransaction():
+            raise ValueError("Finish the current command before changing this value.")
+        self.doc.openTransaction("Edit Dimension")
+        try:
+            self.write_mm(mm)
+            self.doc.recompute()
+            if (not self.rebuilt() or not math.isclose(mm, self.read_mm(), rel_tol=1e-10)):
+                raise ValueError("This dimension could not be rebuilt. Try a different value.")
+            self.doc.commitTransaction()
+        except Exception:
+            self.doc.abortTransaction()
+            self.doc.recompute()
+            raise
+
+    def accept(self):
+        if sketchtoolpm.current() is not self:
+            return
+        if not self.target_active():
+            self.leave()
+            return
+        try:
+            self._apply()
+        except Exception as error:
+            self.show_note(str(error), True)
+            self.value.setFocus()
+            self.value.selectAll()
+            return
+        self.reject()
+
+    def reject(self):
+        if sketchtoolpm.current() is not self:
+            return
+        from . import featuredimshow as shown
+        active = self.target_active()
+        self.leave()
+        if active:
+            shown.hide()
+            Gui.Selection.clearSelection()
+
+    def leave(self):
+        sketchtoolpm.close(self)
+
+
+class DepthPage(_PartValuePage):
+    FIELD = "Depth"
+
+    def target_active(self):
+        return _depth_target(self.dim)
+
+    def read_mm(self):
+        return self.dim.obj.Length.Value
+
+    def input_error(self, mm):
+        from . import featuredimshow as shown
+        return shown._depth_error(self.dim.obj, "Length", mm)
+
+    def write_mm(self, mm):
+        self.dim.obj.Length = mm
+
+    def rebuilt(self):
+        return "Invalid" not in self.dim.obj.State and not self.dim.obj.Shape.isNull()
+
+
+def _diameter_target(dim, feature):
+    """Check that the shown extrusion still owns this driving circle diameter."""
+    from . import featuredimshow as shown
+    try:
+        sk = dim.obj
+        if (shown.SHOWN.root is None or feature is None or shown.SHOWN.feature != feature.Name
+                or sk.Document is not App.ActiveDocument or feature.Document is not sk.Document
+                or shown._busy() or feature.TypeId not in ("PartDesign::Pad", "PartDesign::Pocket")
+                or dim.prop is not None or dim.kind != "Diameter" or not dim.driving
+                or sk not in shown.profile_sketches(feature) or shown._equation_driven(dim)
+                or not 0 <= dim.index < sk.ConstraintCount):
+            return False
+        c = sk.Constraints[dim.index]
+        return c.Type == "Diameter" and c.Driving and c.First >= 0 and getattr(c, "IsActive", True)
+    except (AttributeError, ReferenceError, RuntimeError, IndexError):
+        return False
+
+
+class DiameterPage(_PartValuePage):
+    FIELD = "Diameter"
+
+    def __init__(self, dim, feature):
+        self.feature = feature
+        self.edge = dim.obj.Constraints[dim.index].First
+        super().__init__(dim)
+
+    def target_active(self):
+        return (_diameter_target(self.dim, self.feature)
+                and self.dim.obj.Constraints[self.dim.index].First == self.edge)
+
+    def read_mm(self):
+        return self.dim.obj.getDatum(self.dim.index).Value
+
+    def input_error(self, mm):
+        return "" if math.isfinite(mm) and mm > 0 else "Enter a diameter greater than zero."
+
+    def write_mm(self, mm):
+        self.dim.obj.setDatum(self.dim.index, App.Units.Quantity(mm, App.Units.Length))
+
+    def rebuilt(self):
+        return ("Invalid" not in self.dim.obj.State and "Invalid" not in self.feature.State
+                and not self.feature.Shape.isNull() and self.feature.Shape.isValid())
+
+
+def close_part_value():
+    old = sketchtoolpm.current()
+    if isinstance(old, _PartValuePage):
+        old.leave()
+
+
+def _show_part_value(dim, factory):
+    from . import configs
+    if configs.several(dim.obj.Document):
+        return  # Modify handles the configuration scope.
+    close_part_value()
+    if sketchtoolpm.current() is not None:
+        return
+    page = factory()
+    if not sketchtoolpm.open_page(page):
+        page.deleteLater()
+
+
+def show_depth(dim):
+    if _depth_target(dim):
+        _show_part_value(dim, lambda: DepthPage(dim))
+
+
+def show_diameter(dim):
+    from . import featuredimshow as shown
+    if App.ActiveDocument is None or not shown.SHOWN.feature:
+        return
+    feature = App.ActiveDocument.getObject(shown.SHOWN.feature)
+    if _diameter_target(dim, feature):
+        _show_part_value(dim, lambda: DiameterPage(dim, feature))
 
 
 class DimensionPage(sketchtoolpm.ToolPage):
@@ -809,6 +1319,8 @@ class DimensionPage(sketchtoolpm.ToolPage):
         form.addRow(_dim_glyph(g.body, "precision", "Unit Precision", self.precision), self.precision)
         self.tol_precision = self._precision(g, st["tol_precision"], "SWDimensionTolPrecision")
         form.addRow(_dim_glyph(g.body, "tol_precision", "Tolerance Precision", self.tol_precision), self.tol_precision)
+        self.variation_rows = [(w, form.labelForField(w))
+                               for w in (self.plus, self.minus, self.tol_precision)]
         g.content.addLayout(form)
 
         # ---- Value: Primary Value
@@ -821,7 +1333,12 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self.value = QtWidgets.QDoubleSpinBox(g.body)
         self.value.setObjectName("SWDimensionValue")
         self.value.setRange(-1e7, 1e7)
-        self.value.setDecimals(6 if not is_angle(c) else 4)
+        self.value.setDecimals(8)
+        from . import pmlength
+        if is_angle(c):
+            pmlength.convert_angle(self.value, s.Document, sketch=True)
+        else:
+            pmlength.sketch_length(self.value, s.Document)
         self.value.setKeyboardTracking(False)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.value, 1)
@@ -1078,8 +1595,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
         if document:
             # SolidWorks' first entry: the document's decimals, ".12 (Document)"
             try:
-                from . import docstyle
-                n = int(docstyle.part_style(self.sketch.Document)["precision"])
+                n = _document_precision(self.sketch.Document, is_angle(self.sketch.Constraints[self.index]))
             except Exception:
                 n = 2
             b.addItem("%s (Document)" % dict((v, k) for k, v in PRECISIONS).get(n, ".12"), DOCUMENT)
@@ -1103,6 +1619,24 @@ class DimensionPage(sketchtoolpm.ToolPage):
             w.setVisible(k == n)
 
     # ---------------------------------------------------------------- fill
+    def refresh_radial(self):
+        # A menu conversion keeps the selected constraint. No selection event
+        # reopens this page on conversion, Undo or Redo.
+        if not alive(self) or current() is not self or self._filling or not self._radial:
+            return
+        if contextbar.sketch_in_edit() is not self.sketch:
+            return
+        cons = self.sketch.Constraints
+        if self.index >= len(cons):
+            return
+        c = cons[self.index]
+        if c.First != self._radial[0] or c.Type not in ("Radius", "Diameter"):
+            return
+        leader = styles(self.sketch).get(c.Name or "", {}).get("leader", "")
+        if self._radial != (c.First, c.Type, c.Value, leader):
+            self.cname = c.Name
+            self.refresh()
+
     def refresh(self):
         """The page shows the dimension as the sketch has it now."""
         s, i = self.sketch, self.index
@@ -1113,10 +1647,15 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self._filling = True
         try:
             angle = is_angle(c)
-            unit, factor = unit_of(st, s.Document)
-            unit = "°" if angle else unit
-            self.value.setSuffix(" " + unit if not angle else "°")
-            v = math.degrees(c.Value) if angle else shown_value(s, i) / factor
+            if angle:
+                self.value._refresh_document_units()
+                v = math.degrees(c.Value)
+            else:
+                # Keep millimetres in the control and convert at the text
+                # boundary, including while the unit watcher is running.
+                self.value._sketch_unit_override = unit_of(st, s.Document) if st.get("override") else None
+                self.value._refresh_sketch_units()
+                v = shown_value(s, i)
             if abs(self.value.value() - v) > 1e-9:
                 self.value.setValue(v)
             eq = self._expression()
@@ -1138,6 +1677,13 @@ class DimensionPage(sketchtoolpm.ToolPage):
             self.minus.setEnabled(tol in ("Bilateral", "Limit"))
             self.tol_precision.setEnabled(tol in ("Bilateral", "Limit", "Symmetric") or
                                           tol in ("Fit with tolerance", "Fit (tolerance only)"))
+            # Lay out just the applicable tolerance fields from the first
+            # frame. Waiting for pmnogrey's periodic pass moves Primary
+            # Value out from under the pointer during a click.
+            for field, label in self.variation_rows:
+                visible = field.isEnabledTo(self)
+                field.setVisible(visible)
+                label.setVisible(visible)
             self.dual_precision.setEnabled(self.dual.isChecked() and not angle)
             self.dual.setEnabled(not angle)
             self.unit.setEnabled(self.override.isChecked() and not angle)
@@ -1161,6 +1707,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
             self.arc2_label.setVisible(pair is not None)
             self.arc_group.setVisible(bool(cond) or pair is not None)
             round_ = c.Type in ("Radius", "Diameter")
+            self._radial = (c.First, c.Type, c.Value, st["leader"]) if round_ else None
             shown = st["leader"] or c.Type
             for key, b in self.leaders.items():
                 b.setVisible(round_)
@@ -1230,12 +1777,10 @@ class DimensionPage(sketchtoolpm.ToolPage):
 
     def _value(self, v):
         c = self.sketch.Constraints[self.index]
-        st = style_of(self.sketch, self.index)
         if is_angle(c):
             work = lambda: self.sketch.setDatum(self.index, App.Units.Quantity("%.12g deg" % v))
         else:
-            factor = unit_of(st, self.sketch.Document)[1]
-            work = lambda: set_shown_value(self.sketch, self.index, v * factor)
+            work = lambda: set_shown_value(self.sketch, self.index, v, c.Type)
         if self.config_scope is not None:
             # 2+ configurations: the value goes to the configurations picked on the button
             old = c.Value
@@ -1250,7 +1795,12 @@ class DimensionPage(sketchtoolpm.ToolPage):
                 configs.set_value(self.sketch, "Constraints.%s" % name,
                                   App.Units.Quantity("%.12g %s" % (math.degrees(now) if angle else now, "deg" if angle else "mm")),
                                   self.config_scope, old=before)
-        self._edit(work)
+
+        def set_with_labels():
+            from .ordinatealign import keep_outside_rows
+            with keep_outside_rows(self.sketch):
+                work()
+        self._edit(set_with_labels)
 
     def _paths(self):
         c = self.sketch.Constraints[self.index]
@@ -1278,6 +1828,7 @@ class DimensionPage(sketchtoolpm.ToolPage):
     def _shown_equation(self, expr):
         try:
             from . import equations
+            expr = _shown_edge_expression(self.sketch, self.index, expr)
             return "= " + equations.to_sw(self.sketch.Document, expr, owner=self.sketch)
         except Exception:
             return "= " + expr
@@ -1299,9 +1850,9 @@ class DimensionPage(sketchtoolpm.ToolPage):
             name = _named(self.sketch, self.index)
             if right:
                 try:
-                    equations.accept_expression(self.sketch.Document, self.sketch, ".Constraints.%s" % name,
-                                                equations.to_freecad(self.sketch.Document, right,
-                                                                     target=(self.sketch, ".Constraints.%s" % name)), name)
+                    path = ".Constraints.%s" % name
+                    fc = equations.to_freecad(self.sketch.Document, right, target=(self.sketch, path))
+                    _accept_dimension_expression(self.sketch, self.index, path, fc, name)
                 except ValueError:
                     for p, e in engine.items():
                         if p in self._paths():
@@ -1338,7 +1889,17 @@ class DimensionPage(sketchtoolpm.ToolPage):
         except Exception as error:
             self.show_note(str(error), True)
 
+    def _name_allowed(self):
+        from .fwsketch import invalid
+        text = self.name.text().split("@")[0].strip()
+        if invalid.unsafe_linked_name(self.sketch, self.index, text):
+            self.show_note(invalid.LINKED_NAME_TEXT, True)
+            return False
+        return True
+
     def _rename(self):
+        if self._filling or not self._name_allowed():
+            return
         text = self.name.text().split("@")[0].strip()
         c = self.sketch.Constraints[self.index]
         if not text or text == c.Name:
@@ -1347,7 +1908,9 @@ class DimensionPage(sketchtoolpm.ToolPage):
 
         def work():
             data = styles(self.sketch)
+            from . import rcmenus
             self.sketch.renameConstraint(self.index, text)
+            rcmenus.move_dimension_keys(self.sketch, old or "#%d" % self.index, text)
             if old and old in data:
                 data[text] = data.pop(old)
                 setattr(self.sketch, PROPERTY, json.dumps(data, sort_keys=True))
@@ -1561,6 +2124,16 @@ class DimensionPage(sketchtoolpm.ToolPage):
             sketchtoolpm.ToolPage.accept(self)
 
     def accept(self):
+        if getattr(self, "name", None) is not None and self.name.isModified() and not self._name_allowed():
+            self.name.setFocus()
+            self.name.selectAll()
+            return False
+        if not self._take_active_spin():
+            return False
+        field = QtWidgets.QApplication.focusWidget()
+        if isinstance(field, QtWidgets.QLineEdit) and self.isAncestorOf(field):
+            # Name, equation and dimension text use editingFinished.
+            field.clearFocus()
         # SolidWorks' OK leaves nothing picked, so the page does not come straight back
         try:
             Gui.Selection.removeObserver(self.observer)
@@ -1572,7 +2145,23 @@ class DimensionPage(sketchtoolpm.ToolPage):
             _fw_log("dimensionpm.py:987", _fw_err)
         sketchtoolpm.ToolPage.accept(self)
 
+    def reject(self):
+        # Escape and the red cross close the page. The opener polls the
+        # selection and would immediately reopen it for the same dimension.
+        # Roll back first, then drop only that pick after closing the observer.
+        active = current() is self
+        sketchtoolpm.ToolPage.reject(self)
+        if active:
+            try:
+                if picked_dimension(self.sketch) == self.index:
+                    Gui.Selection.removeSelection(self.doc.Name, self.sketch.Name, "Constraint%d" % (self.index + 1))
+            except Exception as error:
+                _fw_log("dimensionpm.cancel", error)
+
     def closing(self):
+        # Removing this page from the stack can finish a focused field
+        # after OK or Cancel. Never start a second transaction on teardown.
+        self._filling = True
         try:
             Gui.Selection.removeObserver(self.observer)
         except Exception as _fw_err:

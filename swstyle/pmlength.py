@@ -26,6 +26,7 @@ def _fw_log(site, err):
 
 import math
 import re
+import weakref
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -38,9 +39,16 @@ KEEP = "fw_keep_mm"
 POWERS = {"mm": 1, "mm²": 2, "mm^2": 2, "mm2": 2, "mm³": 3, "mm^3": 3, "mm3": 3}
 MARKS = {1: "", 2: "²", 3: "³"}
 _UNITS = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4, "\"": 25.4, "ft": 304.8, "'": 304.8, "um": 0.001,
-          "µm": 0.001, "mil": 0.0254, "thou": 0.0254}
-_NUM = re.compile(r"^\s*([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-zµ\"']*)\s*([²³23]?)\s*$")
+          "µm": 0.001, "μm": 0.001, "mil": 0.0254, "thou": 0.0254,
+          "nm": 1e-6, "Å": 1e-7, "uin": 2.54e-5, "µin": 2.54e-5, "μin": 2.54e-5}
+_NUM = re.compile(r"^\s*([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-zµμÅ\"']*)\s*(²|³|\^?[23])?\s*$")
 _state = {"timer": None}
+# Editors in the 3D view are outside the PropertyManager widget tree.
+_view_editors = weakref.WeakSet()
+
+
+def watch_view_editor(editor):
+    _view_editors.add(editor)
 
 
 def _python_made(w):
@@ -75,10 +83,12 @@ def parse(text, sym, k, power=1):
     (25mm, 1in). None when it is no number."""
     t = (text or "").strip()
     shown = " " + sym + MARKS[power]
-    if t.endswith(shown.strip()):
-        t = t[:-len(shown.strip())]
+    # Only remove the separate Qt suffix. An inline "m" may be the last
+    # letter of an explicit unit such as mm, cm or um in a metre document.
+    if t.endswith(shown):
+        t = t[:-len(shown)]
     m = _NUM.match(t)
-    if m is None:
+    if m is None or (m.group(3) and m.group(3) not in (MARKS[power], str(power), "^" + str(power))):
         return None
     try:
         v = float(m.group(1).replace(",", "."))
@@ -91,28 +101,62 @@ def parse(text, sym, k, power=1):
         f = _UNITS.get(u, _UNITS.get(u.lower()))
     else:
         return None
-    return v * f ** power if math.isfinite(v) else None
+    value = v * f ** power
+    return value if math.isfinite(value) else None
 
 
-_TERM = re.compile(r"(\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)(\s*[A-Za-zµ\"'°]+)?")
+_SCALAR = re.compile(r"[\d.,eE+*/^()\s-]+")
+_LENGTH_TOKEN = re.compile(r"""(?:\d|[.,])\s*(?:[a-df-zA-DF-ZµμÅ][a-zA-ZµμÅ]*|["'])""")
 
 
 def bare_terms(text, sym):
-    """A typed sum with the part's unit on its bare terms, as SolidWorks reads it in an inch part: "10+5mm" is
-    10 in + 5 mm; a bare factor stays a number ("2*1in" is two inches)."""
-    out, last = [], 0
-    for m in _TERM.finditer(text):
-        out.append(text[last:m.end()])
-        last = m.end()
-        if m.group(2):
-            continue
-        before = text[:m.start()].rstrip()
-        after = text[m.end():].lstrip()
-        if (before[-1:] in ("", "+", "-", "(")) and (after[:1] in ("", "+", "-", ")")) \
-                and before[-2:-1] not in ("*", "/"):
-            out.append(sym)
-    out.append(text[last:])
-    return "".join(out)
+    """Give unitless addends the display unit, keeping multipliers scalar.
+
+    In an inch field, 1/2+5mm means 17.7 mm but (1+2)*5mm means 15 mm.
+    Delegate numeric evaluation and unit compatibility to FreeCAD.
+    """
+    if not _LENGTH_TOKEN.search(text) or not ("+" in text or "-" in text):
+        return text
+
+    def combine(parts):
+        if len(parts) == 1 or not any(_LENGTH_TOKEN.search(t) for t in parts):
+            return "".join(parts)
+        for i in range(0, len(parts), 2):
+            term = parts[i].strip()
+            if term and _SCALAR.fullmatch(term):
+                parts[i] = "(" + term + ")*1" + sym
+        return "".join(parts)
+
+    stack = []
+    parts = [""]
+    start = 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            parts[-1] += text[start:i]
+            stack.append(parts)
+            parts = [""]
+            start = i + 1
+        elif ch == ")":
+            if not stack:
+                return text
+            parts[-1] += text[start:i]
+            inner = combine(parts)
+            parts = stack.pop()
+            parts[-1] += "(" + inner + ")"
+            start = i + 1
+        elif ch in "+-":
+            j = i - 1
+            while j >= 0 and text[j].isspace():
+                j -= 1
+            if j < 0 or text[j] in "+-*/^(" or (text[j] in "eE" and j and text[j-1] in "0123456789."):
+                continue
+            parts[-1] += text[start:i]
+            parts.extend((ch, ""))
+            start = i + 1
+    if stack:
+        return text
+    parts[-1] += text[start:]
+    return combine(parts)
 
 
 def _skip(w):
@@ -129,18 +173,51 @@ def _skip(w):
     return False
 
 
-def convert(box, doc=None):
+def _sketch_number(value, places):
+    """Keep up to eight decimals in sketch panels, padding to the document minimum."""
+    text = _shown(value, max(places, 8), converted=True)
+    if "." in text and places < 8:
+        whole, fraction = text.split(".")
+        fraction = fraction.rstrip("0").ljust(places, "0")
+        text = whole + ("." + fraction if fraction else "")
+    return text
+
+
+def sketch_length(box, doc):
+    """Use editable units so typing 25.4 mm never leaves a second fixed suffix."""
+    box.setProperty("fw_sketch_length", True)
+    box.setSuffix(" mm")
+    convert(box, doc)
+
+
+def convert(box, doc=None, precision=None):
     """Give one millimetre box the part's unit (once). True when it shows another unit now."""
     if box.property(DONE) is not None:
         return float(box.property(DONE)) != 1.0
     power = _power(box.suffix())
     if power is None or not _python_made(box) or _skip(box):
         return False
+    doc = doc if doc is not None else App.ActiveDocument
     sym, k = unit(doc)
     box.setProperty(DONE, k)
     state = {"on": True, "power": power, "step": box.singleStep(), "dec": box.decimals()}
     real_set_suffix = box.setSuffix
     real_suffix = box.suffix
+    # The Qt suffix survives Select All. Make the unit editable so
+    # entering 6.35mm in an inch field cannot produce "6.35mmin".
+    # Controls that store already-scaled values own their Qt suffix.
+    compact = real_suffix() == "mm"
+    editable = box.property("swmm") is None
+    box._fw_length_doc = doc
+    inline = bool(box.property("fw_inline_sizing"))
+    typed = bool(box.property("fw_typed_length"))
+    sketch = bool(box.property("fw_sketch_length"))
+    bare = sketch and bool(box.property("fw_bare_units"))
+
+    def fixed_suffix(p):
+        if sketch or inline or typed or (p == 1 and editable):
+            return ""
+        return " " + sym + MARKS[p]
 
     def factor():
         return k ** state["power"]
@@ -150,16 +227,42 @@ def convert(box, doc=None):
         box.setProperty("fw_length_factor", factor() if state["on"] else 1.0)
         box.setProperty("fw_length_power", state["power"] if state["on"] else 0)
 
-    def shown_decimals():
-        # Document Properties > Units > Length decimals, as SolidWorks shows every length box (10.00 mm, 0.39 in)
-        return length_decimals()
+    # Keep the settings that produced the displayed text until it is
+    # redrawn. Enter may arrive after a change but before the next poll.
+    digits = _places(doc, "length", precision)
 
     def text_from_value(v):
         if not state["on"]:
             if real_suffix() in ANGLE_SUFFIXES:
                 return "%.*f" % (angle_decimals(doc), v)
             return _shown(v, state["dec"])
-        return _shown(v / factor(), shown_decimals())
+        places = digits
+        if sketch and state["power"] == 1:
+            # Match the eight-place circle, arc and slot fields. A catalog
+            # tolerance here truncated the last digit of converted lengths.
+            text = _sketch_number(v / factor(), places)
+            return text if bare else text + " " + sym
+        if (inline or typed or box.property("fw_fine_length")) and state["power"] == 1:
+            # A 0.0095 in and a 0.0110 in drill must not both read 0.01.
+            # Keep the normal document minimum. In inch parts the wizard
+            # shows at least four places, more for e.g. a 3/32 dowel.
+            if inline and sym == "in":
+                places = max(places, 4)
+            places = fine_places(v, factor(), places)
+        text = _shown(v / factor(), places, converted=True)
+        if sketch:
+            return text if bare else text + " " + sym
+        if inline or typed:
+            return text + sym
+        if editable and state["power"] == 1:
+            return text + ("" if compact and sym in ("mm", "in") else " ") + sym
+        return text
+
+    def read_length(text):
+        if (sketch or typed or editable) and state["power"] == 1:
+            from . import unitbox
+            return unitbox.parse_length(text, sym, k)
+        return parse(text, sym, k, state["power"])
 
     def value_from_text(text):
         if _unchanged(box, text, text_from_value):
@@ -173,14 +276,14 @@ def convert(box, doc=None):
                 return float(t.strip().replace(",", "."))
             except ValueError:
                 return box.value()
-        v = parse(text, sym, k, state["power"])
+        v = read_length(text)
         return box.value() if v is None else v
 
     def validate(text, pos):
         t = text
         s = real_suffix()
         if state["on"]:
-            v = parse(t, sym, k, state["power"])
+            v = read_length(t)
         else:
             u = t.strip()
             if s.strip() and u.endswith(s.strip()):
@@ -204,22 +307,27 @@ def convert(box, doc=None):
             mark()
             real_set_suffix(s)
             return
-        shown = " " + sym + MARKS[p]
+        shown = fixed_suffix(p)
         if state["on"] and state["power"] == p and real_suffix() == shown:
             return                      # a page setting " mm" again on each refresh: the text typed stays
         state["power"] = p
         if not state["on"]:
             state["on"] = True
             state["step"] = box.singleStep()
-            box.setSingleStep(state["step"] * 0.1 * factor() if p == 1 and k != 1.0 else state["step"])
+        box.setSingleStep(state["step"] * 0.1 * factor() if p == 1 and k != 1.0 else state["step"])
         mark()
         real_set_suffix(shown)
 
-    box.blockSignals(True)
+    _track_input(box)
+    blocked = box.blockSignals(True)
     try:
         v = box.value()
-        if box.decimals() < state["dec"] + 2:
-            box.setDecimals(state["dec"] + 2)       # mm kept finer than the unit shown: 0.0625 in stays
+        # A linked editor calls setValue in mm. Qt rounds that path to
+        # decimals(), even if the sender and the displayed unit are finer.
+        storage = state["dec"] + 2
+        if editable and power == 1:
+            storage = max(storage, 10)
+        box.setDecimals(storage)
         box.textFromValue = text_from_value
         box.valueFromText = value_from_text
         box.validate = validate
@@ -227,10 +335,10 @@ def convert(box, doc=None):
         mark()
         if power == 1 and k != 1.0:
             box.setSingleStep(state["step"] * 0.1 * k)    # 0.1 in a step, as 1 mm was
-        real_set_suffix(" " + sym + MARKS[power])
+        real_set_suffix(fixed_suffix(power))
         box.setValue(v)
     finally:
-        box.blockSignals(False)
+        box.blockSignals(blocked)
     try:
         tip = box.toolTip()
         box.setProperty("fw_length_symbol", sym)
@@ -238,6 +346,82 @@ def convert(box, doc=None):
             box.setToolTip(tip.replace(" mm", " " + sym))
     except Exception as _fw_err:
         _fw_log("pmlength:tip", _fw_err)
+    def refresh(active=None, active_unit=None, precision=None, *, fresh=False):
+        nonlocal sym, k, digits
+        if not state["on"]:
+            return
+        # A feature dialog may still belong to a different open part.
+        next_unit = getattr(box, "_sketch_unit_override", None) if sketch else None
+        if not next_unit:
+            next_unit = active_unit if doc is active and active_unit is not None else unit(doc)
+        places = _places(doc, "length", precision)
+        if next_unit == (sym, k) and places == digits:
+            return
+        edit = box.lineEdit()
+        # A rejected hole size can remain visible after focus leaves the
+        # field. Update the unit for its replacement without restoring the
+        # last accepted value over the error.
+        rejected = (typed and edit.isModified()
+                    and validate(edit.text(), 0)[0] != QtGui.QValidator.Acceptable)
+        if rejected or fresh:
+            raw, cursor = edit.text(), edit.cursorPosition()
+        elif (box.hasFocus() or bare) and edit.isModified():
+            # Selected sketch parameters keep rejected text across Tab.
+            # Replacing the selection starts in the new document unit.
+            return
+        value = box.value()
+        digits = places
+        sym, k = next_unit
+        blocked = box.blockSignals(True)
+        # Qt rewrites the editor on setSingleStep. Keep this transient
+        # text away from textChanged listeners during a replacement.
+        if fresh:
+            quiet = edit.blockSignals(True)
+        try:
+            mark()
+            box.setProperty(DONE, k)
+            box.setProperty("fw_length_symbol", sym)
+            power = state["power"]
+            box.setSingleStep(state["step"] * (0.1 * k if power == 1 and k != 1.0 else 1.0))
+            suffix = fixed_suffix(power)
+            if real_suffix() != suffix:
+                real_set_suffix(suffix)
+            if rejected or fresh:
+                if edit.text() != raw:
+                    edit.setText(raw)
+                edit.setCursorPosition(cursor)
+                edit.setModified(True)
+            elif not (box.specialValueText() and value == box.minimum()):
+                # setValue rounds even an unchanged value to decimals().
+                # Repaint only the text so a unit switch preserves e.g. 1/3 mm.
+                selected = edit.hasSelectedText() and edit.selectedText() == edit.text()
+                edit.setText(box.prefix() + text_from_value(value) + real_suffix())
+                if selected:
+                    box.selectAll()
+        finally:
+            if fresh:
+                edit.blockSignals(quiet)
+            box.blockSignals(blocked)
+
+    if editable and power == 1:
+        from . import unitbox
+
+        empty = False
+
+        def entered(text, replace):
+            nonlocal empty
+            # A partial number keeps its original scale until commit.
+            # Replacing it or clearing and starting over is a new entry.
+            fresh = bool(text) and (replace or empty)
+            empty = not text
+            if fresh and state["on"] and state["power"] == 1:
+                refresh(fresh=True)
+
+        unitbox.watch_input(box.lineEdit(), entered)
+
+    box._refresh_document_units = refresh
+    if sketch:
+        box._refresh_sketch_units = refresh
     return True
 
 
@@ -245,10 +429,24 @@ ANGLE_SUFFIXES = ("°", " °", "deg", " deg")
 ANGLE_DONE = "fw_angle_decimals"
 
 
-def length_decimals():
+def copy_units(source, other):
+    """Link a second editor to a field whose stored values are millimeters."""
+    suffix = source.suffix()
+    if source.property("fw_length_power") != 1 and _power(suffix) != 1:
+        other.setSuffix(suffix)
+        return
+    other.setSuffix(" mm")
+    if other.property(DONE) is None:
+        convert(other, getattr(source, "_fw_length_doc", None))
+    if hasattr(other, "_refresh_document_units"):
+        other._refresh_document_units()
+        watch_view_editor(other)
+
+
+def length_decimals(doc=None):
     try:
         from . import unitspage
-        return max(0, int(unitspage.length_decimals()))
+        return max(0, int(unitspage.length_decimals(doc)))
     except Exception:
         return 2
 
@@ -261,24 +459,72 @@ def angle_decimals(doc=None):
         return 2
 
 
-def _shown(v, dec):
+def _places(doc, kind, cache=None):
+    """Read each part's display setting once per pass through open fields."""
+    key = (id(doc), kind)
+    if cache is not None and key in cache:
+        return cache[key]
+    n = min(5, angle_decimals(doc)) if kind == "angle" else min(8, length_decimals(doc))
+    if cache is not None:
+        cache[key] = n
+    return n
+
+
+def fine_places(value, factor, minimum):
+    """Keep tiny drills and fractional sizes distinct in boxes and tables."""
+    for n in range(minimum, 8):
+        if abs(round(value / factor, n) * factor - value) <= 5.01e-7:
+            return n
+    return 8
+
+
+def _shown(v, dec, *, converted=False):
     """The value written to the document's decimals, rounded half up as SolidWorks shows it: a typed 12.125
     reads 12.13mm (Python's own rounding wrote 12.12) while the model keeps 12.125."""
-    from decimal import Decimal, ROUND_HALF_UP
-    try:
-        d = Decimal(repr(float(v))).quantize(Decimal(1).scaleb(-int(dec)), rounding=ROUND_HALF_UP)
-    except Exception:
-        return "%.*f" % (dec, v)
-    text = "%.*f" % (int(dec), d)
-    return "0." + "0" * int(dec) if dec and text.strip("-0.") == "" else text      # never "-0.00"
+    value = float(v)
+    places = int(dec)
+    scale = 10 ** places
+    size = abs(value)
+    scaled = size * scale
+    if 0 <= places <= 8 and scaled < 2**40:
+        # Dividing internal mm back into the document unit can put an
+        # exact half one or two floating-point steps below its boundary.
+        # 3/8 in -> 9.524999999999999 mm -> 0.37499999999999994 in.
+        # Recognize only that boundary. It is safe to format the other
+        # numbers directly since half-even and half-up differ only there.
+        whole = int(scaled)
+        if abs(scaled - whole - 0.5) < 0.001:
+            midpoint = (whole + 0.5) / scale
+            if size == midpoint or (converted and abs(size - midpoint) <= 2 * math.ulp(size)):
+                value = math.copysign((whole + 1) / scale, value)
+    else:
+        # On very large dimensions a couple of floating-point steps
+        # would be a visible fraction of the last place.
+        from decimal import Decimal, ROUND_HALF_UP
+        try:
+            exact = Decimal(repr(value)).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+            return format(abs(exact) if not exact else exact, "f")
+        except Exception:
+            pass
+    text = "%.*f" % (places, value)
+    return text[1:] if text.startswith("-") and not text.strip("-0.") else text
+
+
+def _track_input(box):
+    # Qt resets isModified before it calls valueFromText on Return.
+    # A deliberate re-entry of the displayed digits still counts as an edit.
+    box._fw_entry = None
+    box.lineEdit().textEdited.connect(lambda text: setattr(box, "_fw_entry", text))
+    box.editingFinished.connect(lambda: setattr(box, "_fw_entry", None))
 
 
 def _unchanged(box, text, text_from_value):
     """True when text is what the box shows for its own value: nothing was typed, so the value stays as it is."""
     try:
-        shown = text_from_value(box.value()).strip()
-        t = text.strip()
-        return t == shown or t.startswith(shown) and not t[len(shown):].strip(" 0123456789.,-+")
+        if text == box._fw_entry:
+            return False
+        shown = text_from_value(box.value())
+        return text.strip() in (shown.strip(), (box.prefix() + shown + box.suffix()).strip())
     except Exception:
         return False
 
@@ -287,27 +533,45 @@ def _unchanged(box, text, text_from_value):
 SHOWN_UNITS = (" in", " cm", " m", " ft", " in²", " in³", " cm²", " cm³", " m²", " m³")
 
 
-def convert_angle(box, doc=None):
+def convert_angle(box, doc=None, precision=None, *, sketch=False):
     """An angle box shows Document Properties > Units > Angle decimals (90.00°), its value as it is; a box a page
     already shows in the part's unit shows the Length decimals (it keeps its own finer value)."""
     if box.property(ANGLE_DONE) is not None or box.property(DONE) is not None:
         return False
-    suffix = box.suffix()
-    if suffix not in ANGLE_SUFFIXES + SHOWN_UNITS or not _python_made(box) or _skip(box):
+    suffix = "deg" if sketch else box.suffix()
+    if not sketch and (suffix not in ANGLE_SUFFIXES + SHOWN_UNITS or not _python_made(box) or _skip(box)):
         return False
-    n = angle_decimals(doc) if suffix in ANGLE_SUFFIXES else length_decimals()
+    doc = doc if doc is not None else App.ActiveDocument
+    n = _places(doc, "angle" if suffix in ANGLE_SUFFIXES else "length", precision)
     box.setProperty(ANGLE_DONE, n)
+    if sketch:
+        # The unit must be editable too. A fixed Qt suffix turns
+        # Select All + 0.5rad into 0.5raddeg.
+        box.setProperty("fw_inline_angle", True)
+        box.setProperty("fw_sketch_angle", True)
     real_suffix = box.suffix
+    selected = sketch and bool(box.property("fw_bare_units"))
 
     def text_from_value(v):
+        if selected:
+            # Selected-entity Parameters uses the degree sign. Avoid
+            # displaying solver noise near a whole number of degrees.
+            if abs(v - round(v)) <= 2.e-8:
+                v = round(v)
+            return _sketch_number(v, n) + "°"
+        if sketch:
+            return _shown(v, n) + "deg"
         now = real_suffix()
         if now in ANGLE_SUFFIXES:
-            return "%.*f" % (angle_decimals(doc), v)
+            return "%.*f" % (n, v)
         if now in SHOWN_UNITS:
-            return _shown(v, length_decimals())
+            return _shown(v, n)
         return QtCore.QLocale().toString(float(v), "f", box.decimals())   # the page turned it to another kind
 
     def number(text):
+        if sketch:
+            from . import unitbox
+            return unitbox.parse(text, unit="deg")
         t = text.strip()
         for cut in (real_suffix().strip(), "°", "deg"):
             if cut and t.endswith(cut):
@@ -329,18 +593,41 @@ def convert_angle(box, doc=None):
             return (QtGui.QValidator.Intermediate, text, pos)
         return (QtGui.QValidator.Acceptable, text, pos)
 
-    box.blockSignals(True)
+    def refresh(active=None, active_unit=None, precision=None):
+        nonlocal n
+        suffix = "deg" if sketch else real_suffix()
+        if suffix not in ANGLE_SUFFIXES + SHOWN_UNITS:
+            return
+        places = _places(doc, "angle" if suffix in ANGLE_SUFFIXES else "length", precision)
+        if places == n or box.lineEdit().isModified():
+            return
+        n = places
+        blocked = box.blockSignals(True)
+        try:
+            box.setProperty(ANGLE_DONE, n)
+            value = box.value()
+            if box.decimals() < n:
+                box.setDecimals(n)
+            box.setValue(value)
+        finally:
+            box.blockSignals(blocked)
+
+    box._refresh_document_units = refresh
+    _track_input(box)
+    blocked = box.blockSignals(True)
     try:
         v = box.value()
         if box.decimals() < n:
             box.setDecimals(n)
+        if sketch:
+            box.setDecimals(max(10, box.decimals()))
         box.textFromValue = text_from_value
         box.valueFromText = value_from_text
         box.validate = validate
         box.setValue(v)
         box.setSuffix(real_suffix())        # the text again, with the decimals
     finally:
-        box.blockSignals(False)
+        box.blockSignals(blocked)
     return True
 
 
@@ -353,10 +640,13 @@ SHOWN = "fw_length_text"        # the text a label shows after its lengths were 
 _TEXT_POWERS = {None: 1, "": 1, "²": 2, "^2": 2, "³": 3, "^3": 3}
 
 
-def convert_text(text, sym, k):
+def convert_text(text, sym, k, places=None):
     """The lengths in a text in the part's unit: "Belt length: 254.00 mm" -> "Belt length: 10.000 in"."""
     if not text or "mm" not in text or k == 1.0:
         return text
+
+    if places is None:
+        places = length_decimals()
 
     def one(m):
         try:
@@ -364,8 +654,7 @@ def convert_text(text, sym, k):
         except ValueError:
             return m.group(0)
         power = _TEXT_POWERS.get(m.group(3), 1)
-        places = length_decimals()             # Document Properties > Units > Length decimals
-        return "%.*f%s%s%s" % (places, v / k ** power, m.group(2) or " ", sym, MARKS[power])
+        return _shown(v / k ** power, places, converted=True) + (m.group(2) or " ") + sym + MARKS[power]
     def chain(m):
         # "20 x 30 x 5 mm", "1.000, 2.000, 3.000 mm": each number of the list is a length
         nums = _NUMBER_IN.findall(m.group(1))
@@ -397,21 +686,34 @@ def _label_row_box(label):
     return None
 
 
-def sweep_text(root, doc=None):
+def sweep_text(root, doc=None, precision=None):
     """The page's own labels in the part's unit: lengths written in them, and a "(mm)" row label whose box has no
     unit (the box takes the unit after it, the label drops it). The number of labels changed."""
     sym, k = unit(doc)
-    if root is None or k == 1.0:
+    if root is None:
         return 0
+    previous = root.property("fw_result_label_unit")
+    places = _places(doc, "length", precision) if k != 1.0 else None
+    changed = previous is not None and (
+        previous != sym or root.property("fw_result_label_places") != places)
+    if not changed and k == 1.0:
+        return 0
+    if previous is None or changed:
+        root.setProperty("fw_result_label_unit", sym)
+        root.setProperty("fw_result_label_places", places)
     n = 0
     for label in root.findChildren(QtWidgets.QLabel):
         try:
             text = label.text()
-            if not text or "mm" not in text or label.property(KEEP) or text == label.property(SHOWN):
+            if not text or (not changed and "mm" not in text) or label.property(KEEP):
                 continue
-            if not _python_made(label) or _skip(label):
+            saved = label.property(SHOWN)
+            source = _original_text(text, saved) if changed else text
+            if "mm" not in source or not _python_made(label) or _skip(label):
                 continue
-            new = text
+            if not changed and _same_result(text, saved):
+                continue
+            new = source
             for tag in (" (mm)", "(mm)", " [mm]"):
                 if tag in new:
                     box = _label_row_box(label)
@@ -420,8 +722,9 @@ def sweep_text(root, doc=None):
                         convert(box, doc)
                         new = new.replace(tag, "")
                     break
-            new = convert_text(new, sym, k)
-            label.setProperty(SHOWN, new)
+            source = new
+            new = convert_text(source, sym, k, places)
+            label.setProperty(SHOWN, [source, new])
             if new != text:
                 label.setText(new)
                 n += 1
@@ -435,54 +738,123 @@ def sweep_text(root, doc=None):
 _ITEM_SHOWN = int(QtCore.Qt.UserRole) + 0x6d6d      # an item's text after its lengths were put in the part's unit
 
 
-def _item_text(item, col, sym, k):
+def _same_result(text, saved):
+    return isinstance(saved, (list, tuple)) and len(saved) == 2 and text == saved[1]
+
+
+def _original_text(text, saved):
+    # Keep the source in millimeters. Never convert a rounded inch value
+    # back, or overwrite a measurement the tool has since replaced.
+    return saved[0] if _same_result(text, saved) else text
+
+
+def _item_text(item, col, sym, k, changed=False, places=None):
     """One read-only cell or tree row: its lengths in the part's unit (a cell one types in is left to its page)."""
     text = item.text(col) if col is not None else item.text()
-    if not text or "mm" not in text:
+    if not text or (not changed and "mm" not in text):
         return 0
-    shown = item.data(col, _ITEM_SHOWN) if col is not None else item.data(_ITEM_SHOWN)
-    if text == shown:
+    saved = item.data(col, _ITEM_SHOWN) if col is not None else item.data(_ITEM_SHOWN)
+    if not changed and _same_result(text, saved):
         return 0
-    if item.flags() & QtCore.Qt.ItemIsEditable:
+    source = _original_text(text, saved)
+    if "mm" not in source or item.flags() & QtCore.Qt.ItemIsEditable:
         return 0
-    new = convert_text(text, sym, k)
+    new = convert_text(source, sym, k, places)
     if col is not None:
-        item.setData(col, _ITEM_SHOWN, new)
+        item.setData(col, _ITEM_SHOWN, [source, new])
         if new != text:
             item.setText(col, new)
     else:
-        item.setData(_ITEM_SHOWN, new)
+        item.setData(_ITEM_SHOWN, [source, new])
         if new != text:
             item.setText(new)
     return int(new != text)
 
 
-def sweep_items(root, doc=None):
+def _cells(view):
+    """Yield each item with its text column, including folded tree branches."""
+    if isinstance(view, QtWidgets.QTableWidget):
+        columns = range(view.columnCount())
+        for r in range(view.rowCount()):
+            for c in columns:
+                item = view.item(r, c)
+                if item is not None:
+                    yield item, None
+    elif isinstance(view, QtWidgets.QTreeWidget):
+        columns = range(view.columnCount())
+        it = QtWidgets.QTreeWidgetItemIterator(view)
+        while it.value() is not None:
+            item = it.value()
+            for c in columns:
+                yield item, c
+            it += 1
+    else:
+        for r in range(view.count()):
+            yield view.item(r), None
+
+
+class _ResultChanges(QtCore.QObject):
+    """Observe the model. Tools often mute the view while replacing rows."""
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.dirty = True
+        model = view.model()
+        for signal in (model.dataChanged, model.rowsInserted,
+                       model.columnsInserted, model.modelReset):
+            signal.connect(self.invalidate)
+
+    @QtCore.Slot()
+    def invalidate(self):
+        self.dirty = True
+
+
+def sweep_items(root, doc=None, precision=None):
     """Read-only result tables and lists on the page (Clearance, DFMXpress, Costing...) in the part's unit."""
     sym, k = unit(doc)
-    if root is None or k == 1.0:
+    if root is None or (k == 1.0 and not root.property("fw_result_has_items")):
         return 0
     n = 0
+    places = None
     for view in root.findChildren(QtWidgets.QAbstractItemView):
         try:
             if not _python_made(view) or _skip(view) or not view.isVisible():
                 continue
-            if isinstance(view, QtWidgets.QTableWidget):
-                for r in range(view.rowCount()):
-                    for c in range(view.columnCount()):
-                        it = view.item(r, c)
-                        if it is not None:
-                            n += _item_text(it, None, sym, k)
-            elif isinstance(view, QtWidgets.QTreeWidget):
-                it = QtWidgets.QTreeWidgetItemIterator(view)
-                while it.value() is not None:
-                    item = it.value()
-                    for c in range(view.columnCount()):
-                        n += _item_text(item, c, sym, k)
-                    it += 1
-            elif isinstance(view, QtWidgets.QListWidget):
-                for r in range(view.count()):
-                    n += _item_text(view.item(r), None, sym, k)
+            if not isinstance(view, (QtWidgets.QTableWidget, QtWidgets.QTreeWidget, QtWidgets.QListWidget)):
+                continue
+            # Read the owning document once per pass, not for every
+            # measurement in a table. Precision can change without units.
+            if places is None and k != 1.0:
+                places = _places(doc, "length", precision)
+            previous = view.property("fw_result_item_unit")
+            changed = previous is not None and (
+                previous != sym or view.property("fw_result_item_places") != places)
+            if not changed and k == 1.0:
+                continue
+            updates = getattr(view, "_fw_result_changes", None)
+            if not changed and updates is not None and not updates.dirty:
+                continue
+            if previous is None or changed:
+                root.setProperty("fw_result_has_items", True)
+                view.setProperty("fw_result_item_unit", sym)
+                view.setProperty("fw_result_item_places", places)
+            # Display formatting must not trigger a page's edit handler.
+            blocked = view.blockSignals(True)
+            try:
+                cells = _cells(view)
+                if view.isSortingEnabled():
+                    # setText can move a row immediately. Take the original
+                    # item references before converting the first cell.
+                    cells = list(cells)
+                for item, column in cells:
+                    n += _item_text(item, column, sym, k, changed, places)
+                if updates is None:
+                    updates = view._fw_result_changes = _ResultChanges(view)
+                # The writes above also emit dataChanged. Mark clean only
+                # after every cell has been visited successfully.
+                updates.dirty = False
+            finally:
+                view.blockSignals(blocked)
         except RuntimeError:
             continue
         except Exception as _fw_err:
@@ -490,23 +862,31 @@ def sweep_items(root, doc=None):
     return n
 
 
-def sweep(root, doc=None):
+def sweep(root, doc=None, precision=None):
     """Every millimetre box under root in the part's unit, and the lengths its labels write. The number of boxes and
     labels changed."""
     if root is None:
         return 0
     n = 0
+    active_unit = None
+    if precision is None:
+        precision = {}
     for box in root.findChildren(QtWidgets.QDoubleSpinBox):
         try:
-            if box.property(DONE) is None and convert(box, doc):
+            refresh = getattr(box, "_refresh_document_units", None)
+            if refresh is not None:
+                if active_unit is None:
+                    active_unit = unit(doc)
+                refresh(doc, active_unit, precision)
+            elif box.property(DONE) is None and convert(box, doc, precision):
                 n += 1
-            elif box.property(ANGLE_DONE) is None and convert_angle(box, doc):
+            elif box.property(ANGLE_DONE) is None and convert_angle(box, doc, precision):
                 n += 1
         except RuntimeError:
             continue
         except Exception as _fw_err:
             _fw_log("pmlength:sweep", _fw_err)
-    return n + sweep_text(root, doc) + sweep_items(root, doc)
+    return n + sweep_text(root, doc, precision) + sweep_items(root, doc, precision)
 
 
 def _roots():
@@ -529,13 +909,31 @@ def _roots():
 
 def _tick():
     doc = App.ActiveDocument
-    if doc is None:
-        return
+    precision = {}
     try:
-        for r in _roots():
-            sweep(r, doc)
+        if doc is not None:
+            for r in _roots():
+                sweep(r, doc, precision)
+        if _view_editors:
+            display = None
+            for editor in tuple(_view_editors):
+                try:
+                    if doc is None and not getattr(editor, "_refresh_without_document", False):
+                        continue
+                    if editor.isVisible():
+                        if display is None and doc is not None:
+                            display = unit(doc)
+                        editor._refresh_document_units(doc, display, precision)
+                except RuntimeError:
+                    _view_editors.discard(editor)  # destroyed viewport
     except Exception as _fw_err:
         _fw_log("pmlength:tick", _fw_err)
+
+
+def refresh_open_units():
+    """A unit choice must reach open panels before the next key press."""
+    if _state["timer"] is not None:
+        _tick()
 
 
 def install():

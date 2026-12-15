@@ -16,8 +16,7 @@ SOLIDWORKS also bumps the view sketch's next ids (two points and one line or arc
 this. Written that way, a copy at the place SOLIDWORKS put its own dimension equals SOLIDWORKS's file apart from
 the per-save stamps, the leader geometry (circles: 44 bytes) and one placement factor (lines).
 
-On since drw-dimadd-open-01 (12-09): SOLIDWORKS opened all 8 FreeWorks copies (cyl, MkPin, RtPlate) with 0 errors
-and 0 warnings, each added RDn with its source dimension's type, edge and value, and nothing changed on rebuild: ENABLED."""
+Disabled for 0.5.2. Added diameter labels can overlap when the drawing is opened."""
 import re
 import struct
 
@@ -26,7 +25,7 @@ from . import addview, caches, dimdelete, dimhide
 from .mfc import insert, renumber
 from .mfc.walker import WalkError
 
-ENABLED = True
+ENABLED = False
 DEFINITION = dimdelete.DEFINITION
 KINDS = ("moDisplayRadialDim_c", "moDisplayDistanceDim_c")   # measured; angular and the rest refuse
 ID_AT, X_AT, Y_AT = 37, 420, 428                              # from the display dimension's body

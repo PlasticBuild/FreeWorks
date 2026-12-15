@@ -50,11 +50,33 @@ def sketch_in_edit():
     return obj if is_sketch(obj) else None
 
 
+def _frame_first_sketch(sketch):
+    """Give an empty first part a usable working area if only a few mm show."""
+    try:
+        if (sketch_in_edit() is not sketch or sketch.GeometryCount
+                or sketch.ExternalGeometry or sketch.Constraints):
+            return
+        body = sketch.getParentGeoFeatureGroup()
+        if body is None or body.TypeId != "PartDesign::Body" or not body.Shape.isNull():
+            return
+        if any(o is not sketch and hasattr(o, "Shape") and not o.Shape.isNull()
+               for o in sketch.Document.Objects if o.isDerivedFrom("Part::Feature")
+               and o.TypeId not in ("App::Plane", "App::Line", "App::Point")):
+            return
+        cam = Gui.ActiveDocument.ActiveView.getCameraNode()
+        if hasattr(cam, "height") and 0 < cam.height.getValue() < 10:
+            cam.height.setValue(220.0)
+    except Exception as error:
+        _fw_log("sketchexit.py:initial view", error)
+
+
 class Snapshot:
     """A sketch's content when its editing began."""
 
     def __init__(self, sketch):
         self.doc = sketch.Document
+        self._doc_name = self.doc.Name
+        self._original = sketch
         self.name = sketch.Name
         self.properties = [p for p in PROPERTIES if p in sketch.PropertiesList]
         self.saved = {p: sketch.dumpPropertyContent(p) for p in self.properties}
@@ -63,7 +85,11 @@ class Snapshot:
 
     def sketch(self):
         try:
-            return self.doc.getObject(self.name)
+            # A queued rebuild can outlive both the document and its name.
+            if App.listDocuments().get(self._doc_name) is not self.doc:
+                return None
+            obj = self.doc.getObject(self.name)
+            return obj if obj is self._original else None
         except Exception as _fw_err:  # the document was closed
             _fw_log("sketchexit.py:68", _fw_err)
             return None
@@ -134,6 +160,8 @@ class Watcher:
             self.undo_count = None
         try:
             self.snapshot = Snapshot(obj)
+            if self.snapshot.empty:
+                QtCore.QTimer.singleShot(0, lambda: _frame_first_sketch(obj))
         except Exception as error:
             self.snapshot = None
             App.Console.PrintWarning("FreeCAD: could not save %s for Discard: %s\n" % (obj.Name, error))

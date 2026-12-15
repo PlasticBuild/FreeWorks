@@ -166,7 +166,17 @@ class _GeometryObserver:
     def slotChangedObject(self, obj, prop):
         page = self.page
         if prop == "Geometry" and page is not None and obj is page.sketch:
-            QtCore.QTimer.singleShot(0, lambda: alive(page) and page.tick())
+            QtCore.QTimer.singleShot(0, lambda: self.page is page and alive(page) and page.tick())
+
+    def slotRedoDocument(self, doc):
+        page = self.page
+        if page is None or not alive(page):
+            return
+        restored = getattr(page, "_line_history_restored", None)
+        if restored is not None:
+            restored(doc)
+
+    slotUndoDocument = slotRedoDocument
 
 
 class _ToolOptionsPage(sketchtoolpm.ToolPage):
@@ -253,7 +263,7 @@ class LinePage(_ToolOptionsPage):
 
     def build(self):
         p = _params()
-        self.count = len(self.sketch.Geometry)
+        self.count = self.sketch.GeometryCount
         self.msg = self.message(INSERT_LINE_MESSAGE)
         g = self.group("Orientation")
         self.orient_group = g
@@ -270,8 +280,10 @@ class LinePage(_ToolOptionsPage):
         self.angle = unitbox.UnitSpinBox(g.body)
         self.angle.setObjectName("SWLineAngle")
         self.angle.setRange(-360.0, 360.0)
-        self.angle.setDecimals(2)
-        self.angle.setSuffix("°")
+        self.angle.setDecimals(8)
+        from . import pmlength
+        self.angle.setKeyboardTracking(False)
+        pmlength.convert_angle(self.angle, self.sketch.Document, sketch=True)
         self.angle.setValue(p.GetFloat("LineAngle", 45.0))
         self.angle.setToolTip("Angle from the horizontal for the next lines")
         g = self.group("Options")
@@ -319,11 +331,15 @@ class LinePage(_ToolOptionsPage):
             optional = False
         optional = optional or _fw_tool() is not None    # FreeWorks' own Line tool keeps it or not
         keeps = App.ParamGet(NUMERIC).GetBool("NumericInputAddsDimension", True) if optional else True
-        self.dimensions.setChecked(numeric and keeps)
+        # The FreeWorks line tool also reads this setting for panel lengths
+        # when the separate on-screen input box is disabled.
+        self.dimensions.setChecked(keeps if fw_line else numeric and keeps)
         # no dead box: SolidWorks greys it until on-screen numeric input is on; ticking it here
         # turns that input on (FreeWorks' Line), so the length typed is kept as a dimension
         self.dimensions.setEnabled(optional)
-        if not numeric and optional:
+        if fw_line:
+            self.dimensions.setToolTip("Keep a length entered in Parameters or on screen as a dimension")
+        elif not numeric and optional:
             self.dimensions.setToolTip("Turns on the on-screen numeric input (Options > Sketch): "
                                        "a length typed in its box is kept as a dimension")
         elif not numeric:
@@ -342,12 +358,21 @@ class LinePage(_ToolOptionsPage):
         self.length = unitbox.UnitSpinBox(self.params_group.body)
         self.length.setObjectName("SWLineLength")
         self.length.setRange(0.0, 1e6)
-        self.length.setDecimals(2)
-        self.length.setSuffix(" mm")
+        self.length.setDecimals(8)
+        # Do not store intermediate prefixes such as the metres in
+        # "63.43 m" while someone is still entering "63.43 mm".
+        self.length.setKeyboardTracking(False)
+        pmlength.sketch_length(self.length, self.sketch.Document)
         self.length.setSpecialValueText("As sketched")
         self.length.setValue(_line_params().GetFloat("LineLengthValue", 0.0))
         self.length.setToolTip("Length of the next lines (as sketched when 0)")
         self.angle.setParent(self.params_group.body)
+        # The biggest printable value sets the default minimum width of
+        # a spin box. Let the two columns fit the sketch pane instead of
+        # placing both arrows and the header Help button outside it.
+        for field in (self.length, self.angle):
+            field.setMinimumWidth(60)
+            field.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         self.length_label = QtWidgets.QLabel("Length:", self.params_group.body)
         self.angle_label = QtWidgets.QLabel("Angle:", self.params_group.body)
         form.addRow(self.length_label, self.length)
@@ -371,10 +396,10 @@ class LinePage(_ToolOptionsPage):
         cur = getattr(self, "current", None)
         return cur is not None and cur.active()
 
-    def show_line(self, geo):
+    def show_line(self, geo, *, geometry=None):
         """SolidWorks' Line Properties of the line just drawn (Ati's SW2026 recording 0:47)."""
         cur = getattr(self, "current", None)
-        if cur is None or not cur.show_for(geo):
+        if cur is None or not cur.show_for(geo, geometry=geometry):
             return
         self.title.setText("Line Properties")
         self.setProperty("swstyle_pm_title", "Line Properties")
@@ -382,10 +407,8 @@ class LinePage(_ToolOptionsPage):
         for w in (self.orient_group, getattr(self, "params_group", None), self.midpoint, self.dimensions):
             if w is not None:
                 w.hide()
-        for box, on in ((self.construction, cur.construction()), (self.infinite, cur.infinite())):
-            box.blockSignals(True)
-            box.setChecked(on)
-            box.blockSignals(False)
+        # CurrentEntity.fill already set construction and infinite from
+        # the same geometry as the displayed length.
 
     def show_next(self):
         """OK in Line Properties: back to the settings of the next line, the tool still running."""
@@ -414,7 +437,7 @@ class LinePage(_ToolOptionsPage):
 
     def _dimensions_toggled(self, on):
         App.ParamGet(NUMERIC).SetBool("NumericInputAddsDimension", bool(on))
-        if on and not App.ParamGet(NUMERIC).GetBool("OnScreenNumericInput", False):
+        if on and _fw_tool() is None and not App.ParamGet(NUMERIC).GetBool("OnScreenNumericInput", False):
             App.ParamGet(NUMERIC).SetBool("OnScreenNumericInput", True)
 
     def _construction_toggled(self, on):
@@ -463,7 +486,11 @@ class LinePage(_ToolOptionsPage):
             # SolidWorks lists Add dimensions only with on-screen numeric input on, or for
             # Horizontal, Vertical and Angle (triple clamp 5:08: As sketched, no numeric input)
             numeric = App.ParamGet(NUMERIC).GetBool("OnScreenNumericInput", False)
-            dims.setVisible((numeric or fixed) and not self._properties_mode())
+            # Toggling construction reruns this method between timer ticks.
+            # Keep the retention option beside an active free-length field.
+            pending = getattr(self, "pending_row", None)
+            typing = pending is not None and not pending.isHidden()
+            dims.setVisible((numeric or fixed or typing) and not self._properties_mode())
         group = getattr(self, "params_group", None)
         if group is not None:
             group.setVisible(fixed and not self._properties_mode())
@@ -484,17 +511,37 @@ class LinePage(_ToolOptionsPage):
             p.SetBool("LineForConstruction", self.construction.isChecked())
         p.SetFloat("LineAngle", self.angle.value())
 
+    def _line_history_restored(self, doc):
+        # Restored segments already have their own settings. A queued tick
+        # must not apply the current orientation or construction preference.
+        try:
+            if self.sketch.Document is doc:
+                self.count = self.sketch.GeometryCount
+        except (ReferenceError, RuntimeError):
+            pass
+
     def tick(self):
         """New lines get the page's orientation and construction setting."""
         sketch = self.sketch
         try:
-            geos = sketch.Geometry
+            n = sketch.GeometryCount
+            doc = sketch.Document
+            if doc is not App.ActiveDocument:
+                self.count = n
+                return
+            if n > self.count and doc.HasPendingTransaction:
+                # Retry on the regular poll after the native operation ends.
+                return
+            if n > self.count:
+                geos = sketch.Geometry
         except Exception:
             return
-        n = len(geos)
-        if n < self.count:
-            self.count = n          # Undo took some back
-        if n == self.count:
+        if self._properties_mode() and not self.current._current():
+            self.show_next()
+        if n <= self.count:
+            self.count = n
+            if self._properties_mode():
+                self.current.follow(self.current.geo)
             return
         new = [i for i in range(self.count, n) if type(geos[i]).__name__ == "LineSegment"]
         self.count = n
@@ -919,7 +966,8 @@ class TrimPage(_ToolOptionsPage):
         doc = sketch.Document
         doc.openTransaction("Trim")
         try:
-            sketch.trim(geo, local)
+            from . import trimmodes
+            trimmodes.trim_native(sketch, geo, local)
             doc.commitTransaction()
         except Exception as error:
             doc.abortTransaction()
@@ -1392,6 +1440,20 @@ def _shape_available(name):
         return False
 SQUARED = ("3 Point Corner Rectangle", "3 Point Center Rectangle")     # FreeCAD draws these as parallelograms
 CONSTRUCTION_LINES = ("From Corners", "From Midpoints")
+
+
+def _rectangle_lines(center):
+    from .fwsketch import rectangle
+    return rectangle.start_lines(rectangle.CENTER if center else rectangle.CORNER)
+
+
+def _remember_lines(center, enabled, choice):
+    from .fwsketch.toolbase import GENERAL_GROUP
+    flag = "RectangleConstructionLines" + ("Center" if center else "")
+    for group in (_params(), App.ParamGet(GENERAL_GROUP)):
+        group.SetBool(flag, enabled)
+        group.SetString("RectangleConstructionLinesFrom", choice)
+
 SLOT_LENGTHS = ("Center to Center", "Overall Length")
 _shape_next = None      # the type the next shape page starts with (a type button restarted the tool)
 
@@ -1450,10 +1512,10 @@ class ShapePage(_ToolOptionsPage):
             self.lines = QtWidgets.QCheckBox("Add construction lines", g.body)
             self.lines.setObjectName("SWRectangleConstructionLines")
             center = self.kind_type == "Center Rectangle"
-            self.lines.setChecked(p.GetBool("RectangleConstructionLines" + ("Center" if center else ""), center))
+            enabled, chosen = _rectangle_lines(center)
+            self.lines.setChecked(enabled)
             g.content.addWidget(self.lines)
             self.line_kind = QtWidgets.QButtonGroup(g.body)
-            chosen = p.GetString("RectangleConstructionLinesFrom", "From Corners")
             for i, name in enumerate(CONSTRUCTION_LINES):
                 b = QtWidgets.QRadioButton(name, g.body)
                 b.setObjectName("SWRectangle" + name.replace(" ", ""))
@@ -1542,9 +1604,8 @@ class ShapePage(_ToolOptionsPage):
         p.SetBool(self.KIND + "ForConstruction", self.construction.isChecked())
         if self.lines is not None:
             center = self.kind_type == "Center Rectangle"
-            p.SetBool("RectangleConstructionLines" + ("Center" if center else ""), self.lines.isChecked())
             b = self.line_kind.checkedButton()
-            p.SetString("RectangleConstructionLinesFrom", b.text() if b is not None else "From Corners")
+            _remember_lines(center, self.lines.isChecked(), b.text() if b is not None else "From Corners")
         if self.dims is not None:
             p.SetBool("SlotAddDimensions", self.dims.isChecked())
             p.SetString("SlotLength", self.length_kind.checkedButton().text())
@@ -1762,6 +1823,44 @@ class _FwToolPage:
             self._tool = _fw_tool()
         return self._tool
 
+    def _view_click(self):
+        # Qt can change focus before a viewport press. In that case the
+        # field and the viewport must still act on the same placement.
+        tool = getattr(self, "_tool", None)
+        focus = QtWidgets.QApplication.focusWidget()
+        return (tool is not None and tool is _fw_tool() and sketchtoolpm.current() is self
+                and focus is not None and (focus is tool.viewport or focus is tool.quarter)
+                and bool(QtWidgets.QApplication.mouseButtons() & QtCore.Qt.LeftButton))
+
+    def _view_field(self, tool, key):
+        return tool.state == tool.FIRST and bool(tool.placements)
+
+    def _defer_view_edit(self, key):
+        return self._view_click() and self._view_field(self._tool, key)
+
+    def _take_view_press(self, tool, at):
+        # Apply a pending field before a new pick changes its target.
+        # The click is used once, including when the value is refused.
+        kind = getattr(self, "_param_kind", None)
+        if not kind:
+            return False
+        for key, field in self.fields.items():
+            edit = field[0] if isinstance(field, tuple) else field
+            if not (edit.isModified() and edit.isVisible() and self._view_field(tool, key)):
+                continue
+            from . import paramedit
+            if kind == "slot" and key in ("length", "clength") and tool.state == tool.SECOND:
+                tool._move(at)  # direction only, still waiting for width
+            if paramedit._typed(self, key, edit) is False:
+                edit.setFocus()
+                edit.selectAll()
+            elif tool is _fw_tool():
+                if kind == "circle" and key in ("cx", "cy") and tool.state == tool.SECOND:
+                    tool._move(at)  # preview about the new centre
+                tool.quarter.setFocus()
+            return True
+        return False
+
     def _end_own(self):
         self.watch.stop()
         tool = self._own_tool()
@@ -1773,6 +1872,15 @@ class _FwToolPage:
         self.tick()
 
     def accept(self):
+        if getattr(self, "_param_kind", None):
+            from . import paramedit
+            for key, field in self.fields.items():
+                edit = field[0] if isinstance(field, tuple) else field
+                if edit.isVisible() and edit.isModified():
+                    if paramedit._typed(self, key, edit) is False:
+                        edit.setModified(True)
+                        edit.selectAll()
+                        return False
         self._end_own()
         sketchtoolpm.ToolPage.accept(self)
 
@@ -1871,14 +1979,15 @@ class FwPolygonPage(_FwToolPage, PolygonPage):
         if not alive(self.sides) or not getattr(self, "fields", None):
             return
         from . import paramedit
-        if paramedit.editing(self.fields):
+        if not paramedit.refreshing(self):
             return
         if centre is None:
             # SolidWorks keeps the last polygon's values until the next is started
-            placed = paramedit.placed_values(self, "polygon")
+            placed = paramedit.display_values(self, paramedit.placed_values(self, "polygon"))
+            from .pmspin import trim
             for key, v in placed.items():
-                text = "%.2f°" % v if key == "angle" else "%.2f" % v
-                if key in self.fields and self.fields[key].text() != text:
+                text = trim("%.8f" % v, ".") + ("°" if key == "angle" else "")
+                if key in self.fields and not self.fields[key].isModified() and self.fields[key].text() != text:
                     self.fields[key].setText(text)
             return
         corner = getattr(tool, "corner", None)
@@ -1889,9 +1998,9 @@ class FwPolygonPage(_FwToolPage, PolygonPage):
             circle = radius * math.cos(math.pi / n) if inscribed else radius
             values["diameter"] = 2.0 * circle
             values["angle"] = math.degrees(math.atan2(corner[1] - centre[1], corner[0] - centre[0]))
-        for key, v in values.items():
+        for key, v in paramedit.display_values(self, values).items():
             text = "%.2f°" % v if key == "angle" else "%.2f" % v
-            if self.fields[key].text() != text:
+            if not self.fields[key].isModified() and self.fields[key].text() != text:
                 self.fields[key].setText(text)
 
     def _new(self):
@@ -1908,8 +2017,9 @@ class FwPolygonPage(_FwToolPage, PolygonPage):
             from . import paramedit, polygonpm
             sketch = tool.sketch
             ids = paramedit.last_group(tool, sketch)
-            lines = [g for g in ids if type(sketch.Geometry[g]).__name__ == "LineSegment"]
-            found = polygonpm.find_polygon(sketch, lines[0]) if lines else None
+            geometry = sketch.Geometry if ids else ()
+            lines = [g for g in ids if type(geometry[g]).__name__ == "LineSegment"]
+            found = polygonpm.find_polygon(sketch, lines[0], geometry) if lines else None
             if found is None or sorted(found[1]) != sorted(lines):
                 return None
             return found
@@ -1951,7 +2061,8 @@ class FwPolygonPage(_FwToolPage, PolygonPage):
             return
         doc.recompute()
         try:
-            tool.placements[-1] = list(new) + [circle]
+            from .paramedit import Placement
+            tool.placements[-1] = Placement(sketch, list(new) + [circle])
             tool.snapper.sketch_changed()
         except Exception as _fw_err:
             _fw_log("nativepms.py:polyedit", _fw_err)
@@ -2001,16 +2112,25 @@ class FwArcPage(_FwToolPage, _ToolOptionsPage):
         g.content.addWidget(self.construction)
         g = self.group("Parameters")
         self.fields = {}
-        # SolidWorks' Arc Parameters: centre, start, end, radius and angle
-        for key, label in (("cx", "Center X"), ("cy", "Center Y"), ("sx", "Start X"), ("sy", "Start Y"),
-                           ("ex", "End X"), ("ey", "End Y"), ("radius", "Radius"), ("angle", "Angle")):
-            row = QtWidgets.QHBoxLayout()
-            row.addWidget(QtWidgets.QLabel(label, g.body))
+        self._length_labels = []
+        # Keep the changing unit captions aligned like Circle. Individual
+        # rows become 20 px glyphs when the page opens in mm, leaving no
+        # room for Center X (in) after switching units.
+        grid = QtWidgets.QGridLayout()
+        grid.setColumnStretch(1, 1)
+        g.content.addLayout(grid)
+        rows = (("cx", "Center X"), ("cy", "Center Y"), ("sx", "Start X"), ("sy", "Start Y"),
+                ("ex", "End X"), ("ey", "End Y"), ("radius", "Radius"), ("angle", "Angle"))
+        for row, (key, label) in enumerate(rows):
+            title = QtWidgets.QLabel(label, g.body)
+            if key != "angle":
+                self._length_labels.append((title, label))
+            grid.addWidget(title, row, 0)
             f = QtWidgets.QLineEdit(g.body)
+            title.setBuddy(f)
             f.setObjectName("SWArc" + key)
-            f.setReadOnly(True)      # shows the arc being placed; typed values come with the dimension
-            row.addWidget(f, 1)
-            g.content.addLayout(row)
+            f.setReadOnly(True)
+            grid.addWidget(f, row, 1)
             self.fields[key] = f
         from . import paramedit      # fix57: typed values change the last arc placed
         paramedit.wire(self, self.fields, "arc")
@@ -2045,33 +2165,53 @@ class FwArcPage(_FwToolPage, _ToolOptionsPage):
             return
         centre = getattr(tool, "center", None)
         radius = getattr(tool, "radius", 0.0) or 0.0
-        angle = abs(getattr(tool, "arc_angle", 0.0) or 0.0)
+        start = getattr(tool, "start_angle", None)
+        arc = getattr(tool, "arc", None)
+        sweep = getattr(tool, "arc_angle", 0.0) or 0.0
+        if self.KIND == "Tangent Arc" and arc and len(arc) == 5:
+            # LineTool stores a signed radius and traversal direction.
+            # Display the counter-clockwise endpoints used on placement.
+            centre, radius, a0, a1, sweep = arc
+            radius, start, sweep = abs(radius), min(a0, a1), abs(sweep)
+        angle = abs(sweep)
         values = {"cx": centre[0] if centre else None, "cy": centre[1] if centre else None,
                   "radius": radius if centre and radius else None,
                   "angle": angle if centre and angle else None}
-        start = getattr(tool, "start_angle", None)
-        arc = getattr(tool, "arc", None)
         from . import paramedit
-        if paramedit.editing(self.fields):
+        if not paramedit.refreshing(self):
             return
         cur = getattr(self, "current", None)
         if cur is not None:
             from . import currententity
             cur.follow(currententity.last_placed(self, ("ArcOfCircle",)))
-        if not centre:
+        if self.KIND == "3 Point Arc" and getattr(tool, "first", None) is not None and not arc:
+            # Before the third pick there is only a chord, with no known radius.
+            values = {"sx": tool.first[0], "sy": tool.first[1]}
+            if tool.second is not None:
+                values.update(ex=tool.second[0], ey=tool.second[1])
+        elif self.KIND == "Tangent Arc" and not arc and getattr(tool, "start", None) is not None:
+            values = {"sx": tool.start[0], "sy": tool.start[1]}
+        elif not centre:
             # between arcs SolidWorks shows the last one placed
             values = paramedit.placed_values(self, "arc") or values
-        if centre and radius and (start is not None or arc):
+        elif radius and (start is not None or arc):
             a0 = start if start is not None else arc[0]
-            a1 = a0 + (getattr(tool, "arc_angle", 0.0) or 0.0) if start is not None else arc[1]
+            a1 = a0 + sweep if start is not None else arc[1]
             values.update(sx=centre[0] + radius * math.cos(a0), sy=centre[1] + radius * math.sin(a0))
             if angle:
                 values.update(ex=centre[0] + radius * math.cos(a1), ey=centre[1] + radius * math.sin(a1))
+        values = paramedit.display_values(self, values)
         for key in self.fields:
             v = values.get(key)
             # SolidWorks shows the boxes at zero until the arc is placed
-            text = ("%.2f°" % math.degrees(v or 0.0)) if key == "angle" else "%.2f" % (v or 0.0)
-            if self.fields[key].text() != text:
+            if not centre and v is not None:
+                from .pmspin import trim
+                text = trim("%.8f" % (math.degrees(v) if key == "angle" else v), ".")
+                if key == "angle":
+                    text += "°"
+            else:
+                text = ("%.2f°" % math.degrees(v or 0.0)) if key == "angle" else "%.2f" % (v or 0.0)
+            if not self.fields[key].isModified() and self.fields[key].text() != text:
                 self.fields[key].setText(text)
 
 
@@ -2092,6 +2232,91 @@ FW_RECTANGLES = (("Corner Rectangle", "FreeWorks_CornerRectangle"),
                  ("3 Point Center Rectangle", "FreeWorks_3PointCenterRectangle"),
                  ("Parallelogram", "FreeWorks_Parallelogram"))
 _CENTERED = ("Center Rectangle", "3 Point Center Rectangle")
+
+
+class _RectangleCoordinate(QtWidgets.QLineEdit):
+    """Keep mixed-unit input and step the solved coordinate without rounding."""
+
+    def __init__(self, parent, page, key, label):
+        super().__init__(parent)
+        self._page, self._key = page, key
+        self.setAccessibleName(label)
+        self.setTextMargins(0, 0, 16, 0)
+        self.arrows = []
+        for direction, name, glyph in ((1, "Increase", QtCore.Qt.UpArrow),
+                                       (-1, "Decrease", QtCore.Qt.DownArrow)):
+            button = QtWidgets.QToolButton(self)
+            button.setObjectName("SWParamStep")
+            button.setFocusPolicy(QtCore.Qt.NoFocus)
+            button.setCursor(QtCore.Qt.ArrowCursor)
+            button.setArrowType(glyph)
+            button.setAccessibleName(name + " " + label)
+            button.setToolTip(name + " " + label + " (Alt for a tenth of a step)")
+            button.clicked.connect(lambda checked=False, d=direction: self._step(
+                d, QtWidgets.QApplication.keyboardModifiers()))
+            self.arrows.append(button)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        height = max(1, (self.height() - 2) // 2)
+        for i, button in enumerate(getattr(self, "arrows", ())):
+            button.setGeometry(self.width() - 17, 1 + i * height, 16, height)
+
+    def keyPressEvent(self, event):
+        if (event.key() in (QtCore.Qt.Key_Up, QtCore.Qt.Key_Down)
+                and event.modifiers() in (QtCore.Qt.NoModifier, QtCore.Qt.AltModifier)):
+            event.accept()
+            self._step(1 if event.key() == QtCore.Qt.Key_Up else -1, event.modifiers())
+            return
+        super().keyPressEvent(event)
+
+    def _step(self, direction, modifiers):
+        try:
+            self._step_coordinate(direction * (.1 if modifiers & QtCore.Qt.AltModifier else 1.))
+        except Exception as error:
+            _fw_log("nativepms.py:rectangle-step", error)
+
+    def _step_coordinate(self, steps):
+        from . import paramedit
+        page, key = self._page, self._key
+        tool = page._own_tool()
+        if tool is None or _fw_tool() is not tool or tool.sketch is not page.sketch:
+            return
+        ids = paramedit.last_group(tool, page.sketch)
+        if tool.state != tool.FIRST or not ids:
+            page.show_note("Place the rectangle before adjusting its coordinates.", warning=True)
+            return
+        if not paramedit.document_ready(page.sketch):
+            page.show_note("Finish the current edit before changing the rectangle.", warning=True)
+            return
+        # The press can finish the preceding editor before Qt delivers
+        # clicked. A rejected value must stay available for correction.
+        for edit, _ in page.fields.values():
+            if edit is not self and edit.isModified():
+                edit.setFocus()
+                edit.selectAll()
+                return
+        if self.isModified():
+            target = getattr(self, "_fw_edit_target", None)
+            if target is not None and target != paramedit._edit_target(page):
+                paramedit._typed(page, key, self)  # discard a stale edit
+                return
+            value = unitbox.sketch_length(self, page.sketch)
+            if value is None or not math.isfinite(value):
+                page.show_note("Enter a length, for example 12 mm.", warning=True)
+                self.setFocus()
+                self.selectAll()
+                return
+        else:
+            value = paramedit.read("rect", page.sketch, ids)[key]
+        # Match the increment on Line Properties. One step with pending
+        # text makes one undo entry, including a different explicit unit.
+        _, scale = unitbox.sketch_unit(page.sketch)
+        step = 1. if scale == 1. else .1 * scale
+        self.setText("%.17g mm" % (value + steps * step))
+        self.setModified(True)
+        paramedit._typed(page, key, self)
+        page.tick()
 
 
 class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
@@ -2155,10 +2380,10 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
         self.lines = QtWidgets.QCheckBox("Add construction lines", g.body)
         self.lines.setObjectName("SWRectangleConstructionLines")
         center = self.kind in _CENTERED
-        self.lines.setChecked(p.GetBool("RectangleConstructionLines" + ("Center" if center else ""), center))
+        enabled, chosen = _rectangle_lines(center)
+        self.lines.setChecked(enabled)
         g.content.addWidget(self.lines)
         self.line_kind = QtWidgets.QButtonGroup(g.body)
-        chosen = p.GetString("RectangleConstructionLinesFrom", "From Corners")
         for i, name in enumerate(CONSTRUCTION_LINES):
             b = QtWidgets.QRadioButton(name, g.body)
             b.setObjectName("SWRectangle" + name.replace(" ", ""))
@@ -2177,9 +2402,11 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
             row = QtWidgets.QHBoxLayout()
             text = QtWidgets.QLabel(label, g.body)
             row.addWidget(text)
-            f = QtWidgets.QLineEdit(g.body)
+            if key == "cx" and center:
+                g.content.addWidget(QtWidgets.QLabel("Center Point", g.body))
+            f = _RectangleCoordinate(g.body, self, key, label)
             f.setObjectName("SWRect" + key)
-            f.setReadOnly(True)      # the rectangle being placed; typed sizes come with the dimensions
+            text.setBuddy(f)
             row.addWidget(f, 1)
             g.content.addLayout(row)
             self.fields[key] = (f, text)
@@ -2195,7 +2422,8 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
         self._show_line_kinds()
         from . import currententity     # ShapeRelations (off by default): the rectangle just drawn
         currententity.attach_shape(self, getattr(self, "_options_group", None))
-        self._to_tool()
+        # The running tool already read these defaults. Opening the page
+        # must not write preferences, especially with diagonals disabled.
         self.tick()
 
     def _show_line_kinds(self, *args):
@@ -2231,8 +2459,7 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
         b = self.line_kind.checkedButton()
         lines_from = b.text() if b is not None else "From Corners"
         p.SetBool("RectangleForConstruction", self.construction.isChecked())
-        p.SetBool("RectangleConstructionLines" + ("Center" if center else ""), self.lines.isChecked())
-        p.SetString("RectangleConstructionLinesFrom", lines_from)
+        _remember_lines(center, self.lines.isChecked(), lines_from)
         tool = _fw_tool()
         if tool is None or tool is not self._own_tool():
             return
@@ -2261,16 +2488,22 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
         values["cx"] = centre[0] if centre else None
         values["cy"] = centre[1] if centre else None
         from . import paramedit
-        if paramedit.editing(self.fields):
+        if not paramedit.refreshing(self):
             return
         if not corners:
             # between rectangles SolidWorks shows the last one placed
             values.update(paramedit.placed_values(self, "rect"))
-        for key, v in values.items():
+        for key, v in paramedit.display_values(self, values).items():
             f = self.fields[key][0]
-            # SolidWorks shows the boxes at zero until the point is placed (tester E12-01)
-            text = "%.2f" % (0.0 if v is None else v)
-            if f.text() != text:
+            # Keep placed coordinates precise while rounding the live preview.
+            if not corners and v is not None:
+                from .pmspin import trim
+                text = trim("%.8f" % v, ".")
+                if text == "-0.00":
+                    text = "0.00"
+            else:
+                text = "%.2f" % (0.0 if v is None else v)
+            if not f.isModified() and f.text() != text:
                 f.setText(text)
 
 
@@ -2707,6 +2940,9 @@ class _PanelGoneGuard(QtCore.QObject):
 
     TYPES = (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease,
              QtCore.QEvent.MouseButtonDblClick, QtCore.QEvent.Wheel)
+    # Tell safeguards exactly which events reach this filter's first
+    # branch. Keep its validity checks and its position in Qt's filter list.
+    FW_EVENT_TYPES = frozenset(TYPES)
 
     def __init__(self):
         super().__init__()

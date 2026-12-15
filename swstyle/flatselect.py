@@ -198,6 +198,62 @@ def _picked_faces(edges=None):
     return out
 
 
+def _boss_tones(faces):
+    """Two flat blues for a whole circular first Pad in the Light scene.
+
+    Keep individual face picks and custom colors uniform. The wall stays
+    distinguishable from the ends without changing color as the camera turns.
+    """
+    if len(faces) != 3:
+        return {}
+    try:
+        doc, _, key, _ = faces[0]
+        if key[2].split(".")[-1] or any(k[:3] != key[:3] for _, _, k, _ in faces):
+            return {}
+        obj = App.getDocument(doc).getObject(key[1])
+        if key[2]:
+            obj = obj.getSubObject(key[2], retType=1)
+        if getattr(obj, "TypeId", "") != "PartDesign::Pad" or obj.BaseFeature is not None:
+            return {}
+        from . import style
+        if style.current_theme() != "Light" or paths.params().GetUnsigned(FACE_SETTING, FACE_DEFAULT) != FACE_DEFAULT:
+            return {}
+        kinds = {k: type(f.Surface).__name__ for _, f, k, _ in faces}
+        if list(kinds.values()).count("Plane") != 2 or "Cylinder" not in kinds.values():
+            return {}
+        return {k: (0., (187 if surface == "Cylinder" else 147) / 255., 1.)
+                for k, surface in kinds.items()}
+    except Exception as error:
+        _fw_log("flatselect.py:boss", error)
+        return {}
+
+
+def _cut_tones(faces):
+    """Keep the floor and wall separate on a single circular blind Cut row."""
+    if len(faces) != 2:
+        return {}
+    try:
+        from . import featuredimshow as dims, style
+        if (not dims._cut_row or style.current_theme() != "Light"
+                or paths.params().GetUnsigned(FACE_SETTING, FACE_DEFAULT) != FACE_DEFAULT):
+            return {}
+        picks = Gui.Selection.getSelectionEx()
+        if len(picks) != 1:
+            return {}
+        obj = picks[0].Object
+        key = (obj.Document.Name, obj.Name, frozenset(picks[0].SubElementNames))
+        if key != dims._cut_row or not dims._round_cut(obj):
+            return {}
+        kinds = {k: type(f.Surface).__name__ for _, f, k, _ in faces}
+        if set(kinds.values()) != {"Plane", "Cylinder"}:
+            return {}
+        return {k: (0., (187 if surface == "Cylinder" else 147) / 255., 1.)
+                for k, surface in kinds.items()}
+    except Exception as error:
+        _fw_log("flatselect.py:cut", error)
+        return {}
+
+
 class _Observer:
     def __init__(self, owner):
         self.owner = owner
@@ -344,6 +400,9 @@ class FlatSelection(QtCore.QObject):
             return
         from pivy import coin
         by_doc = {}
+        from . import measure
+        highlight = measure.picked_rgb() if measure.current() is not None else None
+        tones = {} if highlight else _boss_tones(faces) or _cut_tones(faces)
         for name, face, key, own in faces:
             try:
                 points, triangles = _mesh(face, key, own)
@@ -351,7 +410,7 @@ class FlatSelection(QtCore.QObject):
                 _fw_log("flatselect.py:mesh", _fw_err)
                 continue
             if triangles:
-                by_doc.setdefault(name, []).append((points, triangles))
+                by_doc.setdefault(name, []).append((points, triangles, tones.get(key)))
         lines_by_doc = {}
         for name, edge in edges:
             try:
@@ -379,13 +438,17 @@ class FlatSelection(QtCore.QObject):
             light = coin.SoLightModel()
             light.model = coin.SoLightModel.BASE_COLOR
             colour = coin.SoBaseColor()
-            colour.rgb.setValue(*selected_colour())
+            colour.rgb.setValue(*(highlight or selected_colour()))
             hints = coin.SoShapeHints()
             hints.vertexOrdering = coin.SoShapeHints.UNKNOWN_ORDERING
             coords = coin.SoCoordinate3()
             faceset = coin.SoIndexedFaceSet()
             points, index = [], []
-            for pts, tris in meshes:
+            colors, indices = [], []
+            for pts, tris, tone in meshes:
+                if tone is not None:
+                    indices.extend([len(colors)] * len(tris))
+                    colors.append(tone)
                 base = len(points)
                 points.extend((p.x, p.y, p.z) for p in pts)
                 for a, b, c in tris:
@@ -404,6 +467,15 @@ class FlatSelection(QtCore.QObject):
                 offset.units = units
                 coords.point.setValues(0, len(points), points)
                 faceset.coordIndex.setValues(0, len(index), index)
+                if colors and len(colors) == len(meshes):
+                    binding = coin.SoMaterialBinding()
+                    binding.value = coin.SoMaterialBinding.PER_FACE_INDEXED
+                    palette = coin.SoBaseColor()
+                    palette.setName("FWSelectedCut" if len(faces) == 2 else "FWSelectedBoss")
+                    palette.rgb.setValues(0, len(colors), colors)
+                    faceset.materialIndex.setValues(0, len(indices), indices)
+                    fill.addChild(binding)
+                    fill.addChild(palette)
                 for child in (offset, hints, coords, faceset):
                     fill.addChild(child)
                 node.addChild(fill)
@@ -411,7 +483,7 @@ class FlatSelection(QtCore.QObject):
             if strips:
                 lines = coin.SoSeparator()
                 ecol = coin.SoBaseColor()
-                ecol.rgb.setValue(*edge_colour())
+                ecol.rgb.setValue(*(highlight or edge_colour()))
                 lines.addChild(ecol)
                 draw = coin.SoDrawStyle()
                 try:

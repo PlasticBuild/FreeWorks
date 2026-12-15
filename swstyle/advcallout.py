@@ -222,8 +222,8 @@ def patch_drawings():
         return True
     original = drawannot.wizard_callout
 
-    def wizard_callout(view, centre, radius):
-        got = original(view, centre, radius)
+    def wizard_callout(view, centre, radius, digits=None, **kwargs):
+        got = original(view, centre, radius, digits, **kwargs)
         if got or not enabled():
             return got
         try:

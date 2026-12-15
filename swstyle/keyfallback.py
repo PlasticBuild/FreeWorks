@@ -94,6 +94,23 @@ def dead(cmd):
         return False
 
 
+def _view_pick(widget, cmd):
+    """A tree or pattern pick list can still turn the model. Leave editors alone."""
+    if not cmd or not cmd.startswith("SWStyle_Standard"):
+        return False
+    if not isinstance(widget, QtWidgets.QAbstractItemView):
+        return False
+    if widget.state() == QtWidgets.QAbstractItemView.EditingState:
+        return False
+    app = QtWidgets.QApplication
+    if app.activePopupWidget() is not None or app.activeModalWidget() is not None:
+        return False
+    name = widget.objectName()
+    if name == "SWFeatureTree":
+        return True
+    return isinstance(widget, QtWidgets.QListWidget) and name.startswith("SWPattern")
+
+
 class _Filter(QtCore.QObject):
     def eventFilter(self, obj, event):
         if not isinstance(event, QtCore.QEvent):
@@ -106,7 +123,7 @@ class _Filter(QtCore.QObject):
             if not text:
                 return False
             cmd = table().get(text)
-            in_view = obj is focus and _view_widget(obj)
+            in_view = obj is focus and (_view_widget(obj) or _view_pick(obj, cmd))
             elsewhere = (isinstance(obj, QtWidgets.QWidget) and not isinstance(obj, TEXT) and
                          (obj is focus or (focus is None and obj.isWindow())))
             # F1 works in every window, text boxes and trees included, but never over a modal box

@@ -3606,7 +3606,8 @@ class _FitWhileOpening(QtCore.QObject):
 
     def stop(self):
         try:
-            if self.view is not None:
+            from . import teardown
+            if teardown.alive(self.view):
                 self.view.viewport().removeEventFilter(self)
         except Exception as _fw_err:
             _fw_log("drawings.py:fit stop", _fw_err)
@@ -3627,6 +3628,9 @@ class _FitWhileOpening(QtCore.QObject):
 def fit_while_opening(page):
     """Fit the new sheet now and whenever its window is resized in the next seconds."""
     def _go():
+        from . import teardown
+        if teardown.closing() or not teardown.alive(page):
+            return
         try:
             if not any(f.page is page for f in _FitWhileOpening.LIVE):
                 _FitWhileOpening(page)
@@ -3639,24 +3643,22 @@ def fit_while_opening(page):
 
 def fit_page(page):
     """Zoom to Fit on the sheet's own window, whichever window is active."""
+    from . import teardown
+    if teardown.closing() or not teardown.alive(page):
+        return False
     try:
-        gdoc = Gui.getDocument(page.Document.Name)
-        for v in gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
-            try:
-                if v.getPage().Name != page.Name:
-                    continue
-            except Exception as _fw_err:
-                _fw_log("drawings.py:2827", _fw_err)
-            v.sendMessage("ViewFit")
+        doc = page.Document
+        gdoc = Gui.getDocument(doc.Name)
+        for view in gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
+            target = view.getPage()
+            if target is None or target.Document is not doc or target.Name != page.Name:
+                continue
+            view.sendMessage("ViewFit")
             clear_of_pane(page)
             return True
-    except Exception as _fw_err:
-        _fw_log("drawings.py:2831", _fw_err)
-    try:
-        Gui.SendMsgToActiveView("ViewFit")
-        clear_of_pane(page)
-    except Exception as _fw_err:
-        _fw_log("drawings.py:2835", _fw_err)
+    except Exception as error:
+        _fw_log("drawings.py:2831", error)
+    # A timer for a closed sheet must never zoom the next active part.
     return False
 
 

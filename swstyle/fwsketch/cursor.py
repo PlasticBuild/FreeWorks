@@ -31,6 +31,7 @@ HORIZONTAL, VERTICAL, COINCIDENT, ON_EDGE, MIDPOINT, INTERSECTION, TANGENT, PARA
     "Perpendicular")
 
 SYMBOLS = {
+    "AngleStep": '<path d="M13 12H3L11.5 3.5M8.5 12Q8.5 9.8 6.9 8.1"/>',
     HORIZONTAL: '<path d="M3.5 8H12.5"/>',
     VERTICAL: '<path d="M8 3.5V12.5"/>',
     COINCIDENT: '<path d="M3.5 12.5L8 6.5L12.5 12.5"/><circle cx="8" cy="6.5" r="1.9" fill="#141414"/>',
@@ -76,6 +77,7 @@ def glyphs_for(suggestions):
     on_object = [s.geo for s in suggestions if s.type == "PointOnObject"]
     intersection = len(on_object) > 1 and any(g != on_object[0] for g in on_object)
     table = {"Horizontal": HORIZONTAL, "Vertical": VERTICAL, "Coincident": COINCIDENT,
+             "CenterOnLine": COINCIDENT,
              "PointOnObject": INTERSECTION if intersection else ON_EDGE, "Symmetric": MIDPOINT, "MidpointOf": MIDPOINT,
              "Tangent": TANGENT, "Parallel": PARALLEL, "Perpendicular": PERPENDICULAR,
              "Merge": MERGE, "Concentric": CONCENTRIC, "Equal": EQUAL, "Collinear": COLLINEAR,

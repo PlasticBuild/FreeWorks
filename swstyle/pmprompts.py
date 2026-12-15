@@ -260,6 +260,8 @@ def _sketch_prompt():
             except Exception as _fw_err:
                 _fw_log("pmprompts.py:tool prompt", _fw_err)
             t = getattr(page, "TITLE", "")
+            if t == "Split Entities" and hasattr(page, "prompt"):
+                return page.prompt.text()
             kind = getattr(page, "kind_type", None) or getattr(page, "kind", None)
             try:
                 from .fwsketch import toolbase

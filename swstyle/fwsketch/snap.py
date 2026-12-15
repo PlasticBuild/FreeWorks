@@ -24,6 +24,7 @@ def _fw_log(site, err):
 
 import math
 import time
+from contextvars import ContextVar
 
 import FreeCAD as App
 import Part
@@ -107,12 +108,15 @@ def is_model_geo(geo):
 # grid and guide caches built on the list went with it).
 _CHANGES = [0]
 _change_watch = [None]
+_RELATION_CHANGES = [0]
 
 
 class _ChangeWatch:
     def slotChangedObject(self, obj, prop):
         if prop == "Geometry" or prop == "ExternalGeo":
             _CHANGES[0] += 1
+        elif prop == "Constraints":
+            _RELATION_CHANGES[0] += 1
 
     def slotUndoDocument(self, doc):       # Undo and Redo put the properties back without the signal above
         _CHANGES[0] += 1
@@ -157,6 +161,7 @@ class Decision:
         self.geo2 = I.GEO_UNDEF
         self.aligned_points = []   # (geo, pos, horizontal) from alignment guides
         self.length_snapped = False
+        self.ellipse_tangent_jump = False
 
     def __repr__(self):
         return "Decision(%s at (%.4g, %.4g) geo=%s pos=%s geo2=%s)" % (
@@ -253,7 +258,15 @@ def grid_shown():
         return True
 
 
+# A mouse event may be delivered after Ctrl or Shift has changed. Resolve
+# that pick with its recorded keys. Timer and keyboard hovers use live keys.
+mouse_modifiers = ContextVar("sketch_mouse_modifiers", default=None)
+
+
 def modifiers():
+    recorded = mouse_modifiers.get()
+    if recorded is not None:
+        return recorded
     return QtWidgets.QApplication.queryKeyboardModifiers()
 
 
@@ -380,6 +393,8 @@ class Snapper:
 
     # --- state ----------------------------------------------------------------------------
     def reset(self):
+        self._quick_crossings = None
+        self._spline_half = None
         self.woken = []
         self.near_curve = I.GEO_UNDEF
         self.last = None
@@ -426,6 +441,7 @@ class Snapper:
             candidates += outside
         placement = sk.Placement
         sources = []
+        seen = M._GeometryIndex()
         for obj in candidates:
             if obj is None or obj == sk or obj in sources or not hasattr(obj, "Shape") \
                     or obj.isDerivedFrom("Part::Datum") or obj.isDerivedFrom("App::Origin") \
@@ -438,7 +454,8 @@ class Snapper:
                 App.Console.PrintLog("fwsketch: no snap targets on %s: %s\n" % (obj.Name, e))
                 continue
             for el in elements:
-                if not any(M.same_geometry(t[1].geometry, el.geometry) for t in self._model_targets):
+                if not seen.contains(el.geometry):
+                    seen.add(el.geometry)
                     self._model_targets.append((obj, el))
         return self._model_targets
 
@@ -503,11 +520,19 @@ class Snapper:
         self._gc_held = True
         weakref.finalize(self, _release_gc)
 
+    def _step_only(self):
+        # Neither grid step command uses geometry. The same tool may
+        # resume ordinary snapping immediately after the next click.
+        if self.p.objects:
+            return False
+        from ..quicksnaps import ONE_SHOT
+        return ONE_SHOT.key in ("Length", "Grid") and ONE_SHOT.sketch is self.sketch
+
     def warm(self):
         """Read the entries and build the inference grid index now (idle, just after the tool starts),
         not on the first pointer move (PC 12-05: first move 80-400 ms, then ~3 ms)."""
         try:
-            if self.sketch is None or not shared_entries_on():
+            if self.sketch is None or not shared_entries_on() or self._step_only():
                 return
             self._hold_gc()
             try:
@@ -527,8 +552,9 @@ class Snapper:
     def _read_entries(self):
         sk = self.sketch
         out = []
-        hidden = self._spline_poles()
-        for i, g in enumerate(sk.Geometry):
+        geos = sk.Geometry
+        hidden = self._spline_poles(geos)
+        for i, g in enumerate(geos):
             if i not in self.excluded and i not in hidden:
                 out.append((i, g))
         ext = sk.ExternalGeo
@@ -539,17 +565,14 @@ class Snapper:
             out.append((MODEL_BASE - i, t[1].geometry))
         return out
 
-    def _spline_poles(self):
+    def _spline_poles(self, geos):
         """Control-point circles of splines and the hidden lines of a Proportional spline: FreeWorks
         hides them (splineedit), so no target."""
         sk = self.sketch
-        key = (sk.GeometryCount, sk.ConstraintCount)
-        cached = getattr(self, "_poles_cache", None)
-        if cached is not None and cached[0] == key:
-            return cached[1]
+        # A replacement can move a hidden helper to another index without
+        # changing either count. Scan the same snapshot that entries caches.
         poles = set()
         try:
-            geos = sk.Geometry
             for c in sk.Constraints:
                 if c.Type == "InternalAlignment" and 0 <= c.First < len(geos) and 0 <= c.Second < len(geos) \
                         and isinstance(geos[c.First], Part.Circle) and isinstance(geos[c.Second], Part.BSplineCurve):
@@ -562,7 +585,6 @@ class Snapper:
                     poles.add(i)        # a hidden helper (fwsketch/helpers.py, review 1119)
         except Exception as _fw_err:
             _fw_log("fwsketch/snap.py:368", _fw_err)
-        self._poles_cache = (key, poles)
         return poles
 
     def _sketch_geometry(self):
@@ -716,6 +738,7 @@ class Snapper:
                          min_direction_length=p.min_direction_pixels * self.pixel_size,
                          angle_step=p.angle if p.guides.angles else 0.0)
         q.hv_tolerance = p.hv_angle
+        q.angle_only = not p.hv_lines and p.guides.angles and self._quick_snap_active("Angle")
         if not q.has_anchor:
             q.filter.directions = False
         if not p.objects:
@@ -737,6 +760,41 @@ class Snapper:
         self.last = d
         return d
 
+    def ctrl_vertex(self, d, *, circle_center=False):
+        """Keep the Point tool's circle center and Tangent Arc's required start.
+
+        Use the normal vertex tolerance. An exact-coordinate lookup misses
+        even a centered click when a pixel spans a fraction of a millimeter.
+        """
+        if d.winner != SUPPRESSED or FORCED[0] or not self.p.objects or not self.p.filter.vertices:
+            return False
+        if not (self.p.centers if circle_center else self.p.endpoints):
+            return False
+        query = I.Query(d.position, self.p.radius * self.pixel_size, include_axes=False,
+                        filter=I.Filter(midpoints=False, quadrants=False, intersections=False))
+
+        def eligible(geo, geometry, pos):
+            if geo < 0 or is_model_geo(geo):
+                return False
+            if circle_center:
+                return pos == I.MID and isinstance(geometry, Part.Circle)
+            return pos in (I.START, I.END)
+
+        c = I.find_point_candidate(self.entries(), query, vertex_allowed=eligible)
+        if not c.valid():
+            return False
+        d.winner, d.position, d.geo, d.pos = SKETCH_POINT, c.position, c.geo, c.pos
+        return True
+
+    def _point_candidate(self, entries, query, near_curves=None, candidates=None):
+        p = self.p
+        allowed = None
+        if not (p.endpoints and p.centers):
+            def allowed(geo, g, pos):
+                return p.centers if pos == I.MID else p.endpoints
+        return I.find_point_candidate(entries, query, near_curves=near_curves,
+                                      candidates=candidates, vertex_allowed=allowed)
+
     def _on_a_point(self, d):
         """fix299 (Interface automatic-relations run): an axis and a point's plumb line (or two dotted lines)
         crossing put the end exactly on a point, the origin 4 px off, with no relation: it looked tied but
@@ -745,10 +803,8 @@ class Snapper:
             tiny = max(1e-7, 1e-3 * self.pixel_size)
             q = I.Query(d.position, tiny, filter=self.p.filter)
             q.woken = list(self.woken)
-            c = I.find_point_candidate(self.current_geometry, q)
+            c = self._point_candidate(self.current_geometry, q)
             if c is None or not c.valid() or dist(c.position, d.position) > tiny:
-                return False
-            if c.kind == I.VERTEX and not (self.p.centers if c.pos == I.MID else self.p.endpoints):
                 return False
             d.winner = {I.VERTEX: SKETCH_POINT, I.MIDPOINT: MIDPOINT, I.QUADRANT: QUADRANT,
                         I.INTERSECTION: INTERSECTION}[c.kind]
@@ -772,7 +828,8 @@ class Snapper:
         if inference_suppressed():
             return Decision(cursor, SUPPRESSED)
 
-        self.current_geometry = self.entries()
+        if not self._step_only():
+            self.current_geometry = self.entries()
         anchored = allow_angle and self.reference is not None
         if anchored:
             q = self.guide_query(cursor, allow_point, allow_edge, allow_angle)
@@ -915,9 +972,18 @@ class Snapper:
                 return True
         return False
 
+    def _quick_snap_active(self, key):
+        from .. import quicksnaps
+        active = quicksnaps.ONE_SHOT
+        return active.key == key and active.sketch is self.sketch
+
     def _snap_length(self, d, allow_angle):
         p = self.p
-        if not allow_angle or not p.length or self.reference is None or not shift_held():
+        if not allow_angle or not p.length or self.reference is None:
+            return False
+        # Shift rounds an ordinary line. Choosing Length explicitly asks
+        # for the same behavior on this sketch's next entity.
+        if not shift_held() and not self._quick_snap_active("Length"):
             return False
         if d.winner not in (FREE, AXIS, AXIS_ALIGN, PARALLEL, PERPENDICULAR, ARC_TANGENT, ARC_RADIAL, ANGLE_STEP):
             return False
@@ -928,7 +994,7 @@ class Snapper:
         n = length(along)
         if d.winner == AXIS and min(abs(along[0]), abs(along[1])) > 1e-9:
             return False          # extapps162: a line along a sketch axis is snapped to a length (its start is on that axis); one that only meets the axis keeps it
-        if not step or not step > 0.0 or not n > 0.0:
+        if not step or not math.isfinite(step) or not step > 0.0 or not n > 0.0:
             return False
         rounded = max(step, round(n / step) * step)
         d.position = add(self.reference, mul(along, rounded / n))
@@ -943,7 +1009,13 @@ class Snapper:
         radius = p.radius * self.pixel_size
         q = I.Query(cursor, radius, filter=p.filter)
 
-        near = I.find_curve_candidate(geometry, q)
+        # The curve pass already projects every candidate. Reuse its hits
+        # only for the intersection pass of this same pointer event.
+        hits = [] if allow_point and q.filter.intersections else None
+        # These passes share the exact same center, radius and snapshot.
+        # The later check at the final snapped point needs its own query.
+        candidates = I.nearby(geometry, cursor, radius)
+        near = I.find_curve_candidate(geometry, q, near_curves=hits, candidates=candidates)
         if near.valid():
             self.near_curve = near.geo
             self.wake(near.geo)
@@ -953,9 +1025,7 @@ class Snapper:
 
         if allow_point:
             q.woken = list(self.woken)
-            c = I.find_point_candidate(geometry, q)
-            if c.valid() and c.kind == I.VERTEX and not (self.p.centers if c.pos == I.MID else self.p.endpoints):
-                c = None         # End points / Center Points switched off
+            c = self._point_candidate(geometry, q, hits, candidates)
             if c is not None and c.valid():
                 d.winner = {I.VERTEX: SKETCH_POINT, I.MIDPOINT: MIDPOINT, I.QUADRANT: QUADRANT,
                             I.INTERSECTION: INTERSECTION}[c.kind]
@@ -1020,8 +1090,59 @@ class Snapper:
             d.winner, d.geo, d.pos, d.geo2 = SKETCH_POINT, near.geo, I.MID, I.GEO_UNDEF
             d.position = (c.x, c.y)
             return True
+        if key == "Midpoint" and isinstance(entry[1], Part.BSplineCurve):
+            # Only for an explicit jump. A closed spline has no unique
+            # starting point, and the parameter midpoint is not half length.
+            spline = entry[1]
+            try:
+                if spline.isClosed() or spline.isPeriodic():
+                    return False
+                saved = getattr(self, "_spline_half", None)
+                if (saved and saved[0] is self.current_geometry and saved[1] == near.geo
+                        and saved[2].isSame(spline, 1e-10, 1e-10)):
+                    d.winner, d.geo, d.pos, d.geo2 = MIDPOINT, near.geo, I.NONE, I.GEO_UNDEF
+                    d.position = saved[3]
+                    return True
+                edge = spline.toShape()
+                t = edge.getParameterByLength(edge.Length * .5)
+                if not spline.FirstParameter < t < spline.LastParameter:
+                    return False
+                point = spline.value(t)
+            except Exception as error:
+                _fw_log("snap.py:spline midpoint", error)
+                return False
+            d.winner, d.geo, d.pos, d.geo2 = MIDPOINT, near.geo, I.NONE, I.GEO_UNDEF
+            d.position = (point.x, point.y)
+            self._spline_half = (self.current_geometry, near.geo, spline.copy(), d.position)
+            return True
+        if key == "Midpoint" and isinstance(entry[1], Part.ArcOfEllipse):
+            # Explicit jump only. An ellipse's parameter does not advance
+            # uniformly with distance. Reuse the parameter while hovering,
+            # evaluating the current placement and axes on every move.
+            arc = entry[1]
+            try:
+                shape = (arc.MajorRadius, arc.MinorRadius, arc.FirstParameter, arc.LastParameter)
+                saved = getattr(self, "_ellipse_half", None)
+                if saved and saved[0] == shape:
+                    t = saved[1]
+                else:
+                    edge = arc.toShape()
+                    t = edge.getParameterByLength(edge.Length * 0.5)
+                    if not arc.FirstParameter < t < arc.LastParameter:
+                        return False
+                    self._ellipse_half = (shape, t)
+                point = arc.value(t)
+            except Exception as error:
+                _fw_log("snap.py:ellipse midpoint", error)
+                return False
+            d.winner, d.geo, d.pos, d.geo2 = MIDPOINT, near.geo, I.NONE, I.GEO_UNDEF
+            d.position = (point.x, point.y)
+            return True
         kind = I.MIDPOINT if key == "Midpoint" else I.QUADRANT
-        cands = [c for c in I.virtual_points(entry, I.Filter()) if c.kind == kind]
+        # The normal inference list merges coincident targets, preferring
+        # Quadrant. An explicit Midpoint request must keep the arc midpoint.
+        filt = I.Filter(midpoints=kind == I.MIDPOINT, quadrants=kind == I.QUADRANT)
+        cands = [c for c in I.virtual_points(entry, filt) if c.kind == kind]
         if not cands:
             return False
         c = min(cands, key=lambda c: dist(c.position, cursor))
@@ -1036,18 +1157,33 @@ class Snapper:
         start), the foot of the perpendicular, or the nearest crossing with another sketch curve."""
         g = entry[1]
         if key == "Intersection":
-            best = None
-            for other in self.current_geometry:
-                if other[0] == entry[0] or other[1] is None or I.is_axis(other[0]) or is_model_geo(other[0]):
-                    continue
+            # The entries list is a snapshot shared across pointer moves.
+            # Only reuse crossings for this curve in this exact snapshot.
+            saved = getattr(self, "_quick_crossings", None)
+            points = None
+            if saved and saved[0] is self.current_geometry and saved[1] == entry[0]:
                 try:
-                    crossings = I.intersections(entry, other)
+                    if saved[2] is g or saved[2].isSame(g, 1e-9, 1e-9):
+                        points = saved[3]
                 except Exception:
-                    continue
-                for x in crossings:
-                    dd = dist(x, cursor)
-                    if best is None or dd < best[0]:
-                        best = (dd, x, other[0])
+                    pass
+            if points is None:
+                points = []
+                for other in I.crossing_candidates(self.current_geometry, entry):
+                    if other[0] == entry[0] or other[1] is None or I.is_axis(other[0]) or is_model_geo(other[0]):
+                        continue
+                    try:
+                        crossings = I.intersections(entry, other)
+                    except Exception:
+                        continue
+                    for x in crossings:
+                        points.append((x, other[0]))
+                self._quick_crossings = (self.current_geometry, entry[0], g, points)
+            best = None
+            for x, geo in points:
+                dd = dist(x, cursor)
+                if best is None or dd < best[0]:
+                    best = (dd, x, geo)
             if best is None:
                 return False
             d.winner, d.geo, d.pos, d.geo2 = INTERSECTION, entry[0], I.NONE, best[2]
@@ -1055,6 +1191,16 @@ class Snapper:
             return True
         if self.reference is None or is_model_geo(entry[0]):
             return False
+        if key == "Tangent" and type(g) in (Part.Ellipse, Part.ArcOfEllipse):
+            # The one-shot command explicitly asks for this contact even
+            # when automatic curve tangents are disabled.
+            points = G.curve_tangent_points(self.reference, g)
+            if not points:
+                return False
+            d.winner, d.geo, d.pos, d.geo2 = TANGENT_POINT, entry[0], I.NONE, I.GEO_UNDEF
+            d.position = min(points, key=lambda p: dist(p, cursor))
+            d.ellipse_tangent_jump = True
+            return True
         if type(g) in (Part.Circle, Part.ArcOfCircle) or (key == "Tangent" and G.is_tangent_curve(g)
                                                           and G.curve_tangent_on()):
             want = G.CirclePoint.TANGENT if key == "Tangent" else G.CirclePoint.NORMAL
@@ -1065,6 +1211,29 @@ class Snapper:
             d.winner = TANGENT_POINT if key == "Tangent" else NORMAL_POINT
             d.geo, d.pos, d.geo2 = entry[0], I.NONE, I.GEO_UNDEF
             d.position = cp.position
+            return True
+        if key == "Perpendicular" and type(g) in (Part.Ellipse, Part.ArcOfEllipse):
+            # An interior anchor can have four normals. Choose by cursor,
+            # without extending a trimmed arc or accepting a zero-length line.
+            try:
+                start = App.Vector(self.reference[0], self.reference[1], 0)
+                feet = []
+                for t in g.projectPoint(start, "Parameter"):
+                    if not g.FirstParameter <= t <= g.LastParameter:
+                        continue
+                    point = g.value(t)
+                    offset = point - start
+                    if offset.Length <= 1e-9 * (1.0 + g.MajorRadius):
+                        continue
+                    if abs(offset.dot(g.tangent(t)[0])) <= 1e-7 * offset.Length:
+                        feet.append((point.x, point.y))
+            except Exception as error:
+                _fw_log("snap.py:ellipse normal", error)
+                return False
+            if not feet:
+                return False
+            d.winner, d.geo, d.pos, d.geo2 = NORMAL_POINT, entry[0], I.NONE, I.GEO_UNDEF
+            d.position = min(feet, key=lambda p: dist(p, cursor))
             return True
         if key == "Perpendicular" and type(g) is Part.LineSegment:
             a, b = (g.StartPoint.x, g.StartPoint.y), (g.EndPoint.x, g.EndPoint.y)
@@ -1251,7 +1420,7 @@ class Snapper:
         # SolidWorks marks the quadrants of the circles and arcs the pointer woke with small yellow
         # diamonds while a tool runs (triple clamp 2:20, 13:44); the other hints stay hollow dots
         quads = []
-        if self.pixel_size > 0.0:
+        if self.pixel_size > 0.0 and (self.p.filter.midpoints or self.p.filter.quadrants):
             seen = []
             for geo in [self.near_curve] + list(self.woken):
                 if geo == I.GEO_UNDEF or geo in seen:

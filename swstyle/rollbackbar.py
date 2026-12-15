@@ -11,8 +11,8 @@ PartDesign has the same idea in a body's Tip: the body's shape is the Tip's, and
 goes in right after the Tip. So the bar is drawn over FreeCAD's own tree, for each body open
 in it, just above the first solid feature after the Tip, and moving the bar moves the Tip the
 way FreeCAD's Set Tip does: the new Tip shown, the old one hidden and the part rebuilt, in one
-Undo step. The bar stops under the body's first solid feature: with no Tip at all FreeCAD would
-add a new feature at the end of the body, not at the bar. Not while a feature or a sketch is
+Undo step. The bar can also move above the first feature. Features below the bar have
+no selectable faces in the current solid. Not while a feature or a sketch is
 being edited.
 
 Grey text means rolled back, as in SolidWorks. FreeCAD greys the whole row of anything
@@ -257,6 +257,18 @@ class Rolls:
             App.Console.PrintError("FreeCAD: rollback: %s\n" % error)
             return False
         doc.commitTransaction()
+        # A face pick left on a hidden step draws a phantom cut on the
+        # restored stock. Drop only picks invalidated by this move.
+        try:
+            selected = Gui.Selection.getSelection(doc.Name)
+            if selected:
+                below = set(self.below(body))
+                for obj in selected:
+                    if obj in below or (obj == old and not obj.Visibility):
+                        Gui.Selection.removeSelection(obj)
+                Gui.Selection.clearPreselection()
+        except Exception as error:
+            _fw_log("rollbackbar.py:stale pick", error)
         self.previous[self.key(body)] = old.Name if old is not None else ""
         self.errors.discard(self.key(body))
         self.count += 1
@@ -1333,12 +1345,14 @@ class RollbackBar(QtCore.QObject):
             self._looks_soon()
 
     # ------------------------------------------------------------ the mouse
-    def _at_bar(self, y):
+    def _at_bar(self, y, below=None):
         tree = self.tree
         if tree is None:
             return None
         for lay in layouts(tree):
             middle = lay.bar_y + (LIGHT_PX + DARK_PX) / 2.0
+            if below is not None and lay.bar_y < y <= lay.end_y:
+                below.append(lay)
             if abs(y - middle) <= GRAB:
                 return lay
         return None
@@ -1389,6 +1403,23 @@ class RollbackBar(QtCore.QObject):
         self._set_cursor(viewport, False)
         self._repaint()
 
+    def _inactive_key(self, pos):
+        """An inactive row gets the rollback menu, not feature actions."""
+        tree = self.tree
+        if not hasattr(tree, "_row_obj"):
+            return None
+        index = tree.indexAt(pos)
+        if not index.isValid() or pos.x() < tree.visualRect(index).left():
+            return None  # leave expansion arrows alone
+        obj = tree._row_obj(index)
+        if obj is None or getattr(obj, "Visibility", True) or not hasattr(obj, "getParentGeoFeatureGroup"):
+            return None
+        body = obj.getParentGeoFeatureGroup()
+        if (body is None or body.TypeId != BODY or body.Tip == obj
+                or obj not in ROLLS.below(body)):
+            return None
+        return ROLLS.key(body)
+
     def _viewport_event(self, viewport, event, t):
         if t == QtCore.QEvent.Resize:
             if self.overlay is not None and alive(self.overlay):
@@ -1408,12 +1439,28 @@ class RollbackBar(QtCore.QObject):
             self._set_cursor(viewport, self._at_bar(y) is not None and not editing())
             return False
         if t == QtCore.QEvent.MouseButtonPress:
+            self._inactive_press = False
             if self.drag is not None:
                 self._cancel_drag(viewport)
-            lay = self._at_bar(event.position().y())
+            below = []
+            lay = self._at_bar(event.position().y(), below)
             if lay is None or editing():
                 if self.picked is not None:
                     self.pick(None)
+                if (below and lay is None and not event.modifiers() and event.button() in (Qt.LeftButton, Qt.RightButton)
+                        and not editing()):
+                    key = self._inactive_key(event.position().toPoint())
+                    if key is not None:
+                        from . import treehover
+                        treehover.clear()
+                        Gui.Selection.clearPreselection()
+                        Gui.Selection.clearSelection()
+                        self.tree.selectionModel().clear()
+                        if event.button() == Qt.RightButton:
+                            self._right = key
+                        else:
+                            self._inactive_press = True
+                        return True
                 return False
             if event.button() == Qt.LeftButton:
                 self.drag = (lay.key(), lay.gaps, (lay.bar_y, lay.body.Tip))
@@ -1425,6 +1472,9 @@ class RollbackBar(QtCore.QObject):
                 return True
             return False
         if t == QtCore.QEvent.MouseButtonRelease:
+            if getattr(self, "_inactive_press", False) and event.button() == Qt.LeftButton:
+                self._inactive_press = False
+                return True
             if self.drag is not None and event.button() == Qt.LeftButton:
                 self._drop()
                 self._set_cursor(viewport, self._at_bar(event.position().y()) is not None)
@@ -1435,7 +1485,8 @@ class RollbackBar(QtCore.QObject):
                 return True
             return False
         if t == QtCore.QEvent.MouseButtonDblClick:
-            return self._at_bar(event.position().y()) is not None and not editing()
+            return (not editing() and (self._at_bar(event.position().y()) is not None
+                                       or self._inactive_key(event.position().toPoint()) is not None))
         if t == QtCore.QEvent.ToolTip:
             lay = self._at_bar(event.pos().y())
             text = bar_tip(lay.body) if lay is not None else ""
@@ -1444,7 +1495,9 @@ class RollbackBar(QtCore.QObject):
                 return True
             return False
         if t == QtCore.QEvent.ContextMenu:
-            return self._right is not None or (self._at_bar(event.pos().y()) is not None and not editing())
+            return self._right is not None or (not editing() and (
+                self._at_bar(event.pos().y()) is not None or
+                (not event.modifiers() and self._inactive_key(event.pos()) is not None)))
         if t in (QtCore.QEvent.Leave, QtCore.QEvent.HoverLeave) and self.drag is None:
             self._set_cursor(viewport, False)
         return False

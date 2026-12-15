@@ -294,7 +294,7 @@ class MoveFacePanel:
         self.params.setObjectName("SWMoveFaceParameters")
         self.params.setWindowTitle("Parameters")
         form = QtWidgets.QFormLayout(self.params)
-        self.distance = self._spin(abs(float(obj.Distance)))
+        self.distance = self._spin("Distance", abs(float(obj.Distance)))
         form.addRow("Distance", self.distance)
         self.reverse = QtWidgets.QCheckBox("Reverse direction")
         self.reverse.setChecked(obj.Reverse or float(obj.Distance) < 0)
@@ -304,14 +304,14 @@ class MoveFacePanel:
         self.axis.setMaximumHeight(26)
         self.axis.setToolTip("Axis: pick an edge, an axis or a cylindrical face (Ctrl+pick when the faces box is filling)")
         form.addRow("Axis", self.axis)
-        self.angle = QtWidgets.QDoubleSpinBox()
-        self.angle.setObjectName("SWMoveFaceAngle")
-        self.angle.setRange(0.0, 360.0)
-        self.angle.setDecimals(2)
-        self.angle.setSuffix(" °")
-        self.angle.setValue(abs(float(obj.Angle)) or 10.0)
+        from .filletpm import _spin
+        self.angle = _spin(None, "SWMoveFaceAngle", "deg", 0.0, 360.0)
+        self.angle.setDecimals(12)
+        angle = abs(float(obj.Angle))
+        self.angle.setValue(angle if obj.Mode == "Rotate" else angle or 10.0)
         form.addRow("Angle", self.angle)
-        self.dx, self.dy, self.dz = (self._spin(value, -100000.0) for value in (obj.Delta.x, obj.Delta.y, obj.Delta.z))
+        self.dx, self.dy, self.dz = (self._spin("Delta" + name, value, -100000.0)
+                                     for name, value in zip("XYZ", (obj.Delta.x, obj.Delta.y, obj.Delta.z)))
         self.delta_rows = []
         for label, spin in (("Delta X", self.dx), ("Delta Y", self.dy), ("Delta Z", self.dz)):
             form.addRow(label, spin)
@@ -324,8 +324,8 @@ class MoveFacePanel:
         for spin in (self.distance, self.dx, self.dy, self.dz, self.angle):
             spin.valueChanged.connect(self._changed)
         self.reverse.toggled.connect(self._changed)
-        self.translate.toggled.connect(self._changed)
-        self.rotate.toggled.connect(self._changed)
+        for radio in (self.offset, self.translate, self.rotate):
+            radio.toggled.connect(lambda checked: self._changed() if checked else None)
         self._show()
         Gui.Selection.clearSelection()
         Gui.Selection.addObserver(self)
@@ -337,11 +337,12 @@ class MoveFacePanel:
         except Exception:
             pass
 
-    def _spin(self, value, low=0.0):
-        spin = QtWidgets.QDoubleSpinBox()
-        spin.setRange(low, 100000.0)
-        spin.setDecimals(2)
-        spin.setSuffix(" mm")
+    def _spin(self, name, value, low=0.0):
+        # A partially typed "6.35m" would rebuild the part at 6350 mm
+        # before the second m arrived. Keep the edit local until commit.
+        from .filletpm import _spin
+        spin = _spin(None, "SWMoveFace" + name, "mm", low, 100000.0)
+        spin.setDecimals(12)
         spin.setValue(float(value))
         return spin
 
@@ -394,10 +395,15 @@ class MoveFacePanel:
     def _changed(self, *args):
         obj = self.obj
         obj.Mode = "Rotate" if self.rotate.isChecked() else "Translate" if self.translate.isChecked() else "Offset"
-        obj.Angle = self.angle.value()
-        obj.Distance = self.distance.value()
-        obj.Reverse = self.reverse.isChecked()
-        obj.Delta = V(self.dx.value(), self.dy.value(), self.dz.value())
+        # Editing one mode must not write defaults to invisible fields.
+        if obj.Mode == "Translate":
+            obj.Delta = V(self.dx.value(), self.dy.value(), self.dz.value())
+        else:
+            obj.Reverse = self.reverse.isChecked()
+            if obj.Mode == "Rotate":
+                obj.Angle = self.angle.value()
+            else:
+                obj.Distance = self.distance.value()
         obj.Document.recompute()
         self._show()
 
@@ -435,6 +441,16 @@ class MoveFacePanel:
         Gui.Control.closeDialog()
 
     def accept(self):
+        # The confirmation corner can be used without leaving the field.
+        for box in (self.distance, self.dx, self.dy, self.dz, self.angle):
+            if box.isHidden() or not box.isEnabled():
+                continue
+            if not box._valid_entry():
+                box.setFocus()
+                box.selectAll()
+                return False
+            if box._typed_size or box.lineEdit().isModified():
+                box.interpretText()
         doc = self.obj.Document
         doc.recompute()
         if "Invalid" in self.obj.State or self.obj.Faces is None:

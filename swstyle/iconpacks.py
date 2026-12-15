@@ -8,6 +8,7 @@ RECOLORED = "recolored"
 V3 = "v3"
 CLASSIC = "classic"
 STOCK = "stock"
+DEFAULT = RECOLORED
 KEY = "IconPack"
 CHOICES = (("Recolored FreeCAD", RECOLORED), ("Stock FreeCAD", STOCK),
            ("Icons V3 — fourth pass", V3), ("Icons V2 — classic", CLASSIC))
@@ -42,7 +43,7 @@ def selection():
     if saved == "refined":
         return V3
     legacy = params.GetGroup("Options").GetString(_LEGACY_KEY, "")
-    return _LEGACY.get(legacy, RECOLORED)
+    return _LEGACY.get(legacy, DEFAULT)
 
 
 def select(pack):

@@ -205,6 +205,49 @@ def _lifted(icon):
         return icon
 
 
+class _StyleButton(QtWidgets.QToolButton):
+    """Resolve the current pack even before the TechDraw GUI resources load."""
+
+    FAMILIES = {"Delete": "STANDARD_DELETE", "Save": "STANDARD_SAVE", "Load": "STANDARD_OPEN"}
+
+    def __init__(self, key, tip, native, theme_name, parent):
+        super().__init__(parent)
+        from . import icons, style
+        self.key, self.native, self.theme_name = key, native, theme_name
+        self.setObjectName("SWStyle" + key)
+        self.setToolTip(tip)
+        self.setText(key)
+        self.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
+        self._refresh()
+        icons.signals.changed.connect(self._refresh)
+        style.signals.theme_changed.connect(self._refresh)
+
+    def _refresh(self):
+        from . import icons
+        try:
+            family = self.FAMILIES.get(self.key)
+            if family:
+                icon = icons.family(family)
+                if icons.paints(icon):
+                    self.setIcon(icon)
+                    return
+            # A startup placeholder is a valid SVG with no visible pixels.
+            # Neither isNull() nor checking that a pixmap exists detects it.
+            path = D._found(self.native)
+            if path.startswith(":"):
+                icon = QtGui.QIcon(path)
+                if icons.paints(icon):
+                    self.setIcon(_lifted(icon))
+                    return
+            icon = QtGui.QIcon.fromTheme(self.theme_name)
+            if icons.paints(icon):
+                self.setIcon(_lifted(icon))
+                return
+        except Exception as error:
+            _fw_log("drawpmparts:style icon", error)
+        self.setIcon(_lifted(_drawn_style_icon(self.key)))
+
+
 def style_group(panel, kind=None):
     """SolidWorks' Style group, added where it is called (the top of the PM)."""
     kind = kind or panel.TITLE
@@ -213,30 +256,7 @@ def style_group(panel, kind=None):
     icons = {"Default": "TechDraw_Annotation", "Add": "Std_DlgParameter", "Delete": "Std_Delete",
              "Save": "Std_Save", "Load": "Std_Open"}
     for key, tip, theme in STYLE_BUTTONS:
-        b = QtWidgets.QToolButton(box)
-        b.setObjectName("SWStyle" + key)
-        b.setToolTip(tip)
-        b.setText(key)
-        # SolidWorks' five icon buttons (text ones made the pane wider than its 300 px): FreeCAD's own icon, else
-        # the icon theme's
-        # FreeCAD's own icon by name; the icon theme's names only through the theme (asking FreeCAD for them
-        # printed "Cannot find icon: Std_Refresh", look audit BB37); last a drawn one, so no button is text only
-        for name, own in ((icons[key], True), (theme, False), ({"Delete": "edit-delete"}.get(key, ""), False),
-                          (key, None)):
-            try:
-                if own is None:
-                    ic = _drawn_style_icon(key)
-                elif own:
-                    ic = QtGui.QIcon(D.pixmap(name)) if name else QtGui.QIcon()
-                else:
-                    ic = QtGui.QIcon.fromTheme(name) if name else QtGui.QIcon()
-                if not ic.isNull() and not ic.pixmap(16, 16).isNull():
-                    ic = _lifted(ic)
-                    b.setIcon(ic)
-                    b.setToolButtonStyle(QtCore.Qt.ToolButtonIconOnly)
-                    break
-            except Exception as _fw_err:
-                _fw_log("drawpmparts.py:168", _fw_err)
+        b = _StyleButton(key, tip, icons[key], theme, box)
         b.clicked.connect(lambda *_, k=key: _style_action(panel, kind, k))
         row.addWidget(b)
     row.addStretch(1)

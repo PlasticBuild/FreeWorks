@@ -74,6 +74,19 @@ def _deg(v):
     return "%.2f°" % (0.0 if v is None else v)
 
 
+class _CircleParameter(QtWidgets.QLineEdit):
+    """One Return commits the input. Do not also accept the entire tool page."""
+
+    def keyPressEvent(self, event):
+        commit = (event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter)
+                  and not (event.modifiers() & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier |
+                                                QtCore.Qt.AltModifier))
+                  and self.isModified())
+        super().keyPressEvent(event)  # keep validation and editingFinished
+        if commit:
+            event.accept()
+
+
 class _TypedPage(N._FwToolPage, N._ToolOptionsPage):
     """A page with SolidWorks' row of type buttons (each starts another FreeWorks tool), For
     construction wired to the tool, and read-only Parameters filled in as the pointer moves."""
@@ -115,14 +128,21 @@ class _TypedPage(N._FwToolPage, N._ToolOptionsPage):
         self.fields = {}
         if self.PARAMS:
             g = self.group("Parameters")
-            for key, label, _unit in self.PARAMS:
-                row = QtWidgets.QHBoxLayout()
-                row.addWidget(QtWidgets.QLabel(label, g.body))
-                f = QtWidgets.QLineEdit(g.body)
+            grid = QtWidgets.QGridLayout()
+            grid.setColumnStretch(1, 1)
+            g.content.addLayout(grid)
+            self._length_labels = []
+            for index, (key, label, _unit) in enumerate(self.PARAMS):
+                title = QtWidgets.QLabel(label, g.body)
+                if _unit == "mm":
+                    self._length_labels.append((title, label))
+                grid.addWidget(title, index, 0)
+                field_type = _CircleParameter if self.EDIT_KIND == "circle" else QtWidgets.QLineEdit
+                f = field_type(g.body)
+                title.setBuddy(f)
                 f.setObjectName("SW%s%s" % (self.TITLE.replace(" ", ""), key))
                 f.setReadOnly(True)     # shows the entity being placed; typed values come with the dimension
-                row.addWidget(f, 1)
-                g.content.addLayout(row)
+                grid.addWidget(f, index, 1)
                 self.fields[key] = f
             if self.EDIT_KIND:
                 from . import paramedit
@@ -168,18 +188,42 @@ class _TypedPage(N._FwToolPage, N._ToolOptionsPage):
         if tool is None or not self.fields or not alive(self.construction):
             return
         from . import paramedit
-        if paramedit.editing(self.fields):
+        if not paramedit.refreshing(self):
             return
         try:
             values = self.values(tool)
         except Exception:
             return
-        if self.EDIT_KIND and not any(v is not None for v in values.values()):
+        placed = self.EDIT_KIND and not any(v is not None for v in values.values())
+        if placed and self.KIND == "Perimeter Circle" and tool.state != tool.FIRST:
+            placed = False  # Invalid rim preview, not the last completed circle.
+        if placed:
             # between placements SolidWorks shows the last entity placed
             values = paramedit.placed_values(self, self.EDIT_KIND) or values
+        values = paramedit.display_values(self, values)
+        # While setting the width, the slot path is already fixed.
+        # Show the accepted length at its final precision immediately.
+        fixed_path = self.EDIT_KIND == "slot" and self._sizing_slot("width")
         for key, _label, unit in self.PARAMS:
             v = values.get(key)
-            text = _deg(v) if unit == "deg" else _mm(v)
+            fixed_center = self.EDIT_KIND == "circle" and key in ("cx", "cy") and self.KIND == "Circle"
+            if v is not None and (fixed_center or (fixed_path and key != "width") or
+                                  (placed and self.EDIT_KIND in ("circle", "slot", "ellipse", "point"))):
+                # Match the committed size without adding jitter during preview.
+                from .pmspin import trim
+                text = trim("%.8f" % v, ".") + ("°" if unit == "deg" else "")
+            else:
+                text = _deg(v) if unit == "deg" else _mm(v)
+            if self.fields[key].isModified():
+                continue
+            if self.EDIT_KIND == "circle":
+                # A rejected size can lose focus on Tab. Do not show the
+                # previous preview next to the user's uncorrected value.
+                if key in ("radius", "diameter") and any(
+                        self.fields[k].isModified() for k in ("radius", "diameter") if k in self.fields):
+                    continue
+            if self.EDIT_KIND == "slot" and text == "-0.00":
+                text = "0.00"
             if self.fields[key].text() != text:
                 self.fields[key].setText(text)
 
@@ -194,6 +238,22 @@ class FwLinePage(N._FwToolPage, N.LinePage):
     def build(self):
         self._own_tool()
         N.LinePage.build(self)
+        # A mouse click must change retention before the pending length is
+        # committed. Keep the checkbox reachable from the keyboard.
+        self.dimensions.setFocusPolicy(QtCore.Qt.TabFocus)
+        self.construction.setFocusPolicy(QtCore.Qt.TabFocus)
+        # Qt otherwise redirects the click to the nearest focusable parent,
+        # causing editingFinished to run before the checkbox toggles.
+        for scroll in self.findChildren(QtWidgets.QScrollArea):
+            if scroll.widget() is getattr(self, "body", None):
+                scroll.setFocusPolicy(QtCore.Qt.TabFocus)
+        self._build_pending_length()
+        for spin in (self.length, self.angle):
+            spin.installEventFilter(self)
+            spin.lineEdit().textChanged.connect(self._clear_size_note)
+        for button in self.orientation.buttons():
+            button.setFocusPolicy(QtCore.Qt.TabFocus)
+        self.orientation.buttonClicked.connect(self._carry_length)
         tool = _tool()
         if self.native == CENTERLINE or (tool is not None and getattr(tool, "construction", False)):
             self.centerline = True
@@ -206,6 +266,194 @@ class FwLinePage(N._FwToolPage, N.LinePage):
         self.construction.toggled.connect(self._to_tool)
         self._to_tool()
 
+    def _build_pending_length(self):
+        # Fixed orientations already have a persistent Length setting. A
+        # free segment only has a direction after the first point.
+        self.pending_row = QtWidgets.QWidget(self.orient_group.body)
+        row = QtWidgets.QHBoxLayout(self.pending_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self._length_caption = QtWidgets.QLabel("Length", self.pending_row)
+        row.addWidget(self._length_caption)
+        self.pending_length = QtWidgets.QLineEdit(self.pending_row)
+        self.pending_length.setObjectName("SWLinePendingLength")
+        self.pending_length.setProperty("swParamField", True)
+        # The caption tracks the units in force when typing began. It
+        # must remain a text label even if the line tool opens in mm.
+        self._length_caption.setProperty("fw_unit_caption", True)
+        self._length_caption.setBuddy(self.pending_length)
+        from . import unitbox
+        unitbox.bind_sketch_unit(self.pending_length, self.sketch)
+        self.pending_length.setPlaceholderText("Type a length")
+        self.pending_length.setToolTip("Point along the line, then type its length and press Enter.")
+        row.addWidget(self.pending_length, 1)
+        self.orient_group.content.addWidget(self.pending_row)
+        self.pending_row.hide()
+        def bind_length(text):
+            tool = self._pending_segment()
+            if tool is not None and getattr(self, "_length_retry", None) is None:
+                self._length_retry = tool.pending_length_target()
+        self.pending_length.textEdited.connect(bind_length)
+        self.pending_length.editingFinished.connect(self._finish_length)
+
+    def _finish_length(self):
+        if not self._view_click():
+            self._take_pending_length()
+
+    def show_line(self, geo, *, geometry=None):
+        N.LinePage.show_line(self, geo, geometry=geometry)
+        for spin in self.current.fields.values():
+            if getattr(spin, "_fw_chain_input", False):
+                continue
+            spin._fw_chain_input = True
+            # Put this filter ahead of the arithmetic watcher, which can
+            # be attached after the page is shown and commit on FocusOut.
+            spin.lineEdit().textEdited.connect(lambda text, box=spin: box.installEventFilter(self))
+            spin.lineEdit().textChanged.connect(self._clear_size_note)
+
+    def _clear_size_note(self, text):
+        warning = getattr(self, "_size_note", None)
+        if warning and self.note.text() == warning:
+            self.show_note("")
+        self._size_note = None
+
+    def eventFilter(self, obj, event):
+        # With a click-focus view, Qt restores the previous spin value
+        # before the press reaches the tool. Keep a rejected entry for
+        # correction so a click cannot draw with the old settings.
+        if not isinstance(event, QtCore.QEvent):
+            return False
+        try:
+            if (isinstance(event, QtGui.QFocusEvent) and event.type() == QtCore.QEvent.FocusOut
+                    and event.reason() == QtCore.Qt.MouseFocusReason
+                    and isinstance(obj, QtWidgets.QAbstractSpinBox) and self._view_click()):
+                edit = obj.lineEdit()
+                if edit.isModified() and getattr(obj, "_fw_chain_input", False):
+                    return True  # commit the existing segment in _take_view_press
+                if edit.isModified() and obj.validate(edit.text(), edit.cursorPosition())[0] != QtGui.QValidator.Acceptable:
+                    return True
+            return super().eventFilter(obj, event)
+        except Exception as error:
+            _fw_log("fwtoolpms.py:line-focus", error)
+            return False
+
+    def _take_view_press(self, tool, at):
+        if self._properties_mode():
+            # This press belongs to an edit of the last segment. Do not
+            # also add another one or retarget the text to the next line.
+            for key, spin in self.current.fields.items():
+                if not (spin.isVisible() and spin.isEnabled() and spin.lineEdit().isModified()):
+                    continue
+                spin.setFocus()
+                zero = key == "length" and spin.valueFromText(spin.lineEdit().text()) <= 1e-9
+                if zero or not self._take_active_spin(spin):
+                    self._size_note = ("Enter an angle from -360 to 360 degrees." if key == "angle" else
+                                       "Enter a positive length." if key == "length" else "Enter a valid length.")
+                    self.show_note(self._size_note, warning=True)
+                    spin.selectAll()
+                elif tool is _tool():
+                    tool.quarter.setFocus()
+                return True
+            return False
+        if self.chosen() != "As sketched":
+            for spin in (self.length, self.angle):
+                if not self._take_active_spin(spin):
+                    self._size_note = ("Enter a length from 0 to 1000000 mm." if spin is self.length else
+                                       "Enter an angle from -360 to 360 degrees.")
+                    self.show_note(self._size_note, warning=True)
+                    spin.setFocus()
+                    spin.selectAll()
+                    return True
+            return False
+        edit = self.pending_length
+        if not (edit.isVisible() and edit.isModified() and self._pending_segment() is tool):
+            return False
+        # The direction comes from this endpoint, even when Qt coalesced
+        # the final move. The typed length places the segment itself.
+        tool._move(at)
+        if self._take_pending_length() is False:
+            edit.setFocus()
+            edit.selectAll()
+        return True
+
+    def _carry_length(self, button):
+        # A switch to a fixed orientation should not place the old diagonal.
+        edit = self.pending_length
+        if self.chosen() == "As sketched" or not edit.isModified() or self.pending_row.isHidden():
+            return
+        tool = self._own_tool()
+        if (tool is None or tool is not _tool() or tool.state != tool.SECOND
+                or tool.pending_length_target() is None):
+            return
+        retry = getattr(self, "_length_retry", None)
+        if retry is not None and retry != tool.pending_length_target():
+            edit.setText("")
+            return
+        from . import unitbox
+        value = unitbox.sketch_length(edit, tool.sketch)
+        if value is None or not math.isfinite(value) or not 1e-8 <= value <= self.length.maximum():
+            self.orientation.button(0).setChecked(True)
+            self._remember()
+            self.show_note("Enter a positive length within the Parameters range.", warning=True)
+            edit.setFocus()
+            edit.selectAll()
+            return
+        edit.setModified(False)
+        self.length.setValue(value)
+        self.show_note("")
+        self.tick()
+
+    def _pending_segment(self):
+        tool = self._own_tool()
+        if (tool is None or tool is not _tool() or tool.sketch is not self.sketch
+                or self._properties_mode() or self.chosen() != "As sketched"
+                or self.infinite.isChecked() or tool.state != tool.SECOND
+                or not hasattr(tool, "pending_length_target") or tool.pending_length_target() is None):
+            return None
+        return tool
+
+    def _take_pending_length(self):
+        from . import unitbox
+        edit = self.pending_length
+        if not edit.isModified():
+            return
+        edit.setModified(False)
+        tool = self._pending_segment()
+        if tool is None:
+            return
+        from . import paramedit
+        if not paramedit.document_ready(tool.sketch):
+            self._length_retry = None
+            edit.setText("")
+            self.show_note("Return to the sketch and finish any other edit before entering a length.", warning=True)
+            return False
+        # Bind the first keystroke as well as retries to this one segment.
+        target = tool.pending_length_target()
+        retry = getattr(self, "_length_retry", None)
+        self._length_retry = None
+        if retry is not None and retry != target:
+            edit.setText("")
+            return
+        value = unitbox.sketch_length(edit, tool.sketch)
+        if value is None or not math.isfinite(value) or value <= 1e-9:
+            self.show_note("Enter a positive length.", warning=True)
+            edit.setModified(True)
+            edit.selectAll()
+            return False
+        if math.hypot(*tool.pending_length_direction()) < 1e-9:
+            self.show_note("Point along the line first to set its direction.", warning=True)
+            self._length_retry = target
+            edit.setModified(True)
+            edit.selectAll()
+            return False
+        try:
+            self.show_note("")
+            tool._accept_typed_length(value)
+            if alive(edit):
+                edit.setText("")
+        except Exception as error:
+            self.show_note(str(error), warning=True)
+            return False
+
     def _to_tool(self, *args):
         if self._properties_mode():
             return      # Line Properties: the box is the current line's, not the next one's
@@ -214,6 +462,15 @@ class FwLinePage(N._FwToolPage, N.LinePage):
             tool.construction = self.construction.isChecked()
 
     def accept(self):
+        # The green check takes no focus, so finish pending text before
+        # the tool is ended or the current line's fields are hidden.
+        if not self._take_active_spin():
+            return False
+        edit = getattr(self, "pending_length", None)
+        if edit is not None and edit.isVisible() and edit.isModified():
+            if self._take_pending_length() is False:
+                edit.setModified(True)
+                return False
         # SolidWorks: OK in Line Properties goes back to the settings of the next line
         if self._properties_mode() and _tool() is not None and _tool() is self._own_tool():
             self.show_next()
@@ -238,28 +495,54 @@ class FwLinePage(N._FwToolPage, N.LinePage):
         QtCore.QTimer.singleShot(0, lambda: Gui.runCommand(name, 0))
 
     def tick(self):
+        if hasattr(self, "pending_row"):
+            pending = self._pending_segment()
+            show = pending is not None
+            target = getattr(self, "_length_retry", None)
+            if not show or (target is not None and target != pending.pending_length_target()):
+                self.pending_length.setText("")
+                self._length_retry = None
+            if show:
+                from . import unitbox
+                bound = getattr(self.pending_length, "_fw_input_unit", None)
+                current = unitbox.sketch_unit(self.sketch)
+                symbol = (bound or current)[0]
+                label = "Length" if symbol == current[0] == "mm" else "Length (%s)" % symbol
+                if self._length_caption.text() != label:
+                    self._length_caption.setText(label)
+            self.pending_row.setVisible(show)
+            dims = getattr(self, "dimensions", None)
+            if dims is not None:
+                numeric = App.ParamGet(N.NUMERIC).GetBool("OnScreenNumericInput", False)
+                visible = (show or numeric or self.chosen() != "As sketched") and not self._properties_mode()
+                if dims.isHidden() == visible:
+                    dims.setVisible(visible)
         # the tool applies Orientation and For construction itself: nothing to post-process
         # (apply_line_options here would double the relations). A new line makes the page that
         # line's Line Properties, as SolidWorks does.
         try:
-            geos = self.sketch.Geometry
+            n = self.sketch.GeometryCount
+            count = getattr(self, "count", n)
+            if n > count:
+                geos = self.sketch.Geometry
         except Exception:
             return
-        n = len(geos)
-        count = getattr(self, "count", n)
+        # A delete and another placement can happen in a single timer interval.
+        # Reset the title and creation controls before fill hides a stale target.
+        if self._properties_mode() and not self.current._current():
+            self.show_next()
         if n < count:
             self.count = n
-            if self._properties_mode() and (self.current.geo is None or self.current.geo >= n):
-                self.show_next()
             return
         if n == count:
             if self._properties_mode():
-                self.current.fill()
+                self.current.follow(self.current.geo)
             return
         new = [i for i in range(count, n) if type(geos[i]).__name__ == "LineSegment"]
         self.count = n
         if new:
-            self.show_line(new[-1])
+            # Use this snapshot only for this synchronous display pass.
+            self.show_line(new[-1], geometry=geos)
 
 
 # --------------------------------------------------------------------------- Circle
@@ -273,7 +556,8 @@ class FwCirclePage(_TypedPage):
     MESSAGE = ""  # pkg434 Circle: SolidWorks 2024 opens this PM without a Message group (installed reads 11-24/11-25); the status bar guides
     EDIT_KIND = "circle"
     CURRENT = ("Circle",)
-    PARAMS = (("cx", "Center X", "mm"), ("cy", "Center Y", "mm"), ("radius", "Radius", "mm"))
+    PARAMS = (("cx", "Center X", "mm"), ("cy", "Center Y", "mm"),
+              ("radius", "Radius", "mm"), ("diameter", "Diameter", "mm"))
     BIG_TYPES = True
 
     def more_options(self, group):
@@ -283,20 +567,33 @@ class FwCirclePage(_TypedPage):
         general = App.ParamGet(N.NUMERIC)
         self.dims = QtWidgets.QCheckBox("Add dimensions", group.body)
         self.dims.setObjectName("SWCircleAddDimensions")
+        self.dims.setFocusPolicy(QtCore.Qt.TabFocus)
+        self.construction.setFocusPolicy(QtCore.Qt.TabFocus)
+        for scroll in self.findChildren(QtWidgets.QScrollArea):
+            if scroll.widget() is getattr(self, "body", None):
+                scroll.setFocusPolicy(QtCore.Qt.TabFocus)
         self.dims.setChecked(general.GetBool("NumericInputAddsDimension", True))
-        self.dims.setToolTip("A radius typed in the on-screen box is kept as a dimension")
+        self.dims.setToolTip("Keep a size typed in Parameters or on screen as a dimension")
         self.dims.toggled.connect(lambda on: App.ParamGet(N.NUMERIC).SetBool("NumericInputAddsDimension", bool(on)))
         group.content.addWidget(self.dims)
         self.diameter = QtWidgets.QCheckBox("Diameter dimensions", group.body)
         self.diameter.setObjectName("SWCircleDiameterDimensions")
+        self.diameter.setFocusPolicy(QtCore.Qt.TabFocus)
         self.diameter.setChecked(general.GetBool("CircleDiameterDimension", True))
         self.diameter.setToolTip("The kept dimension is the circle's diameter (off: its radius)")
         self.diameter.toggled.connect(lambda on: App.ParamGet(N.NUMERIC).SetBool("CircleDiameterDimension", bool(on)))
         group.content.addWidget(self.diameter)
         self._numeric_rows()
 
+    def _view_field(self, tool, key):
+        from .fwsketch import circle
+        return (super()._view_field(tool, key) or
+                (tool.state == tool.SECOND and tool.method == circle.CENTER and tool.center is not None))
+
     def _numeric_rows(self):
-        numeric = App.ParamGet(N.NUMERIC).GetBool("OnScreenNumericInput", False)
+        # A centre circle now accepts panel input independently of the
+        # on-screen popup. Keep the retention options visible throughout.
+        numeric = self.KIND == "Circle" or App.ParamGet(N.NUMERIC).GetBool("OnScreenNumericInput", False)
         for box in (self.dims, self.diameter):
             if alive(box) and box.isHidden() == numeric:
                 box.setVisible(numeric)
@@ -309,7 +606,8 @@ class FwCirclePage(_TypedPage):
     def values(self, tool):
         c = getattr(tool, "center", None)
         r = getattr(tool, "radius", 0.0) or 0.0
-        return {"cx": c[0] if c else None, "cy": c[1] if c else None, "radius": r if c and r > 1e-9 else None}
+        return {"cx": c[0] if c else None, "cy": c[1] if c else None,
+                "radius": r if c and r > 1e-9 else None, "diameter": 2*r if c and r > 1e-9 else None}
 
 
 class FwPerimeterCirclePage(FwCirclePage):
@@ -371,6 +669,9 @@ class FwSlotPage(_TypedPage):
         general = App.ParamGet(GENERAL)
         self.dims = QtWidgets.QCheckBox("Add dimensions", g.body)
         self.dims.setObjectName("SWSlotAddDimensions")
+        # A click changes the placement options before accepting a pending width.
+        self.dims.setFocusPolicy(QtCore.Qt.TabFocus)
+        self.construction.setFocusPolicy(QtCore.Qt.TabFocus)
         self.dims.setChecked(general.GetBool("SlotAddDimensions", False))
         g.content.addWidget(self.dims)
         self.length_kind = QtWidgets.QButtonGroup(g.body)
@@ -383,6 +684,8 @@ class FwSlotPage(_TypedPage):
             b.setText(name)
             b.setCheckable(True)
             b.setIcon(_slot_length_icon(i, g.body))
+            b._fw_toggle_icon = (lambda kind, parent=g.body: _slot_length_icon(kind, parent)), i
+            b.setFocusPolicy(QtCore.Qt.TabFocus)
             b.setIconSize(QtCore.QSize(32, 32))
             b.setFixedSize(46, 46)
             b.setToolTip(name)
@@ -398,6 +701,34 @@ class FwSlotPage(_TypedPage):
         self.dims.toggled.connect(self._remember)
         self.length_kind.buttonClicked.connect(self._length_picked)
         self._remember()
+
+    def _sizing_slot(self, key):
+        if key not in ("length", "clength", "width"):
+            return False
+        name = "pending_width_target" if key == "width" else "pending_length_target"
+        target = getattr(self._tool, name, None)
+        return target is not None and target() is not None
+
+    def _view_field(self, tool, key):
+        return super()._view_field(tool, key) or self._sizing_slot(key)
+
+    def accept(self):
+        # The check mark can confirm a length, but the user has yet to
+        # choose a width. Never silently drop the slot or guess that size.
+        tool = _tool()
+        if tool is not None and tool is self._own_tool() and hasattr(tool, "pending_length_target"):
+            from . import paramedit
+            current = self.fields.get("length") or self.fields.get("clength")
+            if current is not None and current.isModified() and tool.pending_length_target() is not None:
+                if not paramedit._typed(self, "length" if "length" in self.fields else "clength", current):
+                    return False
+            if tool._panel_length and not self.fields["width"].isModified():
+                self.tick()
+                width = self.fields["width"]
+                width.setFocus()
+                width.selectAll()
+                return False
+        return _TypedPage.accept(self)
 
     def _length_picked(self, *args):
         # no dead (greyed) choice: picking how the slot is dimensioned turns Add dimensions on,
@@ -426,6 +757,9 @@ class FwSlotPage(_TypedPage):
         if e is None:
             e = getattr(tool, "end_point", None)
         length = getattr(tool, "length", 0.0) or 0.0
+        if s is not None and e is not None and not hasattr(tool, "length"):
+            # Arc slots expose cap centres but no length property.
+            length = math.dist(s, e)
         r = getattr(tool, "r", None)
         if r is None:
             r = getattr(tool, "radius", 0.0) or 0.0
@@ -454,6 +788,14 @@ class FwSlotPage(_TypedPage):
         from . import currententity
         if alive(self.construction):
             currententity.shape_tick(self, ("ArcOfCircle", "LineSegment"))
+            tool = _tool()
+            if getattr(self, "_slot_length_prompt", False) and not getattr(tool, "_panel_length", False):
+                self._slot_length_prompt = False
+                self.show_note("")
+            warning = getattr(tool, "width_warning", "")
+            if warning != getattr(self, "_slot_warning", ""):
+                self._slot_warning = warning
+                self.show_note(warning, warning=bool(warning))
         _TypedPage.tick(self)
 
 
@@ -486,15 +828,7 @@ class FwPointPage(_TypedPage):
     EDIT_KIND = "point"
     PARAMS = (("x", "X", "mm"), ("y", "Y", "mm"))
 
-    def values(self, tool):
-        created = getattr(tool, "created", None) or []
-        if not created:
-            return {}
-        geo = self.sketch.Geometry[created[-1]]
-        p = getattr(geo, "X", None)
-        if p is None:
-            return {}
-        return {"x": geo.X, "y": geo.Y}
+    # No intermediate preview. Let tick read the identity-checked last placement.
 
 
 # --------------------------------------------------------------------------- Ellipse
@@ -593,10 +927,30 @@ class FwExtendPage(N._FwToolPage, N._ToolOptionsPage):
         self.message("Move over the end of a line or arc to see how far it extends, then click to extend it.")
 
 
+class FwSplitPage(N._FwToolPage, N._ToolOptionsPage):
+    TITLE = "Split Entities"
+    ICON = "SKETCH_SPLIT_ENTITIES"
+    PIXMAP = "Sketcher_Split"
+    OK_ONLY = False
+    FIRST = "Click on the sketch entity to split."
+    SECOND = "Click again on the closed sketch entity to split."
+
+    def build(self):
+        self._own_tool()
+        self.ok.hide()
+        self.prompt = self.message(self.FIRST)
+
+    def tick(self):
+        waiting = getattr(self._own_tool(), "pending", None) is not None
+        text = self.SECOND if waiting else self.FIRST
+        if self.prompt.text() != text:
+            self.prompt.setText(text)
+
+
 PAGES = {LINE: FwLinePage, CENTERLINE: FwLinePage, MIDPOINT: FwLinePage,
          "FreeWorks_Circle": FwCirclePage, "FreeWorks_PerimeterCircle": FwPerimeterCirclePage,
          "FreeWorks_StraightSlot": FwSlotPage, "FreeWorks_CenterpointStraightSlot": FwCenterpointSlotPage,
          "FreeWorks_ThreePointArcSlot": FwThreePointArcSlotPage, "FreeWorks_CenterpointArcSlot": FwCenterpointArcSlotPage,
          "FreeWorks_Point": FwPointPage,
          "FreeWorks_Ellipse": FwEllipsePage, "FreeWorks_PartialEllipse": FwPartialEllipsePage,
-         "FreeWorks_Trim": FwTrimPage, "FreeWorks_Extend": FwExtendPage}
+         "FreeWorks_Trim": FwTrimPage, "FreeWorks_Split": FwSplitPage}

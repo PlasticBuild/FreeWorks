@@ -43,7 +43,18 @@ def on_curve(geo, p):
         return (q.x, q.y)
     except Exception as _fw_err:
         _fw_log("fwsketch/split.py:44", _fw_err)
-        return p
+        return None
+
+
+def _split_position(curve, pointer):
+    at = on_curve(curve, pointer)
+    if at is None or not all(math.isfinite(v) for v in at):
+        return None
+    if not is_closed(curve):
+        for end in (curve.StartPoint, curve.EndPoint):
+            if math.hypot(at[0] - end.x, at[1] - end.y) <= 1e-6:
+                return None
+    return at
 
 
 def is_closed(geo):
@@ -68,27 +79,24 @@ def line_safe_on():
         return False
 
 
-ORIENTATION = ("Horizontal", "Vertical", "Angle")
-
-
 def split_line(sketch, geo, at):
-    """Line geo split at point at into two lines joined end to end, without SketchObject.split: the far end's
-    relations go to the second line, a length along the line spans both (jogline.cut), and the line's own
-    Horizontal / Vertical / Angle holds both pieces, as FreeCAD's split copies it."""
+    """Keep dimensions on the original line and join the pieces collinearly.
+
+    Endpoint Tangent on two lines is the sketcher's joined Collinear relation.
+    The far endpoint and overall length are transferred by jogline.cut.
+    """
     import Sketcher as _S
     from .. import jogline
     g = sketch.Geometry[geo]
     d = g.EndPoint - g.StartPoint
-    q = g.StartPoint + d * ((App.Vector(at[0], at[1], 0) - g.StartPoint).dot(d) / d.Length ** 2)
-    own = [c for c in sketch.Constraints if c.Type in ORIENTATION and c.First == geo and int(c.FirstPos) == 0
-           and c.Second in (-2000, None)]
+    distance = (App.Vector(at[0], at[1], 0) - g.StartPoint).dot(d) / max(d.Length, 1e-9)
+    if not 1e-6 < distance < d.Length - 1e-6:
+        raise ValueError("Choose a point inside the line.")
+    q = g.StartPoint + d * (distance / d.Length)
     last = jogline.cut(sketch, geo, q, q)
-    sketch.addConstraint(_S.Constraint("Coincident", geo, 2, last, 1))
-    for c in own:
-        if c.Type == "Angle":
-            sketch.addConstraint(_S.Constraint("Angle", last, c.Value))
-        else:
-            sketch.addConstraint(_S.Constraint(c.Type, last))
+    sketch.addConstraint(_S.Constraint("Tangent", geo, 2, last, 1))
+    if sketch.solve() != 0:
+        raise ValueError("Could not split this line with its existing relations.")
     return last
 
 
@@ -96,9 +104,10 @@ def split(sketch, geo, at):
     """Splits geo at sketch point at; returns the ids of the pieces' (the first, the second)."""
     before = sketch.GeometryCount
     if line_safe_on() and sketch.Geometry[geo].TypeId == "Part::GeomLineSegment":
-        split_line(sketch, geo, at)
+        return split_line(sketch, geo, at)
     else:
-        sketch.split(geo, App.Vector(at[0], at[1], 0))
+        from .. import trimmodes
+        trimmodes.split_at(sketch, geo, App.Vector(at[0], at[1], 0))
     sketch.solve()
     return before
 
@@ -106,15 +115,7 @@ def split(sketch, geo, at):
 def split_closed(sketch, geo, first, second):
     """A closed entity split at two points: two pieces end to end."""
     if closed_tie_on() and sketch.Geometry[geo].TypeId == "Part::GeomCircle":
-        # FreeCAD's split of the opened arc fails ("Geom_TrimmedCurve::U1 == U2") when the second point's
-        # angle is below the first's (a first click just under the circle's right quadrant): open the
-        # circle at the point with the smaller angle
-        c = sketch.Geometry[geo].Center
-
-        def angle(p):
-            return math.atan2(p[1] - c.y, p[0] - c.x) % (2 * math.pi)
-        if angle(second) < angle(first):
-            first, second = second, first
+        return _split_circle(sketch, geo, first, second)
     sketch.split(geo, App.Vector(first[0], first[1], 0))      # FreeCAD: the closed curve opens there
     sketch.solve()
     piece = geo if geo < sketch.GeometryCount and not is_closed(sketch.Geometry[geo]) else sketch.GeometryCount - 1
@@ -127,14 +128,41 @@ def split_closed(sketch, geo, first, second):
                     break
             except Exception as _fw_err:
                 _fw_log("fwsketch/split.py:78", _fw_err)
-    sketch.split(piece, App.Vector(second[0], second[1], 0))
+    from .. import trimmodes
+    trimmodes.split_at(sketch, piece, App.Vector(second[0], second[1], 0))
     sketch.solve()
     if closed_tie_on():
         tie_open_point(sketch, first)
 
 
+def _split_circle(sketch, geo, first, second):
+    """Replace the original circle in place, appending its complementary arc.
+
+    The native double split drops diameter expressions and construction state
+    on 26.3. Keep existing constraint indices and the original geometry's ID.
+    An endpoint tangent plus a coincident opposite endpoint keeps the arcs
+    coradial without duplicating the radius equation.
+    """
+    from .. import geomkeep
+    geos = geomkeep.read(sketch)
+    circle = geos[geo]
+    construction = sketch.getConstruction(geo)
+    expressions = dict(sketch.ExpressionEngine)
+    u, v = sorted(circle.parameter(App.Vector(*p, 0)) % math.tau for p in (first, second))
+    if min(v - u, math.tau - v + u) * circle.Radius < 1e-6:
+        raise ValueError("Choose two different points on the circle.")
+    geos[geo] = geomkeep.like(circle, Part.ArcOfCircle(circle, u, v))
+    sketch.Geometry = geos
+    other = sketch.addGeometry(Part.ArcOfCircle(circle, v, u + math.tau), construction)
+    sketch.addConstraint([Sketcher.Constraint("Coincident", geo, 2, other, 1),
+                          Sketcher.Constraint("Tangent", geo, 1, other, 2)])
+    if (sketch.solve() != 0 or dict(sketch.ExpressionEngine) != expressions
+            or any(sketch.getConstruction(i) != construction for i in (geo, other))):
+        raise ValueError("Could not split this circle with its existing relations.")
+
+
 def closed_tie_on():
-    """A closed entity split at two points: its two pieces are tied (Coincident) at both split points, as
+    """A closed entity split at two points: its two pieces are joined at both split points, as
     SOLIDWORKS' two split points hold them; FreeCAD's split opens the curve at the first point and leaves
     the pieces free there. On by default (splitpton050): Sketcher/General FwSplitClosedTie."""
     try:
@@ -180,7 +208,7 @@ class SplitTool(SketchTool):
         super().reset()
         self.hover = None
         self.at = None
-        self.pending = None      # (geo, point, point id) of the first split point on a closed entity
+        self.pending = None      # (geo, point) in the preview only, never a real sketch point
         self.last = None         # for tests
 
     def _filter(self, obj, event):
@@ -196,39 +224,29 @@ class SplitTool(SketchTool):
         d = self.snap(p, px, allow_point=False, allow_edge=False, allow_angle=False, allow_grid=False)
         sk = self.sketch
         geo = T.hovered_edge(sk)
-        ok = geo is not None and 0 <= geo < sk.GeometryCount and sk.Geometry[geo].TypeId in SPLITTABLE
-        if ok and not T.near_curve(sk.Geometry[geo], d.position, 8.0 * px):
-            ok = False
-        self.hover = geo if ok else None
-        self.at = on_curve(sk.Geometry[geo], d.position) if ok else None
-        self.preview([], points=[self.at] if self.at else [])
+        pending = getattr(self, "pending", None)
+        if pending and (pending[0] >= sk.GeometryCount
+                        or sk.getGeometryId(pending[0]) != self._pending_id):
+            self.pending = None
+        # Geometry copies the entire list. Resolve the hovered curve once.
+        curve = sk.Geometry[geo] if geo is not None and 0 <= geo < sk.GeometryCount else None
+        ok = (curve is not None and curve.TypeId in SPLITTABLE
+              and T.near_curve(curve, d.position, 8.0 * px))
+        self.at = _split_position(curve, d.position) if ok else None
+        self.hover = geo if self.at is not None else None
+        self._hover_id = sk.getGeometryId(geo) if self.hover is not None else None
+        self._draw_points()
         return []
 
-    def end(self):
-        self._drop_pending()
-        super().end()
+    def _draw_points(self):
+        points = [self.pending[1]] if self.pending else []
+        if self.at is not None:
+            points.append(self.at)
+        self.preview([], points=points)
 
-    def _drop_pending(self):
-        pending, self.pending = self.pending, None
-        if pending is None:
-            return
-        sk = self.sketch
-        try:
-            pid = pending[2]
-            if pid < sk.GeometryCount and sk.Geometry[pid].TypeId == "Part::GeomPoint":
-                sk.Document.openTransaction("Split Entities")
-                try:
-                    sk.delGeometry(pid)
-                except BaseException:
-                    try:
-                        sk.Document.abortTransaction()
-                    except Exception:
-                        pass
-                    raise
-                sk.Document.commitTransaction()
-                sk.Document.recompute()
-        except Exception as _fw_err:
-            _fw_log("fwsketch/split.py:142", _fw_err)
+    def end(self):
+        self.pending = None
+        super().end()
 
     def on_click(self, d):
         if self.hover is None or self.at is None:
@@ -236,39 +254,45 @@ class SplitTool(SketchTool):
         geo, at = self.hover, self.at
         sk = self.sketch
         try:
-            Gui.Selection.rmPreselect()
+            Gui.Selection.clearPreselection()
         except Exception as _fw_err:
             _fw_log("fwsketch/split.py:152", _fw_err)
         try:
-            if is_closed(sk.Geometry[geo]):
-                if self.pending is None or self.pending[0] != geo:
-                    self._drop_pending()
-
-                    def mark():
-                        pid = sk.addGeometry(Part.Point(App.Vector(at[0], at[1], 0)), False)
-                        sk.addConstraint(Sketcher.Constraint("PointOnObject", pid, 1, geo))
-                        return pid
-                    pid = self.transaction("Split point", mark)
-                    self.pending = (geo, at, pid)
+            if geo >= sk.GeometryCount:
+                self.pending = self.hover = self.at = None
+                self._draw_points()
+                return
+            identity = sk.getGeometryId(geo)
+            curve = sk.Geometry[geo]
+            # A delete, undo or solve can replace the curve under the
+            # same index between moves or between the two clicks.
+            if (getattr(self, "_hover_id", identity) not in (None, identity)
+                    or not T.near_curve(curve, at, 1e-6)):
+                self.pending = self.hover = self.at = None
+                self._draw_points()
+                return
+            if is_closed(curve):
+                if (self.pending is None or self.pending[0] != geo
+                        or self._pending_id != identity
+                        or not T.near_curve(curve, self.pending[1], 1e-6)):
+                    self.pending = (geo, at)
+                    self._pending_id = identity
                     self.last = ("point", geo, at)
                 else:
-                    first = sk.getPoint(self.pending[2], 1)
-                    pid = self.pending[2]
+                    first = self.pending[1]
+                    if math.dist(first, at) < 1e-6:
+                        return
+                    self.transaction("Split Entities", lambda: split_closed(sk, geo, first, at))
                     self.pending = None
-
-                    def body():
-                        sk.delGeometry(pid)
-                        g = geo if geo < pid else geo - 1
-                        split_closed(sk, g, (first.x, first.y), at)
-                    self.transaction("Split Entities", body)
                     self.last = ("closed", geo, at)
             else:
+                self.pending = None
                 self.transaction("Split Entities", lambda: split(sk, geo, at))
                 self.last = ("open", geo, at)
         except Exception as e:
             App.Console.PrintError("FreeCAD Split: %s\n" % e)
         self.hover = self.at = None
-        self.preview([])
+        self._draw_points()
 
 
 # --------------------------------------------------------------------------- deleting a split point
@@ -282,6 +306,68 @@ def delete_joins_on():
         return App.ParamGet(GENERAL).GetBool("FwSplitPointDeleteJoins", False)
     except Exception:
         return False
+
+
+def circle_joins_on():
+    """Respect an explicit prior opt-out until the circle setting is changed."""
+    p = App.ParamGet(GENERAL)
+    return p.GetBool("FwSplitCircleDeleteJoins", p.GetBool("FwSplitPointDeleteJoins", True))
+
+
+def _complete_circle(a, b):
+    return (a.TypeId == b.TypeId == "Part::GeomArcOfCircle" and T.same_curve(a, b)
+            and (a.StartPoint - b.EndPoint).Length < 1e-6
+            and (a.EndPoint - b.StartPoint).Length < 1e-6
+            and abs(a.LastParameter - a.FirstParameter + b.LastParameter - b.FirstParameter - math.tau) < 1e-7)
+
+
+def _rejoin_circle(sketch, first, second):
+    """Keep the original arc's ID, whole-circle dimensions and center references.
+
+    Only discard the two internal joins. An extra dependency on an endpoint
+    or the appended arc needs an explicit decision by the sketch author.
+    """
+    from .. import geomkeep
+    a, b = sorted((first, second))
+    geos = geomkeep.read(sketch)
+    arc = geos[a]
+    if not _complete_circle(arc, geos[b]) or sketch.getConstruction(a) != sketch.getConstruction(b):
+        raise ValueError("The arcs do not form a single circle.")
+    joins = {}
+    count = sketch.ConstraintCount
+    removed = []
+    for index, c in enumerate(sketch.Constraints):
+        refs = [(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos)), (c.Third, int(c.ThirdPos))]
+        if (c.Type in ("Coincident", "Tangent") and {c.First, c.Second} == {a, b}
+                and {c.FirstPos, c.SecondPos} == {1, 2} and c.Third == -2000 and getattr(c, "IsActive", True)):
+            joins[dict(refs)[a]] = c.Type
+            removed.append(index)
+        elif any(g == b or (g == a and pos in (1, 2)) for g, pos in refs):
+            raise ValueError("Remove the extra relations on the split points or second arc first.")
+    if set(joins.values()) != {"Coincident", "Tangent"}:
+        raise ValueError("The arcs no longer have both split relations.")
+    # Native deletion shifts constraints after the two internal joins.
+    # Validate indexed expressions at the surviving dimension's new index.
+    import re
+    expressions = {}
+    for path, text in sketch.ExpressionEngine:
+        match = re.fullmatch(r"(\.?Constraints)\[(\d+)\]", path)
+        if match:
+            old = int(match[2])
+            path = "%s[%d]" % (match[1], old - sum(i < old for i in removed))
+        expressions[path] = text
+    construction = sketch.getConstruction(a)
+    circle = geomkeep.like(arc, Part.Circle(arc.Center, arc.Axis, arc.Radius))
+    sketch.delGeometry(b)
+    # Re-read after native deletion so subsequent geometry keeps its updated IDs.
+    geos = geomkeep.read(sketch)
+    geos[a] = circle
+    sketch.Geometry = geos
+    if (sketch.solve() != 0 or sketch.ConstraintCount != count - 2
+            or sketch.getConstruction(a) != construction or sketch.Geometry[a].TypeId != "Part::GeomCircle"
+            or not T.same_curve(arc, sketch.Geometry[a]) or expressions != dict(sketch.ExpressionEngine)):
+        raise ValueError("Could not restore the circle and keep the other relations.")
+    return a
 
 
 def split_point(sketch, vertex):
@@ -316,7 +402,9 @@ def split_point(sketch, vertex):
         return None
     if a.TypeId == "Part::GeomArcOfCircle" and {pos, hp} != {1, 2}:
         return None
-    tied = any(c.Type == "Coincident" and {(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos))} == {(g, pos), (h, hp)}
+    joints = (("Coincident", "Tangent") if a.TypeId == "Part::GeomLineSegment" or _complete_circle(a, b)
+              else ("Coincident",))
+    tied = any(c.Type in joints and {(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos))} == {(g, pos), (h, hp)}
                for c in sketch.Constraints)
     return ((g, pos), (h, hp)) if tied else None
 
@@ -327,21 +415,29 @@ DROPPED_ON_EDGE = ("Distance", "DistanceX", "DistanceY")       # a length of one
 def join(sketch, a, a_end, b, b_end):
     """Makes a the whole of a and b and deletes b. b's far end and b's relations to other entities move to a;
     relations at the split point, between a and b, and lengths of a piece go."""
-    ga, gb = sketch.Geometry[a], sketch.Geometry[b]
+    from .. import geomkeep
+    # Keep the original (lower) geometry ID in either selection order.
+    # The other piece was appended by Split Entities.
+    if a > b:
+        a, a_end, b, b_end = b, b_end, a, a_end
+    geometry = geomkeep.read(sketch)
+    ga, gb = geometry[a], geometry[b]
     far = sketch.getPoint(b, 3 - b_end)
     if ga.TypeId == "Part::GeomLineSegment":
         whole = Part.LineSegment(far, ga.EndPoint) if a_end == 1 else Part.LineSegment(ga.StartPoint, far)
         new_far = a_end
     else:
-        circle = Part.Circle(ga.Center, App.Vector(0, 0, 1), ga.Radius)
-        if a_end == 2:          # b runs on from a's end
-            whole = Part.ArcOfCircle(circle, ga.FirstParameter, ga.FirstParameter
-                                     + (ga.LastParameter - ga.FirstParameter) + (gb.LastParameter - gb.FirstParameter))
-        else:                   # b runs into a's start
-            whole = Part.ArcOfCircle(circle, ga.LastParameter - (ga.LastParameter - ga.FirstParameter)
-                                     - (gb.LastParameter - gb.FirstParameter), ga.LastParameter)
+        center = ga.Location if hasattr(ga, "Location") else ga.Center
+        circle = Part.Circle(center, App.Vector(0, 0, 1), ga.Radius)
+        # Sketcher endpoints run counterclockwise. The two original arcs
+        # may have independent local axes and reversed OCC parameter order.
+        start = far if a_end == 1 else sketch.getPoint(a, 1)
+        angle = math.atan2(start.y - center.y, start.x - center.x)
+        sweep = (ga.LastParameter - ga.FirstParameter) + (gb.LastParameter - gb.FirstParameter)
+        whole = Part.ArcOfCircle(circle, angle, angle + sweep)
         new_far = a_end
     construction = bool(sketch.getConstruction(a))
+    merged = a
 
     def ref(geo, pos):
         """(geo, pos) after the join, or None when the relation goes."""
@@ -349,18 +445,21 @@ def join(sketch, a, a_end, b, b_end):
             if pos == b_end:
                 return None
             if pos == 3 - b_end:
-                return a, new_far
-            return a, pos       # the edge or the centre
+                return merged, new_far
+            return merged, pos  # the edge or the centre
         if geo == a and pos == a_end:
             return None
-        return (geo - 1 if geo > b else geo), pos
+        return geo, pos  # delGeometry renumbers all subsequent references
 
     kept = []
     for c in sketch.Constraints:
         refs = [(c.First, int(c.FirstPos)), (c.Second, int(c.SecondPos)), (c.Third, int(c.ThirdPos))]
         used = [r for r in refs if r[0] is not None and r[0] >= 0]
-        if c.Type in DROPPED_ON_EDGE and used in ([(a, 0)], [(b, 0)]):
-            continue            # the length of one piece
+        # A single arc's included angle describes the removed piece just
+        # like its length. A line angle, however, still sets direction.
+        piece_angle = c.Type == "Angle" and ga.TypeId == "Part::GeomArcOfCircle"
+        if (c.Type in DROPPED_ON_EDGE or piece_angle) and used in ([(a, 0)], [(b, 0)]):
+            continue
         new = []
         gone = False
         for i, (geo, pos) in enumerate(refs):
@@ -374,7 +473,7 @@ def join(sketch, a, a_end, b, b_end):
             new.append(r)
         if gone:
             continue
-        if c.Type in ("Tangent", "Equal", "Parallel", "Perpendicular") and [n[0] for n in new[:2]] == [a, a]:
+        if c.Type in ("Tangent", "Equal", "Parallel", "Perpendicular") and [n[0] for n in new[:2]] == [merged, merged]:
             continue            # between the two pieces: nothing once they are one (a Coincident between
             #                     their other ends, a split circle's other split point, stays)
         c.First, c.FirstPos = new[0][0], new[0][1]
@@ -391,15 +490,14 @@ def join(sketch, a, a_end, b, b_end):
         seen.add(key)
         unique.append(c)
     kept = unique
-    geometry = sketch.Geometry
-    geometry[a] = whole
-    del geometry[b]
-    sketch.deleteAllConstraints()
+    # Keep native constraint identities so named and indexed equations
+    # follow surviving dimensions. Do not clear and recreate the list.
+    geometry[a] = geomkeep.like(ga, whole)
+    sketch.Constraints = kept
     sketch.Geometry = geometry
+    sketch.delGeometry(b)
     if construction:
-        sketch.setConstruction(a if a < b else a - 1, True)
-    if kept:
-        sketch.addConstraint(kept)
+        sketch.setConstruction(merged, True)
     # copies of one relation on both pieces (Horizontal on each) are one relation too many now
     for _ in range(8):
         sketch.solve()
@@ -407,16 +505,19 @@ def join(sketch, a, a_end, b, b_end):
         if not red:
             break
         sketch.delConstraint(red[0] - 1)
-    return a if a < b else a - 1
+    return merged
 
 
 def delete_split_point(sketch):
-    """FreeCAD's Delete with a split point picked alone (FwSplitPointDeleteJoins on): the two entities become
-    one, in one undo step. True when it did; False leaves Delete to FreeCAD."""
-    if not delete_joins_on():
+    """Delete a single split point in the edited sketch in one undo step."""
+    general = delete_joins_on()
+    circles = circle_joins_on()
+    if not general and not circles:
         return False
     picks = []
     for sel in Gui.Selection.getSelectionEx():
+        if sel.Object is not sketch or not sel.SubElementNames:
+            return False
         for sub in sel.SubElementNames:
             picks.append(sub.split(".")[-1])
     if len(picks) != 1 or not picks[0].startswith("Vertex") or not picks[0][6:].isdigit():
@@ -425,13 +526,22 @@ def delete_split_point(sketch):
     if found is None:
         return False
     (a, a_end), (b, b_end) = found
+    circle = _complete_circle(sketch.Geometry[a], sketch.Geometry[b])
+    if not (circles if circle else general):
+        return False
     doc = sketch.Document
     doc.openTransaction("Delete")
     try:
-        join(sketch, a, a_end, b, b_end)
-    except Exception:
+        if circle:
+            _rejoin_circle(sketch, a, b)
+        else:
+            join(sketch, a, a_end, b, b_end)
+    except Exception as error:
         doc.abortTransaction()
-        raise
+        if not circle:
+            raise
+        Gui.getMainWindow().statusBar().showMessage(str(error), 5500)
+        return True  # keep the selection and do not fall through to another Delete
     doc.commitTransaction()
     Gui.Selection.clearSelection()
     doc.recompute()
@@ -461,7 +571,7 @@ class DeleteWatch(QtCore.QObject):
         try:
             if event.type() not in (QtCore.QEvent.ShortcutOverride, QtCore.QEvent.KeyPress) \
                     or event.key() != QtCore.Qt.Key_Delete \
-                    or event.modifiers() != QtCore.Qt.NoModifier or not delete_joins_on():
+                    or event.modifiers() != QtCore.Qt.NoModifier:
                 return False
             gdoc = Gui.ActiveDocument
             vp = gdoc.getInEdit() if gdoc is not None else None

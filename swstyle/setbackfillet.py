@@ -57,8 +57,8 @@ def is_setback_fillet(obj):
 
 def vertex_edges(shape, vertex):
     """The edges of shape that end at vertex (seams and degenerate edges left out)."""
-    return [e for e in shape.Edges if any(v.isSame(vertex) for v in e.Vertexes)
-            and e.Length > 1e-9 and not e.isClosed()]
+    from .vertexchamfer import incident_edges
+    return [e for e in incident_edges(shape, vertex) if e.Length > 1e-9 and not e.isClosed()]
 
 
 def _away(edge, vertex):
@@ -185,8 +185,69 @@ def engulfed_faces(shape, edges, radii, whole=True):
     of the faces the edges join, not a face at an edge's end, and within the radius. whole: with
     every face joined to them (the whole boss or cut, see _whole_features)."""
     import Part
-    tubes, near, ends = [], [], []
-    for e, r in zip(edges, radii):
+    pairs = list(zip(edges, radii))
+    if not pairs:
+        return []
+    near, ends = [], []
+    coarse = App.BoundBox()
+    sweeps = []
+    for e, r in pairs:
+        ends += list(e.Vertexes)
+        # Only use analytical bounds for straight sweeps. A circular
+        # section of radius r stays within the spine box enlarged by r.
+        if coarse is not None:
+            try:
+                box = App.BoundBox(e.BoundBox)
+                if isinstance(e.Curve, Part.Line) and box.isValid() and r > 0:
+                    box.enlarge(float(r) + 1e-4)
+                    coarse.add(box)
+                    sweeps.append(box)
+                else:
+                    coarse = None
+            except Exception:
+                coarse = None
+    excluded = {}
+    for item in ends:
+        excluded.setdefault(item.hashCode(), []).append(item)
+
+    def touching(item):
+        # Hash collisions do not imply topological identity.
+        return any(item.isSame(other) for other in excluded.get(item.hashCode(), ()))
+
+    # Skip topology walks too when all potential faces meet a picked vertex.
+    def in_reach(face):
+        if coarse is None:
+            return True
+        # The combined box of a perimeter contains every interior hole.
+        # Each straight sweep has to reach the face individually before
+        # the compound can overlap it. Keep exact tests for all survivors.
+        bounds = face.BoundBox
+        return coarse.intersect(bounds) and any(b.intersect(bounds) for b in sweeps)
+
+    all_faces = shape.Faces
+    dense = coarse is not None and len(sweeps) >= 64 and len(excluded) >= .9 * len(all_faces)
+
+    def candidate(face):
+        # On a nearly complete selection, most faces share a picked
+        # vertex. Avoid scanning hundreds of sweep boxes for those.
+        if dense:
+            if not coarse.intersect(face.BoundBox):
+                return False
+            return not any(touching(v) for v in face.Vertexes) and in_reach(face)
+        return in_reach(face) and not any(touching(v) for v in face.Vertexes)
+
+    candidates = [f for f in all_faces if candidate(f)]
+    if not candidates:
+        return []
+    for edge, _ in pairs:
+        near.extend(shape.ancestorsOfType(edge, Part.Face))
+    for face in near:
+        excluded.setdefault(face.hashCode(), []).append(face)
+    candidates = [f for f in candidates if not touching(f)]
+    if not candidates:
+        return []
+    tubes = []
+    for e, r in pairs:
         try:
             tubes.append(Part.Wire([e]).makePipeShell([Part.Wire(Part.makeCircle(
                 r, e.valueAt(e.FirstParameter), e.tangentAt(e.FirstParameter)))], True, True))
@@ -194,14 +255,22 @@ def engulfed_faces(shape, edges, radii, whole=True):
             a = e.valueAt(e.FirstParameter)
             b = e.valueAt(e.LastParameter)
             tubes.append(Part.makeCylinder(r, (b - a).Length, a, b - a))
-        near += list(shape.ancestorsOfType(e, Part.Face))
-        ends += list(e.Vertexes)
-    if not tubes:
-        return []
+        # A positive common area with just one sweep proves membership
+        # in the full zone. A miss proves nothing, so keep the full test.
+        # Only probe long straight selections with one face left to check.
+        if len(tubes) == 1 and len(pairs) >= 24 and len(candidates) == 1 and coarse is not None:
+            try:
+                hit = candidates[0].common(tubes[0]).Area > 1e-6
+            except Exception:
+                hit = False
+            if hit:
+                return _whole_features(shape, candidates, near) if whole else candidates
     zone = Part.makeCompound(tubes)
+    bounds = App.BoundBox(zone.BoundBox)
+    bounds.enlarge(1e-4)
     out = []
-    for f in shape.Faces:
-        if any(f.isSame(a) for a in near) or any(any(v.isSame(w) for w in f.Vertexes) for v in ends):
+    for f in candidates:
+        if not bounds.intersect(f.BoundBox):
             continue
         try:
             if f.common(zone).Area > 1e-6:
@@ -260,7 +329,8 @@ def _normal(face):
 
 def without_features(base, pairs):
     """(base with the engulfed features taken out, pairs on its edges); unchanged when none."""
-    edges = [base.Edges[i - 1] for i, r in pairs]
+    source_edges = base.Edges
+    edges = [source_edges[i - 1] for i, r in pairs]
     seeds = engulfed_faces(base, edges, [r for i, r in pairs], whole=False)
     if not seeds:
         return base, pairs
@@ -268,9 +338,19 @@ def without_features(base, pairs):
     near = [f for e in edges for f in base.ancestorsOfType(e, Part.Face)]
     clean = None
     too_big = True          # pkg429: every try reached the part's own walls, not a feature
-    # the faces in reach alone first (a hole is its one wall): growing them to every joined face
-    # can run on round a through-cut into the part's own faces, and nothing comes out at all
-    for faces in (seeds, _whole_features(base, seeds, near)):
+    # A cylinder wall alone can be ignored when a different boss comes
+    # out successfully. Include its simple end cap even if the sweep misses
+    # it. Avoid growing a through-hole selection into the plate's other side.
+    whole = _whole_features(base, seeds, near)
+    first = list(seeds)
+    if len(whole) > len(seeds) and len(seeds) <= 24:
+        for face in whole[len(seeds):]:
+            ring = face.Edges
+            if (len(ring) == 1 and isinstance(face.Surface, Part.Plane)
+                    and ring[0].isClosed() and isinstance(ring[0].Curve, Part.Circle)
+                    and any(ring[0].isSame(e) for wall in seeds for e in wall.Edges)):
+                first.append(face)
+    for faces in (first, whole) if len(first) < len(whole) else (first,):
         if _too_much(base, faces, near):
             # a radius reaching the part's own walls (R10 round a shelled 8 mm flange took its
             # inside walls and bottom): OpenCascade's defeaturing of those never came back and
@@ -293,11 +373,12 @@ def without_features(base, pairs):
         raise RuntimeError("The features under the edges could not be taken out: tick Keep features.")
     if len(clean.Solids) == 1:
         clean = clean.Solids[0]
+    clean_edges = clean.Edges
     out = {}
     for i, r in pairs:
-        e = base.Edges[i - 1]
+        e = source_edges[i - 1]
         m = e.valueAt((e.FirstParameter + e.LastParameter) / 2.0)
-        for k, g in enumerate(clean.Edges, 1):
+        for k, g in enumerate(clean_edges, 1):
             if g.distToShape(Part_vertex(m))[0] < 1e-6:
                 out[k] = r
     return clean, sorted(out.items())
@@ -316,12 +397,24 @@ def mitre_corners(base, pairs, skip=()):
     not all the edges there are picked, and the picked ones are not tangent: FreeCAD's fillets
     meet there in a sharp mitre."""
     radius = dict(pairs)
-    out = []
-    for v in base.Vertexes:
-        if any((v.Point - x.Point).Length < 1e-7 for x in skip):
+    if len(radius) < 2:
+        return []
+    # Build the incidence list once. Re-reading all edges at each vertex
+    # materializes the entire plate thousands of times on a perforated face.
+    incident = {}
+    for i, edge in enumerate(base.Edges, 1):
+        if edge.isClosed() or edge.Length <= 1e-9:
             continue
-        edges = vertex_edges(base, v)
-        idx = [next((i for i, g in enumerate(base.Edges, 1) if g.isSame(e)), None) for e in edges]
+        for endpoint in edge.Vertexes:
+            kind, index = base.findSubShape(endpoint)
+            if kind == "Vertex":
+                incident.setdefault(index, []).append((i, edge))
+    out = []
+    for index, v in enumerate(base.Vertexes, 1):
+        linked = incident.get(index)
+        if not linked or any((v.Point - x.Point).Length < 1e-7 for x in skip):
+            continue
+        idx, edges = zip(*linked)
         picked = [i for i in idx if i in radius]
         if len(picked) < 2 or len(picked) == len(edges):
             continue
@@ -391,11 +484,61 @@ def corner_alternatives(base, pairs, vertex):
     return out
 
 
+def _separate_corners(base, solids, pairs, setbacks, round_corners, corners):
+    """Trim and patch within each owner. A corner region can cross into its neighbour."""
+    import Part
+    if len(base.Faces) != sum(len(s.Faces) for s in solids):
+        raise RuntimeError("Select corners on separate solids.")
+    edges = base.Edges
+    jobs = [([], [], []) for _ in solids]
+    owners = {}
+    for index, radius in pairs:
+        edge = edges[index - 1]
+        matches = []
+        for k, solid in enumerate(solids):
+            kind, local = solid.findSubShape(edge)
+            if kind == "Edge":
+                matches.append((k, local))
+        if len(matches) != 1:
+            raise RuntimeError("Select an edge on one solid.")
+        k, local = owners[index] = matches[0]
+        jobs[k][0].append((local, radius))
+
+    def owner(vertex):
+        hits = [k for k, solid in enumerate(solids) if solid.findSubShape(vertex)[0] == "Vertex"]
+        if len(hits) != 1 or not jobs[hits[0]][0]:
+            raise RuntimeError("Select a corner on the solid being filleted.")
+        return hits[0]
+
+    def local_edge(k, index):
+        if index not in owners or owners[index][0] != k:
+            raise RuntimeError("Select the fillet edges on the same solid as the corner.")
+        return owners[index][1]
+
+    for vertex, rows in setbacks:
+        k = owner(vertex)
+        jobs[k][1].append((vertex, [(local_edge(k, i), d) for i, d in rows]))
+    for vertex, first in corners:
+        k = owner(vertex)
+        jobs[k][2].append((vertex, first if first == "round" else local_edge(k, first)))
+    for k, (local_pairs, local_setbacks, local_corners) in enumerate(jobs):
+        if local_pairs:
+            out = setback_fillet(solids[k], local_pairs, local_setbacks, round_corners, local_corners)
+            if len(out.Solids) != 1 or not out.isValid():
+                raise RuntimeError("The corner could not be made on the selected solid.")
+            solids[k] = out.Solids[0]
+    return Part.makeCompound(solids)
+
+
 def setback_fillet(base, pairs, setbacks, round_corners=False, corners=()):
     """base filleted with (edge index, radius) pairs, then every (vertex, [(edge index,
     distance)]) setback corner cut back and blended; with round_corners, every mitre corner
     too. corners: [(vertex, "round" or edge index filleted first)] from the Corner tab."""
     from . import multiradius
+    if setbacks or round_corners or corners:
+        solids = base.Solids
+        if len(solids) > 1:
+            return _separate_corners(base, solids, pairs, setbacks, round_corners, corners)
     first = [c for v, c in corners if c != "round"]
     out = ordered_fillet(base, pairs, first) if first else multiradius.multi_fillet(base, pairs)
     rounds = [v for v, c in corners if c == "round"]
@@ -451,6 +594,22 @@ def _clean(base, pairs, setbacks):
             continue
         out.append((v, [(old_to_new.get(i), s) for i, s in rows if old_to_new.get(i)]))
     return clean, new_pairs, out
+
+
+def _corner_reference(base, item, kind):
+    """Resolve corner references on the selected solid, including detached copies."""
+    from . import multiradius
+    found, index = base.findSubShape(item)
+    if found == kind:
+        return item if kind == "Vertex" else index
+    if kind == "Vertex":
+        matches = (v for v in base.Vertexes if (v.Point - item.Point).Length < 1e-7)
+    else:
+        matches = (i for i, e in enumerate(base.Edges, 1) if multiradius._same_edge(e, item))
+    result = next(matches, None)
+    if next(matches, None) is not None:
+        raise RuntimeError("More than one corner matches. Select the corner on the current body.")
+    return result
 
 
 class SetbackFilletFeature:
@@ -531,6 +690,8 @@ class SetbackFilletFeature:
             raise RuntimeError("Fillet needs a part")
         source = obj.Base[0] if obj.Base else obj.BaseFeature
         subs = list(obj.Base[1]) if obj.Base else []
+        if not subs and getattr(obj, "UseAllEdges", False):
+            subs = [""]
         pairs = multiradius.edge_radii(base, source.Shape, subs, list(obj.ItemRadii), obj.Radius.Value)
         self._pairs = list(pairs)
         shape = source.Shape
@@ -541,10 +702,10 @@ class SetbackFilletFeature:
         setbacks = []
         for vname in obj.SetbackVertices:
             try:
-                p = shape.getElement(vname).Point
+                picked = shape.getElement(vname)
             except Exception:
                 continue
-            vertex = next((v for v in base.Vertexes if (v.Point - p).Length < 1e-7), None)
+            vertex = _corner_reference(base, picked, "Vertex")
             if vertex is None:
                 continue
             out = []
@@ -553,7 +714,7 @@ class SetbackFilletFeature:
                     g = shape.getElement(ename)
                 except Exception:
                     continue
-                i = next((i for i, e in enumerate(base.Edges, 1) if multiradius._same_edge(e, g)), None)
+                i = _corner_reference(base, g, "Edge")
                 if i is not None:
                     out.append((i, s))
             if len(out) < 3:
@@ -563,19 +724,22 @@ class SetbackFilletFeature:
         for key in obj.CornerFirst:
             vname, _sep, what = key.partition(SEP)
             try:
-                p = shape.getElement(vname).Point
-                vertex = next(v for v in base.Vertexes if (v.Point - p).Length < 1e-7)
+                picked = shape.getElement(vname)
             except Exception:
+                continue
+            vertex = _corner_reference(base, picked, "Vertex")
+            if vertex is None:
                 continue
             if what == "round":
                 corners.append((vertex, "round"))
                 continue
             try:
                 g = shape.getElement(what)
-                i = next(i for i, e in enumerate(base.Edges, 1) if multiradius._same_edge(e, g))
-                corners.append((vertex, i))
             except Exception:
                 continue
+            i = _corner_reference(base, g, "Edge")
+            if i is not None:
+                corners.append((vertex, i))
         if not obj.KeepFeatures:
             base, pairs, setbacks = _clean(base, pairs, setbacks)
             corners = [(next((x for x in base.Vertexes if (x.Point - v.Point).Length < 1e-7), v),

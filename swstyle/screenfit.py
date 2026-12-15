@@ -136,5 +136,6 @@ def install():
     if app is None:
         return
     f = _ShowFilter(app)
-    app.installEventFilter(f)
+    from . import events
+    events.watch("screenfit", (QtCore.QEvent.Show,), f)
     _FILTER.append(f)

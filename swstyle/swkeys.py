@@ -998,28 +998,70 @@ def _radial_picks():
 
 def toggle_radial(picks=None):
     """SolidWorks' Toggle radial dimension display (Ctrl+D): a radius dimension shows the diameter, and back."""
-    import Sketcher
+    from . import dimdisplay
     picks = _radial_picks() if picks is None else picks
-    for kind, o, i in picks:
-        if kind == "drawing":
-            o.Type = "Diameter" if o.Type == "Radius" else "Radius"
-            o.recompute()
+    groups = {}
+    for kind, obj, index in picks:
+        if kind == "sketch":
+            if not 0 <= index < obj.ConstraintCount:
+                continue
+            c = obj.Constraints[index]
+            if c.Type not in ("Radius", "Diameter"):
+                continue
+            if dimdisplay._linked_value(obj, index, c.Name):
+                Gui.getMainWindow().statusBar().showMessage(
+                    "Changing radius or diameter would affect an equation. The dimensions are unchanged.", 7000)
+                return 0
+        elif kind != "drawing" or obj.Type not in ("Radius", "Diameter"):
             continue
-        c = o.Constraints[i]
-        value = float(c.Value)
-        new = "Diameter" if c.Type == "Radius" else "Radius"
-        value = value * 2 if new == "Diameter" else value / 2
-        o.Document.openTransaction("Toggle radial dimension display")
+        groups.setdefault(obj.Document.Name, {})[(obj.Name, index)] = (kind, obj, index)
+
+    changed = 0
+    for group in groups.values():
+        doc = next(iter(group.values()))[1].Document
+        # FreeCAD implicitly commits the previous transaction when starting
+        # another one. While typing in an active drawing edit, keep Ctrl+D
+        # inside that edit so the red X can still undo the text and prefix.
+        shared = False
+        if all(kind == "drawing" for kind, _, _ in group.values()):
+            from . import drawings, drawdimpm
+            panel = drawings.VIEW_PM[0] if drawings.VIEW_PM else None
+            shared = (isinstance(panel, drawdimpm.DimensionPanel)
+                      and panel.editing(doc, [o for _, o, _ in group.values()]))
+        if not shared:
+            doc.openTransaction("Toggle radial dimension display")
         try:
-            name = c.Name
-            o.delConstraint(i)
-            j = o.addConstraint(Sketcher.Constraint(new, c.First, value))
-            if name:
-                o.renameConstraint(j, name)
-            o.recompute()
-        finally:
-            o.Document.commitTransaction()
-    return len(picks)
+            # Swap the constraint in place. Removing it would shift every
+            # later index, including other selections in the same keystroke.
+            for kind, obj, index in group.values():
+                current = obj.Type if kind == "drawing" else obj.Constraints[index].Type
+                target = "Diameter" if current == "Radius" else "Radius"
+                if kind == "drawing":
+                    from . import drawdimpm
+                    drawdimpm.set_round_display(obj, target)
+                else:
+                    dimdisplay.change_kind(obj, index, target)
+            for obj in {o.Name: o for _, o, _ in group.values()}.values():
+                if obj.TypeId == "Sketcher::SketchObject":
+                    obj.solve()
+                obj.recompute()
+        except Exception as error:
+            if not shared:
+                doc.abortTransaction()
+            Gui.getMainWindow().statusBar().showMessage(str(error), 7000)
+            _fw_log("swkeys.toggle_radial", error)
+            continue
+        if not shared:
+            doc.commitTransaction()
+        changed += len(group)
+        if any(kind == "drawing" for kind, _, _ in group.values()):
+            # TechDraw counts the changed prefix width as a drag on deselect.
+            # Finish its generated label movement before another pick.
+            from . import drawings, drawdimtools
+            page = drawings.active_page()
+            if page is not None and page.Document is doc:
+                drawdimtools.settle_labels(page)
+    return changed
 
 
 class RadialDisplayCommand(_Command):

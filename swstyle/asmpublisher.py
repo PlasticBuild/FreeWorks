@@ -169,15 +169,24 @@ class _Watch:
     """A component picked in an assembly, with no PropertyManager open: its Configuration Publisher."""
 
     def addSelection(self, doc, obj, sub, pnt):
-        QtCore.QTimer.singleShot(0, lambda: _picked(doc))
+        try:
+            owner = App.getDocument(doc)
+        except NameError:
+            return
+        QtCore.QTimer.singleShot(0, lambda: _picked(doc, owner))
 
 
-def _picked(docname):
+def _picked(docname, owner):
+    try:
+        doc = App.getDocument(docname)
+    except NameError:
+        return
+    if doc is not owner:
+        return
     try:
         if Gui.Control.activeDialog() and not isinstance(_pm_open(), ConfigPublisherPanel):
             return
         sel = Gui.Selection.getSelectionEx(docname)
-        doc = App.getDocument(docname)
         asm = ac.assembly_of(doc)
         if asm is None or len(sel) != 1:
             return
