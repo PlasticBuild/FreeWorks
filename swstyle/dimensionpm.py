@@ -1249,6 +1249,16 @@ def show_diameter(dim):
         _show_part_value(dim, lambda: DiameterPage(dim, feature))
 
 
+def _dimension_target(sketch, c):
+    """A constraint index can be reused after deletion, even on unnamed geometry."""
+    def ref(index, pos):
+        # Deleting an earlier line can reuse both the constraint and geometry
+        # indices. The sketch keeps a separate ID for the surviving geometry.
+        return index, pos, sketch.getGeometryId(index) if index >= 0 else None
+    return (c.Type, c.Name, c.Driving, c.IsActive, ref(c.First, c.FirstPos),
+            ref(c.Second, c.SecondPos), ref(c.Third, c.ThirdPos))
+
+
 class DimensionPage(sketchtoolpm.ToolPage):
     TITLE = "Dimension"
     ICON = "LAYOUT_SMART_DIM"
@@ -1257,7 +1267,9 @@ class DimensionPage(sketchtoolpm.ToolPage):
 
     def __init__(self, sketch, index, parent=None):
         self.index = index
-        self.cname = sketch.Constraints[index].Name
+        constraint = sketch.Constraints[index]
+        self.cname = constraint.Name
+        self._target = _dimension_target(sketch, constraint)
         self._filling = True
         super().__init__(sketch, parent)
         self.setObjectName("SWRelationsPM")
@@ -1674,6 +1686,10 @@ class DimensionPage(sketchtoolpm.ToolPage):
             return
         leader = styles(self.sketch).get(c.Name or "", {}).get("leader", "")
         if self._radial != (c.First, c.Type, c.Value, leader):
+            target = _dimension_target(self.sketch, c)
+            if target[1:] != self._target[1:] or self.value.lineEdit().isModified():
+                return
+            self._target = target
             self.cname = c.Name
             self.refresh()
 
@@ -1765,8 +1781,20 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self.favorite.blockSignals(False)
 
     # ---------------------------------------------------------------- edits
+    def _can_edit(self):
+        if self._filling or not alive(self) or current() is not self:
+            return False
+        try:
+            if (contextbar.sketch_in_edit() is self.sketch
+                    and _dimension_target(self.sketch, self.sketch.Constraints[self.index]) == self._target):
+                return True
+        except (IndexError, RuntimeError, ReferenceError, AttributeError, ValueError):
+            pass
+        self.show_note("Dimension changed. Press Esc and select it again.", True)
+        return False
+
     def _edit(self, work):
-        if self._filling:
+        if not self._can_edit():
             return
         self.begin()
         try:
@@ -1778,7 +1806,14 @@ class DimensionPage(sketchtoolpm.ToolPage):
             self.show_note("")
         except Exception as error:
             self.show_note(str(error), True)
-        self.cname = self.sketch.Constraints[self.index].Name
+        # A deliberate rename, leader conversion or arc condition may
+        # change the target as part of this page's own work.
+        if self.index >= self.sketch.ConstraintCount:
+            self.show_note("The dimension is no longer available.", True)
+            return
+        c = self.sketch.Constraints[self.index]
+        self._target = _dimension_target(self.sketch, c)
+        self.cname = c.Name
         self._keep_while_dimensioning()
         self.refresh()
 
@@ -1816,6 +1851,8 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self._edit(lambda: set_style(self.sketch, self.index, **self._style_now()))
 
     def _value(self, v):
+        if not self._can_edit():
+            return
         c = self.sketch.Constraints[self.index]
         if is_angle(c):
             work = lambda: self.sketch.setDatum(self.index, App.Units.Quantity("%.12g deg" % v))
@@ -1874,6 +1911,8 @@ class DimensionPage(sketchtoolpm.ToolPage):
             return "= " + expr
 
     def _equation(self):
+        if not self._can_edit():
+            return
         text = self.equation.text().strip()
         old = self._expression()
         if text == (self._shown_equation(old) if old else ""):
@@ -1930,6 +1969,8 @@ class DimensionPage(sketchtoolpm.ToolPage):
             self.show_note(str(error), True)
 
     def _name_allowed(self):
+        if not self._can_edit():
+            return False
         from .fwsketch import invalid
         text = self.name.text().split("@")[0].strip()
         if invalid.unsafe_linked_name(self.sketch, self.index, text):
@@ -2048,6 +2089,8 @@ class DimensionPage(sketchtoolpm.ToolPage):
         self._edit(work)
 
     def _arc(self, key):
+        if not self._can_edit():
+            return
         if second_arc_on() and circle_pair(self.sketch, self.index) is not None:
             return self._arc_pair(0, key)
 
@@ -2074,6 +2117,8 @@ class DimensionPage(sketchtoolpm.ToolPage):
             self._apply_style(fav)
 
     def _apply_style(self, st):
+        if not self._can_edit():
+            return
         self._edit(lambda: set_style(self.sketch, self.index, **{k: st.get(k, DEFAULT[k]) for k in STYLE_KEYS}))
         self._load_widgets()
 
@@ -2152,18 +2197,23 @@ class DimensionPage(sketchtoolpm.ToolPage):
     def selection_changed(self):
         """SolidWorks closes the page (keeping its work) when the pick moves off the dimension;
         another single dimension picked shows that one."""
-        if not alive(self):
+        if not alive(self) or self._filling or current() is not self:
             return
         k = picked_dimension(self.sketch)
         if k == self.index:
             return
         if k is not None:
-            sketchtoolpm.ToolPage.accept(self)
-            QtCore.QTimer.singleShot(0, lambda s=self.sketch, k=k: show(s, k))
+            sketch = self.sketch
+            target = _dimension_target(sketch, sketch.Constraints[k])
+            if sketchtoolpm.ToolPage.accept(self) is False:
+                return
+            QtCore.QTimer.singleShot(0, lambda: _show_picked(sketch, k, target))
         elif not _smart_dimension_running():
             sketchtoolpm.ToolPage.accept(self)
 
     def accept(self):
+        if not self._can_edit():
+            return False
         if getattr(self, "name", None) is not None and self.name.isModified() and not self._name_allowed():
             self.name.setFocus()
             self.name.selectAll()
@@ -2245,6 +2295,20 @@ def current():
     return page if isinstance(page, DimensionPage) and alive(page) else None
 
 
+def _show_picked(sketch, index, target):
+    """Do not let an earlier selection displace a new tool or open a reused index."""
+    if sketchtoolpm.current() is not None or contextbar.sketch_in_edit() is not sketch:
+        return
+    if picked_dimension(sketch) != index:
+        return
+    try:
+        if _dimension_target(sketch, sketch.Constraints[index]) != target:
+            return
+    except (IndexError, RuntimeError, ReferenceError, AttributeError, ValueError):
+        return
+    show(sketch, index)
+
+
 def show(sketch, index):
     page = current()
     if page is not None and page.sketch is sketch and page.index == index:
@@ -2269,9 +2333,6 @@ class _Opener(QtCore.QObject):
 
     def __init__(self):
         super().__init__()
-        self.tool = None
-        self.placed = 0
-        self.pending = None
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(300)
         self.timer.timeout.connect(self.check)
@@ -2280,34 +2341,29 @@ class _Opener(QtCore.QObject):
     def check(self):
         sketch = contextbar.sketch_in_edit()
         if sketch is None:
-            self.tool, self.pending = None, None
             return
         if QtWidgets.QApplication.activeModalWidget() is not None or QtWidgets.QApplication.activePopupWidget():
             return
         tool = _active_tool() if _smart_dimension_running() else None
-        if tool is not None:
-            n = len(getattr(tool, "placed", []))
-            if tool is not self.tool:
-                self.tool, self.placed = tool, n
-            elif n > self.placed:
-                self.placed = n
-                k = len(sketch.Constraints) - 1
-                if k >= 0 and sketch.Constraints[k].Type in DIMENSIONAL:
-                    self.pending = (sketch, k)
-        else:
-            self.tool = None
         other = sketchtoolpm.current()
         if other is not None and not isinstance(other, DimensionPage):
             return
-        if self.pending is not None:
-            placing = tool is not None and bool(getattr(tool, "indexes", None)) and getattr(tool, "open", False)
-            if not placing:
-                s, k = self.pending
-                self.pending = None
-                if s is sketch and k < len(sketch.Constraints):
-                    show(sketch, k)
-            return
         if tool is not None:
+            # The tool owns the last completed placement. The tail of the
+            # constraint list may already be a preview for the next click.
+            pending = tool._pm_placement
+            if pending is None or tool._finalizing or (tool.indexes and tool.open):
+                return
+            tool._pm_placement = None
+            if tool.sketch is not sketch:
+                return
+            index, target = pending
+            try:
+                if _dimension_target(sketch, sketch.Constraints[index]) != target:
+                    return
+            except (IndexError, RuntimeError, ReferenceError, AttributeError, ValueError):
+                return
+            show(sketch, index)
             return
         k = picked_dimension(sketch)
         if k is not None and other is None:

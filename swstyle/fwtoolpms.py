@@ -85,6 +85,53 @@ class _CircleParameter(QtWidgets.QLineEdit):
         super().keyPressEvent(event)  # keep validation and editingFinished
         if commit:
             event.accept()
+            # New relation rows can push the just-entered size below the
+            # scroll area. Reveal it once after layout, without moving focus.
+            from . import teardown
+            if teardown.alive(self) and not self.isModified() and hasattr(self, "_page_ref"):
+                self._reveal_ticket = object()
+                ticket = self._reveal_ticket
+                # The new Line Properties page is created on a queued turn.
+                def after_commit():
+                    if ticket is self._reveal_ticket:
+                        teardown.later(60, lambda: self._reveal_size(ticket), self)
+                teardown.later(0, after_commit, self)
+
+    def track_size(self, page):
+        import weakref
+        self._page_ref = weakref.ref(page)
+
+    def _reveal_size(self, ticket, prior=None, remaining=4):
+        if ticket is not self._reveal_ticket:
+            return
+        page = self._page_ref()
+        if not alive(page) or not page.isVisible() or self.isModified():
+            return
+        from . import teardown
+        tool = _tool()
+        if (tool is None or page._own_tool() is not tool or not teardown.alive(page.sketch)
+                or page.sketch.Document is not App.ActiveDocument):
+            return
+        line = getattr(page, "pending_length", None) is self
+        if line and not page._properties_mode():
+            return
+        field = page.current.fields.get("length") if line else self
+        if not alive(field) or not field.isVisible():
+            return
+        # A slow event loop can deliver a timer while the new rows still
+        # have their previous positions. Wait for two agreeing samples
+        # across event turns, then scroll at most once for this entry.
+        for scroll in page.findChildren(QtWidgets.QScrollArea):
+            if scroll.widget() is not page.body:
+                continue
+            position = field.mapTo(scroll.viewport(), QtCore.QPoint())
+            layout = (position.y(), field.height(), scroll.verticalScrollBar().maximum(),
+                      scroll.viewport().height())
+            if layout != prior and remaining:
+                teardown.later(16, lambda: self._reveal_size(ticket, layout, remaining - 1), self)
+            elif field.visibleRegion().boundingRect().height() < field.height():
+                scroll.ensureWidgetVisible(field, 0, 8)
+            break
 
 
 class _TypedPage(N._FwToolPage, N._ToolOptionsPage):
@@ -139,6 +186,8 @@ class _TypedPage(N._FwToolPage, N._ToolOptionsPage):
                 grid.addWidget(title, index, 0)
                 field_type = _CircleParameter if self.EDIT_KIND == "circle" else QtWidgets.QLineEdit
                 f = field_type(g.body)
+                if self.EDIT_KIND == "circle" and key in ("radius", "diameter"):
+                    f.track_size(self)
                 title.setBuddy(f)
                 f.setObjectName("SW%s%s" % (self.TITLE.replace(" ", ""), key))
                 f.setReadOnly(True)     # shows the entity being placed; typed values come with the dimension
@@ -274,7 +323,10 @@ class FwLinePage(N._FwToolPage, N.LinePage):
         row.setContentsMargins(0, 0, 0, 0)
         self._length_caption = QtWidgets.QLabel("Length", self.pending_row)
         row.addWidget(self._length_caption)
-        self.pending_length = QtWidgets.QLineEdit(self.pending_row)
+        # As in Circle, Return commits this value only. Letting it reach
+        # the page also presses OK and immediately hides Line Properties.
+        self.pending_length = _CircleParameter(self.pending_row)
+        self.pending_length.track_size(self)
         self.pending_length.setObjectName("SWLinePendingLength")
         self.pending_length.setProperty("swParamField", True)
         # The caption tracks the units in force when typing began. It

@@ -556,7 +556,9 @@ class _DiscardWatch:
 
     @staticmethod
     def _markers(doc):
-        return doc.UndoCount, doc.RedoCount, doc.Comment, doc.UnitSystem
+        from . import scratchdoc
+        return (doc.UndoCount, doc.RedoCount, doc.Comment, doc.UnitSystem,
+                scratchdoc.document_properties(doc))
 
     def record(self, doc):
         self.before[id(doc)] = self._markers(doc)

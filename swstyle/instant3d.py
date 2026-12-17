@@ -1875,8 +1875,18 @@ def sketch_of(obj):
 class _ValueEdit(QtWidgets.QLineEdit):
     """The box a clicked dimension is typed into; Escape closes it unchanged."""
     cancelled = QtCore.Signal()
+    submitted = QtCore.Signal()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.cancelled.emit()
 
     def keyPressEvent(self, event):
+        if event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+            # Invalid edits must stay editable. QLineEdit also emits
+            # editingFinished on Return, which would dismiss the box.
+            self.submitted.emit()
+            return
         if event.key() == QtCore.Qt.Key_Escape:
             self.cancelled.emit()
             return
@@ -2062,6 +2072,7 @@ class _SketchDims(_Instant3D):
         return prefix + App.Units.Quantity(v, App.Units.Length).UserString
 
     def clear(self):
+        self.close_editor()
         super().clear()
         self.rotary = None         # an angle handle's turn, set again on each press
         self.sketch_obj, self.handles, self.nodes, self.active = None, [], [], None
@@ -2314,12 +2325,25 @@ class _SketchDims(_Instant3D):
             return
         h = self.handles[k]
         index = h[0]
+        from . import pmlength, unitbox
+        sketch = self.sketch_obj
+        target = sketch.Constraints[index]
+        original = target.Content
+        angle = target.Type == "Angle"
+        initial = math.degrees(target.Value) if angle else target.Value
         edit = _ValueEdit(self.widget)
-        edit.setText(self._quantity(index, self._value(index)).UserString)
+        if angle:
+            shown = self._quantity(index, initial).UserString
+        else:
+            symbol, scale = unitbox.sketch_unit(sketch)
+            places = pmlength.length_decimals(sketch.Document)
+            shown = pmlength._sketch_number(initial / scale, places) + " " + symbol
+            unitbox.bind_sketch_unit(edit, sketch)
+        edit.setText(shown)
         edit.selectAll()
         ratio = self.widget.devicePixelRatioF()
         edit.move(int(pos[0] / ratio) + 8, int(self.widget.height() - pos[1] / ratio) - 10)
-        edit.setFixedWidth(110)
+        edit.setFixedWidth(max(110, edit.fontMetrics().horizontalAdvance(shown) + 26))
         edit.show()
         edit.setFocus()
         self.editor = edit
@@ -2327,14 +2351,26 @@ class _SketchDims(_Instant3D):
         def done():
             if self.editor is not edit:
                 return
-            self.editor = None
+            try:
+                current = (self.sketch_obj is sketch and sketch.Document is App.ActiveDocument
+                           and sketch.Constraints[index].Content == original)
+            except Exception:
+                current = False
             text = edit.text()
-            edit.deleteLater()
-            self.type_value(index, text)
+            if not current or text == shown or self.type_value(index, text, getattr(edit, "_fw_input_unit", None)):
+                self.close_editor(edit)
+                return
+            edit.setToolTip("Enter a valid angle." if angle else "Enter a length such as 25.4 mm or 1 in.")
+            edit.selectAll()
 
+        def retired(*args):
+            if self.editor is edit:
+                self.editor = None
+                self.key = None
+
+        edit.destroyed.connect(retired)
         edit.cancelled.connect(lambda: self.close_editor(edit))
-        edit.returnPressed.connect(done)
-        edit.editingFinished.connect(lambda: self.close_editor(edit))
+        edit.submitted.connect(done)
 
     def close_editor(self, edit=None):
         edit = edit or self.editor
@@ -2343,15 +2379,22 @@ class _SketchDims(_Instant3D):
             edit.deleteLater()
             self.key = None
 
-    def type_value(self, index, text):
+    def type_value(self, index, text, input_unit=None):
         """A typed value (with or without units) for the dimension: one undo step."""
+        from . import unitbox
         try:
-            q = App.Units.Quantity(text)
-            unit = "deg" if self._is_angle(index) else "mm"
-            if q.Unit == App.Units.Unit():
-                v = float(q.Value)           # a bare number: the dimension's own unit
+            if self._is_angle(index):
+                import re
+                from . import pmlength
+                degrees = text.replace("°", " deg")
+                if not re.fullmatch(r"(?:[0-9.,\s+*/^()eE-]|deg|rad)+", degrees):
+                    return False
+                v = unitbox.parse(pmlength.bare_terms(degrees, "deg"), unit="deg")
             else:
-                v = q.getValueAs(unit).Value
+                unit = input_unit or unitbox.sketch_unit(self.sketch_obj)
+                v = unitbox.parse_length(text, *unit)
+            if v is None or not math.isfinite(v):
+                return False
         except Exception:
             return False
         doc = self.sketch_obj.Document

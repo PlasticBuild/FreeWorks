@@ -6,6 +6,7 @@ validator. A box's unit comes from its suffix (" mm", "°" or " deg"); a box wit
 arithmetic only."""
 import math
 import re
+from functools import lru_cache
 
 import FreeCAD as App
 from PySide import QtGui, QtWidgets
@@ -26,11 +27,13 @@ def parse(text, suffix="", unit=None, *, bare_scale=1.0):
     """Value in the box's unit, or None. Scale only numbers with no explicit unit."""
     t = (text or "").strip()
     s = (suffix or "").strip()
+    if (unit or _units_of(suffix)) != "mm" and _incompatible_sum(t, None):
+        return None
     if s and t.endswith(s):
         t = t[:-len(s)].strip()
     if not t:
         return None
-    if not t.isascii() and (unit or _units_of(suffix)) == "mm":
+    if (unit or _units_of(suffix)) == "mm" and (not t.isascii() or "+" in t or "-" in t or "^" in t):
         t = length_text(t)
         if not t:
             return None
@@ -122,6 +125,68 @@ _LENGTH_MARKS = str.maketrans({"㎜": "mm", "㎝": "cm", "㎛": "µm", "㎚": "n
 _VULGAR = re.compile(r"""([+-]?)([0-9]*)\s*([¼½¾⅐-⅞])\s*([A-Za-zµÅ"']*)""")
 
 
+_UNIT_NAME = r"""(?:[A-Za-zµÅ°]+|["'])"""
+_UNIT_FACTOR = _UNIT_NAME + r"(?:\s*\^\s*[+-]?\s*[0-9]+)?"
+_TYPED_UNIT = re.compile(
+    r"(?:^|(?<=[0-9.)¼½¾⅐-⅞*/+-]))\s*(" + _UNIT_FACTOR +
+    r"(?:\s*[*/]\s*" + _UNIT_FACTOR + r")*)"
+)
+_FACTOR = re.compile(r"([*/]?)\s*(" + _UNIT_NAME + r")(?:\s*\^\s*([+-]?)\s*([0-9]+))?")
+_UNSAFE_POWER = re.compile(r"""(?<=[a-zA-ZµÅ°'")])\s*\^(?!\s*[+-]?\s*[0-9](?![0-9.,eE]|\s*\^))""")
+
+
+@lru_cache(maxsize=128)
+def _literal_kind(suffix):
+    """Compare unit factors without passing unchecked powers to the kernel."""
+    from . import pmlength
+    powers = {}
+    for op, symbol, sign, exponent in _FACTOR.findall(suffix):
+        if symbol in ("dm", "km", "yd", "mi") or symbol in pmlength._UNITS or symbol.lower() in pmlength._UNITS:
+            kind = "length"
+        elif symbol in ("deg", "rad", "°"):
+            kind = "angle"
+        elif symbol in ("kg", "g", "mg", "ug", "µg", "lb", "oz", "t"):
+            kind = "mass"
+        elif symbol in ("s", "ms", "min", "h"):
+            kind = "time"
+        else:
+            kind = symbol
+        power = int(exponent or "1")
+        if (op == "/") != (sign == "-"):
+            power = -power
+        powers[kind] = powers.get(kind, 0) + power
+    dims = tuple(sorted((k, n) for k, n in powers.items() if n))
+    return dims[0][0] if len(dims) == 1 and dims[0][1] == 1 else dims
+
+
+def _incompatible_sum(text, expected="length"):
+    """Check literal unit powers and sums, not general equation definitions."""
+    # Windows 26.3 can terminate on an oversized unit exponent even
+    # without addition. Limit typed unit powers to a single digit.
+    if not text.isascii():
+        text = text.translate(_LENGTH_MARKS)
+    if "^" in text and _UNSAFE_POWER.search(text):
+        return True
+    if "+" not in text and "-" not in text:
+        return False
+    if "²" in text or "³" in text:
+        return True
+    # Adding unlike dimensions can exit the process inside Quantity.
+    # Use the first literal as the reference in a generic editor.
+    for match in _TYPED_UNIT.finditer(text):
+        suffix = match[1]
+        if suffix in ("e", "E") and re.match(r"[+-]?[0-9]", text[match.end():]):
+            continue
+        if len(suffix) > 128:
+            return True
+        kind = _literal_kind(suffix)
+        if expected is None:
+            expected = kind
+        elif kind != expected:
+            return True
+    return False
+
+
 def length_text(text):
     """Normalize common pasted length symbols before Quantity sees them.
 
@@ -130,7 +195,7 @@ def length_text(text):
     Unicode indiscriminately: 1½ must not turn into 11/2.
     """
     if text.isascii():
-        return text
+        return None if _incompatible_sum(text) else text
     t = text.translate(_LENGTH_MARKS).strip()
     mixed = _VULGAR.fullmatch(t)
     if mixed:
@@ -144,7 +209,7 @@ def length_text(text):
     t = re.sub(r"\s+", " ", t)
     if not re.sub(r"(?:Å|µm|µin)\b", "", t).isascii():
         return None
-    return t
+    return None if _incompatible_sum(t) else t
 
 
 _SIZE_TOKEN = re.compile(

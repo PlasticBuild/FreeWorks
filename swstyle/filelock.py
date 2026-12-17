@@ -38,7 +38,7 @@ PARAM = "User parameter:BaseApp/Preferences/Mod/SolidWorksStyle"
 STALE_S = 300            # a marker from another computer not refreshed for this long: its FreeCAD is gone
 BEAT_MS = 60000
 _HELD = {}               # document name -> marker path this FreeCAD wrote
-_STAMP = {}              # document name -> (path, mtime_ns, size) of the file as opened or last saved here
+_STAMP = {}              # document name -> (path, mtime_ns, size, device, file ID) of the file as opened or last saved here
 _TELL = []               # (file, who) waiting for one box
 _SESSION = os.urandom(16).hex()
 _UNKNOWN = object()
@@ -223,7 +223,11 @@ def _remove(m):
 def _stamp(path):
     try:
         st = os.stat(path)
-        return (os.path.normcase(os.path.abspath(path)), st.st_mtime_ns, st.st_size)
+        # A sync or restore can replace a model while preserving its size
+        # and timestamp. Include the file identity in both the open-file
+        # check and the recheck after the overwrite question.
+        return (os.path.normcase(os.path.abspath(path)), st.st_mtime_ns, st.st_size,
+                st.st_dev, st.st_ino)
     except OSError:
         return None
 

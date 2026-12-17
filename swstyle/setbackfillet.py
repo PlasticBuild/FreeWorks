@@ -691,7 +691,7 @@ class SetbackFilletFeature:
         if base is None or base.isNull():
             raise RuntimeError("Fillet needs a part")
         source = obj.Base[0] if obj.Base else obj.BaseFeature
-        subs = list(obj.Base[1]) if obj.Base else []
+        subs = multiradius.feature_subs(obj)
         if not subs and getattr(obj, "UseAllEdges", False):
             subs = [""]
         pairs = multiradius.edge_radii(base, source.Shape, subs, list(obj.ItemRadii), obj.Radius.Value)
@@ -760,6 +760,8 @@ class SetbackFilletFeature:
     def onDocumentRestored(self, obj):
         self.setup(obj)
         obj.Proxy = self
+        from . import multiradius
+        multiradius.restored_rims(obj)
         try:        # an older file: link the names now, while they still name the saved part
             follow_names(obj)
         except Exception as _fw_err:

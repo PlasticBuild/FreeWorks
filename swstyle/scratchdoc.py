@@ -10,6 +10,13 @@ def is_open(doc):
     return doc is not None and any(d is doc for d in App.listDocuments().values())
 
 
+def document_properties(doc):
+    """Copy editable document fields which need not create an Undo entry."""
+    return (dict(doc.Meta), dict(doc.Material), doc.Company, doc.CreatedBy,
+            doc.License, doc.LicenseURL, doc.LastModifiedBy, doc.Label,
+            doc.Id, doc.CreationDate)
+
+
 def pending_first_save(doc):
     """A private working path is not a completed first Save, even after a clean timer."""
     if not getattr(doc, "FileName", ""):

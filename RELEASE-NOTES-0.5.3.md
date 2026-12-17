@@ -1,6 +1,50 @@
-# FreeWorks 0.5.3 release candidate 2, revision 1031
+# FreeWorks 0.5.3 release candidate 2, revision 1093
 
 This local candidate targets FreeCAD 26.3. Use a separate profile and disposable copies. Independent acceptance is pending. [How to disable FreeWorks](docs/INSTALL.md#disable-freeworks).
+
+## Changes since RC2 revision 1089
+
+- If a hole disappears and its edge number moves to a separate hole on the same face, supported Fillet and Chamfer features now ask you to select the edge again. They also retain the last valid picks when saving an older part after a failed rebuild. Review cuts after major changes. Overlapping holes or changes that leave the same number of holes may still need manual repair.
+
+## Changes since RC2 revision 1085
+
+- When a short panel takes longer to lay out after Enter, Line and Circle wait for the rows to settle before scrolling the converted measurement into view.
+
+## Changes since RC2 revision 1076
+
+- Smart Dimension checks that the dimension being edited still exists before applying a value. It also follows rapid placements more closely and skips distant arcs during hover selection.
+- Chamfer and Fillet report missing picks instead of silently leaving gaps. If a selected inner edge becomes an outside edge with the same number after a hole disappears, remove the missing pick and select again. Check the result after major geometry edits, especially where similar holes remain.
+- A fallback fillet now keeps the selected edge on touching solids and reuses edge lists on large selections. Overlapping preview requests no longer clear the active preview.
+
+## Changes since RC2 revision 1067
+
+- Save now checks if another file replaced an open model at the same path, even when its size and modification time stayed the same. If it changes again while you are deciding whether to overwrite it, Save stops so you can review the new file. This requires a file system that reports distinct file IDs.
+
+## Changes since RC2 revision 1059
+
+- After you enter a length and press Enter, Line Properties keeps the converted length visible. In short panels, the length, radius or diameter scrolls into view after entry.
+- Save reminders stop when their window closes. A pending save or snooze no longer transfers a reminder to another document that reuses a name.
+
+## Changes since RC2 revision 1055
+
+- The unsaved document notification now uses the same Save and Save All checks as the File menu. It checks for read-only files, changes on disk and edits made during saving. A stale notification cannot save a replacement document or silently follow a renamed file.
+
+## Changes since RC2 revision 1050
+
+- Save now asks you to review the document if properties such as custom units, material or authorship change after writing. Save Selected also keeps unchecked documents open if their properties change during the prompt or another file's save.
+
+## Changes since RC2 revision 1046
+
+- Length and other numeric fields now reject incompatible compound units, such as adding an area to a length, before calculation. Typed unit exponents are limited to a single digit, with an optional sign. Correct the entry to continue. Ordinary millimetre and inch conversions are unchanged.
+
+## Changes since RC2 revision 1042
+
+- When you click an Instant3D sketch dimension, numbers without a suffix now follow the sketch document's units. Typing 1.5 in an inch document sets 38.1 mm. You can still enter an explicit length in another unit.
+- Invalid handle entries stay selected for correction. Escape cancels the edit. Additional angle and configuration fields reject incompatible sums before native calculation.
+
+## Changes since RC2 revision 1031
+
+- Length fields reject sums and differences with incompatible units before sending them to FreeCAD. For example, adding kilograms to millimeters could close the test process. In Sketch Line and Circle you can correct the entry without creating an extra dimension. You can still enter millimeters in an inch document or combine inches and millimeters.
 
 ## Changes since RC2 revision 1029
 
