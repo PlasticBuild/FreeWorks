@@ -1635,15 +1635,14 @@ def load_assembly_commands():
     workbench first opens; the menus need them before that."""
     if _loaded:
         return
+    commands = {"Assembly_InsertNewPart", "Assembly_CreateBom", "Assembly_CreateView"}
+    if not commands.issubset(Gui.listCommands()):
+        try:
+            import CommandInsertNewPart, CommandCreateBom, CommandCreateView  # noqa: F401
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: assembly commands: %s\n" % error)
+            return
     _loaded.append(True)
-    have = set(Gui.listCommands())
-    if "Assembly_InsertNewPart" in have and "Assembly_CreateBom" in have:
-        return
-    try:
-        import Assembly_rc  # noqa: F401
-        import CommandInsertNewPart, CommandCreateBom, CommandCreateView  # noqa: F401
-    except Exception as error:
-        App.Console.PrintLog("FreeCAD: assembly commands: %s\n" % error)
 
 
 built = []          # (title, assembly?) at each open, for checks

@@ -154,7 +154,12 @@ def apply_renames(asm_doc):
         doc = _part_doc(comp)
         if doc is None or not doc.FileName:
             continue
-        path = os.path.join(os.path.dirname(doc.FileName), new + ".FCStd")
+        from . import saveas
+        try:
+            path = saveas._reference_target(os.path.dirname(doc.FileName), new + ".FCStd")
+        except ValueError as error:
+            App.Console.PrintWarning("FreeCAD: component file name unchanged. %s\n" % error)
+            continue
         if os.path.exists(path):
             App.Console.PrintWarning("FreeCAD: %s exists; %s keeps its file name\n" % (path, comp.Label))
             continue

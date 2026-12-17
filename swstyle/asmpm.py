@@ -105,10 +105,25 @@ COUPLER_FIRST = {"Rack Pinion": "diameter", "Screw": "distance"}
 
 
 def _load_icons():
+    """Register Insert Components and Mate resources during command setup."""
+    if QtCore.QFile.exists(":/icons/Assembly_CreateJointDistance.svg"):
+        return
     try:
-        import Assembly_rc  # noqa: F401  FreeCAD's assembly icons as Qt resources
-    except Exception as _fw_err:
-        _fw_log("asmpm.py:95", _fw_err)
+        try:
+            import AssemblyGui  # noqa: F401  registers Qt resources in FreeCAD 26.3
+        except ModuleNotFoundError as err:
+            if err.name != "AssemblyGui":
+                raise
+            import Assembly_rc  # noqa: F401  older FreeCAD
+    except Exception as err:
+        _fw_log("asmpm._load_icons", err)
+
+
+def _native_icon(name):
+    path = ":/icons/%s.svg" % name
+    if not QtCore.QFile.exists(path):
+        _load_icons()
+    return QtGui.QIcon(path) if QtCore.QFile.exists(path) else QtGui.QIcon()
 
 
 def drawn_mate_icon(kind):
@@ -122,7 +137,6 @@ def drawn_mate_icon(kind):
 
 
 def mate_icon(kind):
-    _load_icons()
     family, native = ICONS.get(kind, (None, "Assembly_CreateJointFixed"))
     try:
         from . import icons
@@ -131,7 +145,15 @@ def mate_icon(kind):
             return icon
     except Exception as _fw_err:
         _fw_log("asmpm.py:107", _fw_err)
-    return drawn_mate_icon(kind) or QtGui.QIcon(":/icons/%s.svg" % native)
+    drawn = drawn_mate_icon(kind)
+    if drawn is not None:
+        return drawn
+    icon = _native_icon(native)
+    if icon.isNull():
+        from . import icons
+        fallback = _glyph(kind)
+        return fallback if icons.paints(fallback) else _glyph("Multiple")
+    return icon
 
 
 # asmpkg371: a PM header's family the icon pack lacks -> the picture of its command (the drawn FW_<key> set),
@@ -254,71 +276,338 @@ def part_documents(asm):
 
 
 # ------------------------------------------------------------ a new assembly before its first Save
-HELD = {}       # doc name -> holding file
-CHILDREN = {}   # held doc name -> [names of documents made in it, saved in its holding folder]
+HELD = {}       # document name -> (live owner, holding file)
+CHILDREN = {}   # held document -> [(child name, live child, original file)]
 _WATCH = []
 
 
+def _file_key(path):
+    return os.path.normcase(os.path.realpath(path)) if path else ""
+
+
+# A live App::Link can keep serializing a relative path from the holding
+# directory even after Save As. Track that base only for this saved owner.
+_SAVED_LINKS = {}
+_UNFINISHED_LINKS = {}  # name -> exact saved owner record whose refresh failed
+_TRACKED_WRITES = set()  # explicit save owns link completion until the writer returns
+
+
+def _watch_saves():
+    if not _WATCH:
+        watcher = _HoldWatch()
+        App.addDocumentObserver(watcher)
+        _WATCH.append(watcher)
+
+
+def follow_saved_assembly(doc, source, path):
+    """Carry known link bases to a new editable destination on this live document."""
+    from . import saveas
+    if not source:
+        return
+    previous = _SAVED_LINKS.get(doc.Name)
+    if _file_key(os.path.dirname(source)) == _file_key(os.path.dirname(path)):
+        # A new basename invalidates the old path key even in the same
+        # directory. The link origins of this live assembly still apply.
+        if not previous or previous[0] is not doc or previous[1] != _file_key(source):
+            return
+    if not saveas.referenced_documents(doc):
+        return
+    _watch_saves()
+    base = os.path.dirname(os.path.abspath(source))
+    folders, moved = (base,), ()
+    if previous and previous[0] is doc and previous[1] == _file_key(source):
+        folders = tuple(dict.fromkeys((*previous[2], base)))
+        moved = previous[3]
+    _SAVED_LINKS[doc.Name] = (doc, _file_key(path), folders, moved)
+    _refresh_saved_links(doc, path)
+
+
+def _refresh_saved_links(doc, path):
+    record = _SAVED_LINKS.get(doc.Name)
+    if (not record or record[0] is not doc or id(doc) in _FIRST_SAVES or not path
+            or _file_key(path) != record[1] or _file_key(doc.FileName) != record[1]):
+        return
+    name = doc.Name
+    try:
+        _repair_saved_links(doc, path, record)
+    except Exception:
+        if _SAVED_LINKS.get(name) is record:
+            _UNFINISHED_LINKS[name] = record
+        raise
+    if _SAVED_LINKS.get(name) is record:
+        _UNFINISHED_LINKS.pop(name, None)
+
+
+def pending_link_save(doc):
+    """Protect interrupted first saves and subsequent failed link writes separately."""
+    if interrupted_first_save(doc):
+        return True
+    failed = _UNFINISHED_LINKS.get(doc.Name)
+    return bool(failed and failed[0] is doc and _SAVED_LINKS.get(doc.Name) is failed
+                and _file_key(doc.FileName) == failed[1])
+
+
+def _repair_saved_links(doc, path, record):
+    from . import asmpackgo, filelock, saveas, scratchdoc
+    if (not scratchdoc.is_open(doc) or not saveas._bound_to_file(doc, path)
+            or saveas._open_elsewhere(doc, path) is not None or filelock.held_by_other(path)):
+        raise OSError("Check the assembly file and its lock before updating links.")
+    refs = saveas.referenced_documents(doc)
+    def key(value):
+        return os.path.normcase(os.path.normpath(value))
+
+    targets = {key(r.FileName): os.path.abspath(r.FileName) for r in refs if r.FileName}
+    if not targets:
+        return
+    known = dict(targets)
+    for child, old, target in record[3]:
+        if (any(child is ref for ref in refs) and scratchdoc.is_open(child)
+                and _file_key(child.FileName) == _file_key(target)):
+            known.setdefault(key(old), child.FileName)
+    if asmpackgo._live_relink(path, doc, known, record[2]):
+        filelock.take(doc)
+
+
+def save_with_links(doc, path, writer):
+    """Complete a tracked same-file save before FreeWorks reports success."""
+    token = id(doc)
+    if token in _TRACKED_WRITES:
+        raise RuntimeError("A save of this assembly is already in progress.")
+    name = doc.Name
+    record = _SAVED_LINKS.get(name)
+    if (not record or record[0] is not doc or record[1] != _file_key(path)
+            or record[1] != _file_key(doc.FileName)):
+        return writer()
+    from . import saveas, scratchdoc
+    _TRACKED_WRITES.add(token)
+    try:
+        saved = writer()
+        if saved is False or not scratchdoc.is_open(doc) or not saveas._bound_to_file(doc, path):
+            raise OSError("FreeCAD did not finish saving the assembly.")
+        try:
+            if _SAVED_LINKS.get(name) is not record or record[1] != _file_key(doc.FileName):
+                raise OSError("The saved assembly changed during the write.")
+            _refresh_saved_links(doc, path)
+        except Exception as error:
+            if scratchdoc.is_open(doc):
+                saveas._SmartSave.dirty.add(name)
+                if App.GuiUp:
+                    gui = Gui.getDocument(name)
+                    if gui is not None:
+                        gui.Modified = True
+            raise saveas._AssemblyWrittenError("%s\n%s" % (path, error)) from error
+        return saved
+    finally:
+        _TRACKED_WRITES.discard(token)
+
+
 class _HoldWatch:
-    """The first Save of a held assembly asks where it goes (drawings' holding file). Once it is in its own
-    place its links to the parts are set again and saved, so they keep the right relative paths."""
+    """Save notifications include exports and recovery copies. They must never initiate another save."""
 
     def slotFinishSaveDocument(self, doc, path):
-        held = HELD.get(doc.Name)
-        if not held or os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(held)):
+        try:
+            if id(doc) not in _TRACKED_WRITES:
+                _refresh_saved_links(doc, path)
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: check the saved assembly links in %s. %s\n" % (path, error))
+        entry = HELD.get(doc.Name)
+        if (not entry or entry[0] is not doc or not path or _file_key(path) == _file_key(entry[1])
+                or id(doc) in _FIRST_SAVES):
             return
-        HELD.pop(doc.Name, None)
-        QtCore.QTimer.singleShot(0, lambda n=doc.Name: relink(n))
+        from .restorehook import later_in_document
+
+        def finish(name):
+            if HELD.get(name) is not entry or _file_key(doc.FileName) != _file_key(path):
+                return
+            # Save As outside this add-on. The observer cannot know whether the host
+            # succeeded or whether the user edited the assembly after that operation.
+            if CHILDREN.get(name):
+                App.Console.PrintWarning("FreeCAD: check the locations of the temporary components "
+                                         "before closing this assembly.\n")
+
+        later_in_document(doc, 0, finish)
 
     def slotDeletedDocument(self, doc):
-        HELD.pop(doc.Name, None)
+        saved = _SAVED_LINKS.get(doc.Name)
+        if saved and saved[0] is doc:
+            _SAVED_LINKS.pop(doc.Name, None)
+            _UNFINISHED_LINKS.pop(doc.Name, None)
+        entry = HELD.get(doc.Name)
+        if entry and entry[0] is doc:
+            _INTERRUPTED.pop(doc.Name, None)
+            HELD.pop(doc.Name)
+            CHILDREN.pop(doc.Name, None)
 
 
 def hold_with(top, doc):
-    """doc (a new subassembly or part file made in the held assembly top) moves next to top at its first Save."""
-    if top.Name in HELD and doc.FileName:
-        CHILDREN.setdefault(top.Name, []).append(doc.Name)
+    """Only a child in this assembly's private folder should follow its first save."""
+    entry = HELD.get(top.Name)
+    if (entry and entry[0] is top and doc.FileName
+            and _file_key(os.path.dirname(doc.FileName)) == _file_key(os.path.dirname(entry[1]))):
+        CHILDREN.setdefault(top.Name, []).append((doc.Name, doc, _file_key(doc.FileName)))
 
 
-def relink(doc_name):
-    try:
-        doc = App.getDocument(doc_name)
-    except Exception:
-        return False
-    folder = os.path.dirname(doc.FileName)
-    for name in CHILDREN.pop(doc.Name, []):
-        child = App.listDocuments().get(name)
-        if child is None or not child.FileName:
+_FIRST_SAVES = set()
+_INTERRUPTED = {}   # only a confirmed write that failed during completion
+
+
+def interrupted_first_save(doc):
+    entry = _INTERRUPTED.get(doc.Name)
+    return bool(entry and entry[0] is doc and HELD.get(doc.Name) is entry[2]
+                and _file_key(doc.FileName) == entry[1])
+
+
+def _child_plan(doc, folder, refs, parent_path):
+    """Only linked children still in the original private folder can follow this save."""
+    from . import filecmds, filelock, saveas
+    rows = []
+    reserved = {_file_key(d.FileName) for d in App.listDocuments().values() if d.FileName}
+    # A new parent can have the same basename as a child before either exists.
+    reserved.add(_file_key(parent_path))
+    for name, child, original in CHILDREN.get(doc.Name, ()):
+        if App.listDocuments().get(name) is not child:
+            raise RuntimeError("A temporary component closed or was replaced. Review the assembly links.")
+        if _file_key(child.FileName) != original or not any(child is ref for ref in refs):
             continue
+        if any(row[0] is child for row in rows):
+            continue
+        saveas._require_full_document(child)
+        if (filecmds.is_read_only(child) or not os.path.isfile(child.FileName)
+                or filelock.changed_on_disk(child) or filelock.held_by_other(child.FileName)):
+            raise OSError("Check the temporary component %s before saving." % child.Label)
         new = os.path.join(folder, os.path.basename(child.FileName))
-        if os.path.exists(new):
-            stem, ext = os.path.splitext(new)
-            n = 2
-            while os.path.exists("%s_%d%s" % (stem, n, ext)):
-                n += 1
+        stem, ext = os.path.splitext(new)
+        n = 2
+        while os.path.lexists(new) or _file_key(new) in reserved or os.path.lexists(filelock.marker(new)):
             new = "%s_%d%s" % (stem, n, ext)
+            n += 1
+        ticket = filecmds._pack_ticket(new, set())
+        if ticket[1] is not None:
+            raise FileExistsError(new)
+        reserved.add(ticket[0])
+        rows.append((child, child.FileName, new, False, ticket))
+    return rows
+
+
+def save_held_as(doc, path, entry, with_refs):
+    """Finish the first assembly save before Close can retire the working document."""
+    from . import asmpackgo, filecmds, filelock, saveas, scratchdoc
+    saveas._require_native_target(path)
+    name, old, source_path = doc.Name, entry[1], doc.FileName
+    pending = saveas._unconfirmed(doc)
+    retry = interrupted_first_save(doc) or bool(pending and pending.holding == old)
+    same = _file_key(source_path) == _file_key(path)
+    if (id(doc) in _FIRST_SAVES or HELD.get(name) is not entry or entry[0] is not doc
+            or (not retry and _file_key(source_path) != _file_key(old))
+            or (same and not retry)):
+        raise RuntimeError("The first assembly save is stale or already in progress.")
+    bound = False
+    _FIRST_SAVES.add(id(doc))
+    try:
+        refs = saveas.referenced_documents(doc)
+        # With Include References, Save As owns the explicit target names and reopens
+        # the result. Do not also move the same child under an automatic name.
+        rows = [] if with_refs else _child_plan(doc, os.path.dirname(os.path.abspath(path)), refs, path)
+        rev = getattr(doc, "UndoCount", None)
+        sources = [(ref, ref.FileName) for ref in refs]
+        if (not scratchdoc.is_open(doc) or doc.FileName != source_path or filelock.held_by_other(path)
+                or (same and filecmds.is_read_only(doc))):
+            raise OSError("The assembly or destination changed before saving.")
+        # Saving a child copy can itself notify the linked parent. Finish
+        # those writes before serializing the parent or clearing its flag.
+        def destination():
+            if same:
+                return saveas._dialog_destination(doc, source_path, path)
+            return filecmds._pack_ticket(path, set())
+
+        ticket = destination()
+        dirty = [c for c, *_ in rows if App.GuiUp and getattr(Gui.getDocument(c.Name), "Modified", False)]
         try:
-            child.saveAs(new)
-            relink(child.Name)
-        except Exception as error:
-            App.Console.PrintWarning("FreeCAD: moving %s next to %s: %s\n" % (child.Label, doc.Label, error))
-    changed = False
-    for o in doc.Objects:
-        if o.TypeId != "App::Link":
-            continue
-        t = getattr(o, "LinkedObject", None)
-        if t is None or t.Document is doc:
-            continue
-        o.LinkedObject = None
-        o.LinkedObject = t
-        changed = True
-    if changed:
-        doc.save()
-        try:
-            Gui.getDocument(doc.Name).Modified = False
-        except Exception as _fw_err:
-            _fw_log("asmpm.py:249", _fw_err)
-    return changed
+            moved = saveas._write_references(rows) if rows else []
+            outputs = {target: asmpackgo._packed_stamp(target) for _, _, target in moved}
+        finally:
+            for child in dirty:
+                if scratchdoc.is_open(child):
+                    Gui.getDocument(child.Name).Modified = True
+        if (not scratchdoc.is_open(doc) or HELD.get(name) is not entry
+                or doc.FileName != source_path or getattr(doc, "UndoCount", None) != rev
+                or destination() != ticket or filelock.held_by_other(path)
+                or any(not scratchdoc.is_open(ref) or ref.FileName != original for ref, original in sources)
+                or any(asmpackgo._packed_stamp(target) != outputs[target] or filelock.held_by_other(target)
+                       or saveas._open_elsewhere(child, target) is not None for child, _, target in moved)):
+            raise OSError("The assembly, components or destination changed before the main write.")
+        # Child copies can legitimately notify their parent. Observe the
+        # actual parent write only, including edits without a transaction.
+        with saveas._WriteWatch(doc) as watch:
+            with filecmds._without_session_locks(doc):
+                saved = doc.save() if same else saveas._save_native_as(doc, path, old)
+            if saved is False or not scratchdoc.is_open(doc) or not saveas._bound_to_file(doc, path):
+                raise OSError("FreeCAD did not save the assembly.")
+            # A later edit must follow interrupted-save recovery even
+            # though the parent already has a confirmed file on disk.
+            bound = True
+            stamp = asmpackgo._packed_stamp(path)
+            gui = Gui.getDocument(name) if App.GuiUp else None
+            watch.finish(path)
+
+        def current():
+            if (not scratchdoc.is_open(doc) or HELD.get(name) is not entry
+                    or not saveas._bound_to_file(doc, path) or getattr(doc, "UndoCount", None) != rev
+                    or (gui is not None and gui.Modified)
+                    or asmpackgo._packed_stamp(path) != stamp or filelock.held_by_other(path)):
+                raise OSError("The assembly changed during its first save. Check the files before retrying.")
+
+        current()
+        # Resolve old relative paths on the saved file. Never detach live links,
+        # save the parent again, or clear a later edit from an event-loop callback.
+        if any(not scratchdoc.is_open(ref) or ref.FileName != original for ref, original in sources):
+            raise OSError("An assembly reference changed during Save As.")
+        mapping = {os.path.normpath(original): os.path.normpath(original)
+                   for _, original in sources if original}
+        for child, source, target in moved:
+            if (not scratchdoc.is_open(child) or child.FileName != source
+                    or not os.path.getsize(target) or filelock.held_by_other(target)
+                    or saveas._open_elsewhere(child, target) is not None):
+                raise OSError("A temporary component changed while saving the assembly.")
+            mapping[os.path.normpath(source)] = os.path.normpath(target)
+        if mapping:
+            current()
+            mapping["__src_dir__"] = os.path.dirname(old)
+            asmpackgo.relink(path, mapping, owner=doc)
+            stamp = asmpackgo._packed_stamp(path)
+            filelock.take(doc)
+        for child, source, target in moved:
+            current()
+            if (not scratchdoc.is_open(child) or child.FileName != source
+                    or asmpackgo._packed_stamp(target) != outputs[target] or filelock.held_by_other(target)
+                    or saveas._open_elsewhere(child, target) is not None):
+                raise OSError("The component copy is no longer available.")
+            child.FileName = target
+            if (not scratchdoc.is_open(child) or not saveas._bound_to_file(child, target)
+                    or asmpackgo._packed_stamp(target) != outputs[target]):
+                raise OSError("The component could not be attached to its new file.")
+            filelock.take(child)
+            if App.GuiUp and any(child is d for d in dirty):
+                Gui.getDocument(child.Name).Modified = True
+        current()
+        if not with_refs and mapping:
+            _SAVED_LINKS[name] = (doc, _file_key(path), (os.path.dirname(old),), tuple(moved))
+        _INTERRUPTED.pop(name, None)
+        HELD.pop(name)
+        CHILDREN.pop(name, None)
+        return True
+    except Exception as error:
+        if scratchdoc.is_open(doc) and App.GuiUp:
+            Gui.getDocument(name).Modified = True
+        if bound:
+            if (scratchdoc.is_open(doc) and HELD.get(name) is entry
+                    and _file_key(doc.FileName) == _file_key(path)):
+                _INTERRUPTED[name] = (doc, _file_key(path), entry)
+                saveas._SmartSave.dirty.add(name)
+            raise saveas._AssemblyWrittenError(str(error)) from error
+        raise
+    finally:
+        _FIRST_SAVES.discard(id(doc))
 
 
 def hold(doc):
@@ -326,11 +615,9 @@ def hold(doc):
     from . import drawings
     if doc.FileName:
         return doc.FileName
-    if not _WATCH:
-        _WATCH.append(_HoldWatch())
-        App.addDocumentObserver(_WATCH[0])
+    _watch_saves()
     path = drawings.temp_save(doc)
-    HELD[doc.Name] = path
+    HELD[doc.Name] = (doc, path)
     return path
 
 
@@ -3950,8 +4237,8 @@ class MatePanel:
 
     def _preview(self):
         s1, s2 = self.shapes()
-        kinds = ac.allowed(s1, s2, self.refs)
-        kinds = self._mid_kinds(kinds)      # a Select Midpoint pick: SolidWorks' point mates
+        options = ac.allowed(s1, s2, self.refs)
+        kinds = self._mid_kinds(options)      # a Select Midpoint pick: SolidWorks' point mates
         self._enable(kinds)
         first, self.first_kind = getattr(self, "first_kind", None), None
         later = first if first in PRE_PICK else None
@@ -3959,7 +4246,7 @@ class MatePanel:
         if later is not None and later not in kinds:
             miss, later = later, None
         # Cam, Slot, Linear/Linear Coupler pressed first: the default mate first, then made into it below (asmpkg355)
-        self.kind = first if first in kinds and first not in ac.LIMITS and first in ac.JOINT else ac.first_choice(s1, s2)
+        self.kind = first if first in kinds and first not in ac.LIMITS and first in ac.JOINT else ac.first_choice(s1, s2, options)
         if self.kind in getattr(self, "couplers", {}):
             self._coupler_defaults(self.kind)   # pressed before the picks: its value from them (1 mm per turn)
         elif self.kind == "Gear":

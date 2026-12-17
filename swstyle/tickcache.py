@@ -9,18 +9,6 @@ change underneath it except inside the same Python call chain, and a key should 
 answer depends on (a document's object count, for instance).
 """
 
-_FW_SEEN = set()
-
-
-def _fw_log(site, err):
-    """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
-    try:
-        if site not in _FW_SEEN:
-            _FW_SEEN.add(site)
-            __import__("FreeCAD").Console.PrintLog("FreeCAD %s: %s\n" % (site, err))
-    except Exception:
-        return
-
 _CACHE = {}
 _armed = [False]
 
@@ -47,8 +35,8 @@ def get(key, compute):
     """compute() for key, once per pass of the event loop."""
     try:
         return _CACHE[key]
-    except KeyError as _fw_err:
-        _fw_log("tickcache.py:48", _fw_err)
+    except KeyError:
+        pass  # The first lookup in an event-loop pass computes the result.
     except TypeError:
         return compute()
     value = compute()

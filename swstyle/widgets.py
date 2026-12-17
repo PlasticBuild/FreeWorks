@@ -429,6 +429,7 @@ class Binding(QtCore.QObject):
     """One catalog entry bound to a real FreeCAD command (or an addon action)."""
 
     changed = QtCore.Signal()
+    snap_hint = ""
 
     def __init__(self, cmd, shell):
         super().__init__(shell)
@@ -479,6 +480,21 @@ class Binding(QtCore.QObject):
             return
 
     def update_state(self):
+        if self.cmd.key.startswith("QS"):
+            from . import quicksnaps
+            from .sketchextras import sketch_in_edit
+            # Dim unavailable choices but keep a click useful. The hint must
+            # leave the current drawing command and pending input untouched.
+            if sketch_in_edit() is not None:
+                key = self.cmd.key[2:]
+                hint = quicksnaps.blocked_reason(key)
+                checked = quicksnaps.ONE_SHOT.key == key
+                self._sw_grey = self._pm_override = self._notready = False
+                if not self._enabled or checked != self._checked or hint != self.snap_hint:
+                    self._enabled, self._checked, self.snap_hint = True, checked, hint
+                    self.changed.emit()
+                return
+            self.snap_hint = ""
         enabled, checked = False, False
         if self.cmd.call and (not self.cmd.natives or self.cmd.call in OWN_STATE):
             enabled = self.shell.special_enabled(self.cmd.call)
@@ -605,7 +621,9 @@ class Binding(QtCore.QObject):
         except Exception as _fw_err:
             _fw_log("widgets.py:363", _fw_err)
         parts = ["<b>%s</b>%s" % (command_label(cmd), self._key_text())]
-        if cmd.tip:
+        if self.snap_hint:
+            parts.append(self.snap_hint)
+        elif cmd.tip:
             parts.append(tr(cmd.tip))
         menu = self.info.get("menuText") if self.info else None
         if self.native and menu:
@@ -648,6 +666,13 @@ class Binding(QtCore.QObject):
                 self.run()
 
     def run(self):
+        if self.cmd.key.startswith("QS"):
+            from .sketchextras import sketch_in_edit
+            if sketch_in_edit() is not None:
+                from . import quicksnaps
+                quicksnaps.quick_snap(self.cmd.key[2:])
+                self.update_state()
+                return
         if not self._enabled:
             # nothing polls the bindings of the Orientation box or the View Selector, and an addon
             # command without a QAction sends no change signal: its state now
@@ -840,6 +865,12 @@ class CommandButton(QtWidgets.QWidget):
         if kind == "grid" and self.flyout_keys and self.flyout_keys[0] == key:
             key = last_flyout_pick(key, self.flyout_keys)   # cmtabs-1120: the last item picked, like SolidWorks
         self.binding = shell.binding(key)
+        # A collapsed flyout represents the selected member, even before its
+        # caption is refreshed. Keep command IDs separate from translated text.
+        self._sketch_commands = frozenset(
+            n.removeprefix("SWStyle_TF_") for k in (key,) + self.flyout_keys if isinstance(k, str)
+            for cmd in (catalog.BY_KEY.get(k),) if cmd is not None
+            for n in (cmd.natives or ()) if isinstance(n, str) and n.startswith(("FreeWorks_", "SWStyle_TF_FreeWorks_")))
         self.binding.changed.connect(self.update)
         if key in self.IDLE_HIDDEN:
             self.binding.changed.connect(self._idle_changed)
@@ -876,6 +907,14 @@ class CommandButton(QtWidgets.QWidget):
         elif self.idle():
             self.hide()
 
+    def set_icon_px(self, pixels):
+        """Size the custom-painted toolbar button and its click target together."""
+        icon = scaled(pixels, self.k)
+        if icon != self.icon:
+            self.icon = icon
+            self.updateGeometry()
+            self.update()
+
     def set_show_mode(self, mode):
         """FULL: icon and text; NO_TEXT: the icon alone (large and stack buttons)."""
         if mode != self.show_mode:
@@ -911,7 +950,8 @@ class CommandButton(QtWidgets.QWidget):
             return QtCore.QSize(int(text + s(RIBBON_PAD_LARGE) + 0.999), int(round(s(70))))
         if self.kind == "stack":
             if not self.shows_text():
-                return size(s(2) + self.icon + (s(13) if self.has_arrow() else s(2)), s(23))
+                return size(s(2) + self.icon + (s(13) if self.has_arrow() else s(2)),
+                            max(s(23), self.icon + s(3)))
             text = fm.horizontalAdvance(self._lines[0])
             arrow = s(14) if self.has_arrow() else s(4)
             return size(s(2) + self.icon + s(4) + text + arrow + s(RIBBON_PAD_STACK), s(23))
@@ -1047,10 +1087,17 @@ class CommandButton(QtWidgets.QWidget):
     # -- painting ----------------------------------------------------------------------
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
-        enabled = self.binding.enabled
+        enabled = self.binding.enabled and not getattr(self.binding, "snap_hint", "")
         hover = self.underMouse() and enabled
         down = self._pressed is not None or self._menu_open
         checked = self.binding.checked
+        if self._sketch_commands and not checked:
+            try:
+                import sys
+                commands = sys.modules.get(__package__ + ".fwsketch.commands")
+                checked = commands is not None and commands.active_command() in self._sketch_commands
+            except Exception as error:
+                _fw_log("widgets.py:sketch-command", error)
         r = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         if checked or (down and self._pressed == "main"):
             self._frame(painter, r, T.down, T.down_line)
@@ -1092,7 +1139,7 @@ class CommandButton(QtWidgets.QWidget):
             if self.shows_text():
                 painter.drawText(QtCore.QPointF(s(2) + n + s(4), s(16)), self._lines[0])
             if self.has_arrow():
-                draw_arrow(painter, self.width() - s(6.5), s(11.5), arrow_color, arrow)
+                draw_arrow(painter, self.width() - s(6.5), self.height() / 2.0, arrow_color, arrow)
         elif k == "grid":
             style.paint_icon(painter, icon, box(s(1), s(1)), Qt.AlignCenter, mode)
             if self.has_arrow():

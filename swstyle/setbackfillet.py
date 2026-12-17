@@ -98,7 +98,7 @@ def _patch(keep, edges):
     import Part
     from . import multiradius
     scratch = multiradius._scratch_doc()
-    holder = scratch.addObject("Part::Feature", "SetbackKeep")
+    holder = multiradius._add_preview(scratch, "Part::Feature", "SetbackKeep")
     fill = None
     try:
         holder.Shape = Part.Compound(keep)
@@ -111,11 +111,13 @@ def _patch(keep, edges):
                 raise RuntimeError("The setback corner could not be closed.")
             e_names.append("Edge%d" % i)
             f_names.append("Face%d" % k)
-        fill = scratch.addObject("Surface::Filling", "SetbackPatch")
+        fill = multiradius._add_preview(scratch, "Surface::Filling", "SetbackPatch")
         fill.BoundaryEdges = [(holder, n) for n in e_names]
         fill.BoundaryFaces = f_names
         fill.BoundaryOrder = [1] * len(e_names)      # G1: tangent to every face round it
+        multiradius._require_preview(scratch)
         scratch.recompute()
+        multiradius._require_preview(scratch)
         out = fill.Shape.copy()
         if out.isNull() or not out.Faces:
             raise RuntimeError("The setback corner could not be blended.")
@@ -124,7 +126,7 @@ def _patch(keep, edges):
         for obj in (fill, holder):
             if obj is not None:
                 try:
-                    scratch.removeObject(obj.Name)
+                    multiradius._remove_preview(scratch, obj)
                 except Exception as _fw_err:
                     _fw_log("setbackfillet.py:127", _fw_err)
         multiradius._not_modified(scratch)

@@ -246,6 +246,9 @@ def _drag_place(tool, drag_pick, where):
             return
         tool.release(at, forced_pick=pick)
         if not tool.indexes:
+            from . import dimension as D
+            if not tool.forced and tool.pick_count() == 1 and tool.picks[D.POINT]:
+                return
             s.tips.append(NO_DIMENSION)
             QtWidgets.QToolTip.showText(where + QtCore.QPoint(16, -36), NO_DIMENSION)
             return

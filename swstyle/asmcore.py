@@ -126,10 +126,24 @@ def is_assembly(doc=None):
     return assembly_of(doc) is not None
 
 
-def joint_group(asm):
+def find_joint_group(asm):
+    """Read the existing group without editing an imported or older assembly."""
     for obj in asm.Group:
         if obj.TypeId == "Assembly::JointGroup":
             return obj
+    return None
+
+
+def joint_items(asm):
+    group = find_joint_group(asm)
+    return group.Group if group is not None else ()
+
+
+def joint_group(asm):
+    """Ensure a Mates folder for a command that is about to write to it."""
+    group = find_joint_group(asm)
+    if group is not None:
+        return group
     group = asm.newObject("Assembly::JointGroup", "Joints")
     group.Label = "Mates"
     return group
@@ -150,6 +164,14 @@ PREVIEWS = set()        # (document, name) of the Insert Components preview foll
 
 
 _COMPS = {}     # (document, assembly) -> (change count, previews, components): kept till the document changes
+
+
+def _document_closed(name):
+    """Release the component wrappers and solver snapshots owned by this document."""
+    for cache in (_COMPS, _MOVABLE, _GROUNDED, _DEFINED, _RETRIED, _SOLVED):
+        for key in [k for k in cache if k[0] == name]:
+            cache.pop(key, None)
+    PREVIEWS.difference_update([key for key in PREVIEWS if key[0] == name])
 
 
 def components(asm):
@@ -243,7 +265,7 @@ def set_flexible(asm, comp, flexible=True):
     if not is_subassembly(comp) or is_flexible(comp) == flexible:
         return False
     fixed = comp in grounded(asm)
-    held = [j.Name for j in joint_group(asm).Group if getattr(j, FLEX_FIX_PROP, "") == comp.Name]
+    held = [j.Name for j in joint_items(asm) if getattr(j, FLEX_FIX_PROP, "") == comp.Name]
     comp.Rigid = not flexible
     asm.Document.recompute()
     _flexible_refs(asm, comp, flexible)
@@ -308,11 +330,11 @@ def _mark_fixed_flexible(comp, on):
 def _keep_flexible_holds(asm):
     """After an open (FreeCAD makes a flexible subassembly's components again, and a hold on one
     is lost): every fixed flexible subassembly held again."""
-    live = {getattr(j, FLEX_FIX_PROP, ""): j for j in joint_group(asm).Group
+    live = {getattr(j, FLEX_FIX_PROP, ""): j for j in joint_items(asm)
             if getattr(j, FLEX_FIX_PROP, "") and getattr(j, "ObjectToGround", None) is not None}
     for comp in components(asm):
         if getattr(comp, FIXED_FLEX_PROP, False) and is_flexible(comp) and comp.Name not in live:
-            for j in [j for j in joint_group(asm).Group if getattr(j, FLEX_FIX_PROP, "") == comp.Name]:
+            for j in [j for j in joint_items(asm) if getattr(j, FLEX_FIX_PROP, "") == comp.Name]:
                 asm.Document.removeObject(j.Name)
             _hold_flexible(asm, comp)
 
@@ -414,10 +436,12 @@ def _refresh_mates(asm):
     nothing is touched) leaves the mates on where its faces were, and solving keeps the old places.
     SolidWorks rebuilds the assembly onto the part as it is now."""
     changed = False
-    for j in joint_group(asm).Group:
+    for j in joint_items(asm):
         proxy = getattr(j, "Proxy", None)
         if proxy is None or not hasattr(proxy, "findPlacement") or not hasattr(j, "Reference1"):
             continue
+        if getattr(j, MATE_PROP, "") == "Profile Center" and _sync_profile(j):
+            changed = True
         for n, ref in ((0, "Reference1"), (1, "Reference2")):
             if getattr(j, "Detach%d" % (n + 1), False) or not getattr(j, ref, None):
                 continue
@@ -436,7 +460,7 @@ def _refresh_mates(asm):
 
 
 def _own_grounds(asm):
-    return {j.ObjectToGround: j for j in joint_group(asm).Group
+    return {j.ObjectToGround: j for j in joint_items(asm)
             if getattr(j, "ObjectToGround", None) is not None and not getattr(j, FLEX_FIX_PROP, "")}
 
 
@@ -597,7 +621,7 @@ def grounded(asm):
 def _grounded(asm):
     out = {}
     doc = asm.Document
-    for j in joint_group(asm).Group:
+    for j in joint_items(asm):
         if hasattr(j, "ObjectToGround") and j.ObjectToGround is not None:
             out[j.ObjectToGround] = j
             sub = getattr(j, FLEX_FIX_PROP, "")
@@ -639,7 +663,7 @@ def _quiet(joint, tree=True):
 
 
 def quiet_all(asm):
-    for joint in joint_group(asm).Group:
+    for joint in joint_items(asm):
         _quiet(joint, tree=not hasattr(joint, "ObjectToGround"))
     for comp in asm.Group:      # a flexible subassembly: FreeCAD's copies of its mates show their frames too,
         if comp.TypeId != "Assembly::AssemblyLink" or getattr(comp, "Rigid", True):     # and a drag picked them
@@ -864,19 +888,19 @@ def _flexible_refs(asm, comp, flexible):
                 setattr(j, prop, new)
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: flexible subassembly, mate %s: %s\n" % (j.Label, error))
-    _KID_OF.clear()
-
-
-_KID_OF = {}        # (document, component) -> the subassembly it is FreeCAD's copy in, or None
 
 
 def _kid_parent(comp):
-    key = (comp.Document.Name, comp.Name)
-    if key not in _KID_OF:
-        _KID_OF[key] = next((p.Name for p in comp.InList if p.TypeId == "Assembly::AssemblyLink"
-                             and comp in (getattr(p, "Group", []) or [])), None)
-    name = _KID_OF[key]
-    return comp.Document.getObject(name) if name else None
+    """The current subassembly placement for a component picked in the view."""
+    # Link names can survive reparenting and recur after a close. The
+    # native group lookup also handles an undo before the next redraw.
+    try:
+        group = comp.getParentGeoFeatureGroup()
+    except (AttributeError, RuntimeError):
+        # Older builds without a geometry-group query.
+        return next((p for p in comp.InList if p.TypeId == "Assembly::AssemblyLink"
+                     and comp in (getattr(p, "Group", []) or [])), None)
+    return group if group is not None and group.TypeId == "Assembly::AssemblyLink" else None
 
 
 def element(comp, sub):
@@ -952,16 +976,18 @@ def _geometry(shape):
         s = shape.Surface
         t = s.TypeId
         if t == "Part::GeomPlane":
-            u, v = s.parameter(shape.CenterOfMass)
-            return ("plane", shape.CenterOfMass, shape.normalAt(u, v))
+            center = shape.CenterOfMass
+            u, v = s.parameter(center)
+            return ("plane", center, shape.normalAt(u, v))
         if t in ("Part::GeomCylinder", "Part::GeomCone"):
             return ("axis", V(s.Center) if t == "Part::GeomCylinder" else V(s.Apex), V(s.Axis),
                     getattr(s, "Radius", 0.0))
         if t == "Part::GeomSphere":
             return ("point", V(s.Center))
         try:
-            u, v = s.parameter(shape.CenterOfMass)
-            return ("plane", shape.CenterOfMass, shape.normalAt(u, v))
+            center = shape.CenterOfMass
+            u, v = s.parameter(center)
+            return ("plane", center, shape.normalAt(u, v))
         except Exception:
             return None
     if kind == "Edge":
@@ -978,14 +1004,38 @@ def _geometry(shape):
     return None
 
 
+def _choice_kind(shape):
+    """Only the kind is needed for the initial mate suggestion."""
+    if shape is None:
+        return None
+    if shape.ShapeType == "Face":
+        surface = shape.Surface.TypeId
+        if surface == "Part::GeomPlane":
+            return "plane"
+        if surface in ("Part::GeomCylinder", "Part::GeomCone"):
+            return "cylinder"
+        if surface == "Part::GeomSphere":
+            return "point"
+    g = geometry(shape)
+    return _kind(shape, g) if g is not None else None
+
+
+def _choice_normal(shape):
+    # A plane's normal is constant. Do not integrate a perforated
+    # face just to decide whether to offer Distance Range.
+    if shape.Surface.TypeId == "Part::GeomPlane":
+        return shape.normalAt(0, 0)
+    return geometry(shape)[2]
+
+
 def allowed(s1, s2, refs=None):
     """The mates SolidWorks offers for two picked shapes (standard, then mechanical); refs
     ((component, element) twice) let it see a slot the picks belong to."""
-    out = _allowed(s1, s2)
+    kinds = (_choice_kind(s1), _choice_kind(s2))
+    out = _allowed(s1, s2, kinds)
     if s1 is not None and s2 is not None and sorted((s1.ShapeType, s2.ShapeType)) == ["Edge", "Vertex"]:
         out = out + ("Path Mate",)      # a vertex on a path
-    g1, g2 = geometry(s1), geometry(s2)
-    if g1 is not None and g2 is not None and g1[0] in ("line", "axis") and g2[0] in ("line", "axis"):
+    if all(k in ("line", "circle", "cylinder") for k in kinds):
         out = out + ("Linear/Linear Coupler",)      # two directions to travel along
     if s1 is not None and s2 is not None:
         from . import asmcam
@@ -1000,11 +1050,11 @@ def allowed(s1, s2, refs=None):
     return out
 
 
-def _allowed(s1, s2):
-    g1, g2 = geometry(s1), geometry(s2)
-    if g1 is None or g2 is None:
+def _allowed(s1, s2, kinds=None, *, standard_only=False):
+    kinds = kinds or (_choice_kind(s1), _choice_kind(s2))
+    if None in kinds:
         return ("Coincident", "Lock")
-    k = sorted((_kind(s1, g1), _kind(s2, g2)))
+    k = sorted(kinds)
     table = {
         ("plane", "plane"): ("Coincident", "Parallel", "Perpendicular", "Lock", "Distance", "Angle"),
         ("cylinder", "plane"): ("Tangent", "Parallel", "Perpendicular", "Lock", "Distance"),
@@ -1023,18 +1073,22 @@ def _allowed(s1, s2):
         ("point", "point"): ("Coincident", "Lock", "Distance"),
     }
     out = table.get(tuple(k), ("Coincident", "Lock"))
+    if standard_only:
+        return out
     if k[0] in ("circle", "cylinder") and k[1] in ("circle", "cylinder"):
         out = out + ("Hinge", "Gear", "Screw", "Universal Joint")   # Mechanical Mates: round faces or edges
     elif "line" in k and k[0] in ("circle", "cylinder", "line") and k[1] in ("circle", "cylinder", "line") \
             and k != ["line", "line"]:
         out = out + ("Rack Pinion",)        # the rack's linear edge and the pinion's round face or edge
     if k == ["plane", "plane"]:
-        if g1[2].cross(g2[2]).Length < 1e-6:
+        if _choice_normal(s1).cross(_choice_normal(s2)).Length < 1e-6:
             out = out + ("Distance Range",)     # parallel flat faces: a distance between them
         out = out + ("Angle Range",)
-    p1, p2 = profile(s1), profile(s2)
-    if p1 is not None and p2 is not None and p1[0] == p2[0]:
-        out = out + ("Profile Center",)     # two circles or two rectangles (edges or flat faces)
+    if all(kind in ("circle", "plane") for kind in k):
+        p1 = profile(s1)
+        p2 = profile(s2) if p1 is not None else None
+        if p2 is not None and p1[0] == p2[0]:
+            out = out + ("Profile Center",)
     return out
 
 
@@ -1049,16 +1103,21 @@ def profile(shape):
         return ("circle", g[1], g[2]) if g is not None and g[0] == "axis" else None
     if shape.ShapeType != "Face" or shape.Surface.TypeId != "Part::GeomPlane":
         return None
-    g = geometry(shape)
-    edges = shape.OuterWire.Edges
+    wire = shape.OuterWire
+    edges = wire.Edges
     if len(edges) == 1 and edges[0].Curve.TypeId == "Part::GeomCircle":
-        return ("circle", V(edges[0].Curve.Center), g[2])
+        return ("circle", V(edges[0].Curve.Center), shape.normalAt(0, 0))
     if len(edges) == 4 and all(e.Curve.TypeId in ("Part::GeomLine", "Part::GeomLineSegment") for e in edges):
-        dirs = [(e.Vertexes[-1].Point - e.Vertexes[0].Point) for e in edges]
-        if all(d.Length > 1e-9 for d in dirs) and \
-                all(abs(dirs[i].normalize().dot(dirs[(i + 1) % 4].normalize())) < 1e-6 for i in range(4)):
+        # A cut can return two opposite edges consecutively. Walk the
+        # boundary, and ignore interior holes when finding its center.
+        pts = [vertex.Point for vertex in wire.OrderedVertexes]
+        if len(pts) != 4:
+            return None
+        dirs = [pts[(i + 1) % 4] - pts[i] for i in range(4)]
+        if all(d.Length > 1e-9 for d in dirs) and all(
+                abs(a.dot(b)) < 1e-6 * a.Length * b.Length for a, b in zip(dirs, dirs[1:] + dirs[:1])):
             longest = max(dirs, key=lambda d: d.Length)
-            return ("rect", shape.CenterOfMass, g[2], V(longest).normalize())
+            return ("rect", (pts[0] + pts[2]) * 0.5, shape.normalAt(0, 0), longest.normalize())
     return None
 
 
@@ -1068,13 +1127,15 @@ def _kind(shape, g):
     return g[0]
 
 
-def first_choice(s1, s2):
+def first_choice(s1, s2, options=None):
     """SolidWorks' pick when the mate pop-up opens: Concentric for two round faces, Tangent for
     a round face and a flat one, else Coincident."""
-    options = allowed(s1, s2)
+    if options is None:
+        options = _allowed(s1, s2, standard_only=True)
     for kind in ("Concentric", "Tangent", "Coincident"):
         if kind in options:
-            if kind == "Concentric" and _kind(s1, geometry(s1)) == "circle" and _kind(s2, geometry(s2)) == "circle":
+            # Only a pair of circular edges offers Concentric among edge pairs.
+            if kind == "Concentric" and s1.ShapeType == s2.ShapeType == "Edge":
                 continue
             return kind
     return options[0]
@@ -1082,7 +1143,7 @@ def first_choice(s1, s2):
 
 # ----------------------------------------------------------------------------- mates
 def _next_mate_name(asm, kind):
-    taken = {j.Label.split(" (")[0] for j in joint_group(asm).Group}
+    taken = {j.Label.split(" (")[0] for j in joint_items(asm)}
     taken |= {o.Label for o in asm.Document.Objects if o.Label.startswith(NAMES.get(kind, kind))}
     stem = NAMES.get(kind, kind)
     n = 1
@@ -1093,7 +1154,7 @@ def _next_mate_name(asm, kind):
 
 def mates(asm):
     """The assembly's mates (not the fixed components' ground joints)."""
-    return [j for j in joint_group(asm).Group if (hasattr(j, "JointType") and hasattr(j, "Reference1")
+    return [j for j in joint_items(asm) if (hasattr(j, "JointType") and hasattr(j, "Reference1")
             and not getattr(j, PART_OF_PROP, "")) or getattr(j, MATE_PROP, "") in VIRTUAL]
 
 
@@ -1258,6 +1319,8 @@ def add_mate(asm, kind, ref1, ref2, value=None, lock_rotation=False, flip=False,
                 side = -1 if (second.Base - first.Base).dot(axis) < -1e-6 else 1
             set_distance_side(joint, side)  # held on the side the components are on now
             set_value(joint, kind, value)
+        elif kind == "Profile Center" and not preserve_pose and not offsets:
+            set_value(joint, kind, value)  # adjust both frames now that the faces are bound
         elif kind == "Rack Pinion":
             set_value(joint, kind, value)   # the rack first: needs the picks, set just above
         elif kind == "Tangent":
@@ -1954,7 +2017,7 @@ def _held_by_other(asm, joint, comp):
     FreeCAD's solver can crash pulling it back (a Concentric right after a Coincident); the
     solved placement already keeps the other mate, as in SolidWorks."""
     try:
-        for j in joint_group(asm).Group:
+        for j in joint_items(asm):
             if j is joint or not hasattr(j, "JointType") or getattr(j, "Suppressed", False):
                 continue
             for r in (getattr(j, "Reference1", None), getattr(j, "Reference2", None)):
@@ -2251,8 +2314,11 @@ def set_value(joint, kind, value):
             cross(joint)
     elif kind == "Profile Center":
         offset, flip_, lock = value if value else (0.0, False, False)
-        joint.Offset1 = App.Placement(V(0, 0, -float(offset) if flip_ else float(offset)), App.Rotation())
-        joint.Offset2 = App.Placement()
+        gap = -float(offset) if flip_ else float(offset)
+        joint.Offset1 = _profile_offset(joint.Reference1, gap)
+        joint.Offset2 = _profile_offset(joint.Reference2)
+        if joint.Reference1 and joint.Reference2:
+            joint.Proxy.updateJCSPlacements(joint)
         if not hasattr(joint, VALUE_PROP):
             joint.addProperty("App::PropertyString", VALUE_PROP, "FreeCAD", "Profile Center: the values given")
         setattr(joint, VALUE_PROP, "%r %d %d" % (float(offset), bool(flip_), bool(lock)))
@@ -2289,6 +2355,14 @@ def change_mate(asm, joint, kind, value=None, lock_rotation=False, editing=False
         _fw_log("asmcore.py:coincident lines", _fw_err)
     if not hasattr(joint, REVERSE_PROP):
         joint.addProperty("App::PropertyBool", REVERSE_PROP, "FreeCAD", "Gear: Reverse")
+    if mate_type(joint) == "Profile Center" and kind != "Profile Center":
+        # The profile gap and centering offsets belong to that mate only.
+        # Otherwise a new Coincident keeps a visible gap between the faces.
+        with _no_creation_solve():
+            joint.Offset1 = App.Placement()
+            joint.Offset2 = App.Placement()
+            joint.Proxy.updateJCSPlacements(joint)
+        _restore_placements(asm, before)
     if joint.JointType != want:
         joint.Proxy.setJointType(joint, want)
         if want == "Slider":
@@ -2621,7 +2695,15 @@ def satisfied(joint, tol=1e-3):
     if kind == "Symmetric":
         return symmetric_holds(joint, tol)
     if kind == "Profile Center":
-        return _frames_meet(joint, tol)
+        if not _frames_meet(joint, tol):
+            return False
+        first, second = profile(s1), profile(s2)
+        if first is None or second is None or first[0] != second[0]:
+            return False
+        separation = second[1] - first[1]
+        gap = _profile_values(joint)[0]
+        return (separation.cross(first[2]).Length < tol * 10 and
+                abs(abs(separation.dot(first[2])) - abs(gap)) < tol * 10)
     if kind == "Width":
         r = _width_range(joint)
         if r is not None:
@@ -2865,7 +2947,9 @@ def solve(asm, before=None):
     sync_flexible(asm)
     sync_limits(asm)
     for joint in mates(asm):
-        if getattr(joint, MATE_PROP, "") == "Distance Range":
+        if getattr(joint, MATE_PROP, "") == "Profile Center":
+            _sync_profile(joint)
+        elif getattr(joint, MATE_PROP, "") == "Distance Range":
             _range_clamp(asm, joint)    # a free range: a move past its end stops there
         elif getattr(joint, MATE_PROP, "") == "Hinge":
             _hinge_clamp(asm, joint)    # a Hinge turned past its limit stops there
@@ -2960,8 +3044,7 @@ def _solve_key(asm, depth=0):
         for o in _movable(asm):
             p = o.Placement     # rounded: a solve's own noise (1e-12) is no change
             rows.append((o.Name, tuple(round(x, 7) for x in p.Base), tuple(round(x, 9) for x in p.Rotation.Q)))
-        group = joint_group(asm)
-        for j in (group.Group if group is not None else []):
+        for j in joint_items(asm):
             for name in j.PropertiesList:
                 if name in ("Label2", "Visibility", "ExpressionEngine"):
                     continue
@@ -3057,7 +3140,7 @@ def _solve_cluster(asm, changed):
     took 15 s a solve, one stack takes a few ms. None (a whole solve) when the change cannot be
     traced to components and mates, or reaches most of the assembly."""
     try:
-        group = joint_group(asm)
+        group = find_joint_group(asm)
         if group is None:
             return _why(1)
         live = [j for j in group.Group if hasattr(j, "JointType") and hasattr(j, "Reference1")
@@ -3145,8 +3228,7 @@ class quiet_edit:
 
     def __enter__(self):
         try:
-            group = joint_group(self.asm)
-            live = [j for j in (group.Group if group is not None else []) if hasattr(j, "JointType")
+            live = [j for j in joint_items(self.asm) if hasattr(j, "JointType")
                     and hasattr(j, "Reference1") and not getattr(j, "Suppressed", False)]
             if len(live) < CLUSTER_MIN:
                 return self
@@ -3261,7 +3343,7 @@ def _solved(asm, before, result):
 # ----------------------------------------------------------------------------- Rack Pinion, Screw
 def parts(asm):
     """The hidden joints FreeCAD needs under Rack Pinion and Screw mates."""
-    return [j for j in joint_group(asm).Group if getattr(j, PART_OF_PROP, "")]
+    return [j for j in joint_items(asm) if getattr(j, PART_OF_PROP, "")]
 
 
 def _part_for(asm, joint):
@@ -3383,6 +3465,56 @@ def screw_follow(asm):
     return keep
 
 
+def _profile_offset(ref, gap=0.0, *, refresh=False):
+    """Place the joint at the center of the outer profile, even with an off-center hole."""
+    delta = V(0, 0, gap)
+    if ref and ref[0] is not None and ref[1]:
+        import UtilsAssembly
+        comp, sub = ref[0], ref[1][0]
+        face = comp.getSubObject(sub)
+        if refresh and (face is None or face.isNull() or face.ShapeType != "Face"):
+            return None  # do not reset a broken reference while it is being repaired
+        if face is not None and not face.isNull() and face.ShapeType == "Face" and len(face.Wires) > 1:
+            data = profile(face)
+            if data is None and refresh:
+                return None
+            if data is not None:
+                # The native face connector starts at the area centroid.
+                # Apply only the in-plane correction in the connector frame.
+                frame = comp.Placement.multiply(UtilsAssembly.findPlacement(ref))
+                local = frame.inverse().multVec(data[1])
+                delta.x, delta.y = local.x, local.y
+    return App.Placement(delta, App.Rotation())
+
+
+def _sync_profile(joint):
+    """Refresh the in-plane correction after an edit moves the area centroid."""
+    if (getattr(joint, "Suppressed", False) or not getattr(joint, "Activated", True)
+            or hasattr(joint, "FwNativeMateSupport")):
+        return False
+    changes = []
+    try:
+        for side in ("1", "2"):
+            ref = getattr(joint, "Reference" + side)
+            if not ref or not ref[1] or not ref[0] or getattr(joint, "Detach" + side, False):
+                continue
+            if not ref[1][0].split(".")[-1].startswith("Face"):
+                continue
+            old = getattr(joint, "Offset" + side)
+            new = _profile_offset(ref, old.Base.z, refresh=True)
+            if new is not None and (new.Base - old.Base).Length > 1e-7:
+                changes.append(("Offset" + side, App.Placement(new.Base, old.Rotation)))
+        if changes:
+            with _no_creation_solve():
+                for name, value in changes:
+                    setattr(joint, name, value)
+                joint.Proxy.updateJCSPlacements(joint)
+        return bool(changes)
+    except Exception as error:
+        _fw_log("asmcore:profile-refresh", error)
+        return False
+
+
 def _profile_values(joint):
     try:
         offset, flip_, lock = (getattr(joint, VALUE_PROP, "") or "").split()
@@ -3420,7 +3552,12 @@ def _profile_finish(asm, joint):
     if joint.JointType != "Fixed":
         joint.Proxy.setJointType(joint, "Fixed")
         _restore_placements(asm, before)
-    _here(joint)
+    # Keep the solved position while locking rotation. Clearing Offset2
+    # even briefly can move the component to the face's area centroid.
+    first = refs[0][0].Placement.multiply(joint.Placement1)
+    raw = joint.Placement2.multiply(joint.Offset2.inverse())
+    joint.Offset2 = raw.inverse().multiply(refs[1][0].Placement.inverse()).multiply(first)
+    joint.Proxy.updateJCSPlacements(joint)
     return True
 
 
@@ -3770,7 +3907,7 @@ def sync_limits(asm):
         if data is None or data[0] is None:
             continue
         wanted.setdefault(data[0].Name, []).append((kind, joint.Name, data[3], data[4]))
-    for host in joint_group(asm).Group:
+    for host in joint_items(asm):
         set_by = list(getattr(host, LIMITED_PROP, []) or [])
         want = wanted.get(host.Name, [])
         if not want and not set_by:
@@ -4383,7 +4520,7 @@ def _sync_flexible(asm):
         # FreeCAD copies the subassembly's own joints only: not a range mate's row (its limits sit
         # on the joint it limits), not a hold. Counting those rows made the copies anew at every
         # solve, which put the components back where the file has them (a limited slider froze).
-        real = [j for j in joint_group(src).Group if hasattr(j, "JointType") and not hasattr(j, "ObjectToGround")]
+        real = [j for j in joint_items(src) if hasattr(j, "JointType") and not hasattr(j, "ObjectToGround")]
         copies = [c for g in (getattr(sub, "Group", []) or []) if g.TypeId == "Assembly::JointGroup" for c in g.Group]
         order = real if len(real) == len(copies) else [j for j in real if not getattr(j, "Suppressed", False)]
         theirs = {j.Label: j for j in order}
@@ -4950,6 +5087,15 @@ def _faces_of(comp):
     return out
 
 
+def _slot_end(face):
+    # The end of a straight slot is an open portion of a cylinder.
+    # A complete bore cannot share a flat side with another slot end.
+    if face.Surface.TypeId != "Part::GeomCylinder":
+        return False
+    first, last = face.ParameterRange[:2]
+    return last - first < 2 * math.pi - 1e-7
+
+
 def slot(comp, elem):
     """The straight slot a picked face belongs to (a flat side or a round end of it), as
     {"start", "end": the end arcs' axis points, "depth", "along": unit directions, "radius":
@@ -4957,8 +5103,30 @@ def slot(comp, elem):
     shape = element(comp, elem)
     if shape is None or shape.ShapeType != "Face":
         return None
+    if shape.Surface.TypeId != "Part::GeomPlane" and not _slot_end(shape):
+        return None
     faces = _faces_of(comp)
-    cyls = [(n, geometry(f)) for n, f in faces if f.Surface.TypeId == "Part::GeomCylinder"]
+    cyls = [(n, geometry(f)) for n, f in faces if _slot_end(f)]
+    if len(cyls) < 2:
+        return None
+    by_name = dict(faces)
+    edges, shares = {}, {}
+
+    def connected(end, wall):
+        # Matching radii and tangent planes are not enough. Two slots
+        # can be collinear, with a short web between their nearest ends.
+        key = (end, wall)
+        if key not in shares:
+            for name in key:
+                if name not in edges:
+                    edges[name] = by_name[name].Edges
+            # Placed link faces have separate Location handles. Require
+            # the same source edge at the same place in the component.
+            shares[key] = any(a.isSame(b) or (a.isPartner(b) and
+                              (a.CenterOfMass - b.CenterOfMass).Length < 1e-6)
+                              for a in edges[end] for b in edges[wall])
+        return shares[key]
+
     planes = [(n, geometry(f)) for n, f in faces if f.Surface.TypeId == "Part::GeomPlane"]
     g = geometry(shape)
     if g is None:
@@ -4984,7 +5152,8 @@ def slot(comp, elem):
             along = V(d).normalize()
             side_n = ax.cross(along)
             sides = [p for p in planes if abs(abs(V(p[1][2]).normalize().dot(side_n)) - 1) < 1e-6
-                     and abs(abs((p[1][1] - g1[1]).dot(side_n)) - g1[3]) < 1e-5]
+                     and abs(abs((p[1][1] - g1[1]).dot(side_n)) - g1[3]) < 1e-5
+                     and connected(e1[0], p[0]) and connected(e2[0], p[0])]
             if g[0] == "plane":
                 if elem not in [p[0] for p in sides]:
                     continue
@@ -5007,10 +5176,11 @@ def slot(comp, elem):
 def slot_refs(refs):
     """(pin, slot pick, slot) from the two picks in either order, or None."""
     for a, b in (refs, refs[::-1]):
-        g = geometry(element(*a))
         s = element(*a)
-        if g is None or g[0] != "axis" or s.ShapeType != "Face":
+        if (s is None or s.ShapeType != "Face"
+                or s.Surface.TypeId not in ("Part::GeomCylinder", "Part::GeomCone")):
             continue
+        g = geometry(s)
         found = slot(*b)
         if found is not None and found["radius"] >= g[3] - 1e-6:
             return a, b, found

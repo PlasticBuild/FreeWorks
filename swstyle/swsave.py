@@ -21,35 +21,73 @@ import FreeCADGui as Gui
 COMMAND = "SWStyle_Save"
 
 
-def _clear_modified(doc):
-    """App's save leaves the GUI document "modified" (title asterisk, Save prompt on close: ChatGPT
-    C13-01); Std_Save clears it, so clear it the same way."""
-    try:
-        Gui.getDocument(doc.Name).Modified = False
-    except Exception as _fw_err:
-        _fw_log("swsave.py:29", _fw_err)
-
-
-def _clear_after(doc):
-    """An assembly saved with its parts (Save Modified Documents > Save All) is marked modified again
-    a moment later, when its links take the parts' new files: the title kept its asterisk although
-    nothing changed (rcmenus menus-only pass). Clear it again then, unless something did change."""
-    try:
-        from PySide import QtCore
-    except Exception:
-        return
+def _first_save(doc):
+    """The editable document must have a file before Save can authorize Close."""
+    from . import saveas
     name = doc.Name
+    path = saveas.save_as(doc)
+    if not path or App.listDocuments().get(name) is not doc:
+        return False
+    if saveas._bound_to_file(doc, path):
+        if App.GuiUp:
+            gui = Gui.getDocument(name)
+            if (gui is None or gui.Modified or App.listDocuments().get(name) is not doc
+                    or not saveas._bound_to_file(doc, path)):
+                from PySide import QtWidgets
+                QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save",
+                                              "The file was written. Review any remaining edits before closing.")
+                return False
+        return True
+    from PySide import QtWidgets
+    QtWidgets.QMessageBox.warning(
+        Gui.getMainWindow(), "Save",
+        "The editable document is still unsaved. Use Save As to save it as an FCStd document.")
+    return False
 
-    def again():
-        d = App.listDocuments().get(name)
-        if d is not None and not d.isTouched():
-            _clear_modified(d)
-    for ms in (0, 300, 1000):
-        QtCore.QTimer.singleShot(ms, again)
 
+def _check_reference_retry(doc):
+    # The add-on may have rewritten the new assembly while relinking it.
+    # A plain Save cannot finish that operation. Refuse before prompting
+    # about overwriting it and check again at the actual write boundary.
+    from . import saveas
+    if saveas._unconfirmed(doc):
+        raise saveas._ReferenceRetryRequired(
+            "FreeCAD did not confirm the previous Save As. Keep the model open "
+            "and use Save As with another name before closing.")
+    if saveas._reference_retry(doc):
+        raise saveas._ReferenceRetryRequired(
+            "Save As did not finish updating the referenced components. "
+            "Use Save As again and review the component locations before closing.")
+
+
+def _save_existing(doc):
+    """Keep a failed write from being treated as a completed Save."""
+    from . import filecmds, saveas, scratchdoc
+    if not scratchdoc.is_open(doc) or not doc.FileName:
+        raise OSError("The document changed. Try Save As.")
+    saveas._require_full_document(doc)
+    if filecmds.is_read_only(doc):
+        raise PermissionError(filecmds.read_only_message(doc))
+    name, path = doc.Name, doc.FileName
+    _check_reference_retry(doc)
+    # A failed first link update may already have changed FileName. Retrying
+    # must finish the component copies and restore links before allowing Close.
+    import sys
+    assembly = sys.modules.get(__package__ + ".asmpm")
+    if assembly is not None and assembly.interrupted_first_save(doc):
+        return assembly.save_held_as(doc, path, assembly.HELD[name], False)
+    with saveas._WriteWatch(doc) as watch:
+        saved = assembly.save_with_links(doc, path, doc.save) if assembly is not None else doc.save()
+        if (saved is False or App.listDocuments().get(name) is not doc
+                or not saveas._bound_to_file(doc, path)):
+            raise OSError("FreeCAD did not finish saving the document.")
+        watch.finish(path)
 
 
 def _modified(doc):
+    from . import scratchdoc
+    if scratchdoc.pending_save(doc):
+        return True
     try:
         gdoc = Gui.getDocument(doc.Name)
         if gdoc is not None and gdoc.Modified:
@@ -88,17 +126,38 @@ def _save_dependents(doc):
     if not deps:
         return True
     from . import closeprompt
-    answer, ticked = closeprompt.ask([doc] + deps)
-    if answer == closeprompt.CANCEL:
+    reviewed = closeprompt._ReviewedFiles()
+    listed = [doc] + deps
+    if not all(reviewed.record(item) for item in listed):
+        return False
+    answer, ticked = closeprompt.ask(listed)
+    if answer not in (closeprompt.SAVE, closeprompt.DONT_SAVE):
+        return False
+    if not all(reviewed.current(item) for item in listed):
         return False
     if answer == closeprompt.SAVE:
+        ticked = list(ticked or ())
+        picked = {id(item) for item in ticked}
+        if not picked or len(picked) != len(ticked) or not picked.issubset({id(item) for item in listed}):
+            return False
         for d in ticked:
-            if d is doc or d.Name == doc.Name:
+            if d is doc:
                 continue
-            if not closeprompt._save(d):
+            if not reviewed.current(doc) or not reviewed.current(d) or not closeprompt._save(d):
                 return False
-            _clear_modified(d)
-    return True
+            # The writer has already handled the saved flag. A flag set
+            # again belongs to a later change, including after first Save As.
+            from . import scratchdoc
+            try:
+                if not scratchdoc.is_open(d):
+                    return False
+                gui = Gui.getDocument(d.Name) if App.GuiUp else None
+                if App.GuiUp and (gui is None or gui.Modified):
+                    return False
+            except Exception as error:
+                _fw_log("swsave.py:dependent state", error)
+                return False
+    return reviewed.current(doc)
 
 
 def save(doc=None, ask_dependents=True):
@@ -106,6 +165,14 @@ def save(doc=None, ask_dependents=True):
     saved by Save All itself, so no Save Modified Documents box."""
     doc = doc or App.ActiveDocument
     if doc is None:
+        return False
+    from . import saveas
+    try:
+        saveas._require_full_document(doc)
+        _check_reference_retry(doc)
+    except (RuntimeError, saveas._ReferenceRetryRequired) as error:
+        from PySide import QtWidgets
+        QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save", str(error))
         return False
     try:
         from . import drawings
@@ -117,9 +184,7 @@ def save(doc=None, ask_dependents=True):
         # pkg125 relink), then the changed references, as SolidWorks orders it
         if not drawings.save_as_first(doc):
             return False
-        if ask_dependents:
-            _save_dependents(doc)
-        return True
+        return not ask_dependents or _save_dependents(doc)
     if ask_dependents and not _save_dependents(doc):
         return False
     try:
@@ -132,22 +197,41 @@ def save(doc=None, ask_dependents=True):
     except Exception as _fw_err:
         _fw_log("swsave.py:read-only", _fw_err)
     if doc.FileName:
+        from . import closeprompt
+        reviewed = closeprompt._ReviewedFiles()
+        if not reviewed.record(doc):
+            return False
         try:
             from . import rebuildsave       # SolidWorks: rebuild before saving? (rcmenus pkg57)
             if not rebuildsave.ask(doc):
                 return False
-            if not rebuildsave.ask_errors(doc):     # msgbox-1119: rebuild errors left: save anyway?
+            if not reviewed.current(doc) or not rebuildsave.ask_errors(doc):     # msgbox-1119: rebuild errors left: save anyway?
                 return False
         except Exception as error:
             App.Console.PrintLog("FreeCAD: rebuild on save: %s\n" % error)
         try:
             from . import filelock      # fh163: a file changed on disk after it was opened here: ask first
-            if not filelock.save_over_ok(doc):
+            if not reviewed.current(doc) or not filelock.save_over_ok(doc) or not reviewed.current(doc):
                 return False
         except Exception as _fw_err:
             _fw_log("swsave.py:changed-on-disk", _fw_err)
+            from PySide import QtWidgets
+            QtWidgets.QMessageBox.warning(
+                Gui.getMainWindow(), "Save",
+                "The file could not be checked. Use Save As to keep a separate copy.")
+            return False
         try:
-            doc.save()
+            _save_existing(doc)
+        except (saveas._ReferenceRetryRequired, saveas._ReviewWrite) as error:
+            from PySide import QtWidgets
+            QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save", str(error))
+            return False
+        except saveas._AssemblyWrittenError as error:
+            from PySide import QtWidgets
+            QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save",
+                                          "The assembly was written but its links are incomplete. "
+                                          "Keep it open and check the component files.\n\n%s" % error)
+            return False
         except Exception as error:
             # refs129: a file read-only on disk or held open by another program: say so (it was a Report view line)
             from PySide import QtWidgets
@@ -155,16 +239,12 @@ def save(doc=None, ask_dependents=True):
                 "%s could not be saved. It is read-only, or open in another program.\n\nUse Save As to save it "
                 "under a different name.\n\n%s" % (__import__("os").path.basename(doc.FileName), error)))
             return False
-        _clear_modified(doc)
-        _clear_after(doc)
         return True
     try:
-        from . import saveas
-        return saveas.save_as(doc) is not None
+        return _first_save(doc)
     except Exception as error:
-        App.Console.PrintLog("FreeCAD: Save As box: %s\n" % error)
-        Gui.runCommand("Std_SaveAs", 0)
-        return bool(doc.FileName)
+        App.Console.PrintError("FreeCAD: Save As failed: %s\n" % error)
+        return False
 
 
 class SaveCommand:
@@ -231,8 +311,24 @@ def _read_only(doc):
 def save_all():
     """SolidWorks' Save All: every changed document (and every one never saved), parts first, without the Save
     Modified Documents box (they are all saved anyway). A cancelled Save As stops it. Returns the saved names."""
+    from . import closeprompt
     saved = []
-    for doc in save_order(App.listDocuments().values()):
+    try:
+        docs = list(App.listDocuments().values())
+        temporary = {id(d) for d in docs if getattr(d, "Temporary", False)}
+        reviewed = closeprompt._ReviewedFiles(d for d in docs if id(d) not in temporary)
+        ordered = save_order(docs)
+    except Exception as error:
+        App.Console.PrintError("FreeCAD: Cannot prepare Save All: %s\n" % error)
+        return saved
+    for doc in ordered:
+        # A previous Save As can close or rebind a later document. Check
+        # identity before reading even its name from a possibly stale wrapper.
+        if id(doc) in temporary:
+            continue
+        if not reviewed.current(doc):
+            break
+        name = doc.Name
         try:
             if getattr(doc, "Temporary", False):
                 continue
@@ -243,11 +339,12 @@ def save_all():
                 # Save All); the other documents are still saved
                 App.Console.PrintMessage("FreeCAD: Save All: %s was opened read-only and was not saved.\n" % doc.Label)
                 continue
-            if not save(doc, ask_dependents=False):
-                break           # Save As cancelled: stop, as SolidWorks does
-            saved.append(doc.Name)
+            if not reviewed.current(doc) or not save(doc, ask_dependents=False):
+                break
+            saved.append(name)
         except Exception as error:
-            App.Console.PrintError("FreeCAD: Save All: %s: %s\n" % (doc.Label, error))
+            App.Console.PrintError("FreeCAD: Save All stopped at %s: %s\n" % (name, error))
+            break
     return saved
 
 

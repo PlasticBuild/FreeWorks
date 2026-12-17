@@ -38,7 +38,7 @@ TOOLBAR_DEFAULTS = {
     # job 81: Shortcut Bars tab, as SolidWorks 2024 (our read 11-19: both on)
     "ShortcutBarSearch": True, "ShortcutBarSearchActivate": True,
 }
-ICON_SIZES = ((0, "Small", 20), (1, "Medium", 24), (2, "Large", 32))
+ICON_SIZES = ((0, "Small", 20), (1, "Medium", 24), (2, "Large", 32), (3, "Extra large", 40))
 TOOLTIP_STYLES = ("Large tooltips with images", "Large tooltips without images", "Small tooltips")
 MODES = (("part", "Part"), ("assembly", "Assembly"), ("drawing", "Drawing"), ("sketch", "Sketch"))
 MENU_TITLES = ("File", "Edit", "View", "Insert", "Tools", "Window", "Help")
@@ -1055,6 +1055,22 @@ class CustomizeDialog(QtWidgets.QDialog):
                            and name not in swtoolbars.PANES)
         self.toolbar_list.itemChanged.connect(self._toolbar_ticked)
         left.addWidget(self.toolbar_list, 1)
+        self.dock_row = QtWidgets.QWidget(w)
+        row = QtWidgets.QHBoxLayout(self.dock_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.dock_side = QtWidgets.QComboBox(self.dock_row)
+        self.dock_side.setObjectName("SWCustomizeDockSide")
+        self.dock_areas = (Qt.TopToolBarArea, Qt.LeftToolBarArea, Qt.RightToolBarArea, Qt.BottomToolBarArea)
+        self.dock_side.addItems(["Top", "Left", "Right", "Bottom"])
+        self.dock_side.setPlaceholderText("Floating")
+        label = QtWidgets.QLabel("Dock selected toolbar", self.dock_row)
+        label.setBuddy(self.dock_side)
+        row.addWidget(label)
+        row.addWidget(self.dock_side, 1)
+        left.addWidget(self.dock_row)
+        self.toolbar_list.currentItemChanged.connect(self._show_dock_side)
+        self.dock_side.activated.connect(self._dock_selected)
+        self._show_dock_side()
         lay.addLayout(left, 1)
         right = QtWidgets.QVBoxLayout()
         self.cm_check = QtWidgets.QCheckBox("Enable CommandManager", w)
@@ -1158,9 +1174,40 @@ class CustomizeDialog(QtWidgets.QDialog):
         c.toggled.connect(changed)
         return c
 
+    def _selected_toolbar(self):
+        from . import swtoolbars
+        item = self.toolbar_list.currentItem()
+        if item is None or item.checkState() != Qt.Checked or option("LockToolbars"):
+            return None
+        bar = swtoolbars.find(item.text())
+        if isinstance(bar, swtoolbars._Bar) and bar.isMovable():
+            return bar
+        return None
+
+    def _show_dock_side(self, *_):
+        bar = self._selected_toolbar()
+        self.dock_row.setVisible(bar is not None)
+        if bar is not None:
+            area = Gui.getMainWindow().toolBarArea(bar)
+            index = -1 if bar.isFloating() or area not in self.dock_areas else self.dock_areas.index(area)
+            self.dock_side.setCurrentIndex(index)
+
+    def _dock_selected(self, index):
+        from . import swtoolbars
+        bar = self._selected_toolbar()
+        if bar is None or not 0 <= index < len(self.dock_areas):
+            return
+        area = self.dock_areas[index]
+        if bar.isFloating() or Gui.getMainWindow().toolBarArea(bar) != area:
+            Gui.getMainWindow().addToolBar(area, bar)
+            bar.show()
+            swtoolbars._param().SetInt("Area_" + bar.objectName(), swtoolbars._area_int(area))
+        self._show_dock_side()
+
     def _toolbar_ticked(self, item):
         from . import swtoolbars
         swtoolbars.listed_show(self.shell, item.text(), item.checkState() == Qt.Checked)     # cmmenu-1126
+        self._show_dock_side()
 
     def _relayout(self):
         top = getattr(self.shell, "topbar", None) if self.shell is not None else None
@@ -2377,6 +2424,7 @@ class CustomizeDialog(QtWidgets.QDialog):
     def _lock(self):
         from . import swtoolbars
         swtoolbars.apply_lock()
+        self._show_dock_side()
 
     def _reset_all(self, ask=True):
         if ask and QtWidgets.QMessageBox.question(self, "Customize", "Reset every customization to its default?") != QtWidgets.QMessageBox.Yes:

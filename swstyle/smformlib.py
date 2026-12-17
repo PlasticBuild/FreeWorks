@@ -69,17 +69,13 @@ CATEGORY = {"dimple": "embosses", "flange": "extruded flanges", "lance": "lances
 
 
 def tool_path(name):
-    """The tool's part file in its category folder; a file an older FreeWorks left in the forming tools folder itself moves there."""
+    """Use an older tool in place so links and user files stay where they are."""
     root = folder()
     dest = os.path.join(root, CATEGORY.get(name, ""), name + ".FCStd")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     old = os.path.join(root, name + ".FCStd")
-    if os.path.exists(old) and not os.path.exists(dest):
-        try:
-            os.replace(old, dest)
-        except OSError as _fw_err:
-            App.Console.PrintLog("FreeCAD: forming tool %s not moved: %s\n" % (name, _fw_err))
-            return old
+    if os.path.lexists(old) and not os.path.lexists(dest):
+        return old
     return dest
 
 
@@ -106,6 +102,10 @@ def build(name, maker, path):
         tool.InsertionPoint = V(0, 0, 0)
         tool.InsertionSet = True
         doc.recompute()
+        # A library folder may be shared. Recheck after generating the geometry.
+        if os.path.lexists(path) or any(
+                d.FileName and _key(d.FileName) == _key(path) for d in App.listDocuments().values()):
+            raise FileExistsError("Forming tool location is in use: %s" % path)
         doc.saveAs(path)
     except Exception:
         App.closeDocument(doc.Name)
@@ -120,7 +120,7 @@ def ensure_files():
     open_files = {_key(d.FileName) for d in App.listDocuments().values() if d.FileName}
     for name, maker in TOOLS:
         path = tool_path(name)
-        if os.path.exists(path) or _key(path) in open_files:
+        if os.path.lexists(path) or _key(path) in open_files:
             continue
         try:
             doc = build(name, maker, path)
@@ -133,7 +133,7 @@ def ensure_files():
 
 def _key(path):
     """A file name as Windows and Linux both compare it (FreeCAD gives C:/..., os.path C:\\...)."""
-    return os.path.normcase(os.path.normpath(path or ""))
+    return os.path.normcase(os.path.realpath(path)) if path else ""
 
 
 def _usable(doc):
@@ -151,18 +151,23 @@ def tools():
             path = tool_path(name)
             doc = open_files.get(_key(path))
             if doc is None:
-                if os.path.exists(path):
+                if os.path.lexists(path):
+                    before = tuple(App.listDocuments().values())
                     doc = App.openDocument(path, hidden=True)
-                    try:
-                        from . import cleanfiles    # its classes back now (else the tool reads as broken
-                        cleanfiles.restore(doc)     # and was built again, losing the user's changes)
-                    except Exception as _fw_err:
-                        App.Console.PrintLog("FreeCAD: forming tool classes: %s\n" % _fw_err)
-                    if not _usable(doc):
-                        # a file left by an older FreeWorks whose tool no longer loads: make it again
-                        App.Console.PrintLog("FreeCAD: forming tool %s rebuilt\n" % name)
-                        App.closeDocument(doc.Name)
-                        doc = build(name, maker, path)
+                    # An alias may resolve to a part the user already has open.
+                    if not any(doc is other for other in before):
+                        try:
+                            from . import cleanfiles
+                            cleanfiles.restore(doc)
+                        except Exception as _fw_err:
+                            App.Console.PrintLog("FreeCAD: forming tool classes: %s\n" % _fw_err)
+                        if not _usable(doc):
+                            # A missing proxy or an unrelated file is not permission
+                            # to replace anything in the user's Design Library.
+                            App.Console.PrintWarning(
+                                "FreeCAD: no valid forming tool in %s. File left unchanged.\n" % path)
+                            App.closeDocument(doc.Name)
+                            continue
                 else:
                     doc = build(name, maker, path)
                 open_files[_key(path)] = doc

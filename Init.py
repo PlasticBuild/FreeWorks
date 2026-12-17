@@ -10,6 +10,39 @@ except Exception as _fw_err:
     import FreeCAD as _fw_app
     _fw_app.Console.PrintLog("FreeCAD: update step: %s\n" % _fw_err)
 
+# Read once before the native navigation indicator initializes an empty preference to CAD.
+# This is process-local. Do not import the GUI or write the navigation preference here.
+try:
+    import FreeCAD as _fw_nav_app
+    if not hasattr(_fw_nav_app, "_freeworks_navigation_before_gui"):
+        _fw_nav_app._freeworks_navigation_before_gui = _fw_nav_app.ParamGet(
+            "User parameter:BaseApp/Preferences/View").GetString("NavigationStyle", "")
+    del _fw_nav_app
+except Exception as _fw_err:
+    import FreeCAD as _fw_app
+    _fw_app.Console.PrintLog("FreeCAD: navigation preference unavailable: %s\n" % _fw_err)
+
+
+# FreeCAD 26.3 reads the overlay's theme tokens before InitGui.py.
+# Choose a built-in pack only if the profile has no selection.
+def _fw_first_theme():
+    import FreeCAD as app
+    main = app.ParamGet("User parameter:BaseApp/Preferences/MainWindow")
+    if not main.GetString("Theme", ""):
+        prefs = app.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks")
+        light = prefs.GetString("Theme", "Dark") in ("Light", "Medium Light", "Medium")
+        main.SetString("Theme", "FreeCAD Light" if light else "FreeCAD Dark")
+
+
+try:
+    _fw_first_theme()
+except Exception as _fw_err:
+    import FreeCAD as _fw_app
+    _fw_app.Console.PrintLog("FreeCAD: style token theme: %s\n" % _fw_err)
+finally:
+    del _fw_first_theme
+
+
 # --- FreeWorks: other CAD systems' files (swfiles) ---
 # regtypes98: each type only when its reader / writer is there (as Save As lists them, saveas.py), so
 # File > Import / Export has no entry that cannot work

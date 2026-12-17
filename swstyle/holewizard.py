@@ -40,7 +40,7 @@ MESSAGE = ("Select the flat face for the holes.\n"
 
 _pending = {}
 _targets = {}  # Names can be reused before the next Positions timer fires.
-_own = set()  # sketch name -> document name, sketches whose close starts a Hole
+_tickets = {}  # Disambiguate two visits to Positions on the same sketch.
 _specs = {}    # sketch name -> the Type tab's choices (SolidWorks order)
 _timer = None
 _choices = {}  # Options belong to the current new sketch, never to the saved hole type.
@@ -56,7 +56,8 @@ class _Choices:
 
 
 def choices(sketch):
-    if _pending.get(sketch.Name) == sketch.Document.Name:
+    if (_pending.get(sketch.Name) == sketch.Document.Name
+            and _targets.get(sketch.Name) is sketch):
         return _choices.get(sketch.Name)
     return None
 
@@ -65,8 +66,16 @@ def handles(native):
     return native == NATIVE
 
 
-def forget(name):
-    """Another feature took the sketch over: no Hole follows its close."""
+def forget(name, sketch=None, keep_positions=False):
+    """Release only the page for this sketch. Type may return to the same positions."""
+    if sketch is None:
+        sketch = _editing()
+    if sketch is None or _targets.get(name) is not sketch:
+        return
+    if not keep_positions:
+        sketchstart.positions(sketch, release=True)
+        _start.pop(sketch.Document.Name, None)
+    _tickets.pop(name, None)
     _pending.pop(name, None)
     _targets.pop(name, None)
     _specs.pop(name, None)
@@ -235,7 +244,7 @@ def make_at_pick(body, obj, sub, point, spec):
 
 def _first_point(obj, sub, sketch):
     point = take_click(obj, sub)
-    if point is None or sketch is None or sketch.Name not in _own:
+    if point is None or sketchstart.positions(sketch) is None:
         return
     try:
         import Part
@@ -251,6 +260,7 @@ def finish_from_type(sketch, spec, options):
     name = sketch.Name
     _pending[name] = sketch.Document.Name
     _targets[name] = sketch
+    _tickets[name] = object()
     _specs[name] = spec
     _choices[name] = options
     _watch()
@@ -258,10 +268,16 @@ def finish_from_type(sketch, spec, options):
 
 def start_on_face(obj, sub, spec=None, options=None):
     doc = obj.Document
+    if doc is not App.ActiveDocument or doc.getObject(obj.Name) is not obj:
+        return
+    existing = obj.TypeId == SKETCH and not sub
+    before = set() if existing else {o.Name for o in doc.Objects if o.TypeId == SKETCH}
     if spec is not None and options is None:
         _start[doc.Name] = len(doc.UndoNames)   # pkg463: the wizard's steps from here undo as one
     Gui.Selection.clearSelection()
-    if obj.TypeId == SKETCH and not sub:
+    if doc is not App.ActiveDocument or doc.getObject(obj.Name) is not obj:
+        return
+    if existing:
         # Positions with a sketch picked first: that sketch opens (its points are the holes)
         Gui.getDocument(doc.Name).setEdit(obj.Name, 0)
     elif sketchstart._is_flat(obj, sub):
@@ -274,21 +290,30 @@ def start_on_face(obj, sub, spec=None, options=None):
             App.Console.PrintError("Hole Wizard: %s\n" % error)
             return
     sketch = _editing()
-    if sketch is None:
+    if (sketch is None or doc is not App.ActiveDocument or sketch.Document is not doc
+            or doc.getObject(sketch.Name) is not sketch or (existing and sketch is not obj)):
         return
-    if sketch.Name != obj.Name:
-        _own.add(sketch.Name)   # made here: an empty one is discarded on exit
+    if not existing:
+        made = [o for o in doc.Objects if o.TypeId == SKETCH and o.Name not in before]
+        if len(made) != 1 or made[0] is not sketch:
+            App.Console.PrintWarning("FreeCAD: could not identify the new hole sketch. The sketch was kept.\n")
+            return
+        sketchstart.remember_positions(sketch)
         _first_point(obj, sub, sketch)
+    elif options is None:
+        # A later use of an existing sketch cannot inherit an abandoned wizard's Cancel.
+        sketchstart.positions(sketch, release=True)
     _pending[sketch.Name] = doc.Name
     _targets[sketch.Name] = sketch
+    ticket = _tickets[sketch.Name] = object()
     if spec is not None:
         _specs[sketch.Name] = spec
-        if sketch.Name in _own and spec.get("kind") in holespec.KINDS:
+        if sketchstart.positions(sketch) is not None and spec.get("kind") in holespec.KINDS:
             _choices[sketch.Name] = options if options is not None else _Choices()
         Gui.getMainWindow().statusBar().showMessage(
             "Hole Position: click once for each hole, then exit the sketch.", 8000)
     def start_point(name=sketch.Name):
-        if _targets.get(name) is sketch and _editing() is sketch:
+        if _tickets.get(name) is ticket and _targets.get(name) is sketch and _editing() is sketch:
             Gui.runCommand("Sketcher_CreatePoint", 0)
     QtCore.QTimer.singleShot(300, start_point)
     _watch()
@@ -297,11 +322,12 @@ def start_on_face(obj, sub, spec=None, options=None):
         def page(s=sketch, sp=spec, name=sketch.Name):
             try:
                 from . import holeposition
-                if _targets.get(name) is s and _editing() is s:
+                if _tickets.get(name) is ticket and _targets.get(name) is s and _editing() is s:
                     holeposition.open_for(s, sp)
                     # hwpos-01: FreeWorks' Point tool places the holes (inference lines, model-edge snaps and their
                     # relations, as SolidWorks' Positions); the Hole Position page hosts it (HOSTS_TOOLS)
-                    Gui.runCommand("FreeWorks_Point", 0)
+                    if _tickets.get(name) is ticket and _targets.get(name) is s and _editing() is s:
+                        Gui.runCommand("FreeWorks_Point", 0)
             except Exception as error:
                 App.Console.PrintWarning("FreeCAD: Hole Position page: %s\n" % error)
         QtCore.QTimer.singleShot(500, page)
@@ -416,21 +442,22 @@ def _tick():
         doc_name = _pending.pop(name)
         doc = App.listDocuments().get(doc_name)
         _targets.pop(name, None)
+        _tickets.pop(name, None)
         spec = _specs.pop(name, None)
         options = _choices.pop(name, None)
         sketch = doc.getObject(name) if doc is not None else None
         if (sketch is None or sketch is not target or doc != App.ActiveDocument
                 or editing is not None or doc.HasPendingTransaction):
-            _own.discard(name)
+            sketchstart.positions(target, release=True)
             _start.pop(doc_name, None)
             continue
+        entry = sketchstart.positions(sketch, release=True)
         if not sketch.Geometry:
-            if name in _own:
-                sketchstart.discard(doc, name)
-            _own.discard(name)
+            if entry is not None:
+                sketchstart.discard(entry[1])
+            _start.pop(doc_name, None)
             continue
-        own = name in _own
-        _own.discard(name)
+        own = entry is not None
         if own and spec is not None:
             if options is not None and not _position_plan(sketch, options=options)[0]:
                 App.Console.PrintWarning("No hole positions selected. The sketch was kept.\n")

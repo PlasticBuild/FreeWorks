@@ -510,8 +510,7 @@ def run():
         sub = subs[-1] if subs else ""
         if entry.Object.TypeId in sketchstart.PLANES and not sub or \
                 (sub.startswith("Face") and sketchstart._is_flat(entry.Object, sub)):
-            sketchstart._sketch_on(entry.Object, sub)
-            sketchstart._then_feature(COMMAND)
+            sketchstart._sketch_on(entry.Object, sub, feature=COMMAND)
             return True
         return False
     body = sketchstart._body()

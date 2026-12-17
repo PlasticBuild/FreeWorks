@@ -21,6 +21,7 @@ def _fw_log(site, err):
         return
 
 import FreeCAD as App
+from . import scratchdoc
 
 TYPE = "PartDesign::FeaturePython"
 ICON = "FEATURES_FILLET"
@@ -190,35 +191,141 @@ def edge_radii(base, source, subs, radii, default):
 
 
 _scratch = None
+_scratch_name = None
+_members = {}
+_allocating = False
+
+
+def _private(doc, name):
+    if doc is None or not name:
+        return False
+    try:
+        if App.getDocument(name) is not doc:
+            return False
+    except NameError:
+        return False
+    return bool(getattr(doc, "Temporary", False) and not doc.FileName
+                and not getattr(doc, "Partial", False) and not getattr(doc, "Restoring", False))
+
+
+def _same_members(doc, expected):
+    objs = doc.Objects
+    return len(objs) == len(expected) and all(expected.get(o.Name) is o for o in objs)
+
+
+def _require_preview(doc, *, complete=True):
+    if doc is not _scratch or not _private(doc, _scratch_name):
+        raise RuntimeError("The preview document changed. Keep the open models for review.")
+    if complete and not _same_members(doc, _members):
+        raise RuntimeError("The preview objects changed. Start the preview again.")
+
+
+def _remember_preview(doc, *objects):
+    """Only explicit creation results and their native child objects can join the preview."""
+    _require_preview(doc, complete=False)
+    additions = {}
+    for item in objects:
+        key = item.Name
+        if doc.getObject(key) is not item or (key in _members and _members[key] is not item):
+            raise RuntimeError("A preview object was replaced.")
+        additions[key] = item
+    if not _same_members(doc, {**_members, **additions}):
+        raise RuntimeError("Another object appeared in the preview document.")
+    _members.update(additions)
+
+
+def _add_preview(doc, type_id, name):
+    _require_preview(doc)
+    item = doc.addObject(type_id, name)
+    _remember_preview(doc, item)
+    return item
+
+
+def _remove_preview(doc, item):
+    """Never remove another callback's object, even if it reused our internal name."""
+    _require_preview(doc)
+    key = next((name for name, obj in _members.items() if obj is item), None)
+    if key is None or doc.getObject(key) is not item or item.InList:
+        raise RuntimeError("Cannot safely remove this preview object.")
+    doc.removeObject(key)
+    _require_preview(doc, complete=False)
+    if doc.getObject(key) is not None or _members.get(key) is not item:
+        raise RuntimeError("The preview object changed during removal.")
+    del _members[key]
+    _require_preview(doc)
 
 
 def _scratch_doc():
-    """One hidden scratch document for the whole session, kept open: closing a document while
-    a feature's page is open ends FreeCAD's open Undo step (its Cancel would undo nothing)."""
-    global _scratch
+    """Keep the preview open. Closing it during an edit can commit the active Undo step."""
+    global _allocating
+    if _allocating:
+        raise RuntimeError("The preview is being prepared.")
+    _allocating = True
     try:
-        if _scratch is not None and _scratch.Name in App.listDocuments():
-            return _scratch
-    except Exception as _fw_err:
-        _fw_log("multiradius.py:81", _fw_err)
+        return _prepare_preview()
+    finally:
+        _allocating = False
+
+
+def _prepare_preview():
+    global _scratch, _scratch_name, _members
     active = App.ActiveDocument
-    _scratch = App.newDocument("FreeWorksMultiRadius", hidden=True, temp=True)
-    try:
-        _scratch.UndoMode = 0
-    except Exception as _fw_err:
-        _fw_log("multiradius.py:87", _fw_err)
-    _scratch.addObject("Part::Feature", "Base")
-    _scratch.addObject("Part::Fillet", "Fillet").Base = _scratch.getObject("Base")
-    _scratch.addObject("Part::Chamfer", "Chamfer").Base = _scratch.getObject("Base")
-    # A simple fillet may never need per_edge(). Mark only this newly
-    # created temporary document clean, even if the page is cancelled.
-    _not_modified(_scratch)
-    if active is not None:
-        try:
-            App.setActiveDocument(active.Name)
-        except Exception as _fw_err:
-            _fw_log("multiradius.py:95", _fw_err)
-    return _scratch
+    reuse = (_scratch is not None and _private(_scratch, _scratch_name)
+             and _same_members(_scratch, _members))
+    if reuse:
+        doc, name, members = _scratch, _scratch_name, _members
+        if getattr(doc, "Recomputing", False):
+            raise RuntimeError("The preview is still recomputing.")
+    else:
+        # FreeCAD can return an existing temporary document for a requested name.
+        before = dict(App.listDocuments())
+        name = "FreeWorksMultiRadius"
+        if name in before:
+            import uuid
+            name += "_" + uuid.uuid4().hex
+        doc = App.newDocument(name, hidden=True, temp=True)
+        if (name in before or any(obj is doc for obj in before.values())
+                or not _private(doc, name) or doc.Objects):
+            raise RuntimeError("FreeCAD did not create a separate empty preview document.")
+        members = {}
+
+    def current():
+        if (not _private(doc, name) or not _same_members(doc, members)
+                or (active is not None and not scratchdoc.is_open(active))
+                or (App.ActiveDocument is not None and App.ActiveDocument is not active
+                    and App.ActiveDocument is not doc)):
+            raise RuntimeError("A document changed while preparing the preview.")
+
+    if not reuse:
+        current()
+    align = (active is not None and active is not doc and hasattr(active, "UnitSystem")
+             and doc.UnitSystem != active.UnitSystem)
+    if reuse and not align:
+        return doc
+    if align:
+        scratchdoc.match_units(doc, active)
+        current()
+    if not reuse:
+        doc.UndoMode = 0
+        for type_id, key in (("Part::Feature", "Base"), ("Part::Fillet", "Fillet"),
+                             ("Part::Chamfer", "Chamfer")):
+            current()
+            item = doc.addObject(type_id, key)
+            members[key] = item
+            current()
+            if key != "Base":
+                item.Base = members["Base"]
+    current()
+    if active is not None and App.ActiveDocument is not active:
+        App.setActiveDocument(active.Name)
+        current()
+        if App.ActiveDocument is not active:
+            raise RuntimeError("The original model is no longer active.")
+    if not reuse:
+        _scratch, _scratch_name, _members = doc, name, members
+    _not_modified(doc)
+    _require_preview(doc)
+    return doc
 
 
 def per_edge(shape, kind, edges):
@@ -226,23 +333,31 @@ def per_edge(shape, kind, edges):
     in shape, 1-based, size 1, size 2)]. A chamfer's size 1 is on the edge's first face
     (shape.ancestorsOfType(edge, Part.Face)[0])."""
     scratch = _scratch_doc()
-    b, f = scratch.getObject("Base"), scratch.getObject(kind)
-    if f is None:       # a scratch document from before Chamfer was added
-        f = scratch.addObject("Part::" + kind, kind)
-        f.Base = b
-    b.Shape = _plain(shape)
-    f.Edges = [(i, float(r1), float(r2)) for i, r1, r2 in edges]
-    # this one feature only: the scratch document's other one (a Chamfer for a fillet) would
-    # recompute on the new base too and fill the notifier with "There are no suitable edges
-    # for chamfer or fillet" (ChatGPT F11-05)
+    if kind not in ("Fillet", "Chamfer"):
+        raise ValueError("Choose Fillet or Chamfer.")
+    b, f = _members["Base"], _members[kind]
+    if f.Base is not b:
+        raise RuntimeError("The preview feature no longer uses its original base.")
+    plain = _plain(shape)
+    rows = [(i, float(r1), float(r2)) for i, r1, r2 in edges]
+    _require_preview(scratch)
     try:
-        scratch.recompute([f])
-    except Exception:
-        scratch.recompute()
-    out = f.Shape.copy()
-    ok = f.isValid() and not out.isNull() and out.isValid()
-    b.Shape = Part_empty()
-    _not_modified(scratch)
+        b.Shape = plain
+        _require_preview(scratch, complete=False)
+        f.Edges = rows
+        _require_preview(scratch)
+        try:
+            scratch.recompute([f])
+        except Exception:
+            _require_preview(scratch)
+            scratch.recompute()
+        _require_preview(scratch)
+        out = f.Shape.copy()
+        ok = f.isValid() and not out.isNull() and out.isValid()
+    finally:
+        _require_preview(scratch)
+        b.Shape = Part_empty()
+        _not_modified(scratch)
     if ok:
         from . import filletrescue
         try:
@@ -428,9 +543,11 @@ def in_passes(shape, pairs):
 def _not_modified(doc):
     """The scratch document never asks to be saved (the close prompt lists modified ones)."""
     try:
+        _require_preview(doc)
         import FreeCADGui as Gui
-        g = Gui.getDocument(doc.Name)
+        g = Gui.getDocument(_scratch_name)
         if g is not None:
+            _require_preview(doc)
             g.Modified = False
     except Exception as _fw_err:
         _fw_log("multiradius.py:285", _fw_err)

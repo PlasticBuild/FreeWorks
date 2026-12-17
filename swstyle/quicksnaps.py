@@ -22,7 +22,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore
 
-from . import checkstate
+from . import checkstate, tickcache
+from .fwsketch import toolbase
 
 PATH = "User parameter:BaseApp/Preferences/Mod/Sketcher/Snap"
 SWITCHES = ("SnapToEndPoints", "SnapToCenterPoints", "SnapToMidpoints", "SnapToQuadrants", "SnapToIntersections",
@@ -152,11 +153,14 @@ def _refresh_tool():
 
 
 def _tool_running():
-    """A FreeWorks sketch tool is running."""
+    """Also observe cancellation of stock Sketcher tools with a picture cursor."""
     try:
-        from .fwsketch import tool
-        if tool.active() is not None:
+        if toolbase.active() is not None:
             return True
+        if not App.GuiUp:
+            return False
+        from . import nativepms
+        return nativepms._tool_running()
     except Exception as _fw_err:
         _fw_log("quicksnaps.py:129", _fw_err)
     return False
@@ -180,6 +184,41 @@ def recover():
     return True
 
 
+_POINT_PICKS = frozenset(("Point", "CenterPoint", "Midpoint", "Quadrant", "Intersection", "Nearest",
+                          "HVPoint", "Grid"))
+_LINE_START = _POINT_PICKS | {"Tangent"}
+_CIRCLE_RIM = (_LINE_START - {"Midpoint", "Quadrant"}) | {"HV", "Length"}
+
+
+def stage_keys():
+    """Picks on the 2D toolbar. None keeps other tools' existing choices."""
+    t = toolbase.active()
+    if t is None:
+        # Only one cursor lookup for the toolbar's fourteen commands.
+        return None if tickcache.get("quicksnaps.native", _tool_running) else ()
+    kind = type(t).__name__
+    if kind == "LineTool":
+        return _LINE_START if t.start is None else SNAPS
+    if kind == "CircleTool" and t.method == "center":
+        return _POINT_PICKS if t.center is None else _CIRCLE_RIM
+    if kind == "RectangleTool" and t.method == "corner":
+        return _POINT_PICKS
+    return None
+
+
+def blocked_reason(key):
+    allowed = stage_keys()
+    if allowed is None or key in allowed or key == ONE_SHOT.key:
+        return ""
+    if not allowed:
+        return "Start a sketch drawing tool such as Line or Circle first."
+    if allowed == _LINE_START:
+        return "Pick the start of the line first."
+    if allowed == _CIRCLE_RIM:
+        return "Choose a snap for the circle rim, or pick a new center."
+    return "Choose a point snap for this pick."
+
+
 def quick_snap(key):
     from .sketchextras import sketch_in_edit
     sketch = sketch_in_edit()
@@ -188,11 +227,20 @@ def quick_snap(key):
     if ONE_SHOT.key == key:
         ONE_SHOT.finish()       # pressed again: off
         return
+    reason = blocked_reason(key)
+    if reason:
+        from PySide import QtGui, QtWidgets
+        QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), reason)
+        return
     ONE_SHOT.start(key, sketch)
 
 
 class _Cmd:
     def __init__(self, key):
+        # Sketch extras install GUI observers. Resolve this only when the
+        # GUI builds its commands, outside both module import and polling.
+        from .sketchextras import sketch_in_edit
+        self._sketch_in_edit = sketch_in_edit
         self.key = key
 
     def GetResources(self):
@@ -203,8 +251,7 @@ class _Cmd:
         quick_snap(self.key)
 
     def IsActive(self):
-        from .sketchextras import sketch_in_edit
-        return sketch_in_edit() is not None
+        return self._sketch_in_edit() is not None and not blocked_reason(self.key)
 
 
 COMMANDS = ["SWStyle_QuickSnap" + k for k in SNAPS]

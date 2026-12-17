@@ -1,8 +1,12 @@
-# FreeWorks 0.5.2 release candidate 3
+# FreeWorks 0.5.3 release candidate 2, revision 1031
 
 FreeWorks adds a ribbon, feature tree, sketch tools and property panels to FreeCAD 26.3. This Windows evaluation build is for testing on copies.
 
-Read the [release notes and limitations](RELEASE-NOTES-0.5.2.md) first. Native parts, assemblies and drawings have experimental support. Keep original files and use FCStd for editable work.
+**To start FreeCAD without FreeWorks**, choose **Options > General > Switch to Stock FreeCAD... > Switch at Next Start**. Save your work, close FreeCAD normally and reopen it.
+
+**If FreeCAD exits before you can open Options**, wait until FreeCAD is closed. In the installed `Mod/FreeWorks` folder, create an empty file named `ADDON_DISABLED` next to `InitGui.py`. Use uppercase letters and no extension. Check for a hidden `.txt` suffix. Restart FreeCAD. [Find the folder and turn FreeWorks back on](docs/INSTALL.md#disable-freeworks).
+
+Read the [release notes and limitations](RELEASE-NOTES-0.5.3.md) first. Native parts, assemblies and drawings have experimental support. Keep original files and use FCStd for editable work.
 
 ## Install from source
 
@@ -13,3 +17,5 @@ For isolated testing, extract the archive so the test profile contains `Mod/Free
 Create a part and start a sketch. Try Line or Circle and type a length or diameter with an explicit unit in the left panel. See [First 15 minutes](docs/FIRST-15-MINUTES.md). Fresh profiles use Recolored FreeCAD. Choose Icons V2 — classic in Options for the earlier icon set.
 
 [License](LICENSE) · [Third-party components](THIRD-PARTY.md)
+
+Use the [bug report form](https://github.com/PlasticBuild/FreeWorks/issues/new?template=bug_report.yml) for problems. See the [field guide](docs/FEEDBACK-TEMPLATE.md) for details.

@@ -54,38 +54,31 @@ def _kept(row):
     return optionspages.stored(row[0], row[1], row[2])
 
 
-def _shell():
-    try:
-        from . import shell
-        return shell.shell()
-    except Exception:
-        return None
-
-
 def draw_style():
-    """'wireframe' (Wireframe, Hidden Lines Visible), 'hlr' (Hidden line) or 'shaded'."""
+    """Classify the active display style for the selection options."""
     try:
         from . import hlv
-        if hlv.active():
+        mode = hlv.HIDDEN.mode
+        # Both hidden-line overlays use the same native No Shading action.
+        if mode in ("hlv", "wf"):
             return "wireframe"
-    except Exception as _fw_err:
-        _fw_log("optionsextras5.py:71", _fw_err)
-    try:
-        mode = Gui.ActiveDocument.ActiveView.getViewer().getOverrideMode()
-        if mode == "Wireframe":
-            return "wireframe"
-        if mode == "Hidden Line":
+        if mode == "hlr":
             return "hlr"
-        if mode:
+        if mode in ("swe", "shd"):
             return "shaded"
     except Exception as _fw_err:
-        _fw_log("optionsextras5.py:81", _fw_err)
-    sh = _shell()
-    index = sh.draw_style_index() if sh is not None else None
-    if index == 2:
-        return "wireframe"
-    if index == 3:
-        return "hlr"
+        _fw_log("optionsextras5.py:71", _fw_err)
+    # On 26.3 the viewer has no getOverrideMode. Read the live action
+    # instead of throwing an exception on each selection.
+    if Gui is not None:
+        try:
+            actions = Gui.Command.get("Std_DrawStyle").getAction()
+            if actions[2].isChecked():
+                return "wireframe"
+            if actions[3].isChecked():
+                return "hlr"
+        except Exception as err:
+            _fw_log("optionsextras5.draw_style", err)
     return "shaded"
 
 

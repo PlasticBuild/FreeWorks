@@ -2,11 +2,14 @@ name: Bug report
 description: Something does not work as expected
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: "Use one form per problem. Enter each answer in its own field. Reports are public. Remove private paths, names and model data before attaching anything."
   - type: input
     id: freecad
     attributes:
       label: FreeCAD version
-      description: Help > About > Copy to clipboard, or just the version number.
+      description: Enter just the version from Help > About FreeCAD.
       placeholder: "26.3.0"
     validations:
       required: true
@@ -14,14 +17,22 @@ body:
     id: addon
     attributes:
       label: FreeWorks version
-      placeholder: "0.5.0-rc1"
+      description: Include the candidate or revision when known.
+      placeholder: "0.5.3 RC2"
     validations:
       required: true
   - type: input
     id: system
     attributes:
-      label: Operating system and graphics card
-      placeholder: "Windows 11, NVIDIA RTX 3060"
+      label: Operating system and version
+      placeholder: "Windows 11 24H2 or Lubuntu 26.04.1"
+    validations:
+      required: true
+  - type: input
+    id: graphics
+    attributes:
+      label: Graphics card
+      description: Optional. Useful for display problems.
   - type: textarea
     id: steps
     attributes:
@@ -47,5 +58,5 @@ body:
     id: log
     attributes:
       label: Report view lines
-      description: View > Panels > Report view; switch on Log messages, repeat the step, and paste lines with errors or starting with "FreeWorks". This box is formatted as code automatically.
+      description: View > Panels > Report view. Switch on Log messages, repeat the step, and paste lines with errors or starting with "FreeWorks". This box is formatted as code automatically.
       render: text

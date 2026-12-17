@@ -190,6 +190,8 @@ class AssemblyBody:
 
 def save(doc, path, mode="All components", preserve=False):
     """Writes the assembly of doc as a part file at path. Returns the number of bodies written."""
+    from . import saveas
+    saveas._require_native_target(path)
     import Part
     asm = assembly_of(doc)
     if asm is None:

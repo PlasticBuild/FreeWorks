@@ -84,7 +84,7 @@ class Indicator(QtWidgets.QLabel):
 
 # our SolidWorks 2026 status bar, right end: Editing Part, Simplified Interface, the units (IPS with its arrow),
 # then Tags and the last icon. These are the names of the ones FreeWorks has, in that order.
-ORDER = ("FW_AssemblyStatus", "SWStatusInfo", "SWSimplifiedInterface", "SWUnits", "SWStatusTags", "SWRebuildIndicator", "SWFeedbackPill", "SWQuickTipsButton")
+ORDER = ("FW_AssemblyStatus", "SWStatusInfo", "SWSimplifiedInterface", "FWMouseNavigation", "SWUnits", "SWStatusTags", "SWRebuildIndicator", "SWFeedbackPill", "SWQuickTipsButton")
 
 
 def order():

@@ -1925,10 +1925,17 @@ class StatusInfo(QtWidgets.QLabel):
             text = ""
         if sketching != self.fast.isActive():
             self.fast.start() if sketching else self.fast.stop()
-        if text != self.plain:
+        changed = text != self.plain
+        if changed:
             self.plain = text
             self.setText(self._markup(text))
         self._hold_width(sketching)
+        # Qt can repaint the new measurement before the queued status-bar
+        # layout has widened its label. Keep the controls anchored on the right.
+        if changed and self.isVisible() and self.width() < self.sizeHint().width():
+            bar = self.parentWidget()
+            if isinstance(bar, QtWidgets.QStatusBar) and bar.layout() is not None:
+                bar.layout().activate()
 
     def _hold_width(self, sketching):
         """SolidWorks: while a sketch is open the coordinates change at every move and "Editing Sketch1" stays
@@ -2281,6 +2288,16 @@ class UnitsButton(QtWidgets.QToolButton):
                            "QToolButton#SWUnits { padding-left: 6px; padding-right: 34px; }")
         self._known = None
         self.refresh()
+
+    def sizeHint(self):
+        # Reserve the widest system at the current font and style. The
+        # neighboring "Editing Part" should not jump when a tab uses IPS.
+        hint = super().sizeHint()
+        metrics = self.fontMetrics()
+        width = lambda text: metrics.size(Qt.TextShowMnemonic, text).width()
+        widest = max(width(label) for label in ("MMGS", "IPS", "CGS", "MKS", "Custom"))
+        hint.setWidth(hint.width() + max(0, widest - width(self.text())))
+        return hint
 
     def paintEvent(self, event):
         super().paintEvent(event)

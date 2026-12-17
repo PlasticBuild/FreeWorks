@@ -279,6 +279,36 @@ def styled(sketch, index):
 
 
 # --------------------------------------------------------------------------- on the sketch itself
+def _clear_arrows(label, constraint, field, pixel, previous):
+    """Allow short native dimensions to move outside their arrows on zoom.
+
+    Only adjust the view node. Leave the actual label coordinates, text,
+    precision, drag handles and Undo stack under Sketcher's control.
+    """
+    if field.getNum() != 1 or str(label.datumtype.get()) not in ("DISTANCE", "DISTANCEX", "DISTANCEY"):
+        return
+    position = label.getField("param2")
+    if position is None:
+        return
+    saved = float(constraint.LabelPosition)
+    half = abs(float(constraint.Value)) * 0.5
+    if not math.isfinite(saved) or abs(saved) > 1e10 or not 0 < half < 1e10:
+        return
+    font = max(13.0, float(label.size.getValue()))
+    margin = pixel * font * (1.1 + 0.38 * len(str(field[0])))
+    current = position.getValue()
+    if (not math.isclose(current, saved, rel_tol=1e-6, abs_tol=pixel * 0.1)
+            and (previous is None or not math.isclose(current, previous, rel_tol=1e-6, abs_tol=pixel * 0.1))):
+        return  # a native drag or another renderer owns the current value
+    target = saved
+    if abs(abs(saved) - half) < margin:
+        target = math.copysign(half + margin, saved)
+    # Coin stores the field as a float. Avoid repainting for rounding noise.
+    if not math.isclose(position.getValue(), target, rel_tol=1e-6, abs_tol=pixel * 0.1):
+        position.setValue(target)
+    return target if target != saved else None
+
+
 class Labels(QtCore.QObject):
     """Writes each styled dimension's SolidWorks text (precision, tolerance, text around <DIM>,
     dual units) into its label in the sketch, so the sketch shows it as SolidWorks does. The
@@ -314,7 +344,7 @@ class Labels(QtCore.QObject):
         # ("64.9106"); SolidWorks draws the document's (Units decimals, "64.91"). Plain numbers are
         # rewritten too, not only dimensions with settings of their own.
         plain = _hide_units()
-        if not plain and not getattr(self, "angles", False) and not (getattr(sketch, PROPERTY, "") or "").strip("{} "):
+        if not sketch.ConstraintCount:
             return
         try:
             from pivy import coin
@@ -370,6 +400,10 @@ class Labels(QtCore.QObject):
                     text = cache[key] = text_of(snap, k)
                 return text
 
+            from . import dimdisplay
+            pixel = dimdisplay._pixel(view)
+            if changed or not hasattr(self, "_arrow_offsets"):
+                self._arrow_offsets = {}
             for n in range(paths.getLength()):
                 path = paths[n]
                 if path.getLength() < 2:
@@ -380,6 +414,12 @@ class Labels(QtCore.QObject):
                 field = path.getTail().getField("string")
                 if field is None:
                     continue
+                if cons[k].Type in ("Distance", "DistanceX", "DistanceY"):
+                    try:
+                        self._arrow_offsets[k] = _clear_arrows(
+                            path.getTail(), cons[k], field, pixel, self._arrow_offsets.get(k))
+                    except Exception as error:
+                        _fw_log("dimensionpm.py:arrow-clearance", error)
                 name = cons[k].Name or ""
                 own = name in own_names
                 if name in edges and cons[k].Type == "Distance":

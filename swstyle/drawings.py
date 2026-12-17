@@ -954,46 +954,81 @@ TEMP_ROOT = None   # checks: where new drawings are kept until their first Save 
 
 
 # --------------------------------------------------------------------------- a new drawing before its first Save
+def _holding_root():
+    return TEMP_ROOT or os.path.join(App.getUserAppDataDir(), "FreeWorks", "Unsaved")
+
+
 def temp_dir():
-    import os
-    import time
-    root = TEMP_ROOT or os.path.join(App.getUserAppDataDir(), "FreeWorks", "Unsaved")
-    d = os.path.join(root, time.strftime("%Y%m%d-%H%M%S") + "-%d" % (int(time.time() * 1000) % 1000))
-    os.makedirs(d, exist_ok=True)
-    return d
+    import tempfile
+    root = _holding_root()
+    os.makedirs(root, exist_ok=True)
+    return tempfile.mkdtemp(prefix="Drawing-", dir=root)
+
+
+def _file_key(path):
+    return os.path.normcase(os.path.realpath(path)) if path else ""
+
+
+def _holding_stamp(path):
+    from .optionsextras2 import _copy_stamp
+    parent = os.path.dirname(path)
+    if _file_key(os.path.dirname(parent)) != _file_key(_holding_root()):
+        raise OSError("Holding folder is outside the temporary drawing location")
+    return _copy_stamp(parent), _copy_stamp(path)
+
+
+def _owned(doc):
+    entry = _TEMP.get(doc.Name)
+    return entry if entry and entry[0] is doc else None
+
+
+def _drawing_file(doc):
+    # A translated or user-supplied label can include path separators.
+    label = "".join("_" if c in '\\/:*?"<>|' or ord(c) < 32 else c for c in (doc.Label or doc.Name))
+    label = label.strip(" .") or "Drawing"
+    device = label.partition(".")[0].rstrip().upper()
+    if (device in ("AUX", "CON", "PRN", "NUL") or
+            (len(device) == 4 and device[:3] in ("COM", "LPT") and device[3].isdigit())):
+        label = "_" + label
+    if label.lower().endswith(".fcbak"):
+        # Generated holding and suggested names only. Keep the model label intact.
+        label += "-working"
+    return label + ".FCStd"
 
 
 def is_temp(doc):
-    return bool(getattr(doc, "SWTempDrawing", ""))
+    return bool(temp_path(doc))
 
 
 def temp_save(doc):
-    ""
-
-
-    import os
-    path = os.path.join(temp_dir(), (doc.Label or doc.Name) + ".FCStd")
-    if "SWTempDrawing" not in doc.PropertiesList:
+    """Create a private holding file. Only a live session record can authorize cleanup."""
+    name = doc.Name
+    current = _owned(doc)
+    if current and _file_key(doc.FileName) == _file_key(current[1]):
+        return current[1]
+    path = os.path.join(temp_dir(), _drawing_file(doc))
+    if "SWTempDrawing" not in doc.PropertiesList and hasattr(doc, "addProperty"):
         doc.addProperty("App::PropertyString", "SWTempDrawing", "FreeCAD",
-                        "holding file of a drawing not saved yet") if hasattr(doc, "addProperty") else None
+                        "holding file of a drawing not saved yet")
     label = doc.Label
-    _SAVING.append(doc.Name)
+    _SAVING.append(name)
     try:
-        try:
+        if "SWTempDrawing" in doc.PropertiesList:
             doc.SWTempDrawing = path
-        except Exception as _fw_err:
-            _fw_log("drawings.py:744", _fw_err)
-        doc.saveAs(path)
+        if (doc.saveAs(path) is False or App.listDocuments().get(name) is not doc
+                or _file_key(doc.FileName) != _file_key(path) or not os.path.getsize(path)):
+            raise OSError("Could not create the drawing holding file")
+        _TEMP[name] = (doc, path, _holding_stamp(path))
     finally:
-        _SAVING.remove(doc.Name)
-    doc.Label = label
-    _TEMP[doc.Name] = path
-    _modified(doc)
+        _SAVING.remove(name)
+        if App.listDocuments().get(name) is doc:
+            doc.Label = label
+            _modified(doc)
     return path
 
 
 _SAVING = []
-_TEMP = {}
+_TEMP = {}       # document name -> (owner, private path, directory and file identity)
 
 
 def _modified(doc):
@@ -1023,7 +1058,27 @@ def _modified(doc):
 
 
 def temp_path(doc):
-    return _TEMP.get(doc.Name) or getattr(doc, "SWTempDrawing", "") or ""
+    entry = _owned(doc)
+    path = entry[1] if entry else getattr(doc, "SWTempDrawing", "")
+    if not path or _file_key(doc.FileName) != _file_key(path):
+        return ""
+    if not entry:
+        # A reopened drawing may need Save As, but a stored path must never
+        # grant permission to overwrite or remove a previous session's file.
+        try:
+            _holding_stamp(path)
+        except (OSError, ValueError):
+            return ""
+    return path
+
+
+def _first_origin(doc):
+    """Only the explicit first-save flow may resume an unconfirmed move.
+    Autosave must still require a real private file at the current path.
+    """
+    from . import saveas
+    pending = saveas._unconfirmed(doc)
+    return pending.holding if pending and pending.holding else temp_path(doc)
 
 
 def _save_as_first(doc_name):
@@ -1034,7 +1089,7 @@ def _save_as_first(doc_name):
     except Exception as _fw_err:
         _fw_log("drawings.py:814", _fw_err)
         return False
-    if not temp_path(doc):
+    if not _first_origin(doc):
         return True
     if doc_name in _ASKING:
         return False                # its Save As box is open already (a second Save while it is up)
@@ -1049,37 +1104,108 @@ _ASKING = []
 
 
 def _first_box(doc, start):
-    ""
+    """Keep the accepted filter, save mode and reference options with the chosen path."""
 
     try:
         from . import saveas
-        box, _types = saveas.save_dialog(doc)
+        box, types = saveas.save_dialog(doc)
+        box._fw_first_source = (id(doc), doc.FileName, box.description.text())
     except Exception as error:
         App.Console.PrintLog("FreeCAD: Save As box: %s\n" % error)
         path, _ = QtWidgets.QFileDialog.getSaveFileName(Gui.getMainWindow(), "Save As", start,
                                                         "FreeCAD document (*.FCStd)")
-        return path
+        return path, None
     box.setDirectory(os.path.dirname(start) or os.path.expanduser("~"))
     box.selectFile(os.path.splitext(os.path.basename(start))[0])
     if not box.exec():
-        return ""
+        return "", None
     files = box.selectedFiles()
     path = files[0] if files else ""
-    try:
-        if path and box.description.text() != (doc.Comment or ""):
-            doc.Comment = box.description.text()
-    except Exception as _fw_err:
-        _fw_log("drawings.py:823", _fw_err)
-    return path
+    return path, (box, types)
+
+
+def _write_first(doc, path, old, ticket, *, with_refs=False):
+    """Bind the editable file once and persist its drawing links before allowing Close."""
+    from . import filecmds, filelock, saveas, scratchdoc
+    saveas._require_native_target(path)
+    if (not old or not scratchdoc.is_open(doc) or _first_origin(doc) != old
+            or filecmds._pack_ticket(path, set()) != ticket):
+        raise OSError("The drawing, assembly or destination changed. Choose the file again.")
+    key = doc.Name
+    if "SWTempDrawing" in doc.PropertiesList:
+        doc.SWTempDrawing = ""
+    # Assembly saves have their own interrupted-write registry. Observe a
+    # drawing across each write without counting intentional XSource changes.
+    import sys
+    assembly = sys.modules.get(__package__ + ".asmpm")
+    held = getattr(assembly, "HELD", {}).get(key)
+    prior = saveas._reference_retry(doc)
+
+    def protect_drawing(error):
+        # The first file may have no usable XSource. A refused second
+        # write can fail before the observer ever reaches finish().
+        current = saveas._REFERENCE_RETRIES.get(key)
+        if (scratchdoc.is_open(doc) and (current is None or current is prior)
+                and old and _file_key(path) != _file_key(old)):
+            source = prior[2] if prior else old
+            earlier = getattr(prior, "earlier", ())
+            if prior and prior[1] not in (source, old, *earlier):
+                earlier += (prior[1],)
+            # Check the live binding even if the partial file has disappeared.
+            if saveas._protect_reference_parent(doc, path, source, holding=old, earlier=earlier):
+                raise saveas._ReviewWrite(
+                    "The drawing links could not be confirmed. "
+                    "Keep the original files. Use File > Save As with a new name "
+                    "and check the drawing views before closing.\n\n%s" % error) from error
+
+    if held is not None and held[0] is doc:
+        saveas._save_model_as(doc, path, with_refs=with_refs, first_path=old)
+    else:
+        with saveas._WriteWatch(doc) as watch:
+            saveas._save_model_as(doc, path, with_refs=with_refs, first_path=old)
+            try:
+                watch.finish(path)
+            except saveas._ReviewWrite as error:
+                protect_drawing(error)
+                raise
+    if App.listDocuments().get(key) is not doc or not saveas._bound_to_file(doc, path):
+        raise OSError("FreeCAD did not complete the first save.")
+    # Re-bind external references relative to the chosen destination.
+    relinked = False
+    for obj in doc.Objects:
+        xs = list(getattr(obj, "XSource", []) or [])
+        if xs:
+            obj.XSource = []
+            obj.XSource = xs
+            relinked = True
+    if relinked:
+        try:
+            if (not scratchdoc.is_open(doc) or not saveas._bound_to_file(doc, path)
+                    or filecmds.is_read_only(doc) or not filelock.save_over_ok(doc)
+                    or not scratchdoc.is_open(doc) or not saveas._bound_to_file(doc, path)
+                    or filecmds.is_read_only(doc)):
+                raise OSError("FreeCAD did not save the drawing links.")
+            # Start a fresh watch after the intentional XSource updates.
+            with saveas._WriteWatch(doc) as watch:
+                if doc.save() is False:
+                    raise OSError("FreeCAD did not save the drawing links.")
+                if not scratchdoc.is_open(doc) or not saveas._bound_to_file(doc, path):
+                    raise OSError("The drawing changed while saving its links.")
+                watch.finish(path)
+        except Exception as error:
+            protect_drawing(error)
+            raise
 
 
 def _ask_first(doc):
-    start = doc.Label + ".FCStd"
+    from . import filecmds, saveas
+    key, old = doc.Name, _first_origin(doc)
+    start = _drawing_file(doc)
     for v in doc.Objects:
         from . import drawviews as DV
         for o in DV.xsource(v):
             if o.Document is not doc and o.Document.FileName:
-                start = os.path.join(os.path.dirname(o.Document.FileName), doc.Label + ".FCStd")
+                start = os.path.join(os.path.dirname(o.Document.FileName), _drawing_file(doc))
                 break
     # a drawing named after its part would get the part's own file name (both are .FCStd): never offer that
     if _taken(start, doc):
@@ -1089,70 +1215,103 @@ def _ask_first(doc):
             n += 1
             start = "%s %d.FCStd" % (stem, n)
     while True:
+        accepted = None
         if SAVE_AS_HOOK is not None:
             path = SAVE_AS_HOOK(start)
         else:
-            path = _first_box(doc, start)
-        if not path:
-            _modified(doc)          # still not saved anywhere of the user's choosing
+            path, accepted = _first_box(doc, start)
+        if App.listDocuments().get(key) is not doc or _first_origin(doc) != old:
             return False
+        if not path:
+            _modified(doc)
+            return False
+        if accepted:
+            box, types = accepted
+            selected = next((t for t in types if t[0] == box.selectedNameFilter()), None)
+            if selected is None or box.save_mode.checkedId() not in (0, 1, 2):
+                _modified(doc)
+                QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", "Select a file type and save mode.")
+                return False
+            editable = selected[2] == "native" or selected[2] in saveas.TEMPLATE_WRITERS
+            if not editable or box.save_mode.checkedId() != 0:
+                # An export or copy never authorizes closing the unsaved working document.
+                try:
+                    if saveas.save_as(doc, _accepted=accepted):
+                        App.Console.PrintMessage("FreeCAD: the original document still needs to be saved.\n")
+                finally:
+                    if App.listDocuments().get(key) is doc and _first_origin(doc) == old:
+                        _modified(doc)
+                return False
+        raw = path
         if not path.lower().endswith(".fcstd"):
             path += ".FCStd"
-        if not _taken(path, doc):
-            break
-        msg = "%s is the file of an open document (%s). Choose another name for the drawing." % (
-            os.path.basename(path), _taken(path, doc))
+        other = _taken(path, doc)
+        if _file_key(old) == _file_key(path):
+            msg = "Choose a location outside the temporary drawing file."
+        elif other:
+            msg = "%s belongs to an open document (%s). Choose another name." % (os.path.basename(path), other)
+        elif raw != path and os.path.lexists(path):
+            msg = "%s already exists. Select the full file name to confirm replacement." % os.path.basename(path)
+        else:
+            try:
+                saveas._require_native_target(path)
+                ticket = filecmds._pack_ticket(path, set())
+                break
+            except (OSError, ValueError) as error:
+                msg = str(error)
         if SAVE_AS_HOOK is not None:
             App.Console.PrintWarning("FreeCAD: " + msg + "\n")
             _modified(doc)
             return False
         QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", msg)
         start = path
-    old = temp_path(doc)
-    _TEMP.pop(doc.Name, None)
+    entry = _owned(doc)
+    _SAVING.append(key)
     try:
-        doc.SWTempDrawing = ""
-    except Exception as _fw_err:
-        _fw_log("drawings.py:867", _fw_err)
-    doc.saveAs(path)
-    # the links to the part keep the path they had from the holding file: set them again and save once more
-    relinked = False
-    for o in doc.Objects:
-        try:
-            xs = list(getattr(o, "XSource", []) or [])
-        except Exception as _fw_err:
-            _fw_log("drawings.py:903", _fw_err)
-            continue
-        if xs:
-            o.XSource = []
-            o.XSource = xs
-            relinked = True
-    if relinked:
-        _SAVING.append(doc.Name)
-        try:
-            doc.save()
-        finally:
-            _SAVING.remove(doc.Name)
-    try:
-        # App's save leaves the GUI document "modified" (title asterisk, Save prompt on close: ChatGPT C13-01)
-        Gui.getDocument(doc.Name).Modified = False
-    except Exception as _fw_err:
-        _fw_log("drawings.py:890", _fw_err)
-    try:
-        if old and os.path.isfile(old):
-            os.remove(old)
-            os.rmdir(os.path.dirname(old))
-    except Exception as _fw_err:
-        _fw_log("drawings.py:896", _fw_err)
+        if accepted:
+            def write_primary(owner, target):
+                if owner is not doc or _file_key(target) != _file_key(path):
+                    raise OSError("The selected file changed during Save As.")
+                _write_first(doc, target, old, ticket, with_refs=box.include_refs.isChecked())
+
+            saved = saveas.save_as(doc, _accepted=accepted, _first_writer=write_primary)
+            if not saved:
+                raise OSError("The editable document was not saved completely.")
+            if App.listDocuments().get(key) is not doc:
+                # Save with references can reopen a new instance. A Close request
+                # for the original has no authority over the new document.
+                return False
+        else:
+            _write_first(doc, path, old, ticket)
+        if (App.listDocuments().get(key) is not doc or not saveas._bound_to_file(doc, path)
+                or Gui.getDocument(key).Modified):
+            raise OSError("The document changed during Save As. Check the saved file before closing.")
+    except Exception as error:
+        if App.listDocuments().get(key) is doc:
+            _modified(doc)
+            if _file_key(doc.FileName) != _file_key(old):
+                # Relinking or a second save failed after changing the path.
+                # Keep the last holding file even if this document closes.
+                if entry and _TEMP.get(key) is entry:
+                    _TEMP.pop(key)
+            elif "SWTempDrawing" in doc.PropertiesList:
+                doc.SWTempDrawing = old
+        App.Console.PrintWarning("FreeCAD: Save As: %s\n" % error)
+        return False
+    finally:
+        _SAVING.remove(key)
+    if entry and _TEMP.get(key) is entry:
+        _TEMP.pop(key)
+        _drop_holding(entry)
     return True
 
 
 def _taken(path, doc):
     """The label of another open document whose file is path, else ''."""
-    p = os.path.normcase(os.path.abspath(path))
+    p = _file_key(path)
     for o in App.listDocuments().values():
-        if o is not doc and o.FileName and os.path.normcase(os.path.abspath(o.FileName)) == p:
-            return o.Label
+        if o is not doc and o.FileName and _file_key(o.FileName) == p:
+            return o.Label or o.Name
     return ""
 
 
@@ -1162,70 +1321,70 @@ def save_as_first(doc):
 
 
 class _SaveWatch:
-    ""
-
     def slotFinishSaveDocument(self, doc, path):
         try:
-            if doc.Name in _SAVING:
+            if doc.Name in _SAVING or not path:
                 return
             temp = temp_path(doc)
-            if temp and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(temp)):
-                QtCore.QTimer.singleShot(0, lambda n=doc.Name: _save_as_first(n))
+            if temp and _file_key(path) == _file_key(temp):
+                entry = _owned(doc)
+                if entry:
+                    _TEMP[doc.Name] = (doc, temp, _holding_stamp(temp))
+                from .restorehook import later_in_document
+                later_in_document(doc, 0, _save_as_first)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: first save: %s\n" % error)
 
-
     def slotDeletedDocument(self, doc):
-        ""
-
         try:
-            path = temp_path(doc)
-            _TEMP.pop(doc.Name, None)
-            if path and doc.Name not in _SAVING:
-                QtCore.QTimer.singleShot(500, lambda p=path: _drop_holding(p))
-        except Exception as _fw_err:
-            _fw_log("drawings.py:937", _fw_err)
+            entry = _owned(doc)
+            if entry:
+                _TEMP.pop(doc.Name)
+                if doc.Name not in _SAVING:
+                    QtCore.QTimer.singleShot(500, lambda: _drop_holding(entry))
+        except Exception as error:
+            _fw_log("drawings.py:close holding", error)
 
 
-def _drop_holding(path):
-    for name in App.listDocuments().values():
-        try:
-            if os.path.normcase(os.path.abspath(name.FileName)) == os.path.normcase(os.path.abspath(path)):
-                return          # reopened meanwhile
-        except Exception as _fw_err:
-            _fw_log("drawings.py:946", _fw_err)
+def _drop_holding(entry):
+    """Remove only our unchanged file. Leave backups and any other siblings in place."""
+    _owner, path, stamp = entry
     try:
-        root = os.path.normcase(os.path.abspath(TEMP_ROOT or os.path.join(App.getUserAppDataDir(), "FreeWorks",
-                                                                          "Unsaved")))
-        if not os.path.normcase(os.path.abspath(path)).startswith(root):
-            return              # only ever a holding file of ours
-        for f in (path, path + ".bak", os.path.splitext(path)[0] + ".FCBak"):
-            if os.path.isfile(f):
-                os.remove(f)
-        d = os.path.dirname(path)
-        if os.path.isdir(d) and not os.listdir(d):
-            os.rmdir(d)
-    except Exception as error:
-        App.Console.PrintLog("FreeCAD: holding file left: %s\n" % error)
+        if stamp != _holding_stamp(path):
+            return
+        if any(_file_key(other.FileName) == _file_key(path) for other in App.listDocuments().values()):
+            return
+        os.unlink(path)
+        parent = os.path.dirname(path)
+        if not os.listdir(parent):
+            os.rmdir(parent)
+    except (OSError, ValueError, RuntimeError) as error:
+        _fw_log("drawings.py:holding file left", error)
 
 
 def autosave_holding():
-    """Auto-recover for new drawings: each one still in its holding file is saved there quietly (FreeCAD's
-    own auto-recovery interval), and stays marked unsaved."""
+    """Save only a still-owned holding file and keep its Save As prompt."""
     n = 0
-    for doc in list(App.listDocuments().values()):
+    for name, doc in list(App.listDocuments().items()):
         try:
-            if not temp_path(doc) or not Gui.getDocument(doc.Name).Modified:
+            entry = _owned(doc)
+            if not entry or not temp_path(doc) or not Gui.getDocument(name).Modified:
                 continue
-            _SAVING.append(doc.Name)
+            if entry[2] != _holding_stamp(entry[1]):
+                continue
+            _SAVING.append(name)
             try:
-                doc.save()
+                if doc.save() is False:
+                    raise OSError("The holding file was not saved.")
+                if App.listDocuments().get(name) is doc and _TEMP.get(name) is entry:
+                    _TEMP[name] = (doc, entry[1], _holding_stamp(entry[1]))
+                    n += 1
             finally:
-                _SAVING.remove(doc.Name)
-            _modified(doc)
-            n += 1
+                _SAVING.remove(name)
+                if App.listDocuments().get(name) is doc:
+                    _modified(doc)
         except Exception as error:
-            App.Console.PrintLog("FreeCAD: auto-recover of %s: %s\n" % (doc.Name, error))
+            App.Console.PrintLog("FreeCAD: auto-recover of %s: %s\n" % (name, error))
     return n
 
 
@@ -1251,17 +1410,19 @@ def saved_source(doc, drawing=None):
     from . import newdoc
     if not newdoc._saved(doc, "a drawing view"):
         return False
-    if drawing is not None and not drawing.FileName:
+    if drawing is None:
+        return source_ready(doc)
+    from . import saveas, scratchdoc
+    if not scratchdoc.is_open(drawing):
+        return False
+    if not drawing.FileName:
         if SAVE_PATH:
-            drawing.saveAs(SAVE_PATH)
-            try:
-                # App's save leaves the GUI document "modified" (title asterisk, Save prompt on close: ChatGPT C13-01)
-                Gui.getDocument(drawing.Name).Modified = False
-            except Exception as _fw_err:
-                _fw_log("drawings.py:1011", _fw_err)
+            if not save_new_link_target(drawing, SAVE_PATH):
+                return False
         else:
             temp_save(drawing)
-    return bool(doc.FileName) and (drawing is None or bool(drawing.FileName))
+    return (source_ready(doc) and scratchdoc.is_open(drawing)
+            and saveas._bound_to_file(drawing, drawing.FileName))
 
 
 def link_source(view, shapes):
@@ -3537,9 +3698,11 @@ SAVE_FIRST_ANSWER = [None]      # checks: "save" / "cancel" answers the box with
 
 
 def save_source_first(source):
-    ""
-
-    if source is None or source.FileName:
+    """Check the original model before starting the drawing."""
+    from . import scratchdoc
+    if not scratchdoc.is_open(source):
+        return False
+    if source_ready(source):
         return True
     box = QtWidgets.QMessageBox(Gui.getMainWindow())
     box.setObjectName("FW_SaveSource")
@@ -3561,31 +3724,69 @@ def save_source_first(source):
     return save_model(source)
 
 
+def source_ready(source):
+    """Only link to the original open model with a usable, permanent file."""
+    from . import saveas, scratchdoc
+    return (scratchdoc.is_open(source) and not temp_path(source) and not saveas._reference_retry(source)
+            and saveas._bound_to_file(source, source.FileName))
+
+
 def save_model(source):
-    ""
-
-
+    """Save and Insert requires a successful save of this editable document."""
+    from . import saveas, scratchdoc
+    if not scratchdoc.is_open(source):
+        return False
+    name, label, previous = source.Name, source.Label, source.FileName
+    gui = Gui.getDocument(name) if App.GuiUp else None
+    dirty = bool(gui and gui.Modified)
+    complete = False
     try:
-        App.setActiveDocument(source.Name)
-        Gui.ActiveDocument = Gui.getDocument(source.Name)
-    except Exception as _fw_err:
-        _fw_log("drawings.py:2799", _fw_err)
-    try:
-        from . import saveas
-        if SAVE_AS_HOOK is not None:
-            path = SAVE_AS_HOOK(source.Label + ".FCStd")
-            if path:
-                saveas.save_as(source, path, saveas.save_types(source)[0][0])
+        App.setActiveDocument(name)
+        if gui is not None:
+            Gui.ActiveDocument = gui
+        if App.listDocuments().get(name) is not source:
+            return False
+        if _first_origin(source):
+            complete = bool(save_as_first(source) and source_ready(source))
         else:
-            saveas.save_as(source)
+            if SAVE_AS_HOOK is not None:
+                path = SAVE_AS_HOOK(_drawing_file(source))
+                if not path or App.listDocuments().get(name) is not source:
+                    return False
+                written = saveas.save_as(source, path, saveas.save_types(source)[0][0])
+            else:
+                written = saveas.save_as(source)
+            complete = bool(written and source_ready(source) and saveas._bound_to_file(source, written))
+            if written and not complete:
+                App.Console.PrintWarning("FreeCAD: save the editable model before inserting a view or component.\n")
+        return complete
     except Exception as error:
-        App.Console.PrintError("FreeCAD: %s not saved: %s\n" % (source.Label, error))
+        App.Console.PrintError("FreeCAD: %s not saved: %s\n" % (label, error))
+        return False
+    finally:
+        # A failed Save As can change FileName. It cannot certify the model
+        # or justify clearing a new edit made while the dialog was open.
+        if (not complete and gui is not None and App.listDocuments().get(name) is source
+                and (dirty or source.FileName != previous)):
+            gui.Modified = True
+
+
+def save_new_link_target(doc, path):
+    """An empty drawing or assembly must never replace a model while being initialized."""
+    from . import filecmds, saveas, scratchdoc
+    if not scratchdoc.is_open(doc) or not path:
+        return False
     try:
-        if source.FileName:
-            Gui.getDocument(source.Name).Modified = False
-    except Exception as _fw_err:
-        _fw_log("drawings.py:2814", _fw_err)
-    return bool(source.FileName)
+        path = os.path.abspath(path)
+        if filecmds._pack_ticket(path, set())[1] is not None:
+            raise FileExistsError("Choose an unused name for the new drawing or assembly.")
+        saveas._save_model_as(doc, path)
+        return scratchdoc.is_open(doc) and saveas._bound_to_file(doc, path)
+    except Exception as error:
+        if App.GuiUp and scratchdoc.is_open(doc):
+            Gui.getDocument(doc.Name).Modified = True
+        App.Console.PrintWarning("FreeCAD: new document could not be saved: %s\n" % error)
+        return False
 
 
 class _FitWhileOpening(QtCore.QObject):
@@ -3732,8 +3933,6 @@ def make_drawing(source=None, path=None, palette=True, template=None):
         return None
     if not save_source_first(source):
         return None
-    if not newdoc._saved(source, "a drawing"):
-        return None
     if template is None:
         try:
             from . import drawtemplates      # Default Templates > Prompt user to select document template
@@ -3743,6 +3942,8 @@ def make_drawing(source=None, path=None, palette=True, template=None):
             template = ""
         if template is None:
             return None
+    if not source_ready(source):
+        return None
     if template:
         from . import drawtemplates      # a drawing template: its sheets, format and properties
         doc = drawtemplates.open_drawing_template(template)
@@ -3752,14 +3953,12 @@ def make_drawing(source=None, path=None, palette=True, template=None):
         doc = App.newDocument(name)
         doc.Label = name
     if path:
-        doc.saveAs(path)
-        try:
-            # App's save leaves the GUI document "modified" (title asterisk, Save prompt on close: ChatGPT C13-01)
-            Gui.getDocument(doc.Name).Modified = False
-        except Exception as _fw_err:
-            _fw_log("drawings.py:2875", _fw_err)
+        if not save_new_link_target(doc, path):
+            return None
     else:
         temp_save(doc)
+    if not source_ready(source):
+        return None
     set_made_from(doc, source)
     if template:
         fill_template_views(doc, source)
@@ -3786,13 +3985,17 @@ def make_drawing(source=None, path=None, palette=True, template=None):
         try:
             from . import drawpalette
             drawpalette.note_source(source)
+            from . import restorehook
+            def show_source(name):
+                if App.ActiveDocument is doc:
+                    _palette_for(name)
             for ms in (400, 1200, 2500):
-                QtCore.QTimer.singleShot(ms, lambda n=source.Name: _palette_for(n))
+                restorehook.later_in_document(source, ms, show_source)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: View Palette: %s\n" % error)
     if not path:
         # a holding file only: closing asks to save, Ctrl+S asks where (the sheet set-up above cleared it)
         _modified(doc)
-        QtCore.QTimer.singleShot(500, lambda: App.getDocument(doc.Name) and _modified(doc)
-                                 if doc.Name in App.listDocuments() else None)
+        from . import restorehook
+        restorehook.later_in_document(doc, 500, lambda _: _modified(doc) if temp_path(doc) else None)
     return doc

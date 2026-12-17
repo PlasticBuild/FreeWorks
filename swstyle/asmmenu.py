@@ -223,13 +223,11 @@ def open_part(comp):
     if doc is None:
         return False
     if getattr(doc, "Partial", False):
-        # an assembly opened again loads its parts only in part (FreeCAD's partial loading of linked
-        # files): Rebuild does nothing there and edits are not saved. SolidWorks' Open Part gives the
-        # whole part: load it fully
         try:
-            doc = Gui.reload(doc.Name) or App.getDocument(doc.Name)
+            doc = asmcomp.load_full_component(comp, doc)
         except Exception as error:
-            App.Console.PrintWarning("FreeCAD: Open Part: %s could not be loaded fully (%s)\n" % (doc.Label, error))
+            asmcomp._tell("Open Part", str(error))
+            return False
     gdoc = Gui.getDocument(doc.Name)
     if gdoc is None:
         return False
@@ -1747,10 +1745,9 @@ def _icon(shell, key):
         except Exception:
             icon = QtGui.QIcon()
     if icon.isNull() and native:
-        try:
-            import Assembly_rc  # noqa: F401
-        except Exception as _fw_err:
-            _fw_log("asmmenu.py:1348", _fw_err)
+        if native.startswith("Assembly_"):
+            from . import asmpm
+            return asmpm._native_icon(native)
         for name in (native, "document-open" if key == "OpenPart" else None):
             if name and QtCore.QFile.exists(":/icons/%s.svg" % name):
                 return QtGui.QIcon(":/icons/%s.svg" % name)     # (Gui.getIcon would post "Cannot find icon")

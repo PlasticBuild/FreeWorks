@@ -11,7 +11,8 @@ install() wraps the eventFilter of every FreeWorks class (one already loaded, an
 object is later handed to installEventFilter), so that the filter:
 - does nothing when the filter or the watched object is no longer valid (shiboken.isValid),
 - does nothing when the watched widget's window chain has a deleted widget in it,
-- treats a RuntimeError ("Internal C++ object already deleted") as "not handled",
+- stops delivery if a filter destroys the receiver, even on an exception,
+- treats a RuntimeError with a surviving receiver as "not handled",
 - does nothing when what it is given is not an event (PySide 6 sometimes passes a QWidgetItem).
 The filters' own code is left as it is.
 """
@@ -153,9 +154,16 @@ def _guard(cls):
             except (RuntimeError, AttributeError, TypeError):
                 return False
         try:
-            return _fn(self, obj, event)
+            handled = _fn(self, obj, event)
         except RuntimeError:
-            return False
+            handled = False
+        except Exception:
+            if _is_valid is not None and not valid(obj):
+                return True
+            raise
+        if _is_valid is not None and not valid(obj):
+            return True
+        return handled
 
     setattr(eventFilter, WRAPPED, True)
     eventFilter.__wrapped__ = fn
@@ -197,18 +205,33 @@ def _single_shot(*args, **kwargs):
     """QTimer.singleShot(ms, obj.method) from FreeWorks code: obj is made the timer's context, so
     Qt drops the call when obj is deleted before the timer fires (a widget's own delayed work after
     its PropertyManager, part or drawing closed). Other forms and other callers are left as they are."""
+    if len(args) != 2 or kwargs or not isinstance(args[0], int):
+        return _orig_single(*args, **kwargs)
     try:
-        if len(args) == 2 and not kwargs and isinstance(args[0], int):
-            fn = args[1]
-            owner = getattr(fn, "__self__", None)
-            if isinstance(owner, QtCore.QObject) and callable(fn) and \
-                    (sys._getframe(1).f_globals.get("__name__", "") or "").split(".")[0] in PACKAGES:
-                if not valid(owner):
-                    return None
-                return _orig_single(args[0], owner, fn)
-    except Exception as _fw_err:
-        _fw_log("safeguards.py:162", _fw_err)
-    return _orig_single(*args, **kwargs)
+        fn = args[1]
+        owner = getattr(fn, "__self__", None)
+        ours = (isinstance(owner, QtCore.QObject) and callable(fn)
+                and (sys._getframe(1).f_globals.get("__name__", "") or "").split(".")[0] in PACKAGES)
+    except Exception:
+        ours = False
+    if not ours:
+        return _orig_single(*args, **kwargs)
+    if not valid(owner) or QtCore.QCoreApplication.closingDown():
+        return None
+    try:
+        return _orig_single(args[0], owner, fn)
+    except TypeError:
+        # Older bindings lack the context overload. Never retry a bare method.
+        def guarded_call():
+            if QtCore.QCoreApplication.closingDown() or not valid(owner):
+                return
+            state = sys.modules.get(__package__ + ".teardown")
+            if state is None or not state.closing():
+                fn()
+        return _orig_single(args[0], guarded_call)
+    except RuntimeError as error:
+        _fw_log("safeguards.py:context-timer", error)
+        return None
 
 
 def _install_event_filter(self, filter_obj, *args):

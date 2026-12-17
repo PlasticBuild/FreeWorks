@@ -30,7 +30,7 @@ def _fw_log(site, err):
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
-from . import naming, pmboxes
+from . import naming, pmboxes, scratchdoc
 
 TYPE = "PartDesign::FeaturePython"
 COMMAND = "SWStyle_DeleteFace"
@@ -132,9 +132,11 @@ def _tangent_filling(loop, keep):
     import Part
     active = App.ActiveDocument
     tmp = None
+    made = []
     try:
-        tmp = App.newDocument("SWDeleteFaceFill", hidden=True, temp=True)
+        tmp = scratchdoc.new("SWDeleteFaceFill")
         holder = tmp.addObject("Part::Feature", "Keep")
+        made.append(holder)
         holder.Shape = Part.Compound(keep)
         held = holder.Shape
         edges, faces = [], []
@@ -145,6 +147,7 @@ def _tangent_filling(loop, keep):
             edges.append((holder, "Edge%d" % (i + 1)))
             faces.append("Face%d" % (j + 1))
         fill = tmp.addObject("Surface::Filling", "Fill")
+        made.append(fill)
         fill.BoundaryEdges = edges
         fill.BoundaryFaces = faces
         fill.BoundaryOrder = [1] * len(edges)  # 1 = G1, tangent
@@ -155,10 +158,8 @@ def _tangent_filling(loop, keep):
     except Exception:
         return None
     finally:
-        if tmp is not None:
-            App.closeDocument(tmp.Name)
-        if active is not None:
-            App.setActiveDocument(active.Name)
+        scratchdoc.close_temporary(tmp, *made)
+        scratchdoc.restore_active(active, tmp)
 
 
 def _filling(loop):

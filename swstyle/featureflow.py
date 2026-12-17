@@ -3,7 +3,7 @@
 
 FreeCAD disables every feature command while a task dialog is open, and a
 sketch in edit is a task dialog. SolidWorks keeps the features live while you
-sketch: clicking one closes the sketch first (an empty sketch is discarded),
+sketch: clicking one closes the sketch first (sketchstart handles new blank sketches),
 then starts the feature. Extrude, Cut, Revolve and the other sketch-based
 features use the sketch that was open.
 
@@ -127,35 +127,34 @@ def _is_empty(sketch):
     return not sketch.Geometry and not sketch.ExternalGeometry
 
 
-def _discard(doc, name):
-    obj = doc.getObject(name)
-    if obj is None:
-        return
-    # SolidWorks: an empty sketch closed leaves nothing. Throwing it away with a step of its own left
-    # two steps (make, delete) and Ctrl+Z brought the empty sketch back: when the newest step is the
-    # one that made it (taking it back leaves everything else as it is), that step is taken back.
+def _leave_for_feature(sketch, select):
+    """Only the sketch reset observer may retire a new, empty sketch."""
     try:
-        others = sorted(o.Name for o in doc.Objects if o.Name != name)
-        if doc.UndoCount and not getattr(doc, "HasPendingTransaction", False):
-            doc.undo()
-            if doc.getObject(name) is None and sorted(o.Name for o in doc.Objects) == others:
-                return
-            doc.redo()
-    except Exception as _fw_err:
-        _fw_log("featureflow.py:discard-undo", _fw_err)
-    if doc.getObject(name) is None:
-        return
-    obj = doc.getObject(name)
-    doc.openTransaction("Delete empty sketch")
-    try:
-        for parent in obj.InList:
-            if parent.TypeId == "PartDesign::Body":
-                parent.removeObject(obj)
-        doc.removeObject(name)
-        doc.commitTransaction()
+        doc, name = sketch.Document, sketch.Name
+        gui = Gui.ActiveDocument
+
+        def current():
+            return (doc is App.ActiveDocument and gui is Gui.ActiveDocument
+                    and App.listDocuments().get(doc.Name) is doc and Gui.getDocument(doc.Name) is gui
+                    and doc.getObject(name) is sketch)
+
+        if not current() or editing_sketch() is not sketch:
+            return False
+        holewizard.forget(name, sketch)
+        rib.forget_sketch(name)
+        sketchstart.forget_resume(doc.Name, name)
+        Gui.runCommand("Sketcher_LeaveSketch", 0)
+        if not current() or gui.getInEdit() is not None:
+            return False
+        Gui.Selection.clearSelection()
+        if not current() or gui.getInEdit() is not None:
+            return False
+        if select:
+            Gui.Selection.addSelection(sketch)
+        return current() and gui.getInEdit() is None
     except Exception as error:
-        doc.abortTransaction()
-        App.Console.PrintWarning("FreeCAD: could not delete empty sketch %s (%s)\n" % (name, error))
+        _fw_log("featureflow.py:leave-owner", error)
+        return False
 
 
 def _body_to_tip(native):
@@ -320,20 +319,11 @@ def _replace_picker(native):
                                        picker.on_face is None and picker.tool is None)
     if same:
         return True             # that very command is already waiting for its plane
-    picker.reject()
-
-    def go(tries=[20]):
-        try:
-            busy = bool(Gui.Control.activeDialog())
-        except Exception:
-            busy = False
-        if busy and tries[0] > 0:
-            tries[0] -= 1
-            QtCore.QTimer.singleShot(100, go)
-            return
-        if not run(native):
-            Gui.runCommand(native, 0)
-    QtCore.QTimer.singleShot(100, go)
+    doc, gui = App.ActiveDocument, Gui.ActiveDocument
+    if not picker.reject():
+        return True
+    if doc is App.ActiveDocument and gui is Gui.ActiveDocument:
+        _start_when_free(native, replace=True)
     return True
 
 
@@ -380,18 +370,9 @@ def run(native):
             return True
         _body_to_tip(native)
         return False
-    doc, name, empty = sketch.Document, sketch.Name, _is_empty(sketch)
-    holewizard.forget(name)
-    rib.forget_sketch(name)
-    sketchstart.forget_resume(doc.Name, name)
-    Gui.runCommand("Sketcher_LeaveSketch", 0)
-    if editing_sketch() is not None:
-        return True  # The sketch refused to close; leave everything as it is.
-    Gui.Selection.clearSelection()
-    if empty:
-        _discard(doc, name)
-    elif native in SKETCH_FEATURES:
-        Gui.Selection.addSelection(doc.getObject(name))
+    empty = _is_empty(sketch)
+    if not _leave_for_feature(sketch, not empty and native in SKETCH_FEATURES):
+        return True
     # Let the closed sketch's task panel go before the feature opens its own.
     _start_when_free(native, profile=sketch if not empty and native in ("PartDesign_Pad", "PartDesign_Pocket") else None)
     return True
@@ -498,18 +479,9 @@ def _leave_sketch_then(native):
         sketchclose.ask(native, used)
     except Exception as _fw_err:
         _fw_log("featureflow.py:leave-ask", _fw_err)
-    doc, name, empty = sketch.Document, sketch.Name, _is_empty(sketch)
-    holewizard.forget(name)
-    rib.forget_sketch(name)
-    sketchstart.forget_resume(doc.Name, name)
-    Gui.runCommand("Sketcher_LeaveSketch", 0)
-    if editing_sketch() is not None:
-        return True  # The sketch refused to close; leave everything as it is.
-    Gui.Selection.clearSelection()
-    if empty:
-        _discard(doc, name)
-    elif _insert_natives().get(native) in _SKETCH_INPUT:
-        Gui.Selection.addSelection(doc.getObject(name))
+    select = not _is_empty(sketch) and _insert_natives().get(native) in _SKETCH_INPUT
+    if not _leave_for_feature(sketch, select):
+        return True
     _start_when_free(native)
     return True
 
@@ -587,36 +559,70 @@ def handing_off(sketch):
     return any(obj is sketch for obj in _pending_profiles.values())
 
 
-def _start_when_free(native, tries=20, profile=None):
+_launch_ticket = None
+
+
+def _start_when_free(native, tries=20, profile=None, replace=False):
     """pkg108: the feature command runs once the sketch's task panel is really gone (on the PC a
     0 ms timer still found it there and FreeCAD crashed in the new command, pmsw2 Helix Boss);
     checked every 100 ms, two seconds at most."""
-    ticket = object()
+    global _launch_ticket
+    ticket = _launch_ticket = object()
+    doc, gui = App.ActiveDocument, Gui.ActiveDocument
+    if doc is None or gui is None:
+        return
+    try:
+        name = doc.Name
+        allowed_wait = bool(Gui.Control.activeDialog())
+        expected = [(item.Object, tuple(item.SubElementNames)) for item in Gui.Selection.getSelectionEx()]
+    except Exception as error:
+        _fw_log("featureflow.py:pending-owner", error)
+        return
     if profile is not None:
         _pending_profiles[ticket] = profile
 
+    def current():
+        return (ticket is _launch_ticket and doc is App.ActiveDocument and gui is Gui.ActiveDocument
+                and App.listDocuments().get(name) is doc and Gui.getDocument(name) is gui
+                and gui.getInEdit() is None and QtWidgets.QApplication.activeModalWidget() is None
+                and not QtCore.QCoreApplication.closingDown())
+
     def go():
         nonlocal tries
+        waiting = False
         try:
-            busy = bool(Gui.Control.activeDialog()) or editing_sketch() is not None
-        except Exception:
-            busy = False
-        if busy and tries > 0:
-            tries -= 1
-            schedule()
-            return
-        try:
-            if profile is None:
+            if not current():
+                return
+            if Gui.Control.activeDialog() or getattr(doc, "Recomputing", False):
+                if allowed_wait and tries > 0:
+                    tries -= 1
+                    schedule()
+                    waiting = True
+                return
+            selection = Gui.Selection.getSelectionEx()
+            if len(selection) != len(expected) or any(
+                    s.Object is not obj or tuple(s.SubElementNames) != subs
+                    for s, (obj, subs) in zip(selection, expected)):
+                return
+            if replace:
+                if not run(native) and current() and not Gui.Control.activeDialog():
+                    Gui.runCommand(native, 0)
+            elif profile is None:
                 Gui.runCommand(native, 0)
-            else:
+            elif (len(selection) == 1 and selection[0].Object is profile
+                  and doc.getObject(profile.Name) is profile and current()):
                 from . import pmkeys
                 pmkeys.run_extrusion(native, profile)
                 try:
                     _return_to_sketch.remember(profile)
                 except Exception as exc:
                     _fw_log("featureflow.cancel.remember", exc)
+        except Exception as error:
+            _fw_log("featureflow.py:pending-command", error)
+            App.Console.PrintWarning("FreeCAD: could not start %s. Check the sketch and try again.\n" % native)
         finally:
-            _pending_profiles.pop(ticket, None)
+            if not waiting:
+                _pending_profiles.pop(ticket, None)
 
     def schedule():
         try:

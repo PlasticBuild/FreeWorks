@@ -212,27 +212,25 @@ class _Scratch:
     def __enter__(self):
         from . import multiradius
         self.doc = multiradius._scratch_doc()
-        self.before = {obj.Name for obj in self.doc.Objects}
-        return self.doc
+        self.hole = multiradius._add_preview(self.doc, "PartDesign::Hole", "Hole")
+        return self.hole
 
     def __exit__(self, *exc):
         from . import multiradius
-        if self.doc is multiradius._scratch and self.doc in App.listDocuments().values():
-            for obj in self.doc.Objects:
-                if obj.Name not in self.before and obj.TypeId == "PartDesign::Hole":
-                    self.doc.removeObject(obj.Name)
-            multiradius._not_modified(self.doc)
+        multiradius._remove_preview(self.doc, self.hole)
+        multiradius._not_modified(self.doc)
         return False
 
 
 def _thread_sizes(thread):
-    """FreeCAD's size list for a thread standard, read from a scratch Hole (all at once)."""
+    """Publish the table only after this exact temporary Hole was retired."""
     if thread not in _sizes_cache:
-        with _Scratch() as doc:
-            hole = doc.addObject("PartDesign::Hole", "Hole")
+        sizes = {}
+        with _Scratch() as hole:
             for each in hole.getEnumerationsOfProperty("ThreadType"):
                 hole.ThreadType = each
-                _sizes_cache[each] = list(hole.getEnumerationsOfProperty("ThreadSize"))
+                sizes[each] = list(hole.getEnumerationsOfProperty("ThreadSize"))
+        _sizes_cache.update(sizes)
     return _sizes_cache.get(thread, [])
 
 
@@ -412,8 +410,22 @@ def data_dims(spec):
     return values
 
 
-def _freecad_size(thread, shown):
-    for size in _thread_sizes(thread):
+def _freecad_size(thread, shown, hole=None):
+    # FreeCAD updates ThreadSize when ThreadType is assigned. On a cold
+    # assembly lookup the current Hole already has the table. Creating
+    # a second hidden document here also interferes with nested previews.
+    sizes = _sizes_cache.get(thread)
+    if sizes is None:
+        if hole is None:
+            sizes = _thread_sizes(thread)
+        else:
+            if hole.ThreadType != thread:
+                raise RuntimeError("The selected hole standard changed.")
+            sizes = list(hole.getEnumerationsOfProperty("ThreadSize"))
+            if not sizes or hole.ThreadType != thread:
+                raise RuntimeError("The selected hole size table is unavailable.")
+            _sizes_cache[thread] = sizes
+    for size in sizes:
         if _show_size(thread, size) == shown:
             return size
     return None
@@ -563,8 +575,7 @@ def hole_sizes(spec):
                 "cdia", "cdepth", "cangle", "bore_dia"))
             if key in _native_sizes:
                 return _native_sizes[key]
-        with _Scratch() as doc:
-            hole = doc.addObject("PartDesign::Hole", "Hole")
+        with _Scratch() as hole:
             try:
                 apply(hole, dict(spec, near=False, under=False, far=False, clearance=False),
                       sizes_only=True)
@@ -632,7 +643,7 @@ def apply(hole, spec, sizes_only=False):
             diameter = float(spec["bore_dia"])
         hole.Diameter = diameter
     else:
-        fc_size = _freecad_size(thread, spec["size"])
+        fc_size = _freecad_size(thread, spec["size"], hole)
         if fc_size is not None:
             hole.ThreadSize = fc_size
         if has_fit(spec):
@@ -3256,8 +3267,7 @@ class HoleSpecPanel:
                 bore, head, depth, angle = dims
                 self.spec.update(bore_dia=bore, cdia=head, cdepth=depth, cangle=angle)
                 return
-            with _Scratch() as doc:
-                hole = doc.addObject("PartDesign::Hole", "Hole")
+            with _Scratch() as hole:
                 spec = dict(self.spec, custom=False)
                 try:
                     apply(hole, spec)

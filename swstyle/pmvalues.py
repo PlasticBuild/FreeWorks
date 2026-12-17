@@ -705,7 +705,7 @@ class Field(QtCore.QObject):
         from . import pmunits
         numeric = (self._kind() in ("length", "angle")
                    and pmunits.number_text(raw) == raw.strip())
-        if not numeric and not self.suggestions(raw):
+        if not pmunits.suggestions_enabled() or (not numeric and not self.suggestions(raw)):
             if self.suggesting:
                 self.hide_list()
             return

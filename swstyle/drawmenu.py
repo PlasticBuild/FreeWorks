@@ -1635,29 +1635,8 @@ def hook_pick_bar():
         return original(shell, obj, sub, *more, **named)
     contextbar.part_entries = part_entries
 
-    original_attach = contextbar.ContextBar.attach
-
-    def attach(self, *args, **named):
-        out = original_attach(self, *args, **named)
-        try:
-            vp = _drawing_viewport(self.shell)      # a drawing's page: clicks there bring the bar too
-            if watch_target(vp, self) and vp not in self._watched:
-                vp.installEventFilter(self)
-                self._watched.append(vp)
-        except Exception as error:
-            App.Console.PrintLog("FreeCAD: drawing bar clicks: %s\n" % error)
-        return out
-    contextbar.ContextBar.attach = attach
+    contextbar._drawing_viewport = _drawing_viewport
     contextbar._fw_draw_bar = True
-    sh = rcmenus.shell()
-    bar = getattr(sh, "context", None) if sh is not None else None
-    if bar is not None and getattr(bar, "mdi", None) is not None:
-        # the bar made before this hook connected its own attach: switch it to this one
-        try:
-            bar.mdi.subWindowActivated.disconnect(bar.attach)
-        except Exception as _fw_err:
-            _fw_log("drawmenu.py:1158", _fw_err)
-        bar.mdi.subWindowActivated.connect(lambda *a, b=bar: attach(b, *a))
 
 
 class DrawMenu(QtCore.QObject):
@@ -1665,12 +1644,15 @@ class DrawMenu(QtCore.QObject):
         super().__init__(shell)
         self.shell = shell
         self._watched = []
+        self.active = True
         self.mdi = shell.window.findChild(QtWidgets.QMdiArea)
         if self.mdi is not None:
             self.mdi.subWindowActivated.connect(self.attach)
         QtCore.QTimer.singleShot(0, self.attach)
 
     def attach(self, *args):
+        if not self.active or self.mdi is None or not alive(self.mdi):
+            return
         self._watched = [w for w in self._watched if alive(w)]
         sub = self.mdi.activeSubWindow() if self.mdi is not None else None
         if sub is None or sub.widget() is None:
@@ -1685,6 +1667,14 @@ class DrawMenu(QtCore.QObject):
             self._watched.append(vp)
 
     def remove(self):
+        if not self.active:
+            return
+        self.active = False
+        if self.mdi is not None and alive(self.mdi):
+            try:
+                self.mdi.subWindowActivated.disconnect(self.attach)
+            except (TypeError, RuntimeError) as error:
+                _fw_log("drawmenu.py:disconnect", error)
         for w in self._watched:
             if alive(w):
                 w.removeEventFilter(self)

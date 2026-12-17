@@ -57,7 +57,7 @@ def keep(asm):
     Returns the number moved."""
     if _pr() is None or asm is None:
         return 0
-    return sum(keep_joint(j) for j in list(ac.joint_group(asm).Group))
+    return sum(keep_joint(j) for j in list(ac.joint_items(asm)))
 
 
 def keep_joint(j, force=False):

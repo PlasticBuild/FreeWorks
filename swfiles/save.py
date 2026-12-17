@@ -250,10 +250,11 @@ def export_native_trial(doc, path, *, part_year=None):
     msg("Saved %s with the standalone trial writer." % path)
 
 
-def _copy_unchanged(source, path):
+def _copy_unchanged(snapshot, path):
+    source, data = snapshot
     if os.path.normcase(os.path.abspath(source)) != os.path.normcase(os.path.abspath(path)):
-        _backup(path)
-        shutil.copyfile(source, path)
+        from .native_pad_stretch_save import publish
+        publish(data, path)
     msg("Saved %s: the part was not changed, so its original SOLIDWORKS file was kept as is." % path)
 
 
@@ -261,7 +262,7 @@ def save_part_document(doc, path, *, part_year=None):
     """Save As .SLDPRT of a whole document (the Save As dialog): see save_guard for the order tried."""
     from . import save_guard
     objs = _solid_objects(list(doc.Objects))
-    source = save_guard.unchanged_source(objs, part_year) or save_guard.unchanged_document(doc, part_year)
+    source = save_guard.unchanged_source(objs, part_year, capture=True) or save_guard.unchanged_document(doc, part_year, capture=True)
     if source:
         return _copy_unchanged(source, path)
     try:
@@ -494,8 +495,8 @@ def export_part(objs, path, *, part_year=None):
     if sldprt:
         documents = list({id(obj.Document): obj.Document for obj in objs
                           if getattr(obj, "Document", None) is not None}.values())
-        source = save_guard.unchanged_source(objs, part_year) or (
-            save_guard.unchanged_document(documents.pop(), part_year) if len(documents) == 1 else None)
+        source = save_guard.unchanged_source(objs, part_year, capture=True) or (
+            save_guard.unchanged_document(documents.pop(), part_year, capture=True) if len(documents) == 1 else None)
         if source:
             return _copy_unchanged(source, path)
     try:
@@ -631,10 +632,9 @@ def _export_part_solidworks(objs, path):
         bodies = [o for o in objs if o.TypeId == "PartDesign::Body"]
         source = _unchanged_source(bodies[0]) if len(bodies) == 1 and len(objs) == 1 else None
         if source:              # opened from SolidWorks and not changed: its own file, exactly
-            if os.path.normcase(os.path.abspath(source)) != os.path.normcase(os.path.abspath(path)):
-                _backup(path)
-                shutil.copyfile(source, path)
-            return
+            from . import save_guard
+            snapshot = save_guard.checked_part(source, getattr(bodies[0], "FwSourceSha", ""), capture=True)
+            return _copy_unchanged(snapshot, path)
         job, args = "save-part", [step, path]
         if len(bodies) == 1 and len(objs) == 1 and params().GetBool("SaveFeatureTree", True):
             import json

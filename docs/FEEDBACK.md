@@ -1,14 +1,11 @@
 # Share feedback
 
-Everyone is welcome to open a [GitHub issue](https://github.com/PlasticBuild/FreeWorks/issues) for bugs, feature ideas, or feedback about the interface or documentation. Issues on this repository are public.
+## Reporting a problem
 
-Include the exact steps, what you expected, and what happened. If you can share a small example file, attach it. Add a FreeCAD screenshot and paste any relevant **Report view** text. Include the add-on version, FreeCAD version, and operating system version. Remove private information from files, screenshots, and logs before sharing.
+Open the [bug report form](https://github.com/PlasticBuild/FreeWorks/issues/new?template=bug_report.yml) for one problem at a time. Enter each answer in its own field. The first field takes only your FreeCAD version.
 
-| Severity | Meaning |
-| --- | --- |
-| S1 | Stops work |
-| S2 | Wrong result |
-| S3 | Dead or confusing control |
-| S4 | Polish |
+The form requires your FreeCAD version, FreeWorks version, operating system and version, steps to reproduce and what happened instead. Graphics card, expected behavior and Report view lines are optional. See the [field guide](FEEDBACK-TEMPLATE.md). GitHub issues are public. Remove private information before sharing.
 
-Start your issue title with **Bug**, **Feature request**, or **Look and feel** so readers know what kind of feedback it is. For look-and-feel reports, describe the expected behavior in words and attach only screenshots from FreeCAD with assets cleared for sharing.
+## Ideas and documentation
+
+Use [GitHub Issues](https://github.com/PlasticBuild/FreeWorks/issues/new/choose) for a feature request or documentation suggestion. Mention the tool or page, the task and the improvement you would like to see.

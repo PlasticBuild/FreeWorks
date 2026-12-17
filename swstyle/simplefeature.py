@@ -1568,6 +1568,10 @@ class Panel:
         except Exception as _fw_err:
             _fw_log("simplefeature.py:close-tip", _fw_err)
 
+    def _fw_before_commit(self):
+        """Optional work after input validation while the edit can still be cancelled."""
+        pass
+
     def accept(self):
         doc = self.obj.Document
         try:
@@ -1612,6 +1616,7 @@ class Panel:
             except Exception as _fw_err:
                 App.Console.PrintLog("FreeCAD: message: %r\n" % (_fw_err,))
             return False
+        self._fw_before_commit()
         doc.commitTransaction()
         _made.discard((doc.Name, self.obj.Name))
         self._close()

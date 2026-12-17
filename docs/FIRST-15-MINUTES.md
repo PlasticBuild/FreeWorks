@@ -1,6 +1,10 @@
-# Your first 15 minutes (public alpha)
+# Your first 15 minutes
 
-Sketching is the part we most want you to push on: **snapping** (where the pointer lands) and **relations** (what the sketch adds for you). Install first (`QUICKSTART-ALPHA.md`, section 1), then work through this page. Each line says what you should see. If it does not match, that is exactly what we want to hear about.
+**To start FreeCAD without FreeWorks**, choose **Options > General > Switch to Stock FreeCAD... > Switch at Next Start**. Save your work, close FreeCAD normally and reopen it.
+
+**If FreeCAD exits before you can open Options**, wait until FreeCAD is closed. In the installed `Mod/FreeWorks` folder, create an empty file named `ADDON_DISABLED` next to `InitGui.py`. Use uppercase letters and no extension. Check for a hidden `.txt` suffix. Restart FreeCAD. [Find the folder and turn FreeWorks back on](INSTALL.md#disable-freeworks).
+
+After [installing FreeWorks](INSTALL.md), try the sketch tools on a new part. Watch where the pointer snaps and which relations appear.
 
 ## Minutes 0 to 3: get a sketch open
 1. Ctrl+N, Part, OK. Click **Front Plane** in the tree, then **Sketch**. The view turns to face the plane.
@@ -26,18 +30,8 @@ Sketching is the part we most want you to push on: **snapping** (where the point
 ## Minutes 12 to 15: take it further
 Pick one: **Fully Define Sketch**; an **Offset Entities** of what you drew (a **Mirror Entities** too: tick Copy to keep the originals); an **Extruded Boss/Base**, then a **Fillet** on an edge; or Ctrl+S, close, reopen and edit the sketch again. Press **F1** at any time for the page of the built-in guide that fits what you are doing.
 
-## When something is off (copy this block, one per problem)
-Send to **[GitHub Issues](https://github.com/PlasticBuild/FreeWorks/issues)**. The longer form is `FEEDBACK-TEMPLATE.md`.
+## Reporting a problem
 
-```
-Add-on version: 0.3.3-alpha     FreeCAD / Windows version:
-Steps (what I clicked or typed, in order):
-Expected:
-Happened instead (stops me / wrong but I can go on / only looks different):
-Every time or sometimes:
-Screenshot: attached (Win+Shift+S)
-File: attached (a small file that shows it; not a confidential model)
-Report view text: View, Panels, Report view, right-click, switch on Log messages, repeat the step, copy the lines that mention an error or start with "FreeWorks":
-```
+Open the [bug report form](https://github.com/PlasticBuild/FreeWorks/issues/new?template=bug_report.yml) for one problem at a time. Enter each answer in its own field. The first field takes only your FreeCAD version.
 
-Please check `KNOWN-ISSUES.md` first.
+The form requires your FreeCAD version, FreeWorks version, operating system and version, steps to reproduce and what happened instead. Graphics card, expected behavior and Report view lines are optional. See the [field guide](FEEDBACK-TEMPLATE.md). GitHub issues are public. Remove private information before sharing.

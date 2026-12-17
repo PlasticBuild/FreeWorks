@@ -24,13 +24,14 @@ from PySide import QtCore, QtGui, QtWidgets
 from . import naming
 from . import simplefeature as sf
 from .simplefeature import Field
-from . import geomkeep
+from . import geomkeep, scratchdoc
 
 V = App.Vector
 COMMAND = "SWStyle_VariablePattern"
 DIMENSIONS = ("Distance", "DistanceX", "DistanceY", "Radius", "Diameter", "Angle")
 EXTRUDES = ("PartDesign::Pad", "PartDesign::Pocket")
 SCRATCH = "FreeWorksVariablePattern"
+_working = None
 
 
 # --------------------------------------------------------------------------- the table
@@ -130,18 +131,22 @@ def seed_values(features, columns):
 
 # --------------------------------------------------------------------------- rebuilding a seed
 def _scratch():
-    doc = App.listDocuments().get(SCRATCH)
-    if doc is None:
-        active = App.ActiveDocument
-        doc = App.newDocument(SCRATCH, hidden=True, temp=True)
-        if active is not None:
-            App.setActiveDocument(active.Name)
-    return doc
+    global _working
+    active = App.ActiveDocument
+    if not scratchdoc.contains_only(_working):
+        _working = scratchdoc.new(SCRATCH)
+        scratchdoc.restore_active(active, _working)
+    else:
+        scratchdoc.match_units(_working, active, preview=True)
+    if not scratchdoc.contains_only(_working):
+        raise RuntimeError("The pattern preview document changed.")
+    return _working
 
 
 def close_scratch():
-    if SCRATCH in App.listDocuments():
-        App.closeDocument(SCRATCH)
+    global _working
+    doc, _working = _working, None
+    scratchdoc.close_temporary(doc)
 
 
 def _copy_sketch(sketch):
@@ -149,6 +154,22 @@ def _copy_sketch(sketch):
     geometry becomes blocked construction geometry where it is now."""
     doc = _scratch()
     copy = doc.addObject("Sketcher::SketchObject", "Copy")
+    if not scratchdoc.contains_only(doc, copy):
+        raise RuntimeError("The pattern preview sketch changed.")
+    try:
+        return _fill_copy(sketch, copy)
+    except Exception:
+        _release_copy(doc, copy)
+        raise
+
+
+def _release_copy(doc, copy):
+    if (doc is _working and scratchdoc.may_discard(doc, copy)
+            and doc.getObject(copy.Name) is copy):
+        doc.removeObject(copy.Name)
+
+
+def _fill_copy(sketch, copy):
     geometry = list(geomkeep.read(sketch))
     count = len(geometry)
     external = list(getattr(sketch, "ExternalGeo", []))[2:]     # 0, 1 are the H and V axes
@@ -177,6 +198,9 @@ def _profile(sketch, values):
     if not values:
         return [w.copy() for w in sketch.Shape.Wires]
     copy = _copy_sketch(sketch)
+    owner = _working
+    if not scratchdoc.contains_only(owner, copy):
+        raise RuntimeError("The pattern preview sketch changed.")
     try:
         for key, value in values.items():
             index = _constraint_index(sketch, key)
@@ -190,7 +214,7 @@ def _profile(sketch, values):
         copy.recompute()
         wires = [w.copy() for w in copy.Shape.Wires]
     finally:
-        copy.Document.removeObject(copy.Name)
+        _release_copy(owner, copy)
     placement = sketch.getGlobalPlacement()
     for wire in wires:
         wire.Placement = placement.multiply(wire.Placement)
@@ -248,7 +272,21 @@ def _seeds(obj):
     return [f for f in (obj.Features or []) if f.TypeId in EXTRUDES]
 
 
+_computing = False
+
+
 def compute(obj, base):
+    global _computing
+    if _computing:
+        raise RuntimeError("A variable pattern preview is already being built.")
+    _computing = True
+    try:
+        return _compute(obj, base)
+    finally:
+        _computing = False
+
+
+def _compute(obj, base):
     seeds = _seeds(obj)
     columns, rows = parse(obj.Table)
     if not seeds or not rows:

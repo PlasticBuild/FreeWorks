@@ -34,7 +34,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtWidgets
 from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
 
-from . import contextbar, dimtools, relationspm, sketchtoolpm
+from . import contextbar, dimtools, relationspm, sketchtoolpm, scratchdoc
 
 PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchPattern"
 SPACING_NAME = "PatternSpacing"
@@ -113,11 +113,13 @@ def _learn_template(sketch, trial):
     keep = [i for i, c in enumerate(sketch.Constraints)
             if not any(x is not None and -2000 < x <= -3 for x in (c.First, c.Second, c.Third))]
     doc = None
+    made = []
     active = App.ActiveDocument
     try:
-        doc = App.newDocument("FwPatternTemplate", hidden=True, temp=True)
+        doc = scratchdoc.new("FwPatternTemplate")
         doc.UndoMode = 0      # not part of the page's undo step (reviewer 11-19)
         tmp = doc.addObject("Sketcher::SketchObject", "Trial")
+        made.append(tmp)
         tmp.addGeometry(sketch.Geometry)
         for i, g in enumerate(sketch.Geometry):
             if sketch.getConstruction(i):
@@ -131,12 +133,11 @@ def _learn_template(sketch, trial):
     finally:
         if doc is not None:
             try:
-                App.closeDocument(doc.Name)
+                scratchdoc.close_temporary(doc, *made)
             except Exception as _fw_err:
                 _fw_log("sketchpattern.py:_learn_template close", _fw_err)
         try:
-            if active is not None and App.ActiveDocument is not active:
-                App.setActiveDocument(active.Name)
+            scratchdoc.restore_active(active, doc)
         except Exception as _fw_err:
             _fw_log("sketchpattern.py:_learn_template active", _fw_err)
 
@@ -150,11 +151,13 @@ def _offline_search(sketch, start):
     if not any(i >= start for i in keep):
         return []
     doc = None
+    made = []
     active = App.ActiveDocument
     try:
-        doc = App.newDocument("FwPatternCheck", hidden=True, temp=True)
+        doc = scratchdoc.new("FwPatternCheck")
         doc.UndoMode = 0      # not part of the page's undo step (reviewer 11-19)
         tmp = doc.addObject("Sketcher::SketchObject", "Check")
+        made.append(tmp)
         tmp.addGeometry(sketch.Geometry)
         cons = sketch.Constraints
         tmp.addConstraint([cons[i] for i in keep])
@@ -169,12 +172,11 @@ def _offline_search(sketch, start):
     finally:
         if doc is not None:
             try:
-                App.closeDocument(doc.Name)
+                scratchdoc.close_temporary(doc, *made)
             except Exception as _fw_err:
                 _fw_log("sketchpattern.py:_offline_search close", _fw_err)
         try:
-            if active is not None and App.ActiveDocument is not active:
-                App.setActiveDocument(active.Name)
+            scratchdoc.restore_active(active, doc)
         except Exception as _fw_err:
             _fw_log("sketchpattern.py:_offline_search active", _fw_err)
 

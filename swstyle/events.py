@@ -15,6 +15,8 @@ Modules that still install their own filter keep working; they move over one at 
 import FreeCAD as App
 from PySide import QtCore, QtWidgets
 
+from .safeguards import valid
+
 _BY_TYPE = {}           # QEvent.Type -> [(name, handler)]
 _NAMES = {}             # name -> (types, handler)
 _FAILED = set()
@@ -28,39 +30,68 @@ class _Dispatcher(QtCore.QObject):
     def eventFilter(self, obj, event):
         if not isinstance(event, QtCore.QEvent):
             return False        # a stale PySide wrapper (QLayoutItem etc.) can arrive here
-        handlers = _BY_TYPE.get(event.type())
-        if not handlers:
+        kind = event.type()
+        handlers = _BY_TYPE.get(kind)
+        if not handlers or not valid(obj):
             return False
-        for name, handler in list(handlers):
+        for entry in tuple(handlers):
+            if _filter is not self or not valid(self):
+                break
+            # A nested event can remove and re-register the same name and
+            # callable. Only the original tuple belongs to this delivery.
+            current = _BY_TYPE.get(kind)
+            if current is not handlers and not any(item is entry for item in current or ()):
+                continue
+            name, handler = entry
             try:
-                if handler(obj, event):
-                    key = (name, event.type())
-                    if key not in _CONSUMED:
-                        _CONSUMED.add(key)
-                        App.Console.PrintLog("FreeCAD events: %s consumed %s\n" % (name, event.type()))
-                    return True
+                owner = getattr(handler, "__self__", None)
+                if isinstance(owner, QtCore.QObject) and not valid(owner):
+                    continue
+                consumed = bool(handler(obj, event))
             except Exception as error:
+                consumed = False
                 if name not in _FAILED:
                     _FAILED.add(name)
                     App.Console.PrintWarning("FreeCAD event handler %s: %s\n" % (name, error))
+            # Qt must not deliver the event to a receiver destroyed in a hook.
+            if not valid(obj):
+                return True
+            if consumed:
+                key = (name, kind)
+                if key not in _CONSUMED:
+                    _CONSUMED.add(key)
+                    App.Console.PrintLog("FreeCAD events: %s consumed %s\n" % key)
+                return True
         return False
 
 
 def install():
     global _filter
     app = QtWidgets.QApplication.instance()
-    if _filter is None and app is not None:
-        _filter = _Dispatcher(app)
-        app.installEventFilter(_filter)
+    if not valid(_filter) and valid(app) and not QtCore.QCoreApplication.closingDown():
+        candidate = _Dispatcher(app)
+        _filter = candidate
+        try:
+            app.installEventFilter(candidate)
+        except Exception:
+            if _filter is candidate:
+                _filter = None
+            if valid(candidate):
+                candidate.deleteLater()
+            raise
     return _filter
 
 
 def remove():
     global _filter
     app = QtWidgets.QApplication.instance()
-    if _filter is not None and app is not None:
-        app.removeEventFilter(_filter)
-    _filter = None
+    old, _filter = _filter, None
+    if valid(old) and valid(app):
+        try:
+            app.removeEventFilter(old)
+        finally:
+            if valid(old):
+                old.deleteLater()
 
 
 def watch(name, types, observer):
@@ -75,9 +106,15 @@ def watch(name, types, observer):
 def register(name, types, handler, *, first=False):
     """Registers handler(obj, event) -> bool for the event types; a name registers once (the
     later registration replaces the earlier one)."""
-    unregister(name)
+    _register(name, types, handler, first=first)
+
+
+def _register(name, types, handler, *, first=False):
+    """Return the identity of this registration, including across nested delivery."""
     types = tuple(types)
-    _NAMES[name] = (types, handler)
+    unregister(name)
+    registration = (types, handler)
+    _NAMES[name] = registration
     for t in types:
         handlers = _BY_TYPE.setdefault(t, [])
         if first:
@@ -85,7 +122,13 @@ def register(name, types, handler, *, first=False):
         else:
             handlers.append((name, handler))
     _FAILED.discard(name)
-    install()
+    try:
+        install()
+    except Exception:
+        if _NAMES.get(name) is registration:
+            unregister(name)
+        raise
+    return registration
 
 
 def unregister(name):
@@ -93,7 +136,7 @@ def unregister(name):
     if entry is None:
         return False
     for t in entry[0]:
-        _BY_TYPE[t] = [(n, h) for n, h in _BY_TYPE.get(t, []) if n != name]
+        _BY_TYPE[t] = [item for item in _BY_TYPE.get(t, ()) if item[0] != name]
         if not _BY_TYPE[t]:
             del _BY_TYPE[t]
     return True
@@ -104,4 +147,4 @@ def registered():
 
 
 def installed():
-    return _filter is not None
+    return valid(_filter)
