@@ -366,7 +366,22 @@ def _year_matches(source, part_year):
         return False
 
 
-def unchanged_source(objs, part_year=None):
+def checked_part(source, expected, *, capture=False):
+    """Only dispatch bytes matching the import. A refusal must not fall through to a writer."""
+    from hashlib import sha256
+    if not isinstance(expected, str) or len(expected) != 64:
+        raise _save().SaveError("Original part fingerprint missing. Reopen the part or save as FCStd.")
+    try:
+        with open(source, "rb") as stream:
+            data = stream.read()
+    except OSError as exc:
+        raise _save().SaveError("Cannot read the original part. Save as FCStd.") from exc
+    if sha256(data).hexdigest() != expected:
+        raise _save().SaveError("The original part changed on disk. Reopen it or save as FCStd.")
+    return (source, data) if capture else source
+
+
+def unchanged_source(objs, part_year=None, *, capture=False):
     """The .SLDPRT to copy as is: one imported body, nothing changed since it was opened, same file year.
 
     Works for every feature layout and needs no SOLIDWORKS: the person's file comes back exactly."""
@@ -388,7 +403,7 @@ def unchanged_source(objs, part_year=None):
         same = False
     if not same or datums_moved(body) or props_changed(body) or not _year_matches(source, part_year):
         return None
-    return source
+    return checked_part(source, getattr(body, "FwSourceSha", ""), capture=capture)
 
 
 DOCUMENT_TREE = "FreeWorksSourceDocumentTree"
@@ -414,10 +429,14 @@ def document_fingerprint(doc):
 
 def remember_document(doc):
     """Store the fingerprint of a part opened without any solid (part.open_part calls this)."""
-    doc.Meta = {**dict(doc.Meta), DOCUMENT_TREE: document_fingerprint(doc)}
+    from hashlib import sha256
+    meta = dict(doc.Meta)
+    with open(meta["FreeWorksSource"], "rb") as stream:
+        meta["FwDocumentSourceSha"] = sha256(stream.read()).hexdigest()
+    doc.Meta = {**meta, DOCUMENT_TREE: document_fingerprint(doc)}
 
 
-def unchanged_document(doc, part_year=None):
+def unchanged_document(doc, part_year=None, *, capture=False):
     """The .SLDPRT to copy as is for a part with no solid (only planes, axes or sketches) that was not changed.
 
     native_loose_sketch_save needs a sketch to write; a part of planes only has none, and copying the person's
@@ -434,7 +453,9 @@ def unchanged_document(doc, part_year=None):
         same = stored == document_fingerprint(doc)
     except Exception:
         same = False
-    return source if same and _year_matches(source, part_year) else None
+    if not same or not _year_matches(source, part_year):
+        return None
+    return checked_part(source, meta.get("FwDocumentSourceSha"), capture=capture)
 
 
 def _bodies(objs):

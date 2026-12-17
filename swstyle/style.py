@@ -479,6 +479,8 @@ def _pack_cache(path, value=None):
             rows = tuple(tuple(r) for r in data["rows"])
             _PACKS_READ[path] = (stamp, rows)
             return rows
+    except FileNotFoundError:
+        pass  # Normal on first use, before the pack cache has been written.
     except Exception as _fw_err:
         _fw_log("style.py:405", _fw_err)
     return None
@@ -499,7 +501,21 @@ def _settings(name=None):
     entries, then the Qt style: the native Windows controls for Light where Qt has them, Fusion
     for the dark themes."""
     name = name or current_theme()
-    settings = pack_settings(THEME_PACKS[name]) + SETTINGS + theme_settings(name) + user_settings()
+    overrides = user_settings()
+    settings = pack_settings(THEME_PACKS[name]) + SETTINGS + theme_settings(name) + overrides
+    # Never switch a live viewport through a temporary default during theme changes.
+    # Explicit FreeWorks choices survive restoration of the underlying FreeCAD profile.
+    nav = (VIEW, "String", "NavigationStyle")
+    selected = next((e[3] for e in reversed(overrides) if len(e) == 4 and e[:3] == nav), None)
+    current = App.ParamGet(VIEW).GetString("NavigationStyle", "")
+    if not selected and current.startswith("Gui::") and current.endswith("NavigationStyle"):
+        # The host creates a CAD preference on first start even if the user never picked one.
+        # Persist the origin separately from an explicit selection, including an explicit CAD.
+        auto_cad = (current == "Gui::CADNavigationStyle"
+                    and paths.params().GetBool("MousePresetOnBlankProfile", False))
+        selected = "Gui::SolidWorksNavigationStyle" if auto_cad else current
+    if selected:
+        settings = tuple(e for e in settings if e[:3] != nav) + (nav + (selected,),)
     style_name = qt_style_name(name)
     if style_name:
         settings += ((MAINWINDOW, "String", "QtStyle", style_name),)
@@ -523,13 +539,15 @@ def managed(path, name):
     return any(p == path and n == name for p, _k, n, _v in _settings())
 
 
-def set_user_setting(path, kind, name, value=None):
+def set_user_setting(path, kind, name, value=None, *, write=True):
     """Keeps the user's own value for one entry the look sets and writes it now; value None drops
     it and puts the look's value back."""
     kept = [e for e in user_settings() if (e[0], e[2]) != (path, name)]
     if value is not None:
         kept.append((path, kind, name, value))
     paths.params().SetString(USER_SETTINGS, json.dumps(kept))
+    if not write:  # the native action already updated its own preference
+        return
     if value is None:
         value = next((v for p, k, n, v in reversed(_settings()) if p == path and n == name and k == kind), None)
     if value is not None:
@@ -558,6 +576,12 @@ def _lookup(path, kind, name):
 
 def apply_settings():
     store = paths.params()
+    initial = getattr(App, "_freeworks_navigation_before_gui", None)
+    if (initial in ("", "Undefined") and not store.GetBool("MousePresetOnBlankProfile", False)
+            and App.ParamGet(VIEW).GetString("NavigationStyle", "") in ("", "Undefined", "Gui::CADNavigationStyle")
+            and not any(e[:3] == (VIEW, "String", "NavigationStyle") for e in user_settings())):
+        # Preserve the preset on the next launch even if Tux persisted its startup fallback.
+        store.SetBool("MousePresetOnBlankProfile", True)
     try:
         backup = json.loads(store.GetString("Backup", "") or "{}")
     except ValueError:
@@ -581,6 +605,9 @@ def apply_settings():
     store.SetString("Backup", json.dumps(backup))
     for path, kind, name, value in settings:
         try:
+            if (path == VIEW and name == "NavigationStyle"
+                    and App.ParamGet(path).GetString(name, "") == value):
+                continue
             getattr(App.ParamGet(path), _SET[kind])(name, value)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: %s/%s not set: %s\n" % (path, name, error))

@@ -497,8 +497,9 @@ class UnitSuggest(QtCore.QObject):
     def typed(self, text):
         if self.list is None:
             return
+        from .. import pmunits
         m = _NUMBER_TAIL.search(text or "")
-        if not m or text.lstrip().startswith("="):
+        if not m or text.lstrip().startswith("=") or not pmunits.suggestions_enabled():
             self.list.hide()
             return
         number, unit = m.group(1), m.group(2).lower()

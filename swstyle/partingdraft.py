@@ -147,55 +147,84 @@ def _tangent_grow(shape, faces):
     return out
 
 
+def _draft_members(doc, body, *created):
+    """The native Body can create an origin, axes and a feature for the external base."""
+    from . import multiradius
+    multiradius._require_preview(doc, complete=False)
+    if doc.getObject("DraftBody") is not body:
+        raise RuntimeError("The preview body changed.")
+    children = [o for o in body.Group if o.TypeId == "PartDesign::FeatureBase"]
+    if len(children) > 1:
+        raise RuntimeError("The preview body has more than one external base.")
+    origin = body.Origin
+    if origin is not None:
+        children.extend((origin, *origin.OriginFeatures))
+    multiradius._remember_preview(doc, *created, *children)
+
+
 def _scratch_body():
     from . import multiradius
     doc = multiradius._scratch_doc()
     body = doc.getObject("DraftBody")
     if body is None:
         base = doc.addObject("Part::Feature", "DraftBase")
+        multiradius._require_preview(doc, complete=False)
         body = doc.addObject("PartDesign::Body", "DraftBody")
+        multiradius._require_preview(doc, complete=False)
         body.BaseFeature = base
+        multiradius._require_preview(doc, complete=False)
         doc.recompute()
+        _draft_members(doc, body, base, body)
         plane = body.newObject("PartDesign::Plane", "DraftPlane")
+        multiradius._require_preview(doc, complete=False)
         plane.MapMode = "Deactivated"
-        body.newObject("PartDesign::Draft", "Draft")
+        multiradius._require_preview(doc, complete=False)
+        draft = body.newObject("PartDesign::Draft", "Draft")
+        _draft_members(doc, body, plane, draft)
     return doc, body
 
 
 def _draft(shape, faces, point, d, angle):
-    """shape with faces drafted by angle about the plane through point square to d, narrowing
-    along d: FreeCAD's PartDesign Draft."""
+    """Draft the selected faces in the owned preview and always release its input shape."""
     from . import multiradius
     doc, body = _scratch_body()
     base = doc.getObject("DraftBase")
-    base.Shape = shape
-    doc.recompute()
-    fb = next(o for o in body.Group if o.TypeId == "PartDesign::FeatureBase")
-    plane = doc.getObject("DraftPlane")
-    plane.Placement = App.Placement(point, App.Rotation(App.Vector(0, 0, 1), d))
-    names = []
-    for f in faces:
-        i = next((i for i, g in enumerate(fb.Shape.Faces, 1) if _same_face(f, g)), None)
-        if i is not None:
-            names.append("Face%d" % i)
-    if not names:
-        return shape
-    draft = doc.getObject("Draft")
-    draft.Base = (fb, names)
-    draft.NeutralPlane = (plane, [""])
-    draft.PullDirection = None
-    draft.Angle = angle
-    draft.Reversed = False
-    doc.recompute()
-    out = draft.Shape.copy()
-    ok = draft.isValid() and not out.isNull() and out.isValid()
-    status = draft.getStatusString()
-    base.Shape = multiradius.Part_empty()
-    doc.recompute()
-    multiradius._not_modified(doc)
-    if not ok:
-        raise RuntimeError("The draft could not be made: %s" % status)
-    return out
+    try:
+        base.Shape = shape
+        multiradius._require_preview(doc, complete=False)
+        doc.recompute()
+        _draft_members(doc, body)
+        fb = next(o for o in body.Group if o.TypeId == "PartDesign::FeatureBase")
+        plane = doc.getObject("DraftPlane")
+        plane.Placement = App.Placement(point, App.Rotation(App.Vector(0, 0, 1), d))
+        names = []
+        available = fb.Shape.Faces
+        for f in faces:
+            i = next((i for i, g in enumerate(available, 1) if _same_face(f, g)), None)
+            if i is not None:
+                names.append("Face%d" % i)
+        if not names:
+            return shape
+        multiradius._require_preview(doc)
+        draft = doc.getObject("Draft")
+        draft.Base = (fb, names)
+        draft.NeutralPlane = (plane, [""])
+        draft.PullDirection = None
+        draft.Angle = angle
+        draft.Reversed = False
+        multiradius._require_preview(doc)
+        doc.recompute()
+        multiradius._require_preview(doc)
+        out = draft.Shape.copy()
+        if not draft.isValid() or out.isNull() or not out.isValid():
+            raise RuntimeError("The draft could not be made: %s" % draft.getStatusString())
+        return out
+    finally:
+        multiradius._require_preview(doc)
+        base.Shape = multiradius.Part_empty()
+        multiradius._require_preview(doc)
+        doc.recompute()
+        multiradius._not_modified(doc)
 
 
 STEPS = ("Tapered steps", "Perpendicular steps")

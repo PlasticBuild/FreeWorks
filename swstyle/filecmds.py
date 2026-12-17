@@ -29,6 +29,7 @@ import shutil
 import sys
 import tempfile
 import zipfile
+from collections import namedtuple
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -1320,6 +1321,89 @@ class _NeitherTicked:
                 b.setChecked(False)
 
 
+def _pack_key(path):
+    return os.path.normcase(os.path.realpath(path)) if path else ""
+
+
+def _pack_ticket(path, sources):
+    """Check the final path before processing UI events, and again before publishing."""
+    from .asmpackgo import _packed_stamp
+    key = _pack_key(path)
+    if key in sources or any(_pack_key(d.FileName) == key for d in App.listDocuments().values() if d.FileName):
+        raise ValueError("The destination is a source or open file. Choose another name for %s." % path)
+    return key, _packed_stamp(path) if os.path.lexists(path) else None
+
+
+def _pack_confirm(parent, targets):
+    if not targets:
+        return
+    text = "\n".join(targets[:6])
+    if len(targets) > 6:
+        text += "\n… and %d more" % (len(targets) - 6)
+    if QtWidgets.QMessageBox.question(parent, "Pack and Go",
+                                      "Replace %d existing file(s)?\n\n%s" % (len(targets), text),
+                                      QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                                      QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+        raise FileExistsError("Existing files were kept. Choose another name or location.")
+
+
+def _pack_pending(target):
+    import uuid
+    folder = os.path.dirname(os.path.abspath(target))
+    os.makedirs(folder, exist_ok=True)
+    pending = os.path.join(folder, ".fw-pack-" + uuid.uuid4().hex + os.path.splitext(target)[1])
+    if os.path.lexists(pending):
+        raise FileExistsError(pending)
+    return pending
+
+
+def _pack_commit(pending, target, ticket, sources):
+    if _pack_ticket(target, sources) != ticket:
+        raise OSError("The destination changed while packing %s." % target)
+    if ticket[1] is not None:
+        os.replace(pending, target)
+    elif os.name == "nt":
+        os.rename(pending, target)          # refuses an existing destination
+    else:
+        os.link(pending, target)            # POSIX rename would overwrite
+
+
+def _pack_discard(pending):
+    try:
+        os.unlink(pending)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        _fw_log("filecmds.py:temporary packed copy", error)
+
+
+def _pack_destinations(plan, base, work):
+    if not base.strip() or not plan:
+        raise ValueError("Choose a folder and at least one item.")
+    sources = {_pack_key(src) for _, src, _, _ in plan if src}
+    root = _pack_key(work or base)
+    seen = set()
+    targets = []
+    for doc, src, name, folder in plan:
+        if (not name or name in (".", "..") or name.endswith((" ", ".")) or
+                any(c in '\\/:*?"<>|' or ord(c) < 32 for c in name)):
+            raise ValueError("Use a file name without a path or reserved characters.")
+        if doc is not None and not name.lower().endswith(".fcstd"):
+            name += ".FCStd"
+        if work is not None:
+            folder = os.path.join(work, os.path.relpath(folder, base))
+        target = os.path.abspath(os.path.join(folder, name))
+        ticket = _pack_ticket(target, sources)
+        key = ticket[0]
+        if os.path.commonpath((root, key)) != root or key == root:
+            raise ValueError("The file would leave the selected folder. Choose a different name.")
+        if key in seen:
+            raise ValueError("Two files would use the same location. Rename %s." % name)
+        seen.add(key)
+        targets.append((target, ticket))
+    return targets, sources
+
+
 class PackAndGoDialog(QtWidgets.QDialog):
     """SolidWorks' Pack and Go: the files with their Save To Name and Save To Folder, Save to folder
     or Save to Zip file, Flatten to single folder, Add prefix / Add suffix, Save."""
@@ -1710,12 +1794,23 @@ class PackAndGoDialog(QtWidgets.QDialog):
         try:
             plan = self.packed()
             if self.as_zip.isChecked():
+                dest = os.path.abspath(self.zip.text())
+                sources = {_pack_key(src) for _, src, _, _ in plan if src}
+                ticket = _pack_ticket(dest, sources)
+                _pack_confirm(self, [dest] if ticket[1] is not None else [])
                 work = tempfile.mkdtemp(prefix="freeworks-packandgo-")
                 written = self._write(plan, work)
-                os.makedirs(os.path.dirname(os.path.abspath(self.zip.text())), exist_ok=True)   # fh270: as for a folder
-                with zipfile.ZipFile(self.zip.text(), "w", zipfile.ZIP_DEFLATED) as z:
-                    for path in written:
-                        z.write(path, os.path.relpath(path, work))
+                pending = _pack_pending(dest)
+                try:
+                    with zipfile.ZipFile(pending, "x", zipfile.ZIP_DEFLATED) as z:
+                        for path in written:
+                            z.write(path, os.path.relpath(path, work))
+                    _pack_commit(pending, dest, ticket, sources)
+                    if os.name == "nt" or ticket[1] is not None:
+                        pending = None
+                finally:
+                    if pending:
+                        _pack_discard(pending)
                 shutil.rmtree(work, ignore_errors=True)
             else:
                 self._write(plan, None)
@@ -1747,84 +1842,81 @@ class PackAndGoDialog(QtWidgets.QDialog):
         return written
 
     def _write_files(self, plan, work, base, bar):
-        written = []
-        for i, (d, src, name, folder) in enumerate(plan):
-            bar.setLabelText("Saving %s" % name)
-            bar.setValue(i)
+        from . import scratchdoc
+        targets, sources = _pack_destinations(plan, base, work)
+        _pack_confirm(bar, [path for path, ticket in targets if ticket[1] is not None])
+        written = [path for path, _ in targets]
+        pending = []
+        try:
+            for i, (d, src, name, folder) in enumerate(plan):
+                bar.setLabelText("Saving %s" % name)
+                bar.setValue(i)
+                QtWidgets.QApplication.processEvents()
+                target, ticket = targets[i]
+                if _pack_ticket(target, sources) != ticket:
+                    raise OSError("A destination changed during Pack and Go.")
+                stage = _pack_pending(target)
+                pending.append(stage)
+                if d is None:
+                    shutil.copy2(src, stage)
+                else:
+                    if not scratchdoc.is_open(d) or _pack_key(d.FileName) != _pack_key(src):
+                        raise RuntimeError("A source document changed during Pack and Go.")
+                    with _without_session_locks(d):
+                        if d.saveCopy(stage) is False or not os.path.getsize(stage):
+                            raise OSError("Could not save the packed copy of %s." % name)
+                    if not scratchdoc.is_open(d):
+                        raise RuntimeError("A source document closed while packing.")
+                    inc = getattr(self, "include", {}).get("simulation")
+                    if inc is not None and not inc.isChecked() and simulation_results(d):
+                        strip_results(stage)
+            bar.setLabelText("Updating the references")
+            bar.setValue(len(plan))
             QtWidgets.QApplication.processEvents()
-            if work is not None:
-                folder = os.path.join(work, os.path.relpath(folder, base)) if folder != base else work
-            os.makedirs(folder, exist_ok=True)
-            target = os.path.join(folder, name)
-            if d is None:
-                shutil.copy2(src, target)       # an appearance image
-            else:
-                d.saveCopy(target)
-                inc = getattr(self, "include", {}).get("simulation")
-                if inc is not None and not inc.isChecked() and simulation_results(d):
-                    strip_results(target)       # exportopts-1119: Include simulation results off
-            written.append(target)
-        bar.setLabelText("Updating the references")
-        bar.setValue(len(plan))
-        QtWidgets.QApplication.processEvents()
-        _pack_relink(plan, written)
-        return written
+            _pack_relink(plan, written, pending)
+            for target, ticket in targets:
+                if _pack_ticket(target, sources) != ticket:
+                    raise OSError("A destination changed while preparing the files.")
+            for i, (target, ticket) in enumerate(targets):
+                _pack_commit(pending[i], target, ticket, sources)
+                if os.name == "nt" or ticket[1] is not None:
+                    pending[i] = None
+            return written
+        finally:
+            for path in pending:
+                if path:
+                    _pack_discard(path)
 
 
-_PACK_XLINK = None
-
-
-def _pack_relink(plan, written):
+def _pack_relink(plan, written, pending=None):
     """fh208: each packed .FCStd links the packed copies. saveCopy has already rewritten the links
     relative to the new file (back to the originals), so a link is read from the copy's own folder
     first, then from its source folder; a link to a file not packed points at the original by its
     full path (a zipped pack is unzipped anywhere)."""
-    global _PACK_XLINK
-    import re
-    if _PACK_XLINK is None:
-        _PACK_XLINK = re.compile(r'(<XLink(?:Sub)?\b[^>]*?\bfile=")([^"]*)(")')
+    from . import asmpackgo
     mapping = {}
     for (d, src, _name, _folder), target in zip(plan, written):
         if src:
             mapping[os.path.normcase(os.path.normpath(src))] = os.path.normpath(target)
-    for (d, src, _name, _folder), target in zip(plan, written):
+    for index, ((d, src, _name, _folder), target) in enumerate(zip(plan, written)):
         if not target.lower().endswith(".fcstd"):
             continue
         new_dir = os.path.dirname(target)
         dirs = [new_dir] + ([os.path.dirname(src)] if src else [])
 
-        def fix(m):
-            rel = m.group(2)
-            if not rel:
-                return m.group(0)
+        def fix(rel):
             olds = [os.path.normpath(rel)] if os.path.isabs(rel) else \
                 [os.path.normpath(os.path.join(x, rel)) for x in dirs]
             for old in olds:
                 new = mapping.get(os.path.normcase(old))
                 if new is not None:
-                    return m.group(1) + os.path.relpath(new, new_dir).replace("\\", "/") + m.group(3)
+                    return os.path.relpath(new, new_dir).replace("\\", "/")
             for old in olds:
                 if os.path.exists(old) and not os.path.isabs(rel):
-                    return m.group(1) + old.replace("\\", "/") + m.group(3)
-            return m.group(0)
-        try:
-            with zipfile.ZipFile(target) as z:
-                names = z.namelist()
-                data = {n: z.read(n) for n in names}
-                infos = {n: z.getinfo(n) for n in names}
-            xml = data.get("Document.xml")
-            if xml is None:
-                continue
-            text = _PACK_XLINK.sub(fix, xml.decode("utf-8"))
-            if text.encode("utf-8") == xml:
-                continue
-            data["Document.xml"] = text.encode("utf-8")
-            with zipfile.ZipFile(target + ".tmp", "w", zipfile.ZIP_DEFLATED) as out:
-                for n in names:
-                    out.writestr(infos[n], data[n])
-            os.replace(target + ".tmp", target)
-        except Exception as error:
-            App.Console.PrintWarning("FreeCAD: Pack and Go references in %s: %s\n" % (os.path.basename(target), error))
+                    return old.replace("\\", "/")
+            return rel
+
+        asmpackgo._rewrite_links(pending[index] if pending is not None else target, fix)
 
 
 def simulation_results(doc):
@@ -1841,25 +1933,47 @@ def simulation_results(doc):
 
 
 def strip_results(path):
-    """Leaves the simulation results out of a packed copy (the original document is not changed)."""
-    before = set(App.listDocuments())
+    """Remove results only from the newly opened, private packed copy."""
+    from . import asmpackgo, scratchdoc
+    ticket = asmpackgo._packed_stamp(path)
+    before = tuple(App.listDocuments().values())
     active = App.ActiveDocument
     try:
         copy = App.openDocument(path, hidden=True)
     except TypeError:
         copy = App.openDocument(path)
+    filtered = None
     try:
-        for o in reversed(simulation_results(copy)):
-            try:
-                copy.removeObject(o.Name)
-            except Exception as _fw_err:
-                _fw_log("filecmds.py:strip_results", _fw_err)
-        copy.save()
+        if any(copy is previous for previous in before):
+            raise RuntimeError("FreeCAD returned an open document instead of a packed copy.")
+        if not copy.FileName or not os.path.samefile(copy.FileName, path):
+            raise RuntimeError("FreeCAD did not open the requested packed copy.")
+        results = [(obj.Name, obj) for obj in simulation_results(copy)]
+        for name, obj in reversed(results):
+            if copy.getObject(name) is obj:
+                copy.removeObject(name)
+        # Saving over the unfiltered copy would leave a backup containing
+        # simulation data beside the intended deliverable.
+        filtered = _pack_pending(path)
+        if copy.saveCopy(filtered) is False or not os.path.getsize(filtered):
+            raise OSError("FreeCAD did not save the packed copy.")
+    except Exception:
+        if filtered:
+            _pack_discard(filtered)
+        raise
     finally:
-        if copy.Name not in before:
+        if not any(copy is previous for previous in before) and scratchdoc.is_open(copy):
             App.closeDocument(copy.Name)
-        if active is not None and active.Name in App.listDocuments():
-            App.setActiveDocument(active.Name)          # the packed document stays the active one
+        if scratchdoc.is_open(active):
+            App.setActiveDocument(active.Name)
+    try:
+        if asmpackgo._packed_stamp(path) != ticket:
+            raise OSError("The packed copy changed while removing simulation results.")
+        os.replace(filtered, path)
+        filtered = None
+    finally:
+        if filtered:
+            _pack_discard(filtered)
 
 
 def send_to():
@@ -2196,21 +2310,47 @@ class SendToCommand(_Cmd):
 READ_ONLY = "SWReadOnly"
 
 
-_READ_ONLY_DOCS = set()      # open110: read-only is for this session (SolidWorks), never saved into the file
+_READ_ONLY_DOCS = {}    # internal name -> live owner and session-only changes
 _RO_WATCH = []
+
+
+class _ReadOnlyState:
+    def __init__(self, doc):
+        self.doc = doc
+        self.protected = False
+        self.changed = {}  # object name -> (original object, properties we locked)
+
+
+def _read_only_state(doc):
+    state = _READ_ONLY_DOCS.get(doc.Name)
+    return state if state is not None and state.doc is doc else None
+
+
+def requires_save_as(doc):
+    """A damaged or newer model must never become writable by toggling a checkbox."""
+    state = _read_only_state(doc)
+    return state is not None and state.protected
 
 
 class _ReadOnlyWatch:
     def slotDeletedDocument(self, doc):
         try:
-            _READ_ONLY_DOCS.discard(doc.Name)
+            if _read_only_state(doc) is not None:
+                _READ_ONLY_DOCS.pop(doc.Name, None)
         except Exception as _fw_err:
             _fw_log("filecmds.py:_ReadOnlyWatch", _fw_err)
 
 
+def _reference_locks():
+    # The assembly module is optional. Do not load it for ordinary part saves.
+    module = sys.modules.get(__package__ + ".asmrefopts")
+    return getattr(module, "READ_ONLY", None)
+
+
 def is_read_only(doc):
     try:
-        return doc.Name in _READ_ONLY_DOCS
+        references = _reference_locks()
+        return _read_only_state(doc) is not None or (references is not None and doc.Name in references)
     except Exception as _fw_err:
         _fw_log("filecmds.py:1304", _fw_err)
         return False
@@ -2222,36 +2362,143 @@ def read_only_message(doc):
     return "%s was opened read-only and cannot be saved over. Use File > Save As to save it under a new name." % name
 
 
-def set_read_only(doc, on):
-    """SolidWorks' read-only document: nothing in it can be changed (every property read-only), and Save does not
-    write over its file. open110: kept for the session only (it used to go into the file's Meta, so a Save made the
-    file read-only for good); a flag an older save left in a file is cleared."""
-    if not _RO_WATCH:
-        _RO_WATCH.append(_ReadOnlyWatch())
-        App.addDocumentObserver(_RO_WATCH[0])
+def _lock_properties(state):
+    for obj in state.doc.Objects:
+        name = obj.Name
+        previous = state.changed.get(name)
+        changed = previous[1] if previous and previous[0] is obj else set()
+        for prop in obj.PropertiesList:
+            try:
+                status = obj.getPropertyStatus(prop)
+                if status is None or "ReadOnly" in status:
+                    continue
+                obj.setPropertyStatus(prop, "ReadOnly")
+                changed.add(prop)
+            except Exception as error:
+                _fw_log("filecmds.py:lock property", error)
+        if changed:
+            state.changed[name] = (obj, changed)
+
+
+def _unlock_properties(state):
+    for name, (obj, changed) in state.changed.items():
+        if state.doc.getObject(name) is not obj:
+            continue
+        present = set(obj.PropertiesList)
+        for prop in changed & present:
+            try:
+                obj.setPropertyStatus(prop, "-ReadOnly")
+            except Exception as error:
+                _fw_log("filecmds.py:unlock property", error)
+
+
+from contextlib import contextmanager as _contextmanager
+
+
+@_contextmanager
+def _without_session_locks(doc):
+    """Serialize the model's own property modes without persisting UI protection.
+
+    Keep the read-only registry active. Only suspend modes we applied to the
+    same live objects. Save As releases that registry after a verified rebind.
+    A copy or failed save leaves the source protected.
+    """
+    from . import scratchdoc
+    if not scratchdoc.is_open(doc):
+        raise RuntimeError("The source document closed before saving.")
+    state = _read_only_state(doc)
+    if state is None:
+        yield
+        return
+    if getattr(state, "writing", False):
+        raise RuntimeError("A protected document is already being written.")
+    state.writing = True
+    suspended = []
+    original = doc.FileName
     try:
-        gdoc = Gui.getDocument(doc.Name)
+        for name, (obj, changed) in list(state.changed.items()):
+            if doc.getObject(name) is not obj:
+                continue
+            props = set(obj.PropertiesList)
+            for prop in changed & props:
+                if "ReadOnly" not in (obj.getPropertyStatus(prop) or ()):
+                    continue
+                suspended.append((name, obj, prop))
+                obj.setPropertyStatus(prop, "-ReadOnly")
+                if "ReadOnly" in (obj.getPropertyStatus(prop) or ()):
+                    raise RuntimeError("Could not prepare %s.%s for saving." % (name, prop))
+        if (not scratchdoc.is_open(doc) or _read_only_state(doc) is not state
+                or doc.FileName != original):
+            raise RuntimeError("The protected source changed before saving.")
+        yield
+    finally:
+        failed = False
+        try:
+            if scratchdoc.is_open(doc) and _read_only_state(doc) is state:
+                for name, obj, prop in suspended:
+                    try:
+                        if doc.getObject(name) is obj and prop in obj.PropertiesList:
+                            obj.setPropertyStatus(prop, "ReadOnly")
+                            if "ReadOnly" not in (obj.getPropertyStatus(prop) or ()):
+                                failed = True
+                    except Exception as error:
+                        failed = True
+                        _fw_log("filecmds.py:restore session property", error)
+        finally:
+            state.writing = False
+        if failed:
+            raise RuntimeError("Some session property restrictions could not be restored. "
+                               "The document remains protected. Review the file before closing.")
+
+
+def set_read_only(doc, on, *, protect=False, saved_from=None):
+    """Track only our own property changes and retain warnings across ordinary toggles."""
+    from . import scratchdoc
+    if not scratchdoc.is_open(doc):
+        raise RuntimeError("The document closed while changing read-only access.")
+    name = doc.Name
+    state = _read_only_state(doc)
+    if state is not None and getattr(state, "writing", False):
+        raise RuntimeError("Wait for the current write before changing read-only access.")
+    if on:
+        if state is None:
+            state = _ReadOnlyState(doc)
+            _READ_ONLY_DOCS[name] = state
+        state.protected |= protect
+        if not _RO_WATCH:
+            watcher = _ReadOnlyWatch()
+            App.addDocumentObserver(watcher)
+            _RO_WATCH.append(watcher)
+    else:
+        if state is not None and state.protected:
+            # Only the successful editable Save As path supplies the previous file.
+            path = doc.FileName
+            if (saved_from is None or not path or _pack_key(path) == _pack_key(saved_from)
+                    or (saved_from and os.path.isfile(saved_from) and os.path.samefile(saved_from, path))):
+                raise PermissionError(read_only_message(doc))
+        references = _reference_locks()
+        if references is not None:
+            references.discard(name)
+        if state is None:
+            return  # reference-only protection did not set any property flags
+    try:
+        gdoc = Gui.getDocument(name)
         was = bool(gdoc.Modified) if gdoc is not None else None
     except Exception:
         gdoc, was = None, None
     if on:
-        _READ_ONLY_DOCS.add(doc.Name)
+        _lock_properties(state)
     else:
-        _READ_ONLY_DOCS.discard(doc.Name)
-    for obj in doc.Objects:
-        for prop in obj.PropertiesList:
-            try:
-                if on:
-                    obj.setPropertyStatus(prop, "ReadOnly")
-                else:
-                    obj.setPropertyStatus(prop, "-ReadOnly")
-            except Exception as _fw_err:
-                _fw_log("filecmds.py:1315", _fw_err)
+        _unlock_properties(state)
+        if _READ_ONLY_DOCS.get(name) is state:
+            _READ_ONLY_DOCS.pop(name)
+    if App.listDocuments().get(name) is not doc:
+        return
     meta = dict(doc.Meta or {})
     if READ_ONLY in meta:
         meta.pop(READ_ONLY, None)
         doc.Meta = meta
-    if gdoc is not None and was is False:
+    if gdoc is not None and was is False and App.listDocuments().get(name) is doc:
         try:
             gdoc.Modified = False       # marking it read-only is not a change to save
         except Exception as _fw_err:
@@ -2274,26 +2521,79 @@ def _modified(doc):
         return False
 
 
+_ReloadState = namedtuple("_ReloadState", "name path stamp modified undo_count")
+
+
+def _reload_state(doc):
+    """Capture the exact live document and disk revision before allowing a close."""
+    import stat
+    from . import drawings, recovery, saveas, scratchdoc
+    if not scratchdoc.is_open(doc):
+        raise RuntimeError("The document list changed. Open Reload again.")
+    if recovery.busy():
+        raise RuntimeError("Wait for the current operation to finish before reloading.")
+    path = doc.FileName
+    if not path or getattr(doc, "Temporary", False) or drawings.temp_path(doc):
+        raise RuntimeError("Save the document under its own name before reloading.")
+    if saveas._open_elsewhere(doc, path) is not None:
+        raise RuntimeError("Another open document uses this file. Reload stopped.")
+    gui = Gui.getDocument(doc.Name)
+    if gui is None or gui.getInEdit() is not None:
+        raise RuntimeError("Finish editing the document before reloading.")
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        raise OSError("The selected document file is empty or unavailable.")
+    stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    return _ReloadState(doc.Name, path, stamp, bool(gui.Modified), getattr(doc, "UndoCount", None))
+
+
+def _reload_plan(doc):
+    import xml.etree.ElementTree as ET
+    state = _reload_state(doc)
+    with zipfile.ZipFile(state.path) as source:
+        if source.namelist().count("Document.xml") != 1:
+            raise ValueError("Reload requires a file with one Document.xml.")
+        with source.open("Document.xml") as xml:
+            root = ET.parse(xml).getroot()
+        objects = root.find("Objects")
+        if (root.tag != "Document" or objects is None
+                or int(objects.get("Count", "-1")) != len(objects.findall("Object"))):
+            raise ValueError("The document's object list is missing or incomplete.")
+    return state
+
+
+def _reload_checked(doc, state):
+    if _reload_state(doc) != state:
+        raise RuntimeError("The document or its file changed. Review the selection and try again.")
+    name, path = state.name, state.path
+    was_active = App.ActiveDocument is doc
+    App.closeDocument(name)
+    remaining = dict(App.listDocuments())
+    if name in remaining or any(d is doc for d in remaining.values()):
+        raise RuntimeError("The original document did not close cleanly. Reload stopped.")
+    again = App.openDocument(path)
+    from . import scratchdoc
+    if (not scratchdoc.is_open(again) or any(d is again for d in remaining.values())
+            or not again.FileName or not os.path.samefile(again.FileName, path)):
+        raise RuntimeError("The selected file did not reopen as a new document.")
+    if was_active:
+        App.setActiveDocument(again.Name)
+        try:
+            Gui.setActiveDocument(again.Name)
+        except Exception as _fw_err:
+            _fw_log("filecmds.py:1355", _fw_err)
+    return again
+
+
 def reload_document(doc):
-    """Reads the document again from its file, dropping the changes. The document read, or False."""
-    if not doc.FileName:
-        return False
-    name, path = doc.Name, doc.FileName
+    """Reload a clean document. Only the dialog can authorize discarding changes."""
     try:
-        # closed and read again from its file here, not with Std_Revert: FreeCAD's Revert asks again
-        # (Reload asked already) and, answered by its default No, left the changes in place
-        was_active = App.ActiveDocument is not None and App.ActiveDocument.Name == name
-        App.closeDocument(name)
-        again = App.openDocument(path)
-        if was_active:
-            App.setActiveDocument(again.Name)
-            try:
-                Gui.setActiveDocument(again.Name)
-            except Exception as _fw_err:
-                _fw_log("filecmds.py:1355", _fw_err)
-        return again
+        state = _reload_plan(doc)
+        if state.modified:
+            raise RuntimeError("Use File > Reload to confirm discarding edits.")
+        return _reload_checked(doc, state)
     except Exception as error:
-        App.Console.PrintWarning("FreeCAD: %s not reloaded: %s\n" % (doc.Label, error))
+        App.Console.PrintWarning("FreeCAD: Reload stopped. %s\n" % error)
         return False
 
 
@@ -2342,7 +2642,8 @@ class ReloadDialog(QtWidgets.QDialog):
         return out
 
     def fill(self):
-        self.docs = self.documents()
+        self.docs = [doc for doc in self.documents() if not getattr(doc, "Temporary", False)]
+        self._initial = {id(doc): (doc.FileName, is_read_only(doc)) for doc in self.docs}
         self.table.setRowCount(0)
         for doc in self.docs:
             r = self.table.rowCount()
@@ -2370,29 +2671,66 @@ class ReloadDialog(QtWidgets.QDialog):
         return out
 
     def accept(self):
-        choices = self.choices()
-        changed = [d.Label for d, reload, _ro in choices if reload and _modified(d)]
+        if getattr(self, "_reloading", False):
+            return
+        self._reloading = True
+        try:
+            self._apply_reload()
+        except Exception as error:
+            # A failed reopen may already have invalidated the original wrappers.
+            QtWidgets.QMessageBox.warning(self, "Reload", "Reload stopped.\n%s" % error)
+            self.reject()
+        finally:
+            self._reloading = False
+
+    def _apply_reload(self):
+        from . import scratchdoc
+        self.done_count = 0
+        active = App.ActiveDocument
+        plan, changed = [], []
+        for doc, reload, ro in self.choices():
+            path, initial_ro = self._initial[id(doc)]
+            if not reload and ro == initial_ro:
+                continue
+            if not scratchdoc.is_open(doc) or doc.FileName != path or is_read_only(doc) != initial_ro:
+                raise RuntimeError("The document list changed. Open Reload again.")
+            if not reload and not ro and requires_save_as(doc):
+                raise PermissionError(read_only_message(doc))
+            state = _reload_plan(doc) if reload else None
+            plan.append((doc, state, ro, path, initial_ro))
+            if state and state.modified:
+                changed.append(doc.Label + " (" + path + ")")
         if changed:
             answer = QtWidgets.QMessageBox.question(
                 self, "Reload", "Reloading drops the changes not saved in:\n%s\nReload anyway?" % "\n".join(changed),
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
             if answer != QtWidgets.QMessageBox.Yes:
                 return
-        self.done_count = 0
-        active = App.ActiveDocument
-        for doc, reload, ro in choices:
-            if reload:
-                again = reload_document(doc)
-                if again:
-                    self.done_count += 1
-                    doc = again         # read-only goes on the document as read again
+        # Check the whole selection before closing the first part, then check
+        # each row again because opening a referenced part can run callbacks.
+        def current(row, check_state=True):
+            doc, state, ro, path, initial_ro = row
+            if (not scratchdoc.is_open(doc) or doc.FileName != path or is_read_only(doc) != initial_ro
+                    or (check_state and state and _reload_state(doc) != state)):
+                raise RuntimeError("A document or file changed. Open Reload again.")
+
+        for row in plan:
+            current(row)
+        for row in plan:
+            current(row, check_state=False)
+            doc, state, ro, path, initial_ro = row
+            if state:
+                again = _reload_checked(doc, state)
+                if active is doc:
+                    active = again
+                self.done_count += 1
+                doc = again
+                if not ro:
+                    continue  # respect a new lock or damage warning during restore
             if ro != is_read_only(doc):
                 set_read_only(doc, ro)
-        try:
-            if active is not None and active.Name in App.listDocuments():
-                App.setActiveDocument(active.Name)
-        except Exception as _fw_err:
-            _fw_log("filecmds.py:1457", _fw_err)
+        if scratchdoc.is_open(active):
+            App.setActiveDocument(active.Name)
         super().accept()
 
 

@@ -104,7 +104,11 @@ def restart(options=None):
     import FreeCADGui as Gui
     if options is not None and options is not Gui.getMainWindow():
         try:
-            options.accept()
+            if options.objectName() == "SWAddIns":
+                # Restart must never load other workbenches or apply unchecked edits.
+                options.reject()
+            else:
+                options.accept()
         except Exception:
             try:
                 options.close()

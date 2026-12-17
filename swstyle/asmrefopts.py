@@ -9,8 +9,8 @@ External References page:
 - Allow multiple contexts for parts when editing in assembly: off, a part with references in one
   assembly gets none in another (asmextref asks).
 - Load referenced documents (Prompt / All / None / Changed): a part opened alone with in-context
-  references: the assembly they point at is kept open (All), closed again (None), asked (Prompt),
-  or kept only when its file is newer than the part's (Changed).
+  references: open missing contexts (All), leave them closed (None), ask (Prompt),
+  or open only newer files (Changed). Leave existing documents under their owner's control.
 - Load documents in memory only: off, each referenced document gets its own window.
 - Search external references in: Reference Documents (File Locations) [Include sub-folders];
   [Exclude active folders and recent save locations]: a component whose part file moved is found
@@ -83,7 +83,6 @@ EDIT_PART_COLOR = (0.0, 0.32, 0.86)        # SolidWorks' Assembly, Edit Part blu
 NON_EDIT_COLOR = (0.62, 0.62, 0.62)        # Assembly, Non-Edit Parts grey
 
 READ_ONLY = set()       # names of documents opened read-only as references
-BEFORE = {}             # document name -> the documents open before it was opened
 # checks set this to a callable(text, buttons) -> answer instead of showing the box
 answer_hook = None
 
@@ -212,17 +211,16 @@ def _load_contexts(part_doc):
     documents its references point at are opened (All), left closed (None), asked about
     (Prompt), or opened only when newer than the part (Changed)."""
     from . import asmextref
+    key, source = part_doc.Name, part_doc.FileName
     bs = [b for b in asmextref.binders(part_doc) if getattr(b, "BindMode", "") != "Detached"]
     if not bs or not part_doc.FileName:
         return
     for other in App.listDocuments().values():
         try:
             if other is not part_doc and ac.assembly_of(other) is not None and part_doc in other.getDependentDocuments():
-                BEFORE.pop(part_doc.Name, None)
                 return      # loaded as a component of an open assembly: SolidWorks asks only
         except Exception:   # when the part itself is opened
             pass
-    opened_before = set(BEFORE.pop(part_doc.Name, ()) or ())
     here = os.path.dirname(part_doc.FileName)
     files = []
     # the assemblies the references were made in (their contexts): a reference binds the other part's own
@@ -234,56 +232,52 @@ def _load_contexts(part_doc):
         if path not in files:
             files.append(path)
     mode = on(LOAD_REFS)
-    for path in files:
-        loaded = next((d for d in App.listDocuments().values()
-                       if d.FileName and os.path.normcase(os.path.normpath(d.FileName)) == os.path.normcase(path)), None)
-        if loaded is not None and loaded.Name in opened_before:
-            continue            # it was open already: nothing to load
-        keep = True
-        if mode == "None":
-            keep = False
-        elif mode == "Changed":
+    if mode == "None":
+        return
+
+    def current():
+        return App.listDocuments().get(key) is part_doc and part_doc.FileName == source
+
+    def loaded(path):
+        target = os.path.normcase(os.path.realpath(path))
+        for doc in App.listDocuments().values():
+            if not doc.FileName:
+                continue
+            if os.path.normcase(os.path.realpath(doc.FileName)) == target:
+                return True
             try:
-                keep = os.path.getmtime(path) > os.path.getmtime(part_doc.FileName)
-            except Exception:
+                if os.path.samefile(doc.FileName, path):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    for path in files:
+        if not current():
+            return
+        # The host may have loaded a dependency, or the user may have opened
+        # the assembly separately. Neither gives us ownership of that window.
+        if loaded(path):
+            continue
+        keep = True
+        if mode == "Changed":
+            try:
+                keep = os.path.getmtime(path) > os.path.getmtime(source)
+            except OSError:
                 keep = False
         elif mode == "Prompt":
             keep = message("%s has references to %s.\n\nOpen the referenced document?" % (
                 part_doc.Label, os.path.basename(path)), "Load referenced documents",
                 [("Yes", True), ("No", False)], default=False)
-        if keep and loaded is None and os.path.exists(path):
+        if keep and current() and os.path.isfile(path) and not loaded(path):
             try:
                 App.openDocument(path)
-                App.setActiveDocument(part_doc.Name)
-                Gui.setActiveDocument(part_doc.Name)
+                if current():
+                    App.setActiveDocument(key)
+                    if current():
+                        Gui.setActiveDocument(key)
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: load referenced document: %s\n" % error)
-        elif not keep and loaded is not None:
-            QtCore.QTimer.singleShot(0, lambda n=loaded.Name, p=part_doc.Name: _close_quiet(n, p))
-
-
-def _close_quiet(name, part_name=None):
-    """A document loaded only as a reference a moment ago (nobody edited it) closes again."""
-    d = App.listDocuments().get(name)
-    if d is None:
-        return
-    for other in App.listDocuments().values():
-        if other is d or other.Name == part_name:
-            continue
-        try:
-            if d in other.getDependentDocuments():
-                return      # another document (an assembly opened since) uses it: it stays
-        except Exception as _fw_err:
-            _fw_log("asmrefopts.py:263", _fw_err)
-    try:
-        App.closeDocument(name)
-    except Exception as error:
-        App.Console.PrintLog("FreeCAD: close referenced document: %s\n" % error)
-    try:
-        from . import asmui
-        asmui.refresh()
-    except Exception as _fw_err:
-        _fw_log("asmrefopts.py:272", _fw_err)
 
 
 # ----------------------------------------------------------------------------- search
@@ -393,35 +387,99 @@ def relink_missing(asm_doc):
 # ----------------------------------------------------------------------------- saving
 def program_version(path):
     try:
-        with zipfile.ZipFile(path) as z:
-            head = z.read("Document.xml")[:600].decode("utf-8", "replace")
+        with zipfile.ZipFile(path) as z, z.open("Document.xml") as xml:
+            head = xml.read(600).decode("utf-8", "replace")
         m = re.search(r'ProgramVersion="(\d+)\.(\d+)', head)
         return (int(m.group(1)), int(m.group(2))) if m else None
     except Exception:
         return None
 
 
-def before_save(doc):
-    """Force referenced document to save to current major version."""
-    if not on(FORCE_VERSION) or ac.assembly_of(doc) is None:
+def _upgrade_key(child):
+    """Automatic version updates are limited to an unchanged, writable file."""
+    import stat
+    from . import drawings, filecmds, filelock
+    if (getattr(child, "Partial", False) or not child.FileName
+            or getattr(child, "Temporary", False) or drawings.temp_path(child)
+            or is_read_only(child) or filecmds.is_read_only(child)
+            or getattr(child, "Restoring", False) or getattr(child, "Recomputing", False)):
+        return None
+    gui = Gui.getDocument(child.Name)
+    if gui is None or gui.Modified or gui.getInEdit() is not None:
+        return None
+    touched = getattr(child, "isTouched", None)
+    changed = touched() if callable(touched) else any("Touched" in obj.State for obj in child.Objects)
+    if changed:
+        return None
+    path = child.FileName
+    stamp = filelock._stamp(path)
+    if stamp is None or filelock._STAMP.get(child.Name) != stamp or not os.access(path, os.W_OK):
+        return None
+    if filelock.enabled() and filelock.held_by_other(path):
+        return None
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & 0x400):
+        return None
+    return (path, stamp, info.st_dev, info.st_ino, getattr(child, "UndoCount", None))
+
+
+def _upgrade_candidates(doc):
+    if getattr(doc, "Partial", False) or not on(FORCE_VERSION) or ac.assembly_of(doc) is None:
+        return []
+    from . import drawings
+    if getattr(doc, "Temporary", False) or drawings.temp_path(doc):
         return []
     now = (int(App.Version()[0]), int(App.Version()[1]))
-    saved = []
-    for d in referenced_docs(doc):
-        if not d.FileName or is_read_only(d):
-            continue
-        v = program_version(d.FileName)
-        if v is not None and v < now:
-            QtCore.QTimer.singleShot(0, lambda d=d: _save_quiet(d))
-            saved.append(d.Name)
-    return saved
+    children = []
+    for child in referenced_docs(doc):
+        try:
+            if getattr(child, "Partial", False):
+                continue
+            version = program_version(child.FileName) if child.FileName else None
+            if version is None or version >= now:
+                continue
+            key = _upgrade_key(child)
+            if key is not None:
+                children.append((child.Name, child, key))
+        except Exception as error:
+            _fw_log("asmrefopts.py:version candidate", error)
+    return children
 
 
-def _save_quiet(d):
+def _finish_save(doc, path, stamp, children):
+    """A copy can emit the same signals as Save. Check the final binding again."""
+    from . import asmextref, filelock
     try:
-        d.save()
+        if getattr(doc, "Partial", False) or not doc.FileName or filelock._stamp(doc.FileName) != stamp:
+            return
+        asmextref.saved_as(_FILE.get(doc.Name, ""), path)
+        _FILE[doc.Name] = path
+        asmextref.note_contexts(doc)
+        if not children or not on(FORCE_VERSION):
+            return
+        from . import recovery
+        parent = doc.Name
+        for name, child, expected in children:
+            try:
+                live = App.listDocuments()
+                if (live.get(parent) is not doc or getattr(doc, "Partial", False)
+                        or filelock._stamp(doc.FileName) != stamp
+                        or recovery.busy()):
+                    break
+                gui = Gui.getDocument(parent)
+                if gui is None or gui.Modified or gui.getInEdit() is not None:
+                    break
+                if live.get(name) is not child or _upgrade_key(child) != expected:
+                    continue
+                if not any(d is child for d in referenced_docs(doc)):
+                    continue
+                if child.save() is False:
+                    App.Console.PrintWarning("FreeCAD: referenced document version was not updated.\n")
+            except Exception as error:
+                _fw_log("asmrefopts.py:version update", error)
     except Exception as error:
-        App.Console.PrintLog("FreeCAD: save referenced document: %s\n" % error)
+        _fw_log("asmrefopts.py:finish save", error)
 
 
 # ----------------------------------------------------------------------------- mates
@@ -589,30 +647,14 @@ def _patch_design_tables():
 
 # ----------------------------------------------------------------------------- close prompt
 def _patch_close_prompt():
-    try:
-        from . import closeprompt
-    except Exception:
-        return
-    if getattr(closeprompt, "_fw_asm_patched", False):
-        return
-    ro, mod = closeprompt._read_only, closeprompt._modified
+    from . import closeprompt
 
-    def _read_only(doc):
-        return is_read_only(doc) or ro(doc)
+    def discard_reference(doc):
+        return is_read_only(doc) and bool(doc.FileName) and on(RO_NO_PROMPT)
 
-    def _modified(docs=None):
-        out = mod(docs)
-        if on(RO_NO_PROMPT):
-            for d in [d for d in out if is_read_only(d)]:
-                out.remove(d)
-                try:
-                    Gui.getDocument(d.Name).Modified = False     # changes discarded, as SolidWorks
-                except Exception as _fw_err:
-                    _fw_log("asmrefopts.py:597", _fw_err)
-        return out
-
-    closeprompt._read_only, closeprompt._modified = _read_only, _modified
-    closeprompt._fw_asm_patched = True
+    # The close decision owns the discard. Merely enumerating modified
+    # documents must never clear a flag before the user can cancel.
+    closeprompt._discard_reference = discard_reference
 
 
 _FILE = {}      # document name -> the file it was opened from or last saved to (Save As: its old name)
@@ -629,32 +671,32 @@ class _Watch:
     name, once the open returns (the next event loop turn), has been opened."""
 
     def slotCreatedDocument(self, doc):
-        name = doc.Name
-        try:
-            BEFORE[name] = tuple(n for n in App.listDocuments().keys() if n != name)
-        except Exception as _fw_err:
-            _fw_log("asmrefopts.py:613", _fw_err)
-        QtCore.QTimer.singleShot(0, lambda: _after(name))
-        QtCore.QTimer.singleShot(0, lambda: _note_file(name))
+        from . import restorehook
+        restorehook.later_in_document(doc, 0, _after)
+        restorehook.later_in_document(doc, 0, _note_file)
 
     def slotStartSaveDocument(self, doc, path):
         if is_read_only(doc):
             App.Console.PrintWarning("FreeCAD: %s was opened read-only as a referenced document\n" % doc.Label)
-        before_save(doc)
 
     def slotFinishSaveDocument(self, doc, path):
         try:
-            from . import asmextref
-            new = path or doc.FileName
-            asmextref.saved_as(_FILE.get(doc.Name, ""), new)
-            _FILE[doc.Name] = new
-            asmextref.note_contexts(doc)      # Save As: the parts' in-context references name the new file
-        except Exception as _fw_err:
-            _fw_log("asmrefopts.py:finish save", _fw_err)
+            from . import filelock, restorehook
+            if not path or not doc.FileName:
+                return
+            if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(doc.FileName)):
+                return
+            stamp = filelock._stamp(path)
+            if not stamp or stamp[2] <= 0:
+                return
+            children = _upgrade_candidates(doc)
+            restorehook.later_in_document(
+                doc, 0, lambda _: _finish_save(doc, path, stamp, children))
+        except Exception as error:
+            _fw_log("asmrefopts.py:queue save", error)
 
     def slotDeletedDocument(self, doc):
         READ_ONLY.discard(doc.Name)
-        BEFORE.pop(doc.Name, None)
         _FILE.pop(doc.Name, None)
 
 

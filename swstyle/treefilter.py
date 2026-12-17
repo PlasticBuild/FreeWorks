@@ -349,15 +349,15 @@ if Gui is not None:
             button.setIcon(_tag_icon(16))
             button.setToolTip("Tags: add keywords to the picked items")
             button.clicked.connect(lambda: open_tags(button))
-            # SolidWorks' order on the right: Tags, the units box, Editing Part, the rebuild icon.
-            # QStatusBar only appends, so the units box and what is right of it go back on after Tags.
-            # (the units box is "SWUnits"; the rebuild icon is hidden while nothing needs a
-            # rebuild, so it goes by name too and keeps its visibility)
+            # Match simplifiedui.ORDER immediately. Moving Units after
+            # Tags puts it on the far side of Feedback until the next poll.
             after = []
-            for name in ("SWUnits", "SWRebuildIndicator", "SWQuickTipsButton"):
+            for name in ("SWRebuildIndicator", "SWFeedbackPill", "SWQuickTipsButton"):
                 w = bar.findChild(QtWidgets.QWidget, name)
                 if w is not None and w.parent() is bar:
-                    after.append((w, w.isVisible()))
+                    # The status bar or the whole window may still be hidden
+                    # during startup. Only preserve an explicit widget hide.
+                    after.append((w, not w.isHidden()))
             for w, _shown in after:
                 bar.removeWidget(w)
             bar.addPermanentWidget(button)

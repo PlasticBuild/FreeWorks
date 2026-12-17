@@ -1260,6 +1260,11 @@ _DISMISS_TYPES = (QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride, QtCore
                   QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick, QtCore.QEvent.WindowDeactivate)
 
 
+# Drawings can load after the first context bar has connected to the MDI.
+# Look up the provider on activation without replacing the connected slot.
+_drawing_viewport = None
+
+
 class ContextBar(QtCore.QObject):
     """Shows the bar after a click in the 3D view or the tree selected something."""
 
@@ -1316,6 +1321,11 @@ class ContextBar(QtCore.QObject):
             for tree in self.mw.findChildren(QtWidgets.QTreeView, "SWFeatureTree"):
                 targets.append((tree.viewport(), True))     # the SolidWorks-ordered tree (fmtree)
         self._attach_count += 1
+        if _drawing_viewport is not None:
+            try:
+                targets.append((_drawing_viewport(self.shell), False))
+            except Exception as error:
+                _fw_log("contextbar.py:drawing viewport", error)
         for widget, is_tree in targets:
             if not watch_target(widget, self) or widget in self._watched:
                 continue
@@ -1618,6 +1628,8 @@ class ContextBar(QtCore.QObject):
 
     # ------------------------------------------------------------------ removal
     def remove(self):
+        if not self.active:
+            return
         self.active = False
         self.dismiss()
         events.unregister("contextbar.dismiss")

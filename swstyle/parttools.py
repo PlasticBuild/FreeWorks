@@ -392,58 +392,174 @@ FORMATS = {"FreeCAD part (*.FCStd)": ".FCStd", "STEP (*.step)": ".step", "STL (*
 
 
 def save_bodies(bodies, folder, ext=".FCStd"):
-    """Writes each body to <folder>/<body label><ext>. Returns the paths written."""
-    paths = []
-    active = App.ActiveDocument
-    try:
-        _save_each(bodies, folder, ext, paths)
-    finally:
-        # closing the hidden file left no active document: the part stays the one worked on
-        if active is not None and App.ActiveDocument is not active:
-            try:
-                App.setActiveDocument(active.Name)
-            except Exception as _fw_err:
-                _fw_log("parttools.py:384", _fw_err)
-    return paths
+    """Use the same destination checks for the cut list and the task panel."""
+    if ext not in FORMATS.values():
+        raise ValueError("Choose a FreeCAD, STEP or STL output.")
+    return save_bodies_to([(b, os.path.join(folder, _file_name(b) + ext)) for b in bodies])
 
 
-def _save_each(bodies, folder, ext, paths):
-    for b in bodies:
-        name = "".join(ch if ch.isalnum() or ch in "-_ ." else "_" for ch in b.Label).strip() or b.Name
-        path = os.path.join(folder, name + ext)
-        if ext == ".FCStd":
-            doc = App.newDocument("SWSaveBody", hidden=True)
-            try:
-                source = _link_source(b)
-                if source is not None:
-                    _linked_body(doc, b, source)
-                else:
-                    feat = doc.addObject("Part::Feature", name.replace(" ", "_") or "Body")
-                    feat.Shape = b.Shape.copy()
-                    feat.Label = b.Label
-                doc.recompute()
-                doc.saveAs(path)
-            finally:
-                App.closeDocument(doc.Name)
-        elif ext == ".step":
-            b.Shape.exportStep(path)
-        else:
-            import Mesh
-            import MeshPart
-            mesh = MeshPart.meshFromShape(Shape=b.Shape, LinearDeflection=0.05, AngularDeflection=0.3)
-            Mesh.Mesh(mesh).write(path)
-        paths.append(path)
+def _plan_file(path, used, default=".FCStd"):
+    from . import filecmds, filelock
+    path = os.fsdecode(path)
+    if not os.path.isabs(path) or not os.path.isdir(os.path.dirname(path)):
+        raise ValueError("Choose an existing folder and a full file name for every output.")
+    leaf = os.path.basename(path)
+    if (not leaf or leaf.endswith((" ", ".")) or any(c in '\\/:*?"<>|' or ord(c) < 32 for c in leaf)
+            or getattr(os.path, "isreserved", lambda p: False)(leaf)):
+        raise ValueError("Use a plain file name for each body and assembly.")
+    if not os.path.splitext(leaf)[1]:
+        path += default
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix not in (".fcstd", ".stl", ".step") or path.lower().endswith(".fcbak.fcstd"):
+        raise ValueError("Use .FCStd, .step or .stl without a .FCBak suffix.")
+    ticket = filecmds._pack_ticket(path, set())
+    if ticket[0] in used:
+        raise ValueError("Each body and the assembly need different names: %s" % path)
+    if ticket[1] is not None or filelock.held_by_other(path):
+        raise FileExistsError("Choose a new name. This output already exists or is locked: %s" % path)
+    used.add(ticket[0])
+    return path, suffix, ticket
 
 
-_UNLINKED = set()        # ids of bodies saved with Consume cut bodies on (saved as copies)
+def _output_stamp(path):
+    from .asmpackgo import _packed_stamp
+    stamp = _packed_stamp(path)
+    if not stamp[1] or not stamp[2]:
+        raise OSError("No complete output at %s" % path)
+    return stamp
+
+
+def _publish_body(plan, pending, stamp):
+    from . import filecmds, filelock
+    path, _, ticket = plan
+    if filelock.held_by_other(path) or _output_stamp(pending) != stamp:
+        raise OSError("The destination or staged file changed. Check %s" % path)
+    filecmds._pack_commit(pending, path, ticket, set())
+    if os.name != "nt":
+        item = os.lstat(pending)
+        if (item.st_nlink != 2 or not os.path.samefile(pending, path)
+                or (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns) != stamp):
+            raise OSError("Check the new file and its private copy: %s" % path)
+        os.unlink(pending)
+    if _output_stamp(path) != stamp:
+        raise OSError("The output changed after publication: %s" % path)
+
+
+def _hidden_owner(doc, name, path, clean=True):
+    from . import filecmds
+    if (App.listDocuments().get(name) is not doc or doc.Partial
+            or getattr(doc, 'Restoring', False) or getattr(doc, 'Recomputing', False)
+            or doc.HasPendingTransaction or _booking(doc) or App.getActiveTransaction() is not None
+            or filecmds._pack_key(doc.FileName) != filecmds._pack_key(path)):
+        raise RuntimeError("Check the working document and finish any active edit.")
+    if App.GuiUp:
+        try:
+            gui = Gui.getDocument(doc)
+        except KeyError:
+            gui = None  # hidden document without a GUI counterpart
+        if gui is not None and (gui.getInEdit() or gui.activeView() is not None):
+            raise RuntimeError("The working document is now in use.")
+        if path and clean and gui is not None and gui.Modified:
+            raise RuntimeError("The working document has unsaved edits.")
+    return doc
+
+
+def _private_document(tag, units=None):
+    from . import scratchdoc
+    active = units if units is not None else App.ActiveDocument
+    before = dict(App.listDocuments())
+    doc = App.newDocument(tag, hidden=True)
+    name = doc.Name
+    if name in before or any(prior is doc for prior in before.values()) or doc.Objects:
+        raise RuntimeError("A new, empty document is required.")
+    _hidden_owner(doc, name, "")
+    if active is not None and scratchdoc.is_open(active):
+        scratchdoc.match_units(doc, active)
+    return _hidden_owner(doc, name, ""), name
+
+
+def _close_private(doc, name, path):
+    _hidden_owner(doc, name, path)
+    if doc.InList or doc.UndoCount or getattr(doc, "RedoCount", 0) or doc.isTouched():
+        raise RuntimeError("The working document has references or edits. Review it before closing.")
+    if App.closeDocument(name) is False or name in App.listDocuments():
+        raise RuntimeError("Could not confirm closure of the working document.")
+
+
+class _DerivedPart:
+    """A selected solid from the Solid Bodies folder, including a plain imported solid."""
+
+    def __init__(self, label, shape, source):
+        self.Label, self.Shape, self.source = label, shape, source
+
+
+def _write_body(b, pending, suffix, consume, label, units):
+    if b.Shape.isNull() or not b.Shape.Solids:
+        raise ValueError("The selected body no longer contains a solid.")
+    if suffix == ".step":
+        return b.Shape.exportStep(pending)
+    if suffix == ".stl":
+        import Mesh
+        import MeshPart
+        mesh = MeshPart.meshFromShape(Shape=b.Shape, LinearDeflection=0.05, AngularDeflection=0.3)
+        return Mesh.Mesh(mesh).write(pending)
+    source = None if consume else _link_source(b)
+    if source is not None:
+        from . import createassembly
+        createassembly._require_source(source)
+    doc, name = _private_document("SWSaveBody", units)
+    first = None
+    if source is not None:
+        # Give XLink an owner beside its eventual destination before binding the source.
+        if os.path.lexists(pending) or doc.saveAs(pending) is False:
+            raise OSError("Could not initialize the staged part.")
+        _hidden_owner(doc, name, pending)
+        first = _output_stamp(pending)
+        if doc.Objects:
+            raise RuntimeError("The new part changed while preparing its references.")
+        obj = _linked_body(doc, b, source)
+    elif isinstance(b, _DerivedPart):
+        base = doc.addObject("Part::Feature", "Imported")
+        base.Shape = b.Shape.copy()
+        obj = doc.addObject("PartDesign::Body", "Body")
+        obj.BaseFeature = base
+    else:
+        obj = doc.addObject("Part::Feature", "Body")
+        obj.Shape = b.Shape.copy()
+    doc.Label = label
+    obj.Label = b.Label if isinstance(b, _DerivedPart) else label
+    doc.recompute()
+    bound = pending if first is not None else ""
+    _hidden_owner(doc, name, bound, clean=False)
+    if (doc.getObject(obj.Name) is not obj or "Invalid" in obj.State or obj.Shape.isNull()
+            or not obj.Shape.Solids or not obj.Shape.isValid()):
+        raise ValueError("Check the new body's geometry.")
+    objects = [(o.Name, o) for o in doc.Objects]
+    if (source is None and not isinstance(b, _DerivedPart) and len(objects) != 1):
+        raise ValueError("Unexpected objects in the independent copy.")
+    if first is not None:
+        createassembly._require_source(source)
+        if (obj.BaseFeature.Source is not source[0] or _output_stamp(pending) != first
+                or doc.save() is False):
+            raise OSError("The linked body could not be saved.")
+    elif os.path.lexists(pending) or doc.saveCopy(pending) is False:
+        raise OSError("The body could not be saved.")
+    stamp = _output_stamp(pending)
+    _hidden_owner(doc, name, bound)
+    if (len(doc.Objects) != len(objects) or any(doc.getObject(k) is not o for k, o in objects)
+            or (source is not None and obj.BaseFeature.Source is not source[0])):
+        raise RuntimeError("The working part changed during Save.")
+    _close_private(doc, name, bound)
+    if _output_stamp(pending) != stamp:
+        raise OSError("The part file changed during Close.")
 
 
 def _link_source(b):
     """(PartDesign Body, solid name, index) a saved body follows, or None (SolidWorks' Save Bodies makes derived
     parts: each new part keeps a link to its body in the original part and follows it on rebuild)."""
     b = getattr(b, "source_row", b)
-    if id(b) in _UNLINKED:
-        return None
+    if isinstance(b, _DerivedPart):
+        return b.source
     if isinstance(b, _SolidRow):
         return (b.body, b.Label, b.index)
     if getattr(b, "TypeId", "") == "PartDesign::Body":
@@ -458,13 +574,7 @@ def _linked_body(doc, b, source):
     body, solid_name, index = source
     stock = doc.addObject("Part::FeaturePython", "Stock")
     createassembly.LinkedStock(stock)
-    stock.SourceDocument = body.Document.Name
-    stock.SourceBody = body.Name
-    if body.Document.FileName:
-        try:
-            stock.Source = body            # an external link, kept in the file
-        except Exception as _fw_err:
-            _fw_log("parttools.py:save link", _fw_err)
+    createassembly._bind_stock(stock, body, required=True)
     createassembly.watch_sources()
     stock.SolidName = solid_name or ""
     stock.Index = int(index or 0)
@@ -483,6 +593,63 @@ def _linked_body(doc, b, source):
     return new
 
 
+def _booking(doc):
+    if hasattr(doc, "getBookedTransactionID"):
+        return doc.getBookedTransactionID() or None
+    active = App.getActiveTransaction()
+    return active[1] if active else None
+
+
+def _pin_row(row):
+    body = row.body if isinstance(row, _SolidRow) else row
+    return body, body.Name, body.Shape, body.Label
+
+
+def _current_row(doc, row, pin, groups):
+    body, name, shape, label = pin
+    if (doc.getObject(name) is not body or body.Document is not doc or body.Label != label
+            or "Invalid" in body.State or not shape.isEqual(body.Shape)):
+        raise ValueError("The original body changed. Reopen Save Bodies to review your selection.")
+    if isinstance(row, _SolidRow):
+        from . import multibody as MB
+        if name not in groups:
+            groups[name] = MB.solids(body)
+        parts = groups[name]
+        if (row.body is not body or not 0 <= row.index < len(parts)
+                or not row.original.isEqual(parts[row.index][1])):
+            raise ValueError("The original solid changed. Reopen Save Bodies.")
+    return body
+
+
+def _check_copy(row, output):
+    """Require a readable, independent copy before any removal from the original."""
+    from . import filecmds, filelock
+    import math
+    path, stamp = output
+    if filecmds._pack_ticket(path, set())[1] != stamp or filelock.held_by_other(path):
+        raise OSError("A saved part changed or is in use: %s" % path)
+    before = dict(App.listDocuments())
+    saved = App.openDocument(path, hidden=True)
+    name = saved.Name
+    if name in before or any(saved is old for old in before.values()):
+        raise RuntimeError("FreeCAD returned an existing model. It has been left open.")
+    _hidden_owner(saved, name, path)
+    if len(saved.Objects) != 1 or saved.Objects[0].TypeId != "Part::Feature":
+        raise ValueError("Check the structure of the saved part at %s" % path)
+    expected, actual = row.Shape, saved.Objects[0].Shape
+    if (actual.isNull() or "Invalid" in saved.Objects[0].State or not actual.isValid()
+            or len(actual.Solids) != len(expected.Solids)
+            or len(actual.Faces) != len(expected.Faces)
+            or not math.isclose(actual.Volume, expected.Volume, rel_tol=1e-7, abs_tol=1e-9)
+            or not math.isclose(actual.Area, expected.Area, rel_tol=1e-7, abs_tol=1e-9)
+            or any(not math.isclose(getattr(actual.BoundBox, key), getattr(expected.BoundBox, key),
+                                    rel_tol=1e-7, abs_tol=1e-5)
+                   for key in ("XMin", "YMin", "ZMin", "XMax", "YMax", "ZMax"))):
+        raise ValueError("Check the geometry of the saved part at %s" % path)
+    _close_private(saved, name, path)
+    _verify_outputs([output])
+
+
 class SaveBodiesPage:
     """SolidWorks' Save Bodies PropertyManager in the task pane: Resulting Parts (a file path per
     body, ticked bodies are saved), Hide bodies, Consume cut bodies and Create Assembly, with OK
@@ -494,6 +661,9 @@ class SaveBodiesPage:
         self.doc = doc
         self.bodies = _save_rows(doc, [o for o in doc.Objects if _solids_of(o)
                                        and not any(p.isDerivedFrom("PartDesign::Body") for p in o.InList)])
+        self._source = doc.Name, doc.FileName
+        self._pins = {id(b): _pin_row(b) for b in self.bodies}
+        self._saving = False
         form = QtWidgets.QWidget()
         form.setWindowTitle("Save Bodies")
         form.setObjectName("SWSaveBodiesPM")
@@ -526,7 +696,8 @@ class SaveBodiesPage:
         self.hide.setToolTip("Hide the saved bodies in this part")
         self.consume = QtWidgets.QCheckBox("Consume cut bodies")
         self.consume.setObjectName("SWSaveBodiesConsume")
-        self.consume.setToolTip("Take the saved bodies out of this part (Undo brings them back)")
+        self.consume.setToolTip("Remove selected bodies after reopening their independent FreeCAD copies. "
+                                "Keep a backup of the original feature history.")
         lay.addWidget(self.hide)
         lay.addWidget(self.consume)
         self.assembly = QtWidgets.QGroupBox("Create Assembly")
@@ -542,6 +713,7 @@ class SaveBodiesPage:
         alay.addWidget(browse)
         lay.addWidget(self.assembly)
         self.note = QtWidgets.QLabel("")
+        self.note.setTextFormat(QtCore.Qt.PlainText)
         self.note.setWordWrap(True)
         lay.addWidget(self.note)
         self.form = form
@@ -576,51 +748,138 @@ class SaveBodiesPage:
         both = QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         return int(getattr(both, "value", both))
 
-    def accept(self):
-        picked = self.chosen()
-        if not picked:
-            self.note.setText("Tick at least one body under Resulting Parts.")
-            return False
-        _UNLINKED.clear()
-        if self.consume.isChecked():        # the bodies leave this part: the new parts keep them as they are
-            _UNLINKED.update(id(b) for b, _p in picked)
+    def _choices(self):
+        return (tuple((id(b), path) for b, path in self.chosen()),
+                self.asm_path.text() if self.assembly.isChecked() else None,
+                self.consume.isChecked(), self.hide.isChecked(), self.fmt.currentText())
+
+    def _review(self, choices, transaction=None, active=True):
+        from . import filecmds, filelock
+        name, path = self._source
+        doc = self.doc
+        if (App.listDocuments().get(name) is not doc or doc.FileName != path
+                or (App.ActiveDocument is not doc and (active or App.ActiveDocument is not None))
+                or doc.Partial or getattr(doc, "Restoring", False) or getattr(doc, "Recomputing", False)
+                or self._choices() != choices or not self.form.isVisible()):
+            raise ValueError("The source or selection changed. Review the files and reopen Save Bodies.")
+        if (_booking(doc) != transaction or (transaction is None and
+                (doc.HasPendingTransaction or App.getActiveTransaction() is not None))):
+            raise RuntimeError("Review the active edit in the original document.")
+        if choices[2] or choices[3]:
+            gui = Gui.getDocument(doc)
+            if (gui is None or gui.getInEdit() or filecmds.is_read_only(doc)
+                    or (path and filelock.enabled() and filelock.held_by_other(path))):
+                raise ValueError("Finish the current edit and check that the original is writable.")
+        if choices[2] and (not doc.UndoMode or doc.InList):
+            raise ValueError("Consume requires Undo and an original without dependent documents.")
+
+    def _consume(self, choices, groups, outputs):
+        doc = self.doc
+        name, path = self._source
+        original = {o.Name: o for o in doc.Objects}
+        doc.openTransaction("Save Bodies")
+        mine = _booking(doc)
+        if mine is None:
+            raise RuntimeError("Could not confirm the Save Bodies transaction. Review the model.")
+        removed, added = [], []
         try:
-            paths = save_bodies_to(picked)
-            if self.assembly.isChecked():
-                make_assembly(self.asm_path.text(), paths)
-        except Exception as error:
-            self.note.setText("Could not save: %s" % error)
+            for key, rows in groups.items():
+                self._review(choices, mine)
+                pieces = {}
+                for row in rows:
+                    body = _current_row(doc, row, self._pins[id(row)], pieces)
+                if body.InList or original.get(key) is not body:
+                    raise ValueError("Another feature depends on this body or the original changed.")
+                if isinstance(rows[0], _SolidRow):
+                    added.append((body, _delete_solids(body, [r.index for r in rows],
+                                                       [r.original for r in rows])))
+                else:
+                    doc.removeObject(key)
+                    if doc.getObject(key) is not None:
+                        raise ValueError("Could not remove the selected body.")
+                    removed.append(key)
+            self._review(choices, mine)
+            doc.recompute()
+            self._review(choices, mine)
+            if (any(doc.getObject(k) is not obj for k, obj in original.items() if k not in removed)
+                    or any(doc.getObject(k) is not None for k in removed)
+                    or any(body.Tip is not feature or "Invalid" in feature.State
+                           for body, feature in added)
+                    or any("Invalid" in obj.State for obj in doc.Objects)):
+                raise ValueError("Additional objects changed or a feature failed. Check the original.")
+            _verify_outputs(outputs)
+            self._review(choices, mine)
+            if doc.commitTransaction() is False or _booking(doc) == mine:
+                raise RuntimeError("Could not confirm completion of Save Bodies.")
+        except BaseException:
+            if (App.listDocuments().get(name) is doc and doc.FileName == path
+                    and _booking(doc) == mine):
+                doc.abortTransaction()
+            else:
+                App.Console.PrintWarning("Save Bodies transaction changed. Inspect the open models.\n")
+            raise
+
+    def accept(self):
+        if self._saving:
             return False
-        bodies = [b for b, _p in picked]
-        if self.consume.isChecked():
-            self.doc.openTransaction("Save Bodies")
-            try:
-                gone = {}
-                for b in bodies:
-                    if isinstance(b, _SolidRow):
-                        gone.setdefault(b.body.Name, (b.body, []))[1].append(b.index)
-                    else:
-                        self.doc.removeObject(b.Name)
-                for body, indices in gone.values():
-                    _delete_solids(body, indices)
-            finally:
-                self.doc.commitTransaction()
-            self.doc.recompute()
-        elif self.hide.isChecked():
-            for b in bodies:
-                try:
-                    if isinstance(b, _SolidRow):
-                        if b.row is not None:
-                            b.row.ViewObject.Visibility = False
-                    else:
-                        b.ViewObject.Visibility = False
-                except Exception as _fw_err:
-                    _fw_log("parttools.py:541", _fw_err)
-        Gui.getMainWindow().statusBar().showMessage("Saved %d bodies" % len(paths), 6000)
-        Gui.Control.closeDialog()
+        self._saving = True
+        try:
+            picked = self.chosen()
+            choices = self._choices()
+            _, assembly, consume, hide, fmt = choices
+            if not picked:
+                raise ValueError("Tick at least one body under Resulting Parts.")
+            groups = {}
+
+            def review(active=False):
+                self._review(choices, active=active)
+                pieces = {}
+                groups.clear()
+                for row, _ in picked:
+                    body = _current_row(self.doc, row, self._pins[id(row)], pieces)
+                    if consume and body.InList:
+                        raise ValueError("Another object depends on this body. Clear Consume cut bodies.")
+                    groups.setdefault(body.Name, []).append(row)
+                if consume and any(len(groups[k]) >= len(v) for k, v in pieces.items()):
+                    raise ValueError("Keep at least one solid in each multibody part or clear Consume cut bodies.")
+
+            review(True)
+            outputs = _save_set(picked, assembly, consume, FORMATS[fmt], review)
+            review(True)
+            if consume:
+                for (row, _), output in zip(picked, outputs):
+                    _check_copy(row, output)
+                if App.ActiveDocument is None and App.listDocuments().get(self._source[0]) is self.doc:
+                    App.setActiveDocument(self._source[0])
+                review(True)
+                _verify_outputs(outputs)
+                self._consume(choices, groups, outputs)
+            elif hide:
+                _verify_outputs(outputs)
+                for row, _ in picked:
+                    self._review(choices)
+                    body = _current_row(self.doc, row, self._pins[id(row)], {})
+                    target = row.row if isinstance(row, _SolidRow) else body
+                    if target is None:
+                        continue
+                    if (self.doc.getObject(target.Name) is not target
+                            or (isinstance(row, _SolidRow) and
+                                (target.Body != body.Name or target.Index != row.index))):
+                        raise ValueError("The visibility target changed.")
+                    target.ViewObject.Visibility = False
+        except Exception as error:
+            self.note.setText("Save Bodies stopped. Check the original and any files already written. %s" % error)
+            return False
+        finally:
+            self._saving = False
+        Gui.getMainWindow().statusBar().showMessage("Saved %d bodies" % len(picked), 6000)
+        if self.form.isVisible():
+            Gui.Control.closeDialog()
         return True
 
     def reject(self):
+        if self._saving:
+            return False
         Gui.Control.closeDialog()
         return True
 
@@ -662,15 +921,24 @@ def _save_rows(doc, objects):
             s = solid.copy()
             s.Placement = o.Placement.multiply(s.Placement)
             out.append(_SolidRow(o, i, name.replace("\u200b", "") or "Body%d" % (i + 1), s, rows.get(i)))
+            out[-1].original = solid
     return out
 
 
-def _delete_solids(body, indices):
+def _delete_solids(body, indices, expected):
     """Consume cut bodies for solids of a multibody Body: a Body-Delete/Keep at the end of its history."""
     from . import multibody as MB
     doc = body.Document
     MB._fix_compound(body)
     pieces = [s for _n, s in MB.solids(body)]
+    if (not indices or len(set(indices)) != len(indices) or len(indices) >= len(pieces)
+            or len(indices) != len(expected)
+            or any(not 0 <= i < len(pieces) or not s.isEqual(pieces[i])
+                   for i, s in zip(indices, expected))):
+        raise ValueError("The solid selection changed.")
+    refs = [MB.ref_text(i, pieces[i]) for i in indices]
+    if [MB.resolve(ref, pieces) for ref in refs] != indices:
+        raise ValueError("Cannot distinguish the selected solids. Clear Consume cut bodies.")
     obj = doc.addObject("PartDesign::FeaturePython", "DeleteKeep")
     MB.DeleteKeep(obj)
     if App.GuiUp:
@@ -681,9 +949,14 @@ def _delete_solids(body, indices):
     except Exception:
         obj.Label = MB.DeleteKeep.TITLE + "1"
     body.addObject(obj)
-    obj.Bodies = [MB.ref_text(i, pieces[i]) for i in indices if 0 <= i < len(pieces)]
+    obj.Bodies = refs
     obj.Keep = False
     doc.recompute()
+    base = MB._base_solids(obj)
+    if ("Invalid" in obj.State or body.Tip is not obj or len(base) != len(pieces)
+            or any(not a.isEqual(b) for a, b in zip(base, pieces))
+            or len(obj.Shape.Solids) != len(pieces) - len(indices)):
+        raise ValueError("Could not confirm which solids were removed.")
     return obj
 
 
@@ -691,45 +964,129 @@ def _file_name(b):
     return "".join(ch if ch.isalnum() or ch in "-_ ." else "_" for ch in b.Label).strip() or b.Name
 
 
-def save_bodies_to(picked):
-    """[(body, path)]: each body written to its own path (the extension picks the format)."""
-    paths = []
-    for b, path in picked:
-        folder, base = os.path.split(path)
-        name, ext = os.path.splitext(base)
-        ext = ext if ext in FORMATS.values() else ".FCStd"
-        renamed = type("B", (), {"Label": name, "Name": b.Name, "Shape": b.Shape, "source_row": b})()
-        paths += save_bodies([renamed], folder or ".", ext)
-    return paths
+def _verify_outputs(outputs):
+    for path, stamp in outputs:
+        if _output_stamp(path) != stamp:
+            raise OSError("A saved file changed. Check %s" % path)
+
+
+def _assembly_output(plan, parts):
+    from . import filecmds, filelock
+    target, suffix, _ = plan
+    if suffix != ".fcstd" or not parts or any(not path.lower().endswith(".fcstd") for path, _ in parts):
+        raise ValueError("Create Assembly requires a FreeCAD part file for every selected body.")
+    _verify_outputs(parts)
+    pending = filecmds._pack_pending(target)
+    asm, name = _private_document("SWSaveBodiesAsm")
+    if (filecmds._pack_key(pending) == filecmds._pack_key(target)
+            or os.path.lexists(pending) or asm.saveAs(pending) is False):
+        raise OSError("Could not create the private assembly.")
+    first = _output_stamp(pending)
+    opened, links = [], []
+    for path, stamp in parts:
+        _hidden_owner(asm, name, pending, clean=False)
+        # Decline an existing open file even if the host would return it.
+        if filecmds._pack_ticket(path, set())[1] != stamp or filelock.held_by_other(path):
+            raise OSError("A saved part changed or is in use: %s" % path)
+        before = dict(App.listDocuments())
+        src = App.openDocument(path, hidden=True)
+        key = src.Name
+        if key in before or any(src is obj for obj in before.values()):
+            raise RuntimeError("FreeCAD returned an existing part. It has been left open.")
+        _hidden_owner(src, key, path)
+        if _output_stamp(path) != stamp:
+            raise OSError("A part changed while opening: %s" % path)
+        opened.append((src, key, path))
+        obj = next((o for o in src.Objects if o.TypeId == "PartDesign::Body"),
+                   src.Objects[0] if src.Objects else None)
+        if obj is None or "Invalid" in obj.State or obj.Shape.isNull():
+            raise RuntimeError("The part did not reopen with a body: %s" % path)
+        _hidden_owner(asm, name, pending, clean=False)
+        link = asm.addObject("App::Link", obj.Name)
+        link.LinkedObject = obj
+        link.Label = obj.Label
+        links.append((link, obj))
+        if link.LinkedObject is not obj:
+            raise RuntimeError("The component could not be linked.")
+    asm.recompute()
+    _hidden_owner(asm, name, pending, clean=False)
+    for src, key, path in opened:
+        _hidden_owner(src, key, path)
+    _verify_outputs(parts)
+    if (len(asm.Objects) != len(parts) or any("Invalid" in o.State for o in asm.Objects)
+            or any(asm.getObject(link.Name) is not link or link.LinkedObject is not obj
+                   for link, obj in links)
+            or _output_stamp(pending) != first or asm.save() is False):
+        raise OSError("Review the incomplete assembly at %s" % pending)
+    stamp = _output_stamp(pending)
+    if (len(asm.Objects) != len(links) or any(asm.getObject(link.Name) is not link
+            or link.LinkedObject is not obj for link, obj in links)):
+        raise RuntimeError("The assembly changed during Save. Review its links.")
+    _close_private(asm, name, pending)
+    for src, key, path in opened:
+        if App.listDocuments().get(key) is src:
+            _close_private(src, key, path)
+    _verify_outputs(parts)
+    _publish_body(plan, pending, stamp)
+    return target, stamp
 
 
 def make_assembly(path, parts):
-    """Create Assembly: a FreeCAD file linking each saved part file in place."""
-    asm = App.newDocument("SWSaveBodiesAsm", hidden=True)
-    opened = []
+    """Create a new assembly without taking ownership of existing open documents."""
+    plan = _plan_file(path, set())
+    files = [(p, _output_stamp(p)) for p in parts]
+    return _assembly_output(plan, files)[0]
+
+
+def _save_set(picked, assembly=None, consume=False, default=".FCStd", review=lambda: None):
+    from . import filecmds
+    used = set()
+    jobs = [(b, _plan_file(path, used, default)) for b, path in picked]
+    plan = _plan_file(assembly, used) if assembly is not None else None
+    if not jobs:
+        if assembly or consume:
+            raise ValueError("Select bodies before saving.")
+        return []
+    if plan and (plan[1] != ".fcstd" or any(p[1] != ".fcstd" for _, p in jobs)):
+        raise ValueError("Choose FreeCAD part files and an .FCStd assembly, or clear Create Assembly.")
+    if consume and any(p[1] != ".fcstd" for _, p in jobs):
+        raise ValueError("Choose editable FreeCAD parts or clear Consume cut bodies.")
+    if App.getActiveTransaction() is not None:
+        raise RuntimeError("Finish the current edit before saving bodies.")
+    active = App.ActiveDocument
+    staged, published = [], []
     try:
-        asm.saveAs(path)  # a link to another file needs its owner saved first
-        for p in parts:
-            if not p.lower().endswith(".fcstd"):
-                continue
-            src = App.openDocument(p, hidden=True)
-            opened.append(src.Name)
-            # the part's Body (a derived part also holds its hidden linked stock), else its first object
-            obj = next((o for o in src.Objects if o.TypeId == "PartDesign::Body"), src.Objects[0] if src.Objects else None)
-            if obj is not None:
-                link = asm.addObject("App::Link", obj.Name)
-                link.LinkedObject = obj
-                link.Label = obj.Label
-        asm.recompute()
-        asm.save()
+        review()
+        for row, output in jobs:
+            path, suffix, _ = output
+            pending = filecmds._pack_pending(path)
+            if filecmds._pack_key(pending) in used or os.path.lexists(pending):
+                raise FileExistsError("Could not reserve a separate working filename.")
+            label = os.path.splitext(os.path.basename(path))[0]
+            if _write_body(row, pending, suffix, consume, label, active) is False:
+                raise OSError("The writer declined %s" % path)
+            staged.append((output, pending, _output_stamp(pending)))
+        review()
+        for output, pending, stamp in staged:
+            _publish_body(output, pending, stamp)
+            published.append((output[0], stamp))
+        if plan:
+            published.append(_assembly_output(plan, published))
+        _verify_outputs(published)
+    except Exception as error:
+        if published:
+            App.Console.PrintWarning("FreeCAD: already saved: %s\n" % ", ".join(p for p, _ in published))
+        raise RuntimeError("Check the destination folder for partial results. %s" % error) from error
     finally:
-        App.closeDocument(asm.Name)
-        for name in opened:
-            try:
-                App.closeDocument(name)
-            except Exception as _fw_err:
-                _fw_log("parttools.py:653", _fw_err)
-    return path
+        if (active is not None and App.ActiveDocument is None
+                and any(d is active for d in App.listDocuments().values())):
+            App.setActiveDocument(active.Name)
+    return published
+
+
+def save_bodies_to(picked):
+    """Write exact file selections, preserving valid punctuation and dotted stems."""
+    return [path for path, _ in _save_set(picked)]
 
 
 def save_bodies_command():

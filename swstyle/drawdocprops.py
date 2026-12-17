@@ -1913,6 +1913,26 @@ def missing_models(doc):
     return out
 
 
+# Only this synchronous assignment refreshes the saved fallback picture.
+# Other callbacks, including edits to the view itself, remain observable.
+_picture_write = None
+
+
+def _writing_picture(view):
+    current = _picture_write
+    return current is not None and current[0] is view and view.SWLastPicture == current[1]
+
+
+def _store_picture(view, text):
+    global _picture_write
+    previous = _picture_write
+    _picture_write = (view, text)
+    try:
+        view.SWLastPicture = text
+    finally:
+        _picture_write = previous
+
+
 def store_pictures(doc):
     """Each drawn view's lines kept in the drawing (SWLastPicture) when it is saved, so a drawing whose model is
     gone still shows its views (SolidWorks keeps a missing model's views as last saved). A view with no lines
@@ -1945,7 +1965,7 @@ def store_pictures(doc):
                 v.addProperty("App::PropertyString", "SWLastPicture", "FreeCAD", "the view's lines when last saved")
                 v.setEditorMode("SWLastPicture", 2)
             if v.SWLastPicture != text:
-                v.SWLastPicture = text
+                _store_picture(v, text)
             n += 1
         except Exception as _fw_err:
             _fw_log("drawdocprops.py:store picture", _fw_err)

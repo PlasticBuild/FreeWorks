@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """A one-time thank-you note asking for a donation.
 
-Shown once, a few seconds after the first start with this add-on, then never again
+Shown once on the idle start screen, outside documents and other dialogs
 (BaseApp/Preferences/Mod/FreeWorks/DonateNoteShown).
 """
 
@@ -11,6 +11,10 @@ PREF_GROUP = "User parameter:BaseApp/Preferences/Mod/FreeWorks"
 PREF_KEY = "DonateNoteShown"
 DONATE_URL = "https://ko-fi.com/plasticbuild"
 DELAY_MS = 8000
+POLL_MS = 2000
+AFTER_WELCOME_MS = 4000
+_pending = False
+_note = []
 
 TEXT = (
     "<p><b>Thank you for trying this add-on!</b></p>"
@@ -32,30 +36,96 @@ def mark_shown():
     _params().SetBool(PREF_KEY, True)
 
 
+def _welcome_open():
+    """Welcome is modeless, so activeModalWidget alone cannot detect it."""
+    import sys
+    welcome = sys.modules.get(__package__ + ".welcome")
+    boxes = getattr(welcome, "_open", ())
+    if not boxes:
+        return False
+    try:
+        return boxes[0] is not None and boxes[0].isVisible()
+    except (RuntimeError, ReferenceError):
+        return False
+
+
 def show_note():
-    """Mark the note as shown first, so it never repeats even if the dialog fails."""
+    """Show a modeless note and release it on every close path."""
     if already_shown():
         return False
     mark_shown()
     try:
-        from PySide import QtCore, QtGui
+        from PySide import QtCore, QtGui, QtWidgets
         import FreeCADGui
-        box = QtGui.QMessageBox(FreeCADGui.getMainWindow())
+        box = QtWidgets.QMessageBox(FreeCADGui.getMainWindow())
+        box.setObjectName("FWDonateNote")
         box.setWindowTitle("Support this add-on")
         box.setTextFormat(QtCore.Qt.RichText)
         box.setText(TEXT)
-        donate = box.addButton("Donate", QtGui.QMessageBox.AcceptRole)
-        box.addButton("Close", QtGui.QMessageBox.RejectRole)
-        box.exec_()
-        if box.clickedButton() is donate:
-            QtGui.QDesktopServices.openUrl(QtCore.QUrl(DONATE_URL))
+        donate = box.addButton("Donate", QtWidgets.QMessageBox.AcceptRole)
+        close = box.addButton("Close", QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(close)
+        box.setEscapeButton(close)
+        box.setWindowModality(QtCore.Qt.NonModal)
+        box.setModal(False)
+        box.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
+        box.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
+
+        def clicked(button):
+            if button is donate:
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl(DONATE_URL))
+
+        box.buttonClicked.connect(clicked)
+        box.finished.connect(lambda *_: _note.clear())
+        _note[:] = [box]
+        box.show()
     except Exception as err:
+        _note.clear()
         FreeCAD.Console.PrintLog("FreeCAD: donation note not shown: %s\n" % err)
     return True
 
 
-def install():
-    if not FreeCAD.GuiUp or already_shown():
+def _idle(main, app):
+    """Keep the first-run prompt out of editing, other dialogs and background windows."""
+    from PySide import QtWidgets
+    if (not main or app.activeWindow() is not main or not main.isVisible() or main.isMinimized()
+            or app.activeModalWidget() or app.activePopupWidget() or FreeCAD.listDocuments()):
+        return False
+    widget = app.focusWidget()
+    while widget is not None:
+        if isinstance(widget, (QtWidgets.QLineEdit, QtWidgets.QAbstractSpinBox,
+                               QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit, QtWidgets.QComboBox)):
+            return False
+        widget = widget.parentWidget()
+    return not (app.mouseButtons() or app.keyboardModifiers())
+
+
+def _try_note(after_busy=False):
+    global _pending
+    _pending = False
+    from PySide import QtCore, QtWidgets
+    if QtCore.QCoreApplication.closingDown() or already_shown():
+        return
+    import FreeCADGui
+    main = FreeCADGui.getMainWindow()
+    if not main:
+        return
+    if _welcome_open() or not _idle(main, QtWidgets.QApplication):
+        _schedule(POLL_MS, True)
+    elif after_busy:
+        _schedule(AFTER_WELCOME_MS, False)
+    else:
+        show_note()
+
+
+def _schedule(delay, after_busy):
+    global _pending
+    if _pending or not FreeCAD.GuiUp or already_shown():
         return
     from PySide import QtCore
-    QtCore.QTimer.singleShot(DELAY_MS, show_note)
+    _pending = True
+    QtCore.QTimer.singleShot(delay, lambda: _try_note(after_busy))
+
+
+def install():
+    _schedule(DELAY_MS, False)

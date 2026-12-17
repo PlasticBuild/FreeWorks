@@ -2727,6 +2727,7 @@ class _Watcher(QtCore.QObject):
         super().__init__()
         self.actions = []
         self.original = None
+        self._page_request = None
         # FreeCAD makes a command's actions when its workbench first loads: look again now and then
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(2000)
@@ -2778,10 +2779,11 @@ class _Watcher(QtCore.QObject):
 
     def other_tool(self, name, polled=False):
         """A tool without a page of its own may be taking over: once it runs, the open page goes."""
+        if name in PAGES or not name.startswith(TAKEOVER):
+            return
+        self._page_request = None
         page = sketchtoolpm.current()
         if not (isinstance(page, _ToolOptionsPage) and alive(page)) or name == page.native:
-            return
-        if name in PAGES or not name.startswith(TAKEOVER):
             return
         before = page.cursor if polled else _cursor_key()
 
@@ -2795,13 +2797,39 @@ class _Watcher(QtCore.QObject):
         QtCore.QTimer.singleShot(0, look)
 
     def remove(self):
+        self._page_request = None
         self.timer.stop()
         if self.original is not None and getattr(Gui.runCommand, "swstyle_original", None) is self.original:
             Gui.runCommand = self.original
         self.original = None
 
     def started(self, name):
+        # Sketcher can take several event turns to show a tool. A retry after
+        # Escape must never give a later command the cancelled tool's page.
+        self._page_request = request = object()
+        own_command = name.startswith("FreeWorks_")
+        owner = _fw_tool() if own_command else None
+
+        def current():
+            if self._page_request is not request or self.original is None:
+                return False
+            # A bitmap cursor also belongs to Smart Dimension, which has no
+            # page in PAGES and therefore never replaces this request.
+            running = _fw_tool()
+            if not own_command:
+                return running is None
+            if running is None or (owner is not None and owner is not running):
+                return False
+            try:
+                from .fwsketch import commands
+                return commands.active_command() == name
+            except Exception as error:
+                _fw_log("nativepms.py:page-owner", error)
+                return False
+
         def look(left=12):
+            if not current():
+                return
             sketch = contextbar.sketch_in_edit()
             if sketch is None or not _tool_running():
                 if left > 0:
@@ -2809,7 +2837,18 @@ class _Watcher(QtCore.QObject):
                 return
             page = sketchtoolpm.current()
             if isinstance(page, _ToolOptionsPage) and page.native == name and alive(page):
-                return
+                # The old panel lingers for a few polls after Escape. A newly
+                # started instance needs fresh fields bound to its own picks.
+                running = _fw_tool()
+                if (not isinstance(page, _FwToolPage) or running is None
+                        or getattr(page, "_tool", running) is running):
+                    return
+                # Close quietly. Rejecting the old page can act on the new tool.
+                sketchtoolpm.close(page)
+                # Closing a stale page can synchronously change the tool.
+                if not current() or contextbar.sketch_in_edit() is not sketch:
+                    return
+                page = None
             if page is not None and alive(page) and name in getattr(page, "HOSTS_TOOLS", ()):
                 return      # fix301: the open page hosts this tool (Hole Position's points): no page of its own
             shell = _shell()

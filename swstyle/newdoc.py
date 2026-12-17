@@ -1106,14 +1106,17 @@ def _source_shape(doc):
 def _saved(source, what):
     """SolidWorks saves the part before it makes a drawing or an assembly of it (the new document
     refers to the part's file): asks to save an unsaved part, as SolidWorks does. False on Cancel."""
-    if source.FileName:
+    from . import drawings, scratchdoc
+    if not scratchdoc.is_open(source):
+        return False
+    if drawings.source_ready(source):
         return True
     if what == "a drawing":
         try:                            # SolidWorks' box: "Save this file?" with Save and Insert / Cancel
-            from . import drawings
             return drawings.save_source_first(source)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: save before the drawing: %s\n" % error)
+            return False
     box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Warning, "FreeCAD",
                                 "%s must be saved before you can make %s from it.\n\nSave it now?"
                                 % (source.Label, what), QtWidgets.QMessageBox.NoButton, Gui.getMainWindow())
@@ -1123,28 +1126,28 @@ def _saved(source, what):
     box.exec()
     if box.clickedButton() is not save:
         return False
-    try:
-        from . import drawings          # the FreeWorks Save As box (Std_SaveAs's native box crashed here, PC 11-13)
-        return drawings.save_model(source)
-    except Exception as error:
-        App.Console.PrintError("FreeCAD: %s not saved: %s\n" % (source.Label, error))
-    return bool(source.FileName)
+    return drawings.save_model(source)
 
 
 def _save_drawing(doc, source, path=None):
     """The drawing's views link to the part's file, and FreeCAD keeps such a link only in a saved
     file: the new drawing is saved next to the part, under the part's name, as SolidWorks offers
     on its first save. path (checks) skips the file box."""
+    from . import drawings
     if path is None:
-        start = os.path.join(os.path.dirname(source.FileName), source.Label + " Drawing.FCStd")
+        stem = os.path.splitext(drawings._drawing_file(source))[0]
+        start = os.path.join(os.path.dirname(source.FileName), stem + " Drawing.FCStd")
         path, _ = QtWidgets.QFileDialog.getSaveFileName(Gui.getMainWindow(), "Save Drawing As", start,
                                                         "FreeCAD drawing (*.FCStd)")
         if not path:
             return False
         if not path.lower().endswith(".fcstd"):
             path += ".FCStd"
-    doc.saveAs(path)
-    return True
+        if os.path.lexists(path):
+            QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save Drawing As",
+                                          "Choose an unused name for the new drawing.")
+            return False
+    return drawings.source_ready(source) and drawings.save_new_link_target(doc, path)
 
 
 def _serial_projections():
@@ -1187,10 +1190,15 @@ def make_drawing_from(source=None, path=None):
     if make is not None:
         # drawings-land23: SolidWorks' way, the Sheet Format box then an EMPTY sheet with the View
         # Palette open on the part (no automatic Front/Top/Right: ChatGPT D05/D07)
+        existing = tuple(App.listDocuments().values())
         try:
             return make(source, path)
         except Exception as error:
-            App.Console.PrintWarning("FreeCAD: Make Drawing: %s; using the three-view fallback\n" % error)
+            if (not drawings.source_ready(source)
+                    or any(all(d is not old for old in existing) for d in App.listDocuments().values())):
+                App.Console.PrintWarning("FreeCAD: check the open drawing before retrying: %s\n" % error)
+                return None
+            App.Console.PrintWarning("FreeCAD: Make Drawing: %s. Using the three-view fallback.\n" % error)
     shapes = _source_shape(source)
     stem = {k[0]: k[4] for k in KINDS}["Drawing"]
     name = _next_name(stem)
@@ -1198,7 +1206,9 @@ def make_drawing_from(source=None, path=None):
     doc.Label = name
     user_units(doc)
     if not _save_drawing(doc, source, path):
-        App.closeDocument(doc.Name)
+        if (App.listDocuments().get(name) is doc and not doc.FileName and not doc.Objects
+                and not getattr(doc, "UndoCount", 0) and not Gui.getDocument(name).Modified):
+            App.closeDocument(name)
         return None
     try:
         Gui.activateWorkbench("TechDrawWorkbench")
@@ -1236,9 +1246,9 @@ def make_assembly_from(source=None, path=None):
         return None
     if not _saved(source, "an assembly"):
         return None
-    from . import asmpm, asmui
+    from . import asmpm, asmui, drawings
     template = pick_template("Assembly")
-    if template is None:
+    if template is None or not drawings.source_ready(source):
         return None
     stem = {k[0]: k[4] for k in KINDS}["Assembly"]
     name = _next_name(stem)
@@ -1251,10 +1261,13 @@ def make_assembly_from(source=None, path=None):
     if path:
         if not path.lower().endswith(".fcstd"):
             path += ".FCStd"
-        doc.saveAs(path)
+        if not drawings.save_new_link_target(doc, path):
+            return None
     else:
         asmpm.hold(doc)
         doc.Label = name
+    if not drawings.source_ready(source):
+        return None
     start = paths.params().GetBool(asmpm.START_PARAM, True)
     paths.params().SetBool(asmpm.START_PARAM, False)
     try:

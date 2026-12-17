@@ -670,6 +670,7 @@ class DimensionTool(SketchTool):
         self.mode = FIRST
         self.special = NO_SPECIAL
         self._side_diameter = None
+        self._text_side = None
         self.indexes = []            # constraints being placed
         self.over_defining = []      # of those, the ones made driven because they would over-define
         self.last_pos = (0.0, 0.0)
@@ -848,6 +849,7 @@ class DimensionTool(SketchTool):
         self.open_command(name)
         self.restore_model_picks()
         self._side_diameter = None
+        self._text_side = None
         self.indexes = []
         self.over_defining = []
 
@@ -863,6 +865,7 @@ class DimensionTool(SketchTool):
             _fw_log("fwsketch/dimension.py:652", _fw_err)
         self.open_command("Dimension")
         self._side_diameter = None
+        self._text_side = None
         self.indexes = []
         self.over_defining = []
         self.special = NO_SPECIAL
@@ -1116,19 +1119,7 @@ class DimensionTool(SketchTool):
         pick = forced_pick if forced_pick is not None else preselected(self.sketch)
         new_reference = False
         if pick is None:
-            subs = TB.preselected_subs(self.sketch)
-            if subs and subs[0].startswith("Constraint"):
-                px = self.pixel or 0.0
-                if self.indexes:
-                    # the label of the dimension being made is under the pointer: pick through it
-                    pick = element_under(self.sketch, p, max(px * 8.0, 1e-6))
-                else:
-                    # SolidWorks: a dimension's extension line stops short of its point, so the
-                    # point it starts from stays pickable (FreeCAD preselects the dimension there)
-                    # Geometric relation symbols can sit directly on an edge.
-                    # Existing dimension labels only allow points through.
-                    pick = element_under(self.sketch, p, max(px * 6.0, 1e-6),
-                                         points_only=not _relation_glyph(self.sketch, subs[0]))
+            pick = self._under_label(p, self.pixel or 0.0)
         if pick is None:
             pick, new_reference = self.pick_model(p, model_pos)
         self.clear_hover()
@@ -1249,13 +1240,54 @@ class DimensionTool(SketchTool):
                 self.picks[k] = []
 
     # --- the part under the pointer (11) ---------------------------------------------------------------
+    def _waiting_for_target(self):
+        # One point now has no preview constraint. It still owns the
+        # next pick, so the native drag of an old label is inactive.
+        return (not self.indexes and not self.forced
+                and self.pick_count() == 1 and bool(self.picks[POINT]))
+
+    def _under_label(self, p, px):
+        """The same obscured target must light up and receive the click."""
+        subs = TB.preselected_subs(self.sketch)
+        if p is None or not subs or not subs[0].startswith("Constraint"):
+            return None
+        if self.indexes or self._waiting_for_target():
+            return element_under(self.sketch, p, max(px * 8.0, 1e-6))
+        return element_under(self.sketch, p, max(px * 6.0, 1e-6),
+                             points_only=not _relation_glyph(self.sketch, subs[0]))
+
     def show_model_hover(self):
         if not self.hover_pending or TB.active() is not self or self.scene is None:
             return
         self.hover_pending = False
+        if self._another_edit() or not self._still_editing():
+            return
         pixel = self.view.getCursorPos()
         p, px = self.plane_point(*pixel), self.pixel_size(*pixel)
         on_sketch = preselected(self.sketch) is not None
+        if not on_sketch:
+            try:
+                pick = self._under_label(p, px)
+                if pick is not None:
+                    key = ("sketch", pick.geo, pick.pos)
+                    if key == self.hover:
+                        return
+                    self.clear_hover()
+                    self.hover = key
+                    if pick.pos != I.NONE:
+                        point = self.sketch.getPoint(pick.geo, pick.pos)
+                        self.scene.points("hover", [(point.x, point.y)])
+                    else:
+                        geom = geometry_of(self.sketch, pick.geo)
+                        path = outline(geom)
+                        if not path and geom is not None:
+                            path = [(q.x, q.y) for q in geom.toShape().discretize(Number=48)]
+                        if path:
+                            self.scene.lines("hover", [path])
+                    return
+            except Exception as error:
+                _fw_log("dimension.py:occluded-hover", error)
+                self.clear_hover()
         hit = self._model_edge(pixel) if not on_sketch else None
         found = hit
         if found is None and not on_sketch and p is not None and px > 0.0 and self.snapper.p.model:
@@ -1349,6 +1381,12 @@ class DimensionTool(SketchTool):
         allowed = False
         if self.mode == FIRST:
             allowed = True
+            if not self.forced:
+                # Removing one of two references must also retire its preview.
+                # A lone point is a first pick. The origin is an explicit pick.
+                if self.indexes or self.special != NO_SPECIAL:
+                    self.restart("Dimension")
+                return True
             if a.geo == I.ROOT:
                 return True
             self.restart("Add 'Distance to origin' constraint")
@@ -2019,6 +2057,43 @@ class DimensionTool(SketchTool):
         if found is None:
             return
         distance, position = found
+        if (position is not None and c.Type in ("Distance", "DistanceX", "DistanceY")
+                and self.special != BLOCK and self.pixel > 0):
+            # Keep the witness line at the picked projection. Slide the native
+            # text along it by a screen-space gap. If a value would straddle
+            # an arrow, take it fully outside that end.
+            # ViewMath.pixel_size already uses logical pixels. Multiplying
+            # by devicePixelRatioF here again doubles the gap at 200%.
+            px = self.pixel
+            digits = max(6, len("%.3f" % abs(c.Value)))
+            margin = px * (12.0 + 5.5 * digits)
+            half = abs(c.Value) * 0.5
+            # Lock the choice at the first placement move. A one-pixel
+            # crossing of the midpoint must not flip the text to the
+            # opposite side of the cursor. Change side only after the
+            # pointer deliberately travels to the other end of the span.
+            short = half < 3.0 * margin + 6.0 * px
+            side = self._text_side
+            if side is None:
+                side = -1.0 if position < 0.0 else 1.0
+                # The defining click often lies over another dimension.
+                # Leave that end clear when the value must sit outside.
+                if short and abs(abs(position) - half) <= min(8.0 * px, half):
+                    side = -side
+                self._text_side = side
+            elif position * side < -(half + margin if short else half):
+                side = -side
+                self._text_side = side
+            along = side * position + margin + 6.0 * px
+            # If there is less than one margin of travel inside the
+            # arrows after allowing for both cursor and arrow clearance,
+            # keep the value outside. Otherwise it jumps across the arrow
+            # on a small mouse move close to the middle of a short span.
+            if short:
+                along = max(along, half + margin)
+            elif abs(along - half) < margin:
+                along = half + margin
+            position = side * along
         try:
             if not _same_label(c.LabelDistance, distance):
                 sk.setLabelDistance(index, distance)
@@ -2124,6 +2199,9 @@ class DimensionTool(SketchTool):
 
     # --- the placing click ------------------------------------------------------------------------------
     def _place_release(self, p, model_pos):
+        if self._waiting_for_target():
+            MB.status("Select a second point, a line or the origin.")
+            return
         # The last move can be coalesced. A placing click must still pick
         # the projection and label position at release. Leave programmatic
         # picks and the right-click orientation lock alone.

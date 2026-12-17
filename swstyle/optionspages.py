@@ -2403,6 +2403,9 @@ def _general():
         (None, [
             Bool(SKETCHER, "ShowDialogOnDistanceConstraint", True, "Input dimension value",
                  "The Modify box opens when a dimension is placed"),
+            BoolFn("ShowUnitSuggestions", "Show unit suggestions while typing dimensions",
+                   *_fw_bool("ShowUnitSuggestions", True),
+                   tip="Clear to hide automatic unit lists. You can still type units such as 25.4 mm or 1 in."),
             BoolFn("SingleCommandPerPick", "Single command per pick", _single_command_read, _single_command_write,
                    "Sketch tools and dimensions end after one use"),
             # extapps82: Show dimension names is not on SolidWorks 2024's General page (View > Hide/Show keeps it)

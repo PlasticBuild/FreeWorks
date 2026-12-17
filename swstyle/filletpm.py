@@ -2351,6 +2351,66 @@ class _FaceSetClick(QtCore.QObject):
         return False
 
 
+class _ThroughEdges:
+    """Geometry local to one open dress-up page. Never retain a camera or a screen point."""
+
+    BATCH = 16
+    MAX_SAMPLED = 4096  # keep fewer than 100,000 vectors even in very large parts
+
+    def __init__(self, shape):
+        self.shape = shape
+        self.edges = shape.Edges
+        self.points = {}
+        self.boxes = {}
+
+    def _corners(self, start, stop):
+        if start not in self.boxes:
+            try:
+                box = App.BoundBox()
+                for i in range(start, stop):
+                    bound = self.edges[i].BoundBox
+                    if not bound.isValid():
+                        raise ValueError("invalid bounds")
+                    box.add(bound)
+                self.boxes[start] = [App.Vector(x, y, z)
+                                     for x in (box.XMin, box.XMax)
+                                     for y in (box.YMin, box.YMax)
+                                     for z in (box.ZMin, box.ZMax)]
+            except Exception:
+                self.boxes[start] = []
+        return self.boxes[start]
+
+    def candidates(self, click, project, orthographic, reach):
+        # An orthographic projection of a box stays inside the screen
+        # rectangle of its eight corners. Perspective may cross the eye
+        # plane, so always project the actual samples there.
+        x, y = click[0], click[1]
+        pad = reach + 2  # allow for the viewer rounding to pixels
+        for start in range(0, len(self.edges), self.BATCH):
+            stop = min(start + self.BATCH, len(self.edges))
+            if orthographic:
+                corners = self._corners(start, stop)
+                if corners:
+                    try:
+                        pixels = [project(p) for p in corners]
+                        if (all(p[0] < x - pad for p in pixels) or all(p[0] > x + pad for p in pixels) or
+                                all(p[1] < y - pad for p in pixels) or all(p[1] > y + pad for p in pixels)):
+                            continue
+                    except Exception:
+                        pass  # Unavailable bounds must never exclude a possible hit.
+            for i in range(start, stop):
+                pts = self.points.get(i)
+                if pts is None:
+                    try:
+                        pts = self.edges[i].discretize(24)
+                    except Exception:
+                        continue
+                    if len(self.points) < self.MAX_SAMPLED:
+                        self.points[i] = pts
+                if len(pts) >= 2:
+                    yield i + 1, pts
+
+
 def _seg_dist(p, a, b):
     """Screen distance from point p to segment ab (all (x, y))."""
     px, py = p[0], p[1]
@@ -2657,34 +2717,22 @@ class DressUpPanel:
             orthographic = view.getCameraType() == "Orthographic"
         except Exception:
             orthographic = False
-        for i, e in enumerate(self.base.Shape.Edges, 1):
-            try:
-                pts = e.discretize(24)
-            except Exception:
-                continue
-            if len(pts) < 2:
-                continue
+        shape = self.base.Shape
+        data = getattr(self, "_through_edges", None)
+        if data is None or not data.shape.isEqual(shape):
+            self._through_edges = data = _ThroughEdges(shape)
+        x, y = click[0], click[1]
+        for i, pts in data.candidates(click, project, orthographic, reach):
             a = project(pts[0])
-            last = project(pts[-1])
-            # An orthographic line stays within its projected endpoints.
-            # Allow for pixel rounding and keep all original samples close
-            # to the pick, on curves, and with perspective cameras.
-            if orthographic:
-                pad = best + 2
-                if (click[0] < min(a[0], last[0]) - pad or click[0] > max(a[0], last[0]) + pad or
-                        click[1] < min(a[1], last[1]) - pad or click[1] > max(a[1], last[1]) + pad):
-                    try:
-                        if type(e.Curve).__name__ == "Line":
-                            continue
-                    except Exception:
-                        pass
-            for k in range(1, len(pts)):
-                b = last if k == len(pts) - 1 else project(pts[k])
-                d = _seg_dist(click, a, b)
-                if d < best:
-                    best, name = d, "Edge%d" % i
-                    if d == 0:
-                        return name
+            for point in pts[1:]:
+                b = project(point)
+                if not ((a[0] < x - best and b[0] < x - best) or (a[0] > x + best and b[0] > x + best) or
+                        (a[1] < y - best and b[1] < y - best) or (a[1] > y + best and b[1] > y + best)):
+                    d = _seg_dist(click, a, b)
+                    if d < best:
+                        best, name = d, "Edge%d" % i
+                        if d == 0:
+                            return name
                 a = b
         return name
 
@@ -3356,6 +3404,7 @@ class DressUpPanel:
         if self.closing:
             return
         self.closing = True
+        self._through_edges = None
         if _current is self:
             _current = None
         try:
@@ -3399,6 +3448,7 @@ class DressUpPanel:
     def _close(self):
         global _current
         self.closing = True
+        self._through_edges = None
         if _current is self:
             _current = None
         try:

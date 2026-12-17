@@ -248,6 +248,12 @@ def dark_folder(name):
     if not name or _FAMILY_ROOT is None:
         return None
     folder = _FAMILY_ROOT / "dark" / "png" / name
+    if name == "QS_QUADRANT" and _pack == iconpacks.CLASSIC:
+        # The white fill on the dark Quick Snap tile obscures the point
+        # at small sizes. V2 also has an outline with all four points.
+        outline = folder.parent / "FW_TDX_Quadrants"
+        if (outline / "20.png").is_file() and (outline / "64.png").is_file():
+            return outline
     return folder if folder.is_dir() else None
 
 
@@ -675,11 +681,19 @@ def _later_dark_names():
 # icons-exact-1122b: our own commands (FreeWorks_*, SWStyle_*) are registered with a stock FreeCAD icon in places
 # (Insert Spline Point and other spline tools in drawsketchmore.py / sketch3d.py); once every command is there the picture
 # the catalog gives (pack, else FW_<key>, else our drawn one) is put on their actions, as drawings.drawn_command_icons does for Draw*.
-_cmd_icons = {"timer": False, "hooked": False, "ticks": 0, "logged": 0}
+_cmd_icons = {"timer": False, "hooked": False, "ticks": 0}
 NATIVE_OWNER = {"Sketcher_BSplineInsertKnot": "InsertSplinePoint"}
 
 
-def _command_pictures():
+def _registered_commands():
+    try:
+        import FreeCADGui as Gui
+        return frozenset(Gui.listCommands())
+    except Exception:
+        return None
+
+
+def _command_pictures(registered=None):
     """{command name: QIcon}: the pack's picture for a catalog command, else its FW_<key>, else our drawn one. Our own
     commands (FreeWorks_*, SWStyle_*) always; FreeCAD's own natives only for a command with no pack picture (first catalog entry wins)."""
     from . import catalog
@@ -687,9 +701,10 @@ def _command_pictures():
     # catalog, theme, pack and loaded commands are unchanged. Workbenches
     # can register their commands long after the start-up window opens.
     try:
-        import FreeCADGui as Gui
-        stamp = (_generation, _pack, _dark(), tuple(NATIVE_OWNER.items()),
-                 frozenset(Gui.listCommands()))
+        if registered is None:
+            registered = _registered_commands()
+        stamp = ((_generation, _pack, _dark(), tuple(NATIVE_OWNER.items()), registered)
+                 if registered is not None else None)
     except Exception:
         stamp = None
     key = ("catalog command pictures",)
@@ -808,10 +823,11 @@ def _menu_icons_once(bar=None, pending=None):
 def apply_command_icons(pending=None):
     """icons-exact-1122d: puts those pictures on the commands' actions, and on every action of that object name in the window
     (menus hold the command's own action, a copy keeps its object name). Retried a few times while the workbenches load."""
-    n, found, missing = 0, 0, []
+    n = 0
     try:
         import FreeCADGui as Gui
-        pics = _command_pictures()
+        registered = _registered_commands()
+        pics = _command_pictures(registered)
     except Exception:
         return 0
     action_type = getattr(QtGui, "QAction", None)
@@ -827,46 +843,25 @@ def apply_command_icons(pending=None):
         pass
     for name, pic in pics.items():
         try:
+            # Most catalog aliases have no registered FreeCAD command.
+            # A menu copy can still exist by object name, even during unload.
             acts = list(by_name.get(name, ()))
-            c = Gui.Command.get(name)
-            if c is not None:
-                for a in (c.getAction() or ()):
-                    if a not in acts:
-                        acts.append(a)
-            if not acts:
-                missing.append(name)
-                continue
-            found += 1
+            if registered is None or name in registered:
+                try:
+                    c = Gui.Command.get(name)
+                    if c is not None:
+                        for a in (c.getAction() or ()):
+                            if a not in acts:
+                                acts.append(a)
+                except Exception:
+                    pass
             for a in acts:
-                _keep_action(name, a)
+                if not _keep_action(name, a):
+                    continue
                 _assign_icon(a, pic, pending)
                 n += 1
         except Exception:
             continue
-    if _cmd_icons["logged"] < 3:
-        _cmd_icons["logged"] += 1
-        try:
-            import FreeCAD as App
-            from . import catalog
-            probe = "Sketcher_BSplineInsertKnot"
-            owners = []
-            for cmd in catalog.ALL:
-                if probe in cmd.natives:
-                    owners.append("%s icon=%s pack=%s fw=%s drawn=%s" % (
-                        cmd.key, cmd.icon, paints(family(cmd.icon)) if cmd.icon else "-",
-                        paints(family("FW_" + cmd.key)), paints(drawn(cmd.key))))
-            state = ("in pictures" if probe in pics else "NOT in pictures") + (", action missing" if probe in missing else
-                                                                              ", action found" if probe in pics else "")
-            App.Console.PrintMessage("FreeCAD icons: %d of %d command names got our picture (%d actions); %s %s; owners: %s; "
-                                     "action objects named so: %d\n" % (found, len(pics), n, probe, state,
-                                                                        " | ".join(owners) or "none in catalog",
-                                                                        len(by_name.get(probe, ()))))
-        except Exception as err:
-            try:
-                import FreeCAD as App
-                App.Console.PrintMessage("FreeCAD icons: diagnostics failed: %s\n" % err)
-            except Exception:
-                pass
     return n
 
 
@@ -875,6 +870,7 @@ def _cmd_tick():
     # this (a full apply every 30 ms, for ever, in Dark) and the dark FreeCAD icons were never written.
     _cmd_icons["ticks"] += 1
     if not _cmd_icons.get("classic"):
+        _prune_actions()
         apply_command_icons()
     if _cmd_icons["ticks"] < 12:
         QtCore.QTimer.singleShot(5000, _cmd_tick)
@@ -883,6 +879,27 @@ def _cmd_tick():
 # icons-refresh-1126: FreeCAD's own picture of each action we give ours, kept the first time it is seen (before ours goes
 # on), so the classic FreeCAD interface gets them back; and the pictures put on again after a live Light/Dark switch.
 _originals = {"by_ptr": {}}
+
+
+try:
+    from shiboken6 import isValid as _action_alive
+except ImportError:
+    try:
+        from shiboken2 import isValid as _action_alive
+    except ImportError:
+        def _action_alive(action):
+            try:
+                action.objectName()
+                return True
+            except (AttributeError, RuntimeError):
+                return False
+
+
+def _prune_actions():
+    """Qt deletes workbench actions even when the original-icon map still owns their wrappers."""
+    kept = _originals["by_ptr"]
+    for key in [k for k, (_, action, _) in kept.items() if not _action_alive(action)]:
+        kept.pop(key, None)
 
 
 def _pointer(action):
@@ -898,10 +915,14 @@ def _pointer(action):
 
 
 def _keep_action(name, action):
+    # A preceding action's changed signal can delete another one in this batch.
+    if not _action_alive(action):
+        return False
     key = _pointer(action)
     kept = _originals["by_ptr"]
     if key not in kept or kept[key][1] is not action:
         kept[key] = (name, action, action.icon())
+    return True
 
 
 def _actions_for(names):
@@ -939,6 +960,8 @@ def _apply_later():
 
 
 def _assign_icon(action, icon, pending=None):
+    if not _action_alive(action):
+        return
     if pending is not None:
         pending[action] = icon
     elif action.icon().cacheKey() != icon.cacheKey():
@@ -1020,7 +1043,7 @@ def _named_to_stock():
                 pixmap = (c.getInfo() or {}).get("pixmap", "") if c is not None else ""
             except Exception:
                 continue
-            if not pixmap or pixmap not in replaced:
+            if not pixmap or pixmap not in replaced or not _action_alive(a):
                 continue
             stock = _stock_icon(name)
             if stock is None:
@@ -1201,6 +1224,9 @@ def _apply_named_icons(pending=None):
 
 def _restore_actions(pending=None):
     for key, (name, action, original) in list(_originals["by_ptr"].items()):
+        if not _action_alive(action):
+            _originals["by_ptr"].pop(key, None)
+            continue
         try:
             icon = _stock_icon(name)
             _assign_icon(action, original if icon is None else icon, pending)
@@ -1248,14 +1274,7 @@ def freeworks_icons():
 def _menu_pass():
     if _cmd_icons.get("classic"):
         return
-    n = _menu_icons_once()
-    if _cmd_icons["logged"] < 8:
-        _cmd_icons["logged"] += 1
-        try:
-            import FreeCAD as App
-            App.Console.PrintMessage("FreeCAD icons: menu entries changed: %d\n" % n)
-        except Exception:
-            pass
+    _menu_icons_once()
 
 
 def _schedule_command_icons():

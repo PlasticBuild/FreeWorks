@@ -82,54 +82,83 @@ def body_sources(doc):
     return out
 
 
+def _file_path(folder, name):
+    if (not name or name != name.strip() or os.path.basename(name) != name
+            or any(c in name for c in "/\\:") or name.endswith(".")):
+        raise ValueError("Use a file name without a drive or folder.")
+    return os.path.join(folder, name if name.lower().endswith(".fcstd") else name + ".FCStd")
+
+
+def _require_source(source):
+    from . import scratchdoc, multibody
+    body, name, index = source
+    doc = body.Document
+    if (not scratchdoc.is_open(doc) or doc.getObject(body.Name) is not body
+            or doc.Temporary or doc.Partial or not doc.FileName or not os.path.isfile(doc.FileName)
+            or scratchdoc.pending_first_save(doc) or "Invalid" in body.State):
+        raise ValueError("Save the original part under a permanent name before creating linked parts.")
+    _one_solid(multibody.solids(body), name, index)
+
+
+def _one_solid(solids, name, index=None):
+    clean = name.replace("\u200b", "")
+    matches = [(i, s) for i, (label, s) in enumerate(solids)
+               if not clean or label.replace("\u200b", "") == clean]
+    if len(matches) != 1 or (index is not None and matches[0][0] != index):
+        raise ValueError("Check the linked solid's name and position in the original part.")
+    return matches[0][1]
+
+
+def _prepare(chosen, folder, sources, assembly_path=None):
+    from . import parttools
+    used, rows = set(), []
+    for k, (label, shape) in enumerate(chosen):
+        path = _file_path(folder, label)
+        parttools._plan_file(path, used)
+        source = (sources or {}).get(k)
+        if source is not None:
+            _require_source(source)
+        rows.append((parttools._DerivedPart(label, shape, source), path))
+    if not rows:
+        raise ValueError("Select at least one body.")
+    plan = parttools._plan_file(assembly_path, used) if assembly_path is not None else None
+    if plan and plan[1] != ".fcstd":
+        raise ValueError("Use a new .FCStd assembly name.")
+    return rows, plan
+
+
+def _open_part(output):
+    from . import filecmds, filelock, parttools
+    path, stamp = output
+    if filecmds._pack_ticket(path, set())[1] != stamp or filelock.held_by_other(path):
+        raise OSError("A part changed or is already open. Check %s" % path)
+    before = dict(App.listDocuments())
+    doc = App.openDocument(path, hidden=True)
+    if doc.Name in before or any(doc is prior for prior in before.values()):
+        raise RuntimeError("FreeCAD returned an existing part. It has been left open.")
+    parttools._hidden_owner(doc, doc.Name, path)
+    bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
+    if (len(bodies) != 1 or "Invalid" in bodies[0].State or bodies[0].Shape.isNull()
+            or not bodies[0].Shape.Solids or parttools._output_stamp(path) != stamp):
+        raise ValueError("The saved part did not reopen as expected. Check %s" % path)
+    return doc, bodies[0]
+
+
 def save_part(solid, path, label, source=None):
-    """One body as a part file: a Body built on the saved solid (FreeCAD's base feature); with source, a linked
-    stock that follows that body of the original part on rebuild."""
-    name = "FWCreateAsm%d" % len(App.listDocuments())
-    doc = App.newDocument(name, hidden=True)
-    if source is not None:
-        base = doc.addObject("Part::FeaturePython", "Stock")
-        LinkedStock(base)
-        src_body, solid_name, index = source
-        base.SourceDocument = src_body.Document.Name
-        base.SourceBody = src_body.Name
-        if src_body.Document.FileName:
-            try:
-                base.Source = src_body
-            except Exception as _fw_err:
-                _fw_log("createassembly.py:save link", _fw_err)
-        watch_sources()
-        base.SolidName = solid_name or ""
-        base.Index = int(index or 0)
-        base.BreakLink = False
-        base.Label = "Stock-" + label
-        try:
-            if base.ViewObject is not None:
-                base.ViewObject.Proxy = 0
-        except Exception as _fw_err:
-            _fw_log("createassembly.py:save link view", _fw_err)
-    else:
-        base = doc.addObject("Part::Feature", "Imported")
-    base.Shape = solid
-    body = doc.addObject("PartDesign::Body", "Body")
-    body.BaseFeature = base
-    body.Label = label
-    doc.recompute()
-    doc.saveAs(path)
-    doc.Label = os.path.splitext(os.path.basename(path))[0]
-    return doc, body
+    """Write a new derived part and return the freshly opened part and its Body."""
+    from . import parttools
+    path, suffix, _ = parttools._plan_file(path, set())
+    if suffix != ".fcstd":
+        raise ValueError("Choose a new .FCStd file.")
+    row = parttools._DerivedPart(label, solid, source)
+    return _open_part(parttools._save_set([(row, path)])[0])
 
 
-def save_bodies(chosen, folder, sources=None):
-    """Save Bodies without an assembly: each chosen body to its own part file. Returns the paths."""
-    os.makedirs(folder, exist_ok=True)
-    paths = []
-    for k, (name, solid) in enumerate(chosen):
-        path = os.path.join(folder, _safe(name) + ".FCStd")
-        part_doc, _body = save_part(solid, path, name, (sources or {}).get(k))
-        paths.append(path)
-        App.closeDocument(part_doc.Name)
-    return paths
+def save_bodies(chosen, folder, sources=None, *, review=lambda: None):
+    """Save parts from the Solid Bodies folder without making an assembly."""
+    from . import parttools
+    rows, _ = _prepare(chosen, folder, sources)
+    return [p for p, _ in parttools._save_set(rows, review=review)]
 
 
 class LinkedStock:
@@ -164,19 +193,11 @@ class LinkedStock:
             App.Console.PrintWarning("FreeCAD: linked stock could not read %s (%s)\n" % (body.Label, error))
             return
 
-        found = None
-        for i, (name, candidate) in enumerate(solids):
-            if name == obj.SolidName:
-                found = candidate
-                break
-        if found is None:
-            for i, (name, candidate) in enumerate(solids):
-                if i == obj.Index:
-                    found = candidate
-                    break
-        if found is None:
-            App.Console.PrintWarning("FreeCAD: linked stock solid %r at index %d was not found\n" %
-                                     (obj.SolidName, obj.Index))
+        try:
+            found = _one_solid(solids, obj.SolidName)
+        except ValueError:
+            App.Console.PrintWarning("FreeCAD: check the linked solid %r. Its last shape was kept.\n" %
+                                     obj.SolidName)
             return
         shape = found.copy()
         shape.Placement = body.Placement.multiply(found.Placement)
@@ -194,17 +215,75 @@ class LinkedStock:
         watch_sources()
 
 
+def _bind_stock(stock, body, required=False):
+    """An unsaved link may follow only the exact pair that created it in this session."""
+    from . import scratchdoc
+    src, dst = body.Document, stock.Document
+    if (src is dst or not scratchdoc.is_open(src) or not scratchdoc.is_open(dst)
+            or src.getObject(body.Name) is not body or dst.getObject(stock.Name) is not stock):
+        raise ValueError("Review the documents used by the linked stock.")
+    stock.SourceDocument = src.Name
+    stock.SourceBody = body.Name
+    stock.Proxy._pending = None if required else (dst, stock.Name, src, body.Name, body)
+    if (src.FileName and dst.FileName and not scratchdoc.pending_first_save(src)
+            and not scratchdoc.pending_first_save(dst)):
+        stock.Source = body
+        if stock.Source is body:
+            stock.Proxy._pending = None
+            return
+    if required:
+        raise ValueError("FreeCAD could not attach the original part to the new file.")
+
+
 def source_of(stock):
-    """The body a linked Stock follows: its Source, else the part and body named (a part not saved
-    yet cannot be an external link in FreeCAD)."""
+    """A persisted external reference or an exact live pair. Never resolve stored names alone."""
     body = getattr(stock, "Source", None)
     if body is not None:
         return body
+    pending = getattr(stock.Proxy, "_pending", None)
+    if pending is None:
+        return None
+    dst, key, src, name, body = pending
+    live = App.listDocuments()
+    if (not any(d is dst for d in live.values()) or not any(d is src for d in live.values())
+            or dst.getObject(key) is not stock or src.getObject(name) is not body
+            or stock.SourceDocument != src.Name or stock.SourceBody != name):
+        stock.Proxy._pending = None
+        return None
+    return body
+
+
+def _connect_after_save(stock, pending, source_path, owner_path):
+    """Leave an attached link for review and explicit Save. Never save from a save callback."""
     try:
-        doc = App.getDocument(stock.SourceDocument) if stock.SourceDocument else None
-    except Exception:
-        doc = None
-    return doc.getObject(stock.SourceBody) if doc is not None and stock.SourceBody else None
+        from . import filecmds, filelock, scratchdoc
+        dst, key, src, _, body = pending
+        if (not scratchdoc.is_open(src) or not scratchdoc.is_open(dst)
+                or dst.getObject(key) is not stock or stock.Proxy._pending is not pending
+                or stock.Source is not None or stock.BreakLink or source_of(stock) is not body
+                or src.FileName != source_path or dst.FileName != owner_path
+                or not os.path.isfile(source_path) or not os.path.isfile(owner_path)
+                or os.path.samefile(source_path, owner_path)
+                or scratchdoc.pending_first_save(src) or scratchdoc.pending_first_save(dst)
+                or App.getActiveTransaction() is not None or filecmds.is_read_only(dst)
+                or filelock.held_by_other(owner_path)):
+            return
+        for doc in (src, dst):
+            if (doc.Partial or doc.Temporary or getattr(doc, "Restoring", False)
+                    or getattr(doc, "Recomputing", False) or doc.HasPendingTransaction
+                    or (hasattr(doc, "getBookedTransactionID") and doc.getBookedTransactionID())):
+                return
+        gui = Gui.getDocument(dst)
+        if gui is None or gui.getInEdit() or gui.activeView() is None:
+            return
+        stock.Source = body
+        if (scratchdoc.is_open(dst) and dst.getObject(key) is stock and stock.Source is body):
+            stock.Proxy._pending = None
+            gui.Modified = True
+            App.Console.PrintWarning("FreeCAD: linked stock attached. Review and save %s to keep the link.\n"
+                                     % dst.Label)
+    except Exception as error:
+        _fw_log("createassembly.py:attach stock", error)
 
 
 def linked_stocks():
@@ -228,38 +307,26 @@ class _SourceWatch:
             except Exception as _fw_err:
                 _fw_log("createassembly.py:191", _fw_err)
 
-    def slotFinishSaveDocument(self, doc, _filename):
-        """FreeCAD links to another part only when both parts have a file: once they do, Source is set,
-        and a part saved just now is saved again so its file has the link."""
-        again = set()
-        for st in linked_stocks():
-            try:
-                if st.Source is not None or st.BreakLink or not st.SourceBody:
+    def slotFinishSaveDocument(self, doc, filename):
+        # The host also emits this signal for saveCopy, including recovery snapshots.
+        if Gui is None or not App.GuiUp:
+            return
+        try:
+            if (not doc.FileName or not filename or os.path.normcase(os.path.abspath(filename))
+                    != os.path.normcase(os.path.abspath(doc.FileName))):
+                return
+            for stock in linked_stocks():
+                pending = getattr(stock.Proxy, "_pending", None)
+                if pending is None or stock.Source is not None or stock.BreakLink:
                     continue
-                src = App.getDocument(st.SourceDocument) if st.SourceDocument else None
-                body = src.getObject(st.SourceBody) if src is not None else None
-                if body is None or not src.FileName or not st.Document.FileName:
+                dst, _, src, _, body = pending
+                if (doc is not src and doc is not dst) or source_of(stock) is not body:
                     continue
-                if doc is not src and doc is not st.Document:
-                    continue
-                st.Source = body
-                if st.Document is doc:
-                    again.add(doc.Name)
-            except Exception as _fw_err:
-                _fw_log("createassembly.py:211", _fw_err)
-        for name in again:
-            if name in _resaving:
-                continue
-            _resaving.add(name)
-            try:
-                App.getDocument(name).save()
-            except Exception as error:
-                App.Console.PrintLog("FreeCAD: linked stock save: %s\n" % error)
-            finally:
-                _resaving.discard(name)
-
-
-_resaving = set()
+                if src.FileName and dst.FileName:
+                    QtCore.QTimer.singleShot(0, lambda s=stock, p=pending, sp=src.FileName, dp=dst.FileName:
+                                             _connect_after_save(s, p, sp, dp))
+        except Exception as error:
+            _fw_log("createassembly.py:source save", error)
 
 
 _watch = []
@@ -289,12 +356,7 @@ def insert_into_new_part(solid, label, source=None):
         stock = doc.addObject("Part::FeaturePython", "Stock")
         LinkedStock(stock)
         source_body, solid_name, index = source
-        stock.SourceDocument = source_body.Document.Name
-        stock.SourceBody = source_body.Name
-        try:
-            stock.Source = source_body
-        except Exception as _fw_err:
-            _fw_log("createassembly.py:259", _fw_err)
+        _bind_stock(stock, source_body)
         watch_sources()
         stock.SolidName = solid_name or ""
         stock.Index = int(index or 0)
@@ -317,28 +379,115 @@ def insert_into_new_part(solid, label, source=None):
     return doc
 
 
-def create_assembly(doc, chosen, folder, assembly_path, sources=None):
-    """chosen = [(file name without extension, solid)]. Saves the parts and the assembly; returns
-    the assembly document. sources: {index in chosen: (body, solid name, index)} the parts follow."""
-    from . import asmcore
-    os.makedirs(folder, exist_ok=True)
-    parts = []
-    for k, (name, solid) in enumerate(chosen):
-        path = os.path.join(folder, _safe(name) + ".FCStd")
-        parts.append(save_part(solid, path, name, (sources or {}).get(k)))
-    asm_name = os.path.splitext(os.path.basename(assembly_path))[0]
-    asm_doc = App.newDocument(_safe(asm_name).replace(" ", "_").replace(".", "_"))
-    asm = asmcore.make_assembly(asm_doc)
-    asm_doc.saveAs(assembly_path)       # a link to another file needs its own file saved first
-    for _, body in parts:
-        asmcore.insert(asm, body, App.Placement())
-    asm_doc.recompute()
-    asm_doc.Label = asm_name
-    asm.Label = asm_name
-    asm_doc.save()
-    for part_doc, _ in parts:
-        part_doc.save()
-    return asm_doc
+def create_assembly(doc, chosen, folder, assembly_path, sources=None, *, review=lambda: None):
+    """Create a native assembly after all component files have been safely published."""
+    from . import asmcore, filecmds, filelock, parttools
+    owner, bound = doc.Name, doc.FileName
+
+    def current(full=True):
+        if (App.listDocuments().get(owner) is not doc or doc.FileName != bound or doc.Partial
+                or doc.HasPendingTransaction or parttools._booking(doc)
+                or App.getActiveTransaction() is not None):
+            raise ValueError("The source document or its edit changed.")
+        if full:
+            review()
+
+    current()
+    rows, plan = _prepare(chosen, folder, sources, assembly_path)
+    path, _, ticket = plan
+    outputs = parttools._save_set(rows, review=current)
+    current()
+    parts = [_open_part(output) for output in outputs]
+    parttools._verify_outputs(outputs)
+    current()
+    if App.ActiveDocument is not None and App.ActiveDocument is not doc:
+        raise ValueError("Review the active document before making an assembly.")
+    pending = filecmds._pack_pending(path)
+    if filecmds._pack_key(pending) == ticket[0] or os.path.lexists(pending):
+        raise ValueError("Could not reserve a separate assembly name.")
+    title = os.path.splitext(os.path.basename(path))[0]
+    before = dict(App.listDocuments())
+    result = App.newDocument(_safe(title).replace(" ", "_").replace(".", "_"))
+    name = result.Name
+    if name in before or any(result is prior for prior in before.values()) or result.Objects:
+        raise RuntimeError("Could not acquire an empty assembly document.")
+
+    def live(expected):
+        current(full=False)
+        if (App.listDocuments().get(name) is not result or App.ActiveDocument is not result
+                or result.Partial or result.Temporary or result.HasPendingTransaction
+                or parttools._booking(result) or result.InList
+                or filecmds._pack_key(result.FileName) != filecmds._pack_key(expected)):
+            raise RuntimeError("The new assembly changed. Check its document and destination.")
+
+    live("")
+    from . import scratchdoc
+    scratchdoc.match_units(result, doc)
+    live("")
+    asm = asmcore.make_assembly(result)
+    live("")
+    if os.path.lexists(pending) or result.saveAs(pending) is False:
+        raise OSError("Could not initialize the working assembly file.")
+    live(pending)
+    initial = parttools._output_stamp(pending)
+    links = []
+    for (part, body), (part_path, stamp) in zip(parts, outputs):
+        live(pending)
+        parttools._hidden_owner(part, part.Name, part_path)
+        if part.getObject(body.Name) is not body or parttools._output_stamp(part_path) != stamp:
+            raise RuntimeError("A part changed before insertion.")
+        link = asmcore.insert(asm, body, App.Placement())
+        links.append((link, body))
+    result.Label = title
+    asm.Label = title
+    result.recompute()
+
+    def check():
+        current()
+        live(pending)
+        parttools._verify_outputs(outputs)
+        for (part, body), (part_path, _) in zip(parts, outputs):
+            parttools._hidden_owner(part, part.Name, part_path)
+            if part.getObject(body.Name) is not body or "Invalid" in body.State:
+                raise RuntimeError("A component changed. Check %s" % part_path)
+        if (result.getObject(asm.Name) is not asm or len(asmcore.components(asm)) != len(links)
+                or links[0][0] not in asmcore.grounded(asm)
+                or any("Invalid" in o.State for o in result.Objects)
+                or any(result.getObject(link.Name) is not link or link.LinkedObject is not body
+                       for link, body in links)):
+            raise ValueError("The assembly is missing a component or has an invalid feature.")
+
+    check()
+    if parttools._output_stamp(pending) != initial or result.save() is False:
+        raise OSError("Could not complete the assembly file.")
+    check()
+    stamp = parttools._output_stamp(pending)
+    if result.isTouched() or (App.GuiUp and Gui.getDocument(result).Modified):
+        raise RuntimeError("The assembly has newer edits. Review it before saving.")
+    parttools._publish_body(plan, pending, stamp)
+    live(pending)
+    if parttools._output_stamp(path) != stamp:
+        raise OSError("Check the newly published assembly file.")
+    result.FileName = path
+    live(path)
+    filelock.take(result)
+    parttools._verify_outputs(outputs + [(path, stamp)])
+    return result
+
+
+def _body_list(doc):
+    """Remember actual source objects as well as displayed row numbers."""
+    from . import multibody
+    owners = {}
+    for body in multibody.bodies(doc):
+        if not body.Shape.isNull():
+            owners[body.Name] = (body, body.Label, body.Shape, tuple(multibody.solids(body)))
+    if not owners or not any(pieces for _, _, _, pieces in owners.values()):
+        for obj in doc.Objects:
+            shape = getattr(obj, "Shape", None)
+            if shape is not None and not shape.isNull() and shape.Solids:
+                owners[obj.Name] = (obj, obj.Label, shape, ())
+    return owners
 
 
 if Gui is not None:
@@ -349,6 +498,10 @@ if Gui is not None:
             self.doc = doc
             self.save_only = save_only
             self.bodies = solid_bodies(doc)
+            self._document = doc.Name, doc.FileName
+            self._owners = _body_list(doc)
+            self._sources = body_sources(doc)
+            self._saving = False
             page = QtWidgets.QWidget()
             page.setWindowTitle("Bodies to Save" if not save_only else "Resulting Bodies")
             page.setProperty("swstyle_pm_title", TITLE if not save_only else "Save Bodies")
@@ -398,6 +551,7 @@ if Gui is not None:
                 self.make_asm.setVisible(False)
             form.addRow("Assembly", self.assembly)
             self.message = QtWidgets.QLabel("", asm_box)
+            self.message.setTextFormat(QtCore.Qt.PlainText)
             self.message.setWordWrap(True)
             self.message.setStyleSheet("color: #c00000;")
             form.addRow(self.message)
@@ -421,56 +575,81 @@ if Gui is not None:
                     out.append((self.table.item(i, 1).text().strip() or self.bodies[i][0], solid))
             return out
 
+        def _choices(self):
+            return (self.folder.text(), self.assembly.text(), self.make_asm.isChecked(),
+                    tuple((self.table.item(i, 0).checkState(), self.table.item(i, 1).text())
+                          for i in range(len(self.bodies))))
+
+        def _check(self, choices):
+            name, path = self._document
+            doc = self.doc
+            if (App.listDocuments().get(name) is not doc or doc.FileName != path
+                    or doc.Partial or doc.HasPendingTransaction or self._choices() != choices
+                    or not any(page.isVisible() for page in self.form)):
+                raise ValueError("Review the original part, choices and active edit.")
+            current = _body_list(doc)
+            if set(current) != set(self._owners):
+                raise ValueError("The body list changed. Reopen the panel.")
+            for key, (body, label, shape, pieces) in self._owners.items():
+                now, title, actual, solids = current[key]
+                if (now is not body or title != label or not shape.isEqual(actual)
+                        or len(pieces) != len(solids)
+                        or any(a != b or not old.isEqual(new)
+                               for (a, old), (b, new) in zip(pieces, solids))):
+                    raise ValueError("The original bodies changed. Reopen the panel.")
+            sources = body_sources(doc)
+            if (len(sources) != len(self._sources)
+                    or any(a[0] is not b[0] or a[1:] != b[1:] for a, b in zip(sources, self._sources))):
+                raise ValueError("The source list changed. Review the selected solids.")
+
         def chosen_sources(self):
-            """{index in chosen(): (body, solid name, index)}: each saved part follows its body (SolidWorks)."""
-            found = body_sources(self.doc)
-            if len(found) != len(self.bodies):
+            if not self._sources:
                 return {}
+            if len(self._sources) != len(self.bodies):
+                raise ValueError("Cannot match the bodies to their sources.")
             picked = [i for i in range(len(self.bodies)) if self.table.item(i, 0).checkState() == QtCore.Qt.Checked]
-            return {k: found[i] for k, i in enumerate(picked)}
+            return {k: self._sources[i] for k, i in enumerate(picked)}
 
         def getStandardButtons(self):
             return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
 
         def accept(self):
-            chosen = self.chosen()
-            if not chosen:
-                self.message.setText("Check at least one body.")
+            if self._saving:
                 return False
-            folder = self.folder.text().strip()
-            name = self.assembly.text().strip() or "Assem1"
-            path = os.path.join(folder, _safe(name) + ".FCStd")
-            with_asm = self.make_asm.isChecked()
-            taken = [p for p in [os.path.join(folder, _safe(n) + ".FCStd") for n, _ in chosen] + ([path] if with_asm else [])
-                     if os.path.exists(p)]
-            if taken:
-                answer = QtWidgets.QMessageBox.question(
-                    Gui.getMainWindow(), TITLE, "These files exist already. Replace them?\n\n" +
-                    "\n".join(os.path.basename(p) for p in taken))
-                if answer != QtWidgets.QMessageBox.Yes:
-                    return False
-            if not with_asm:
-                try:
-                    self.result = save_bodies(chosen, folder, self.chosen_sources())
-                except Exception as error:
-                    self.message.setText("The bodies could not be saved: %s" % error)
-                    return False
-                Gui.Control.closeDialog()
-                return True
+            self._saving = True
             try:
-                self.result = create_assembly(self.doc, chosen, folder, path, self.chosen_sources())
+                if App.ActiveDocument is not self.doc:
+                    raise ValueError("Return to the original part before saving.")
+                choices = self._choices()
+                self._check(choices)
+                chosen = self.chosen()
+                folder = self.folder.text().strip()
+                sources = self.chosen_sources()
+                with_asm = self.make_asm.isChecked()
+                if with_asm:
+                    path = _file_path(folder, self.assembly.text().strip() or "Assem1")
+                    self.result = create_assembly(self.doc, chosen, folder, path, sources,
+                                                  review=lambda: self._check(choices))
+                else:
+                    self.result = save_bodies(chosen, folder, sources, review=lambda: self._check(choices))
             except Exception as error:
-                self.message.setText("The assembly could not be made: %s" % error)
+                self.message.setText("Check the selected names and any files already written. %s" % error)
                 return False
-            Gui.Control.closeDialog()
-            try:
-                Gui.getDocument(self.result.Name).ActiveView.viewIsometric()
-                Gui.SendMsgToActiveView("ViewFit")
-            except Exception as _fw_err:
-                _fw_log("createassembly.py:420", _fw_err)
+            finally:
+                self._saving = False
+            if any(page.isVisible() for page in self.form):
+                Gui.Control.closeDialog()
+            if with_asm and App.ActiveDocument is self.result:
+                try:
+                    Gui.getDocument(self.result).ActiveView.viewIsometric()
+                    Gui.SendMsgToActiveView("ViewFit")
+                except Exception as error:
+                    _fw_log("createassembly.py:fit", error)
             return True
 
         def reject(self):
+            if self._saving:
+                return False
             Gui.Control.closeDialog()
             return True
 

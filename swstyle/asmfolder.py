@@ -74,7 +74,7 @@ def is_folder(obj):
 
 
 def folders(asm):
-    return [o for o in ac.joint_group(asm).Group if is_folder(o)]
+    return [o for o in ac.joint_items(asm) if is_folder(o)]
 
 
 def members(folder):
@@ -89,7 +89,7 @@ def folder_of(mate):
 
 
 def _next_name(asm):
-    taken = {o.Label for o in ac.joint_group(asm).Group}
+    taken = {o.Label for o in ac.joint_items(asm)}
     n = 1
     while "Folder%d" % n in taken:
         n += 1

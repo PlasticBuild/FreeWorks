@@ -1424,13 +1424,23 @@ class Shell(QtCore.QObject):
                         _fw_log("shell.py:flyoutlast", _fw_err)
         in_2d = self.in_sketch()
         groups = FLYOUT_GROUPS.get(button.flyout_keys[0] if button.flyout_keys else None)    # cmfly-1126
+        keys = button.flyout_keys
+        staged = False
+        if in_2d and keys and keys[0] == "QuickSnaps":
+            from . import quicksnaps
+            allowed = quicksnaps.stage_keys()
+            if allowed:
+                staged = True
+                keys = tuple("QS" + k for k in quicksnaps.SNAPS if k in allowed or k == quicksnaps.ONE_SHOT.key)
+                groups = {"QSTangent": 1, "QSPerpendicular": 1, "QSParallel": 1, "QSHV": 1, "QSHVPoint": 1,
+                          "QSGrid": 2, "QSLength": 2, "QSAngle": 2, "*": 0}
         last = None
-        for key in button.flyout_keys:
+        for key in keys:
             if key == "QuickSnaps":
                 continue        # cmfly-1126: SolidWorks lists the snaps only
             if in_2d and key in SKETCH3D_ONLY:
                 continue        # fix230: a 3D-sketch-only tool, greyed in a 2D sketch: left out
-            if key == "QSTangent" and not _tangent_snap_tool():
+            if key == "QSTangent" and not staged and not _tangent_snap_tool():
                 continue        # qssnaps-1121: SolidWorks lists Tangent Snap only while a line or arc tool runs (read 17)
             if button.binding.cmd.key == "SmartDimension" and key != "SmartDimension" and not in_2d:
                 continue        # flyouts-1126b: outside a sketch SolidWorks lists Smart Dimension alone (read 16b)
@@ -1942,12 +1952,16 @@ class Shell(QtCore.QObject):
         # unit system. FreeCAD's own items that SolidWorks lacks are hidden.
         self.status_info = chrome.StatusInfo()
         mw.statusBar().addPermanentWidget(self.status_info)
+        from . import navlabel
+        self.status_mouse = navlabel.MouseButton()
+        mw.statusBar().addPermanentWidget(self.status_mouse)
         self.status_units = chrome.UnitsButton()
         mw.statusBar().addPermanentWidget(self.status_units)
         # then SolidWorks' rebuild icon, shown while the model needs a rebuild
         self.status_rebuild = chrome.RebuildIndicator()
         mw.statusBar().addPermanentWidget(self.status_rebuild)
         self._status_hidden = []
+        self._nav_hidden_before = []
         self._hide_status_extras()
 
         mb = mw.menuBar()
@@ -2382,6 +2396,8 @@ class Shell(QtCore.QObject):
         bar = self.window.statusBar()
         for widget in chrome.freecad_status_items(bar):
             if widget not in self._status_hidden:
+                if widget.objectName() == "NavigationIndicator" and widget.isHidden():
+                    self._nav_hidden_before.append(widget)
                 self._status_hidden.append(widget)
             if not widget.isHidden():
                 widget.hide()       # FreeCAD 26.3 shows its items again whenever it lays the bar out
@@ -2392,13 +2408,17 @@ class Shell(QtCore.QObject):
             bar.setContextMenuPolicy(Qt.PreventContextMenu)
         try:
             chrome.keep_status_last(bar, (getattr(self, "status_info", None),
+                                          getattr(self, "status_mouse", None),
                                           getattr(self, "status_units", None),
                                           getattr(self, "status_rebuild", None)))
         except Exception as _fw_err:
             _fw_log("shell.py:keep_status_last", _fw_err)
 
     def _undo_status(self):
-        for name in ("status_info", "status_units", "status_rebuild"):
+        mouse = getattr(self, "status_mouse", None)
+        if mouse is not None and alive(mouse):
+            mouse.release_menu()
+        for name in ("status_info", "status_mouse", "status_units", "status_rebuild"):
             widget = getattr(self, name, None)
             if widget is not None and alive(widget):
                 self.window.statusBar().removeWidget(widget)
@@ -2406,7 +2426,15 @@ class Shell(QtCore.QObject):
             setattr(self, name, None)
         for widget in getattr(self, "_status_hidden", []):
             if alive(widget):
-                widget.show()
+                show = widget not in getattr(self, "_nav_hidden_before", [])
+                if widget.objectName() == "NavigationIndicator":
+                    try:
+                        prefs = App.ParamGet("User parameter:BaseApp/Preferences/StatusBar")
+                        show = prefs.GetBool("NavigationIndicator", show)
+                    except Exception as error:
+                        _fw_log("shell.py:indicator-visibility", error)
+                widget.setVisible(show)
+        self._nav_hidden_before = []
         self._status_hidden = []
         policy = getattr(self, "_status_menu_policy", None)
         if policy is not None:
@@ -2790,7 +2818,51 @@ def shell():
     return _shell
 
 
+def _live_status():
+    """Remember explicit visibility before replacing the frame and restoring toolbars."""
+    try:
+        mw = Gui.getMainWindow()
+        if mw is None or not mw.isVisible() or QtCore.QCoreApplication.closingDown():
+            return None
+        bar = mw.statusBar()
+        shown = not bar.isHidden()
+        saved = App.ParamGet(style.MAINWINDOW).GetBool("StatusBar", shown)
+        return mw, bar, shown, saved
+    except Exception as error:
+        _fw_log("shell.py:status-before", error)
+        return None
+
+
+def _restore_live_status(state):
+    if state is None:
+        return
+    mw, bar, shown, saved = state
+    try:
+        if (QtCore.QCoreApplication.closingDown() or not alive(mw) or not mw.isVisible()
+                or not alive(bar) or bar.parentWidget() is not mw):
+            return
+        # FreeCAD saves effective visibility. A hidden parent during a frame change
+        # does not mean the user switched off the bar. Only undo a change made
+        # within this call. Leave a missing preference missing.
+        prefs = App.ParamGet(style.MAINWINDOW)
+        if prefs.GetBool("StatusBar", saved) != saved:
+            prefs.SetBool("StatusBar", saved)
+        if bar.isHidden() == shown:
+            bar.setVisible(shown)
+    except Exception as error:
+        _fw_log("shell.py:status-after", error)
+
+
 def set_enabled(on):
+    changing = bool(on) != bool(_shell is not None and _shell.enabled)
+    status = _live_status() if changing else None
+    try:
+        return _set_enabled(on)
+    finally:
+        _restore_live_status(status)
+
+
+def _set_enabled(on):
     global _shell
     params = paths.params()
     params.SetBool("Enabled", bool(on))

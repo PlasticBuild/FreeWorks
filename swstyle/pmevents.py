@@ -18,22 +18,38 @@ def _fw_log(site, err):
 
 from PySide import QtCore, QtWidgets
 
+from . import safeguards, teardown
+
 _own = {}       # name -> filter object, when the dispatcher is not there
 
 
 class _Own(QtCore.QObject):
-    def __init__(self, types, handler):
-        super().__init__()
+    def __init__(self, app, name, types, handler):
+        super().__init__(app)
+        self.name = name
         self.types = set(types)
         self.handler = handler
 
     def eventFilter(self, obj, event):
-        try:
-            if not isinstance(event, QtCore.QEvent) or event.type() not in self.types:
-                return False
-            return bool(self.handler(obj, event))
-        except Exception:
+        if (not isinstance(event, QtCore.QEvent) or event.type() not in self.types
+                or _own.get(self.name) is not self or not safeguards.valid(obj)):
             return False
+        try:
+            if _stopping() or not _usable(self.handler):
+                return False
+            consumed = bool(self.handler(obj, event))
+        except Exception:
+            consumed = False
+        return consumed or not safeguards.valid(obj)
+
+
+def _stopping():
+    return teardown.closing() or QtCore.QCoreApplication.closingDown()
+
+
+def _usable(handler):
+    owner = getattr(handler, "__self__", None)
+    return not isinstance(owner, QtCore.QObject) or safeguards.valid(owner)
 
 
 _live = [None]      # None: not probed yet; True: the dispatcher delivers; False: deaf, own filters
@@ -45,12 +61,11 @@ def _dispatcher():
     except Exception:
         return None
     if _live[0] is None:
-        if _held():
+        if _held() or _probing:
             # extapps/72: start-up holds the add-on's application filters (extapps/64), the dispatcher's too, so a
             # probe now is never answered and every hook got a filter of its own for good (two more filters that
             # Qt calls for every event). The dispatcher is released with the others; asked again once it is.
-            _recheck_later()
-            return events
+            return events       # the first successful hook schedules the probe
         _live[0] = _probe(events)
     return events if _live[0] else None
 
@@ -63,64 +78,122 @@ def _held():
         return False
 
 
-_LATER = []
+_VIA = {}       # name -> exact registration tuple from events.registered()
+_later = None
+
+
+class _Check(QtCore.QTimer):
+    def expired(self):
+        if _later is not self:
+            return
+        _cancel_check()
+        if _VIA and not _stopping():
+            _recheck()
+
+
+def _cancel_check():
+    global _later
+    timer, _later = _later, None
+    if safeguards.valid(timer):
+        timer.stop()
+        timer.deleteLater()
 
 
 def _recheck_later():
-    if _LATER:
+    global _later
+    if not _VIA or _stopping():
         return
-    _LATER.append(1)
+    if safeguards.valid(_later) and _later.isActive():
+        return
+    _cancel_check()
+    app = QtWidgets.QApplication.instance()
+    if not safeguards.valid(app):
+        return
+    timer = None
     try:
-        QtCore.QTimer.singleShot(20000, _recheck)
-    except Exception as _fw_err:
-        _fw_log("pmevents.py:recheck", _fw_err)
+        timer = _Check(app)
+        timer.setObjectName("FWPMDispatcherCheck")
+        timer.setSingleShot(True)
+        timer.timeout.connect(timer.expired)
+        if not _VIA or _stopping() or safeguards.valid(_later):
+            timer.deleteLater()
+            return
+        _later = timer
+        timer.start(20000)
+        if not timer.isActive():
+            raise RuntimeError("PropertyManager dispatcher timer did not start")
+    except Exception as error:
+        if timer is _later:
+            _cancel_check()
+        elif safeguards.valid(timer):
+            timer.deleteLater()
+        _fw_log("pmevents.py:recheck", error)
 
 
 def _recheck():
-    """extapps/72: after start-up: when the dispatcher does not deliver after all, the hooks given to it move to
-    filters of their own (as a deaf dispatcher at the first hook did)."""
-    _LATER[:] = []
-    if _held():
-        _recheck_later()
+    """Move only still-owned hooks when the startup hold ends without delivery."""
+    if not _VIA or _stopping():
         return
-    try:
-        from . import events
-    except Exception:
+    from . import events
+    for name, entry in tuple(_VIA.items()):
+        if events.registered().get(name) is not entry or not _usable(entry[1]):
+            unhook(name)
+    if not _VIA:
+        return
+    if _held() or _probing:
+        _recheck_later()
         return
     if _live[0] is None:
         _live[0] = _probe(events)
-    if _live[0]:
+    if _live[0] or _stopping():
         return
-    app = QtWidgets.QApplication.instance()
-    for name, (types, handler) in list(_VIA.items()):
+    for name, entry in tuple(_VIA.items()):
+        if _VIA.get(name) is not entry:
+            continue
+        if events.registered().get(name) is not entry:
+            _VIA.pop(name, None)
+            continue
+        types, handler = entry
+        if not _usable(handler):
+            unhook(name)
+            continue
         try:
-            events.unregister(name)
-        except Exception as _fw_err:
-            _fw_log("pmevents.py:recheck-unregister", _fw_err)
-        if app is not None and name not in _own:
-            f = _Own(types, handler)
-            app.installEventFilter(f)
-            _own[name] = f
-    _VIA.clear()
+            _install_own(name, types, handler, entry)
+        except Exception as error:
+            _fw_log("pmevents.py:recheck-install", error)
+    if _VIA and not _stopping():
+        _recheck_later()
 
 
-_VIA = {}       # extapps/72: name -> (types, handler) hooked through the dispatcher
+_probing = False
 
 
 def _probe(events):
+    global _probing
+    _probing = True
+    try:
+        return _probe_once(events)
+    finally:
+        _probing = False
+
+
+def _probe_once(events):
     """Once: an event of our own sent through the application must reach a handler registered
     with the dispatcher (the coordinator's ask, 09:47Z: on the PC events.py can be there but deaf)."""
     seen = []
+    key = "pm.probe.%x" % id(seen)
+    registration = None
     kind = QtCore.QEvent.Type(QtCore.QEvent.registerEventType())
     try:
-        events.register("pm.probe", (kind,), lambda obj, event: seen.append(1) or False)
+        registration = events._register(key, (kind,), lambda obj, event: seen.append(1) or False)
         target = QtCore.QObject()
         QtWidgets.QApplication.sendEvent(target, QtCore.QEvent(kind))
     except Exception:
         seen = []
     finally:
         try:
-            events.unregister("pm.probe")
+            if registration is not None and events.registered().get(key) is registration:
+                events.unregister(key)
         except Exception as _fw_err:
             _fw_log("pmevents.py:66", _fw_err)
     if not seen:
@@ -132,44 +205,80 @@ def _probe(events):
     return bool(seen)
 
 
+def _install_own(name, types, handler, entry=None):
+    app = QtWidgets.QApplication.instance()
+    if not safeguards.valid(app) or _stopping() or not _usable(handler):
+        return None
+    f = _Own(app, name, types, handler)
+    try:
+        app.installEventFilter(f)
+        # Construction can send ChildAdded and installation can re-enter.
+        if (name in _own or _VIA.get(name) is not entry or _stopping()
+                or not safeguards.valid(f) or not _usable(handler)):
+            return None
+        if entry is not None:
+            from . import events
+            if events.registered().get(name) is not entry:
+                _VIA.pop(name, None)
+                return None
+            events.unregister(name)
+            _VIA.pop(name, None)
+        _own[name] = f
+        return "own"
+    finally:
+        if _own.get(name) is not f:
+            _retire(f)
+
+
+def _retire(f):
+    if safeguards.valid(f):
+        app = QtWidgets.QApplication.instance()
+        try:
+            if safeguards.valid(app):
+                app.removeEventFilter(f)
+        finally:
+            if safeguards.valid(f):
+                f.deleteLater()
+
+
 def hook(name, types, handler):
     """handler(obj, event) -> True to stop the event. A name hooks once (a later hook replaces)."""
+    types = tuple(types)
     unhook(name)
+    if _stopping() or not _usable(handler):
+        return None
     events = _dispatcher()
+    if _stopping() or name in _VIA or name in _own:
+        return None
     if events is not None:
         try:
-            events.register(name, tuple(types), handler)
-            _VIA[name] = (tuple(types), handler)
+            entry = events._register(name, types, handler)
+            if events.registered().get(name) is not entry:
+                return None
+            _VIA[name] = entry
+            if _live[0] is None:
+                _recheck_later()
             return "events"
-        except Exception as _fw_err:
-            _fw_log("pmevents.py:85", _fw_err)
-    app = QtWidgets.QApplication.instance()
-    if app is None:
-        return None
-    f = _Own(types, handler)
-    app.installEventFilter(f)
-    _own[name] = f
-    return "own"
+        except Exception as error:
+            _fw_log("pmevents.py:register", error)
+    return _install_own(name, types, handler)
 
 
 def unhook(name):
-    _VIA.pop(name, None)
-    events = _dispatcher()
-    if events is not None:
-        try:
+    entry = _VIA.pop(name, None)
+    if not _VIA:
+        _cancel_check()
+    if entry is not None:
+        from . import events
+        if events.registered().get(name) is entry:
             events.unregister(name)
-        except Exception as _fw_err:
-            _fw_log("pmevents.py:101", _fw_err)
-    f = _own.pop(name, None)
-    if f is not None:
-        app = QtWidgets.QApplication.instance()
-        if app is not None:
-            app.removeEventFilter(f)
-        f.deleteLater()
+    _retire(_own.pop(name, None))
 
 
 def hooked(name):
-    events = _dispatcher()
-    if events is not None and name in events.registered():
-        return True
-    return name in _own
+    entry = _VIA.get(name)
+    if entry is not None:
+        from . import events
+        return events.registered().get(name) is entry and _usable(entry[1])
+    f = _own.get(name)
+    return safeguards.valid(f) and _usable(f.handler)

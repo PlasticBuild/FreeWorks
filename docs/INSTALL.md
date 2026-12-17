@@ -1,60 +1,41 @@
-# Install, update, or remove
+# Install, disable or update FreeWorks
 
-Use stock FreeCAD **26.3** for FreeWorks 0.5.x (FreeCAD 1.1.4 for 0.4.1-alpha). Tested on Windows. macOS and Linux are untested.
+This Windows evaluation build targets FreeCAD **26.3**. Linux and macOS support remains unverified. Use a separate test profile and copies of your files.
 
-## Addon Manager
+## Disable FreeWorks
 
-FreeWorks is not in the official Addon Manager list yet, so add this repository as a custom repository first.
+**To start FreeCAD without FreeWorks**, choose **Options > General > Switch to Stock FreeCAD... > Switch at Next Start**. Save your work, close FreeCAD normally and reopen it.
 
-1. In FreeCAD, open **Edit > Preferences > Addon Manager**.
-2. Under **Custom repositories**, add the URL `https://github.com/PlasticBuild/FreeWorks` with the branch `main`, then press OK.
-3. Open **Tools > Addon Manager**, find **FreeWorks**, and choose **Install**.
-4. Restart FreeCAD.
+**If FreeCAD exits before you can open Options**, wait until FreeCAD is closed. In the installed `Mod/FreeWorks` folder, create an empty file named `ADDON_DISABLED` next to `InitGui.py`. Use uppercase letters and no extension. Check for a hidden `.txt` suffix. Restart FreeCAD.
 
-## Install from source
+FreeCAD checks this file before loading the add-on. You can leave the add-on folder and your preferences in place. If the marker already exists, leave it alone and check that you found the profile and copy of FreeWorks that FreeCAD actually uses.
 
-Clone the repository into your user `Mod` folder as `FreeWorks`, for example
-`git clone https://github.com/PlasticBuild/FreeWorks.git "%APPDATA%\FreeCAD\v1-1\Mod\FreeWorks"` on Windows (see the table below for other folders). Run `git pull` in that folder to update, with FreeCAD closed. See [Install from source](../README.md#install-from-source) for more detail.
+- **Find the folder.** Look in the profile where you installed FreeWorks. Use the folder containing both `InitGui.py` and `swstyle`. On Windows a common location is `%APPDATA%\FreeCAD\v26-3\Mod\FreeWorks`. On Linux, show hidden files and look under the FreeCAD data directory in `~/.local/share`. Sandboxed applications and custom profiles can use different locations. If the Python console opens, enter `App.getUserAppDataDir()` and look under `Mod` in the returned folder.
+- **Turn it back on.** With FreeCAD closed, rename only the `ADDON_DISABLED` marker you created manually or through the switch to an unused name such as `ADDON_DISABLED.off`. Start FreeCAD again.
+- **If the list looks empty.** This candidate also offers **Tools > Add-Ins... > Switch to Stock FreeCAD...**. FreeCAD’s own **Addon Manager** is a separate catalog. A manually installed copy can be active even when that catalog has no entry for it.
 
-## Windows installer (optional)
+If the crash continues with FreeWorks disabled, record which copy you disabled, the FreeCAD version, your operating system and when the crash occurs. Remove personal paths before sharing any logs.
 
-The **0.4.0-alpha** release includes an optional Windows installer. For **0.4.1-alpha**, use Addon Manager or the ZIP. The older installer asks your FreeCAD where its user `Mod` folder is, usually `%APPDATA%\FreeCAD\v1-1\Mod`, and installs the add-on there as `FreeWorks` for your Windows user only. You need no administrator rights. If a `FreeWorks` folder is already there, setup moves it aside as a backup and does not delete it. It needs FreeCAD 1.1 to be installed already, and it never installs, changes, or removes FreeCAD itself. To remove the add-on, use **FreeWorks add-on for FreeCAD** in Windows Settings > Apps.
+## Manual installation
 
-## Install script (Windows)
+1. Use the ZIP supplied for this evaluation. For a published build, choose a compatible package from [GitHub Releases](https://github.com/PlasticBuild/FreeWorks/releases).
+2. With FreeCAD closed, extract the add-on into an empty test profile’s `Mod` folder. Check that the result is `Mod/FreeWorks/InitGui.py`, with just one FreeWorks folder. Keep any previous version backed up outside `Mod`.
+3. Start FreeCAD with that test profile. See the [first sketch walkthrough](FIRST-15-MINUTES.md).
 
-From FreeWorks 0.5.1 the zip includes `install-freeworks.ps1` (for 0.5.0 RC1, download it from the 0.5.0 RC1 release page and save it next to or inside the unzipped `FreeWorks` folder). Close FreeCAD, unzip the release, open PowerShell in the unzipped `FreeWorks` folder and run:
+## Windows installation script
+
+The extracted folder includes `install-freeworks.ps1`. To preview the destination, close FreeCAD, open PowerShell in that folder and replace the example path below with your test profile’s `Mod` directory.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install-freeworks.ps1
+.\install-freeworks.ps1 -Target 'F:\FreeCAD-Test\Mod' -DryRun
 ```
 
-It asks your FreeCAD for its user folder and copies FreeWorks into that folder's `Mod` (for FreeCAD 26.3 usually `%APPDATA%\FreeCAD\v26-3\Mod`). It assumes no drive letter. To install somewhere else, set `FREEWORKS_DIR` first, to a `Mod` folder or to the `FreeWorks` folder itself, for example `$env:FREEWORKS_DIR = "$env:APPDATA\FreeCAD\v26-3\Mod"`, or pass `-Target <folder>`. Add `-DryRun` to see where it would install without changing anything. An existing `FreeWorks` folder is moved to `FreeWorks-backups` next to `Mod`, never deleted.
+Check the output before installing. Running the same command without `-DryRun` copies FreeWorks to the specified folder. The script moves any previous FreeWorks folder to `FreeWorks-backups` next to `Mod`. Keep that backup until you are satisfied with the new version.
 
-## Manual install
+## Other versions
 
-1. Download **FreeWorks-0.4.1-alpha.zip** from [GitHub Releases](https://github.com/PlasticBuild/FreeWorks/releases/tag/v0.4.1-alpha). The zip is built from the tagged source in this repository.
-2. Close FreeCAD. Extract the add-on into your user `Mod` folder as `FreeWorks`. Check that `InitGui.py` sits directly inside `Mod/FreeWorks`.
-3. Restart FreeCAD.
+The [source repository](https://github.com/PlasticBuild/FreeWorks) and versions obtained through a custom repository in Addon Manager may differ from this evaluation ZIP. Keep a separate profile for each comparison. When updating manually, close FreeCAD and back up the old add-on outside `Mod` before installing the new version in an empty folder.
 
-| Operating system | User `Mod` folder |
-| --- | --- |
-| Windows | `%APPDATA%\FreeCAD\v1-1\Mod` (older profiles: `%APPDATA%\FreeCAD\Mod`) |
-| macOS | Locate it using the Python console as described below. |
-| Linux | `~/.local/share/FreeCAD/v1-1/Mod` (older profiles: `~/.local/share/FreeCAD/Mod`) |
+## Restore toolbars
 
-To find your user folder, enter `App.getUserAppDataDir()` in the FreeCAD Python console and look for the `Mod` folder inside that path.
-
-## First launch
-
-Open FreeCAD and choose **Set Up FreeCAD** when the Welcome box offers it. Open a part and follow the [first sketch walkthrough](../README.md#first-15-minutes).
-
-## Update
-
-In FreeWorks, open **Options > General > Software updates** and set the repository to PlasticBuild/FreeWorks. When FreeWorks offers an update, accept it and restart FreeCAD to apply it. You can turn off checks or roll back from the same page.
-
-For a manual update, close FreeCAD, keep a backup of your installed FreeWorks folder, and copy in the new release. Restart FreeCAD.
-
-## Uninstall and restore toolbars
-
-1. Use the add-on’s **Uninstall** button to restore the stock toolbars.
-2. If a stock toolbar is still missing, right-click the toolbar area and re-tick the toolbars you want to show.
+To restore stock toolbars while FreeWorks is running, use the add-on’s **Uninstall** button. If a toolbar is still hidden, right-click the toolbar area and select the toolbar you want.

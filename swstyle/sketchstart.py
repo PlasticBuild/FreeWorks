@@ -136,9 +136,7 @@ def run_draw(native):
         subs = [s for s in entry.SubElementNames if s]
         sub = subs[-1] if subs else ""
         if obj.TypeId == SKETCH and not sub:
-            Gui.Selection.clearSelection()
-            Gui.ActiveDocument.setEdit(obj.Name)
-            _then_tool(native)
+            _edit_existing(obj, native)
             return True
         if (obj.TypeId in PLANES and not sub) or (sub.startswith("Face") and _is_flat(obj, sub)):
             _sketch_on(obj, sub, native)
@@ -177,8 +175,7 @@ def run_feature(native):
         sub = subs[-1] if subs else ""
         if len(selection) == 1 and len(subs) <= 1 and \
                 ((obj.TypeId in PLANES and not sub) or (sub.startswith("Face") and _is_flat(obj, sub))):
-            _sketch_on(obj, sub)
-            _then_feature(native)
+            _sketch_on(obj, sub, feature=native)
             return True
         return False
     body = _body()
@@ -196,50 +193,76 @@ def forget_resume(doc_name, name):
 
 
 def _feature_on(sketch, feature):
-    """The feature on a sketch, as FreeCAD starts it on a picked sketch."""
+    """Use only the original sketch in the document that received the command."""
+    doc, name = sketch.Document, sketch.Name
+    if not _live(doc, name, sketch) or not _free(doc):
+        return
     Gui.Selection.clearSelection()
-    Gui.Selection.addSelection(sketch.Document.Name, sketch.Name)
-    Gui.runCommand(feature, 0)
+    if not _live(doc, name, sketch) or not _free(doc):
+        return
+    Gui.Selection.addSelection(doc.Name, name)
+    picked = Gui.Selection.getSelection()
+    if len(picked) == 1 and picked[0] is sketch and _live(doc, name, sketch) and _free(doc):
+        Gui.runCommand(feature, 0)
 
 
-def _then_feature(feature):
-    """Once the new sketch is open, remember to start feature when it is closed."""
-    def go(tries=[0]):
-        gdoc = Gui.ActiveDocument
-        edit = gdoc.getInEdit() if gdoc is not None else None
-        if edit is not None and editobj.type_id(edit) == SKETCH:
-            if _empty is not None:
-                _empty.resume[(editobj.of(edit).Document.Name, getattr(editobj.of(edit), "Name", None))] = feature
-        elif tries[0] < 20:
-            tries[0] += 1
-            QtCore.QTimer.singleShot(100, go)
-    QtCore.QTimer.singleShot(100, go)
+def _after_edit(sketch, tool=None, feature=None):
+    if not tool and not feature:
+        return
+    doc, name, gui = sketch.Document, sketch.Name, Gui.ActiveDocument
+
+    def go(tries):
+        try:
+            if not _live(doc, name, sketch) or gui is None or Gui.ActiveDocument is not gui:
+                return
+            edit = gui.getInEdit()
+            if edit is None:
+                if tries and not Gui.Control.activeDialog():
+                    QtCore.QTimer.singleShot(100, lambda: go(tries - 1))
+                return
+            if (editobj.of(edit) is not sketch or QtWidgets.QApplication.activeModalWidget() is not None
+                    or QtCore.QCoreApplication.closingDown()):
+                return
+            if feature and _empty is not None:
+                _empty.resume[doc.Name, name] = (sketch, feature)
+            if tool:
+                Gui.runCommand(tool, 0)
+        except Exception as error:
+            _fw_log("sketchstart.py:after-edit", error)
+    QtCore.QTimer.singleShot(100, lambda: go(19))
 
 
-def _sketch_on(obj, sub, tool=None):
-    """New sketch on a plane or flat face, then the tool if one is given."""
-    doc = obj.Document.Name
+def _edit_existing(obj, tool):
+    doc, name = obj.Document, obj.Name
+    if not _live(doc, name, obj) or not _free(doc):
+        return
     Gui.Selection.clearSelection()
+    if _live(doc, name, obj) and _free(doc):
+        Gui.ActiveDocument.setEdit(name)
+        if _live(doc, name, obj):
+            _after_edit(obj, tool)
+
+
+def _sketch_on(obj, sub, tool=None, feature=None):
+    """Bind continuation to the one new sketch on this plane or face."""
+    doc, name = obj.Document, obj.Name
+    if not _live(doc, name, obj) or not _free(doc):
+        return
+    Gui.Selection.clearSelection()
+    if not _live(doc, name, obj) or not _free(doc):
+        return
     if sub:
-        Gui.Selection.addSelection(doc, obj.Name, sub)
+        Gui.Selection.addSelection(doc.Name, name, sub)
     else:
-        Gui.Selection.addSelection(doc, obj.Name)
+        Gui.Selection.addSelection(doc.Name, name)
+    if not _live(doc, name, obj) or not _free(doc):
+        return
+    before = {o.Name for o in doc.Objects if o.TypeId == SKETCH} if tool or feature else None
     Gui.runCommand(NATIVE, 0)
-    if tool:
-        _then_tool(tool)
-
-
-def _then_tool(tool):
-    """Start tool once the sketch is open (the edit starts a moment later)."""
-    def go(tries=[0]):
-        gdoc = Gui.ActiveDocument
-        edit = gdoc.getInEdit() if gdoc is not None else None
-        if edit is not None and editobj.type_id(edit) == SKETCH:
-            Gui.runCommand(tool, 0)
-        elif tries[0] < 20:
-            tries[0] += 1
-            QtCore.QTimer.singleShot(100, go)
-    QtCore.QTimer.singleShot(100, go)
+    if before is not None and _live(doc, name, obj):
+        made = [o for o in doc.Objects if o.TypeId == SKETCH and o.Name not in before]
+        if len(made) == 1:
+            _after_edit(made[0], tool, feature)
 
 
 def run(native):
@@ -332,21 +355,26 @@ def _body():
     except Exception:
         body = None
     if body is not None:
+        _FRESH_BODIES.pop((doc.Name, body.Name), None)
         return body
     bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
     if len(bodies) == 1:
+        _FRESH_BODIES.pop((doc.Name, bodies[0].Name), None)
         try:
             view.setActiveObject("pdbody", bodies[0])
         except Exception as _fw_err:
             _fw_log("sketchstart.py:312", _fw_err)
         return bodies[0]
     if not bodies:
-        _BEFORE[doc.Name] = {o.Name for o in doc.Objects}
+        gui = Gui.ActiveDocument
         Gui.runCommand("PartDesign_Body", 0)
         try:
+            if doc is not App.ActiveDocument or gui is not Gui.ActiveDocument:
+                return None
             body = view.getActiveObject("pdbody")
-            if body is not None:
-                _FRESH_BODIES.add((doc.Name, body.Name))     # pkg432: made only for this sketch
+            if body is None or body.Document is not doc or doc.getObject(body.Name) is not body:
+                return None
+            _remember_body(doc, body)
             return body
         except Exception as _fw_err:
             _fw_log("sketchstart.py:322", _fw_err)
@@ -371,164 +399,318 @@ def _is_flat(obj, sub):
         return False
 
 
-_FRESH_BODIES = set()       # (document, body) made by _body() for a new sketch (pkg432)
-_BEFORE = {}                # document -> its objects before that body was made
+_FRESH_BODIES = {}       # (document, name) -> original document, body and initial properties
 
 
-def discard(doc, name):
-    """Delete a sketch nothing was drawn in (undoable), and the body made for it when that is
-    empty now (pkg432: Smart Dimension started in an assembly or a drawing, then Esc, left a new
-    Body with its Origin behind; SolidWorks leaves nothing)."""
-    obj = doc.getObject(name)
-    bodies = [p.Name for p in obj.InList if p.TypeId == "PartDesign::Body"] if obj is not None else []
-    _discard_sketch(doc, name)
-    for body in bodies:
-        _drop_fresh_body(doc, body)
+def _live(doc, name, obj):
+    return (doc is not None and obj is not None and App.ActiveDocument is doc
+            and any(item is doc for item in App.listDocuments().values())
+            and doc.getObject(name) is obj and obj.Document is doc)
 
 
-def _drop_fresh_body(doc, name):
-    key = (doc.Name, name)
-    body = doc.getObject(name)
-    if key not in _FRESH_BODIES or body is None:
-        return
-    if body.Group:
-        _FRESH_BODIES.discard(key)          # something was made in it: a real body now
-        return
-    _FRESH_BODIES.discard(key)
-    keep = sorted(o.Name for o in doc.Objects if o.Name != name and o not in body.OutListRecursive)
+def _free(doc):
+    gui = Gui.ActiveDocument
+    return (gui is not None and Gui.getDocument(doc.Name) is gui and gui.getInEdit() is None
+            and not Gui.Control.activeDialog() and not QtCore.QCoreApplication.closingDown()
+            and QtWidgets.QApplication.activeModalWidget() is None
+            and not getattr(doc, "Recomputing", False) and not getattr(doc, "Restoring", False))
+
+
+def _mark(obj):
+    """Even a geometrically empty object can contain information worth keeping."""
+    if (obj.ExpressionEngine or getattr(obj, "Label2", "")
+            or any("Dynamic" in (obj.getPropertyStatus(prop) or ()) for prop in obj.PropertiesList)):
+        return None
+    return (obj.Label, tuple(obj.PropertiesList), str(obj.Placement),
+            str(getattr(obj, "MapMode", "")), str(getattr(obj, "AttachmentOffset", "")))
+
+
+def _remove_owned(doc, name, obj, title, eligible):
+    """One named removal, with a fresh undo step. Never probe history with Undo."""
+    booking = None
+    started = False
     try:
-        if doc.UndoCount and not getattr(doc, "HasPendingTransaction", False):
-            doc.undo()                      # the newest step made the body: take it back
-            if doc.getObject(name) is None and sorted(o.Name for o in doc.Objects) == keep:
-                _drop_folders(doc)
-                return
-            doc.redo()
-    except Exception as _fw_err:
-        _fw_log("sketchstart.py:body-undo", _fw_err)
-    body = doc.getObject(name)
-    if body is None:
-        _drop_folders(doc)
-        return
-    doc.openTransaction("Delete empty body")
-    try:
-        body.removeObjectsFromDocument()
+        if (not _live(doc, name, obj) or not _free(doc) or not doc.UndoMode or doc.RedoCount
+                or doc.HasPendingTransaction or doc.getBookedTransactionID() or not eligible()):
+            return False
+        if not _live(doc, name, obj) or not _free(doc) or doc.HasPendingTransaction or doc.getBookedTransactionID():
+            return False
+        doc.openTransaction(title)
+        booking = doc.getBookedTransactionID()
+        if not booking:
+            return False
+        if (not _live(doc, name, obj) or not _free(doc) or doc.HasPendingTransaction
+                or not eligible() or not _live(doc, name, obj) or doc.getBookedTransactionID() != booking):
+            return False
+        started = True
         doc.removeObject(name)
-        _drop_folders(doc)
+        if doc.getBookedTransactionID() != booking or doc.getObject(name) is not None:
+            return False
         doc.commitTransaction()
+        booking = None
+        return True
     except Exception as error:
-        doc.abortTransaction()
-        App.Console.PrintWarning("FreeCAD: could not delete empty body %s (%s)\n" % (name, error))
+        _fw_log("sketchstart.py:remove-owned", error)
+        return False
+    finally:
+        if booking:
+            try:
+                if (any(d is doc for d in App.listDocuments().values())
+                        and doc.getBookedTransactionID() == booking
+                        and (started or not doc.HasPendingTransaction)):
+                    doc.abortTransaction()
+            except Exception as error:
+                _fw_log("sketchstart.py:retire-step", error)
 
 
-def _drop_folders(doc):
-    """The tree's own rows made with the body (Solid Bodies, Material: App::FeaturePython, used by
-    nothing) go with it; a document that had no body before shows none of them."""
-    before = _BEFORE.pop(doc.Name, None)
-    if before is None:
+def _bare_body(body):
+    if (body.TypeId != "PartDesign::Body" or body.Group or body.Tip is not None
+            or body.InList or getattr(body, "BaseFeature", None) is not None):
+        return False
+    origin = body.Origin
+    if origin is None or origin.TypeId != "App::Origin":
+        return False
+    if any(o is not origin for o in body.OutList) or any(o is not body for o in origin.InList):
+        return False
+    # Removing a body can also remove its origin and default axes or planes.
+    for child in origin.OutList:
+        if (child.TypeId not in ("App::Line", "App::Plane", "App::Point")
+                or child.Document is not body.Document or child.ExpressionEngine
+                or any(link is not origin for link in child.InList)):
+            return False
+    return True
+
+
+def _body_mark(body):
+    origin = body.Origin
+    mark = _mark(body)
+    if mark is None or origin is None or not _bare_body(body):
+        return None
+    # Require the same native members, with their original properties.
+    objects = [origin] + list(origin.OutList)
+    members = tuple((obj, _mark(obj)) for obj in objects)
+    return None if any(state is None for _, state in members) else (mark, members)
+
+
+def _remember_body(doc, body):
+    try:
+        mark = _body_mark(body)
+        if mark is not None and _live(doc, body.Name, body):
+            _FRESH_BODIES[doc.Name, body.Name] = (doc, body, mark)
+    except Exception as error:
+        _fw_log("sketchstart.py:remember-body", error)
+
+
+def _drop_after_cancel(doc_name, name, original):
+    key = (doc_name, name)
+    entry = _FRESH_BODIES.get(key)
+    if entry is None or entry[1] is not original:
         return
-    for obj in list(doc.Objects):
+    _retire_body(_FRESH_BODIES.pop(key), name)
+
+
+def _retire_body(entry, name):
+    doc, body, mark = entry
+    def eligible():
+        now = _body_mark(body)
+        return (now is not None and now[0] == mark[0] and len(now[1]) == len(mark[1])
+                and all(a is b and old == new for (a, old), (b, new) in zip(mark[1], now[1])))
+
+    if not _remove_owned(doc, name, body, "Delete empty body", eligible):
+        _fw_log("sketchstart.py:body-kept", "Could not establish exclusive ownership of an empty body")
+
+
+def _new_sketch(sketch):
+    """Capture the new sketch before drawing or placing the first wizard point."""
+    try:
+        doc = sketch.Document
+        if sketch.TypeId != SKETCH or not _live(doc, sketch.Name, sketch) or not _blank(sketch):
+            return None
+        mark = _mark(sketch)
+        parents = list(sketch.InList)
+        if mark is None or len(parents) > 1:
+            return None
+        body = parents[0] if parents else None
+        body_entry = _FRESH_BODIES.pop((doc.Name, body.Name), None) if body is not None else None
+        return (doc, sketch.Name, sketch, mark, body, body_entry)
+    except Exception as error:
+        _fw_log("sketchstart.py:new-sketch", error)
+        return None
+
+
+def discard(record, positions=False):
+    """The caller must own this particular sketch. Only explicit wizard Cancel may discard points."""
+    if record is None:
+        return False
+    doc, name, sketch, mark, body, body_entry = record
+
+    def eligible():
+        if sketch.TypeId != SKETCH or _mark(sketch) != mark:
+            return False
+        if body is None:
+            if sketch.InList:
+                return False
+        elif (not _live(doc, body.Name, body) or len(sketch.InList) != 1
+              or sketch.InList[0] is not body):
+            return False
+        if not positions:
+            return _blank(sketch)
+        # Never remove profiles, external references or a sketch picture as hole positions.
+        import Part
+        return (not sketch.ExternalGeometry and all(isinstance(g, Part.Point) for g in sketch.Geometry)
+                and not _has_picture(sketch))
+
+    if not _remove_owned(doc, name, sketch, "Discard hole positions" if positions else "Delete empty sketch",
+                         eligible):
+        return False
+    if body_entry is not None and body_entry[1] is body and doc is App.ActiveDocument:
         try:
-            if obj.Name not in before and obj.TypeId == "App::FeaturePython" and not obj.InList:
-                doc.removeObject(obj.Name)
-        except Exception as _fw_err:
-            _fw_log("sketchstart.py:drop-folders", _fw_err)
+            _retire_body(body_entry, body.Name)
+        except Exception as error:
+            _fw_log("sketchstart.py:after-sketch", error)
+    return True
 
 
-def _discard_sketch(doc, name):
-    obj = doc.getObject(name)
-    if obj is None:
-        return
-    # SolidWorks: an empty sketch closed leaves nothing. Throwing it away with a step of its own left
-    # two steps (make, delete) and Ctrl+Z brought the empty sketch back: when the newest step is the
-    # one that made it (taking it back leaves everything else as it is), that step is taken back.
-    try:
-        others = sorted(o.Name for o in doc.Objects if o.Name != name)
-        if doc.UndoCount and not getattr(doc, "HasPendingTransaction", False):
-            doc.undo()
-            if doc.getObject(name) is None and sorted(o.Name for o in doc.Objects) == others:
-                return
-            doc.redo()
-    except Exception as _fw_err:
-        _fw_log("sketchstart.py:discard-undo", _fw_err)
-    if doc.getObject(name) is None:
-        return
-    obj = doc.getObject(name)
-    doc.openTransaction("Delete empty sketch")
-    try:
-        for parent in obj.InList:
-            if parent.TypeId == "PartDesign::Body":
-                parent.removeObject(obj)
-        doc.removeObject(name)
-        doc.commitTransaction()
-    except Exception as error:
-        doc.abortTransaction()
-        App.Console.PrintWarning("FreeCAD: could not delete empty sketch %s (%s)\n" % (name, error))
+def _has_picture(sketch):
+    return any(getattr(o, "SWSketch", None) is sketch for o in sketch.Document.Objects
+               if o.TypeId == "Image::ImagePlane")
 
 
 def _blank(sketch):
     if sketch.Geometry or sketch.ExternalGeometry or sketch.Constraints:
         return False
-    if any(getattr(o, "SWSketch", None) is sketch for o in sketch.Document.Objects
-           if o.TypeId == "Image::ImagePlane"):
+    if _has_picture(sketch):
         return False                    # a Sketch Picture is in it (kept, as SolidWorks)
     return all(parent.TypeId == "PartDesign::Body" for parent in sketch.InList)
 
 
 class _EmptySketches:
-    """Sketches made in this session that may still be thrown away when their edit ends."""
+    """One fresh sketch, one first edit, one possible blank-sketch cleanup."""
 
     def __init__(self):
-        self.fresh = set()      # (document, name)
-        self.resume = {}        # (document, name) -> feature to start once the sketch closes
+        self.fresh = {}
+        self.entries = {}
+        self.resume = {}
+        self.resets = {}
+        self.positions = {}
 
-    # App observer
+    def _forget(self, key):
+        self.fresh.pop(key, None)
+        self.entries.pop(key, None)
+        self.resume.pop(key, None)
+        self.resets.pop(key, None)
+
     def slotCreatedObject(self, obj):
-        if obj.TypeId == SKETCH and not getattr(obj.Document, "Restoring", False):
-            self.fresh.add((obj.Document.Name, obj.Name))
+        if getattr(obj, "TypeId", None) != SKETCH or getattr(obj.Document, "Restoring", False):
+            return
+        key = (obj.Document.Name, obj.Name)
+        self._forget(key)
+        self.fresh[key] = obj
+
+        def expire():
+            if self.fresh.get(key) is obj and key not in self.entries:
+                self.fresh.pop(key, None)
+
+        QtCore.QTimer.singleShot(0, expire)
+
+    def slotInEdit(self, view_provider):
+        obj = getattr(view_provider, "Object", None)
+        if getattr(obj, "TypeId", None) != SKETCH:
+            return
+        key = (obj.Document.Name, obj.Name)
+        if key in self.resets or key in self.entries:
+            self._forget(key)  # an old reset must not act after reopening the same sketch
+        if self.fresh.get(key) is obj:
+            self.entries[key] = _new_sketch(obj)
 
     def slotDeletedObject(self, obj):
-        try:
-            # the Gui side passes a view provider (its Document is a Gui.Document with no Name); the App side the object
-            doc = obj.Document
-            name = getattr(doc, "Name", None) or getattr(getattr(doc, "Document", None), "Name", None)
-            if name:
-                self.fresh.discard((name, obj.Name))
-        except Exception as _fw_err:
-            _fw_log("sketchstart.py:380", _fw_err)
+        name = getattr(obj, "Name", None)
+        if not name or not getattr(obj, "Document", None):
+            return
+        key = (obj.Document.Name, name)
+        self._forget(key)
+        self.positions.pop(key, None)
+        _FRESH_BODIES.pop(key, None)
 
-    # Gui observer
+    def _invalidate(self, doc):
+        name = getattr(doc, "Name", None)
+        if name:
+            for index in (self.fresh, self.entries, self.resume, self.resets, self.positions, _FRESH_BODIES):
+                for key in list(index):
+                    if key[0] == name:
+                        index.pop(key, None)
+
+    def slotDeletedDocument(self, doc):
+        self._invalidate(doc)
+
+    def slotStartSaveDocument(self, doc, filename):
+        self._invalidate(doc)
+
+    def slotStartRestoreDocument(self, doc):
+        self._invalidate(doc)
+
+    def slotFinishRestoreDocument(self, doc):
+        self._invalidate(doc)
+
+    def slotUndoDocument(self, doc):
+        self._invalidate(doc)
+
+    def slotRedoDocument(self, doc):
+        self._invalidate(doc)
+
     def slotResetEdit(self, view_provider):
         try:
             obj = view_provider.Object
             key = (obj.Document.Name, obj.Name)
         except Exception:
             return
-        if key in self.fresh or key in self.resume:
-            # Not while FreeCAD is still closing the edit
-            QtCore.QTimer.singleShot(0, lambda: self._check(*key))
+        if self.fresh.get(key) is obj or key in self.resume:
+            ticket = self.resets[key] = object()
+            QtCore.QTimer.singleShot(0, lambda: self._check(key, obj, ticket))
 
-    def _check(self, doc_name, name):
-        doc = App.listDocuments().get(doc_name)
-        sketch = doc.getObject(name) if doc is not None else None
-        if sketch is None:
-            self.fresh.discard((doc_name, name))
-            self.resume.pop((doc_name, name), None)
+    def _check(self, key, sketch, ticket):
+        if self.resets.get(key) is not ticket:
             return
+        entry = self.entries.get(key) if self.fresh.get(key) is sketch else None
+        resume = self.resume.get(key)
+        self._forget(key)
         try:
-            gdoc = Gui.getDocument(doc_name)
-            edit = gdoc.getInEdit() if gdoc is not None else None
-            if edit is not None and editobj.of(edit) == sketch:
+            doc = App.listDocuments().get(key[0])
+            if not _live(doc, key[1], sketch) or not _free(doc):
                 return
-        except Exception as _fw_err:
-            _fw_log("sketchstart.py:406", _fw_err)
-        feature = self.resume.pop((doc_name, name), None)
-        if _blank(sketch):
-            if (doc_name, name) in self.fresh:
-                discard(doc, name)
-        else:
-            self.fresh.discard((doc_name, name))   # it has content: a real sketch from now on
-            if feature and not Gui.Control.activeDialog():
-                _feature_on(sketch, feature)       # SolidWorks goes on with the feature
+            if _blank(sketch):
+                if entry is not None and entry[2] is sketch:
+                    discard(entry)
+            elif resume is not None and resume[0] is sketch:
+                _feature_on(sketch, resume[1])
+        except Exception as error:
+            _fw_log("sketchstart.py:reset-owner", error)
+
+
+def remember_positions(sketch):
+    """Called only after the wizard has identified one newly created sketch."""
+    if _empty is None:
+        return
+    key = (sketch.Document.Name, sketch.Name)
+    record = _empty.entries.get(key)
+    if record is None or record[2] is not sketch:
+        record = _new_sketch(sketch)
+    _empty.positions[key] = (sketch, record)
+
+
+def positions(sketch, release=False):
+    if sketch is None or _empty is None:
+        return None
+    try:
+        key = (sketch.Document.Name, sketch.Name)
+        entry = _empty.positions.get(key)
+        if entry is not None and entry[0] is sketch:
+            if release:
+                _empty.positions.pop(key, None)
+            return entry
+    except Exception as error:
+        _fw_log("sketchstart.py:position-owner", error)
+    return None
 
 
 _empty = None
@@ -694,12 +876,7 @@ class PlanePicker:
         if self.planes and obj.TypeId == SKETCH and not sub.startswith("Face"):
             tool = self.tool
 
-            def edit():
-                Gui.Selection.clearSelection()
-                Gui.ActiveDocument.setEdit(obj.Name)
-                if tool:
-                    _then_tool(tool)
-            self._finish(edit)
+            self._finish(lambda: _edit_existing(obj, tool))
             return
         if self.planes and obj.TypeId in PLANES and not sub:
             self._start(obj, "")
@@ -718,17 +895,36 @@ class PlanePicker:
             return
         tool, feature = self.tool, self.feature
 
-        def start():
-            _sketch_on(obj, sub, tool)
-            if feature:
-                _then_feature(feature)
-        self._finish(start)
+        self._finish(lambda: _sketch_on(obj, sub, tool, feature))
+
+    def _owns_dialog(self):
+        try:
+            from . import pmmessage
+            view = pmmessage._view_of(self.form)
+            page = view.currentWidget() if isinstance(view, QtWidgets.QStackedWidget) else view
+            return (pmmessage._is_view(view) and page is not None and page.isAncestorOf(self.form)
+                    and _live(self.body.Document, self.body.Name, self.body) and Gui.Control.activeDialog())
+        except Exception:
+            return False
 
     def _finish(self, then):
+        if self.done or not self._owns_dialog():
+            return
+        body = self.body
+        doc, name = body.Document, body.Name
         self.done = True
         self._cleanup()
+        if not self._owns_dialog():
+            return
         Gui.Control.closeDialog()
-        QtCore.QTimer.singleShot(0, then)
+
+        def proceed():
+            try:
+                if _live(doc, name, body) and _free(doc):
+                    then()
+            except Exception as error:
+                _fw_log("sketchstart.py:picker-handoff", error)
+        QtCore.QTimer.singleShot(0, proceed)
 
     def _cleanup(self):
         global _active
@@ -752,16 +948,20 @@ class PlanePicker:
             return cancel.value
 
     def reject(self):
+        if self.done or not self._owns_dialog():
+            return False
         self.done = True
         self._cleanup()
+        if not self._owns_dialog():
+            return False
         Gui.Control.closeDialog()
         # pkg432: Cancel / Esc before a plane was picked: a body made only for this sketch goes too
         try:
             body = self.body
             doc = body.Document if body is not None else None
             if doc is not None:
-                name = body.Name
-                QtCore.QTimer.singleShot(0, lambda: _drop_fresh_body(doc, name))
+                doc_name, name = doc.Name, body.Name
+                QtCore.QTimer.singleShot(0, lambda: _drop_after_cancel(doc_name, name, body))
         except Exception as _fw_err:
             _fw_log("sketchstart.py:reject-body", _fw_err)
         return True

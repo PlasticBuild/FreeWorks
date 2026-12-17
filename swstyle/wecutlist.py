@@ -1105,6 +1105,19 @@ def save_item_bodies(items, path=None, ext=".FCStd"):
     return parttools.save_bodies(bodies, path, ext)
 
 
+def _save_item_command(items):
+    try:
+        return save_item_bodies(items)
+    except Exception as error:
+        warning = QtWidgets.QMessageBox(Gui.getMainWindow())
+        warning.setWindowTitle("Save Bodies")
+        warning.setIcon(QtWidgets.QMessageBox.Warning)
+        warning.setTextFormat(QtCore.Qt.PlainText)
+        warning.setText("Check the file names and the output folder. %s" % error)
+        warning.exec() if hasattr(warning, "exec") else warning.exec_()
+        return []
+
+
 def _selected_items(obj):
     try:
         sel = [o for o in Gui.Selection.getSelection() if o.Name.startswith("CutListItem")]
@@ -1131,7 +1144,7 @@ def context_menu(obj, menu):
         c.setChecked(bool(box.CollapseItems))
         c.toggled.connect(lambda on: set_collapse(box, on))
         s = menu.addAction("Save Bodies...")
-        s.triggered.connect(lambda: save_item_bodies(list(box.Items)))
+        s.triggered.connect(lambda: _save_item_command(list(box.Items)))
         return
     _ensure_item(obj)
     e = menu.addAction("Exclude from cut list")
@@ -1143,4 +1156,4 @@ def context_menu(obj, menu):
     i = menu.addAction("Insert into New Part...")
     i.triggered.connect(lambda: insert_into_new_part(_selected_items(obj)))
     s = menu.addAction("Save Bodies...")
-    s.triggered.connect(lambda: save_item_bodies(_selected_items(obj)))
+    s.triggered.connect(lambda: _save_item_command(_selected_items(obj)))

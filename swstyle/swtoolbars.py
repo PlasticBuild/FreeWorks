@@ -294,7 +294,8 @@ class _Bar(QtWidgets.QToolBar):
         locked = customizedlg.option("LockToolbars")
         self.setMovable(not locked)
         self.setFloatable(not locked)
-        self.setIconSize(QtCore.QSize(customizedlg.icon_px(), customizedlg.icon_px()))
+        px = customizedlg.icon_px()
+        self.setIconSize(QtCore.QSize(px, px))
         self.setAcceptDrops(True)
         self.shell = shell
         self.buttons = []
@@ -309,12 +310,23 @@ class _Bar(QtWidgets.QToolBar):
                 b = CommandButton(shell, key, flyout, "stack", self)
                 if hasattr(b, "set_show_mode"):
                     b.set_show_mode(CommandButton.NO_TEXT)
+                b.set_icon_px(px)
             except Exception as error:
                 App.Console.PrintLog("FreeCAD: toolbar %s: no button for %s: %s\n" % (name, key, error))
                 continue
             self.addWidget(b)
             self.buttons.append(b)
         self.visibilityChanged.connect(self._visible)
+        # These buttons may live on a customized toolbar outside the active
+        # CommandManager tab. Reuse the shell timer and skip hidden bars.
+        self._snaps = [b.binding for b in self.buttons if b.binding.cmd.key.startswith("QS")]
+        if self._snaps:
+            shell.timer.timeout.connect(self._refresh_snaps)
+
+    def _refresh_snaps(self):
+        if self.isVisible():
+            for binding in self._snaps:
+                binding.update_state()
 
     def _visible(self, on):
         _remember(self.name, bool(on))

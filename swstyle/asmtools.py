@@ -114,13 +114,16 @@ def edit_component(asm, comp):
         _uncut(comp)
     body = comp.getLinkedObject(True) if comp.TypeId == "App::Link" else comp
     if body is not None and getattr(body.Document, "Partial", False):
-        # an assembly opened again holds its parts loaded only in part: an edit there is not
-        # rebuilt or saved. Load the part fully first (FreeCAD's Reload of a partial document)
         try:
-            Gui.reload(body.Document.Name)
+            from . import asmcomp
+            full = asmcomp.load_full_component(comp, body.Document)
             body = comp.getLinkedObject(True) if comp.TypeId == "App::Link" else comp
+            if body is None or body.Document is not full:
+                raise RuntimeError("Check the component link before editing.")
         except Exception as error:
-            App.Console.PrintWarning("FreeCAD: Edit Component: %s\n" % error)
+            _recut(asm)
+            _tell("Edit Component", str(error))
+            return False
     if body is None or body.TypeId != "PartDesign::Body":
         _tell("Edit Component", "Edit Component works on a part made of a body. %s is not one."
               % comp.Label)

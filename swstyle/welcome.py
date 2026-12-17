@@ -964,10 +964,10 @@ class WelcomeDialog(QtWidgets.QDialog):
 
     def _grow_to_home(self):
         """welcomefit-1121: SolidWorks' Welcome opens with all of Home in view (tips at the bottom, no scroll bar)."""
-        height = self._home_height()
+        height = min(self._home_height(), MAX_HEIGHT)
         try:    # welcomecap-1121: at most 85 % of the screen (the first-start settings then scroll a little)
             room = (self.screen() or QtGui.QGuiApplication.primaryScreen()).availableGeometry().height()
-            height = min(height, int(room * 0.85))
+            height = min(height, int(room * 0.85))  # keep Home scrollable on short screens
         except Exception as _fw_err:
             _fw_log("welcome.py:welcomecap-1121", _fw_err)
         if height > self.height():
@@ -1000,8 +1000,11 @@ class WelcomeDialog(QtWidgets.QDialog):
             App.Console.PrintWarning("FreeCAD: dimension standard not changed: %s\n" % error)
 
     def _apply_navigation(self):
+        from . import style
         cls = self.navigation.currentData()
-        App.ParamGet(VIEW_PARAMS).SetString("NavigationStyle", cls)
+        style.set_user_setting(VIEW_PARAMS, "String", "NavigationStyle", cls)
+        if not App.ParamGet(VIEW_PARAMS).GetBool("SameStyleForAllViews", True):
+            return  # change the default for future views, keep individual choices
         for doc in App.listDocuments().values():
             gdoc = Gui.getDocument(doc.Name)
             for view in (gdoc.mdiViewsOfType("Gui::View3DInventor") if gdoc else []):
@@ -1442,6 +1445,7 @@ def show_at_startup():
 
 
 START_CLOSE_DELAY = 3000
+MAX_HEIGHT = 860
 
 
 def _close_start_if_welcome():

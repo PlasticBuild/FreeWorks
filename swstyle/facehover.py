@@ -127,16 +127,11 @@ def _lines(doc, obj, sub):
     return _edge_lines(doc, obj, sub) if element.startswith("Edge") else _face_edges(doc, obj, sub)
 
 
-def _seen(view, at, p, tol, hits=None):
+def _seen(view, at, p, tol, hits, towards):
     """True when the model under the screen spot at (or a pixel or two beside it) is p itself. On
     a round edge the point sits on the true curve while the faces are drawn as polygons, so the
     spot itself often looks into the hole (Ati, 2026-10-28: the outline broke off on circles)."""
     x, y = at
-    try:
-        towards = App.Vector(view.getViewDirection())
-        towards.normalize()
-    except Exception:
-        towards = None
     import time
     t0 = time.time()
     for dx, dy in ((0, 0), (SEEN_PX, 0), (-SEEN_PX, 0), (0, SEEN_PX), (0, -SEEN_PX)):
@@ -217,7 +212,15 @@ def _seen_parts(view, lines):
         return [[(p.x, p.y, p.z) for p in line] for line in lines if len(line) > 1]
     # Shared vertices and adjacent samples often query the same pixel.
     # Keep only this pass's ray hits. Visibility still depends on 3D depth.
+    # These rays belong to a single synchronous redraw. Read the view once
+    # per pass and keep the original last-sample timing for the next hover.
+    try:
+        towards = App.Vector(view.getViewDirection())
+        towards.normalize()
+    except Exception:
+        towards = None
     hits = {}
+    last_pick = None
     for line in lines:
         step = max(1, len(line) // MAX_PICKS)
         run = []
@@ -227,8 +230,8 @@ def _seen_parts(view, lines):
                     seen = True
                 else:
                     t1 = time.time()
-                    seen = _seen(view, screen(p), p, tol, hits)
-                    _note_pick(view, time.time() - t1)
+                    seen = _seen(view, screen(p), p, tol, hits, towards)
+                    last_pick = time.time() - t1
             if seen:
                 run.append((p.x, p.y, p.z))
             else:
@@ -237,6 +240,8 @@ def _seen_parts(view, lines):
                 run = []
         if len(run) > 1:
             parts.append(run)
+    if last_pick is not None:
+        _note_pick(view, last_pick)
     return parts
 
 
@@ -499,16 +504,16 @@ def ray_edge(doc, at):
     return hit
 
 
-def _same(a, b):
-    """Two (document, object, subname) name the same element (FreeCAD's hover may give the element's
-    mapped name, ';g3;SKT.Edge3', where the view's pick gives Edge3)."""
-    if a is None or b is None or a[0] != b[0] or a[1] != b[1]:
-        return False
+def _owner(key):
+    """Keep the whole component path, excluding element names and their mapped aliases."""
+    path = str(key[2]).split(".")[:-1]
+    return key[0], key[1], tuple(p for p in path if p and not p.startswith(";"))
 
-    def plain(sub):
-        parts = str(sub).split(".")
-        return [p for p in parts[:-1] if p and not p.startswith(";")] + [parts[-1]]
-    return plain(a[2]) == plain(b[2])
+
+def _same(a, b):
+    """Two pick records name the same element, with or without a mapped alias."""
+    return (a is not None and b is not None and _owner(a) == _owner(b)
+            and str(a[2]).rsplit(".", 1)[-1] == str(b[2]).rsplit(".", 1)[-1])
 
 
 def _hit(info):
@@ -525,6 +530,24 @@ def _hit(info):
     return doc, top, sub, (info.get("x", 0.0), info.get("y", 0.0), info.get("z", 0.0))
 
 
+def _picked_target(info, doc, obj, sub):
+    """A shifted click must land on the outlined occurrence, even when several have Edge1."""
+    if not info:
+        return False
+    try:
+        target = doc, obj, sub
+        hit = _hit(info)
+        if _same(target, hit):
+            return True
+        # A direct Pad can be reported relative to its Body in the view
+        # but by its own name to the selection observer. Never discard a
+        # longer assembly path to match a shared source feature.
+        return (hit is not None and hit[0] == doc and _owner(hit)[2] == (obj,)
+                and _same(target, (info.get("Document"), info.get("Object"), info.get("Component"))))
+    except (AttributeError, ReferenceError, RuntimeError):
+        return False
+
+
 def _edge_on_face(view, at, many, face):
     """An edge of another object lying on the face hit (a sketch drawn on the part's face): the view's
     pick gives the face, SolidWorks gives the curve. None when there is none."""
@@ -535,14 +558,14 @@ def _edge_on_face(view, at, many, face):
         return None
     depth = App.Vector(*face[3]).dot(d)
     tol = max(mm, 1e-4)
-    owner = (face[0], face[1], face[2].rsplit(".", 1)[0])
+    owner = _owner(face)
     for item in many:
         hit = _hit(item)
         if hit is None or not hit[2].rsplit(".", 1)[-1].startswith("Edge"):
             continue
         if abs(App.Vector(*hit[3]).dot(d) - depth) > tol:
             continue                    # in front of or behind the face: FreeCAD's own pick stands
-        if (hit[0], hit[1], hit[2].rsplit(".", 1)[0]) == owner:
+        if _owner(hit) == owner:
             continue                    # the face's own edge: near_edge's business
         return hit
     return None
@@ -559,7 +582,7 @@ def face_under(doc, obj, edge_sub, at):
         view = Gui.getDocument(doc).ActiveView
         info = view.getObjectInfo((int(round(at[0])), int(round(at[1]))))
         leaf = (info.get("SubName") or info.get("Component") or "").rsplit(".", 1)[-1] if info else ""
-        if not leaf.startswith("Face"):
+        if not leaf.startswith("Face") or not _picked_target(info, doc, obj, prefix + leaf):
             return None
         owner = App.getDocument(doc).getObject(obj)
         parent = Part.getShape(owner, prefix) if prefix else Part.getShape(owner)
@@ -574,7 +597,6 @@ def face_under(doc, obj, edge_sub, at):
 def face_spot(doc, obj, face_sub, at):
     """A spot in the view (pixels, y up) by the pointer, out of the pick radius of the face's edges,
     where FreeCAD's own pick gives face_sub. None when there is none close by."""
-    leaf = face_sub.rsplit(".", 1)[-1]
     x, y = at
     for _ in range(3):
         if near_edge(doc, obj, face_sub, (x, y), any_box=True) is None:
@@ -593,16 +615,13 @@ def face_spot(doc, obj, face_sub, at):
         info = Gui.getDocument(doc).ActiveView.getObjectInfo((int(round(x)), int(round(y))))
     except Exception:
         info = None
-    if not info or (info.get("SubName") or info.get("Component") or "").rsplit(".", 1)[-1] != leaf:
-        return None
-    return x, y
+    return (x, y) if _picked_target(info, doc, obj, face_sub) else None
 
 
-def edge_spot(doc, edge_sub, at):
+def edge_spot(doc, obj, edge_sub, at):
     """A spot in the view (pixels, y up) by the pointer where FreeCAD's own pick gives edge_sub: on
     the way from the pointer to the edge's line and a few pixels past it (the edge is drawn on
     one side of its line). None when no spot there gives the edge."""
-    leaf = edge_sub.rsplit(".", 1)[-1]
     try:
         view = Gui.getDocument(doc).ActiveView
     except Exception:
@@ -640,7 +659,7 @@ def edge_spot(doc, edge_sub, at):
                     info = view.getObjectInfo((x, y))
                 except Exception:
                     info = None
-                if info and (info.get("Component") or "").rsplit(".", 1)[-1] == leaf:
+                if _picked_target(info, doc, obj, edge_sub):
                     return x, y
                 if len(tried) > 40:
                     return None
@@ -650,6 +669,19 @@ def edge_spot(doc, edge_sub, at):
 class _Observer:
     def __init__(self, owner):
         self.owner = owner
+
+    def slotDeletedDocument(self, doc):
+        # Internal document names are reused. A slow pick in the old view
+        # must not turn off hidden-line checks for the new document.
+        name = doc.Name
+        _PICKS.pop(name, None)
+        _PICKS.pop(None, None)
+        for key in list(_NEAR_CACHE):
+            if key[0] == name:
+                del _NEAR_CACHE[key]
+        # These two small fallback caches do not have document keys.
+        _EDGE_LIST.clear()
+        LAST_NEAR.clear()
 
     def setPreselection(self, doc, obj, sub):
         self.owner.preselected(doc, obj, sub)
@@ -774,6 +806,11 @@ class FaceHover(QtCore.QObject):
             Gui.Selection.addObserver(self.observer)
         except Exception:
             self.observer = None
+        if self.observer is not None:
+            try:
+                App.addDocumentObserver(self.observer)
+            except Exception as error:
+                _fw_log("facehover.py:watch-close", error)
         from . import events
         events.register("facehover", (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease,
                                       QtCore.QEvent.MouseMove, QtCore.QEvent.Leave), self.eventFilter)
@@ -809,7 +846,7 @@ class FaceHover(QtCore.QObject):
             else:
                 self.won = None
                 ray = ray_edge(doc, self.at) if self.at is not None and self.kept is None else None
-                if ray is not None and (ray[0], ray[1], ray[2].rsplit(".", 1)[0]) != (doc, obj, sub.rsplit(".", 1)[0]) \
+                if ray is not None and _owner(ray) != _owner((doc, obj, sub)) \
                         and _edges_wanted(ray[0], ray[1], ray[2]):
                     # another part's edge at the pointer (a hole's edge with a shaft in it): the edge
                     doc, obj, sub = ray[0], ray[1], ray[2]
@@ -888,12 +925,12 @@ class FaceHover(QtCore.QObject):
                 # where FreeCAD's pick gives that face
                 spot = face_spot(kept[0], kept[1], kept[2], at)
             else:
-                if won is None or self.key[2] != won[3]:
+                if won is None or not _same(self.key, (won[0], won[1], won[3])):
                     return False
                 doc, name, face, edge = won
                 if near_edge(doc, name, face, at) != edge:
                     return False
-                spot = edge_spot(doc, edge, at)
+                spot = edge_spot(doc, name, edge, at)
             if spot is None:
                 return False
             dx, dy = spot[0] / dpr - pos.x(), (widget.height() - spot[1] / dpr) - pos.y()
@@ -1129,9 +1166,13 @@ class FaceHover(QtCore.QObject):
             ray = ray_edge(doc, (local.x() * dpr, (w.height() - local.y()) * dpr))
             if ray is not None and _same(ray, self.key):
                 return
+        path = str(self.key[2])[:len(str(self.key[2])) - len(mine)]
+        if leaf and not _picked_target(info, doc, self.key[1], path + leaf):
+            self.hide()  # the same element number can belong to a different component
+            return
         if leaf.startswith("Face") and mine.startswith("Edge"):
             # an edge that won over its face: still the one while the pointer stays by it
-            sub = str(self.key[2])[:len(str(self.key[2])) - len(mine)] + leaf
+            sub = path + leaf
             try:
                 again = near_edge(doc, self.key[1], sub, (local.x() * dpr, (w.height() - local.y()) * dpr))
             except Exception:
@@ -1144,7 +1185,6 @@ class FaceHover(QtCore.QObject):
             try:
                 from . import selfilter
                 top = App.getDocument(doc).getObject(self.key[1])
-                path = str(self.key[2])[:len(str(self.key[2])) - len(mine)]
                 if selfilter.state().filtering() and not selfilter.allows(top, path + leaf):
                     return
             except Exception as _fw_err:
@@ -1182,7 +1222,15 @@ class FaceHover(QtCore.QObject):
             t.stop()
         from . import events
         events.unregister("facehover")
+        _PICKS.clear()
+        _NEAR_CACHE.clear()
+        _EDGE_LIST.clear()
+        LAST_NEAR.clear()
         if self.observer is not None:
+            try:
+                App.removeDocumentObserver(self.observer)
+            except Exception as error:
+                _fw_log("facehover.py:unwatch-close", error)
             try:
                 Gui.Selection.removeObserver(self.observer)
             except Exception as _fw_err:

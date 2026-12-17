@@ -198,7 +198,8 @@ class _Rings:
 
 def _centers(sketch):
     from . import holewizard
-    if sketch.Name in holewizard._own and holewizard._pending.get(sketch.Name) == sketch.Document.Name:
+    from . import sketchstart
+    if sketchstart.positions(sketch) is not None and holewizard._targets.get(sketch.Name) is sketch:
         return [(p.x, p.y) for p in holewizard._position_plan(sketch, options=holewizard.choices(sketch))[0]]
     import Part
     return [(g.X, g.Y) if isinstance(g, Part.Point) else (g.Center.x, g.Center.y)
@@ -240,6 +241,7 @@ class HolePositionPage(sketchtoolpm.ToolPage):
         from . import holewizard
         self.spec = spec
         self.options = holewizard.choices(sketch)
+        self._wizard_ticket = holewizard._tickets.get(sketch.Name)
         self._viewport = None
         self._listed = ()
         self.done = False
@@ -468,6 +470,7 @@ class HolePositionPage(sketchtoolpm.ToolPage):
     def yield_to_tool(self, check_escape=False):
         self.done = True
         sketch, spec, doc = self.sketch, self.spec, self.doc
+        ticket = self._wizard_ticket
         name = sketch.Name
         rings, self._preview = self._preview, None
         if rings is not None:
@@ -479,7 +482,7 @@ class HolePositionPage(sketchtoolpm.ToolPage):
             if check_escape and sketchtoolpm.current() is None:
                 if rings is not None:
                     rings.clear()
-                _cancel(doc, name, sketch)
+                _cancel(doc, name, sketch, ticket)
                 return
             _resume(sketch, name, spec, rings)
         QtCore.QTimer.singleShot(0, after)
@@ -488,7 +491,8 @@ class HolePositionPage(sketchtoolpm.ToolPage):
         self.done = True
         doc, name, sketch = self.doc, self.sketch.Name, self.sketch
         sketchtoolpm.close(self)
-        QtCore.QTimer.singleShot(0, lambda: _cancel(doc, name, sketch))
+        ticket = self._wizard_ticket
+        QtCore.QTimer.singleShot(0, lambda: _cancel(doc, name, sketch, ticket))
 
     def _tab(self, index):
         if index != 0:
@@ -496,7 +500,8 @@ class HolePositionPage(sketchtoolpm.ToolPage):
         self.done = True
         doc, name, spec, sketch = self.doc, self.sketch.Name, self.spec, self.sketch
         sketchtoolpm.close(self)
-        QtCore.QTimer.singleShot(0, lambda: _back_to_type(doc, name, spec, sketch))
+        ticket = self._wizard_ticket
+        QtCore.QTimer.singleShot(0, lambda: _back_to_type(doc, name, spec, sketch, ticket))
 
     def closing(self):
         self._end_skip()
@@ -595,22 +600,26 @@ def _current_target(doc, name, sketch):
         return False
 
 
-def _cancel(doc, name, sketch):
+def _cancel(doc, name, sketch, ticket=None):
     from . import holewizard, sketchstart
-    if not _current_target(doc, name, sketch):
+    if ticket is None or holewizard._tickets.get(name) is not ticket:
+        return
+    if not _current_target(doc, name, sketch) or holewizard._targets.get(name) is not sketch:
         return
     editing = holewizard._editing()
     if editing is not None and editing is not sketch:
         return
-    holewizard.forget(name)
-    own = name in holewizard._own
-    holewizard._own.discard(name)
+    entry = sketchstart.positions(sketch)
+    holewizard._start.pop(doc.Name, None)
+    holewizard.forget(name, sketch, keep_positions=True)
     if editing is sketch:
         _leave_sketch()
-    if (own and _current_target(doc, name, sketch) and not doc.HasPendingTransaction
-            and holewizard._editing() is None):
+    if (entry is not None and _current_target(doc, name, sketch) and not doc.HasPendingTransaction
+            and holewizard._editing() is None and name not in holewizard._targets):
         try:
-            sketchstart.discard(doc, name)
+            if sketchstart.positions(sketch, release=True) is entry:
+                if not sketchstart.discard(entry[1], positions=True):
+                    App.Console.PrintWarning("FreeCAD: the hole sketch was kept. Review it before saving.\n")
         except Exception as _fw_err:
             _fw_log("holeposition.py:219", _fw_err)
     try:
@@ -619,14 +628,16 @@ def _cancel(doc, name, sketch):
         _fw_log("holeposition.py:223", _fw_err)
 
 
-def _back_to_type(doc, name, spec, sketch):
+def _back_to_type(doc, name, spec, sketch, ticket=None):
     """Type tab: the points stay in their sketch; the Type page opens with it, and its Positions tab
     opens the same sketch again (holespec's 'sketch picked first' way)."""
     from . import holespec, holewizard, sketchstart
     if not _current_target(doc, name, sketch) or holewizard._editing() is not sketch:
         return
+    if ticket is None or holewizard._tickets.get(name) is not ticket or holewizard._targets.get(name) is not sketch:
+        return
     options = holewizard._choices.get(name)
-    holewizard.forget(name)
+    holewizard.forget(name, sketch, keep_positions=True)
     _leave_sketch()
     if not _current_target(doc, name, sketch) or holewizard._editing() is not None:
         return

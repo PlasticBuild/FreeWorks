@@ -282,6 +282,22 @@ class AddInsDialog(QtWidgets.QDialog):
         self.setWindowTitle("Add-Ins")
         self.resize(520, 560)
         lay = QtWidgets.QVBoxLayout(self)
+        # The running interface is a package, never a loadable workbench.
+        # Offer its own confirmed restart action outside the workbench checks.
+        row = QtWidgets.QHBoxLayout()
+        self.interface = QtWidgets.QLabel(self)
+        self.interface.setTextFormat(QtCore.Qt.PlainText)
+        self.interface.setObjectName("SWAddInsInterface")
+        self.interface.setWordWrap(True)
+        row.addWidget(self.interface, 1)
+        self.switch = QtWidgets.QPushButton(self)
+        self.switch.setObjectName("SWAddInsStock")
+        self.switch.setAutoDefault(False)
+        self.switch.clicked.connect(self._switch_interface)
+        self.interface.setBuddy(self.switch)
+        row.addWidget(self.switch)
+        lay.addLayout(row)
+        self._interface_status()
         self.tree = QtWidgets.QTreeWidget(self)
         self.tree.setObjectName("SWAddInsTree")
         self.tree.setColumnCount(3)
@@ -308,6 +324,20 @@ class AddInsDialog(QtWidgets.QDialog):
         bb.rejected.connect(self.reject)
         row.addWidget(bb)
         lay.addLayout(row)
+
+    def _interface_status(self):
+        from . import stockswitch
+        from .i18n import tr
+        pending = stockswitch.is_pending()
+        name = stockswitch.addon_name() or tr("Interface add-on")
+        self.interface.setText((tr("%s is active until restart") if pending else tr("%s is active")) % name)
+        self.switch.setText(tr("Restart or Keep Add-on...") if pending else tr("Switch to Stock FreeCAD..."))
+        self.switch.setToolTip(tr("Manage the interface at the next start. Files and settings are kept."))
+
+    def _switch_interface(self):
+        from . import stockswitch
+        stockswitch.run(self)
+        self._interface_status()
 
     def _apps_row(self, lay):
         """# look-audit addinapps-1120: the settings of the former Options > Add-In Apps page (SolidWorks keeps add-in settings here)."""

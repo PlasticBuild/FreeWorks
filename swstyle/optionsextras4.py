@@ -203,9 +203,26 @@ class _DocObserver:
         if not _kept(SHADED_EDGES):
             QtCore.QTimer.singleShot(0, lambda o=obj: _new_edges(o))
 
+    def slotStartSaveDocument(self, doc, path):
+        if _kept(BACKUP_HERE) or not path or not os.path.isabs(path):
+            return
+        if not hasattr(self, "_backup_start"):
+            self._backup_start = {}
+        self._backup_start.pop(doc.Name, None)
+        try:
+            self._backup_start[doc.Name] = (doc, _file_key(path), _backup_snapshot(path))
+        except OSError as error:
+            _fw_log("optionsextras4.py:backup snapshot", error)
+
+    def slotDeletedDocument(self, doc):
+        getattr(self, "_backup_start", {}).pop(doc.Name, None)
+
     def slotFinishSaveDocument(self, doc, path):
-        if not _kept(BACKUP_HERE):
-            QtCore.QTimer.singleShot(0, lambda p=path: move_backups(p))
+        entry = getattr(self, "_backup_start", {}).pop(doc.Name, None)
+        if entry and entry[0] is doc and path and _file_key(path) == entry[1]:
+            # Treat saveCopy as an export. It cannot redirect this model's backups.
+            if doc.FileName and _file_key(doc.FileName) == entry[1]:
+                QtCore.QTimer.singleShot(0, lambda: move_backups(path, entry[2]))
 
 
 def _english(obj):
@@ -242,58 +259,111 @@ def _own_backup_folder():
     return folder
 
 
-def move_backups(path):
-    """Row off: the backups FreeCAD left beside the file go to the Backups folder."""
+def _file_key(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def project_backup_folder(path, create=False):
+    """Separate equal basenames by source path. Leave old flat archives intact."""
+    import hashlib
+    from .optionsextras2 import _copy_stamp
+    key = _file_key(path)
+    root = backup_folder()
+    if _file_key(root) == os.path.dirname(key):
+        return None
+    token = hashlib.sha256(os.fsencode(key)).hexdigest()
+    label = os.path.splitext(os.path.basename(key))[0][:32]
+    folder = os.path.join(root, "FW-" + label + "-" + token[:16])
+    marker = os.path.join(folder, ".source-sha256")
+    if create and not os.path.lexists(folder):
+        os.mkdir(folder)
+        with open(marker, "x", encoding="ascii") as stream:
+            stream.write(token)
+    if not os.path.lexists(folder):
+        return None
+    if len(_copy_stamp(folder)) != 2 or len(_copy_stamp(marker)) != 4:
+        raise OSError("Invalid backup location")
+    with open(marker, encoding="ascii") as stream:
+        if stream.read(65) != token:
+            raise OSError("Backup location belongs to a different document")
+    return folder
+
+
+def _backup_snapshot(path):
+    from . import optionsextras2
+    return {item: optionsextras2._copy_stamp(item)
+            for item in optionsextras2.backups_of(path, include_archive=False)}
+
+
+def _store_backup(src, stamp, folder, name):
+    """Publish a complete backup exclusively before retiring the unchanged source."""
     import shutil
-    import time
-    folder, name = os.path.split(path)
-    stem = os.path.splitext(name)[0]
+    import tempfile
+    from .optionsextras2 import _copy_stamp
+    pending = None
     try:
-        for other in os.listdir(folder or "."):
-            full = os.path.join(folder, other)
-            low = other.lower()
-            if not other.startswith(stem) or other == name:
-                continue
-            if not (low.endswith(".fcbak") or low[len(stem):].lstrip(".").startswith("fcstd")):
-                continue
-            if time.time() - os.path.getmtime(full) > 120:
-                continue
-            target = _free_name(os.path.join(backup_folder(), other))
-            shutil.move(full, target)
-        _keep_newest(os.path.join(backup_folder(), name))
+        with open(src, "rb") as source, tempfile.NamedTemporaryFile(
+                dir=folder, prefix=".fw-backup-", delete=False) as target:
+            pending = target.name
+            shutil.copyfileobj(source, target)
+            target.flush()
+            os.fsync(target.fileno())
+        if _copy_stamp(src) != stamp or os.path.getsize(pending) != stamp[2]:
+            raise OSError("Backup changed during transfer")
+        os.utime(pending, ns=(stamp[3], stamp[3]))
+        dest = os.path.join(folder, os.path.basename(src))
+        k = 1
+        while True:
+            try:
+                if os.name == "nt":
+                    os.rename(pending, dest)
+                    pending = None
+                else:
+                    os.link(pending, dest)
+                break
+            except FileExistsError:
+                dest = os.path.join(folder, name + str(k))
+                k += 1
+        if _copy_stamp(src) == stamp:
+            os.unlink(src)
+        return dest
+    finally:
+        if pending:
+            try:
+                os.unlink(pending)
+            except OSError as error:
+                _fw_log("optionsextras4.py:temporary backup", error)
+
+
+def move_backups(path, before=None):
+    """Relocate only backups created or rotated during this save."""
+    try:
+        if before is None or _kept(BACKUP_HERE):
+            return
+        name = os.path.basename(path)
+        changed = [(item, stamp) for item, stamp in _backup_snapshot(path).items()
+                   if before.get(item) != stamp and stamp[2] > 0]
+        if not changed:
+            return
+        folder = project_backup_folder(path, create=True)
+        if not folder:
+            return
+        moved = [_store_backup(item, stamp, folder, name) for item, stamp in changed]
+        if project_backup_folder(path) == folder:
+            _keep_newest(os.path.join(folder, name), moved)
     except Exception as error:
         App.Console.PrintLog("FreeCAD: backup folder: %s\n" % error)
 
 
-def _free_name(target):
-    """fh230: two saves in one second give FreeCAD's backups the same name, as do same-named files from two folders:
-    the one already in the Backup folder is kept and this one is numbered, as FreeCAD numbers them beside the file."""
-    if not os.path.exists(target):
-        return target
-    import re
-    stem, ext = os.path.splitext(target)
-    m = re.match(r"(\.fcstd)(\d+)$", ext, re.I)
-    if m:                       # name.FCStd1: the next free number (the newest is found by its date, not its number)
-        n = int(m.group(2)) + 1
-        while os.path.exists("%s%s%d" % (stem, m.group(1), n)):
-            n += 1
-        return "%s%s%d" % (stem, m.group(1), n)
-    n = 1
-    while os.path.exists("%s-%d%s" % (stem, n, ext)):
-        n += 1
-    return "%s-%d%s" % (stem, n, ext)
-
-
-def _keep_newest(path):
-    """fh230: Number of backup copies per document holds in the Backup folder too (FreeCAD only counts beside the file)."""
-    try:
-        from . import optionsextras2
-        count = max(1, App.ParamGet("User parameter:BaseApp/Preferences/Document").GetInt("CountBackupFiles", 1))
-        found = sorted(optionsextras2.backups_of(path), key=os.path.getmtime, reverse=True)
-        for old in found[count:]:
-            os.remove(old)
-    except Exception as error:
-        App.Console.PrintLog("FreeCAD: backup copies: %s\n" % error)
+def _keep_newest(path, moved):
+    """Apply the quota within one document's archive, favoring new copies on ties."""
+    from .optionsextras2 import _copy_stamp
+    count = max(1, App.ParamGet("User parameter:BaseApp/Preferences/Document").GetInt("CountBackupFiles", 1))
+    stamps = _backup_snapshot(path)
+    found = sorted(stamps, key=lambda item: (stamps[item][3], item in moved), reverse=True)
+    for old in found[count:]:
+        if _copy_stamp(old) == stamps[old]:
+            os.unlink(old)
 
 
 # ---------------------------------------------------------------- import

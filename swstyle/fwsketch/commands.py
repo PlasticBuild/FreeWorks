@@ -126,6 +126,22 @@ def sketch_in_edit():
     return getattr(vp, "Object", None) is not None and vp.Object.isDerivedFrom("Sketcher::SketchObject")
 
 
+def active_command():
+    """Return only the live 2D tool for the current sketch."""
+    running = tool.active()
+    if running is None or running.gdoc is not Gui.ActiveDocument:
+        return None
+    from .. import editobj
+    if editobj.of(running.gdoc.getInEdit()) is not running.sketch:
+        return None
+    name = getattr(running, "_fw_command", None)
+    if name in COMMANDS:
+        return name
+    # Keyboard and direct starters can bypass _Command.Activated.
+    title = running.title()
+    return next((key for key, spec in COMMANDS.items() if spec[0] == title), None)
+
+
 class _Command:
     def __init__(self, name):
         self.name = name
@@ -160,10 +176,24 @@ class _Command:
             sketchfirst.start_sketch_then(self.name)
             return
         running = tool.active()
-        if running is not None and running.title() == self.text:
+        if running is not None and active_command() == self.name:
             running.end()  # the button of the running tool toggles it off
+            # An explicit toggle cannot be the gap between two chains.
+            # Retire only this instance's page. A callback may have already
+            # switched commands or installed a new page with the same name.
+            try:
+                from .. import sketchtoolpm
+                page = sketchtoolpm.current()
+                if (tool.active() is None and getattr(page, "_tool", None) is running
+                        and sketchtoolpm.alive(page)):
+                    page.taken_over()
+            except Exception as error:
+                _fw_log("fwsketch/commands.py:toggle-page", error)
             return
         self.start()
+        started = tool.active()
+        if started is not None and started is not running:
+            started._fw_command = self.name
 
 
 class _ToggleSnaps:

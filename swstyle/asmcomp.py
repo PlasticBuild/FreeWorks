@@ -233,7 +233,7 @@ def _with_seed(asm, comp, on):
 
 # ----------------------------------------------------------------------------- Temporary Fix/Group
 def temporary_joints(asm):
-    return [j for j in ac.joint_group(asm).Group if getattr(j, TEMP_PROP, False)]
+    return [j for j in ac.joint_items(asm) if getattr(j, TEMP_PROP, False)]
 
 
 def is_temporary(comp):
@@ -839,27 +839,126 @@ def set_lightweight(comp, on=True):
 
 
 # ----------------------------------------------------------------------------- Reload
+def _component_state(doc):
+    """A rebuild can clear Touched while the GUI still has unsaved changes."""
+    from . import filecmds
+    state = filecmds._reload_plan(doc)
+    if state.modified:
+        raise RuntimeError("%s has unsaved changes. Keep those edits before reloading." % doc.Label)
+    return state
+
+
+def _component_current(owner, comp, name):
+    from . import scratchdoc
+    if not scratchdoc.is_open(owner) or owner.getObject(name) is not comp:
+        raise RuntimeError("The assembly or component changed. Select the component again.")
+
+
+def load_full_component(comp, doc):
+    """Resolve a partial part through the host and check the live link, not a reused name."""
+    from . import filecmds, scratchdoc
+    owner, name = comp.Document, comp.Name
+    _component_current(owner, comp, name)
+    if owner is doc or part_document(comp) is not doc:
+        raise RuntimeError("The selected component no longer points to this file.")
+    state = _component_state(doc)
+    before = tuple(App.listDocuments().values())
+    read_only = filecmds.is_read_only(doc)
+    _component_current(owner, comp, name)
+    if part_document(comp) is not doc or filecmds._reload_state(doc) != state:
+        raise RuntimeError("The document changed before loading. Review the component first.")
+    result = Gui.reload(state.name)
+    _component_current(owner, comp, name)
+    loaded = part_document(comp)
+    if (result is False or not scratchdoc.is_open(loaded)
+            or (loaded is not doc and any(loaded is other for other in before))
+            or getattr(loaded, "Partial", False) or not loaded.FileName
+            or not os.path.samefile(loaded.FileName, state.path)):
+        raise RuntimeError("The full component could not be loaded. Check the linked file.")
+    if read_only and not filecmds.is_read_only(loaded):
+        filecmds.set_read_only(loaded, True)
+    return loaded
+
+
+def _restore_reload_context(previous, loaded):
+    """Opening the linked file can make it active instead of the assembly."""
+    if previous is None or loaded is None or previous is loaded:
+        return
+    from . import scratchdoc
+    try:
+        # Leave an intervening switch alone. Never activate a replacement
+        # document with the same name as the original assembly.
+        if App.ActiveDocument is not loaded or not scratchdoc.is_open(previous):
+            return
+        name = previous.Name
+        App.setActiveDocument(name)
+        if App.GuiUp and App.ActiveDocument is previous and scratchdoc.is_open(previous):
+            Gui.setActiveDocument(name)
+    except Exception as error:
+        _fw_log("asmcomp.py:restore reload document", error)
+
+
 def reload(comp):
-    """Reload: the component's part read again from its file. A part with unsaved changes is not
-    thrown away: SolidWorks asks, and here it says to save first."""
-    doc = part_document(comp)
-    if doc is None or not doc.FileName:
+    """Reload a clean part without silently discarding edits or rebinding replacement links."""
+    from . import filecmds, scratchdoc
+    previous, loaded = App.ActiveDocument, None
+    try:
+        doc = part_document(comp)
+        if doc is None or not doc.FileName:
+            return False
+        owner, component_name = comp.Document, comp.Name
+        _component_current(owner, comp, component_name)
+        if any("Touched" in o.State for o in doc.Objects):
+            raise RuntimeError("%s has changes that are not saved. Save it first." % doc.Label)
+        if getattr(doc, "Partial", False):
+            loaded = load_full_component(comp, doc)
+            return True
+
+        state = _component_state(doc)
+        read_only = filecmds.is_read_only(doc)
+        links = []
+        for link in owner.Objects:
+            target = getattr(link, "LinkedObject", None)
+            if getattr(target, "Document", None) is doc:
+                links.append((link.Name, link, target.Name))
+        _component_current(owner, comp, component_name)
+        if part_document(comp) is not doc:
+            raise RuntimeError("The selected component changed before reloading.")
+        loaded = filecmds._reload_checked(doc, state)
+        if read_only and not filecmds.is_read_only(loaded):
+            filecmds.set_read_only(loaded, True)
+        _component_current(owner, comp, component_name)
+        if getattr(loaded, "Partial", False):
+            raise RuntimeError("The component was only partially loaded. Check its references.")
+
+        def checked_target(row):
+            name, link, target_name = row
+            _component_current(owner, link, name)
+            if not scratchdoc.is_open(loaded):
+                raise RuntimeError("The reloaded document closed.")
+            target = loaded.getObject(target_name)
+            if target is None or (link.LinkedObject is not None and link.LinkedObject is not target):
+                raise RuntimeError("A linked object changed or is missing. Review the assembly links.")
+            return target
+
+        for row in links:
+            checked_target(row)
+        for row in links:
+            target = checked_target(row)
+            link = row[1]
+            if link.LinkedObject is None:
+                link.LinkedObject = target
+        _component_current(owner, comp, component_name)
+        owner.recompute()
+        _component_current(owner, comp, component_name)
+        if part_document(comp) is not loaded:
+            raise RuntimeError("The reloaded part is no longer linked to this component.")
+        return True
+    except Exception as error:
+        _tell("Reload", str(error))
         return False
-    if any("Touched" in o.State for o in doc.Objects):
-        _tell("Reload", "%s has changes that are not saved. Save it first." % doc.Label)
-        return False
-    path, target = doc.FileName, comp.LinkedObject.Name
-    users = [c for c in comp.Document.Objects if getattr(c, "LinkedObject", None) is not None
-             and getattr(c.LinkedObject, "Document", None) is doc]
-    names = [(c, c.LinkedObject.Name) for c in users]
-    App.closeDocument(doc.Name)
-    new_doc = App.openDocument(path)
-    for c, name in names:
-        o = new_doc.getObject(name)
-        if o is not None and c.LinkedObject is not o:
-            c.LinkedObject = o
-    comp.Document.recompute()
-    return True
+    finally:
+        _restore_reload_context(previous, loaded)
 
 
 # ----------------------------------------------------------------------------- Replace Components

@@ -709,6 +709,8 @@ def keeping_mates(asm, fn):
 
 
 _DIMS = {}
+_hole_scratch = None
+_sizing = False
 
 
 def hole_dims(spec):
@@ -716,21 +718,57 @@ def hole_dims(spec):
     fastener tables: {diameter, cut ("" / "cbore" / "csk"), cut_diameter, cut_depth, csk_angle,
     point_angle, depth, through}."""
     import json
-    key = json.dumps(spec, sort_keys=True)
-    if key in _DIMS:
-        return _DIMS[key]
-    from . import holespec
+    cache_key = json.dumps(spec, sort_keys=True)
+    if cache_key in _DIMS:
+        return _DIMS[cache_key].copy()
+    global _sizing
+    if _sizing:
+        raise RuntimeError("Another hole size is being calculated.")
+    _sizing = True
+    try:
+        return _measure_hole(spec, cache_key)
+    finally:
+        _sizing = False
+
+
+def _measure_hole(spec, cache_key):
+    from . import holespec, scratchdoc
+    global _hole_scratch
     active = App.ActiveDocument
     # one hidden scratch document, kept: making and closing one at each call while a PropertyManager
     # commits crashed FreeCAD 1.1 (bench, asm_series edit)
-    doc = App.listDocuments().get("SWAsmHoleScratch") or App.newDocument("SWAsmHoleScratch", "SWAsmHoleScratch", True, True)
+    if not scratchdoc.contains_only(_hole_scratch):
+        _hole_scratch = scratchdoc.new("SWAsmHoleScratch")
+    else:
+        scratchdoc.match_units(_hole_scratch, active, preview=True)
+    doc = _hole_scratch
+    made, origin_parts = [], ()
+
+    def require_owned():
+        if not scratchdoc.contains_only(doc, *made, *origin_parts):
+            raise RuntimeError("The hole preview document changed.")
+
+    require_owned()
     doc.UndoMode = 0        # pkg301: the scratch work takes no share of the Hole Series / Hole Wizard step
     try:
+        require_owned()
         body = doc.addObject("PartDesign::Body", "Body")
-        body.newObject("PartDesign::AdditiveBox", "Box")     # Through All wants a solid to go through
+        if not scratchdoc.is_temporary(doc) or doc.getObject("Body") is not body:
+            raise RuntimeError("The hole preview body changed.")
+        made.append(body)
+        origin = body.Origin
+        if origin is not None:
+            origin_parts = (origin, *origin.OriginFeatures)
+        require_owned()
+        made.append(body.newObject("PartDesign::AdditiveBox", "Box"))
+        require_owned()
         doc.recompute()
+        require_owned()
         hole = body.newObject("PartDesign::Hole", "Hole")
+        made.append(hole)
+        require_owned()
         holespec.apply(hole, spec)
+        require_owned()
         kind = spec.get("kind")
         out = {"diameter": float(hole.Diameter.Value),
                "cut": "cbore" if kind == "Counterbore" else "csk" if kind == "Countersink" else "",
@@ -743,20 +781,39 @@ def hole_dims(spec):
             out[key] = (float(spec.get(key + "_dia") or 0.0), float(spec.get(key + "_angle") or 90.0)) \
                 if spec.get(key) and float(spec.get(key + "_dia") or 0.0) > 0 else None
     finally:
-        for o in list(doc.Objects):
-            try:
-                if o.Name in [x.Name for x in doc.Objects]:
-                    doc.removeObject(o.Name)
-            except Exception as _fw_err:
-                _fw_log("asmfeature.py:615", _fw_err)
-        if active is not None and active.Name in App.listDocuments():
-            App.setActiveDocument(active.Name)
+        try:
+            # Only remove the objects created here. Native Body removal owns
+            # its Origin and the Origin's own datum features.
+            while made:
+                if not scratchdoc.may_discard(doc, *made, *origin_parts):
+                    raise RuntimeError("Unexpected object or link in the hole preview. Cleanup stopped.")
+                if len(made) == 1:
+                    origin = made[0].Origin
+                    parts = () if origin is None else (origin, *origin.OriginFeatures)
+                    if (len(parts) != len(origin_parts)
+                            or any(now is not old for now, old in zip(parts, origin_parts))):
+                        raise RuntimeError("The preview body's origin changed.")
+                obj = made[-1]
+                name = obj.Name
+                if doc.getObject(name) is not obj:
+                    raise RuntimeError("The hole preview object was replaced.")
+                doc.removeObject(name)
+                made.pop()
+            if not scratchdoc.contains_only(doc):
+                raise RuntimeError("The hole preview was retained for review.")
+        finally:
+            restored = scratchdoc.restore_active(active, doc)
+        if restored:
             if App.GuiUp:
                 try:
                     Gui.setActiveDocument(active.Name)
                 except Exception as _fw_err:
                     _fw_log("asmfeature.py:622", _fw_err)
-    _DIMS[key] = out
+    # The options loop ends at "far". Index by the complete specification
+    # instead, and bound the number of sizes retained while users type.
+    if len(_DIMS) >= 128:
+        _DIMS.pop(next(iter(_DIMS)))
+    _DIMS[cache_key] = out.copy()
     return out
 
 
@@ -1232,7 +1289,7 @@ def belt_mates(feat):
     asm = ac.assembly_of(feat.Document)
     if asm is None:
         return []
-    return [j for j in ac.joint_group(asm).Group if getattr(j, BELT_PROP, "") == feat.Name]
+    return [j for j in ac.joint_items(asm) if getattr(j, BELT_PROP, "") == feat.Name]
 
 
 def engage(feat):
@@ -1686,7 +1743,7 @@ def _plan(asm, comp, old_shape, new_shape):
     changes from old_shape to new_shape. Read before the shape changes, set after (FreeCAD's own
     renaming on a shape change must not run on top of ours)."""
     out = []
-    for joint in ac.joint_group(asm).Group:
+    for joint in ac.joint_items(asm):
         for prop in ("Reference1", "Reference2"):
             ref = getattr(joint, prop, None)
             if not ref or ref[0] is None or ref[0].Name != comp.Name:

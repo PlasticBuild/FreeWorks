@@ -52,6 +52,32 @@ GENERAL_GROUP = "User parameter:BaseApp/Preferences/Mod/Sketcher/General"
 _active = None
 
 
+def _redraw_tool_buttons():
+    """Request a repaint on tool transitions without changing QAction state."""
+    try:
+        from .. import shell
+        host = shell.shell()
+        if host is None or not host.enabled:
+            return
+        for binding in tuple(host.bindings.values()):
+            if any(n.startswith(("FreeWorks_", "SWStyle_TF_FreeWorks_")) for n in (binding.cmd.natives or ())):
+                binding.changed.emit()
+    except Exception as error:
+        _fw_log("fwsketch/toolbase.py:command-paint", error)
+
+
+def _finish_quick_snap():
+    """Do not transfer an unfinished pick to the next sketch command."""
+    try:
+        from ..quicksnaps import ONE_SHOT
+        if ONE_SHOT.key is not None:
+            ONE_SHOT.finish()
+            return True
+    except Exception as error:
+        _fw_log("toolbase.py:cancel quick snap", error)
+    return False
+
+
 class _EditEnd:
     """fix237 (look audit AC5): Exit Sketch (or any end of the sketch edit) with a tool still on
     and no pointer move after it left the tool running, its hint and prompt on the status bar
@@ -71,7 +97,8 @@ class _EditEnd:
         except Exception as _fw_err:
             _fw_log("fwsketch/toolbase.py: edit end", _fw_err)
             if _active is tool:
-                _active = None      # crash hunt 12-10: its document is gone; the next tool starts clean
+                _active = None      # the document is gone
+                _redraw_tool_buttons()
 
 
 _edit_watch = [None]
@@ -579,6 +606,10 @@ class SketchTool(QtCore.QObject, ViewMath):
     # --- life --------------------------------------------------------------------------------
     def begin(self):
         global _active
+        # This snapper was constructed before the previous tool ended.
+        # Reload its options if it inherited the one-shot filter.
+        if _finish_quick_snap():
+            self.snapper.p = S.Params()
         if _active is not None:
             try:
                 _active.end()
@@ -614,6 +645,7 @@ class SketchTool(QtCore.QObject, ViewMath):
         self.reset()
         self._hinted = None
         self.show_hints()
+        _redraw_tool_buttons()
 
     def hint_state(self):
         """The state the status-bar hints are for (hints.HINTS[title][state])."""
@@ -658,6 +690,8 @@ class SketchTool(QtCore.QObject, ViewMath):
         self.snapper.reset()
         if _active is self:
             _active = None
+            _redraw_tool_buttons()
+            _finish_quick_snap()
 
     def finish_or_continue(self):
         """The element is done (a chain ended, a shape placed): stay for the next one in

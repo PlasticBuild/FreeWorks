@@ -1120,15 +1120,22 @@ def S_shift_held():
 
 def start_line(construction=False):
     gdoc, sketch = edited_sketch()
-    from .toolbase import active
+    from .toolbase import active, _redraw_tool_buttons
+    command = "FreeWorks_Centerline" if construction else "FreeWorks_Line"
     t = active()
     if type(t) is LineTool and t.state == t.SECOND and t.sketch is sketch:
         # SolidWorks: Line or Centerline picked (right-click or toolbar) in the middle of a chain keeps
         # the chain going from its last point; only For construction changes (sketch RMB hand check 11-12)
         t.construction = construction
+        # Reusing the same tool skips begin() and the command wrapper's
+        # new-instance assignment. Toggle the command just chosen next time.
+        t._fw_command = command
         _tick_construction_box(construction)
+        _redraw_tool_buttons()
         return t
     tool = LineTool(gdoc, sketch, construction)
+    # Both variants intentionally use "Line" for hints and status text.
+    tool._fw_command = command
     tool.begin()
     return tool
 

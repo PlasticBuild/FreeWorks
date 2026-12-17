@@ -17,8 +17,13 @@ def _fw_log(site, err):
     except Exception:
         return
 
+from itertools import count
+
 import FreeCAD as App
 
+# The same file can have the same name and the exact same number of
+# changes after a reopen. Never give it the previous file's cache stamp.
+_REVISIONS = count(1)
 _GEN = {}
 _observer = []
 _WATCH = ("Group", "LinkedObject", "Reference1", "Reference2", "Suppressed", "Activated", "FwMateError", "FwMateType",
@@ -33,15 +38,16 @@ def gen(doc):
 
 
 def bump(doc=None, rebuilt=False):
+    revision = next(_REVISIONS)
     if doc is None:
-        for k in list(_GEN):
-            _GEN[k] += 1
-        for k in list(_TOPO):
-            _TOPO[k] += 1
+        for k in _GEN:
+            _GEN[k] = revision
+        for k in _TOPO:
+            _TOPO[k] = revision
     else:
-        _GEN[doc.Name] = _GEN.get(doc.Name, 0) + 1
+        _GEN[doc.Name] = revision
         if not rebuilt:
-            _TOPO[doc.Name] = _TOPO.get(doc.Name, 0) + 1
+            _TOPO[doc.Name] = revision
 
 
 _TOPO = {}      # as _GEN, but a rebuild alone (a drag step solves and rebuilds) leaves it
@@ -440,6 +446,64 @@ def _thaw():
             _fw_log("asmgen.py:349", _fw_err)
 
 
+_profile_changes = {}
+
+
+def _queue_profile(joint):
+    """A changed hole can move the native face frame during recompute."""
+    doc = joint.Document
+    if (not App.GuiUp or not doc.Recomputing or doc.Restoring or App.isRestoring()
+            or hasattr(joint, "FwNativeMateSupport")):
+        return
+    name = doc.Name
+    if name in _profile_changes:
+        if _profile_changes[name] is not None:
+            _profile_changes[name][joint.Name] = joint
+        return
+    pending = _profile_changes[name] = {joint.Name: joint}
+
+    def finish(active):
+        if _profile_changes.get(name) is not pending:
+            return
+        _profile_changes.pop(name, None)
+        if active.Recomputing or App.isRestoring():
+            return
+        from . import asmcore
+        changed = {}
+        for key, item in pending.items():
+            try:
+                if (active.getObject(key) is not item or getattr(item, "FwMateType", "") != "Profile Center"
+                        or getattr(item, "Suppressed", False)):
+                    continue
+                asm = item.Proxy.getAssembly(item)
+                if asm is not None and asmcore._sync_profile(item):
+                    changed[asm.Name] = asm
+            except Exception as error:
+                _fw_log("asmgen:profile-frames", error)
+        for asm in changed.values():
+            try:
+                asmcore.solve(asm)
+            except Exception as error:
+                _fw_log("asmgen:profile-solve", error)
+
+        if changed:
+            # The recompute clears touched state and announces the same
+            # placements again. Do not enqueue our own update.
+            try:
+                if App.getDocument(name) is active and not active.Recomputing:
+                    _profile_changes[name] = None
+                    active.recompute()
+            except Exception as error:
+                _fw_log("asmgen:profile-recompute", error)
+            finally:
+                if _profile_changes.get(name) is None:
+                    _profile_changes.pop(name, None)
+
+    # Wait until the solver has released the assembly. after_load
+    # discards the callback if another file takes this one's name.
+    after_load(name, finish)
+
+
 class _Observer:
     def slotBeforeRecomputeDocument(self, doc):
         _busy.add(doc.Name)
@@ -466,6 +530,8 @@ class _Observer:
     def slotChangedObject(self, obj, prop):
         if prop in _WATCH:
             bump(obj.Document)
+        elif prop in ("Placement1", "Placement2") and getattr(obj, "FwMateType", "") == "Profile Center":
+            _queue_profile(obj)
 
     def slotRecomputedDocument(self, doc):
         _busy.discard(doc.Name)
@@ -479,15 +545,23 @@ class _Observer:
         bump(doc)
 
     def slotDeletedDocument(self, doc):
+        _profile_changes.pop(doc.Name, None)
         _GEN.pop(doc.Name, None)
         _TOPO.pop(doc.Name, None)
         for k in [k for k in _OVERLAY if k[0] == doc.Name]:
             _OVERLAY.pop(k, None)
         _busy.discard(doc.Name)
+        _ran.discard(doc.Name)
         bump()          # another document's links may now be missing
+        try:
+            from . import asmcore
+            asmcore._document_closed(doc.Name)
+        except Exception as error:
+            _fw_log("asmgen:closed", error)
 
     def slotCreatedDocument(self, doc):
         bump()
+        bump(doc)  # also stamp a new document before its first object arrives
         # FreeCAD 1.1 does not call slotFinishRestoreDocument on Python observers: a file opening
         # shows only here, before its objects load. Count it again once the loading is over.
         try:
@@ -505,9 +579,17 @@ def after_load(name, fn, tries=200):
         return
     from PySide import QtCore
 
+    try:
+        owner = App.getDocument(name)
+    except Exception:
+        return
+
     def go(left=tries):
-        doc = App.listDocuments().get(name)
-        if doc is None:
+        try:
+            doc = App.getDocument(name)
+        except Exception:
+            return
+        if doc is None or doc is not owner:
             return
         if bool(getattr(doc, "Restoring", False)) and left > 0:
             QtCore.QTimer.singleShot(50, lambda: go(left - 1))

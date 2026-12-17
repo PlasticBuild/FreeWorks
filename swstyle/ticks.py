@@ -62,7 +62,7 @@ POLLERS = frozenset([
     ("swstyle.multibody", "__init__"),
     ("swstyle.nativepms", "install"),
     ("swstyle.optionsextras2", "install"),
-    ("swstyle.optionsextras3", "install"),
+    ("swstyle.optionsextras3", "_sync_camera_timer"),
     ("swstyle.pathlength", "__init__"),
     ("swstyle.pmprompts", "install"),
     ("swstyle.quicktips", "__init__"),

@@ -27,6 +27,7 @@ def _fw_log(site, err):
 import json
 import os
 import socket
+import stat
 import time
 
 import FreeCAD as App
@@ -39,6 +40,9 @@ BEAT_MS = 60000
 _HELD = {}               # document name -> marker path this FreeCAD wrote
 _STAMP = {}              # document name -> (path, mtime_ns, size) of the file as opened or last saved here
 _TELL = []               # (file, who) waiting for one box
+_SESSION = os.urandom(16).hex()
+_UNKNOWN = object()
+_MAX_MARKER = 16384
 _installed = []
 
 
@@ -76,14 +80,23 @@ def _alive(pid):
     if os.name == "nt":
         try:
             import ctypes
-            k = ctypes.windll.kernel32
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k.OpenProcess.restype = wintypes.HANDLE
+            k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k.GetExitCodeProcess.restype = wintypes.BOOL
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.CloseHandle.restype = wintypes.BOOL
             h = k.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
             if not h:
-                return False
-            code = ctypes.c_ulong()
-            ok = k.GetExitCodeProcess(h, ctypes.byref(code))
-            k.CloseHandle(h)
-            return bool(ok) and code.value == 259        # STILL_ACTIVE
+                return ctypes.get_last_error() != 87     # ERROR_INVALID_PARAMETER for a missing PID
+            try:
+                code = wintypes.DWORD()
+                ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+                return not ok or code.value == 259       # unknown or STILL_ACTIVE
+            finally:
+                k.CloseHandle(h)
         except Exception:
             return True
     try:
@@ -95,74 +108,116 @@ def _alive(pid):
         return True
 
 
-def read_marker(path):
+def _plain_marker(m, stream=None):
+    info = os.lstat(m)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _MAX_MARKER
+            or getattr(info, "st_file_attributes", 0) & 0x400):  # Windows reparse point
+        raise ValueError("Unexpected file at the lock path")
+    if stream is not None and not os.path.samestat(info, os.fstat(stream.fileno())):
+        raise ValueError("Lock file was replaced")
+    return info
+
+
+def _record(m, stream):
+    """Recognize the existing marker format, including pre-session markers."""
+    info = _plain_marker(m, stream)
+    data = json.loads(stream.read(_MAX_MARKER + 1).decode("utf-8"))
+    if not (isinstance(data, dict) and isinstance(data.get("host"), str) and data["host"]
+            and isinstance(data.get("user"), str) and type(data.get("pid")) is int
+            and 0 < data["pid"] <= 0xffffffff and type(data.get("time")) in (int, float)
+            and 0 < data["time"] < 10**12 and isinstance(data.get("file"), str)
+            and os.path.normcase(data["file"]) == os.path.normcase(os.path.basename(m)[3:-4])):
+        raise ValueError("Unrecognized file at the lock path")
+    return data, info
+
+
+def _inspect(m):
     try:
-        with open(marker(path), encoding="utf-8") as f:
-            return json.load(f)
+        _plain_marker(m)
+        with open(m, "rb") as stream:
+            return _record(m, stream)
+    except FileNotFoundError:
+        return None, None
     except Exception:
-        return None
+        return _UNKNOWN, None
+
+
+def read_marker(path):
+    data, _ = _inspect(marker(path))
+    return None if data is _UNKNOWN else data
+
+
+def _ours(data):
+    return (data.get("session") == _SESSION and data["pid"] == os.getpid()
+            and data["host"].lower() == socket.gethostname().lower())
+
+
+def _busy(data, info):
+    if _ours(data):
+        return False
+    if data["host"].lower() == socket.gethostname().lower() and not _alive(data["pid"]):
+        return False
+    return time.time() - max(data["time"], info.st_mtime) < STALE_S
 
 
 def held_by_other(path):
-    """The marker's {user, host, pid, time} when another FreeCAD that is still running has the file; else None."""
-    m = read_marker(path)
-    if not m:
-        return None
-    me = _me()
-    same_host = str(m.get("host", "")).lower() == me["host"].lower()
-    if same_host and int(m.get("pid", -1) or -1) == me["pid"]:
-        return None
-    if same_host and not _alive(m.get("pid")):
-        return None             # its FreeCAD crashed or was ended: the marker is taken over
-    try:
-        age = time.time() - float(m.get("time", 0))
-    except Exception:
-        age = STALE_S + 1
-    try:
-        age = min(age, time.time() - os.path.getmtime(marker(path)))
-    except OSError:
-        pass
-    # a running FreeCAD refreshes its marker every minute: one not refreshed for 5 minutes (another computer that
-    # crashed, or this computer's process number now used by another program) is taken over
-    return m if age < STALE_S else None
+    """Treat an unknown occupant as a conflict. Never reuse it as a stale lock."""
+    data, info = _inspect(marker(path))
+    if data is _UNKNOWN:
+        return _UNKNOWN
+    return data if data is not None and _busy(data, info) else None
 
 
 def _write(path):
     m = marker(path)
-    data = dict(_me(), time=time.time(), file=os.path.basename(path))
+    data = dict(_me(), time=time.time(), file=os.path.basename(path), session=_SESSION)
+    payload = json.dumps(data).encode("utf-8")
     try:
-        if os.name == "nt" and os.path.exists(m):
-            import ctypes
-            ctypes.windll.kernel32.SetFileAttributesW(m, 0x80)     # a hidden file cannot be written over
-        with open(m, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-        if os.name == "nt":
-            import ctypes
-            ctypes.windll.kernel32.SetFileAttributesW(m, 0x2)      # hidden, as SolidWorks' ~$ file
+        if len(payload) > _MAX_MARKER:
+            return None
+        try:
+            stream = open(m, "xb")
+        except OSError:
+            # Windows can report access denied for a hidden existing file.
+            _plain_marker(m)
+            # Never truncate on open. Check the actual file descriptor before
+            # refreshing our marker or reclaiming a recognized stale one.
+            with open(m, "r+b") as stream:
+                previous, info = _record(m, stream)
+                if _busy(previous, info):
+                    return None
+                if _plain_marker(m, stream).st_mtime_ns != info.st_mtime_ns:
+                    return None
+                stream.seek(0)
+                stream.write(payload)
+                stream.truncate()
+            return m
+        with stream:
+            stream.write(payload)
+            stream.flush()
+            if os.name == "nt":
+                import ctypes
+                _plain_marker(m, stream)
+                ctypes.windll.kernel32.SetFileAttributesW(m, 0x2)  # hide only our new marker
         return m
     except Exception as error:
-        App.Console.PrintLog("FreeCAD: file in use marker %s: %s\n" % (m, error))   # a read-only folder: no marker
+        _fw_log("filelock.py:write", error)
         return None
 
 
 def _remove(m):
+    if not m:
+        return
     try:
-        if m and os.path.isfile(m):
-            mine = None
-            try:
-                with open(m, encoding="utf-8") as f:
-                    mine = json.load(f)
-            except Exception:
-                mine = None
-            me = _me()
-            if mine and (int(mine.get("pid", -1) or -1) != me["pid"] or str(mine.get("host", "")).lower() != me["host"].lower()):
-                return          # another FreeCAD took it over meanwhile: leave it
-            if os.name == "nt":
-                import ctypes
-                ctypes.windll.kernel32.SetFileAttributesW(m, 0x80)
+        data, info = _inspect(m)
+        if data is None or data is _UNKNOWN or not _ours(data):
+            return
+        current = _plain_marker(m)
+        if (os.path.samestat(info, current) and info.st_mtime_ns == current.st_mtime_ns
+                and info.st_size == current.st_size):
             os.remove(m)
     except Exception as error:
-        App.Console.PrintLog("FreeCAD: file in use marker %s: %s\n" % (m, error))
+        _fw_log("filelock.py:release", error)
 
 
 def _stamp(path):
@@ -245,11 +300,16 @@ def in_use_text(items):
     me = _me()
     lines = []
     for name, m in items:
+        if m is _UNKNOWN:
+            lines.append("The file lock for %s could not be verified." % name)
+            continue
         if str(m.get("host", "")).lower() == me["host"].lower():
             who = "another FreeCAD window on this computer"
         else:
             who = "FreeCAD on %s (%s)" % (m.get("host", "?"), m.get("user", "?"))
         lines.append("%s is open in %s." % (name, who))
+    if any(m is _UNKNOWN for _, m in items):
+        return ("\n".join(lines) + "\n\nThese files opened read-only. Use File > Save As to keep a separate copy.")
     one = len(items) == 1
     return ("\n".join(lines) + "\n\n%s opened read-only, so that Save cannot write over the other copy's work. "
             "Close %s there and open %s again to change %s, or use File > Save As to keep a copy."
@@ -281,15 +341,28 @@ def changed_on_disk(doc):
 
 def save_over_ok(doc):
     """Save: True to write the file; a file changed on disk after it was opened here asks first (default No)."""
+    path = doc.FileName
+    if enabled() and path and held_by_other(path):
+        QtWidgets.QMessageBox.warning(
+            Gui.getMainWindow(), "Save",
+            "This file is in use or its lock could not be verified. Use Save As to keep a separate copy.")
+        return False
     if not changed_on_disk(doc):
         return True
-    name = os.path.basename(doc.FileName)
+    before = _stamp(path)
+    name = os.path.basename(path)
     text = ("%s was changed on disk after you opened it, by another program or another FreeCAD.\n\nSave over it "
             "with your version? No keeps the file as it is; File > Save As saves your version under a new name." % name)
     yes, no = QtWidgets.QMessageBox.Yes, QtWidgets.QMessageBox.No
-    if QtWidgets.QMessageBox.question(Gui.getMainWindow(), "Save", text, yes | no, no) == yes:
-        return True
-    return False
+    if QtWidgets.QMessageBox.question(Gui.getMainWindow(), "Save", text, yes | no, no) != yes:
+        return False
+    # The question can run callbacks. A new change requires a fresh decision.
+    if (not any(d is doc for d in App.listDocuments().values()) or doc.FileName != path
+            or before is None or _stamp(path) != before or (enabled() and held_by_other(path))):
+        QtWidgets.QMessageBox.warning(
+            Gui.getMainWindow(), "Save", "The file or its lock changed again. Review the file before saving.")
+        return False
+    return True
 
 
 class _Observer:

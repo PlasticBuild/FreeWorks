@@ -151,57 +151,191 @@ def _split(obj, base):
     return Part.makeCompound(kept), None
 
 
-def split_files(obj):
-    """{body number (text): file path} the Split saves (SolidWorks' File column)."""
+def split_files(obj, strict=False):
+    """Stored paths describe the model. They do not authorize a write."""
     import json
+
+    def entries(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate row in Split file list.")
+        return result
+
     try:
-        return json.loads(getattr(obj, "Files", "") or "{}")
-    except Exception:
+        result = json.loads(getattr(obj, "Files", "") or "{}", object_pairs_hook=entries)
+        if not isinstance(result, dict) or any(
+                not k.isascii() or not k.isdecimal() or k.startswith("0") or
+                not isinstance(v, str) or not v for k, v in result.items()):
+            raise ValueError("Invalid Split file list.")
+        return result
+    except Exception as error:
+        if strict:
+            raise ValueError("Review the file list. Use Clear File Names to reset it.") from error
         return {}
 
 
-def save_split_bodies(obj):
-    """Save the bodies that have a file name, each as its own part (Propagate visual properties gives
-    them the part's colour). Returns the paths written."""
-    files = split_files(obj)
-    if not files:
-        return []
-    base = obj.BaseFeature.Shape if getattr(obj, "BaseFeature", None) is not None else None
-    if base is None:
-        return []
-    pieces = _pieces(obj, base)
-    colour = None
-    if getattr(obj, "Propagate", True) and App.GuiUp:
-        try:
-            colour = obj.BaseFeature.ViewObject.ShapeColor
-        except Exception:
-            colour = None
-    keep_active = App.ActiveDocument
-    out = []
-    for number, path in sorted(files.items(), key=lambda kv: int(kv[0])):
+def _split_id(doc):
+    if hasattr(doc, "getBookedTransactionID"):
+        return doc.getBookedTransactionID() or None
+    active = App.getActiveTransaction()
+    return active[1] if active else None
+
+
+def _piece_key(piece):
+    # A repeated slice makes fresh shapes. Check row order, location and geometry.
+    box = piece.BoundBox
+    center = piece.CenterOfMass
+    return (len(piece.Faces), len(piece.Edges), tuple(round(n, 8) for n in (
+        piece.Volume, piece.Area, center.x, center.y, center.z,
+        box.XMin, box.XMax, box.YMin, box.YMax, box.ZMin, box.ZMax)))
+
+
+def _split_plan(path, used):
+    import os
+    from . import filecmds, filelock
+    leaf = os.path.basename(path)
+    if (not os.path.isabs(path) or not os.path.isdir(os.path.dirname(path))
+            or not leaf.lower().endswith(".fcstd") or not leaf[:-6].strip(" .")
+            or leaf.lower().endswith(".fcbak.fcstd")
+            or any(c in '\\/:*?"<>|' or ord(c) < 32 for c in leaf)
+            or getattr(os.path, "isreserved", lambda p: False)(leaf)):
+        raise ValueError("Choose an existing folder and a new .FCStd name for each body.")
+    ticket = filecmds._pack_ticket(path, set())
+    if ticket[0] in used or ticket[1] is not None or filelock.held_by_other(path):
+        raise ValueError("Choose a different file for each body. Already selected or in use: %s" % path)
+    used.add(ticket[0])
+    return ticket
+
+
+def _saved_piece(pending, name):
+    import zipfile
+    from xml.etree import ElementTree
+    from .asmpackgo import _packed_stamp
+    stamp = _packed_stamp(pending)
+    if not stamp[1] or not stamp[2]:
+        raise OSError("FreeCAD did not produce a part file.")
+    with zipfile.ZipFile(pending) as archive:
+        if archive.namelist().count("Document.xml") != 1:
+            raise OSError("A saved body has no unique document index.")
+        with archive.open("Document.xml") as stream:
+            root = ElementTree.parse(stream).getroot()
+        objects = root.findall("./Objects/Object")
+        if (len(objects) != 1 or objects[0].get("name") != name
+                or objects[0].get("type") != "Part::Feature"):
+            raise OSError("The saved body does not match the expected object.")
+        feature = root.find("./ObjectData/Object[@name='%s']" % name)
+        shape = feature.find("./Properties/Property[@name='Shape']") if feature is not None else None
+        files = [node.get("file") for node in shape.iter() if node.get("file")] if shape is not None else []
+        if (not files or any(archive.namelist().count(f) != 1 or not archive.getinfo(f).file_size
+                             for f in files) or archive.testzip() is not None):
+            raise OSError("The saved body has no readable shape data.")
+    if _packed_stamp(pending) != stamp:
+        raise OSError("The saved part changed during the check.")
+    return stamp
+
+
+def _stage_piece(source, number, piece, colour, pending, review):
+    import os
+    import uuid
+    from . import scratchdoc
+    before = dict(App.listDocuments())
+    tag = "SplitBody_" + uuid.uuid4().hex
+    if tag in before:
+        raise RuntimeError("The working document name is already in use.")
+    doc = App.newDocument(tag, hidden=True, temp=True)
+    name = doc.Name
+    if name in before or any(doc is prior for prior in before.values()):
+        raise RuntimeError("FreeCAD returned an existing document. It has been left open.")
+
+    def owned(feature=None):
+        review(working=doc)
+        if (App.listDocuments().get(name) is not doc or not doc.Temporary or doc.FileName
+                or doc.InList or doc.Partial or doc.HasPendingTransaction
+                or getattr(doc, "Restoring", False) or getattr(doc, "Recomputing", False)
+                or doc.UndoCount or getattr(doc, "RedoCount", 0)):
+            raise RuntimeError("The Split working document changed. Check the open models.")
+        if ((feature is None and doc.Objects) or (feature is not None and
+                (len(doc.Objects) != 1 or doc.getObject(feature.Name) is not feature))):
+            raise RuntimeError("Unexpected objects in the Split working document.")
+        if App.GuiUp:
+            try:
+                gui = Gui.getDocument(doc)
+            except KeyError:
+                gui = None
+            if gui is not None and (gui.getInEdit() or gui.activeView() is not None):
+                raise RuntimeError("The working document is now in use.")
+
+    owned()
+    doc.UndoMode = 0
+    scratchdoc.match_units(doc, source)
+    owned()
+    body = doc.addObject("Part::Feature", "Body%d" % int(number))
+    body.Shape = piece.copy()
+    if colour is not None and App.GuiUp and body.ViewObject is not None:
+        body.ViewObject.ShapeColor = colour
+    doc.recompute()
+    owned(body)
+    if ("Invalid" in body.State or body.Shape.isNull() or not body.Shape.isValid()
+            or _piece_key(body.Shape) != _piece_key(piece) or os.path.lexists(pending)):
+        raise ValueError("Check the solid for body %s before saving." % number)
+    if doc.saveCopy(pending) is False:
+        raise OSError("FreeCAD declined the copy for body %s." % number)
+    owned(body)
+    stamp = _saved_piece(pending, body.Name)
+    owned(body)
+    if doc.isTouched() or _piece_key(body.Shape) != _piece_key(piece):
+        raise RuntimeError("The Split working part changed during Save.")
+    owned(body)
+    if App.closeDocument(name) is False or name in App.listDocuments():
+        raise RuntimeError("Could not confirm closure of the Split working part.")
+    if App.ActiveDocument is None and scratchdoc.is_open(source):
+        App.setActiveDocument(source.Name)
+    review()
+    return stamp
+
+
+def save_split_bodies(obj, outputs=None, *, pieces=None, review=None):
+    """Write rows explicitly selected during this edit. Never replay stored file paths."""
+    import os
+    from . import filecmds, filelock
+    from .asmpackgo import _packed_stamp
+    if outputs is None or pieces is None or review is None:
+        raise ValueError("Choose files in the Split dialog before saving bodies.")
+    review()
+    source = obj.Document
+    used, jobs, staged, done = set(), [], [], []
+    for number, path in sorted(outputs.items(), key=lambda pair: int(pair[0])):
         i = int(number) - 1
-        if not (0 <= i < len(pieces)) or not path:
-            continue
-        try:
-            doc = App.newDocument("SplitBody", hidden=True)
-        except TypeError:
-            doc = App.newDocument("SplitBody")
-        try:
-            body = doc.addObject("Part::Feature", "Body%d" % (i + 1))
-            body.Shape = pieces[i]
-            if colour is not None and App.GuiUp and body.ViewObject is not None:
-                body.ViewObject.ShapeColor = colour
-            doc.recompute()
-            doc.saveAs(path)
-            out.append(path)
-        finally:
-            App.closeDocument(doc.Name)
-    if keep_active is not None:
-        try:
-            App.setActiveDocument(keep_active.Name)
-        except Exception as _fw_err:
-            _fw_log("insertfeatures.py:202", _fw_err)
-    return out
+        if not 0 <= i < len(pieces) or pieces[i].isNull() or not pieces[i].isValid():
+            raise ValueError("Check the selection of body %s." % number)
+        jobs.append((number, path, _split_plan(path, used)))
+    colour = None
+    if obj.Propagate and App.GuiUp and obj.BaseFeature.ViewObject is not None:
+        colour = obj.BaseFeature.ViewObject.ShapeColor
+    for number, path, ticket in jobs:
+        review()
+        pending = filecmds._pack_pending(path)
+        if filecmds._pack_key(pending) in used:
+            raise FileExistsError("A working name conflicts with a selected file.")
+        stamp = _stage_piece(source, number, pieces[int(number) - 1], colour, pending, review)
+        staged.append((path, ticket, pending, stamp))
+    for path, ticket, pending, stamp in staged:
+        review()
+        if _packed_stamp(pending) != stamp or filelock.held_by_other(path):
+            raise OSError("Check the staged body and the selected path: %s" % path)
+        filecmds._pack_commit(pending, path, ticket, set())
+        if os.name != "nt":
+            item = os.lstat(pending)
+            if (item.st_nlink != 2 or not os.path.samefile(pending, path)
+                    or (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns) != stamp):
+                raise OSError("Check the private copy of %s." % path)
+            os.unlink(pending)
+        done.append((path, stamp))
+    review()
+    for path, stamp in done:
+        if _packed_stamp(path) != stamp:
+            raise OSError("The saved body changed: %s" % path)
+    return [path for path, _ in done]
 
 
 if Gui is not None:
@@ -212,7 +346,14 @@ if Gui is not None:
         def __init__(self, obj):
             if "Files" not in obj.PropertiesList:
                 obj.addProperty("App::PropertyString", "Files", "Split", "Bodies saved to files (JSON)")
+            self._writing = False
+            self._selected = {}
+            self._doc = obj.Document
+            self._active = App.ActiveDocument
+            self._binding = self._doc.Name, self._doc.FileName, obj.Name
             super().__init__(obj)
+            self._booking = _split_id(self._doc)
+            self.error.setTextFormat(QtCore.Qt.PlainText)
             keep = self.widgets["Keep"]
             form = keep.parentWidget().layout()
             row, _role = form.getWidgetPosition(keep)
@@ -240,25 +381,85 @@ if Gui is not None:
             form.insertRow(row + 2, self.table)
             self.auto = QtWidgets.QPushButton("Auto-assign Names")
             self.auto.setObjectName("SWSplitAutoNames")
-            self.auto.setToolTip("Gives every resulting body a file name next to the part")
+            self.auto.setToolTip("Choose a folder for new copies of the resulting bodies")
             self.auto.clicked.connect(self.auto_names)
             form.insertRow(row + 3, self.auto)
+            clear = QtWidgets.QPushButton("Clear File Names")
+            clear.setToolTip("Remove the assignments in this feature. Existing files stay on disk.")
+            clear.clicked.connect(self.clear_names)
+            form.insertRow(row + 4, clear)
+            hint = QtWidgets.QLabel("Only files chosen during this edit will be written. "
+                                    "Use a new name for each part.")
+            hint.setWordWrap(True)
+            form.insertRow(row + 5, hint)
             self.fill()
+            self._initial = self._selection()
+
+        def _selection(self):
+            return (self.obj.Files, self.obj.Keep, self.obj.Consume, self._keys)
+
+        def _live(self, working=None):
+            name, path, feature = self._binding
+            if (App.ActiveDocument is not self._active and (working is None or
+                    (App.ActiveDocument is not working and App.ActiveDocument is not None))):
+                raise ValueError("Return to the original Split document.")
+            doc = self._doc
+            if (not sf._widgets_alive(self) or App.listDocuments().get(name) is not doc or doc.FileName != path
+                    or doc.getObject(feature) is not self.obj or self.obj.Document is not doc
+                    or getattr(self, "_fw_closed", False) or _split_id(doc) != self._booking):
+                raise ValueError("The Split edit changed. Review the open document and transaction.")
+
+        def _warn(self, error):
+            message = "Split stopped. Check the selected rows and any files already written. %s" % error
+            App.Console.PrintWarning(message + "\n")
+            if sf._widgets_alive(self):
+                self.error.setText(message)
+                self.error.setVisible(True)
+            return False
+
+        def _assign(self, files, selected):
+            import json
+            self._live()
+            self.obj.Files = json.dumps(files)
+            self._selected = selected
+            self._doc.recompute()
+            self.fill()
+            self._show()
+
+        def clear_names(self):
+            if self._writing:
+                return
+            try:
+                self._assign({}, {})
+            except Exception as error:
+                self._warn(error)
 
         def auto_names(self):
-            import json
             import os
-            doc = self.obj.Document
-            folder = os.path.dirname(doc.FileName) if doc.FileName else App.getUserAppDataDir()
-            part = os.path.splitext(os.path.basename(doc.FileName))[0] if doc.FileName else doc.Label
-            files = split_files(self.obj)
-            for r in range(self.table.rowCount()):
-                files[str(r + 1)] = os.path.join(folder, "%s-Body%d.FCStd" % (part, r + 1))
-            self.obj.Files = json.dumps(files)
-            self.obj.Document.recompute()
-            self.fill()
+            if self._writing or not self._keys:
+                return
+            try:
+                self._live()
+                doc = self._doc
+                start = os.path.dirname(doc.FileName) if doc.FileName else ""
+                part = os.path.splitext(os.path.basename(doc.FileName))[0] if doc.FileName else doc.Label
+                part = "".join(c if c.isalnum() or c in "-_ ." else "_" for c in part).strip(" .") or "Part"
+                before = self._selection()
+                folder = QtWidgets.QFileDialog.getExistingDirectory(Gui.getMainWindow(), "Split output folder", start)
+                if not folder:
+                    return
+                self._live()
+                if before != self._selection():
+                    raise ValueError("Review the changed rows before assigning names.")
+                files = {str(i + 1): os.path.join(folder, "%s-Body%d.FCStd" % (part, i + 1))
+                         for i in range(len(self._keys))}
+                self._assign(files, {k: (path, self._keys[int(k) - 1]) for k, path in files.items()})
+            except Exception as error:
+                self._warn(error)
 
         def cut_part(self):
+            if self._writing:
+                return
             self.obj.touch()
             self.obj.Document.recompute()
             self.fill()
@@ -275,6 +476,7 @@ if Gui is not None:
             except Exception:
                 keep = set(range(len(pieces)))
             files = split_files(self.obj)
+            self._keys = tuple(_piece_key(p) for p in pieces)
             self.table.blockSignals(True)
             self.table.setRowCount(len(pieces))
             for i, p in enumerate(pieces):
@@ -286,19 +488,32 @@ if Gui is not None:
                 name.setFlags(QtCore.Qt.ItemIsEnabled)
                 self.table.setItem(i, 1, name)
                 f = QtWidgets.QTableWidgetItem(files.get(str(i + 1), "<None>"))
-                f.setToolTip("Double-click to save this body to its own part file")
+                picked = self._selected.get(str(i + 1))
+                f.setToolTip("Will save a new copy on OK" if picked == (f.text(), self._keys[i])
+                             else "Double-click to choose a new file. Stored paths are for reference only.")
                 f.setFlags(QtCore.Qt.ItemIsEnabled)
                 self.table.setItem(i, 2, f)
             self.table.blockSignals(False)
 
         def set_keep(self, numbers):
             n = self.table.rowCount()
-            self.obj.Keep = "all" if sorted(numbers) == list(range(1, n + 1)) else ",".join(str(k) for k in sorted(numbers))
+            value = "all" if sorted(numbers) == list(range(1, n + 1)) else ",".join(str(k) for k in sorted(numbers))
+            # Panel._changed reads the hidden editor again after changes to other fields.
+            editor = self.widgets["Keep"]
+            previous = editor.blockSignals(True)
+            try:
+                editor.setPlainText(value)
+            finally:
+                editor.blockSignals(previous)
+            self.obj.Keep = value
             self.obj.Document.recompute()
             self.fill()
             self._show()
 
         def _ticked(self, item):
+            if self._writing:
+                self.fill()
+                return
             if item.column() != 0:
                 return
             ticked = [r + 1 for r in range(self.table.rowCount())
@@ -309,31 +524,116 @@ if Gui is not None:
             self.set_keep(ticked)
 
         def set_file(self, number, path):
-            import json
-            files = split_files(self.obj)
+            import os
+            if self._writing:
+                return
+            self._live()
+            files = split_files(self.obj, strict=True)
+            selected = dict(self._selected)
+            key = str(number)
             if path:
-                files[str(number)] = path
+                if not 1 <= number <= len(self._keys):
+                    raise ValueError("Cut Part again before choosing files.")
+                if not os.path.splitext(path)[1]:
+                    path += ".FCStd"
+                files[key] = path
+                selected[key] = (path, self._keys[number - 1])
             else:
-                files.pop(str(number), None)
-            self.obj.Files = json.dumps(files)
-            self.obj.Document.recompute()
-            self.fill()
+                files.pop(key, None)
+                selected.pop(key, None)
+            self._assign(files, selected)
 
         def _file_for(self, row, col):
-            if col != 2:
+            if col != 2 or self._writing:
                 return
-            path, _ = QtWidgets.QFileDialog.getSaveFileName(Gui.getMainWindow(), "Save Body",
-                                                            "Body%d.FCStd" % (row + 1), "FreeCAD part (*.FCStd)")
-            self.set_file(row + 1, path)
+            try:
+                self._live()
+                before = self._selection()
+                path, _ = QtWidgets.QFileDialog.getSaveFileName(Gui.getMainWindow(), "Save Body",
+                                                                "Body%d.FCStd" % (row + 1), "FreeCAD part (*.FCStd)")
+                if not path:
+                    return
+                self._live()
+                if self._selection() != before:
+                    raise ValueError("Review the changed rows before choosing files.")
+                self.set_file(row + 1, path)
+            except Exception as error:
+                self._warn(error)
+
+        def _fw_before_commit(self):
+            self._live()
+            obj = self.obj
+            files = split_files(obj, strict=True)
+            if not files and not self._selected:
+                return
+            base = obj.BaseFeature
+            if base is None:
+                raise ValueError("Check the source feature.")
+            shape = base.Shape
+            pieces = _pieces(obj, shape)
+            keys = tuple(_piece_key(p) for p in pieces)
+            if (len(keys) < 2 or keys != self._keys or any(int(k) > len(keys) for k in files)):
+                raise ValueError("Use Cut Part to review the current bodies and choose their files again.")
+            chosen = dict(self._selected)
+            selection = self._selection()
+            if obj.Consume and (self._initial != selection or chosen) and set(files) != set(chosen):
+                raise ValueError("Choose new files for every assigned row before consuming bodies, "
+                                 "or clear the file names.")
+            if not chosen:
+                if obj.Files != self._initial[0]:
+                    raise ValueError("Review the changed file list before accepting.")
+                return
+            if any(files.get(k) != path or keys[int(k) - 1] != signature
+                   for k, (path, signature) in chosen.items()):
+                raise ValueError("A selected body or path changed. Choose its file again.")
+            # Rows with matching centres and geometry cannot be distinguished after a reslice.
+            from collections import Counter
+            occurrences = Counter(keys)
+            if any(occurrences[signature] != 1 for _path, signature in chosen.values()):
+                raise ValueError("Cannot distinguish the selected pieces. Review the Split targets.")
+            if self._booking is None or not self._doc.UndoMode:
+                raise ValueError("Reopen Split with Undo enabled before saving bodies.")
+            from . import filecmds, filelock
+            result = obj.Shape
+            if result.isNull() or not result.isValid():
+                raise ValueError("Check the Split preview before saving.")
+
+            def review(working=None):
+                self._live(working)
+                if (self._active is not self._doc or self._doc.Partial
+                        or filecmds.is_read_only(self._doc)
+                        or (self._doc.FileName and filelock.enabled() and filelock.held_by_other(self._doc.FileName))
+                        or self._selection() != selection or self._selected != chosen
+                        or obj.BaseFeature is not base or not shape.isEqual(base.Shape)
+                        or not result.isEqual(obj.Shape) or "Invalid" in obj.State or "Touched" in obj.State
+                        or getattr(self, "_fw_change_due", False) or not sf._widgets_alive(self)):
+                    raise ValueError("Check the original document and the current Split selection.")
+
+            save_split_bodies(obj, {k: v[0] for k, v in chosen.items()}, pieces=pieces, review=review)
+            review()
 
         def accept(self):
-            ok = super().accept()
-            if ok:
-                try:
-                    save_split_bodies(self.obj)
-                except Exception as error:
-                    App.Console.PrintWarning("FreeCAD: Split: saving bodies: %s\n" % error)
-            return ok
+            if self._writing:
+                return False
+            self._writing = True
+            try:
+                self._live()
+                if not hasattr(sf.Panel, "_fw_before_commit"):
+                    raise RuntimeError("Split requires the matching feature panel.")
+                return super().accept()
+            except Exception as error:
+                return self._warn(error)
+            finally:
+                self._writing = False
+
+        def reject(self):
+            if self._writing:
+                return False
+            try:
+                self._live()
+            except Exception as error:
+                return self._warn(error)
+            return super().reject()
 else:
     SplitPanel = None
 

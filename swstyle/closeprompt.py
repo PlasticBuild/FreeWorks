@@ -36,14 +36,32 @@ _filter = None
 answer_hook = None
 
 
+def _live_targets(docs):
+    live = App.listDocuments()
+    if docs is None:
+        return tuple(live.values())
+    # Check by identity before reading a possibly expired wrapper.
+    by_id = {id(doc): doc for doc in live.values()}
+    targets = tuple(docs)
+    if any(by_id.get(id(doc)) is not doc for doc in targets):
+        raise RuntimeError("A document closed or was replaced. Review the open files.")
+    return targets
+
+
+def _close_failed(error):
+    try:
+        App.Console.PrintWarning("FreeCAD: Close paused. Review the open files. %s\n" % error)
+    except Exception:
+        pass  # No diagnostic should undo the refusal.
+
+
 def _modified(docs=None):
+    from . import scratchdoc
     out = []
-    for doc in (docs if docs is not None else App.listDocuments().values()):
-        try:
-            gdoc = Gui.getDocument(doc.Name)
-        except Exception:
-            continue
-        if gdoc is not None and gdoc.Modified:
+    for doc in _live_targets(docs):
+        # Do not skip a pending save because the GUI lookup raised.
+        gdoc = Gui.getDocument(doc.Name)
+        if (gdoc is not None and gdoc.Modified) or scratchdoc.pending_save(doc):
             out.append(doc)
     return out
 
@@ -321,7 +339,8 @@ def rebuild_first(doc):
 
 
 def _save(doc):
-    """True when saved; Save As (FreeWorks' box) for a document without a file."""
+    """Return true only when the selected document was saved."""
+    label = _name(doc)
     try:
         try:
             from . import drawings
@@ -336,57 +355,93 @@ def _save(doc):
         except Exception:
             read_only = False
         if read_only:
-            # open110: a read-only document is not saved over (its row says Read-only: Yes); say so, keep closing
+            # The user chose Save. Keep the document open so Save As is still possible.
             QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save", filecmds.read_only_message(doc))
-            return True
+            return False
         if doc.FileName:
-            if not rebuild_first(doc):  # closesave-050: the same rebuild questions as File > Save
+            from . import swsave
+            swsave._check_reference_retry(doc)
+            reviewed = _ReviewedFiles()
+            if not reviewed.record(doc) or not rebuild_first(doc):  # closesave-050: the same rebuild questions as File > Save
                 return False
             from . import filelock      # fh163: a file changed on disk after it was opened here: ask first
-            if not filelock.save_over_ok(doc):
+            if not reviewed.current(doc) or not filelock.save_over_ok(doc) or not reviewed.current(doc):
                 return False
-            doc.save()
+            from . import saveas
+            try:
+                swsave._save_existing(doc)
+            except saveas._ReviewWrite as error:
+                QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save", str(error))
+                return False
+            except saveas._AssemblyWrittenError as error:
+                QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save",
+                                              "The assembly was written but its links are incomplete. "
+                                              "Keep it open and check the component files.\n\n%s" % error)
+                return False
             return True
-        from . import saveas
-        return saveas.save_as(doc) is not None
+        from . import swsave
+        return swsave._first_save(doc)
     except Exception as error:
-        QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save", "%s was not saved:\n%s" % (_name(doc), error))
+        QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save", "%s was not saved:\n%s" % (label, error))
         return False
 
 
-def _cancel_button():
-    """The Cancel button of the open task panel (FreeCAD's or a FreeWorks PropertyManager)."""
-    mw = Gui.getMainWindow()
-    for box in mw.findChildren(QtWidgets.QDialogButtonBox):
-        button = box.button(QtWidgets.QDialogButtonBox.Cancel)
-        if button is not None and button.isEnabled() and box.window() is mw:
-            return button
-    return None
+def _pause_edit():
+    message = "Finish or cancel the active edit, then close again."
+    window = Gui.getMainWindow()
+    if window is not None and not QtCore.QCoreApplication.closingDown():
+        window.statusBar().showMessage(message, 5000)
+    raise RuntimeError(message)
 
 
-def _leave_edit(docs):
-    """Close an open sketch or feature edit, as FreeCAD does while closing: leaving it can change
-    the part again, which would bring FreeCAD's own prompt up after ours.
+def _edit_plan(docs):
+    """Only an identified sketch can be exited on behalf of Close."""
+    plan = {}
+    for doc in _live_targets(docs):
+        gui = Gui.getDocument(doc.Name)
+        vp = gui.getInEdit() if gui is not None else None
+        if vp is None:
+            continue
+        obj = getattr(vp, "Object", None)
+        # A generic Cancel can target a different page. resetEdit can
+        # commit the unfinished feature if the intended page stays open.
+        if (obj is None or not obj.TypeId.startswith("Sketcher::")
+                or obj.Document is not doc):
+            _pause_edit()
+        plan[id(doc)] = (doc, doc.Name, doc.FileName, obj)
+    return plan
 
-    A sketch is kept (Exit Sketch); a feature PropertyManager is cancelled, as SolidWorks does when a
-    part closes with one open. FreeCAD's resetEdit would keep the half-made feature: Ctrl+W on a
-    part with Extrude open added the extrude as a new solid body."""
-    for doc in (docs if docs is not None else App.listDocuments().values()):
+
+def _leave_edit(docs, plan, watch):
+    """A modal prompt or an earlier reset can change the active editor."""
+    current = _edit_plan(docs)
+    if not plan and not current:
+        return
+    if current.keys() != plan.keys():
+        _pause_edit()
+    for key, (doc, name, path, sketch) in plan.items():
+        other = current[key]
+        if other[0] is not doc or other[1:3] != (name, path) or other[3] is not sketch:
+            _pause_edit()
+    for doc, name, path, sketch in plan.values():
+        if App.listDocuments().get(name) is not doc or doc.FileName != path:
+            _pause_edit()
+        gui = Gui.getDocument(name)
+        if (gui is None or getattr(gui.getInEdit(), "Object", None) is not sketch
+                or getattr(doc, "Recomputing", False)):
+            _pause_edit()
+        watch.exiting = sketch
         try:
-            gdoc = Gui.getDocument(doc.Name)
-            vp = gdoc.getInEdit() if gdoc is not None else None
-            if vp is None:
-                continue
-            obj = getattr(vp, "Object", None)
-            if obj is not None and not obj.TypeId.startswith("Sketcher::"):
-                button = _cancel_button()
-                if button is not None:
-                    button.click()
-                    QtWidgets.QApplication.processEvents()
-            if gdoc.getInEdit() is not None:
-                gdoc.resetEdit()
-        except Exception as _fw_err:
-            _fw_log("closeprompt.py:271", _fw_err)
+            gui.resetEdit()
+        finally:
+            watch.exiting = None
+        # The native host can resume a previous edit after exiting a sketch.
+        # Do not accept, cancel or reset that editor.
+        if (App.listDocuments().get(name) is not doc or doc.FileName != path
+                or gui.getInEdit() is not None):
+            _pause_edit()
+    if _edit_plan(docs):
+        _pause_edit()
 
 
 def _feature_open(doc):
@@ -425,8 +480,15 @@ def settle(docs):
         return False
     # The native rebuild may process window events. Do not offer Save or
     # Discard on an incomplete model, or queue a destructive close for later.
-    targets = App.listDocuments().values() if docs is None else docs
-    if any(getattr(doc, "Recomputing", False) for doc in targets):
+    try:
+        targets = _live_targets(docs)
+        if docs is not None:
+            docs = targets
+        rebuilding = any(getattr(doc, "Recomputing", False) for doc in targets)
+    except Exception as error:
+        _close_failed(error)
+        return False
+    if rebuilding:
         # FreeCAD clears status text when the progress indicator goes away.
         QtCore.QTimer.singleShot(0, _close_notice)
         return False
@@ -445,36 +507,234 @@ def settle(docs):
         _SETTLING[0] = False
 
 
-def _settle(docs):
-    changed = _modified(docs)
-    answer, chosen = (None, [])
-    if changed:
-        answer, chosen = ask(changed)
-        if answer == CANCEL:
+def _discard_reference(doc):
+    """The assembly options module provides the optional discard policy."""
+    return False
+
+
+class _ReviewedFiles:
+    """A modal decision belongs to the displayed owners and filenames."""
+
+    def __init__(self, open_docs=()):
+        # Save All passes the live document snapshot before any dialogs.
+        # Avoid enumerating every open file once per document in that batch.
+        self._files = {id(d): (d, d.Name, d.FileName) for d in open_docs}
+
+    def record(self, doc):
+        from . import scratchdoc
+        if not scratchdoc.is_open(doc):
             return False
-    _leave_edit(docs)
-    late = [d for d in _modified(docs) if d not in changed]
-    if late:
-        # only leaving the edit changed these: ask about them now (or apply the answer already given)
-        if answer is None:
-            answer, chosen = ask(late)
-            if answer == CANCEL:
-                return False
-        else:
-            chosen = list(chosen) + late
-        changed = changed + late
-    if answer == SAVE:
-        for doc in chosen:
-            if not _save(doc):
-                return False
-    for doc in changed:
+        self._files[id(doc)] = (doc, doc.Name, doc.FileName)
+        return True
+
+    def current(self, doc):
+        row = self._files.get(id(doc))
         try:
-            gdoc = Gui.getDocument(doc.Name)
+            if row and row[0] is doc and App.getDocument(row[1]) is doc and row[2] == doc.FileName:
+                return True
+        except Exception as error:
+            _fw_log("closeprompt.py:reviewed file", error)
+        App.Console.PrintWarning("FreeCAD: An open file changed during the prompt. Review and try again.\n")
+        return False
+
+
+def _settle(docs):
+    try:
+        return _settle_checked(None if docs is None else tuple(docs))
+    except Exception as error:
+        _close_failed(error)
+        return False
+
+
+class _DiscardWatch:
+    """One short-lived observer for edits made after a file is listed."""
+
+    def __init__(self):
+        self.before = {}
+        self.changed = set()
+        self.exiting = None
+
+    @staticmethod
+    def _markers(doc):
+        return doc.UndoCount, doc.RedoCount, doc.Comment, doc.UnitSystem
+
+    def record(self, doc):
+        self.before[id(doc)] = self._markers(doc)
+
+    def slotChangedObject(self, obj, *args):
+        try:
+            # resetEdit restores sketch visibility and notifies the
+            # containing group. Keep listening for real nested edits.
+            if self.exiting is not None:
+                if obj is self.exiting and args == ("Visibility",):
+                    return
+                if args == ("_GroupTouched",) and obj.Document is self.exiting.Document:
+                    return
+            key = id(obj.Document)
+            if key in self.before:
+                self.changed.add(key)
         except Exception:
-            continue
-        if gdoc is not None:
-            gdoc.Modified = False
-    return True
+            # An expired object cannot safely be attributed to one file.
+            self.changed.update(self.before)
+
+    slotCreatedObject = slotDeletedObject = slotChangedObject
+
+    def check(self, batch):
+        for doc in batch:
+            if id(doc) in self.changed or self.before[id(doc)] != self._markers(doc):
+                raise RuntimeError("A file marked for discard changed. Check it before closing.")
+
+
+def _settle_checked(docs):
+    watch = _DiscardWatch()
+    App.addDocumentObserver(watch)
+    try:
+        return _settle_watched(docs, watch)
+    finally:
+        try:
+            App.removeDocumentObserver(watch)
+        except Exception as error:
+            _fw_log("closeprompt.py:remove discard observer", error)
+        watch.before.clear()
+
+
+def _settle_watched(docs, watch):
+    from . import scratchdoc
+    implicit = {}
+    reviewed = _ReviewedFiles()
+
+    def decide(batch):
+        listed = []
+        for item in batch:
+            if not reviewed.record(item):
+                return CANCEL, []
+            watch.record(item)
+            if not scratchdoc.pending_save(item) and _discard_reference(item):
+                implicit[id(item)] = item.FileName
+            else:
+                listed.append(item)
+        if not listed:
+            return DONT_SAVE, []
+        answer, selected = ask(listed)
+        if answer == SAVE:
+            selected = list(selected or ())
+            allowed = {id(item) for item in listed}
+            picked = {id(item) for item in selected}
+            if not picked or not picked.issubset(allowed) or len(picked) != len(selected):
+                return CANCEL, []
+        return answer, selected
+
+    edits = _edit_plan(docs)
+    changed = _modified(docs)
+    chosen = []
+    if changed:
+        answer, ticked = decide(changed)
+        if answer not in (SAVE, DONT_SAVE) or any(not reviewed.current(d) for d in changed):
+            return False
+        if answer == SAVE:
+            chosen.extend(ticked)
+    if docs is not None:
+        _live_targets(docs)
+    _leave_edit(docs, edits, watch)
+    if any(not reviewed.current(d) for d in changed):
+        return False
+
+    # A sketch exit or callback can dirty a different document. No answer
+    # from the first box applies to a document that was never listed there.
+    shown = {id(d) for d in changed}
+    late = [d for d in _modified(docs) if id(d) not in shown]
+    if late:
+        answer, ticked = decide(late)
+        if answer not in (SAVE, DONT_SAVE):
+            return False
+        if answer == SAVE:
+            chosen.extend(ticked)
+        changed.extend(late)
+        shown.update(id(d) for d in late)
+        # A third batch during the second prompt calls for a fresh close.
+        if any(id(d) not in shown for d in _modified(docs)):
+            return False
+
+    if any(not reviewed.current(d) for d in changed):
+        return False
+    saved = set()
+    for doc in chosen:
+        if _edit_plan((doc,)):
+            _pause_edit()
+        if id(doc) not in shown or not reviewed.current(doc) or not _save(doc):
+            return False
+        # An approved first Save As may supply a new path. Protect that
+        # result, too, during any later Save As in the same close.
+        if not reviewed.record(doc):
+            return False
+        gdoc = Gui.getDocument(doc.Name)
+        # Save and Save As settle their own flags. Do not discard an edit
+        # made during a completion callback or a later save prompt.
+        if gdoc is None or gdoc.Modified:
+            return False
+        saved.add(id(doc))
+
+    if any(not reviewed.current(d) for d in changed):
+        return False
+    for doc in changed:
+        if id(doc) in implicit and (doc.FileName != implicit[id(doc)] or not _discard_reference(doc)):
+            return False
+    # A Save As or a later prompt can have opened a new editor.
+    if _edit_plan(docs):
+        _pause_edit()
+    discard = shown - saved
+    if any(id(d) not in discard for d in _modified(docs)):
+        return False
+    if not discard:
+        return True
+
+    # Check the whole discard list before touching any flag. A later
+    # document can become unavailable as another flag is changed.
+    batch = [doc for doc in changed if id(doc) in discard]
+
+    def gui_for(doc):
+        if not reviewed.current(doc):
+            raise RuntimeError("The file changed during Close.")
+        gui = Gui.getDocument(doc.Name)
+        if gui is None:
+            raise RuntimeError("Cannot confirm the modified state of a listed file.")
+        return gui
+
+    # An unchecked file may have been edited by a callback while saving a
+    # different file. Its Modified flag was already true before that edit.
+    watch.check(batch)
+    original = [(doc, bool(gui_for(doc).Modified)) for doc in batch]
+    cleared = []
+    complete = False
+    try:
+        for doc, dirty in original:
+            gui = gui_for(doc)
+            if bool(gui.Modified) != dirty:
+                raise RuntimeError("A file changed while closing.")
+            if dirty:
+                # Record first. A setter can clear the flag and then fail.
+                cleared.append(doc)
+                gui.Modified = False
+        if (any(not reviewed.current(doc) for doc in changed)
+                or any(id(d) not in discard for d in _modified(docs))
+                or any(gui_for(doc).Modified for doc in batch)):
+            raise RuntimeError("A file changed while closing.")
+        if _edit_plan(docs):
+            _pause_edit()
+        watch.check(batch)
+        complete = True
+        return True
+    finally:
+        if not complete:
+            for doc in reversed(cleared):
+                try:
+                    gui = gui_for(doc)
+                    if not gui.Modified:
+                        gui.Modified = True
+                    if not gui_for(doc).Modified:
+                        raise RuntimeError("The modified flag could not be restored.")
+                except Exception as error:
+                    _close_failed("Check unsaved edits. Could not restore a modified flag. %s" % error)
 
 
 def _doc_of(sub):
@@ -522,7 +782,7 @@ def _drawing_of_sheet(sub):
     return None
 
 
-def _close_drawing_left(name, drawing):
+def _close_drawing_left(name, drawing, binding):
     """After its last sheet window closed: the drawing document goes too (already asked about)."""
     try:
         if (QtCore.QCoreApplication.closingDown()
@@ -530,10 +790,11 @@ def _close_drawing_left(name, drawing):
                 or getattr(drawing, "Recomputing", False)):
             return
         gdoc = Gui.getDocument(name)
-        if gdoc is not None and gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
-            return                      # a sheet came back (undo of the close, a script)
-        if gdoc is not None:
-            gdoc.Modified = False
+        if gdoc is None or gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
+            return                      # no reliable state or a sheet came back
+        if (gdoc.Modified or App.listDocuments().get(name) is not drawing
+                or drawing.FileName != binding or getattr(drawing, "Recomputing", False)):
+            return                      # another edit or binding after the prompt
         App.closeDocument(name)
     except Exception as _fw_err:
         _fw_log("closeprompt.py:close_drawing_left", _fw_err)
@@ -566,9 +827,13 @@ class _CloseFilter(QtCore.QObject):
                         return True
                     # A zero timer can fire before Qt's DeferredDelete. The
                     # TechDraw canvas still needs its document during teardown.
-                    name = drawing.Name
+                    from . import scratchdoc
+                    if not scratchdoc.is_open(drawing):
+                        event.ignore()
+                        return True
+                    name, binding = drawing.Name, drawing.FileName
                     def after_window(*args):
-                        QtCore.QTimer.singleShot(0, lambda: _close_drawing_left(name, drawing))
+                        QtCore.QTimer.singleShot(0, lambda: _close_drawing_left(name, drawing, binding))
                     obj.destroyed.connect(after_window)
                     return False
             if doc is not None and _feature_open(doc):
@@ -579,7 +844,14 @@ class _CloseFilter(QtCore.QObject):
                 event.ignore()
                 return True
         except Exception as error:
-            App.Console.PrintWarning("FreeCAD: close prompt: %s\n" % error)
+            # A prompt or owner lookup failed. Letting this event through
+            # could strand work whose only file is a private holding copy.
+            try:
+                event.ignore()
+            except Exception as failure:
+                _close_failed(failure)
+            _close_failed(error)
+            return True
         return False
 
 

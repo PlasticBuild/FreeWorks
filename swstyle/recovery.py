@@ -8,11 +8,9 @@ the same recovery data FreeCAD's saver writes (fc_recovery_file.xml + fc_recover
 document's transient folder) on the new interval, for each document changed since the last write.
 FreeCAD's recovery at startup reads that data as its own.
 
-Document Recovery: recovery data left by a FreeWorks session that ended without closing its documents
-(a crash) lists in a Document Recovery tab at the bottom of the Task Pane, the way SolidWorks shows it
-after a crash. Open brings the work back as its document (named and filed as the original, with the
-changes to save); Remove deletes that recovery data. The tab only shows while there is something in it.
-FreeCAD's own recovery dialog at startup is left as it is.
+FreeCAD owns startup recovery. The task pane offers FreeWorks backups and, on Windows, a
+secondary view of unclaimed native copies. Opening a native copy asks for a new filename on
+Save. Dismissing a native row hides that snapshot for this session only.
 """
 
 _FW_SEEN = set()
@@ -56,10 +54,9 @@ FOLDER = "fc_recovery_files"
 TITLE = "Document Recovery"
 ICON = "DOCUMENT_RECOVERY_TAB"
 
-_state = {"active": False, "startup": None, "timer": None, "dirty": set(), "written": {}, "observer": None, "held": []}
-# recover89: recovery data the Task Pane's tab offers. FreeCAD 1.1's start box lists every status but Deprecated,
-# Success and Failure, so held data is written Deprecated with a <Held> tag (FreeCAD's reader ignores the tag)
-HELD = "Deprecated"
+_state = {"active": False, "startup": None, "timer": None, "dirty": set(), "written": {}, "observer": None}
+_native_rows = {}  # exact snapshot -> "Recovered" or "Hidden", only for this session
+# Recognize the marker left by an older version without changing its metadata.
 HELD_TAG = "<Held>TaskPane</Held>"
 
 
@@ -76,26 +73,134 @@ def minutes():
 
 
 # --------------------------------------------------------------------------- writing
-def write(doc):
-    """Writes doc's recovery data the way FreeCAD's auto-saver does. The file written, or None."""
-    folder = getattr(doc, "TransientDir", "")
-    if not folder or not os.path.isdir(folder):
-        return None
-    label = (doc.Label or doc.Name).replace("&", "&amp;").replace("<", "&lt;")
-    name = (doc.FileName or "").replace("&", "&amp;").replace("<", "&lt;")
-    with open(os.path.join(folder, META), "w", encoding="utf-8") as f:
-        f.write("<?xml version='1.0' encoding='utf-8'?>\n<AutoRecovery SchemaVersion=\"1\">\n"
-                "  <Status>Created</Status>\n  <Label>%s</Label>\n  <FileName>%s</FileName>\n</AutoRecovery>\n"
-                % (label, name))
+def _publish(folder, staged, metadata):
+    """Commit a complete copy last. Restore the old metadata on a failed commit."""
     path = os.path.join(folder, FILE)
-    for old in [path] + [os.path.join(folder, n) for n in os.listdir(folder) if n.startswith(FILE) and n != FILE]:
+    meta = os.path.join(folder, META)
+    try:
+        with open(meta, "rb") as f:
+            previous = f.read()
+    except FileNotFoundError:
+        previous = None
+    if previous == metadata:
+        os.replace(staged, path)
+        return path
+
+    pending = staged + ".xml"
+    rollback = staged + ".previous"
+    cleanup = []
+    try:
+        with open(pending, "xb") as f:
+            cleanup.append(pending)
+            f.write(metadata)
+        if previous is not None:
+            with open(rollback, "xb") as f:
+                cleanup.append(rollback)
+                f.write(previous)
+        os.replace(pending, meta)
+        cleanup.remove(pending)
         try:
-            os.remove(old)          # no backup copies of the recovery file
-        except OSError as _fw_err:
-            _fw_log("recovery.py:79", _fw_err)
-    doc.saveCopy(path)
-    _state["written"][doc.Name] = time.time()
+            os.replace(staged, path)
+        except OSError:
+            if previous is not None:
+                cleanup.remove(rollback)  # keep it if even the restore fails
+                os.replace(rollback, meta)
+            else:
+                os.unlink(meta)
+            raise
+    finally:
+        for tmp in cleanup:
+            _discard_staged(tmp)
     return path
+
+
+def _discard_staged(tmp):
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        _fw_log("recovery.py:discard staged copy", error)
+
+
+def validate_snapshot(path, metadata, *, unpacked=False):
+    """Reject incomplete recovery XML before replacing the previous snapshot.
+
+    Stream the document index without building a model or an XML tree for it.
+    This cannot establish that every referenced geometry file can be opened.
+    """
+    import zipfile
+    from xml.etree import ElementTree
+    from xml.parsers import expat
+
+    parser = expat.ParserCreate()
+
+    def first_element(tag, attrs):
+        if tag != "Document":
+            raise OSError("Unexpected recovery document root")
+        parser.StartElementHandler = None
+
+    parser.StartElementHandler = first_element
+    try:
+        root = ElementTree.fromstring(metadata.decode("utf-8"))
+        if (root.tag != "AutoRecovery" or len(root.findall("Status")) != 1
+                or not (root.findtext("Status") or "").strip()):
+            raise OSError("Incomplete recovery metadata")
+        if unpacked:
+            with open(os.path.join(path, "Document.xml"), "rb") as stream:
+                parser.ParseFile(stream)
+        else:
+            with zipfile.ZipFile(path) as archive:
+                if archive.namelist().count("Document.xml") != 1:
+                    raise OSError("Missing or ambiguous recovery document index")
+                with archive.open("Document.xml") as stream:
+                    parser.ParseFile(stream)
+    except OSError:
+        raise
+    except Exception as error:
+        # ZIP codecs, XML parsers and unsupported formats report different
+        # exceptions. Let the caller abandon only its own pending copy.
+        raise OSError("Unreadable recovery snapshot") from error
+
+
+def write(doc):
+    """Leave the last snapshot available until a new FreeCAD archive is ready."""
+    import uuid
+
+    folder = getattr(doc, "TransientDir", "")
+    if not folder or not os.path.isdir(folder) or _state.get("saving"):
+        return None
+    key = doc.Name
+    if App.listDocuments().get(key) is not doc:
+        return None
+    label = (doc.Label or key).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    source = doc.FileName or ""
+    name = source.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    metadata = ("<?xml version='1.0' encoding='utf-8'?>\n<AutoRecovery SchemaVersion=\"1\">\n"
+                "  <Status>Created</Status>\n  <Label>%s</Label>\n  <FileName>%s</FileName>\n</AutoRecovery>\n"
+                % (label, name)).encode("utf-8")
+    # Keep the directory unchanged for relative links. Never glob by recovery
+    # prefix, which can also match a user's independent copy.
+    staged = os.path.join(folder, "fw-" + uuid.uuid4().hex + ".fcstd")
+    if os.path.lexists(staged):
+        return None
+    _state["saving"] = True
+    try:
+        if doc.saveCopy(staged) is False:
+            raise OSError("FreeCAD declined the recovery copy")
+        validate_snapshot(staged, metadata)
+        # saveCopy can process events, including closing a document.
+        if (App.listDocuments().get(key) is not doc or doc.TransientDir != folder
+                or (doc.FileName or "") != source):
+            return None
+        path = _publish(folder, staged, metadata)
+        staged = None
+        _state["written"][key] = time.time()
+        return path
+    finally:
+        if staged is not None:
+            _discard_staged(staged)
+        _state["saving"] = False
 
 
 class _Observer:
@@ -114,7 +219,7 @@ class _Observer:
         _state["written"].pop(doc.Name, None)
         try:
             from . import optionsextras2        # fh230: its Auto-recover folder copy goes with it
-            optionsextras2.drop_recovery_copy(doc.Name)
+            optionsextras2.drop_recovery_copy(doc.Name, doc=doc)
         except Exception as _fw_err:
             _fw_log("recovery.py:drop_copy", _fw_err)
 
@@ -130,6 +235,8 @@ def own_saver_needed():
 def busy():
     """fh259: a document is being opened or rebuilt. FreeCAD lets timers run then (not clicks): a recovery
     copy written mid-open held half the document, and closing or reloading one then ended FreeCAD."""
+    if _state.get("saving"):
+        return True
     try:
         restoring = getattr(App, "isRestoring", None)
         if restoring is not None and restoring():
@@ -166,39 +273,111 @@ def tick():
             continue
         if now - _state["written"].get(name, 0) < minutes() * 60 - 1:
             continue
+        # New edits reported while saveCopy processes events must stay queued.
+        _state["dirty"].discard(name)
         try:
             if write(doc):
                 done.append(name)
+                continue
         except Exception as error:
-            App.Console.PrintLog("FreeCAD: auto-recover %s: %s\n" % (doc.Label, error))
-        _state["dirty"].discard(name)
+            _fw_log("recovery.py:auto-recover " + name, error)
+        if App.listDocuments().get(name) is doc:
+            _state["dirty"].add(name)  # retry at the next tick, even without another edit
     return done
 
 
 # --------------------------------------------------------------------------- finding
 def _pid_alive(pid):
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        try:
-            import ctypes
-            k = ctypes.windll.kernel32
-            h = k.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
-            if not h:
-                return False
-            code = ctypes.c_ulong()
-            k.GetExitCodeProcess(h, ctypes.byref(code))
-            k.CloseHandle(h)
-            return code.value == 259                       # STILL_ACTIVE
-        except Exception:
-            return True
-    try:
-        os.kill(pid, 0)
+    # Only FreeWorks' separate mirror files contain OS process IDs.
+    if not isinstance(pid, int) or not 0 < pid <= 0xFFFFFFFF:
         return True
-    except ProcessLookupError:
-        return False
+    from .optionsextras2 import process_alive
+    return process_alive(pid)
+
+
+def _unclaimed(path):
+    """Read access to an existing, unshared regular file only. No byte locks or writes."""
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    import stat
+    from .optionsextras2 import _copy_stamp
+    stamp = _copy_stamp(path)
+    if len(stamp) != 4 or not stamp[1]:
+        return None
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    # GENERIC_READ, no sharing, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = create(path, 0x80000000, 0, None, 3, 0x00200000, None)
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != stamp):
+            return None
+    finally:
+        os.close(fd)  # ownership transferred to the CRT by open_osfhandle
+    return stamp if _copy_stamp(path) == stamp else None
+
+
+def _cache_document(folder):
+    """Do not let a separate mirror marker reclassify a native cache directory."""
+    try:
+        parent, name = os.path.split(os.path.normpath(folder))
+        return ("_doc_" in name.lower() and os.path.samefile(parent, App.getUserCachePath()))
     except Exception:
         return True
+
+
+def _native_ticket(folder):
+    """26.3 uses the same instance token for all documents in one session."""
+    if os.name != "nt":
+        return None
+    try:
+        from .optionsextras2 import _copy_stamp
+        folder = os.path.normpath(folder)
+        cache, leaf = os.path.split(folder)
+        exe = App.ConfigGet("ExeName")
+        if (not exe or not re.fullmatch(r"[\w .-]+", exe) or not os.path.isabs(cache)
+                or os.path.normcase(cache) != os.path.normcase(os.path.normpath(App.getUserCachePath()))):
+            return None
+        # Document::getTransientDirectoryName uses uuid, six hash digits and uniqueInstanceId.
+        match = re.fullmatch(re.escape(exe) + r"_Doc_[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}"
+                             r"[0-9a-fA-F]{12}_[0-9a-fA-F]{6}_([1-9][0-9]{0,18})", leaf)
+        if not match or int(match.group(1)) > 0x7FFFFFFFFFFFFFFF:
+            return None
+        cache_id, folder_id = _copy_stamp(cache), _copy_stamp(folder)
+        if (len(cache_id) != 2 or len(folder_id) != 2 or not cache_id[1] or not folder_id[1]
+                or os.path.lexists(os.path.join(folder, "fw_session.txt"))):
+            return None
+        here = os.path.normcase(os.path.realpath(folder))
+        if any(os.path.normcase(os.path.realpath(getattr(d, "TransientDir", "") or "")) == here
+               for d in App.listDocuments().values()):
+            return None
+        lock = os.path.join(cache, exe + "_" + match.group(1) + ".lock")
+        identity = _unclaimed(lock)
+        if identity is None or cache_id != _copy_stamp(cache) or folder_id != _copy_stamp(folder):
+            return None
+        return cache_id, folder_id, lock, identity
+    except Exception:
+        # No permission, uncertain owner, or a platform/layout mismatch. Leave it to FreeCAD.
+        return None
+
+
+def _row_key(c):
+    return c["native"], c["snapshot"]
 
 
 def _meta(folder):
@@ -207,7 +386,7 @@ def _meta(folder):
     except OSError:
         return None
     get = lambda tag: (re.search(r"<%s>(.*?)</%s>" % (tag, tag), text, re.S) or [None, ""])[1]
-    unq = lambda s: s.replace("&lt;", "<").replace("&amp;", "&")
+    unq = lambda s: s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
     held = HELD_TAG in text
     return {"status": "Created" if held else get("Status"), "label": unq(get("Label")), "file": unq(get("FileName")),
             "held": held}
@@ -221,39 +400,85 @@ def _data(folder):
     return f if os.path.isfile(f) else None
 
 
+def _snapshot(folder, data):
+    """Identify the entry we actually showed, including an unpacked snapshot's parent."""
+    from .optionsextras2 import _copy_stamp
+    stamps = [_copy_stamp(folder), _copy_stamp(os.path.join(folder, META))]
+    if data == os.path.join(folder, FOLDER, "Document.xml"):
+        stamps.append(_copy_stamp(os.path.join(folder, FOLDER)))
+    elif data != os.path.join(folder, FILE):
+        raise ValueError("Unknown recovery data location")
+    stamps.append(_copy_stamp(data))
+    return tuple(stamps)
+
+
+def _entry(folder, fallback):
+    try:
+        data = _data(folder)
+        if data is None:
+            return None
+        identity = _snapshot(folder, data)
+        meta = _meta(folder)
+        if meta is None or not meta["status"]:
+            return None
+        return {"folder": folder, "label": meta["label"] or fallback, "file": meta["file"], "data": data,
+                "time": os.path.getmtime(data), "status": meta["status"], "held": meta.get("held", False),
+                "snapshot": identity}
+    except (OSError, ValueError):
+        return None
+
+
+def _current(c):
+    """A stale row cannot authorize changes to a replacement recovery entry."""
+    folder = c["folder"]
+    try:
+        if c.get("snapshot") != _snapshot(folder, c["data"]):
+            return False
+        from . import optionsextras2
+        marker = os.path.join(folder, optionsextras2.SESSION_FILE)
+        if "mirror" in c:
+            pid, identity = c["mirror"]
+            return ("native" not in c and not _cache_document(folder) and not _pid_alive(pid) and
+                    identity == (optionsextras2._copy_stamp(folder), optionsextras2._copy_stamp(marker)))
+        ticket = c.get("native")
+        return bool(ticket and ticket == _native_ticket(folder)
+                    and _native_rows.get(_row_key(c)) != "Hidden")
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def candidates(temp=None):
-    """Recovery data of sessions that are gone: [{folder, label, file, data, time, status}]."""
-    temp = temp or App.getTempPath()
-    mine = {os.path.normcase(os.path.normpath(getattr(d, "TransientDir", "") or ""))
-            for d in App.listDocuments().values()}
+    """The host owns the crash dialog. Only show a native fallback when ownership is clear."""
     out = []
     try:
-        names = os.listdir(temp)
-    except OSError:
-        return out
+        root = os.path.normpath(temp or App.getUserCachePath())
+        names = (os.listdir(root) if os.name == "nt" and os.path.isabs(root)
+                 and os.path.normcase(root) == os.path.normcase(os.path.normpath(App.getUserCachePath()))
+                 else [])
+    except Exception:
+        names = []
     for n in names:
-        folder = os.path.join(temp, n)
-        if "_Doc_" not in n or not os.path.isdir(folder):
+        if "_Doc_" not in n:
             continue
-        if os.path.normcase(os.path.normpath(folder)) in mine:
+        folder = os.path.join(root, n)
+        ticket = _native_ticket(folder)
+        if not ticket:
             continue
-        m = re.search(r"_(\d+)$", n)
-        if m and _pid_alive(int(m.group(1))):
-            continue                  # a FreeCAD that is still running
-        meta = _meta(folder)
-        data = _data(folder)
-        if meta is None or data is None:
+        entry = _entry(folder, n)
+        if entry is None or entry["status"] not in ("Created", "Recovered", "Corrupted", "Deprecated"):
             continue
-        out.append({"folder": folder, "label": meta["label"] or n, "file": meta["file"], "data": data,
-                    "time": os.path.getmtime(data), "status": meta["status"], "held": meta.get("held", False)})
+        entry["native"] = ticket
+        if not _current(entry):
+            continue
+        entry["status"] = _native_rows.get(_row_key(entry), entry["status"])
+        out.append(entry)
     out += _folder_candidates(out)
     out.sort(key=lambda c: -c["time"])
     return out
 
 
 def _folder_candidates(found):
-    """fh230: SolidWorks reads its Auto-recover folder after a crash. The copies there (folder/<document>/, written
-    by optionsextras2.copy_recovery) of sessions that are gone, when the temp folder no longer has that work."""
+    """Offer both legacy and private recovery copies after their session has ended."""
     out = []
     try:
         from . import optionsextras2
@@ -263,119 +488,207 @@ def _folder_candidates(found):
         return out
     if not root:
         return out
-    have = {(c["label"], os.path.normcase(c["file"] or "")) for c in found}
-    for n in sorted(os.listdir(root)):
+    # A second snapshot can share its label and original filename with
+    # a damaged native copy. Only suppress the very same recovery path.
+    have = {os.path.normcase(os.path.abspath(c["data"])) for c in found}
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return out
+    for n in names:
         folder = os.path.join(root, n)
         try:
-            pid = int(open(os.path.join(folder, session_file)).read().strip())
+            marker = os.path.join(folder, session_file)
+            identity = (optionsextras2._copy_stamp(folder), optionsextras2._copy_stamp(marker))
+            with open(marker, encoding="ascii") as stream:
+                pid = int(stream.read(32).strip())
         except (OSError, ValueError):
             continue                  # not a copy this add-on wrote (or one written before fh230)
-        if _pid_alive(pid):
-            continue                  # a FreeCAD still running (this one too)
-        meta = _meta(folder)
-        data = _data(folder)
-        if meta is None or data is None:
+        if _cache_document(folder) or _pid_alive(pid):
+            continue                  # uncertain owner or a live session
+        c = _entry(folder, n)
+        if c is None or os.path.normcase(os.path.abspath(c["data"])) in have:
             continue
-        label = meta["label"] or n
-        if (label, os.path.normcase(meta["file"] or "")) in have:
-            continue                  # the same work is still in the temp folder
-        out.append({"folder": folder, "label": label, "file": meta["file"], "data": data,
-                    "time": os.path.getmtime(data), "status": meta["status"], "held": meta.get("held", False)})
+        c["mirror"] = (pid, identity)
+        out.append(c)
     return out
 
 
 def hold_for_task_pane(temp=None):
-    """recover89: SolidWorks offers the documents to recover in the Task Pane's Document Recovery tab, with no box
-    in the way. FreeCAD's own Document Recovery box at start lists only data whose status is Created, so at the
-    add-on's start that data is marked HELD (the tab lists it the same). release_held() puts Created back on what
-    was not recovered when FreeCAD closes, so stock FreeCAD (the add-on removed) still offers it. Returns the count."""
-    n = 0
-    for c in candidates(temp):
-        if c["status"] == "Recovered":
-            # fh199: recovered in an earlier session. FreeCAD's own recovery box took the unknown status for
-            # Corrupted at the next start; saved since: the data goes; not saved: it is offered again
-            try:
-                saved = c["file"] and os.path.isfile(c["file"]) and os.path.getmtime(c["file"]) > c["time"]
-            except OSError:
-                saved = False
-            if saved:
-                remove(c)
-            else:
-                _set_status(c["folder"], "Created")
-    for c in candidates(temp):
-        if c["status"] == "Created" and not c.get("held"):
-            _set_status(c["folder"], HELD, held=True)
-            _state["held"].append(c["folder"])
-            n += 1
-    if n:
-        try:
-            app = QtWidgets.QApplication.instance()
-            if app is not None and not _state.get("release_hooked"):
-                app.aboutToQuit.connect(release_held)
-                _state["release_hooked"] = True
-        except Exception as _fw_err:
-            _fw_log("recovery.py:hold", _fw_err)
-    return n
+    """Compatibility entry point. Startup must never hide recovery data from the host."""
+    return 0
 
 
 def release_held():
-    """Created back on the held recovery data still not recovered (see hold_for_task_pane)."""
-    n = 0
-    for folder in list(_state["held"]):
-        m = _meta(folder)
-        if m is not None and m.get("held"):
-            _set_status(folder, "Created")
-            n += 1
-    _state["held"] = []
-    return n
+    """No startup metadata was changed and no exit hook is required."""
+    return 0
 
 
-def _set_status(folder, status, held=False):
-    p = os.path.join(folder, META)
+def _set_status(c, status):
+    """Only a FreeWorks mirror can receive a persistent status change."""
+    import uuid
+    if "mirror" not in c or "native" in c or status != "Recovered" or not _current(c):
+        return False
+    folder = c["folder"]
+    path = os.path.join(folder, META)
+    pending = os.path.join(folder, "fw-status-" + uuid.uuid4().hex + ".xml")
+    made = False
     try:
-        text = open(p, encoding="utf-8").read().replace("  " + HELD_TAG + "\n", "").replace(HELD_TAG, "")
-        text = re.sub(r"<Status>.*?</Status>", "<Status>%s</Status>" % status, text)
-        if held:
-            text = text.replace("</AutoRecovery>", "  %s\n</AutoRecovery>" % HELD_TAG)
-        open(p, "w", encoding="utf-8").write(text)
-    except OSError as _fw_err:
-        _fw_log("recovery.py:221", _fw_err)
+        with open(path, encoding="utf-8") as f:
+            text = f.read().replace("  " + HELD_TAG + "\n", "").replace(HELD_TAG, "")
+        text, count = re.subn(r"<Status>.*?</Status>", "<Status>%s</Status>" % status, text)
+        if count != 1 or "</AutoRecovery>" not in text:
+            return False
+        with open(pending, "x", encoding="utf-8") as f:
+            made = True
+            f.write(text)
+        if not _current(c):
+            return False
+        os.replace(pending, path)
+        made = False
+        c["snapshot"] = _snapshot(folder, c["data"])
+        return True
+    except (OSError, ValueError) as error:
+        _fw_log("recovery.py:status", error)
+        return False
+    finally:
+        if made:
+            _discard_staged(pending)
+
+
+def _same_recovery_file(left, right):
+    if not left or not right:
+        return False
+    if os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right)):
+        return True
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def _recovery_target(c, doc):
+    """Only restore an unambiguous original path. Otherwise Save must ask."""
+    path = c["file"] or ""
+    if not path or not os.path.isabs(path) or not path.lower().endswith(".fcstd"):
+        return ""
+    try:
+        from . import filelock
+        if (not os.path.isfile(path) or os.path.islink(path) or _same_recovery_file(path, c["data"])
+                or os.stat(path).st_mtime_ns > os.stat(c["data"]).st_mtime_ns
+                or os.path.lexists(filelock.marker(path))):
+            return ""
+        for other in App.listDocuments().values():
+            if other is not doc and _same_recovery_file(other.FileName, path):
+                return ""
+        return path
+    except Exception as error:
+        _fw_log("recovery.py:original path", error)
+        return ""
 
 
 def recover(c):
-    """Opens a recovered document: the original's name, its file to save to, the changes not saved yet."""
-    doc = App.openDocument(c["data"])
+    """A recovery entry never grants permission to modify an existing document."""
+    if not _current(c):
+        return None
     try:
+        before = tuple(App.listDocuments().values())
+        if any(_same_recovery_file(d.FileName, c["data"]) for d in before):
+            App.Console.PrintWarning("FreeCAD: the recovery file is already open.\n")
+            return None
+        doc = App.openDocument(c["data"])
+        from . import scratchdoc
+        if any(doc is d for d in before) or not scratchdoc.is_open(doc):
+            App.Console.PrintWarning("FreeCAD: recovery did not open a separate document.\n")
+            return None
+        name = doc.Name
+        if doc.FileName and not _same_recovery_file(doc.FileName, c["data"]):
+            App.Console.PrintWarning("FreeCAD: the opened document already has a different file. "
+                                     "The recovery entry was kept.\n")
+            return None
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: recovery could not open the selected file. %s\n" % error)
+        return None
+
+    try:
+        # Opening and recomputing can deliver events. Never bind the copy to
+        # an occupied path, or transfer a selection to a replacement object.
+        doc.FileName = ""
+        if doc.FileName:
+            raise OSError("The recovery file is still attached.")
+        if not _current(c) or getattr(doc, "Partial", False):
+            raise OSError("The recovery entry changed or only part of the file loaded.")
         if c["label"]:
             doc.Label = c["label"]
-        try:
-            # a document never saved has no file of its own: Save asks for a name (SolidWorks), and never writes
-            # into the recovery copy in the temp folder (Reviewer 11-20 round 3)
-            doc.FileName = c["file"] or ""
-        except Exception as _fw_err:
-            _fw_log("recovery.py:234", _fw_err)
         doc.recompute()
-        for o in doc.Objects[:1]:
-            o.touch()                 # the work is not saved yet
+        if App.listDocuments().get(name) is not doc:
+            return None
+        for obj in doc.Objects[:1]:
+            obj.touch()
+        if App.listDocuments().get(name) is not doc:
+            return None
+        if not _current(c) or doc.FileName or getattr(doc, "Partial", False):
+            raise OSError("The recovery entry or the open file changed.")
+        target = "" if "native" in c else _recovery_target(c, doc)
+        if target:
+            doc.FileName = target
+            if not _same_recovery_file(doc.FileName, target):
+                raise OSError("The original file could not be associated.")
+        elif "native" in c:
+            App.Console.PrintWarning("FreeCAD: recovered a separate copy. Save it under a new file name.\n")
+        elif c["file"]:
+            App.Console.PrintWarning("FreeCAD: the original file could not be safely reused. "
+                                     "Save the recovered document under a new name.\n")
+        if App.listDocuments().get(name) is not doc:
+            return None
         if App.GuiUp:
-            # fh199: and the window says so (title *, Save, the close prompt). cleanopen clears the modified
-            # mark a file gets while it opens: this document is left to the user
             from . import cleanopen
             for watcher in Gui.getMainWindow().findChildren(QtCore.QObject):
                 if isinstance(watcher, cleanopen.CleanOpen):
-                    watcher.made.add(doc.Name)
-                    watcher.watch.pop(doc.Name, None)
-            Gui.getDocument(doc.Name).Modified = True
+                    watcher.made.add(name)
+                    watcher.watch.pop(name, None)
+            Gui.getDocument(name).Modified = True
+        if App.listDocuments().get(name) is not doc:
+            return None
     except Exception as error:
-        App.Console.PrintLog("FreeCAD: recovered %s: %s\n" % (c["label"], error))
-    _set_status(c["folder"], "Recovered")
+        # Leave the entry available for retry. If detaching failed, guard
+        # the snapshot from an in-place save through the normal file commands.
+        try:
+            if App.listDocuments().get(name) is doc:
+                if _same_recovery_file(doc.FileName, c["data"]):
+                    from . import filecmds
+                    filecmds.set_read_only(doc, True)
+                if App.GuiUp:
+                    Gui.getDocument(name).Modified = True
+        except Exception as nested:
+            _fw_log("recovery.py:protect failed open", nested)
+        App.Console.PrintWarning("FreeCAD: recovery was incomplete. Keep the recovery file and use "
+                                 "Save As for any open copy. %s\n" % error)
+        return None
+    if "native" in c:
+        _native_rows[_row_key(c)] = "Recovered"
+    elif not _set_status(c, "Recovered"):
+        App.Console.PrintWarning("FreeCAD: recovery opened, but its status could not be updated.\n")
     return doc
 
 
 def remove(c):
-    import shutil
-    shutil.rmtree(c["folder"], ignore_errors=True)
-    return not os.path.exists(c["folder"])
+    """Hide a native row for this session. Only a custom mirror has a removable marker."""
+    if not _current(c):
+        return False
+    if "native" in c:
+        _native_rows[_row_key(c)] = "Hidden"
+        return True
+    folder = c["folder"]
+    try:
+        if "mirror" not in c:
+            return False
+        from . import optionsextras2
+        os.unlink(os.path.join(folder, optionsextras2.SESSION_FILE))
+        return True
+    except OSError as error:
+        _fw_log("recovery.py:dismiss", error)
+        return False
 
 
 # --------------------------------------------------------------------------- the Task Pane tab
@@ -384,8 +697,8 @@ class Page(QtWidgets.QWidget):
         super().__init__(pane)
         self.setObjectName("SWDocumentRecovery")
         lay = QtWidgets.QVBoxLayout(self)
-        self.note = QtWidgets.QLabel("These documents were open when FreeCAD last closed without saving them. "
-                                     "Open one to get its work back, then save it.", self)
+        self.note = QtWidgets.QLabel("These copies may contain unsaved edits. Review each copy and save "
+                                     "the work you need under a new name.", self)
         self.note.setWordWrap(True)
         lay.addWidget(self.note)
         self.list = QtWidgets.QTreeWidget(self)
@@ -411,7 +724,8 @@ class Page(QtWidgets.QWidget):
         self.open_button.clicked.connect(self.open_selected)
         self.remove_button = QtWidgets.QPushButton("Remove", self)
         self.remove_button.setObjectName("SWDocumentRecoveryRemove")
-        self.remove_button.setToolTip("Delete the recovery data of the picked documents")
+        self.remove_button.setToolTip("Hide native entries until restart. Dismiss backup entries. "
+                                      "Recovery files stay on disk.")
         self.remove_button.clicked.connect(self.remove_selected)
         row.addWidget(self.open_button)
         row.addWidget(self.remove_button)
@@ -424,9 +738,10 @@ class Page(QtWidgets.QWidget):
         self.items = candidates()
         self.list.clear()
         for c in self.items:
-            it = QtWidgets.QTreeWidgetItem([c["label"], time.strftime("%Y-%m-%d %H:%M", time.localtime(c["time"])),
+            label = c["label"] + (" (backup)" if "mirror" in c else "")
+            it = QtWidgets.QTreeWidgetItem([label, time.strftime("%Y-%m-%d %H:%M", time.localtime(c["time"])),
                                             "Recovered" if c["status"] == "Recovered" else "Not recovered"])
-            it.setToolTip(0, c["file"] or "Never saved")
+            it.setToolTip(0, (c["file"] or "Never saved") + "\nRecovery file: " + c["data"])
             self.list.addTopLevelItem(it)
         if self.items:
             self.list.setCurrentItem(self.list.topLevelItem(0))
@@ -438,7 +753,7 @@ class Page(QtWidgets.QWidget):
         return [self.items[r] for r in rows if 0 <= r < len(self.items)]
 
     def open_selected(self):
-        docs = [recover(c) for c in self._picked()]
+        docs = [doc for doc in (recover(c) for c in self._picked()) if doc is not None]
         self.refresh()
         self._left()
         return docs
@@ -560,7 +875,17 @@ def install():
     t.timeout.connect(tick)
     t.start()
     # after FreeCAD's own recovery at startup has had its turn
-    QtCore.QTimer.singleShot(6000, lambda: _safe(lambda: sync_tab(show=True)))
+    QtCore.QTimer.singleShot(6000, _offer_recovery)
+
+
+def _offer_recovery():
+    if QtCore.QCoreApplication.closingDown():
+        return
+    # A native crash dialog or setup wizard can still be in a nested event loop.
+    if QtWidgets.QApplication.activeModalWidget() is not None:
+        QtCore.QTimer.singleShot(2000, _offer_recovery)
+        return
+    _safe(lambda: sync_tab(show=True))
 
 
 def _safe(fn):

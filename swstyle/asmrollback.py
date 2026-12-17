@@ -61,7 +61,9 @@ def rollable(asm):
 
 def _rollable(asm):
     af = _af()
-    out = [ac.joint_group(asm)]
+    # The first item is the rollback boundary, never hidden as a feature.
+    group = ac.find_joint_group(asm)
+    out = [group if group is not None else asm]
     for obj in asm.Group:
         if af.is_feature(obj):
             out.append(obj)
@@ -193,7 +195,7 @@ def put_at_bar(asm, obj):
     t = tip(asm)
     group = [o for o in asm.Group if o is not obj]
     try:
-        k = group.index(t) + 1 if t in group else len(group)
+        k = 0 if t is asm else (group.index(t) + 1 if t in group else len(group))
     except ValueError:
         k = len(group)
     group.insert(k, obj)
@@ -262,7 +264,10 @@ def _asm_rows(tree, every):
     def is_asm_row(index, a):
         """The assembly's own row, not its document's (both carry the same name): the one whose
         rows include the Mates folder."""
-        mates = ac.joint_group(a).Label
+        group = ac.find_joint_group(a)
+        if group is None:
+            return False
+        mates = group.Label
         n = model.rowCount(index)
         # the Mates folder sits at the end of the assembly's rows: look from the end (a large
         # assembly has hundreds of component rows above it, and this runs on every rollback tick)

@@ -50,7 +50,7 @@ FOUR_VIEW = ("Display", "Projection type for four view viewport", "First Angle")
 FOUR = {"First Angle": ("viewFront", "viewLeft", "viewTop", "viewIsometric"),
         "Third Angle": ("viewTop", "viewIsometric", "viewFront", "viewRight")}
 
-_state = {"cameras": {}, "plane": None, "timer": None, "observer": None}
+_state = {"cameras": {}, "pending": {}, "plane": None, "timer": None, "observer": None}
 
 
 def _kept(row):
@@ -89,11 +89,15 @@ def _views():
 
 def _remember():
     """The camera of each document not being edited, so a sketch can open where the view was."""
+    if _kept(AUTO_ROTATE):
+        return
     for gdoc in _views():
-        if not _alive(gdoc) or getattr(gdoc, "ActiveView", None) is None:
+        if not _alive(gdoc):
             continue
         try:
-            _state["cameras"][gdoc.Document.Name] = gdoc.ActiveView.getCamera()
+            view = gdoc.ActiveView
+            if hasattr(view, "getCamera"):
+                _state["cameras"][gdoc.Document.Name] = view.getCamera()
         except Exception as _fw_err:
             _fw_log("optionsextras3.py:82", _fw_err)
 
@@ -105,13 +109,58 @@ def _is_sketch(vp):
         return False
 
 
-def _restore(doc_name, camera):
+def _sync_camera_timer():
+    """The fallback sampler is only useful when preserving the current view."""
+    timer = _state["timer"]
+    if timer is None:
+        return
+    if _kept(AUTO_ROTATE):
+        timer.stop()
+        _state["cameras"].clear()
+        _state["pending"].clear()
+    elif not timer.isActive():
+        _remember()
+        timer.start()
+
+
+def _before_edit(vp, doc_name):
+    # Sketcher captures the actual pre-edit view, even if the camera changed
+    # since our last sample. Only read its snapshot, never consume or reset it.
+    try:
+        saved = getattr(vp, "TempoVis", None)
+        if saved is not None:
+            from Show.SceneDetails.Camera import Camera
+            detail = Camera(vp.Object.Document)
+            if saved.has(detail):
+                return saved.stored_val(detail)
+    except Exception as error:
+        _fw_log("optionsextras3.py:pre-edit camera", error)
+    # RestoreCamera disabled, or a host without the TempoVis camera detail.
+    return _state["cameras"].get(doc_name)
+
+
+def _restore(doc_name, token, camera):
+    # A late callback must not affect a later edit, even of the same sketch.
+    if _state["pending"].get(doc_name) is not token:
+        return
+    _state["pending"].pop(doc_name, None)
     try:
         gdoc = Gui.getDocument(doc_name)
-        if gdoc is not None and gdoc.getInEdit() is not None:
-            gdoc.ActiveView.setCamera(camera)
-    except Exception as _fw_err:
-        _fw_log("optionsextras3.py:98", _fw_err)
+        if gdoc is not None and _is_sketch(gdoc.getInEdit()):
+            view = gdoc.ActiveView
+            # Stop Sketcher's normal-to animation before restoring the view.
+            # Repeated delayed restores would override a user's next rotation.
+            if hasattr(view, "stopAnimating"):
+                view.stopAnimating()
+            view.setCamera(camera)
+    except Exception as error:
+        _fw_log("optionsextras3.py:98", error)
+
+
+class _CameraDocuments:
+    def slotDeletedDocument(self, doc):
+        _state["cameras"].pop(doc.Name, None)
+        _state["pending"].pop(doc.Name, None)
 
 
 # ---------------------------------------------------------------- the shaded sketch plane
@@ -179,12 +228,12 @@ class _Observer:
             doc_name = vp.Object.Document.Name
         except Exception:
             return
+        _state["pending"].pop(doc_name, None)
         if not _kept(AUTO_ROTATE):
-            camera = _state["cameras"].get(doc_name)
+            camera = _before_edit(vp, doc_name)
             if camera:
-                # FreeCAD turns the view as the sketch opens; put it back (again after any animation)
-                for delay in (0, 120, 600, 1100):
-                    QtCore.QTimer.singleShot(delay, lambda d=doc_name, c=camera: _restore(d, c))
+                token = _state["pending"][doc_name] = object()
+                QtCore.QTimer.singleShot(0, lambda: _restore(doc_name, token, camera))
         if _kept(SHADED_PLANE):
             gdoc = Gui.getDocument(doc_name)
             sketch = editobj.of(vp)
@@ -192,6 +241,7 @@ class _Observer:
 
     def slotResetEdit(self, vp):
         if _is_sketch(vp):
+            _state["pending"].pop(vp.Object.Document.Name, None)
             _hide_plane()
 
 
@@ -247,8 +297,10 @@ def install():
     t = QtCore.QTimer()
     t.setInterval(400)
     t.timeout.connect(_remember)
-    t.start()
     _state["timer"] = t
+    _state["documents"] = _CameraDocuments()
+    App.addDocumentObserver(_state["documents"])
+    _sync_camera_timer()
     QtCore.QTimer.singleShot(4000, _wrap)
     try:
         from . import optionsextras4      # colours, macros, backups, import, search, mouse (features/153)
@@ -269,6 +321,7 @@ def install():
 
 def refresh():
     """After the Options box is saved (optionsextras.refresh_options)."""
+    _sync_camera_timer()
     try:
         from . import optionsextras4
         optionsextras4.refresh()

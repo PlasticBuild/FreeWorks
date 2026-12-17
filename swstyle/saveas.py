@@ -24,6 +24,7 @@ def _fw_log(site, err):
 import os
 import re
 import time
+from collections import namedtuple
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -247,15 +248,338 @@ def templates_dir():
     return out
 
 
-def save_template(doc, path):
+def _require_native_target(path):
+    """Check the exact name supplied to the FreeCAD document writer."""
+    # With CheckExtension enabled, checkFileName in Document.cpp treats both
+    # backup spellings specially. A.FCbak.FCStd writes A.FCStd, bypassing
+    # the destination checks and any overwrite question on the longer name.
+    leaf = os.path.basename(os.fsdecode(path)).lower()
+    if leaf.endswith((".fcbak", ".fcbak.fcstd")):
+        raise ValueError("FreeCAD can remove the .FCBak suffix and replace a different file. "
+                         "Choose a new .FCStd name without the backup suffix.")
+    if not leaf.endswith(".fcstd"):
+        raise ValueError("Choose a complete file name ending in .FCStd.")
+
+
+def _bound_to_file(doc, path):
+    """A copy or export alone does not save the editable document."""
+    if getattr(doc, "Partial", False) or not path or not doc.FileName or not os.path.isfile(path):
+        return False
+    if os.path.getsize(path) == 0:
+        return False
+    return os.path.normcase(os.path.realpath(doc.FileName)) == os.path.normcase(os.path.realpath(path))
+
+
+def _require_full_document(doc):
+    # A linked part may contain only the objects needed by the assembly.
+    # Reloading it here could itself discard unsaved edits.
+    if getattr(doc, "Partial", False):
+        raise RuntimeError("%s is only partially loaded. Preserve any edits before opening the full "
+                           "document to save it." % doc.Label)
+    _check_link_sources(doc)
+
+
+_REFERENCE_RETRIES = {}  # name -> live owner, current binding, original link base
+_Unconfirmed = namedtuple("_Unconfirmed", "owner attempted source holding earlier")
+
+
+class _PrimaryWriteError(OSError):
+    """The filename changed before the native writer confirmed its result."""
+
+
+class _ReferenceRetryRequired(OSError):
+    """A plain Save cannot repeat Save As with References."""
+
+
+def _reference_retry(doc):
+    row = _REFERENCE_RETRIES.get(doc.Name)
+    if row and row[0] is doc and row[1] == doc.FileName:
+        return row
+    return None
+
+
+def _unconfirmed(doc):
+    row = _reference_retry(doc)
+    return row if isinstance(row, _Unconfirmed) else None
+
+
+def _protect_reference_parent(doc, path, source, *, holding=None, earlier=()):
+    """Keep the still-open parent protected. Never affect a replacement document."""
+    from . import scratchdoc
+    if not scratchdoc.is_open(doc) or not path or not doc.FileName:
+        return False
+    # A published file can disappear or change while the copies are made.
+    # In that case it is especially important to keep the live parent dirty.
+    if os.path.normcase(os.path.realpath(doc.FileName)) != os.path.normcase(os.path.realpath(path)):
+        return False
+    name = doc.Name
+    _REFERENCE_RETRIES[name] = ((doc, doc.FileName, source) if holding is None else
+                                _Unconfirmed(doc, doc.FileName, source, holding, earlier))
+    _SmartSave.dirty.add(name)
+    if App.GuiUp:
+        try:
+            gui = Gui.getDocument(name)
+            if gui is not None:
+                gui.Modified = True
+        except Exception as error:
+            _fw_log("saveas.py:protect parent", error)
+    return True
+
+
+class _AssemblyWrittenError(OSError):
+    """The main write succeeded, but finishing the assembly failed."""
+
+
+def _save_native_as(doc, path, holding=""):
+    """FreeCAD sets FileName before writing. A failed move cannot authorize Save."""
+    from . import scratchdoc
+    name, previous = doc.Name, doc.FileName
+    prior = _reference_retry(doc)
+    token = _REFERENCE_RETRIES.get(name)
+    try:
+        result = doc.saveAs(path)
+        if result is False or not scratchdoc.is_open(doc) or not _bound_to_file(doc, path):
+            raise OSError("FreeCAD did not confirm the editable file.")
+        return result
+    except Exception as error:
+        # Leave both files and any later edit untouched. Never claim a
+        # replacement document, another writer's path or a newer failure.
+        if (not scratchdoc.is_open(doc) or doc.FileName == previous
+                or _REFERENCE_RETRIES.get(name) is not token):
+            raise
+        origin = prior[2] if prior else previous
+        earlier = ()
+        if isinstance(prior, _Unconfirmed):
+            holding = prior.holding
+            earlier = prior.earlier
+        # Changing from failed B to failed C must not release B. The
+        # original A remains the link base for an eventual successful retry.
+        if previous and previous not in (origin, holding) and previous not in earlier:
+            earlier += (previous,)
+        if not _protect_reference_parent(doc, path, origin, holding=holding, earlier=earlier):
+            raise
+        raise _PrimaryWriteError(
+            "FreeCAD changed the working filename before confirming the save. "
+            "Keep this model open. Use Save As with another name and check the files.\n\n%s"
+            % error) from error
+
+
+def _check_link_sources(doc):
+    """An attempted path may contain an unrelated file or no file at all."""
+    if not _REFERENCE_RETRIES:
+        return
+    from . import scratchdoc
+    pending = {id(row.owner): row.owner for row in tuple(_REFERENCE_RETRIES.values())
+               if isinstance(row, _Unconfirmed) and row.owner is not doc
+               and scratchdoc.is_open(row.owner) and _unconfirmed(row.owner) is row}
+    if pending:
+        for ref in referenced_documents(doc):
+            if id(ref) in pending and pending[id(ref)] is ref:
+                raise RuntimeError("Save As did not finish for the linked document %s. "
+                                   "Save that document under another name before saving this model."
+                                   % ref.Label)
+
+
+def _check_primary_destination(path):
+    """An unconfirmed move must never make the previous source a free target."""
+    from . import filecmds, scratchdoc
+    for row in tuple(_REFERENCE_RETRIES.values()):
+        if (not isinstance(row, _Unconfirmed) or not scratchdoc.is_open(row.owner)
+                or _unconfirmed(row.owner) is not row):
+            continue
+        for reserved in (row.source, row.attempted, row.holding, *row.earlier):
+            if reserved and (filecmds._pack_key(path) == filecmds._pack_key(reserved)
+                             or (os.path.isfile(path) and os.path.isfile(reserved)
+                                 and os.path.samefile(path, reserved))):
+                raise _PrimaryWriteError(
+                    "A previous Save As did not finish. Preserve both files and choose another name.")
+
+
+class _ReviewWrite(RuntimeError):
+    """A disk write succeeded but it does not authorize Close."""
+
+
+class _WriteWatch:
+    """Observe this model only for the synchronous write and flag cleanup."""
+
+    def __init__(self, doc):
+        self.doc = doc
+        self.name = doc.Name
+        self.changed = False
+
+    def _markers(self):
+        doc = self.doc
+        return doc.UndoCount, doc.RedoCount, doc.Comment, doc.UnitSystem
+
+    def __enter__(self):
+        self.before = self._markers()
+        App.addDocumentObserver(self)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            App.removeDocumentObserver(self)
+        except Exception as error:
+            _fw_log("saveas.py:remove write observer", error)
+        finally:
+            self.doc = None
+
+    def slotChangedObject(self, obj, *args):
+        # A direct property assignment in an earlier finish-save callback
+        # need not change the undo counts or the document comment.
+        if self.doc is None or self.changed:
+            return
+        try:
+            if obj.Document is self.doc:
+                if args == ("SWLastPicture",):
+                    # The drawing start-save hook writes its own fallback
+                    # SVG before serialization. Match the exact view and
+                    # assigned value, never the property name alone.
+                    import sys
+                    pictures = sys.modules.get(__package__ + ".drawdocprops")
+                    if pictures is not None and pictures._writing_picture(obj):
+                        return
+                self.changed = True
+        except Exception:
+            # A deleted object may no longer expose a document.
+            self.changed = True
+
+    slotCreatedObject = slotDeletedObject = slotChangedObject
+
+    def finish(self, path):
+        doc, name = self.doc, self.name
+
+        def current():
+            return App.listDocuments().get(name) is doc and _bound_to_file(doc, path)
+
+        def unchanged():
+            return current() and self.before == self._markers() and not self.changed
+
+        try:
+            gui = Gui.getDocument(name) if App.GuiUp else None
+            if (App.GuiUp and gui is None) or not unchanged():
+                raise _ReviewWrite("The file was written, but the model changed during Save. "
+                                   "Keep it open and review your edits.")
+            if gui is not None and gui.Modified:
+                gui.Modified = False
+            if not unchanged() or (gui is not None and gui.Modified):
+                raise _ReviewWrite("The model changed while finishing Save. Review it before closing.")
+        except Exception as error:
+            # Do not mark a replacement reusing this document's name.
+            try:
+                if current():
+                    _SmartSave.dirty.add(name)
+                    if App.GuiUp:
+                        owner = Gui.getDocument(name)
+                        if owner is not None and current():
+                            owner.Modified = True
+            except Exception as restore_error:
+                _fw_log("saveas.py:retain edits", restore_error)
+            if isinstance(error, _ReviewWrite):
+                raise
+            raise _ReviewWrite("The file was written but the current edit state could not be confirmed. "
+                               "Keep the model open and check your edits.") from error
+
+
+def _save_model_as(doc, path, *, with_refs=False, first_path=""):
+    import sys
+    from . import filecmds, filelock, scratchdoc
+    if not scratchdoc.is_open(doc):
+        raise OSError("The original document closed. Open Save As again.")
+    _require_native_target(path)
+    _require_full_document(doc)
+    name, source = doc.Name, doc.FileName
+    retry = _reference_retry(doc)
+    _check_primary_destination(path)
+    if isinstance(retry, _Unconfirmed) and retry.holding and first_path != retry.holding:
+        raise _PrimaryWriteError("Use the model's Save As command to finish saving its links.")
+    protected = filecmds.is_read_only(doc)
+    same = bool(source) and filecmds._pack_key(source) == filecmds._pack_key(path)
+    if source and not same and os.path.isfile(source) and os.path.isfile(path):
+        same = os.path.samefile(source, path)
+    if same:
+        if protected or _read_only_on_disk(source):
+            raise PermissionError(filecmds.read_only_message(doc))
+        if not filelock.save_over_ok(doc):
+            raise PermissionError("The existing document was kept. Choose a new file name.")
+    if (App.listDocuments().get(name) is not doc or doc.FileName != source
+            or filecmds.is_read_only(doc) != protected or _open_elsewhere(doc, path) is not None):
+        raise OSError("A document changed during Save As. Review the destination and try again.")
+    if filelock.enabled() and filelock.held_by_other(path):
+        raise PermissionError("The destination is in use or its lock could not be verified.")
+    _require_full_document(doc)
+    # Avoid importing the full assembly UI for ordinary part saves. Only
+    # an assembly already registered on this live instance can own children.
+    assembly = sys.modules.get(__package__ + ".asmpm")
+    held = getattr(assembly, "HELD", {}).get(name)
+    managed = (held is not None and held[0] is doc
+               and (assembly.interrupted_first_save(doc)
+                    or (isinstance(retry, _Unconfirmed) and retry.holding == held[1])
+                    or (not same and filecmds._pack_key(source) == filecmds._pack_key(held[1]))))
+    # An ordinary first file has no links to rebase from a previous path,
+    # no retry to remove and no read-only protection to transfer.
+    if (not source and not managed and not protected and not with_refs
+            and not first_path and retry is None):
+        with _WriteWatch(doc) as watch:
+            with filecmds._without_session_locks(doc):
+                _save_native_as(doc, path)
+            watch.finish(path)
+        return
+    # A later Save As can receive the same finish-save edits as the
+    # first save. Keep watching until link tracking and flag cleanup
+    # finish. The held assembly writer handles its own recovery interval.
+    from contextlib import nullcontext
+    # drawings._write_first owns the first_path watch. Its error
+    # handler records the holding file and protects partial link writes.
+    # A second, inner finish() would raise before that handler runs.
+    with (nullcontext() if managed or first_path else _WriteWatch(doc)) as watch:
+        if managed:
+            saved = assembly.save_held_as(doc, path, held, with_refs)
+        else:
+            with filecmds._without_session_locks(doc):
+                if same and assembly is not None:
+                    saved = assembly.save_with_links(doc, path, lambda: doc.saveAs(path))
+                else:
+                    saved = _save_native_as(doc, path, first_path)
+        if saved is False or App.listDocuments().get(name) is not doc or not _bound_to_file(doc, path):
+            raise OSError("FreeCAD did not finish saving the document to the selected file.")
+        link_source = retry[2] if retry is not None else source
+        if not managed and not with_refs and link_source and (not same or retry is not None) and _is_assembly(doc):
+            try:
+                from . import asmpm
+                asmpm.follow_saved_assembly(doc, link_source, path)
+            except Exception as error:
+                if App.GuiUp and scratchdoc.is_open(doc):
+                    Gui.getDocument(name).Modified = True
+                    _SmartSave.dirty.add(name)
+                raise _AssemblyWrittenError(str(error)) from error
+        if retry is not None and not with_refs and _REFERENCE_RETRIES.get(name) is retry:
+            _REFERENCE_RETRIES.pop(name, None)
+        if watch is not None:
+            try:
+                watch.finish(path)
+            except _ReviewWrite:
+                # Component copies have not been committed. Preserve the
+                # link base for retry before abandoning the staged files.
+                if with_refs:
+                    _protect_reference_parent(doc, path, link_source)
+                raise
+    # Release the old session protection only on the same live document,
+    # before any reference relinking can close it and open a replacement.
+    if protected and not same and App.listDocuments().get(name) is doc:
+        try:
+            filecmds.set_read_only(doc, False, saved_from=retry.source if isinstance(retry, _Unconfirmed) else source)
+            if App.listDocuments().get(name) is doc and _bound_to_file(doc, path):
+                filelock.take(doc)
+        except Exception as error:
+            _fw_log("saveas.py:save_as read-only", error)
+
+
+def save_template(doc, path, *, with_refs=False):
     """Save As a template (SolidWorks): the document becomes the template file, so a later New starts from it."""
     if not path.lower().endswith(".fcstd"):
         path += ".FCStd"
-    doc.saveAs(path)
-    try:
-        Gui.getDocument(doc.Name).Modified = False
-    except Exception as _fw_err:
-        _fw_log("saveas.py:202", _fw_err)
+    _save_model_as(doc, path, with_refs=with_refs)
     return path
 
 
@@ -322,7 +646,7 @@ def export_option(text, default):
         return default
 
 
-def _solids(doc, writer=None):
+def _solids(doc, writer=None, *, flat_copies=None):
     """What a part export writes: the bodies (the assembly), else the visible top shapes. SolidWorks'
     Export options add the 3D Curve features and the sketches when ticked. "Flatten assembly
     hierarchy" sits under IGES assembly structure in SolidWorks and is for IGES only: a STEP export
@@ -333,7 +657,10 @@ def _solids(doc, writer=None):
         if writer not in ("step203", "step214", "step242", "partpdf") and export_option("Flatten assembly hierarchy", True):
             # x123: every instance where it sits (temporary copies, removed after the export); the dxf panel keeps
             # its objects while it is open, so it still gets the bodies themselves
-            flat = (_flatten_placed(doc, tops[0]) if writer not in (None, "partdxf", "partdwg") else None) or _flatten(tops[0])
+            flat = None
+            if flat_copies is not None and writer not in (None, "partdxf", "partdwg"):
+                flat = _flatten_placed(doc, tops[0], flat_copies)
+            flat = flat or _flatten(tops[0])
             if flat:
                 out = flat
     else:
@@ -396,12 +723,12 @@ def _flatten(asm):
 
 
 FLAT = "FWFlat"           # x123: name of the temporary placed copies of a flat assembly export
-_FLAT_STATE = {}
-_FLAT_LABEL = {}         # temporary copy's name -> the instance's own name (its Label may get a 001 suffix)
+_FLAT_LABEL = {}         # wrapper identity -> (temporary feature, original instance label)
 
 
 def _comp_label(o):
-    return _FLAT_LABEL.get(o.Name, o.Label)
+    entry = _FLAT_LABEL.get(id(o))
+    return entry[1] if entry is not None and entry[0] is o else o.Label
 
 
 def _comp_file(o):
@@ -409,10 +736,10 @@ def _comp_file(o):
     return "".join(ch if ch.isalnum() else "_" for ch in _comp_label(o)).strip("_") or "Component"
 
 
-def _flatten_placed(doc, asm):
+def _flatten_placed(doc, asm, flat_copies):
     """x123: a flat export of an assembly wrote each part once, where the part itself sits: a part used twice came
     out once (IGES / STL / 3MF / OBJ / AMF / VRML). Now one temporary copy per instance, at its place in the
-    assembly (sub-assemblies followed), named as the instance. _drop_flat removes them."""
+    assembly (sub-assemblies followed), named as the instance. The caller owns just these copies."""
     import Part
     out = []
 
@@ -452,17 +779,15 @@ def _flatten_placed(doc, asm):
     walk(asm, App.Placement(), None, 0)
     if len(out) < 2:
         return None             # nothing gained over the bodies themselves
-    try:
-        gdoc = Gui.getDocument(doc.Name)
-        _FLAT_STATE[doc.Name] = gdoc.Modified if gdoc is not None else None
-    except Exception:
-        _FLAT_STATE[doc.Name] = None
+    # The list returned to _solids may be extended with real sketches and
+    # curves. Keep the cleanup records separate from the export selection.
     temps = []
     for label, sh, src in out:
         t = doc.addObject("Part::Feature", FLAT)
+        flat_copies.append((t.Name, t))
         t.Shape = sh
         t.Label = label
-        _FLAT_LABEL[t.Name] = label
+        _FLAT_LABEL[id(t)] = (t, label)
         try:
             if t.ViewObject is not None and src.ViewObject is not None:
                 t.ViewObject.ShapeAppearance = src.ViewObject.ShapeAppearance
@@ -472,24 +797,23 @@ def _flatten_placed(doc, asm):
     return temps
 
 
-def _drop_flat(doc):
-    """x123: removes the temporary placed copies; the document is left as changed or unchanged as it was."""
-    names = [o.Name for o in doc.Objects if o.Name.startswith(FLAT) and o.TypeId == "Part::Feature"]
-    for n in names:
-        _FLAT_LABEL.pop(n, None)
+def _drop_export_features(doc, owned):
+    """Remove only this invocation's temporary objects, including on Cancel."""
+    if not owned:
+        return
+    from . import scratchdoc
+    for name, obj in reversed(owned):
+        _FLAT_LABEL.pop(id(obj), None)
         try:
-            doc.removeObject(n)
-        except Exception as _fw_err:
-            _fw_log("saveas.py:drop-flat", _fw_err)
-    was = _FLAT_STATE.pop(doc.Name, None)
-    if names and was is False:
-        try:
-            Gui.getDocument(doc.Name).Modified = False
-        except Exception as _fw_err:
-            _fw_log("saveas.py:drop-flat-modified", _fw_err)
+            # A nested dialog can close a model or reuse a feature name.
+            if scratchdoc.is_open(doc) and doc.getObject(name) is obj:
+                doc.removeObject(name)
+        except Exception as error:
+            _fw_log("saveas.py:drop-export-feature", error)
+    # Do not restore an old GUI flag. A real edit can follow the preview.
 
 
-def _split_periodic(objs, doc):
+def _split_periodic(objs, doc, owned):
     """Split periodic faces: a copy of each shape with its periodic faces cut at the half-period
     (SolidWorks writes such faces in two halves). Returns temporary objects to export, cleaned up by the caller."""
     import Part
@@ -514,6 +838,7 @@ def _split_periodic(objs, doc):
             solids = res.Solids or res.Shells or res.Faces
             new = Part.makeCompound(solids) if len(solids) != 1 else solids[0]
             tmp = doc.addObject("Part::Feature", "ExportSplit")
+            owned.append((tmp.Name, tmp))
             tmp.Shape = new
             tmp.Label = o.Label
             temps.append((o, tmp))
@@ -869,11 +1194,10 @@ def _part_product_name(doc, objs):
     return name or None
 
 
-def _name_products(doc):
-    """imp144: SolidWorks names an assembly's STEP products after the parts (Plate, Pin), FreeCAD after the
-    bodies the components link to (Body, Body). Each such body is labelled with its part's name for the
-    export; [(body, old label)] to put back after (_unname_products)."""
-    done = []
+def _name_products(doc, done=None):
+    """Use part names for STEP products and track each temporary label as it is set."""
+    if done is None:
+        done = []
     try:
         from . import asmcore as ac
     except Exception as _fw_err:
@@ -896,41 +1220,26 @@ def _name_products(doc):
             else:
                 name = os.path.splitext(os.path.basename(target.Document.FileName or ""))[0] or target.Document.Label
             if name and target.Label != name:
-                try:
-                    was = Gui.getDocument(target.Document.Name).Modified
-                except Exception:
-                    was = True
-                done.append((target, target.Label, was))
+                owner, key, old = target.Document, target.Name, target.Label
                 try:
                     target.Label = name
+                    done.append((owner, key, target, old, target.Label))
                 except Exception as _fw_err:
                     _fw_log("saveas.py:_name_products label", _fw_err)
-                    done.pop()
     return done
 
 
 def _unname_products(done):
-    clean = set()
-    for obj, label, was in reversed(done):
+    """Restore only our own labels. A label change cannot authorize clearing other edits."""
+    if not done:
+        return
+    from . import scratchdoc
+    for owner, key, obj, old, temporary in reversed(done):
         try:
-            obj.Label = label
-            if not was:
-                clean.add(obj.Document.Name)
+            if scratchdoc.is_open(owner) and owner.getObject(key) is obj and obj.Label == temporary:
+                obj.Label = old
         except Exception as _fw_err:
             _fw_log("saveas.py:_unname_products", _fw_err)
-
-    def unchanged():
-        # the label put back is no change to the part: it stays unmodified (also after the links hear of it)
-        for n in clean:
-            try:
-                if n in App.listDocuments() and Gui.getDocument(n).Modified:
-                    Gui.getDocument(n).Modified = False
-            except Exception as _fw_err:
-                _fw_log("saveas.py:_unname_products clean", _fw_err)
-    unchanged()
-    if clean:
-        QtCore.QTimer.singleShot(400, unchanged)
-        QtCore.QTimer.singleShot(1500, unchanged)
 
 
 OUTPUT_CS = "ExportOutputCS"        # fh237: Export > Output coordinate system (a coordinate system's label, "" default)
@@ -966,54 +1275,39 @@ def _placed(obj, cs=None):
     return cs.multiply(g) if cs is not None else g
 
 
-def _unit_links(doc, objs, size, labels=None, cs=None):
-    """Temporary links to objs scaled 1/size: OpenCASCADE 7.8 labels a STEP file with write.step.unit but
-    keeps the millimetre numbers, so the shapes are handed over already in the document's units.
-    The links keep the objects' names (or labels), colours and assembly structure, and are removed after
-    the export."""
+def _unit_links(doc, objs, size, owned, labels=None, cs=None):
+    """Scale STEP coordinates before export. Register each link before assigning its target."""
     links = []
-    try:
-        for i, o in enumerate(objs):
-            link = doc.addObject("App::LinkPython", "FwUnitExport")
-            _UnitLinkProxy(link)
-            link.LinkedObject = o
-            if abs(size - 1.0) > 1e-12:
-                link.ScaleVector = App.Vector(1, 1, 1) * (1.0 / size)
-            if cs is not None:
-                # fh237: the link stands where the object stands in the output coordinate system (a link's
-                # placement replaces the object's, and its offset is not scaled)
-                pl = _placed(o, cs)
-                link.Placement = App.Placement(pl.Base * (1.0 / size), pl.Rotation)
-            link.Label = labels[i] if labels and i < len(labels) else o.Label
-            try:
-                link.ViewObject.Visibility = False
-            except Exception:
-                pass
-            links.append(link)
-        doc.recompute(links)
-    except Exception as _fw_err:
-        _fw_log("saveas.py:_unit_links", _fw_err)
-        _remove_links(doc, links)
-        raise
+    for i, o in enumerate(objs):
+        link = doc.addObject("App::LinkPython", "FwUnitExport")
+        owned.append((link.Name, link))
+        _UnitLinkProxy(link)
+        link.LinkedObject = o
+        if abs(size - 1.0) > 1e-12:
+            link.ScaleVector = App.Vector(1, 1, 1) * (1.0 / size)
+        if cs is not None:
+            # fh237: the link stands where the object stands in the output coordinate system (a link's
+            # placement replaces the object's, and its offset is not scaled)
+            pl = _placed(o, cs)
+            link.Placement = App.Placement(pl.Base * (1.0 / size), pl.Rotation)
+        link.Label = labels[i] if labels and i < len(labels) else o.Label
+        try:
+            link.ViewObject.Visibility = False
+        except Exception:
+            pass
+        links.append(link)
+    doc.recompute(links)
     return links
 
 
-def _remove_links(doc, links):
-    for link in links:
-        try:
-            doc.removeObject(link.Name)
-        except Exception as _fw_err:
-            _fw_log("saveas.py:_remove_links", _fw_err)
-
-
-def _curves_object(doc, objs):
-    """fh236: both IGES boxes ticked: the edges go in the same file as the solids/surfaces, from a
-    temporary object taken out again after the export."""
+def _curves_object(doc, objs, owned):
+    """Include wireframe edges alongside IGES solids and surfaces."""
     import Part
     edges = _bspline_edges(objs, output_cs(doc))
     if not edges:
         return None
     o = doc.addObject("Part::Feature", "IGESCurves")
+    owned.append((o.Name, o))
     o.Shape = Part.makeCompound(edges)
     return o
 
@@ -1037,57 +1331,59 @@ def _keep_placement(fn):
 def _solid_export(doc, objs, path, writer):
     """STEP/IGES with SolidWorks' Export options: split periodic faces, trim accuracy, and an assembly
     saved as one file or one file per component."""
-    temps = _split_periodic(objs, doc) if export_option("Split periodic faces", True) else []
-    swap = dict((o.Name, t) for o, t in temps)
-    objs = [swap.get(o.Name, o) for o in objs]
+    single = export_option("Save all components of an assembly in one file", True)
+    parts = _component_parts(doc, objs, path, single)
+    plan = _review_split(doc, parts)
+    if plan is False:
+        return False
+    owned = []
     try:
-        groups = [(path, objs)]
-        if len(objs) > 1 and any(o.TypeId == "Assembly::AssemblyObject" for o in doc.Objects) \
-                and not export_option("Save all components of an assembly in one file", True):
-            stem, ext = os.path.splitext(path)
-            groups = [("%s-%s%s" % (stem, _comp_file(o), ext), [o]) for o in objs]
+        temps = _split_periodic(objs, doc, owned) if export_option("Split periodic faces", True) else []
+        swap = {id(o): t for o, t in temps}
+        groups = [(p, [swap.get(id(o), o) for o in group]) for p, group in parts]
+        objs = [swap.get(id(o), o) for o in objs]
 
         unit = export_unit(doc)     # units105: SolidWorks writes STEP and IGES in the document's units
         named = _part_product_name(doc, objs)
-        renamed = _name_products(doc) if writer in STEP_WRITERS else []
+        renamed = []
         cs = output_cs(doc)     # fh237: Output coordinate system
 
-        def go():
-            for p, group in groups:
+        def write_piece(p, group):
+            helpers = []
+            try:
                 if writer in STEP_WRITERS:
                     labels = [named] if named and len(group) == 1 else None
-                    # fh237: always through links placed where each object sits (in the output coordinate system when
-                    # one is picked): FreeCAD's STEP writer drops a single object's own placement
-                    links = _unit_links(doc, group, unit[1] if unit else 1.0, labels, cs or App.Placement())
-                    try:
-                        _with_static(b"write.step.unit", unit and unit[0],
-                                     lambda: _step(links or group, p, STEP_WRITERS[writer]))
-                    finally:
-                        _remove_links(doc, links)
-                elif writer == "iges" and iges_wireframe() and not iges_surfaces():
-                    _with_static(b"write.iges.unit", unit and unit[0], lambda: _iges_wireframe(group, p))
-                else:
-                    import Import
-                    curves = _curves_object(doc, group) if writer == "iges" and iges_wireframe() else None
-                    moved = _unit_links(doc, group, 1.0, None, cs) if cs is not None else []
-                    # imp144: Output as (Manifold Solid 186 / Trimmed Surface 144): FreeCAD reads its own IGES setting
-                    # only when it starts, so the choice is set on OpenCASCADE for this export
-                    try:
-                        _with_static(b"write.iges.brep.mode", iges_brep_mode(),
-                                     lambda: _with_static(b"write.iges.unit", unit and unit[0],
-                                                          lambda: Import.export((moved or group) + ([curves] if curves else []), p)))
-                    finally:
-                        _remove_links(doc, ([curves] if curves else []) + moved)
+                    # A single STEP object still needs its scaled placement.
+                    links = _unit_links(doc, group, unit[1] if unit else 1.0,
+                                        helpers, labels, cs or App.Placement())
+                    return _with_static(b"write.step.unit", unit and unit[0],
+                                        lambda: _step(links or group, p, STEP_WRITERS[writer]))
+                if writer == "iges" and iges_wireframe() and not iges_surfaces():
+                    return _with_static(b"write.iges.unit", unit and unit[0], lambda: _iges_wireframe(group, p))
+                import Import
+                curves = _curves_object(doc, group, helpers) if writer == "iges" and iges_wireframe() else None
+                moved = _unit_links(doc, group, 1.0, helpers, cs=cs) if cs is not None else []
+                items = (moved or group) + ([curves] if curves else [])
+                return _with_static(b"write.iges.brep.mode", iges_brep_mode(),
+                                    lambda: _with_static(b"write.iges.unit", unit and unit[0],
+                                                         lambda: Import.export(items, p)))
+            finally:
+                _drop_export_features(doc, helpers)
+
+        def go():
+            if plan is None:
+                if write_piece(*groups[0]) is False:
+                    raise OSError("The model export did not complete.")
+                return None
+            return _publish_parts(groups, write_piece, *plan)
         try:
-            _with_precision(lambda: _keep_placement(go))
+            if writer in STEP_WRITERS:
+                _name_products(doc, renamed)
+            return _with_precision(lambda: _keep_placement(go))
         finally:
             _unname_products(renamed)
     finally:
-        for _o, t in temps:
-            try:
-                doc.removeObject(t.Name)
-            except Exception as _fw_err:
-                _fw_log("saveas.py:487", _fw_err)
+        _drop_export_features(doc, owned)
 
 
 def iges_brep_mode():
@@ -1165,21 +1461,56 @@ def _stl_mesh(objs, dev, ang):
     return mesh
 
 
+def _stl_wire(mesh):
+    """Draw the exported triangle edges without adding features to the model."""
+    from pivy import coin
+    pts, tris = mesh.Topology
+    sep = coin.SoSeparator()
+    sep.setName("FW_StlPreview")
+    pick = coin.SoPickStyle()
+    pick.style = coin.SoPickStyle.UNPICKABLE
+    sep.addChild(pick)
+    colour = coin.SoBaseColor()
+    colour.rgb = (0.05, 0.25, 0.75)
+    sep.addChild(colour)
+    style = coin.SoDrawStyle()
+    style.lineWidth = 1
+    sep.addChild(style)
+    coords = coin.SoCoordinate3()
+    coords.point.setValues(0, len(pts), [(p.x, p.y, p.z) for p in pts])
+    sep.addChild(coords)
+    lines = coin.SoIndexedLineSet()
+    idx = []
+    for a, b, c in tris:
+        idx += [a, b, c, a, -1]
+    lines.coordIndex.setValues(0, len(idx), idx)
+    sep.addChild(lines)
+    return sep
+
+
 def _stl_info(doc, groups, binary):
     """SolidWorks' STL info box (Show STL info before file saving), with the triangles shown in the
     view first when Preview before saving file is on. True: save."""
     flags = stl_flags()
-    shown = []
+    scene = overlay = None
+    lines = []
     try:
         if flags["preview"] and doc is not None:
-            for _p, mesh in groups:
-                o = doc.addObject("Mesh::Feature", "STLPreview")
-                o.Mesh = mesh
-                if o.ViewObject is not None:
-                    o.ViewObject.DisplayMode = "Flat Lines"
-                shown.append(o.Name)
-            Gui.updateGui()
-        lines = []
+            try:
+                from pivy import coin
+                from . import scratchdoc
+                if not scratchdoc.is_open(doc) or App.ActiveDocument is not doc:
+                    raise RuntimeError("The exporting document is no longer active.")
+                scene = Gui.getDocument(doc.Name).activeView().getSceneGraph()
+                overlay = coin.SoSeparator()
+                overlay.setName("FW_StlInfoPreview")
+                for _p, mesh in groups:
+                    overlay.addChild(_stl_wire(mesh))
+                scene.addChild(overlay)
+                Gui.updateGui()
+            except Exception as error:
+                _fw_log("saveas.py:info_overlay", error)
+                lines.append("The triangle preview is unavailable.")
         for path, mesh in groups:
             size = 84 + 50 * mesh.CountFacets if binary else None
             lines.append("File: %s\nFile format: %s\nNumber of triangles: %d%s" % (
@@ -1194,11 +1525,145 @@ def _stl_info(doc, groups, binary):
         box.setDefaultButton(QtWidgets.QMessageBox.Yes)
         return box.exec_() == QtWidgets.QMessageBox.Yes
     finally:
-        for name in shown:
+        # Keep the original graph even if a callback changed the active view.
+        # Never clear Modified, which may reflect a real edit during the dialog.
+        if scene is not None and overlay is not None:
             try:
-                doc.removeObject(name)
-            except Exception as _fw_err:
-                _fw_log("saveas.py:570", _fw_err)
+                if scene.findChild(overlay) >= 0:
+                    scene.removeChild(overlay)
+            except Exception as error:
+                _fw_log("saveas.py:info_overlay_off", error)
+
+
+class _PartialComponentExport(OSError):
+    """Publication stopped after some component files were saved."""
+
+
+def _component_parts(doc, objs, path, single):
+    parts = _per_component(doc, objs, os.path.abspath(path), single)
+    # Sanitizing separate labels such as Pin A and Pin-A can give both
+    # components the same name. Reserve all genuine names before numbering.
+    reserved = {p.casefold() for p, _ in parts}
+    used, next_suffix, out = set(), {}, []
+    for p, group in parts:
+        key = p.casefold()
+        if key in used:
+            stem, ext = os.path.splitext(p)
+            n = next_suffix.get(key, 2)
+            while True:
+                p = "%s_%d%s" % (stem, n, ext)
+                n += 1
+                if p.casefold() not in reserved and p.casefold() not in used:
+                    break
+            next_suffix[key] = n
+        used.add(p.casefold())
+        out.append((p, group))
+    return out
+
+
+_COMPONENT_WRITERS = ("step203", "step214", "step242", "iges", "stl", "vrml")
+
+
+def _component_tickets(doc, parts):
+    from . import filecmds
+    source = doc.FileName if doc is not None else None
+
+    def ticket_for(target):
+        if doc is not None:
+            return _dialog_destination(doc, source, target)
+        return filecmds._pack_ticket(target, set())
+
+    tickets = {p: ticket_for(p) for p, _ in parts}
+    keys = {ticket[0] for ticket in tickets.values()}
+    if source and filecmds._pack_key(source) in keys:
+        raise ValueError("Choose a destination different from the open model.")
+    if len(keys) != len(parts):
+        raise ValueError("Two assembly components refer to the same destination.")
+    return tickets, ticket_for
+
+
+def _confirm_components(parts, tickets, ticket_for):
+    # The file picker only asked about the base name, not a sibling.
+    if len(parts) > 1:
+        for path, _ in parts:
+            if tickets[path][1] is not None:
+                if not App.GuiUp:
+                    raise FileExistsError(path)
+                if not _replace_ok(path):
+                    return False
+    for path, _ in parts:
+        if ticket_for(path) != tickets[path]:
+            raise OSError("An export destination changed. Review %s." % path)
+    return True
+
+
+def _review_split(doc, parts):
+    # No new prompt or change of destination for a single solid or VRML file.
+    if len(parts) == 1:
+        return None
+    owners = [(obj.Document, obj.Name, obj) for _, group in parts for obj in group]
+    plan = _component_tickets(doc, parts)
+    if not _confirm_components(parts, *plan):
+        return False
+    live = {id(item): item for item in App.listDocuments().values()}
+    for owner, name, obj in owners:
+        if owner is None or live.get(id(owner)) is not owner or owner.getObject(name) is not obj:
+            raise OSError("A component changed. Review the assembly and export again.")
+    return plan
+
+
+def _publish_parts(groups, write_piece, tickets, ticket_for):
+    """Finish every component before replacing the first destination."""
+    import tempfile
+    from . import asmpackgo, filecmds
+    staged, saved = [], []
+    folder = tempfile.mkdtemp(prefix=".fw-export-", dir=os.path.dirname(groups[0][0]))
+    try:
+        for path, group in groups:
+            tmp = os.path.join(folder, os.path.basename(path))
+            if os.path.lexists(tmp):
+                raise FileExistsError(tmp)
+            if write_piece(tmp, group) is False:
+                raise OSError("The export did not complete %s." % path)
+            stamp = asmpackgo._packed_stamp(tmp)
+            staged.append((path, tmp, stamp))
+            if not stamp[2]:
+                raise OSError("The export produced an empty file for %s." % path)
+
+        def check(path, tmp, stamp):
+            if ticket_for(path) != tickets[path] or asmpackgo._packed_stamp(tmp) != stamp:
+                raise OSError("The output changed during export. Review %s." % path)
+
+        if len(staged) > 1:
+            for row in staged:
+                check(*row)
+        for path, tmp, stamp in staged:
+            check(path, tmp, stamp)
+            filecmds._pack_commit(tmp, path, tickets[path], set())
+            saved.append(path)
+    except Exception as error:
+        if saved:
+            raise _PartialComponentExport(
+                "Some files were saved before export stopped. Review them before retrying.\n\n%s\n\n%s"
+                % ("\n".join(saved), error)) from error
+        raise
+    finally:
+        for path, tmp, stamp in staged:
+            try:
+                # A new POSIX destination may still share the private file.
+                # A replaced temporary path is never ours to discard.
+                info = os.lstat(tmp)
+                if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) == stamp:
+                    filecmds._pack_discard(tmp)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                _fw_log("saveas.py:component cleanup", error)
+        try:
+            os.rmdir(folder)
+        except OSError as error:
+            _fw_log("saveas.py:component staging", error)
+    return tuple(saved) if len(saved) > 1 else True
 
 
 def _stl(objs, path, doc=None):
@@ -1208,11 +1673,8 @@ def _stl(objs, path, doc=None):
     binary, _res, dev, ang = stl_settings()
     flags = stl_flags()
     scale = dict(STL_UNITS).get(flags["unit"], 1.0)
-    parts = [(path, objs)]
-    if doc is not None and len(objs) > 1 and not flags["single"] and \
-            any(o.TypeId == "Assembly::AssemblyObject" for o in doc.Objects):
-        stem, ext = os.path.splitext(path)
-        parts = [("%s-%s%s" % (stem, _comp_file(o), ext), [o]) for o in objs]
+    parts = _component_parts(doc, objs, path, flags["single"])
+    tickets, ticket_for = _component_tickets(doc, parts)
     groups = []
     for p, group in parts:
         mesh = _stl_mesh(group, dev, ang)
@@ -1227,9 +1689,10 @@ def _stl(objs, path, doc=None):
     if flags["info"] and App.GuiUp:
         if not _stl_info(doc, groups, binary):
             return False
-    for p, mesh in groups:
-        mesh.write(p, "STL" if binary else "AST")
-    return True
+    if not _confirm_components(parts, tickets, ticket_for):
+        return False
+    return _publish_parts(groups, lambda tmp, mesh: mesh.write(tmp, "STL" if binary else "AST"),
+                          tickets, ticket_for)
 
 
 TMF_UNIT, TMF_MATERIALS, TMF_APPEARANCES = "3MFUnit", "3MFIncludeMaterials", "3MFIncludeAppearances"
@@ -1353,22 +1816,38 @@ def _vrml(doc, objs, path):
     p = paths.params()
     unit = p.GetString(VRML_UNIT, "Millimeters")
     scale = dict(VRML_UNITS).get(unit, 1.0)
-    for out, group in _per_component(doc, objs, path, p.GetBool(VRML_SINGLE, True)):
-        tmp = os.path.join(tempfile.mkdtemp(prefix="fw-vrml-"), "model.wrl")
-        Gui.export(group, tmp)
-        with open(tmp, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+    parts = _component_parts(doc, objs, path, p.GetBool(VRML_SINGLE, True))
+    plan = _review_split(doc, parts)
+    if plan is False:
+        return False
+
+    def write_piece(out, group):
+        folder = tempfile.mkdtemp(prefix="fw-vrml-")
+        tmp = os.path.join(folder, "model.wrl")
+        try:
+            if Gui.export(group, tmp) is False:
+                raise OSError("VRML export did not complete.")
+            with open(tmp, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        finally:
+            try:
+                os.remove(tmp)
+                os.rmdir(folder)
+            except OSError as error:
+                _fw_log("saveas.py:vrml_tmp", error)
+        if not text.strip():
+            raise OSError("No VRML data was written.")
         if abs(scale - 1.0) > 1e-12:
             head, _nl, body = text.partition("\n")
             text = "%s\n# units: %s\nTransform {\n  scale %.9g %.9g %.9g\n  children [\n%s\n  ]\n}\n" % (
                 head, unit.lower(), scale, scale, scale, body)
         with open(out, "w", encoding="utf-8") as f:
             f.write(text)
-        try:
-            os.remove(tmp)
-        except OSError as _fw_err:
-            _fw_log("saveas.py:vrml_tmp", _fw_err)
-    return path
+
+    if plan is None:
+        write_piece(*parts[0])
+        return path
+    return _publish_parts(parts, write_piece, *plan)
 
 
 def paper_mm(name):
@@ -1491,56 +1970,19 @@ def _part_pdf(doc, path):
     return path
 
 
-def write(doc, path, writer, *, part_save_year=None):
+def write(doc, path, writer, *, part_save_year=None, with_refs=False):
     """Writes doc to path with writer; the document itself only for 'native'."""
     if writer in TEMPLATE_WRITERS:
-        return save_template(doc, path)
+        return save_template(doc, path, with_refs=with_refs)
     if writer == "asmpart":
         from . import asmaspart
         return asmaspart.write(doc, path)
     if writer == "native":
-        doc.saveAs(path)
-        try:
-            # App's save leaves the GUI document "modified" (title asterisk, Save prompt on close: ChatGPT C13-01)
-            Gui.getDocument(doc.Name).Modified = False
-        except Exception as _fw_err:
-            _fw_log("saveas.py:736", _fw_err)
+        _save_model_as(doc, path, with_refs=with_refs)
         return
-    if not App.GuiUp:
-        return _write_export(doc, path, writer, part_save_year=part_save_year)
-    # x123: an export is a copy: it left the part (or an assembly using it) marked changed, so closing asked to save
-    clean = []
-    try:
-        # a document still waiting for the clean-up of an export just before counts as unchanged
-        clean = [n for n in App.listDocuments() if Gui.getDocument(n) is not None
-                 and (not Gui.getDocument(n).Modified or _CLEAN_LATER.get(n))]
-    except Exception as _fw_err:
-        _fw_log("saveas.py:export-clean", _fw_err)
-    for n in clean:
-        _CLEAN_LATER[n] = _CLEAN_LATER.get(n, 0) + 1
-    try:
-        return _write_export(doc, path, writer, part_save_year=part_save_year)
-    finally:
-        _keep_clean(clean, False)
-        # open126: an assembly linking the exported part hears of the part's temporary objects a moment later
-        # (a queued link update): clear it again then, once
-        QtCore.QTimer.singleShot(400, lambda c=list(clean): _keep_clean(c, True))
-
-
-_CLEAN_LATER = {}       # document name -> exports whose late clean-up is still to come
-
-
-def _keep_clean(clean, late):
-    for n in clean:
-        if late:
-            _CLEAN_LATER[n] = _CLEAN_LATER.get(n, 1) - 1
-            if _CLEAN_LATER[n] <= 0:
-                _CLEAN_LATER.pop(n, None)
-        try:
-            if n in App.listDocuments() and Gui.getDocument(n).Modified:
-                Gui.getDocument(n).Modified = False
-        except Exception as _fw_err:
-            _fw_log("saveas.py:export-clean2", _fw_err)
+    # An export is a copy. Clearing a model's modified flag here or on a
+    # timer can hide genuine edits to it or another open document.
+    return _write_export(doc, path, writer, part_save_year=part_save_year)
 
 
 def _write_export(doc, path, writer, *, part_save_year=None):
@@ -1594,11 +2036,12 @@ def _write_export(doc, path, writer, *, part_save_year=None):
             import TechDrawGui
             TechDrawGui.exportPageAsSvg(page, path)
         return
-    objs = _solids(doc, writer)
+    flat_copies = []
     try:
+        objs = _solids(doc, writer, flat_copies=flat_copies)
         return _write_objs(doc, objs, path, writer)
     finally:
-        _drop_flat(doc)
+        _drop_export_features(doc, flat_copies)
 
 
 def _no_shape(o):
@@ -1621,15 +2064,20 @@ def _write_objs(doc, objs, path, writer):
     elif writer == "partdwg":
         _part_dwg(doc, objs, path)
     elif writer in ("step203", "step214", "step242", "iges"):
-        _solid_export(doc, objs, path, writer)
+        return _solid_export(doc, objs, path, writer)
     elif writer == "stl":
-        _stl(objs, path, doc)
+        # Explicit cancellation and split output names must reach Save As.
+        result = _stl(objs, path, doc)
+        if result is not True:
+            return result
     elif writer == "3mf":
         _3mf(doc, objs, path)
     elif writer == "mesh":
         _mesh_file(objs, path)
     elif writer == "vrml":
-        _vrml(doc, objs, path)
+        result = _vrml(doc, objs, path)
+        if result is False or isinstance(result, tuple):
+            return result
     elif writer == "gltf":
         import ImportGui
         ImportGui.export(objs, path)
@@ -1799,14 +2247,16 @@ class StlOptions(QtWidgets.QDialog):
         doc = App.ActiveDocument
         if doc is None:
             return None
+        flat_copies = []
         try:
-            objs = [o for o in _solids(doc, "stl") if getattr(o, "Shape", None) is not None and not o.Shape.isNull()]
+            objs = [o for o in _solids(doc, "stl", flat_copies=flat_copies)
+                    if getattr(o, "Shape", None) is not None and not o.Shape.isNull()]
             if not objs:
                 return None
             dev, ang = self.resolution()
             return _stl_mesh(objs, dev, ang)
         finally:
-            _drop_flat(doc)
+            _drop_export_features(doc, flat_copies)
 
     def _refresh_preview(self):
         try:
@@ -1828,26 +2278,8 @@ class StlOptions(QtWidgets.QDialog):
 
     def _show_overlay(self, mesh):
         try:
-            from pivy import coin
             view = Gui.ActiveDocument.ActiveView
-            pts, tris = mesh.Topology
-            sep = coin.SoSeparator()
-            sep.setName("FW_StlPreview")
-            colour = coin.SoBaseColor()
-            colour.rgb = (0.05, 0.25, 0.75)
-            sep.addChild(colour)
-            style = coin.SoDrawStyle()
-            style.lineWidth = 1
-            sep.addChild(style)
-            coords = coin.SoCoordinate3()
-            coords.point.setValues(0, len(pts), [(p.x, p.y, p.z) for p in pts])
-            sep.addChild(coords)
-            lines = coin.SoIndexedLineSet()
-            idx = []
-            for a, b, c in tris:
-                idx += [a, b, c, a, -1]
-            lines.coordIndex.setValues(0, len(idx), idx)
-            sep.addChild(lines)
+            sep = _stl_wire(mesh)
             view.getSceneGraph().addChild(sep)
             self._overlay = (view, sep)
         except Exception as error:
@@ -2560,7 +2992,39 @@ def _open_elsewhere(doc, path):
     return None
 
 
-def save_as(doc=None, path=None, label=None, mode="save", refs=None):
+def _dialog_destination(doc, source, target):
+    """Track the actual destination while the user answers further prompts."""
+    from . import filecmds, filelock, scratchdoc
+    from .asmpackgo import _packed_stamp
+    if not scratchdoc.is_open(doc) or doc.FileName != source:
+        raise OSError("The source changed. Reopen Save As.")
+    if _open_elsewhere(doc, target) is not None:
+        raise OSError("The destination is open. Choose another name for %s." % target)
+    if filelock.enabled() and filelock.held_by_other(target):
+        raise PermissionError("The destination is locked or its lock is unreadable. Choose another name for %s." % target)
+    return filecmds._pack_key(target), _packed_stamp(target) if os.path.lexists(target) else None
+
+
+def _restore_dialog_description(doc, source, pending):
+    """A refused primary save must not leave the dialog text in the source."""
+    if pending is None:
+        return
+    before, submitted = pending
+    try:
+        from . import scratchdoc
+        if not scratchdoc.is_open(doc) or doc.FileName != source:
+            App.Console.PrintWarning("FreeCAD: The document changed during Save As. Review its description.\n")
+            return
+        if (doc.Comment or "") == submitted:
+            # Another field might have changed during a callback. Do not
+            # clear Modified, undo a transaction, or touch a newer comment.
+            doc.Comment = before
+    except Exception as error:
+        _fw_log("saveas.py:restore description", error)
+        App.Console.PrintWarning("FreeCAD: Could not restore the document description. Please check it.\n")
+
+
+def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepted=None, _first_writer=None):
     """Save As: shows the box (or uses path and the type label, for checks) and writes the file.
     mode: "save", "copy" (Save as copy and continue) or "copy_open" (Save as copy and open); refs: (prefix,
     suffix) for Include all referenced components (both given by the box when it is shown).
@@ -2569,24 +3033,35 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None):
     if doc is None:
         return None
     interactive = path is None
+    old_file = doc.FileName
     open_pdf = False
     part_save_year = None
     if path is None:
-        box, types = save_dialog(doc)
-        if not box.exec():
+        owner = doc.Name
+        if _accepted is None:
+            box, types = save_dialog(doc)
+            initial_description = box.description.text()
+            if not box.exec():
+                return None
+        else:
+            # The first-save dialog already ran. Preserve the originally
+            # displayed description, not the submitted value as a new default.
+            box, types = _accepted
+            origin = getattr(box, "_fw_first_source", None)
+            if origin is None or origin[:2] != (id(doc), old_file):
+                return None
+            initial_description = origin[2]
+        files = box.selectedFiles()
+        if App.listDocuments().get(owner) is not doc or doc.FileName != old_file or not files:
             return None
-        path = box.selectedFiles()[0]
+        selected_path = path = files[0]
         label = box.selectedNameFilter()
+        mode_id = box.save_mode.checkedId()
+        if mode_id not in (0, 1, 2) or not any(t[0] == label for t in types):
+            QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", "Select a file type and save mode.")
+            return None
         part_save_year = getattr(box, "part_save_year", None)
-        mode = ("save", "copy", "copy_open")[box.save_mode.checkedId()]
-        if SHOW_PDF_AFTER and not box.show_pdf.isHidden():
-            open_pdf = box.show_pdf.isChecked()
-            _fw_params().SetBool(SHOW_PDF_PARAM, open_pdf)
-        try:
-            if box.description.text() != (doc.Comment or ""):
-                doc.Comment = box.description.text()        # SolidWorks' Description, kept with the file
-        except Exception as _fw_err:
-            _fw_log("saveas.py:1083", _fw_err)
+        mode = ("save", "copy", "copy_open")[mode_id]
         if box.include_refs.isChecked():
             refs = (box.affix.text() if box.add_prefix.isChecked() else "",
                     box.affix.text() if box.add_suffix.isChecked() else "")
@@ -2595,6 +3070,15 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None):
     entry = next((t for t in types if t[0] == label), types[0])
     if not any(path.lower().endswith("." + e.lower()) for e in entry[1]):
         path += "." + entry[1][0]
+    if entry[2] in ("native", "asmpart") or entry[2] in TEMPLATE_WRITERS:
+        try:
+            _require_native_target(path)
+        except ValueError as error:
+            if interactive:
+                QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", str(error))
+            else:
+                App.Console.PrintWarning("FreeCAD: Save As: %s\n" % error)
+            return None
     other = _open_elsewhere(doc, path)
     if other is not None:
         # save115: SolidWorks will not save over a file that is open: it wrote over the open document's file
@@ -2615,48 +3099,180 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None):
         if path is None:
             return None
         entry = next((t for t in types if t[1][0] == "dxf"), entry)
-    if entry[2] == "asmpart":
-        # asmaspart-050: the Save Assembly as Part PropertyManager writes the part on OK; the assembly stays as it is
-        from . import asmaspart
-        asmaspart.write(doc, path)
-        remember_folder(path)
-        return path
-    old_file = doc.FileName
+    pending_description = None
+    after_save = None
+    prepared = None
+    incomplete_parent = None
+    retry = _reference_retry(doc)
     try:
+        ticket = None
+        if interactive and (path != selected_path or refs is not None):
+            # Qt can only confirm its own selection. A format suffix or a
+            # DWG-to-DXF fallback may point at an entirely different file.
+            ticket = _dialog_destination(doc, old_file, path)
+            if path != selected_path and ticket[1] is not None:
+                if not _replace_ok(path):
+                    return None
+                if _dialog_destination(doc, old_file, path) != ticket:
+                    raise OSError("The destination changed. Review the file and try again.")
+        copy_row = None
         if mode in ("copy", "copy_open") and (entry[2] == "native" or entry[2] in TEMPLATE_WRITERS):
-            doc.saveCopy(path)          # fh212: a template saved as a copy left the document on the template file
+            # A copy does not use the native Save As writer. Apply the same
+            # destination and completeness checks as for copied components.
+            copy_row = (doc, old_file, path, False, _reference_ticket(doc, path, False))
+        if refs is not None and entry[2] != "asmpart":
+            ref_rows = _component_plan(doc, os.path.dirname(os.path.abspath(path)), refs[0], refs[1],
+                                       (old_file, path))
+            if ref_rows is None:
+                return None
+            if ticket is not None and _dialog_destination(doc, old_file, path) != ticket:
+                raise OSError("The main destination changed while choosing references. Reopen Save As.")
+            if doc.FileName != old_file or _open_elsewhere(doc, path) is not None:
+                raise OSError("The main destination changed during Save As.")
+            if ref_rows and mode == "save" and (entry[2] == "native" or entry[2] in TEMPLATE_WRITERS):
+                # saveCopy can mark the parent modified. Serialize components
+                # first, but leave the final destinations alone until the main
+                # write succeeds. Never clear a later edit to force a reopen.
+                if ticket is None:
+                    ticket = _dialog_destination(doc, old_file, path)
+                prepared = {}
+                _stage_references(ref_rows, prepared)
+                if _dialog_destination(doc, old_file, path) != ticket:
+                    raise OSError("The main destination changed while preparing components.")
+        # Reference planning can ask questions, cancel, or reject a target.
+        # Do not change the model description while these choices are pending.
+        if interactive:
+            description = box.description.text()
+            if _accepted is not None and _first_writer is None and copy_row is None:
+                # Exporting a held model must leave its pending source metadata alone.
+                description = initial_description
+            if description != initial_description:
+                current = doc.Comment or ""
+                if current != initial_description and current != description:
+                    raise OSError("The document description changed. Review it and reopen Save As.")
+                if current != description:
+                    # Even an exact native filename with no reference copies
+                    # can change while Comment notifies document observers.
+                    if ticket is None and (entry[2] == "native" or entry[2] in TEMPLATE_WRITERS):
+                        ticket = _dialog_destination(doc, old_file, path)
+                    pending_description = (current, description)
+                    doc.Comment = description
+                    if ticket is not None and _dialog_destination(doc, old_file, path) != ticket:
+                        raise OSError("The destination changed while updating the description. Reopen Save As.")
+            if SHOW_PDF_AFTER and not box.show_pdf.isHidden():
+                open_pdf = box.show_pdf.isChecked()
+                _fw_params().SetBool(SHOW_PDF_PARAM, open_pdf)
+        if entry[2] == "asmpart":
+            # asmaspart-050: the Save Assembly as Part PropertyManager writes the part on OK; the assembly stays as it is
+            from . import asmaspart
+            asmaspart.write(doc, path)
+            remember_folder(path)
+            return path
+        if copy_row is not None:
+            if _write_references([copy_row]) is False:
+                raise OSError("The copy was not saved.")
+        elif _first_writer is not None:
+            if mode != "save" or (entry[2] != "native" and entry[2] not in TEMPLATE_WRITERS):
+                raise ValueError("Choose an editable file before saving the document.")
+            if _first_writer(doc, path) is False:
+                raise OSError("The editable file was not saved.")
+        elif refs is not None and (entry[2] == "native" or entry[2] in TEMPLATE_WRITERS):
+            if write(doc, path, entry[2], with_refs=bool(ref_rows)) is False:
+                raise OSError("The file was not saved.")
         elif entry[2] in ("partdxf", "partdwg") and interactive and _part_dxf_panel(doc, path, entry[2] == "partdwg"):
             return path         # dxf90: written by the DXF / DWG Output PropertyManager's Cleanup > Save
         elif entry[1] == ("sldprt",) and part_save_year is not None:
-            write(doc, path, entry[2], part_save_year=part_save_year)
+            if write(doc, path, entry[2], part_save_year=part_save_year) is False:
+                raise OSError("The file was not saved.")
         else:
-            write(doc, path, entry[2])
+            result = write(doc, path, entry[2])
+            if result is False:
+                if entry[2] in _COMPONENT_WRITERS:
+                    # Cancel can leave an older file or a matching component
+                    # in the folder. Neither authorizes the remaining writes.
+                    _restore_dialog_description(doc, old_file, pending_description)
+                    return None
+                raise OSError("The file was not saved.")
+            if entry[2] in _COMPONENT_WRITERS and isinstance(result, tuple):
+                # Split export never wrote the selected base file. Return
+                # and open an actual component, even if an older base exists.
+                path = result[0]
+                App.Console.PrintMessage("Saved %d component files starting with %s.\n" % (len(result), path))
             # er102: a writer that fails without saying so (PDF into a folder that cannot be made) is caught here
             if entry[2] in WRITERS_CHECKED and not _written(path):
                 raise RuntimeError("the file was not written")
+        # The primary file already contains the new value. Failure to
+        # write another component or reopen a copy cannot undo that save.
+        if _accepted is not None and _first_writer is None and copy_row is not None:
+            # The new copy keeps the submitted value. The original still needs Save As.
+            _restore_dialog_description(doc, old_file, pending_description)
+        pending_description = None
+        native_written = entry[2] == "native" or entry[2] in TEMPLATE_WRITERS
         if refs is not None:
-            before = old_file if mode == "save" else doc.FileName
-            copies = save_referenced(doc, os.path.dirname(path), refs[0], refs[1])
+            after_save = ("FreeWorks could not finish saving or linking the referenced components. "
+                          "Some copies may already exist. Check the files and links before retrying.")
+            before = retry[2] if retry else old_file
+            if mode != "save":
+                before = doc.FileName
+            if native_written and ref_rows and mode == "save":
+                incomplete_parent = (doc, path, before)
+            if native_written:
+                from . import asmpackgo
+                primary_stamp = asmpackgo._packed_stamp(path) if ref_rows else None
+            copies = (_write_references(ref_rows, prepared=prepared) if prepared is not None
+                      else _write_references(ref_rows))
             if copies:
-                _relink_copies(copies + [(doc, before, path)])
-                if mode == "save":
-                    doc = _reopen(doc, path) or doc
-        if mode == "save" and entry[2] == "native":
-            try:            # open110: SolidWorks: Save As of a read-only document makes the new file, writable
-                from . import filecmds
-                if filecmds.is_read_only(doc):
-                    filecmds.set_read_only(doc, False)
-            except Exception as _fw_err:
-                _fw_log("saveas.py:save_as read-only", _fw_err)
+                if native_written:
+                    if asmpackgo._packed_stamp(path) != primary_stamp:
+                        raise OSError("The main file changed while copying components. Check the file before reopening.")
+                    _relink_copies(copies + [(doc, before, path)])
+                    if mode == "save":
+                        after_save = "FreeWorks could not reopen the saved model. Check the files and links."
+                        doc = _reopen(doc, path)
+                        incomplete_parent = None
+                else:
+                    # Only the FCStd component copies have editable links.
+                    _relink_copies(copies)
+        if native_written or refs is not None:
+            after_save = "FreeWorks could not remember the save location."
         remember_folder(path)
         if open_pdf and entry[2] in PDF_WRITERS:
             show_pdf(path)              # Show PDF after saving
         if mode == "copy_open":
-            if entry[2] == "native" or entry[2] in TEMPLATE_WRITERS:
-                App.openDocument(path)
+            if native_written:
+                after_save = "FreeWorks could not open the saved copy. Try opening the file directly."
+                from . import scratchdoc
+                opened = App.openDocument(path)
+                if not scratchdoc.is_open(opened) or not _bound_to_file(opened, path):
+                    raise OSError("The saved copy did not open as a complete model.")
             else:
                 _open_export(path)      # sv107: an exported copy opens as SolidWorks opens it (imported)
     except Exception as error:
+        if isinstance(error, _PrimaryWriteError):
+            _restore_dialog_description(doc, old_file, pending_description)
+            QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", "%s\n\n%s" % (path, error))
+            return None
+        if incomplete_parent and _protect_reference_parent(*incomplete_parent):
+            after_save += (" The open model still uses its original components. "
+                           "Use Save As again and review Include all referenced components.")
+        if isinstance(error, _ReviewWrite):
+            # The saved description is already on disk. Leave the live value alone.
+            pending_description = None
+            after_save = "Keep the model open and review your edits before closing."
+        if isinstance(error, _AssemblyWrittenError):
+            pending_description = None
+            after_save = ("FreeWorks could not finish connecting the assembly components. "
+                          "Keep the original files and check the links before closing or saving again.")
+        _restore_dialog_description(doc, old_file, pending_description)
+        if isinstance(error, _PartialComponentExport):
+            QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", str(error))
+            return None
+        if after_save is not None:
+            # The operation is incomplete, but the main write already succeeded.
+            # Do not invite a second write over a valid output.
+            QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save As", (
+                "The main file was saved to %s.\n\n%s\n\n%s" % (path, after_save, error)))
+            return None
         try:
             from swfiles.save import NotWritable
         except Exception as _fw_err:
@@ -2678,6 +3294,9 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None):
             "%s was not saved. Check that the folder can be written to and that the file is not open in another "
             "program.\n\n%s" % (os.path.basename(path), error)))
         return None
+    finally:
+        if prepared:
+            _discard_reference_stages(prepared)
     if (entry[2] == "native" and mode != "copy") or entry[2] in TEMPLATE_WRITERS:
         _add_recent(path)       # startup-1120 N8 (filehandling88: a copy not opened is not a recent document)
     return path
@@ -2756,35 +3375,26 @@ def referenced_documents(doc):
 
 
 def _relink_copies(written):
-    """written: [(document, its file before, the copy written)]. Each copy's links to another
-    document that was copied point at that copy (relative), as SolidWorks' Save As with references
-    makes the new assembly use the new parts. The original files are not changed."""
-    try:
-        from . import asmpackgo
-    except Exception:
-        return
-    mapping = {os.path.normpath(old): os.path.normpath(new) for _d, old, new in written if old}
-    if not mapping:
-        return
-    for _d, old, new in written:
-        for src in (os.path.dirname(new), os.path.dirname(old) if old else None):
-            if src:
-                m = dict(mapping)
-                m["__src_dir__"] = src
-                try:
-                    asmpackgo.relink(new, m)
-                except Exception as error:
-                    App.Console.PrintWarning("FreeCAD: %s keeps its old links: %s\n" % (os.path.basename(new), error))
+    """Use the same error handling as the Advanced table for every copied model."""
+    _relink_kept(written, ())
 
 
 def _reopen(doc, path):
-    """The document saved under its new name opens again from it, on the renamed copies."""
-    try:
-        App.closeDocument(doc.Name)
-        return App.openDocument(path)
-    except Exception as error:
-        App.Console.PrintWarning("FreeCAD: %s not opened again: %s\n" % (os.path.basename(path), error))
-        return None
+    """Reopen only the original, saved and still unmodified document."""
+    from . import scratchdoc
+    if not scratchdoc.is_open(doc) or not _bound_to_file(doc, path):
+        raise OSError("The original document or file changed during Save As.")
+    gui = Gui.getDocument(doc.Name) if App.GuiUp else None
+    if gui is not None and gui.Modified:
+        raise OSError("The document changed during Save As. Save your edits before reopening.")
+    name = doc.Name
+    closed = App.closeDocument(name)
+    if closed is False or name in App.listDocuments() or _open_elsewhere(None, path) is not None:
+        raise OSError("The document is still open or has been replaced. Check the open models.")
+    opened = App.openDocument(path)
+    if not scratchdoc.is_open(opened) or not _bound_to_file(opened, path):
+        raise OSError("Could not reopen the complete model from its new location.")
+    return opened
 
 
 def _replace_ok(target):
@@ -2800,23 +3410,187 @@ def _replace_ok(target):
         return False
 
 
-def save_referenced(doc, folder, prefix="", suffix=""):
-    """Include all referenced components: a copy of each referenced document beside the file, with
-    the prefix and suffix on its name. Returns the paths written."""
-    written = []
+def _reference_target(folder, base):
+    if not folder.strip() or not base.strip() or base.endswith((" ", ".")) or any(
+            ch in '\\/:*?"<>|' or ord(ch) < 32 for ch in base):
+        raise ValueError("Choose a folder and a file name without a path or reserved characters.")
+    if not base.lower().endswith(".fcstd"):
+        base += ".FCStd"
+    _require_native_target(base)
+    return os.path.abspath(os.path.join(folder, base))
+
+
+def _reference_ticket(doc, target, primary):
+    from . import filecmds, filelock, scratchdoc
+    _require_native_target(target)
+    if not scratchdoc.is_open(doc):
+        raise RuntimeError("A selected document closed. Reopen Save As.")
+    _check_primary_destination(target)
+    pending = _unconfirmed(doc)
+    if primary and pending and pending.holding:
+        raise _PrimaryWriteError("Use the model's Save As command to finish saving its links.")
+    # A lightweight part may only contain objects needed to display its assembly.
+    # The plan skips unchanged links. Every other row must produce a complete FCStd.
+    _require_full_document(doc)
+    if filelock.enabled() and filelock.held_by_other(target):
+        raise PermissionError("The destination is locked or its lock is unreadable. Choose another name for %s." % target)
+    key = filecmds._pack_key(target)
+    if primary and key == filecmds._pack_key(doc.FileName):
+        if filecmds.is_read_only(doc) or _open_elsewhere(doc, target) is not None:
+            raise OSError("Choose another name for the open or read-only document.")
+        from .asmpackgo import _packed_stamp
+        return key, _packed_stamp(target) if os.path.lexists(target) else None
+    return filecmds._pack_ticket(target, set())
+
+
+def _check_reference_row(row):
+    d, old, target, primary, ticket = row
+    if _reference_ticket(d, target, primary) != ticket or d.FileName != old:
+        raise OSError("A document or target changed during Save As. Reopen the dialog.")
+
+
+def _reference_plan(choices, reserved=()):
+    """Check every destination and ask about replacements before writing any row."""
+    from . import filecmds
+    seen = {filecmds._pack_key(path) for path in reserved if path}
+    rows = []
+    for doc, folder, base, primary in choices:
+        target = _reference_target(folder, base)
+        key = filecmds._pack_key(target)
+        if not primary and key == filecmds._pack_key(doc.FileName):
+            # Skipping an unchanged component normally bypasses the row
+            # checks. An unconfirmed path is not a usable original.
+            if _unconfirmed(doc):
+                raise _PrimaryWriteError("Use Save As with a fresh name for %s before keeping this link."
+                                         % doc.Label)
+            continue  # use the original component without rewriting it
+        if key in seen:
+            raise ValueError("More than one file would use %s. Choose different names." % target)
+        seen.add(key)
+        rows.append((doc, doc.FileName, target, primary, _reference_ticket(doc, target, primary)))
+    for doc, old, target, primary, ticket in rows:
+        if ticket[1] is not None and not _replace_ok(target):
+            return None
+    # The ordinary Include References path writes the main file after this plan.
+    # A late lock or replacement during a prompt must stop it before that write.
+    for row in rows:
+        _check_reference_row(row)
+    return rows
+
+
+def _component_plan(doc, folder, prefix, suffix, reserved=()):
+    choices = []
     for ref in referenced_documents(doc):
-        name = prefix + (os.path.splitext(os.path.basename(ref.FileName))[0] if ref.FileName else ref.Label) + suffix
-        target = os.path.join(folder, name + ".FCStd")
-        if ref.FileName and os.path.normpath(ref.FileName) == os.path.normpath(target):
-            continue        # no prefix or suffix and the same folder: the file itself
-        if os.path.exists(target) and not _replace_ok(target):
-            continue        # fh232: a file of that name already there is replaced only when the user says so
+        base = os.path.splitext(os.path.basename(ref.FileName))[0] if ref.FileName else ref.Label
+        choices.append((ref, folder, prefix + base + suffix, False))
+    return _reference_plan(choices, reserved)
+
+
+def _stage_references(rows, staged):
+    """Serialize beside the final targets without committing any component."""
+    from . import asmpackgo, filecmds
+    for row in rows:
+        _check_reference_row(row)
+        d, old, target, primary, ticket = row
+        if primary:
+            continue
+        tmp = filecmds._pack_pending(target)
+        with filecmds._without_session_locks(d):
+            if d.saveCopy(tmp) is False or not os.path.getsize(tmp):
+                raise OSError("Could not save the copy of %s." % d.Label)
+        staged[target] = (tmp, asmpackgo._packed_stamp(tmp))
+    for row in rows:
+        _check_reference_row(row)
+
+
+def _discard_reference_stages(staged):
+    """Leave an unrecognized or changed staging file for inspection."""
+    from . import asmpackgo, filecmds
+    for tmp, stamp in staged.values():
         try:
-            ref.saveCopy(target)
-            written.append((ref, ref.FileName, target))
-        except Exception as error:
-            App.Console.PrintWarning("FreeCAD: %s not copied: %s\n" % (ref.Label, error))
-    return written
+            if asmpackgo._packed_stamp(tmp) == stamp:
+                filecmds._pack_discard(tmp)
+        except OSError as error:
+            _fw_log("saveas.py:reference staging", error)
+    staged.clear()
+
+
+def _write_references(rows, *, prepared=None):
+    """Commit validated copies and handle a primary selected in the Advanced table last."""
+    from . import asmpackgo, filecmds
+    staged = {} if prepared is None else prepared
+    try:
+        if prepared is None:
+            _stage_references(rows, staged)
+        for row in rows:
+            _check_reference_row(row)
+            if not row[3]:
+                tmp, stamp = staged[row[2]]
+                if asmpackgo._packed_stamp(tmp) != stamp:
+                    raise OSError("A component copy changed before it could be saved.")
+        for row in sorted(rows, key=lambda item: item[3]):
+            _check_reference_row(row)
+            d, old, target, primary, ticket = row
+            if primary:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                _save_model_as(d, target, with_refs=len(rows) > 1)
+            else:
+                tmp, stamp = staged[target]
+                if asmpackgo._packed_stamp(tmp) != stamp:
+                    raise OSError("A component copy changed while saving references.")
+                filecmds._pack_commit(tmp, target, ticket, set())
+                staged.pop(target)
+                if os.name != "nt" and ticket[1] is None:
+                    # POSIX uses a new hard link to publish an unoccupied target.
+                    if os.path.samefile(tmp, target):
+                        filecmds._pack_discard(tmp)
+        return [(d, old, target) for d, old, target, primary, ticket in rows]
+    finally:
+        if staged:
+            _discard_reference_stages(staged)
+
+
+def save_referenced(doc, folder, prefix="", suffix=""):
+    """Copy referenced components without rewriting an unchanged or open source."""
+    rows = _component_plan(doc, folder, prefix, suffix, (doc.FileName,))
+    return _write_references(rows) if rows else []
+
+
+def _save_table(dialog, choices):
+    written = []
+    incomplete_parent = None
+    try:
+        retry = _reference_retry(dialog.doc)
+        rows = _reference_plan(choices)
+        if rows is None:
+            return False
+        if not rows:
+            raise ValueError("Select a document or choose a new component name.")
+        copies = _write_references(rows)
+        written = [target for d, old, target in copies]
+        dialog.written = written
+        kept = [d.FileName for d in dialog.docs[1:] if d.FileName and
+                not any(d is saved for saved, old, target in copies)]
+        main = next((target for d, old, target in copies if d is dialog.doc), None)
+        if main and (len(copies) > 1 or kept):
+            if retry:
+                copies = [(d, retry[2] if d is dialog.doc else old, target)
+                          for d, old, target in copies]
+            source = next(old for d, old, target in copies if d is dialog.doc)
+            incomplete_parent = (dialog.doc, main, source)
+        _relink_kept(copies, kept)
+        if incomplete_parent:
+            dialog.doc = _reopen(dialog.doc, main)
+        return True
+    except Exception as error:
+        detail = str(error)
+        if incomplete_parent and _protect_reference_parent(*incomplete_parent):
+            detail += "\n\nUse Save As again and review the component locations."
+        if written:
+            detail = ("The files were saved, but FreeWorks could not finish updating or opening them. "
+                      "Check the files and links before retrying.\n\n%s\n\n%s" % ("\n".join(written[:6]), detail))
+        QtWidgets.QMessageBox.warning(dialog, "Save As with References", detail)
+        return False
 
 
 class AdvancedSaveDialog(QtWidgets.QDialog):
@@ -2866,29 +3640,12 @@ class AdvancedSaveDialog(QtWidgets.QDialog):
                 self.table.item(r, 2).setText(path)
 
     def accept(self):
-        copies, main = [], None
-        for r, d in enumerate(self.docs):
-            if self.table.item(r, 0).checkState() != Qt.Checked:
-                continue
-            target = os.path.join(self.table.item(r, 2).text(), self.table.item(r, 1).text() + ".FCStd")
-            before = d.FileName
-            try:
-                if d is self.doc:
-                    d.saveAs(target)
-                    main = target
-                else:
-                    d.saveCopy(target)
-                self.written.append(target)
-                copies.append((d, before, target))
-            except Exception as error:
-                App.Console.PrintWarning("FreeCAD: %s not saved: %s\n" % (d.Label, error))
-        # the new files use each other (the assembly its renamed parts, a part made in context the
-        # renamed part it references), and the document goes on from its new file; an unticked
-        # document stays the one they use (its link was left pointing beside the new file)
-        _relink_kept(copies, [d.FileName for d in self.docs[1:] if d.FileName and d not in [c[0] for c in copies]])
-        if main is not None and len(copies) > 1:
-            self.doc = _reopen(self.doc, main) or self.doc
+        choices = [(d, self.table.item(r, 2).text(), self.table.item(r, 1).text(), d is self.doc)
+                   for r, d in enumerate(self.docs) if self.table.item(r, 0).checkState() == Qt.Checked]
+        if not _save_table(self, choices):
+            return False
         super().accept()
+        return True
 
 
 REFS_TABLE_PARAM = "SaveAsRefsTable"     # SolidWorks' full Save As with References table (off by default)
@@ -3080,61 +3837,38 @@ class RefsSaveDialog(QtWidgets.QDialog):
 
     # ------------------------------------------------------------ Save
     def accept(self):
-        clash = self.clashes()
-        if clash:
-            QtWidgets.QMessageBox.warning(self, "Save As with References",
-                                          "Two files would be saved as %s.\nGive them different names or folders." % clash[0])
+        choices = [(d, self.table.item(r, self.NEW_FOLDER).text(),
+                    self.table.item(r, self.NEW_NAME).text(), d is self.doc)
+                   for r, d in enumerate(self.docs) if self.ticked(r)]
+        if not _save_table(self, choices):
             return False
-        copies, main = [], None
-        for r, d in enumerate(self.docs):
-            if not self.ticked(r) or (r > 0 and self.unchanged(r)):
-                continue        # left as it is: the saved files keep using it
-            target = self.target(r)
-            if r > 0 and os.path.exists(target) and not _replace_ok(target):
-                continue
-            before = d.FileName
-            try:
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                if d is self.doc:
-                    d.saveAs(target)
-                    main = target
-                else:
-                    d.saveCopy(target)
-                self.written.append(target)
-                copies.append((d, before, target))
-            except Exception as error:
-                App.Console.PrintWarning("FreeCAD: %s not saved: %s\n" % (d.Label, error))
-        kept = [d.FileName for r, d in enumerate(self.docs)
-                if r > 0 and d.FileName and d not in [c[0] for c in copies]]
-        _relink_kept(copies, kept)
-        if main is not None and (len(copies) > 1 or kept):
-            self.doc = _reopen(self.doc, main) or self.doc
         super().accept()
         return True
 
 
 def _relink_kept(copies, kept):
-    """As _relink_copies, and the copies' links to a document that was not copied (left as it is,
-    or unticked) point at that original from the copy's folder, as SolidWorks' saved assembly keeps
-    using it. Only the copies are written; the originals are not changed."""
-    try:
-        from . import asmpackgo
-    except Exception:
-        return
+    """Update FCStd links. Stop on the first failure so a stale copy is never reopened automatically."""
+    from . import asmpackgo, filelock, scratchdoc
     mapping = {os.path.normpath(old): os.path.normpath(new) for _d, old, new in copies if old}
     for path in kept:
         mapping.setdefault(os.path.normpath(path), os.path.normpath(path))
     if not mapping:
         return
-    for _d, old, new in copies:
-        for src in (os.path.dirname(new), os.path.dirname(old) if old else None):
-            if src:
-                m = dict(mapping)
-                m["__src_dir__"] = src
-                try:
-                    asmpackgo.relink(new, m)
-                except Exception as error:
-                    App.Console.PrintWarning("FreeCAD: %s keeps its old links: %s\n" % (os.path.basename(new), error))
+    stamps = {new: asmpackgo._packed_stamp(new) for _d, _old, new in copies}
+    for owner, old, new in copies:
+        if (not scratchdoc.is_open(owner)
+                or (owner.FileName != old and not _bound_to_file(owner, new))
+                or _open_elsewhere(owner, new) is not None
+                or (filelock.enabled() and filelock.held_by_other(new))
+                or asmpackgo._packed_stamp(new) != stamps[new]):
+            raise OSError("A source or destination changed while updating links in %s." % new)
+        # Both folders can contain a referenced part with the same name.
+        links = dict(mapping)
+        links["__src_dir__"] = os.path.dirname(old or new)
+        try:
+            asmpackgo.relink(new, links, owner=owner)
+        except Exception as error:
+            raise OSError("Could not update links in %s. %s" % (new, error)) from error
 
 
 def _kind_of(d):
@@ -3965,11 +4699,17 @@ def missing_parts(path):
     return sorted({w for w in wanted if w and w not in names})
 
 
-def _tell_missing_parts(path):
+def _tell_missing_parts(path, doc=None):
     """save116: a file whose shape data is missing opened as an empty model with no word: say it is damaged."""
     gone = missing_parts(path)
     if not gone:
         return
+    if doc is not None:
+        try:
+            from . import filecmds
+            filecmds.set_read_only(doc, True, protect=True)
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: could not protect the opened document. %s\n" % error)
     msg = ("Some of %s could not be read: the file is damaged (%d of its parts %s missing). Keep what was read "
            "with Save As under a new name." % (os.path.basename(path), len(gone), "is" if len(gone) == 1 else "are"))
     App.Console.PrintWarning("FreeCAD: %s Missing: %s\n" % (msg, ", ".join(gone)))
@@ -3995,7 +4735,7 @@ def open_file(path, mode="Resolved", speedpak=False, skip_hidden=False, configur
     doc = _open_file(path, mode, speedpak, skip_hidden, configuration=configuration)
     if doc is not None and _native(path):
         _open_choices(doc, configuration, display_state, read_only)
-        _tell_missing_parts(path)
+        _tell_missing_parts(path, doc)
         _missing_models(doc, path)
     if doc is not None:
         try:
@@ -4070,7 +4810,7 @@ def _opened_newer(doc, path):
         _fw_log("saveas.py:own examples", _fw_err)
     try:
         from . import filecmds
-        filecmds.set_read_only(doc, True)
+        filecmds.set_read_only(doc, True, protect=True)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: %s could not be made read-only: %s\n" % (doc.Label, error))
     v = App.Version()
@@ -4713,7 +5453,33 @@ class SaveAsCommand:
                 "CmdType": "ForEdit"}       # extapps77: also while a sketch is open, as SolidWorks
 
     def Activated(self):
-        QtCore.QTimer.singleShot(0, save_as)
+        # Menus defer the dialog until the action returns. A tab change in
+        # between must never redirect this request to another document.
+        doc = App.ActiveDocument
+        if doc is None:
+            return
+        source = doc.FileName
+
+        def run():
+            try:
+                from . import scratchdoc
+                if (App.ActiveDocument is not doc or not scratchdoc.is_open(doc)
+                        or doc.FileName != source):
+                    App.Console.PrintWarning("FreeCAD: the document changed. Choose Save As again.\n")
+                    return
+                pending = _unconfirmed(doc)
+                if scratchdoc.pending_first_save(doc) or (pending and pending.holding):
+                    # Use the same holding-file checks, copy semantics and
+                    # drawing link updates as Save, Save All and Close.
+                    from . import drawings
+                    drawings.save_as_first(doc)
+                else:
+                    save_as(doc)
+            except Exception as error:
+                _fw_log("saveas.py:SaveAsCommand", error)
+                App.Console.PrintError("FreeCAD: Save As: %s\n" % error)
+
+        QtCore.QTimer.singleShot(0, run)
 
     def IsActive(self):
         return App.ActiveDocument is not None
@@ -4743,7 +5509,8 @@ SMART_SAVE = "SmartSavePrompts"         # param, default on (SolidWorks 2026)
 
 
 _ASM = {}       # document name: holds an assembly (cached: read on every property change)
-_LATER = []     # (document name, cosmetic) changes, sorted right after the change (not inside it)
+_LATER = {}     # one pending appearance notification per live document
+_CLEAN_OWNER = {}   # name -> owner, file and metadata at last confirmed clean state
 
 
 def _is_assembly(doc):
@@ -4764,33 +5531,55 @@ class _SmartSave(object):
         return paths.params().GetBool(SMART_SAVE, True)
 
     # App side
+    def slotChangedDocument(self, doc, prop=None, *_):
+        # Document comments, units and configuration Meta can change without
+        # an individual object notification or an additional Undo step.
+        try:
+            name = doc.Name
+            _SmartSave.dirty.add(name)
+            owner = _CLEAN_OWNER.get(name)
+            if (prop in ("Comment", "Meta") and owner and owner[0] is doc
+                    and owner[1] == doc.FileName and not getattr(doc, "Restoring", False)
+                    and _is_assembly(doc)):
+                from .cleanopen import metadata_stamp
+                if metadata_stamp(doc) != owner[2]:
+                    gui = Gui.getDocument(name)
+                    if gui is not None and not gui.Modified:
+                        gui.Modified = True
+        except Exception as error:
+            _fw_log("saveas.py:document change", error)
+
+    slotRelabelDocument = slotUndoDocument = slotRedoDocument = slotChangedDocument
+
     def slotChangedObject(self, obj, prop):
-        # Nothing is read here but the document's name: objects send changes while their C++ side is still
-        # being built (a FEM mesh adds its properties then), and listing the document's objects from
-        # Python at that moment makes FreeCAD refuse the object ("Cannot add static property").
-        if prop in ("Label2",) or (prop.startswith("_") and prop not in COSMETIC):     # _GroupTouched: a child shown
+        # Constructors send changes before an object is safe to enumerate.
+        # Record real edits immediately so a pending cosmetic event cannot
+        # mark the assembly clean before its geometry change is processed.
+        if prop.startswith("_") and prop not in COSMETIC:
             return
         try:
-            name = obj.Document.Name
+            doc = obj.Document
+            name = doc.Name
         except Exception:
             return
-        _LATER.append((name, prop in COSMETIC))
-        if len(_LATER) == 1:
+        if prop not in COSMETIC:
+            _SmartSave.dirty.add(name)
+            return
+        if name in _SmartSave.dirty:
+            return
+        if not _LATER:
             QtCore.QTimer.singleShot(0, self._sort_later)
+        _LATER[name] = doc
 
     def _sort_later(self):
-        got = list(_LATER)
-        del _LATER[:]
-        for name, cosmetic in got:
+        got = list(_LATER.items())
+        _LATER.clear()
+        if not self._on():
+            return
+        for name, owner in got:
             try:
-                if name not in App.listDocuments():
-                    continue
-                doc = App.getDocument(name)
-                if cosmetic:
-                    if self._on():
-                        self.cosmetic(doc)
-                elif _is_assembly(doc):
-                    _SmartSave.dirty.add(name)
+                if App.listDocuments().get(name) is owner and name not in _SmartSave.dirty:
+                    self.cosmetic(owner)
             except Exception as _fw_err:
                 _fw_log("saveas.py:1790", _fw_err)
 
@@ -4805,14 +5594,28 @@ class _SmartSave(object):
         self.slotCreatedObject(obj)
 
     def slotFinishSaveDocument(self, doc, _name=None):
-        _SmartSave.dirty.discard(doc.Name)
+        # Recovery and saveCopy can also send this signal. A copy cannot
+        # make the open assembly eligible for cosmetic clean-up.
+        try:
+            if not _name or not _bound_to_file(doc, _name):
+                return
+            from . import restorehook
+            restorehook.later_in_document(doc, 0, lambda _: _opened_clean(doc))
+        except Exception as error:
+            _fw_log("saveas.py:smart save", error)
 
     def slotFinishRestoreDocument(self, doc):
-        QtCore.QTimer.singleShot(0, lambda n=doc.Name: _SmartSave.dirty.discard(n))
+        from . import restorehook
+        restorehook.later_in_document(doc, 0, lambda _: _opened_clean(doc))
 
     def slotDeletedDocument(self, doc):
+        row = _REFERENCE_RETRIES.get(doc.Name)
+        if row and row[0] is doc:
+            _REFERENCE_RETRIES.pop(doc.Name, None)
         _SmartSave.dirty.discard(doc.Name)
         _ASM.pop(doc.Name, None)
+        _LATER.pop(doc.Name, None)
+        _CLEAN_OWNER.pop(doc.Name, None)
 
     # Gui side: a view provider's cosmetic property
     def slotChangedObjectGui(self, vp, prop):
@@ -4824,14 +5627,20 @@ class _SmartSave(object):
 
     def sweep(self):
         """Open assemblies marked changed although nothing but their looks changed: unmarked."""
-        if not self._on():
+        if not _ASM or not self._on():
             return
+        live = None
         for name in list(_ASM):
             try:
-                if _ASM.get(name) and name not in _SmartSave.dirty and name in App.listDocuments():
+                if not _ASM.get(name) or name in _SmartSave.dirty:
+                    continue
+                if live is None:
+                    live = App.listDocuments()
+                doc = live.get(name)
+                if doc is not None and self._eligible(doc):
                     g = Gui.getDocument(name)
                     if g is not None and g.Modified:
-                        self.cosmetic(App.getDocument(name))
+                        self.cosmetic(doc)
             except Exception as _fw_err:
                 _fw_log("saveas.py:1831", _fw_err)
 
@@ -4843,17 +5652,36 @@ class _SmartSave(object):
         except Exception as _fw_err:
             _fw_log("saveas.py:1839", _fw_err)
 
+    @staticmethod
+    def _eligible(doc):
+        name = doc.Name
+        owner = _CLEAN_OWNER.get(name)
+        return (name not in _SmartSave.dirty and owner is not None and owner[0] is doc
+                and bool(owner[1]) and owner[1] == doc.FileName
+                and not getattr(doc, "Partial", False) and not getattr(doc, "Restoring", False)
+                and not getattr(doc, "Recomputing", False) and not getattr(doc, "HasPendingTransaction", False))
+
     def cosmetic(self, doc):
-        if not _is_assembly(doc) or doc.Name in _SmartSave.dirty:
+        if not self._eligible(doc) or not _is_assembly(doc):
             return
         name = doc.Name
 
         def clear():
-            if name in _SmartSave.dirty or name not in App.listDocuments():
-                return
             try:
+                if not self._on() or App.listDocuments().get(name) is not doc or not self._eligible(doc):
+                    return
+                from . import scratchdoc
+                if scratchdoc.pending_save(doc):
+                    _SmartSave.dirty.add(name)
+                    return
                 g = Gui.getDocument(name)
                 if g is not None and g.Modified:
+                    # A visibility change can be followed by a document-only
+                    # edit before the deferred callback or the next sweep.
+                    from .cleanopen import metadata_stamp
+                    if metadata_stamp(doc) != _CLEAN_OWNER[name][2]:
+                        _SmartSave.dirty.add(name)
+                        return
                     g.Modified = False
             except Exception as _fw_err:
                 _fw_log("saveas.py:1854", _fw_err)
@@ -4873,7 +5701,27 @@ _SMART = []
 
 
 def _opened_clean(doc):
-    _SmartSave.dirty.discard(doc.Name)
+    """A later edit can arrive before either the save or restore callback."""
+    try:
+        name = doc.Name
+        if App.listDocuments().get(name) is doc and doc.FileName:
+            from . import scratchdoc
+            if scratchdoc.pending_save(doc):
+                _SmartSave.dirty.add(name)
+                return
+            gui = Gui.getDocument(name)
+            if (gui is not None and not gui.Modified and not getattr(doc, "HasPendingTransaction", False)
+                    and not getattr(doc, "Partial", False) and not getattr(doc, "Restoring", False)):
+                from .cleanopen import metadata_stamp
+                stamp = metadata_stamp(doc)
+                if stamp is None:
+                    _CLEAN_OWNER.pop(name, None)
+                    _SmartSave.dirty.add(name)
+                    return
+                _CLEAN_OWNER[name] = (doc, doc.FileName, stamp)
+                _SmartSave.dirty.discard(name)
+    except Exception as error:
+        _fw_log("saveas.py:smart clean", error)
 
 
 # ---------------------------------------------------------------- dmg151: a damaged file opens read-only
@@ -5003,7 +5851,7 @@ def _opened_damaged(doc):
         why = "items are missing"
     try:
         from . import filecmds
-        filecmds.set_read_only(doc, True)
+        filecmds.set_read_only(doc, True, protect=True)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: %s could not be made read-only: %s\n" % (doc.Label, error))
     text = workbench_text(doc, wb) if wb else damaged_text(doc, expected, why, read)

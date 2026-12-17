@@ -24,7 +24,7 @@
 - Messages > Automatically dismiss reference and update messages after 10 seconds: a one-button reference or
   update message (named FW_ReferenceMessage / FW_UpdateMessage, or marked by its caller) closes itself after 10 s.
 - Backup/Recover > Auto-recover folder: a folder typed there gets a copy of each document's
-  auto-recover data every auto-recover interval (folder/<document>/).
+  auto-recover data every auto-recover interval in a separate private folder.
 - Display > Show open edges of surfaces in different color: a surface body's open edges take the
   Colors page's "Surfaces, Open Edges" colour after each rebuild (off: their own colour back).
 - Selection > Enable selection through transparency: a picked spot on a body 10 % or more
@@ -522,48 +522,84 @@ class ReadOnlyWatch(QtCore.QObject):
         from . import recovery
         if recovery.busy():
             return []           # fh259: asked on a later check: a Reload while a file opens or rebuilds ended FreeCAD
+        from . import scratchdoc
         found = self.changed()
-        for doc in found:
-            self.asked.add(doc.FileName)
+        changes = [(doc, doc.FileName) for doc in found]
+        for doc, path in changes:
+            if not scratchdoc.is_open(doc) or doc.FileName != path or not os.path.isfile(path) or not read_only(path):
+                continue
+            self.asked.add(path)
             log.append(("modified", doc.Label))
             if App.GuiUp and not os.environ.get("FREEWORKS_QUIET"):
                 self._ask(doc)
         return found
 
     def _ask(self, doc):
-        path = doc.FileName
-        answer = QtWidgets.QMessageBox.question(
-            Gui.getMainWindow(), "Modified by another user",
-            "%s was changed by another user since you opened it.\nReload it now?" % os.path.basename(path),
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
-        from . import recovery
-        if answer == QtWidgets.QMessageBox.Yes and recovery.busy():
-            self.asked.discard(path)    # fh259: a file opens or rebuilds now: asked again on the next check
+        from . import filecmds, recovery, scratchdoc
+        if not scratchdoc.is_open(doc):
             return
-        if answer == QtWidgets.QMessageBox.Yes:
-            App.closeDocument(doc.Name)
-            App.openDocument(path)
+        path = doc.FileName
+        title = "Modified by another user"
+        try:
+            state = filecmds._reload_plan(doc)
+            if state.modified:
+                QtWidgets.QMessageBox.warning(
+                    Gui.getMainWindow(), title,
+                    "%s changed on disk. Save your edits under a new name before reloading."
+                    % os.path.basename(path))
+                return
+            answer = QtWidgets.QMessageBox.question(
+                Gui.getMainWindow(), title,
+                "%s was changed by another user since you opened it.\nReload it now?" % os.path.basename(path),
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if answer != QtWidgets.QMessageBox.Yes:
+                return
+            if recovery.busy():
+                self.asked.discard(path)
+                return
+            if not read_only(path):
+                raise RuntimeError("File access changed. Use File > Reload to review it.")
+            # The question can run callbacks. Recheck the original owner,
+            # file identity, edit state and undo count before closing anything.
+            again = filecmds._reload_checked(doc, state)
+            filecmds.set_read_only(again, True)
             self.seen[path] = os.path.getmtime(path)
             self.asked.discard(path)
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(Gui.getMainWindow(), title, "Reload stopped. %s" % error)
 
 
 # --------------------------------------------------------------------------- backups
 BACKUP_DAYS = 7
 
 
-def backups_of(path):
-    """FreeCAD's backup files of the document at path, in its folder."""
+def backups_of(path, include_archive=True):
+    """Exact FreeCAD backup names for this model, excluding links and directories."""
     import re
+    if not path or not os.path.isabs(path):
+        return []
     folder, name = os.path.split(path)
     stem, ext = os.path.splitext(name)
-    if not os.path.isdir(folder or "."):
+    if not stem or ext.lower() != ".fcstd" or not os.path.isdir(folder):
         return []
-    numbered = re.compile(re.escape(name) + r"\d+$", re.I)
-    fcbak = re.compile(re.escape(stem) + r"(\.[0-9-]+)?\.FCBak$", re.I)
+    # The stem follows the platform's case rules. Match the whole suffix, so
+    # saving Gear cannot move Gearbox.FCBak, Gear.FCStd.notes or a directory.
+    match = re.compile(re.escape(os.path.normcase(stem)) +
+                       r"(?i:\.fcstd[0-9]+|(?:\.[0-9]+(?:-[0-9]+)+)?\.fcbak)")
     out = []
-    for n in os.listdir(folder or "."):
-        if numbered.match(n) or fcbak.match(n):
-            out.append(os.path.join(folder, n))
+    for n in os.listdir(folder):
+        if not match.fullmatch(os.path.normcase(n)):
+            continue
+        candidate = os.path.join(folder, n)
+        try:
+            if len(_copy_stamp(candidate)) == 4:
+                out.append(candidate)
+        except OSError:
+            continue
+    if include_archive:
+        archive = _backup_folder_of(path)
+        if archive:
+            out.extend(backups_of(os.path.join(archive, name), include_archive=False))
     return out
 
 
@@ -573,7 +609,7 @@ def _backup_folder_of(path):
         if _kept("Fixed", "Save backup files in the same location as the original", True):
             return None
         from . import optionsextras4
-        return optionsextras4.backup_folder()
+        return optionsextras4.project_backup_folder(path)
     except Exception as _fw_err:
         _fw_log("optionsextras2.py:backup_folder", _fw_err)
         return None
@@ -587,12 +623,10 @@ def remove_old_backups(path, days=BACKUP_DAYS, now=None):
     now = now or time.time()
     gone = []
     found = backups_of(path)
-    folder = _backup_folder_of(path)
-    if folder and os.path.normcase(os.path.normpath(folder)) != os.path.normcase(os.path.normpath(os.path.dirname(path))):
-        found += backups_of(os.path.join(folder, os.path.basename(path)))
     for b in found:
         try:
-            if now - os.path.getmtime(b) > days * 86400:
+            stamp = _copy_stamp(b)
+            if len(stamp) == 4 and now - stamp[3] / 1e9 > days * 86400 and _copy_stamp(b) == stamp:
                 os.remove(b)
                 gone.append(b)
         except OSError as error:
@@ -902,55 +936,86 @@ def multiuser_menus():
         bool(_kept("Collaboration", "Add shortcut menu items for multi-user environment", False))
 
 
-def _session_read_only(doc, on):
-    """fh230: the open document follows its file, as a file opened read-only does (refs129): Save says so and
-    Save As saves it under a new name, instead of Save writing over the read-only file (or failing on Windows)."""
-    try:
-        from . import filecmds
-        if filecmds.is_read_only(doc) != on:
-            filecmds.set_read_only(doc, on)
-    except Exception as _fw_err:
-        _fw_log("optionsextras2.py:session_read_only", _fw_err)
+def _access_target(doc, path, lock):
+    """Recheck the live document and file before a save or permission change."""
+    from . import filecmds, filelock, saveas, scratchdoc
+    if not scratchdoc.is_open(doc) or doc.FileName != path:
+        raise RuntimeError("The original file is no longer open.")
+    saveas._require_full_document(doc)
+    if filecmds.requires_save_as(doc) or (lock and filecmds.is_read_only(doc)):
+        raise PermissionError(filecmds.read_only_message(doc))
+    stamp = _copy_stamp(path)
+    if len(stamp) != 4 or os.stat(path).st_nlink > 1 or saveas._open_elsewhere(doc, path) is not None:
+        raise PermissionError("Choose a separate file before changing write access.")
+    if filelock.enabled() and filelock.held_by_other(path):
+        raise PermissionError("The file is in use or its lock could not be verified.")
+    if filelock.changed_on_disk(doc):
+        raise PermissionError("The file changed on disk. Review it before changing write access.")
+    if read_only(path) == lock:
+        raise PermissionError("File access has already changed.")
+    return stamp
 
 
-def make_read_only(doc=None, ask=True):
+def _change_access(doc, lock, ask=True):
     import stat
-    doc = doc or App.ActiveDocument
-    if doc is None or not doc.FileName:
+    from . import filecmds, scratchdoc, swsave
+    if not scratchdoc.is_open(doc) or not doc.FileName:
         return False
-    if ask and doc.isTouched() and App.GuiUp and not os.environ.get("FREEWORKS_QUIET"):
-        answer = QtWidgets.QMessageBox.question(Gui.getMainWindow(), "Make Read-Only",
-                                                "Save the changes to %s first?" % doc.Label,
-                                                QtWidgets.QMessageBox.Save | QtWidgets.QMessageBox.Cancel)
-        if answer != QtWidgets.QMessageBox.Save:
-            return False
-        doc.save()
-    mode = os.stat(doc.FileName).st_mode
-    os.chmod(doc.FileName, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
-    _session_read_only(doc, True)
-    log.append(("readonly", doc.Label))
+    path = doc.FileName
+    title = "Make Read-Only" if lock else "Get Write Access"
+    try:
+        before = _access_target(doc, path, lock)
+        if lock and ask and (filecmds._modified(doc) or doc.isTouched()):
+            if not App.GuiUp or os.environ.get("FREEWORKS_QUIET"):
+                return False
+            answer = QtWidgets.QMessageBox.question(
+                Gui.getMainWindow(), title, "Save the changes to %s first?" % doc.Label,
+                QtWidgets.QMessageBox.Save | QtWidgets.QMessageBox.Cancel, QtWidgets.QMessageBox.Cancel)
+            if answer != QtWidgets.QMessageBox.Save:
+                return False
+            if _access_target(doc, path, lock) != before:
+                raise RuntimeError("The file changed during confirmation.")
+            if not swsave.save(doc, ask_dependents=False):
+                return False
+            # A successful save can replace the underlying file.
+            before = _access_target(doc, path, lock)
+            if filecmds._modified(doc):
+                raise RuntimeError("The document has further unsaved edits.")
+        mode = os.stat(path).st_mode
+        if _access_target(doc, path, lock) != before:
+            raise RuntimeError("The file changed before access could be updated.")
+        if lock:
+            mode &= ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+        else:
+            mode |= stat.S_IWUSR
+        os.chmod(path, mode)
+        if read_only(path) != lock:
+            raise PermissionError("The requested file access could not be obtained.")
+        if filecmds.is_read_only(doc) != lock:
+            filecmds.set_read_only(doc, lock)
+        if not scratchdoc.is_open(doc) or doc.FileName != path or filecmds.is_read_only(doc) != lock:
+            raise RuntimeError("Check file permissions and the open document's read-only status.")
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: %s. %s\n" % (title, error))
+        if App.GuiUp and not os.environ.get("FREEWORKS_QUIET"):
+            QtWidgets.QMessageBox.warning(Gui.getMainWindow(), title, str(error))
+        return False
+    log.append(("readonly" if lock else "writable", doc.Label))
     if App.GuiUp:
-        try:        # Lock / Make Read-Only says so, as Get Write Access does
-            Gui.getMainWindow().statusBar().showMessage("%s: read-only" % doc.Label, 5000)
-        except Exception as _fw_err:
-            _fw_log("optionsextras2.py:430", _fw_err)
+        try:
+            status = "read-only" if lock else "write access"
+            Gui.getMainWindow().statusBar().showMessage("%s: %s" % (doc.Label, status), 5000)
+        except Exception as error:
+            _fw_log("optionsextras2.py:access status", error)
     return True
 
 
+def make_read_only(doc=None, ask=True):
+    return _change_access(doc or App.ActiveDocument, True, ask)
+
+
 def get_write_access(doc=None):
-    import stat
-    doc = doc or App.ActiveDocument
-    if doc is None or not doc.FileName or not os.path.exists(doc.FileName):
-        return False
-    os.chmod(doc.FileName, os.stat(doc.FileName).st_mode | stat.S_IWUSR)
-    _session_read_only(doc, False)
-    log.append(("writable", doc.Label))
-    if App.GuiUp:
-        try:
-            Gui.getMainWindow().statusBar().showMessage("%s: write access" % doc.Label, 5000)
-        except Exception as _fw_err:
-            _fw_log("optionsextras2.py:445", _fw_err)
-    return not read_only(doc.FileName)
+    return _change_access(doc or App.ActiveDocument, False)
 
 
 class _FileCmd:
@@ -1075,49 +1140,142 @@ def recover_folder():
 SESSION_FILE = "fw_session.txt"
 
 
-def drop_recovery_copy(doc_name, folder=None):
-    """fh230: a document closed normally leaves no copy in the Auto-recover folder (no false recovery next start)."""
-    import shutil
-    folder = folder or recover_folder()
-    dst = os.path.join(folder, doc_name) if folder else ""
-    if not dst or not os.path.isfile(os.path.join(dst, SESSION_FILE)):
-        return False
+# Per-session ownership is established only by creating a fresh directory.
+# A document name, a PID or a recovery file in a folder is never ownership.
+_recovery_copies = {}
+
+
+def _copy_stamp(path):
+    """Identify a directory or unchanged ordinary file without following links."""
+    import stat
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        raise OSError("Linked recovery entry: %s" % path)
+    if stat.S_ISDIR(st.st_mode):
+        return (st.st_dev, st.st_ino)
+    if stat.S_ISREG(st.st_mode):
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    raise OSError("Unsupported recovery entry: %s" % path)
+
+
+def _discard_copy(entries):
+    """Remove only paths created by this copy, children before parents."""
     try:
-        if open(os.path.join(dst, SESSION_FILE)).read().strip() != str(os.getpid()):
-            return False
-    except OSError:
+        # Check parents first. Never descend through a replaced directory.
+        for path, stamp in entries.items():
+            if _copy_stamp(path) != stamp:
+                return False
+        for path, stamp in reversed(list(entries.items())):
+            if len(stamp) == 2:
+                os.rmdir(path)  # a new, unrelated file keeps its folder intact
+            else:
+                os.unlink(path)
+        return True
+    except OSError as error:
+        _fw_log("optionsextras2.py:retire recovery", error)
         return False
-    shutil.rmtree(dst, ignore_errors=True)
-    return not os.path.exists(dst)
+
+
+def drop_recovery_copy(doc_name, folder=None, doc=None):
+    """Only retire a snapshot we actually made for this document."""
+    saved = _recovery_copies.get(doc_name)
+    if saved is None:
+        return False
+    owner, root, entries = saved
+    if doc is not None and owner is not doc:
+        return False
+    if folder is not None and os.path.normcase(os.path.realpath(folder)) != root:
+        return False
+    del _recovery_copies[doc_name]
+    return _discard_copy(entries)
+
+
+def _recovery_sources(src, data, meta):
+    """Record the pair together, including the contents of unpacked folders."""
+    stamps = {}
+
+    def collect(rel):
+        path = os.path.join(src, rel)
+        stamps[rel] = _copy_stamp(path)
+        if len(stamps[rel]) == 2:
+            for child in os.listdir(path):
+                collect(os.path.join(rel, child))
+
+    collect(meta)
+    if len(stamps[meta]) != 4:
+        raise OSError("Recovery metadata must be a file")
+    collect(data)
+    return stamps
+
+
+def _copy_entry(src, dst, entries, stamp):
+    import shutil
+    if _copy_stamp(src) != stamp:
+        raise OSError("Recovery source changed before copy")
+    if len(stamp) == 2:
+        os.mkdir(dst)
+        entries[dst] = _copy_stamp(dst)
+    else:
+        with open(src, "rb") as source, open(dst, "xb") as target:
+            shutil.copyfileobj(source, target)
+        entries[dst] = _copy_stamp(dst)
+        if _copy_stamp(src) != stamp or entries[dst][2] != stamp[2]:
+            raise OSError("Recovery data changed during copy")
+        shutil.copystat(src, dst, follow_symlinks=False)
+        entries[dst] = _copy_stamp(dst)
 
 
 def copy_recovery(folder=None):
-    """Each open document's auto-recover data copied to folder/<document>/. The documents copied."""
-    import shutil
+    """Publish a private snapshot only after copying the recovery data."""
+    import tempfile
+    from . import recovery
     folder = folder or recover_folder()
-    if not folder:
+    if not folder or recovery.busy():
         return []
+    root = os.path.normcase(os.path.realpath(folder))
     done = []
-    for name in App.listDocuments():
-        doc = App.getDocument(name)
-        src = getattr(doc, "TransientDir", "")
-        if not src or not os.path.isdir(src):
+    for name, doc in App.listDocuments().items():
+        entries = {}
+        try:
+            src = getattr(doc, "TransientDir", "")
+            if not src or not os.path.isdir(src):
+                continue
+            src = os.path.normcase(os.path.realpath(src))
+            if root == src or root.startswith(src + os.sep):
+                continue
+            data = recovery.FILE
+            if not os.path.isfile(os.path.join(src, data)):
+                data = recovery.FOLDER
+                if not os.path.isfile(os.path.join(src, data, "Document.xml")):
+                    continue
+            if not os.path.isfile(os.path.join(src, recovery.META)):
+                continue
+            source = _recovery_sources(src, data, recovery.META)
+            dst = tempfile.mkdtemp(prefix="FW-Recovery-", dir=root)
+            entries[dst] = _copy_stamp(dst)
+            for item, stamp in source.items():
+                _copy_entry(os.path.join(src, item), os.path.join(dst, item), entries, stamp)
+            with open(os.path.join(dst, recovery.META), "rb") as meta:
+                recovery.validate_snapshot(os.path.join(dst, data), meta.read(),
+                                           unpacked=data == recovery.FOLDER)
+            if (App.listDocuments().get(name) is not doc or recovery.busy()
+                    or os.path.normcase(os.path.realpath(doc.TransientDir)) != src
+                    or source != _recovery_sources(src, data, recovery.META)
+                    or (data == recovery.FOLDER and os.path.lexists(os.path.join(src, recovery.FILE)))):
+                raise OSError("Recovery source changed during refresh")
+            marker = os.path.join(dst, SESSION_FILE)
+            with open(marker, "x", encoding="ascii") as f:
+                f.write(str(os.getpid()))
+            entries[marker] = _copy_stamp(marker)
+        except (OSError, RuntimeError, ValueError) as error:
+            _discard_copy(entries)
+            _fw_log("optionsextras2.py:copy recovery", error)
             continue
-        files = [f for f in os.listdir(src) if f.startswith("fc_recovery")]
-        if not files:
-            continue
-        dst = os.path.join(folder, doc.Name)
-        os.makedirs(dst, exist_ok=True)
-        # fh230: whose copy it is, so Document Recovery offers it only once that session is gone
-        with open(os.path.join(dst, SESSION_FILE), "w") as f:
-            f.write(str(os.getpid()))
-        for f in files:
-            p = os.path.join(src, f)
-            if os.path.isdir(p):
-                shutil.copytree(p, os.path.join(dst, f), dirs_exist_ok=True)
-            else:
-                shutil.copy2(p, os.path.join(dst, f))
-        done.append(doc.Name)
+        previous = _recovery_copies.get(name)
+        _recovery_copies[name] = (doc, root, entries)
+        if previous and previous[0] is doc:
+            _discard_copy(previous[2])
+        done.append(name)
     return done
 
 
@@ -1413,7 +1571,9 @@ class _Watch:
         except Exception as error:
             App.Console.PrintLog("FreeCAD: save tessellation: %s\n" % error)
         try:
-            remove_old_backups(filename or doc.FileName)
+            path = filename or doc.FileName
+            if path and doc.FileName and os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(doc.FileName)):
+                remove_old_backups(path)
         except Exception as error:
             App.Console.PrintLog("FreeCAD: old backups: %s\n" % error)
 

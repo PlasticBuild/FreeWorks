@@ -559,15 +559,29 @@ def bar(doc):
     return None
 
 
+def _forget(name):
+    from .widgets import alive
+    CURRENT.pop(name, None)
+    bar = BARS.pop(name, None)
+    if alive(bar):
+        bar.deleteLater()
+
+
+class _StudyDocuments:
+    def slotDeletedDocument(self, doc):
+        # A new document can reuse this name before the next timer tick.
+        _forget(doc.Name)
+
+
+_documents = _StudyDocuments()
+
+
 def refresh():
-    """Each open assembly's view gets its tab bar (made, refilled, or dropped with the view)."""
-    for name in list(BARS):
-        if name not in App.listDocuments():
-            b = BARS.pop(name)
-            try:
-                b.deleteLater()
-            except RuntimeError as _fw_err:
-                _fw_log("asmstudytabs.py:548", _fw_err)
+    """Each open assembly's view gets its own tab bar."""
+    if BARS or CURRENT:
+        opened = App.listDocuments()
+        for name in (BARS.keys() | CURRENT.keys()) - opened.keys():
+            _forget(name)
     doc = App.ActiveDocument
     if doc is None or ac.assembly_of(doc) is None:
         return None
@@ -729,6 +743,7 @@ def _tick():
 def install():
     if _TIMER:
         return
+    App.addDocumentObserver(_documents)
     t = QtCore.QTimer()
     t.setInterval(1000)
     t.timeout.connect(_tick)
