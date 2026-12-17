@@ -1,4 +1,4 @@
-# FreeWorks 0.5.3 release candidate 2, revision 1031
+# FreeWorks 0.5.3 release candidate 2, revision 1093
 
 FreeWorks adds a ribbon, feature tree, sketch tools and property panels to FreeCAD 26.3. This Windows evaluation build is for testing on copies.
 

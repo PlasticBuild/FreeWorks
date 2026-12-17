@@ -110,8 +110,8 @@ def chamfer(solid, mode, edges, faces_set, d1, d2):
     rows = []
     for e, off_first, off_second in work:
         kind, i = solid.findSubShape(e)
-        if kind != "Edge":
-            continue
+        if kind != "Edge" or i <= 0:
+            raise RuntimeError("Select the chamfer edge on the current body.")
         anc = solid.ancestorsOfType(e, Part.Face)
         if len(anc) != 2:
             raise RuntimeError("A chamfer edge must be between two faces.")
@@ -250,7 +250,7 @@ class OffsetChamferFeature:
             raise RuntimeError("Chamfer needs a part")
         from . import multiradius
         source = obj.Base[0].Shape if obj.Base else base
-        subs = list(obj.Base[1]) if obj.Base else []
+        subs = multiradius.feature_subs(obj)
         d1 = obj.Distance1.Value
         d2 = d1 if obj.Symmetric else obj.Distance2.Value
         if obj.FlipDirection:
@@ -260,34 +260,42 @@ class OffsetChamferFeature:
 
         def include(edge):
             kind, index = base.findSubShape(edge)
-            if kind == "Edge" and index not in seen:
+            if kind != "Edge" or index <= 0:
+                raise RuntimeError("Select the chamfer edge on the current body.")
+            if index not in seen:
                 seen.add(index)
                 edges.append(edge)
 
-        if not subs and obj.Mode == "Offset Face" and getattr(obj, "UseAllEdges", False):
+        if obj.Base and not subs and obj.Mode == "Offset Face" and getattr(obj, "UseAllEdges", False):
             edges = list(base.Edges)
         for sub in subs:
             name = sub.split(".")[-1].lstrip("?")
             try:
                 g = source.getElement(name)
-            except Exception:
-                continue
+            except Exception as err:
+                raise RuntimeError("Select %s again. Its reference has changed." % sub) from err
             if name.startswith("Face"):
                 f = _resolve(base, g, "Face", _same_face)
-                if f is not None:
-                    faces.append(f)
-                    if obj.Mode == "Offset Face":
-                        for e in f.Edges:
-                            include(e)
-            elif name.startswith("Edge"):
+                if f is None:
+                    raise RuntimeError("Select %s again on the current body." % sub)
+                faces.append(f)
+                if obj.Mode == "Offset Face":
+                    for e in f.Edges:
+                        include(e)
+            elif name.startswith("Edge") and obj.Mode == "Offset Face":
                 b = _resolve(base, g, "Edge", multiradius._same_edge)
-                if b is not None:
-                    include(b)
+                if b is None:
+                    raise RuntimeError("Select %s again on the current body." % sub)
+                include(b)
+            else:
+                raise RuntimeError("Select the items for this chamfer again.")
         obj.Shape = chamfer(base, obj.Mode, edges, faces, d1, d2)
 
     def onDocumentRestored(self, obj):
         self.setup(obj)
         obj.Proxy = self
+        from . import multiradius
+        multiradius.restored_rims(obj)
 
     def dumps(self):
         return None

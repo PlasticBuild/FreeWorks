@@ -112,15 +112,17 @@ def _copied_match(base, source, edges, edge):
     for index, candidate in enumerate(edges, 1):
         if _same_edge(candidate, edge):
             matches.append(index)
-            if not hasattr(base, "countElement") or base.countElement("Solid") <= 1:
+            if hasattr(base, "countElement") and base.countElement("Solid") == 1:
                 break
     if len(matches) > 1:
         center = _owner_center(source, edge)
+        owned = []
         if center is not None:
             for index in matches:
                 other = _owner_center(base, edges[index - 1])
                 if other is not None and (other - center).Length < 1e-6:
-                    return index
+                    owned.append(index)
+        return owned[0] if len(owned) == 1 else None
     return matches[0] if matches else None
 
 
@@ -142,11 +144,180 @@ def _copy_index(base, source, edge):
         if base.countElement("Solid") > 1:
             center = _owner_center(source, edge)
             other = _owner_center(base, candidate)
-            if center is not None and (other is None or (other - center).Length >= 1e-6):
+            if center is None or other is None or (other - center).Length >= 1e-6:
                 return None
         return index
     except Exception:
         return None
+
+
+def _rim_bounds(wire, count, center):
+    # Store bounds relative to the face so translating a plate is harmless.
+    box = wire.BoundBox
+    return [count,
+            box.XMin - center.x, box.YMin - center.y, box.ZMin - center.z,
+            box.XMax - center.x, box.YMax - center.y, box.ZMax - center.z]
+
+
+def _inner_rims(shape, picks, bounds=None):
+    """Names of selected edges on an inner wire, in selection order."""
+    names = {s: s.rsplit(".", 1)[-1] for s in picks}
+    names = {s: n for s, n in names.items() if n.startswith("Edge") and n[4:].isdigit()}
+    if not names or shape.countElement("Wire") <= shape.countElement("Face"):
+        return []
+    if len(names) <= 8:
+        import Part
+        out = []
+        last_wire = last_box = None
+        for sub, name in names.items():
+            try:
+                edge = shape.getElement(name)
+            except Exception as err:
+                raise RuntimeError("Select %s again. Its reference has changed." % sub) from err
+            # A loop selection often supplies every edge of the same hole.
+            if last_wire is not None and last_wire.findSubShape(edge)[0] == "Edge":
+                out.append(sub)
+                bounds[sub] = last_box
+                continue
+            for face in shape.ancestorsOfType(edge, Part.Face):
+                if face.countElement("Wire") <= 1 or face.OuterWire.findSubShape(edge)[0] == "Edge":
+                    continue
+                out.append(sub)
+                if bounds is not None:
+                    last_wire = face.ancestorsOfType(edge, Part.Wire)[0]
+                    last_box = _rim_bounds(last_wire, face.countElement("Wire"), face.BoundBox.Center)
+                    bounds[sub] = last_box
+                break
+        return out
+    # For broad selections walk the inner wires once instead of searching
+    # the entire solid for every selected edge's adjacent faces.
+    inside = {}
+    wanted = set(names.values())
+    for face in shape.Faces:
+        count = face.countElement("Wire")
+        if count <= 1:
+            continue
+        outer = face.OuterWire
+        center = face.BoundBox.Center if bounds is not None else None
+        for wire in face.Wires:
+            if wire.isSame(outer):
+                continue
+            box = None
+            for edge in wire.Edges:
+                kind, index = shape.findSubShape(edge)
+                name = "Edge%d" % index
+                if kind == "Edge" and name in wanted:
+                    if bounds is not None and box is None:
+                        box = _rim_bounds(wire, count, center)
+                    inside[name] = box
+            if len(inside) == len(wanted):
+                break
+        if len(inside) == len(wanted):
+            break
+    if bounds is not None:
+        bounds.update((sub, inside[name]) for sub, name in names.items() if name in inside)
+    return [sub for sub, name in names.items() if name in inside]
+
+
+def restored_rims(obj):
+    """Read older files' saved picks without writing to the document on open."""
+    if not hasattr(obj, "FwRimBounds") and obj.Base:
+        try:
+            bounds = {}
+            obj.Proxy._original_rims = _inner_rims(obj.Base[0].Shape, obj.Base[1], bounds)
+            obj.Proxy._original_bounds = {s: v for s, v in bounds.items() if v[0] > 2}
+        except Exception as err:
+            _fw_log("multiradius.restored_rims", err)
+
+
+def _set_rims(obj, items):
+    if not hasattr(obj, "FwInnerRimEdges"):
+        obj.addProperty("App::PropertyStringList", "FwInnerRimEdges", "FreeCAD",
+                        "Edges selected on an inner boundary")
+        obj.setEditorMode("FwInnerRimEdges", 2)
+    if list(obj.FwInnerRimEdges) != items:
+        obj.FwInnerRimEdges = items
+
+
+def repick_rim(obj, name):
+    """An explicit new pick can reuse the number of a missing inner edge."""
+    old = getattr(obj, "FwInnerRimEdges", getattr(obj.Proxy, "_original_rims", ()))
+    if name in old:
+        _set_rims(obj, [s for s in old if s != name])
+
+
+def _set_bounds(obj, current):
+    import json
+    if not hasattr(obj, "FwRimBounds"):
+        obj.addProperty("App::PropertyString", "FwRimBounds", "FreeCAD",
+                        "Selected hole boundaries on faces with several holes")
+        obj.setEditorMode("FwRimBounds", 2)
+    obj.FwRimBounds = json.dumps(current, separators=(",", ":"))
+
+
+def _preserve_rims(obj):
+    # A failed edit can still be saved. Keep the last valid picks from
+    # older files before validation can reject the changed parent.
+    if not hasattr(obj, "addProperty") or getattr(obj.Document, "Restoring", False):
+        return
+    if not hasattr(obj, "FwInnerRimEdges"):
+        original = getattr(obj.Proxy, "_original_rims", ())
+        if original:
+            _set_rims(obj, original)
+    if not hasattr(obj, "FwRimBounds"):
+        bounds = getattr(obj.Proxy, "_original_bounds", {})
+        if bounds:
+            _set_bounds(obj, bounds)
+
+
+def _guard_bounds(obj, old, bounds):
+    """When one hole is deleted, another inner wire can inherit its number."""
+    import json
+    if hasattr(obj, "FwRimBounds"):
+        previous = json.loads(obj.FwRimBounds or "{}")
+    else:
+        previous = getattr(obj.Proxy, "_original_bounds", {})
+    for name in set(old).intersection(previous, bounds):
+        a, b = previous[name], bounds[name]
+        if b[0] < a[0] and any(a[i + 3] + 1e-6 < b[i] or b[i + 3] + 1e-6 < a[i]
+                               for i in (1, 2, 3)):
+            raise RuntimeError("The hole at %s changed. Remove the missing pick and select again." % name)
+    # Only faces with multiple inner wires can lose one and still have another.
+    current = {s: v for s, v in bounds.items() if v[0] > 2}
+    if current != previous:
+        _set_bounds(obj, current)
+
+
+def _guard_rims(obj, subs):
+    # FreeCAD may leave a plain Edge10 when the hole owning it disappears.
+    # An exterior Edge10 then exists but is not the previous selection.
+    if not hasattr(obj, "addProperty"):
+        return
+    old = getattr(obj, "FwInnerRimEdges", getattr(obj.Proxy, "_original_rims", ()))
+    bounds = {}
+    now = _inner_rims(obj.Base[0].Shape, subs, bounds)
+    missing = set(old).intersection(subs).difference(now)
+    if missing:
+        raise RuntimeError("The inner boundary at %s changed. Remove the missing pick and select again."
+                           % sorted(missing)[0])
+    if old or now:
+        _guard_bounds(obj, old, bounds)
+        _set_rims(obj, now)
+
+
+def feature_subs(obj):
+    """Read persisted picks before resolving any shape or expanding a body pick."""
+    _preserve_rims(obj)
+    if not obj.Base:
+        raise RuntimeError("Select the items again. The reference is missing.")
+    subs = list(obj.Base[1])
+    for sub in subs:
+        # A lost FreeCAD reference can still name a real edge on a
+        # different surface. Leave repair to the reference tools.
+        if sub.startswith("?") or sub.rsplit(".", 1)[-1].startswith("?"):
+            raise RuntimeError("Select %s again. Its reference has changed." % sub)
+    _guard_rims(obj, subs)
+    return subs
 
 
 def edge_radii(base, source, subs, radii, default):
@@ -164,8 +335,8 @@ def edge_radii(base, source, subs, radii, default):
             else:
                 g = source.getElement(name)
                 picked = sharp_edges(source, g) if name.startswith("Face") else [g]
-        except Exception:
-            continue
+        except Exception as err:
+            raise RuntimeError("Select %s again. Its reference has changed." % sub) from err
         for e in picked:
             # Coincident edges can belong to different solids. Prefer the
             # exact edge in the base shape before comparing copied geometry.
@@ -185,15 +356,17 @@ def edge_radii(base, source, subs, radii, default):
             if edges is None:
                 edges = base.Edges
             i = _copied_match(base, source, edges, e)
-            if i is not None:
-                out[i] = r
+            if i is None:
+                raise RuntimeError("Select %s again. Its edge could not be identified on this part."
+                                   % (sub or "the part"))
+            out[i] = r
     return sorted(out.items())
 
 
 _scratch = None
 _scratch_name = None
 _members = {}
-_allocating = False
+_preview_busy = False
 
 
 def _private(doc, name):
@@ -257,14 +430,14 @@ def _remove_preview(doc, item):
 
 def _scratch_doc():
     """Keep the preview open. Closing it during an edit can commit the active Undo step."""
-    global _allocating
-    if _allocating:
+    global _preview_busy
+    if _preview_busy:
         raise RuntimeError("The preview is being prepared.")
-    _allocating = True
+    _preview_busy = True
     try:
         return _prepare_preview()
     finally:
-        _allocating = False
+        _preview_busy = False
 
 
 def _prepare_preview():
@@ -332,9 +505,20 @@ def per_edge(shape, kind, edges):
     """shape filleted ("Fillet") or chamfered ("Chamfer") edge by edge: edges = [(edge index
     in shape, 1-based, size 1, size 2)]. A chamfer's size 1 is on the edge's first face
     (shape.ancestorsOfType(edge, Part.Face)[0])."""
-    scratch = _scratch_doc()
+    global _preview_busy
     if kind not in ("Fillet", "Chamfer"):
         raise ValueError("Choose Fillet or Chamfer.")
+    scratch = _scratch_doc()
+    # Setting Shape and Edges calls observers synchronously, even outside
+    # recompute. A second request must not overwrite or empty our Base.
+    _preview_busy = True
+    try:
+        return _edge_preview(scratch, shape, kind, edges)
+    finally:
+        _preview_busy = False
+
+
+def _edge_preview(scratch, shape, kind, edges):
     b, f = _members["Base"], _members[kind]
     if f.Base is not b:
         raise RuntimeError("The preview feature no longer uses its original base.")
@@ -428,12 +612,14 @@ def multi_fillet(shape, pairs):
         raise
 
 
-def _chains(shape, idx):
+def _chains(shape, idx, edges=None):
     """idx (1-based edge indices) in groups of edges that touch end to end: a loop or a tangent
     chain is rounded in one go."""
     groups = []
+    if edges is None:
+        edges = shape.Edges
     for i in idx:
-        pts = [v.Point for v in shape.Edges[i - 1].Vertexes]
+        pts = [v.Point for v in edges[i - 1].Vertexes]
         hit = [g for g in groups if any(p.distanceToPoint(q) < 1e-6 for p in pts for q in g[1])]
         new = ([i], list(pts))
         for g in hit:
@@ -448,19 +634,25 @@ def _mid(e):
     return e.valueAt((e.FirstParameter + e.LastParameter) / 2)
 
 
-def _find(shape, point):
-    """The 1-based index of shape's edge through point (an earlier round trims edges, never
-    moves their middles), or None."""
+def _find(shape, point, bounds=None):
+    """Return only a unique edge through the original midpoint after a rebuild."""
     import Part
-    v, best = Part.Vertex(point), None
-    for j, e in enumerate(shape.Edges, 1):
-        bb = e.BoundBox
-        if (bb.Center - point).Length > bb.DiagonalLength / 2 + 1e-4:
+    if bounds is None:
+        bounds = _edge_bounds(shape)
+    v, match = Part.Vertex(point), None
+    for j, (e, center, reach) in enumerate(bounds, 1):
+        if (center - point).Length > reach:
             continue
-        d = e.distToShape(v)[0]
-        if d < 1e-5 and (best is None or d < best[0]):
-            best = (d, j)
-    return best and best[1]
+        if e.distToShape(v)[0] < 1e-5:
+            if match is not None:
+                return None
+            match = j
+    return match
+
+
+def _edge_bounds(shape):
+    return [(e, bb.Center, bb.DiagonalLength / 2 + 1e-4)
+            for e in shape.Edges for bb in (e.BoundBox,)]
 
 
 def _pass(shape, found):
@@ -469,7 +661,8 @@ def _pass(shape, found):
     radii = set(r for j, r in found)
     if len(radii) > 1:
         return multi_fillet(shape, found)
-    edges = [shape.Edges[j - 1] for j, r in found]
+    available = shape.Edges
+    edges = [available[j - 1] for j, r in found]
     out = shape.makeFillet(radii.pop(), edges)
     if out.isNull() or not out.isValid() or not out.Solids:
         raise RuntimeError("refused")
@@ -501,14 +694,26 @@ def in_passes(shape, pairs):
     until each part works, every part on the result of the last. Returns (shape, passes); raises
     naming the edges it cannot round, alone or after the others."""
     radius = dict(pairs)
-    chains = [[(_mid(shape.Edges[i - 1]), radius[i], i) for i in c] for c in _chains(shape, [i for i, r in pairs])]
+    edges = shape.Edges
+    if not radius or any(i < 1 or i > len(edges) for i in radius):
+        raise RuntimeError("Select the edges to fillet again.")
+    chains = [[(_mid(edges[i - 1]), radius[i], i) for i in c]
+              for c in _chains(shape, list(radius), edges)]
     state = {"shape": _healed(shape), "passes": 0, "bad": []}
 
     def run(groups):
         cur = state["shape"]
         items = [x for g in groups for x in g]
-        found = [(_find(cur, p), r) for p, r, i in items]
-        if all(j is not None for j, r in found):
+        # Midpoints can coincide on touching parts. Keep the actual
+        # selection until an earlier pass or a repair changes the topology.
+        if cur is shape:
+            found = [(i, r) for p, r, i in items]
+        else:
+            bounds = _edge_bounds(cur)
+            found = [(_find(cur, p, bounds), r) for p, r, i in items]
+        resolved = (all(j is not None for j, r in found)
+                    and len({j for j, r in found}) == len(found))
+        if resolved:
             try:
                 state["shape"] = _pass(cur, found)
                 state["passes"] += 1
@@ -516,7 +721,7 @@ def in_passes(shape, pairs):
             except Exception as _fw_err:
                 _fw_log("multiradius.py:251", _fw_err)
         if len(groups) == 1:
-            if all(j is not None for j, r in found):
+            if resolved:
                 from . import filletrescue
                 try:
                     state["shape"] = filletrescue.rescue(cur, found)[0]
@@ -584,8 +789,9 @@ class MultiRadiusFeature:
         if base is None or base.isNull():
             raise RuntimeError("Fillet needs a part")
         source = obj.Base[0] if obj.Base else obj.BaseFeature
-        subs = list(obj.Base[1]) if obj.Base else []
-        if obj.Base and not subs:
+        subs = feature_subs(obj)
+        if obj.Base and not subs and getattr(obj, "UseAllEdges", True):
+            # Older features stored a linked whole body without the flag.
             subs = [""]
         pairs = edge_radii(base, source.Shape, subs, list(obj.ItemRadii), obj.Radius.Value)
         self.passes = 1
@@ -600,6 +806,7 @@ class MultiRadiusFeature:
     def onDocumentRestored(self, obj):
         self.setup(obj)
         obj.Proxy = self
+        restored_rims(obj)
 
     def dumps(self):
         return None

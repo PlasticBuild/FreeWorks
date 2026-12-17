@@ -114,7 +114,11 @@ ARMED = "freeworks_configedit"
 def _value(spin):
     """The number in a quantity field, in the property's own unit (mm, deg)."""
     try:
-        return float(App.Units.Quantity(spin.text().replace(",", ".")).Value)
+        from . import unitbox
+        text = spin.text().replace(",", ".")
+        if unitbox._incompatible_sum(text, None):
+            return None
+        return float(App.Units.Quantity(text).Value)
     except Exception:
         try:
             return float(spin.value().Value)

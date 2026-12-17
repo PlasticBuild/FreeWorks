@@ -1133,8 +1133,10 @@ class ModifyBox(QtWidgets.QDialog):
         if not text or text.startswith("=") or self._as_opened(text):
             return None
         try:
+            from .. import unitbox
+            if self.angle and unitbox._incompatible_sum(text, "angle"):
+                return None
             if not self.angle:
-                from .. import unitbox
                 text = unitbox.length_text(text)
                 if not text:
                     return None

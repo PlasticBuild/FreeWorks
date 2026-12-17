@@ -145,13 +145,14 @@ class VertexChamferFeature:
         if base is None or base.isNull():
             raise RuntimeError("Chamfer needs a part")
         source = obj.Base[0] if obj.Base else obj.BaseFeature
-        subs = list(obj.Base[1]) if obj.Base else []
+        from . import multiradius
+        subs = multiradius.feature_subs(obj)
         vertices = []
         for sub in subs:
             try:
                 g = source.Shape.getElement(sub.split(".")[-1].lstrip("?"))
-            except Exception:
-                continue
+            except Exception as err:
+                raise RuntimeError("Select %s again. Its reference has changed." % sub) from err
             name = vertex_name(base, g)
             if name is None:
                 raise RuntimeError("Select the corner on the current body to identify its solid.")

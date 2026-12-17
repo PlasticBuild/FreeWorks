@@ -927,8 +927,11 @@ class ConicFilletFeature:
         if "Overflow" not in obj.PropertiesList:
             self.setup(obj)
         from . import multiradius
-        source = obj.Base[0].Shape if obj.Base else base
-        subs = list(obj.Base[1]) if obj.Base else []
+        subs = multiradius.feature_subs(obj)
+        source = obj.Base[0].Shape
+        # Older features stored a linked whole body without the flag.
+        if not subs and not getattr(obj, "UseAllEdges", True):
+            raise RuntimeError("Select the edges or faces again.")
         picked = []
         for sub in subs or [""]:
             name = sub.split(".")[-1].lstrip("?")
@@ -938,8 +941,8 @@ class ConicFilletFeature:
                 else:
                     g = source.getElement(name)
                     picked += list(g.Edges) if name.startswith("Face") else [g]
-            except Exception:
-                continue
+            except Exception as err:
+                raise RuntimeError("Select %s again. Its reference has changed." % sub) from err
         edges = _picked_edges(base, picked, multiradius._same_edge, source)
         if obj.Kind == "Chamfer":
             d1 = obj.Distance1.Value
@@ -963,6 +966,8 @@ class ConicFilletFeature:
     def onDocumentRestored(self, obj):
         self.setup(obj)
         obj.Proxy = self
+        from . import multiradius
+        multiradius.restored_rims(obj)
 
     def dumps(self):
         return None
@@ -1000,7 +1005,7 @@ def _picked_edges(base, picked, same_edge, source=None):
                 if index is None:
                     index = next((i for i, e in enumerate(available, 1) if same_edge(e, edge)), None)
             if index is None:
-                continue
+                raise RuntimeError("Select the edges or faces again. An edge could not be identified on this part.")
         if index not in seen:
             # A face can expose the opposite orientation of a base edge.
             # Preserve the original orientation for asymmetric profiles.

@@ -149,7 +149,7 @@ def _unit(box):
 def evaluate(text, unit):
     """A typed value, with units or arithmetic, as a number in unit ("10in" -> 254 for mm);
     raises ValueError when the text is no quantity."""
-    if unit in ("mm", "in", "m", "cm", "ft") and not text.isascii():
+    if unit in ("mm", "in", "m", "cm", "ft") and (not text.isascii() or "+" in text or "-" in text):
         from . import unitbox
         text = unitbox.length_text(text)
         if not text:
@@ -205,6 +205,9 @@ def _quantity(text):
     text = text.strip()
     if not text:
         raise ValueError("empty")
+    from . import unitbox
+    if unitbox._incompatible_sum(text, None):
+        raise ValueError("Incompatible units")
     if "Å" in text or "in" in text:
         from .pmunits import native_lengths
         text = native_lengths(text)

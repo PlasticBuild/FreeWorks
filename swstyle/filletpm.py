@@ -2873,6 +2873,10 @@ class DressUpPanel:
         if name in self.items:
             self.items.remove(name)     # a second pick takes it out, as in SolidWorks
         else:
+            if (self.edit is not None and self.edit.TypeId == "PartDesign::FeaturePython"
+                    and self.TYPE in (FILLET, CHAMFER) and name.startswith("Edge")):
+                from . import multiradius
+                multiradius.repick_rim(self.edit, name)
             self.items.append(name)
         return True
 

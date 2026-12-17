@@ -411,7 +411,23 @@ class _WriteWatch:
         doc = self.doc
         return doc.UndoCount, doc.RedoCount, doc.Comment, doc.UnitSystem
 
+    def slotStartSaveDocument(self, doc, *_args):
+        if doc is not self.doc or self.started:
+            return
+        self.started = True
+        # The file label and configuration cache may have changed before
+        # serialization. Only take the first snapshot, so a later copy
+        # cannot hide an edit made after writing the primary file.
+        from . import scratchdoc
+        try:
+            self.properties = scratchdoc.document_properties(doc)
+        except Exception:
+            self.changed = True
+
     def __enter__(self):
+        from . import scratchdoc
+        self.properties = scratchdoc.document_properties(self.doc)
+        self.started = False
         self.before = self._markers()
         App.addDocumentObserver(self)
         return self
@@ -453,7 +469,9 @@ class _WriteWatch:
             return App.listDocuments().get(name) is doc and _bound_to_file(doc, path)
 
         def unchanged():
-            return current() and self.before == self._markers() and not self.changed
+            from . import scratchdoc
+            return (current() and not self.changed and self.before == self._markers()
+                    and self.properties == scratchdoc.document_properties(doc))
 
         try:
             gui = Gui.getDocument(name) if App.GuiUp else None

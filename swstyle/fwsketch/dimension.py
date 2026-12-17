@@ -610,6 +610,19 @@ def element_under(sketch, p, radius, skip=(), *, points_only=False):
                 height = offset.dot(normal)
                 d = math.hypot((offset - normal * height).Length - g.Radius, height)
             else:
+                if isinstance(g, Part.ArcOfCircle):
+                    # Every point of the trimmed arc is exactly R from its
+                    # centre. Only reject definite misses. Keep the native
+                    # distance for the ends, sweep and near-boundary cases.
+                    try:
+                        center = g.Location if hasattr(g, "Location") else g.Center
+                        r = g.Radius
+                        gap = abs((at - center).Length - r)
+                        guard = max(1e-6, 1e-12 * max(center.Length, r))
+                        if gap > radius + guard:
+                            continue
+                    except Exception:
+                        pass  # Let the kernel decide if the estimate failed.
                 if vertex is None:
                     vertex = Part.Vertex(at)
                 d = g.toShape().distToShape(vertex)[0]
@@ -681,6 +694,7 @@ class DimensionTool(SketchTool):
         self.open = False            # a transaction of ours is open
         self._transaction_id = None
         self._finalizing = False
+        self._pm_placement = None
         self.initial = list(initial)
         self.placed = []             # (type, value, driving) per placed dimension, for tests
         self.events = []             # for tests
@@ -2252,10 +2266,15 @@ class DimensionTool(SketchTool):
             dimdisplay.change_kind(sk, index, "Linear")
         show = param_bool(SKETCHER_GROUP, "ShowDialogOnDistanceConstraint", True)
         keep = param_bool(SKETCHER_GROUP, "KeepDimensionOnCancel", True)
+        self._pm_placement = None
+        target = None
         for index in self.indexes:
             try:
                 c = sk.Constraints[index]
                 self.placed.append((c.Type, c.Value, c.Driving))
+                if c.Type in DIMENSIONAL:
+                    from .. import dimensionpm
+                    target = index, dimensionpm._dimension_target(sk, c)
             except Exception as _fw_err:
                 _fw_log("fwsketch/dimension.py:1696", _fw_err)
         if keep:
@@ -2287,6 +2306,16 @@ class DimensionTool(SketchTool):
         if TB.active() is not self:
             return
         if continuous_mode():
+            # A cancelled Modify can discard the constraint. A kept edit
+            # can rename it. Hand the panel only the surviving dimension.
+            if target is not None and (keep or not handled or ok):
+                index, before = target
+                try:
+                    after = dimensionpm._dimension_target(sk, sk.Constraints[index])
+                    if before[0] == after[0] and before[2:] == after[2:]:
+                        self._pm_placement = index, after
+                except (IndexError, RuntimeError, ReferenceError, AttributeError, ValueError) as error:
+                    _fw_log("dimension.py:placed dimension", error)
             self.reset_tool()
         else:
             self.end()

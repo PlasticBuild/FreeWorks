@@ -225,11 +225,17 @@ class _SavedWatch:
         self.reminder = reminder
 
     def slotFinishSaveDocument(self, doc, filename):
-        name = doc.Name
-        QtCore.QTimer.singleShot(0, lambda: self.reminder.saved(name))
+        from . import teardown
+        if not self.reminder.stopped:
+            name = doc.Name
+            teardown.later(0, lambda: self.reminder.saved(name, doc), self.reminder)
 
     def slotDeletedDocument(self, doc):
-        QtCore.QTimer.singleShot(0, self.reminder.tick)
+        from . import teardown
+        if not self.reminder.stopped:
+            # Names may be reused before the queued refresh runs.
+            self.reminder.forget(doc.Name)
+            teardown.later(0, self.reminder.tick, self.reminder)
 
 
 class SaveReminder(QtCore.QObject):
@@ -243,14 +249,34 @@ class SaveReminder(QtCore.QObject):
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(30000)
         self.timer.timeout.connect(self.tick)
+        self.stopped = False
+        owner = Gui.getMainWindow()
+        if owner is not None:
+            owner.destroyed.connect(self.stop)
         self.observer = _SavedWatch(self)
         try:
             App.addDocumentObserver(self.observer)
         except Exception as _fw_err:
             _fw_log("optionsextras.py:176", _fw_err)
 
+    def stop(self):
+        if self.stopped:
+            return
+        self.stopped = True
+        self.timer.stop()
+        self.since.clear()
+        self.later.clear()
+        self.close_note()
+
+    def forget(self, name):
+        self.since.pop(name, None)
+        self.later.pop(name, None)
+
     @staticmethod
-    def _modified(name):
+    def _modified(name, live=None):
+        doc = (App.listDocuments() if live is None else live).get(name)
+        if doc is None or getattr(doc, "Temporary", False):
+            return False
         gdoc = Gui.getDocument(name)
         return bool(gdoc is not None and gdoc.Modified)
 
@@ -262,36 +288,52 @@ class SaveReminder(QtCore.QObject):
             self.later.clear()
             return []
         out = []
-        names = set(App.listDocuments())
+        names = App.listDocuments()
+        interval = reminder_minutes() * 60 if names else 0
         for name in list(self.since):
             if name not in names:
                 self.since.pop(name, None)
                 self.later.pop(name, None)
         for name in sorted(names):
-            if not self._modified(name):
+            if not self._modified(name, names):
                 self.since.pop(name, None)
                 self.later.pop(name, None)
                 continue
             since = self.since.setdefault(name, now)
-            if now >= self.later.get(name, since + reminder_minutes() * 60):
+            if now >= self.later.get(name, since + interval):
                 out.append(name)
         return out
 
-    def saved(self, name):
+    def saved(self, name, doc=None):
         """The document was just saved (Save, Save As, Save All): its note goes now, whatever the
         GUI's Modified flag says a moment later (EX6-R3: the note stayed after Save As)."""
-        self.since.pop(name, None)
-        self.later.pop(name, None)
+        if self.stopped or (doc is not None and App.listDocuments().get(name) is not doc):
+            return
+        self.forget(name)
         if self.note is not None and name in self.note.names:
-            rest = [n for n in self.note.names if n != name and self._modified(n)]
+            # A sibling can be closed and replaced or renamed while this
+            # save is queued. Only carry forward targets from the same note.
+            previous = self.note
             self.close_note()
+            if self.stopped or self.note is not None or not _p().GetBool(REMIND, True):
+                return
+            live = App.listDocuments()
+            rest = [n for n in previous.names if n != name and previous.current(n, live)
+                    and self._modified(n, live)]
             if rest:
                 self.show_note(rest)
 
     def tick(self, now=None):
+        from . import teardown
+        if self.stopped or teardown.closing():
+            return
         names = self.due(now)
+        if self.note is not None and (not teardown.alive(self.note) or not self.note.current()
+                                     or not _p().GetBool(REMIND, True)):
+            self.close_note()
         if not names:
-            if self.note is not None and not any(self._modified(n) for n in self.note.names):
+            live = App.listDocuments() if self.note is not None else {}
+            if self.note is not None and not any(self._modified(n, live) for n in self.note.names):
                 self.close_note()
             return
         if self.note is None:
@@ -305,17 +347,24 @@ class SaveReminder(QtCore.QObject):
         if seconds:
 
             note = self.note
-            QtCore.QTimer.singleShot(seconds * 1000, lambda n=note: self._dismiss(n))
+            from . import teardown
+            teardown.later(seconds * 1000, lambda: self._dismiss(note), self, note)
 
     def _dismiss(self, note):
-        if self.note is note:
-            self.remind_later(list(note.names))
+        if self.stopped or self.note is not note:
+            return
+        if not note.current():
+            self.close_note()
+            return
+        self.remind_later(list(note.names))
 
     def close_note(self):
-        if self.note is not None:
-            self.note.hide()
-            self.note.deleteLater()
-            self.note = None
+        from . import teardown
+        note, self.note = self.note, None
+        if teardown.alive(note):
+            note.hide()
+            if teardown.alive(note):
+                note.deleteLater()
 
     def remind_later(self, names, now=None):
         now = time.time() if now is None else now
@@ -323,33 +372,53 @@ class SaveReminder(QtCore.QObject):
             self.later[name] = now + reminder_minutes() * 60
         self.close_note()
 
-    def save(self, names):
+    def _take(self, source):
+        # The note is modeless. A file may have closed, been replaced under
+        # the same internal name or been saved under another name since then.
+        note = self.note
+        if note is None or (source is not None and note is not source):
+            return None
+        self.close_note()
+        if not note.current():
+            _review_reminder()
+            return None
+        return note
+
+    def save(self, names, source=None):
+        note = self._take(source)
+        if note is None:
+            return False
         for name in names:
-            save_document(name)
-        self.close_note()
-
-    def save_all(self):
-        Gui.runCommand("Std_SaveAll", 0)
-        self.close_note()
-
-
-def save_document(name):
-    """Saves one document; an untitled one gets FreeCAD's Save As box."""
-    doc = App.getDocument(name)
-    if doc.FileName:
-        doc.save()
-        gdoc = Gui.getDocument(name)
-        if gdoc is not None:
-            gdoc.Modified = False
+            # A previous Save As can change a later target in the same batch.
+            if not note.current(name):
+                _review_reminder()
+                return False
+            if self._modified(name) and not save_document(name, note.targets[name]):
+                return False
         return True
-    gdoc = Gui.getDocument(name)
-    try:
-        Gui.getMainWindow().setActiveWindow(gdoc.ActiveView.graphicsView().parent())
-    except Exception as _fw_err:
-        _fw_log("optionsextras.py:266", _fw_err)
-    App.setActiveDocument(name)
-    Gui.runCommand("Std_SaveAs", 0)
-    return False
+
+    def save_all(self, source=None):
+        if self._take(source) is None:
+            return []
+        from . import swsave
+        return swsave.save_all()
+
+
+def _review_reminder():
+    QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "Save",
+                                  "An open file changed. Review the documents and use File > Save.")
+
+
+def save_document(name, expected=None):
+    """Use the same document-specific checks and Save As as File > Save."""
+    from . import swsave
+    doc = App.listDocuments().get(name)
+    if doc is None or getattr(doc, "Temporary", False):
+        return False
+    if expected is not None and (doc is not expected[0] or doc.FileName != expected[1]):
+        _review_reminder()
+        return False
+    return swsave.save(doc)
 
 
 class ReminderNote(QtWidgets.QFrame):
@@ -358,6 +427,8 @@ class ReminderNote(QtWidgets.QFrame):
     def __init__(self, parent, names, reminder):
         super().__init__(parent)
         self.names, self.reminder = list(names), reminder
+        live = App.listDocuments()
+        self.targets = {n: (live[n], live[n].FileName) for n in self.names}
         self.setObjectName("SWSaveReminder")
         self.setFrameShape(QtWidgets.QFrame.StyledPanel)
         self.setAutoFillBackground(True)
@@ -375,7 +446,7 @@ class ReminderNote(QtWidgets.QFrame):
         cross.setToolTip("Remind me later")
         cross.setAutoRaise(True)
         cross.setFocusPolicy(Qt.NoFocus)
-        cross.clicked.connect(lambda _c=False: reminder.remind_later(self.names))
+        cross.clicked.connect(lambda _c=False: reminder._dismiss(self))
         top.addWidget(cross)
         lay.addLayout(top)
         minutes = reminder_minutes()
@@ -388,9 +459,9 @@ class ReminderNote(QtWidgets.QFrame):
         lay.addWidget(text)
         row = QtWidgets.QHBoxLayout()
         row.addStretch(1)
-        buttons = [("Save", "SWSaveNow", lambda: reminder.save(self.names))]
+        buttons = [("Save", "SWSaveNow", lambda: reminder.save(self.names, self))]
         if not one:
-            buttons.append(("Save All", "SWSaveAll", reminder.save_all))
+            buttons.append(("Save All", "SWSaveAll", lambda: reminder.save_all(self)))
         for caption, name, run in buttons:
             b = QtWidgets.QPushButton(caption)
             b.setObjectName(name)
@@ -399,6 +470,16 @@ class ReminderNote(QtWidgets.QFrame):
             row.addWidget(b)
         lay.addLayout(row)
         self.setFixedWidth(360)
+
+    def current(self, name=None, live=None):
+        if live is None:
+            live = App.listDocuments()
+        for key in self.names if name is None else (name,):
+            doc, path = self.targets.get(key, (None, None))
+            if (doc is None or live.get(key) is not doc or doc.FileName != path
+                    or getattr(doc, "Temporary", False)):
+                return False
+        return True
 
     def show_at_corner(self):
         self.adjustSize()
@@ -960,7 +1041,9 @@ def install():
         default_note_seconds()
     except Exception as _fw_err:
         _fw_log("optionsextras.py:note-seconds", _fw_err)
+    from . import teardown
     close, reminder = _CloseWatch(mw), SaveReminder()
+    teardown.on_quit(reminder.stop)
     app.focusChanged.connect(_focus_changed)    # a box gets the focus before its arrows, wheel or keys step it
     mw.installEventFilter(close)
     reminder.timer.start()
