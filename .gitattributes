@@ -3,3 +3,4 @@
 .gitattributes      export-ignore
 docs/images/        export-ignore
 docs/*.pdf          export-ignore
+tools/upgrader/     export-ignore

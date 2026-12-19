@@ -9,3 +9,7 @@ To publish version X.Y.Z as a full release:
 4. Push the tag `vX.Y.Z`. The "Release zip" workflow builds FreeWorks-X.Y.Z.zip + .sha256 from the tag and publishes
    the release as Latest, not a pre-release.
 Without notes.md the workflow makes a pre-release with generated notes, as before.
+
+Upgrader (for 0.5.3-and-older installs): keep its C# source in `tools/upgrader/source/` (FreeWorksUpgrader.csproj) and
+the macro in `tools/upgrader/FreeWorks-Update.FCMacro`. For a full release the workflow builds FreeWorks-Upgrader.exe
+from that source and attaches it with its .sha256 and the macro. `tools/upgrader/` is export-ignored (not in the zip).
