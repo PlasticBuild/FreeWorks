@@ -982,7 +982,9 @@ class WheelGuard(QtCore.QObject):
                 edit.textEdited.connect(lambda *_a, b=box: _typing(b, True))
                 edit.editingFinished.connect(lambda b=box: (_typing(b, False), QtCore.QTimer.singleShot(0, lambda: _deg_text(b))))
                 edit.textChanged.connect(lambda *_a, b=box: QtCore.QTimer.singleShot(0, lambda: _deg_text(b)))
-            _deg_text(box)
+            # after the box's own showEvent: it rewrites the text in FreeCAD's spelling, and a text it
+            # did not write sends valueChanged, so the open feature rebuilt once per field (speed-053e)
+            QtCore.QTimer.singleShot(0, lambda b=box: _deg_text(b))
 
     def eventFilter(self, watched, event):
         try:
@@ -994,6 +996,8 @@ class WheelGuard(QtCore.QObject):
                 # takes the focus from a click or Tab only, so the wheel cannot start editing it
                 if watched.focusPolicy() == QtCore.Qt.WheelFocus and self._in_pane(watched):
                     watched.setFocusPolicy(QtCore.Qt.StrongFocus)
+                if fc_text_back(watched):
+                    QtCore.QTimer.singleShot(0, lambda b=watched: _respell(b))
                 self._unit_text(watched)
                 return False
             if kind == QtCore.QEvent.FocusOut and watched.property("fw_deg_text"):
@@ -1083,6 +1087,61 @@ def _select_length(box):
         pass  # The task panel closed during the focus change.
 
 
+FC_TEXT, SW_TEXT = "fw_fc_text", "fw_sw_text"
+
+
+def remember_fc_text(edit, fc_text, sw_text):
+    """A quantity field's text respelled the SolidWorks way (5.00mm, 0.00deg): keep FreeCAD's own spelling."""
+    edit.setProperty(FC_TEXT, fc_text)
+    edit.setProperty(SW_TEXT, sw_text)
+
+
+def fc_text_back(box):
+    """Before a Gui::QuantitySpinBox's showEvent: put FreeCAD's spelling back, signals held. showEvent writes
+    FreeCAD's text again, and a text that changed sends valueChanged: the feature being edited rebuilt once per
+    field each time its page showed (a Cut runs its boolean every time). The SolidWorks spelling comes back
+    right after the show. True when the text was put back."""
+    try:
+        if not box.inherits("Gui::QuantitySpinBox"):
+            return False
+        edit = box.lineEdit()
+        if edit is None:
+            return False
+        sw_text, fc_text = edit.property(SW_TEXT), edit.property(FC_TEXT)
+        if not sw_text or fc_text is None or edit.text() != sw_text or box.property("fw_deg_typing"):
+            return False
+        whole = edit.hasSelectedText() and edit.selectedText() == sw_text
+        start, length, pos = edit.selectionStart(), len(edit.selectedText()), edit.cursorPosition()
+        blocked = edit.blockSignals(True)
+        try:
+            edit.setText(fc_text)
+            if whole:
+                edit.selectAll()
+            elif length and start >= 0:
+                edit.setSelection(start, min(length, len(fc_text) - start))
+            else:
+                edit.setCursorPosition(min(pos, len(fc_text)))
+        finally:
+            edit.blockSignals(blocked)
+        return True
+    except RuntimeError:
+        return False
+
+
+def _respell(box):
+    """The SolidWorks spelling again after fc_text_back and the box's showEvent."""
+    try:
+        if box.property("fw_deg_text"):
+            _deg_text(box)
+        else:
+            from . import pmlayout
+            pmlayout._close_unit(box.lineEdit())
+    except RuntimeError:
+        pass
+    except Exception as error:
+        _fw_log("pmkeys._respell", error)
+
+
 def _deg_text(box):
     """A FreeCAD quantity box in a PM shows "360.00deg" rather than "360.00°" while it is not being typed in."""
     try:
@@ -1111,6 +1170,7 @@ def _deg_text(box):
             blocked = edit.blockSignals(True)
             try:
                 edit.setText(spelled)
+                remember_fc_text(edit, text, spelled)
                 if whole:
                     edit.selectAll()        # a PM opens with its first value selected, ready to type over
                 elif picked and spelled[start:start + len(picked)] == picked:
@@ -1134,6 +1194,26 @@ def _typing(box, on):
 
 _wheel = None
 
+SHARED_FILTERS = "SharedEventFilters"
+
+
+def _shared_filter(guard):
+    """speed053b: the wheel guard rides on the add-on's one application filter (events.py) instead of being a
+    QApplication filter of its own: every Qt event in FreeCAD went through each FreeWorks application filter (a Python
+    call and an event type lookup each, ~2 us), and closing a sketch alone sends ~5,000 events. It acts on Show,
+    FocusOut and Wheel only, where the order among application filters does not matter. Switch: Mod/FreeWorks
+    SharedEventFilters (default on; off = its own filter, as before). True when registered there."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(SHARED_FILTERS, True):
+            return False
+        from . import events
+        events.register("pmkeys.wheelguard", (QtCore.QEvent.Show, QtCore.QEvent.FocusOut, QtCore.QEvent.Wheel),
+                        guard.eventFilter, first=True)
+        return True
+    except Exception as _fw_err:
+        _fw_log("pmkeys.py:shared wheel guard", _fw_err)
+        return False
+
 
 def start():
     global _observer, _wheel
@@ -1142,7 +1222,8 @@ def start():
         app = QtWidgets.QApplication.instance()
         if app is not None:
             _wheel = WheelGuard(app)
-            app.installEventFilter(_wheel)
+            if not _shared_filter(_wheel):
+                app.installEventFilter(_wheel)
     if _observer is None:
         _observer = _Observer()
         App.addDocumentObserver(_observer)

@@ -358,6 +358,9 @@ class DirectionPick(QtCore.QObject):
             group.setFlat(True)
             group.setStyleSheet("QGroupBox { border: none; margin: 0; padding: 0; }")
         self.box.installEventFilter(self)
+        # panelleak-1217: the pick goes with its box (it was a child of the task view, which lives all session:
+        # one left behind per Extrude/Cut PM)
+        self.setParent(self.box)
         self.box.customContextMenuRequested.connect(self._menu)
         combo.currentIndexChanged.connect(self.sync)
         self.sync()

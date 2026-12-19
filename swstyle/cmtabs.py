@@ -13,6 +13,12 @@ choice is kept in BaseApp/Preferences/Mod/FreeWorks/CommandManager HiddenTabs.
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -430,5 +436,5 @@ def install():
                 _hook_tab_row(sh)
             elif tries[0] < 20:
                 tries[0] += 1
-                QtCore.QTimer.singleShot(1000, later)
-        QtCore.QTimer.singleShot(1000, later)
+                _startq().later(1000, later)
+        _startq().later(1000, later)

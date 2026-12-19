@@ -376,6 +376,7 @@ COMMAND = {
     "SWStyle_HelpSearchHelp": "Searches the help.",
     "SWStyle_AboutFreeCAD": "Shows the version and license.",
     "SWStyle_AboutFreeWorks": "Shows the version and license.",
+    "SWStyle_CheckForUpdates": "Shows the installed and latest version and installs an update when you say so.",
     "SWStyle_APIHelp": "Opens the help for the Python modules macros use.",
     "SWStyle_2Dto3D": "Help for moving from 2D drafting to 3D models.",
     "SWStyle_IntroducingPDF": "Opens a short introduction, as a PDF.",

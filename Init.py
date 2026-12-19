@@ -4,6 +4,8 @@
 # selfupdate: a downloaded update is put in place first, before any other part of the add-on is loaded
 try:
     import fwupdate_boot as _fw_boot
+    _fw_boot.restore_unfinished()     # updater053 r3: an update that stopped half way is undone first
+    _fw_boot.recover_if_broken()      # updater053: an update whose GUI failed to start twice goes back first
     _fw_boot.apply_pending()
     del _fw_boot
 except Exception as _fw_err:

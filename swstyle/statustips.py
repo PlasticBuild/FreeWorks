@@ -13,6 +13,12 @@ own words; SolidWorks' help texts are not copied.
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -285,7 +291,7 @@ def install():
     if "filter" in _STATE:
         return
     for ms in (0, 3000, 15000):         # FreeCAD may set up its status bar after the add-on starts
-        QtCore.QTimer.singleShot(ms, _hook_bar)
+        _startq().later(ms, _hook_bar)
     app = QtWidgets.QApplication.instance()
     if app is None:
         return

@@ -20,6 +20,12 @@ at them is not touched at all.
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -347,7 +353,7 @@ _installed = []
 def _later():
     try:
         from PySide import QtCore
-        QtCore.QTimer.singleShot(300, ensure_all)
+        _startq().later(300, ensure_all)
     except Exception as _fw_err:
         _fw_log("lightterms.py:later", _fw_err)
 

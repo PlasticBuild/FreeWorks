@@ -278,6 +278,11 @@ def _simple_owner(box):
     except Exception:
         return None, None
     import gc
+    try:
+        from . import gcquiet
+        gcquiet.thaw()      # speed-gc review G3: objects set aside by gc.freeze() are invisible to gc.get_objects()
+    except Exception:
+        gc.unfreeze()
     for o in gc.get_objects():
         try:
             if isinstance(o, simplefeature.Panel):

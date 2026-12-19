@@ -411,7 +411,20 @@ def _panel_of(widget):
     import gc
     if widget is None:
         return None
+    try:
+        from . import gcquiet
+        gcquiet.thaw()      # speed-gc review G3: objects set aside by gc.freeze() are invisible to gc.get_referrers()
+    except Exception:
+        gc.unfreeze()
     for r in gc.get_referrers(widget):
+        if not isinstance(r, (dict, type)) and hasattr(r, "accept"):
+            # Python 3.11+: an instance whose __dict__ was never asked for keeps its attributes inline, so the
+            # instance itself (not a dict) is the referrer; before, the page was then not found
+            try:
+                if any(v is widget for v in vars(r).values()):
+                    return r
+            except TypeError:
+                pass
         if isinstance(r, dict):
             for o in gc.get_referrers(r):
                 if getattr(o, "__dict__", None) is r and hasattr(o, "accept"):

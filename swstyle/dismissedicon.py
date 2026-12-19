@@ -11,6 +11,12 @@ icon in status bar" (on by default) turns the icon off.
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -136,7 +142,7 @@ def install(tries=[0]):
     info = getattr(sh, "status_info", None) if sh is not None else None
     if info is None and tries[0] < 40:
         tries[0] += 1
-        QtCore.QTimer.singleShot(500, install)
+        _startq().later(500, install)
         return None
     w = DismissedIcon()
     k = _perm_index(sb, info) if info is not None else None

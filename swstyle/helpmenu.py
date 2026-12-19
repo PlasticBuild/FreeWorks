@@ -22,6 +22,7 @@ SolidWorks goes online:
                              (enable / disable, the Addon Manager's ADDON_DISABLED marker), Performance
                              (rebuild timing) and Benchmark (CPU, graphics and disk); Report an Issue
     ----
+    Check for Updates...     installed and latest version, Install Update / Later (selfupdate.py)
     About FreeWorks...
 
 Every page is FreeWorks' own text, written for FreeWorks; nothing is copied from another program's help.
@@ -332,6 +333,12 @@ def fetch_news(done):
 
     def finished(reply):
         try:
+            from . import teardown
+            if teardown.quit_starting():        # qg r6: FreeCAD is closing: the reply is left alone, nothing redrawn
+                return
+        except Exception:
+            pass
+        try:
             if reply.error() == QtNetwork.QNetworkReply.NoError:
                 _NEWS["items"] = parse_feed(bytes(reply.readAll()).decode("utf-8", "replace"))
             else:
@@ -348,7 +355,12 @@ def fetch_news(done):
             _fw_log("helpmenu.py:330", _fw_err)
     _NEWS["slot"] = finished
     nam.finished.connect(finished)
-    nam.get(QtNetwork.QNetworkRequest(QtCore.QUrl(NEWS_FEED)))
+    request = QtNetwork.QNetworkRequest(QtCore.QUrl(NEWS_FEED))
+    try:
+        request.setTransferTimeout(15000)       # qg r7: no answer in 15 s -> an error the Alerts page shows
+    except Exception as _fw_err:
+        _fw_log("helpmenu.py:timeout", _fw_err)
+    nam.get(request)
 
 
 def _menu_text(name):
@@ -1153,6 +1165,10 @@ COMMANDS = {
     "SWStyle_2Dto3D": ("Moving from 2D to 3D", "For 2D drafters", lambda: show("2d3d")),
     "SWStyle_Rx": ("FreeCAD Rx", "Diagnostics for support questions", lambda: _keep(RxDialog())),
     "SWStyle_AboutFreeWorks": ("About FreeCAD...", "Version and license", lambda: _keep(AboutDialog())),
+    # updater053: installed and latest version, Install Update / offline and error states
+    "SWStyle_CheckForUpdates": ("Check for Updates...", "Shows the installed and the latest version of the FreeWorks "
+                                "add-on and installs an update when you say so",
+                                lambda: __import__("swstyle.selfupdate", fromlist=["x"]).show_dialog()),
 }
 
 

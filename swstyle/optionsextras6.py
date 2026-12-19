@@ -9,6 +9,12 @@ with a shape the validity check refuses)."""
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -121,7 +127,7 @@ class _Observer:
         try:
             if True:        # look-audit addinapps-1120: always, the removed row's default (SolidWorks maximizes)
                 from PySide import QtCore
-                QtCore.QTimer.singleShot(300, maximize_active)       # once its window is made
+                _startq().later(300, maximize_active)       # once its window is made
         except Exception as _fw_err:
             _fw_log("optionsextras6.py:122", _fw_err)
 

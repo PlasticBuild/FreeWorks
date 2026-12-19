@@ -1360,6 +1360,9 @@ class Model(QtCore.QAbstractItemModel):
         self.timer.stop()
 
     def soon(self, *args):
+        from . import teardown as _fw_td
+        if _fw_td.closing():
+            return          # quitguard r2 G5: modelReset as FreeCAD quits; the rebuild timer stays stopped
         self.timer.start()
 
     # ------------------------------------------------------------------ building

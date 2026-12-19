@@ -293,6 +293,14 @@ def _hook_ok():
             b.pressed.connect(lambda *a, yes=yes: _ok.append(yes))
 
 
+def _quiet_on():
+    """speed053c switch Mod/FreeWorks QuietPollers (default on)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("QuietPollers", True)
+    except Exception:
+        return True
+
+
 def _watch_close(view):
     from PySide import QtCore
     import FreeCADGui as Gui
@@ -308,6 +316,11 @@ def _watch_close(view):
     def tick():
         last = getattr(_watch_close, "spin", None)
         if Gui.Control.activeDialog() and (last is None or _alive(last)):
+            if not _was and _quiet_on():
+                # speed053c: no cell written by this page yet, so OK or Cancel decides nothing; the first write hooks
+                # the buttons at once (_watch_close from _remember's callers). Every Extrude, Cut and Revolve page
+                # ran this search of the whole window (4-5 ms) every 200 ms while it was open.
+                return
             try:
                 _hook_ok()
             except Exception as err:

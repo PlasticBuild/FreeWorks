@@ -443,6 +443,17 @@ def copy_units(source, other):
         watch_view_editor(other)
 
 
+def doc_length_text(mm, power=1, doc=None, places=None, sep=" ", with_unit=True):
+    """T3/CG-1153: a length (area, volume) in the PART's unit and decimals, as SOLIDWORKS shows every readout.
+    FreeCAD's UserString follows the live schema and autoscales (MKS writes 63.43 mm in a metre part)."""
+    sym, k = unit(doc)
+    n = min(8, length_decimals(doc)) if places is None else int(places)
+    text = _shown(float(mm) / k ** power, n, converted=True)
+    if not with_unit:
+        return text
+    return text + sep + sym + ("^%d" % power if power > 1 else "")
+
+
 def length_decimals(doc=None):
     try:
         from . import unitspage

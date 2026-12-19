@@ -20,6 +20,12 @@
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -2201,7 +2207,7 @@ def _install():
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: tabs for other workbenches not added (%s)\n" % error)
     cmtabs.apply(rebuild=_shell() is not None)
-    QtCore.QTimer.singleShot(10000, lambda: (_quiet(_reset_selection_filter_bar), _quiet(log_toolbars),
+    _startq().later(10000, lambda: (_quiet(_reset_selection_filter_bar), _quiet(log_toolbars),
                                              _quiet(order_status_bar)))
 
 

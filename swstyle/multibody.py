@@ -1408,7 +1408,12 @@ def apply_colours(body, colours):
         if i in face_colour:
             r, g, b = face_colour[i]
             m.DiffuseColor = (r, g, b)
-            m.AmbientColor = (r * 0.3, g * 0.3, b * 0.3)
+            try:                    # look-053: the ambient share of a colour (0.565 on 26.3+, else 0.3)
+                from .appearance import shadow as _share
+                shadow = _share()
+            except Exception:
+                shadow = 0.3
+            m.AmbientColor = (r * shadow, g * shadow, b * shadow)
         out.append(m)
     vobj.ShapeAppearance = out
 

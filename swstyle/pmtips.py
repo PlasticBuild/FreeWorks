@@ -7,6 +7,12 @@ their own keep it."""
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -199,7 +205,7 @@ def fill_workbench_tips():
 
 def install():
     fill_workbench_tips()
-    QtCore.QTimer.singleShot(4000, fill_workbench_tips)
+    _startq().later(4000, fill_workbench_tips)
     try:
         from . import events
         events.register("pmtips", (QtCore.QEvent.ToolTip,), _handler)

@@ -955,8 +955,49 @@ def _actions_for(names):
 
 
 def _apply_later():
-    if not _cmd_icons.get("classic"):
-        refresh_command_icons()
+    """2.5 s after each workbench switch. speed053c: skipped when nothing it reads changed since the last pass (same
+    look, pack and theme, same commands, same actions in the window, each still showing the picture the pass left).
+    A sketch opened and closed switches the workbench twice; each full pass cost 35-100 ms, which showed as a hitch
+    while typing in the next page."""
+    if _cmd_icons.get("classic"):
+        return
+    quiet = _quiet_refresh_on()
+    if quiet and _cmd_icons.get("stamp") is not None and _refresh_stamp() == _cmd_icons["stamp"]:
+        _cmd_icons["skipped"] = _cmd_icons.get("skipped", 0) + 1
+        return
+    refresh_command_icons()
+    _cmd_icons["stamp"] = _refresh_stamp() if quiet else None
+
+
+QUIET_REFRESH = "QuietPollers"
+
+
+def _quiet_refresh_on():
+    try:
+        import FreeCAD as App
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(QUIET_REFRESH, True)
+    except Exception:
+        return True
+
+
+def _refresh_stamp():
+    """What refresh_command_icons() works from, or None when it cannot be read (then the pass runs)."""
+    try:
+        import FreeCADGui as Gui
+        mw = Gui.getMainWindow()
+        if mw is None:
+            return None
+        action_type = getattr(QtGui, "QAction", None)
+        if action_type is None:
+            from PySide import QtWidgets
+            action_type = QtWidgets.QAction
+        # r2 (review I1, I2): each action by C++ address AND object name, with the picture it shows now, so FreeCAD
+        # changing the icon of an action that already exists (construction mode, the Arc/Circle dropdown keeping the
+        # last sub-command's picture) also counts as a change and gets the full pass that puts ours back
+        actions = frozenset((_pointer(a), a.objectName(), a.icon().cacheKey()) for a in mw.findChildren(action_type))
+        return (_generation, _pack, _dark(), native_style(), stock(), _registered_commands(), actions)
+    except Exception:
+        return None
 
 
 def _assign_icon(action, icon, pending=None):

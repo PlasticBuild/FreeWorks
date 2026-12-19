@@ -18,6 +18,12 @@ imported body is replaced in place).
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -668,6 +674,6 @@ def install():
     except Exception:
         QtWidgets.QApplication.instance().installEventFilter(touch)
     _state["touch"] = touch
-    QtCore.QTimer.singleShot(4500, _wrap_tree)
-    QtCore.QTimer.singleShot(1000, _wrap_reimport)
-    QtCore.QTimer.singleShot(3000, _wrap_transitions)
+    _startq().later(4500, _wrap_tree)
+    _startq().later(1000, _wrap_reimport)
+    _startq().later(3000, _wrap_transitions)

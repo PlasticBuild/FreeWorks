@@ -91,7 +91,13 @@ def _set_list(name, keys):
 
 
 def is_open():
-    return bool(_open) and _open[0].isVisible()
+    from . import deleteguard     # crashclass-r1: a dialog Qt already deleted is not open
+    return bool(_open) and deleteguard.valid(_open[0]) and _open[0].isVisible()
+
+
+def _forget(key):
+    if _open and id(_open[0]) == key:
+        _open[:] = []
 
 
 def icon_px():
@@ -2623,12 +2629,14 @@ def show(shell=None):
             shell = sh.shell()
         except Exception:
             shell = None
-    if _open and _open[0].isVisible():
+    if is_open():
         _open[0].raise_()
         _open[0].activateWindow()
         return _open[0]
     box = CustomizeDialog(shell)
     box.setAttribute(Qt.WA_DeleteOnClose, True)
+    from . import deleteguard     # crashclass-r1: _open drops the dialog when Qt deletes it (also without a close)
+    deleteguard.forget_on_destroy(box, _forget)
     box.show()
     return box
 

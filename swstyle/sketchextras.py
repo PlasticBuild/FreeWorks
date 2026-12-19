@@ -1352,8 +1352,16 @@ def check_sketch_command():
     except Exception as _fw_err:
         _fw_log("sketchextras.py:1125", _fw_err)
     _check_box = CheckSketchDialog(sketch)
+    from . import deleteguard     # crashclass-r1: the global drops the dialog once Qt deletes it
+    deleteguard.forget_on_destroy(_check_box, _forget_check_box)
     _check_box.show()
     return _check_box
+
+
+def _forget_check_box(key):
+    global _check_box
+    if _check_box is not None and id(_check_box) == key:
+        _check_box = None
 
 
 # ------------------------------------------------------------------ Silhouette Entities

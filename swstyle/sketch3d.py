@@ -6409,7 +6409,8 @@ def make_sketch_plane(s, refs, size=None, how=None):
 # =================================================================== tools
 def _fmt(value):
     try:
-        return App.Units.Quantity(value, App.Units.Length).UserString
+        from . import pmlength
+        return pmlength.doc_length_text(value)   # T3: the part's unit (MKS: 0.06 m, not 63.43 mm)
     except Exception:
         return "%.2f mm" % value
 

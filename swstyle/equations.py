@@ -1751,7 +1751,12 @@ class _ParkWatch:
     busy = False
 
     def slotRecomputedDocument(self, doc):
-        if _ParkWatch.busy or not any("Invalid" in o.State for o in doc.Objects):
+        if _ParkWatch.busy:
+            return
+        broken = any("Invalid" in o.State for o in doc.Objects)
+        # (eqfix E2) an equation waiting for a name is solved again once the name exists: an Undo of the dimension's
+        # delete, or the dimension added again. retry_pending only sets the ones whose names all exist.
+        if not broken and not pending(doc):
             return
         name = doc.Name
 
@@ -1761,8 +1766,12 @@ class _ParkWatch:
                 return
             _ParkWatch.busy = True
             try:
-                if park_broken(d):
+                if broken and park_broken(d):
                     d.recompute()
+                if pending(d):
+                    retry_pending(d, rebuild=True)
+            except Exception as _fw_err:
+                _fw_log("equations.py:parkwatch", _fw_err)
             finally:
                 _ParkWatch.busy = False
         if Gui is not None:
@@ -1801,7 +1810,8 @@ def evaluate(obj, path):
             if c.Type == "Angle":
                 import math
                 return App.Units.Quantity(math.degrees(v), App.Units.Angle).UserString
-            return App.Units.Quantity(v, App.Units.Length).UserString
+            from . import pmlength
+            return pmlength.doc_length_text(v, doc=obj.Document)    # T3: the part's unit
         except Exception as _fw_err:
             _fw_log("equations.py:756", _fw_err)
     if hasattr(v, "UserString"):

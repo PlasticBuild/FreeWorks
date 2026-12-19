@@ -15,6 +15,12 @@
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -2512,8 +2518,8 @@ def install():
         _Watch.timer = timer
         try:
             mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
-            mdi.subWindowActivated.connect(lambda *_: QtCore.QTimer.singleShot(200, sheet_tabs_refresh))
-            mdi.subWindowActivated.connect(lambda *_: QtCore.QTimer.singleShot(250, status_scale))
+            mdi.subWindowActivated.connect(lambda *_: _startq().later(200, sheet_tabs_refresh))
+            mdi.subWindowActivated.connect(lambda *_: _startq().later(250, status_scale))
         except Exception as _fw_err:
             _fw_log("drawsheet.py:1995", _fw_err)
 

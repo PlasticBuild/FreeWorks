@@ -229,7 +229,8 @@ class RecentPanel(QtWidgets.QFrame):
         except Exception as _fw_err:
             _fw_log("recentdocs.py:recentfilter", _fw_err)
         lay.addWidget(self.list)
-        self.list.viewport().installEventFilter(self)
+        self._filtered = self.list.viewport()
+        self._filtered.installEventFilter(self)
         self.list.itemActivated.connect(self._open)
         self.tabs.currentChanged.connect(self.fill)
         self.resize(4 * (TILE + 12) + 24, 2 * (TILE + 24) + 60)
@@ -317,6 +318,12 @@ class RecentPanel(QtWidgets.QFrame):
                 self._open(item)
                 return True
         return super().eventFilter(obj, event)
+
+    def closeEvent(self, event):
+        # crashclass-r1: stop filtering the child viewport before Qt deletes the panel (WA_DeleteOnClose)
+        from . import deleteguard
+        deleteguard.drop_filters(self, getattr(self, "_filtered", None))
+        super().closeEvent(event)
 
     def _open(self, item):
         path = item.data(Qt.UserRole)

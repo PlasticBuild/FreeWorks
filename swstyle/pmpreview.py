@@ -39,6 +39,66 @@ BOSSES = PRIMITIVE_BOSSES | PATTERNS | {"PartDesign::Pad", "PartDesign::Revoluti
                              "PartDesign::AdditiveLoft", "PartDesign::AdditiveHelix"}
 CUT_TRANSPARENCY = 0.55          # the cut volume: the part shows through it
 
+# look-053b: SOLIDWORKS draws the material a cut removes as a see-through body in the same warm
+# yellow as the boss preview, in every viewport theme (0.5.3 drew a Pocket's volume dim olive in
+# Light and grey in Dark). Mod/FreeWorks CutPreviewSW = False brings the 0.5.3 look back;
+# CutPreviewTransparency (percent) sets how much of the part shows through; the colour itself
+# follows Options > Colors > Remove Material, as before. NOT YET CONFIRMED against a SOLIDWORKS read.
+CUT_SW_PARAM = "CutPreviewSW"
+CUT_ALPHA_PARAM = "CutPreviewTransparency"
+CUT_SW_DIFFUSE = (0.70, 0.70, 0.615)     # the boss preview's front (FE-8)
+CUT_SW_AMBIENT = (0.20, 0.20, 0.17)
+CUT_SW_EMISSIVE = (0.30, 0.29, 0.10)
+
+
+def _cut_sw():
+    try:
+        from . import paths
+        return (tuple(map(int, App.Version()[:2])) >= (26, 3)
+                and paths.params().GetBool(CUT_SW_PARAM, True))
+    except Exception:
+        return False
+
+
+# look-053c: the SOLIDWORKS cut look's colours as settings, so the numbers read from SOLIDWORKS drop in
+# without a new build. Mod/FreeWorks strings "RRGGBB" (hex, '#' optional); empty or bad = the default.
+CUT_COLOUR_PARAMS = (("CutPreviewDiffuse", "diffuse"), ("CutPreviewAmbient", "ambient"),
+                     ("CutPreviewEmissive", "emissive"), ("CutPreviewEdge", "edge"))
+
+
+def _hex(text):
+    import re
+    text = (text or "").strip().lstrip("#")
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}", text):      # r2: "-1-1-1", " 1 2 3", "+F+F+F" fall back too
+        return None
+    return tuple(int(text[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+def cut_colours():
+    """diffuse, ambient, emissive (RGB 0..1) and edge (RGB or None = the overlay's own) of the
+    SOLIDWORKS cut look."""
+    out = {"diffuse": CUT_SW_DIFFUSE, "ambient": CUT_SW_AMBIENT, "emissive": CUT_SW_EMISSIVE, "edge": None}
+    try:
+        from . import paths
+        p = paths.params()
+        for name, key in CUT_COLOUR_PARAMS:
+            rgb = _hex(p.GetString(name, ""))
+            if rgb is not None:
+                out[key] = rgb
+    except Exception:
+        pass
+    return out
+
+
+def cut_transparency():
+    """0..0.9: how see-through the cut volume is (CutPreviewTransparency, default 55 %)."""
+    try:
+        from . import paths
+        value = paths.params().GetInt(CUT_ALPHA_PARAM, int(round(CUT_TRANSPARENCY * 100)))
+        return max(0.0, min(0.9, value / 100.0))
+    except Exception:
+        return CUT_TRANSPARENCY
+
 
 def _alive(w):
     try:
@@ -74,6 +134,21 @@ def kind_of(feature):
         kind = (getattr(feature, "SWStyleKind", "") or "")
         return "cut" if "Cut" in kind else ("boss" if kind else None)
     return None
+
+
+def _sw_scene():
+    """look-053: the Light scene on the 26.3 renderer, the scene the warm SOLIDWORKS preview colours
+    below were matched in (our FE-8 Boss-Extrude shot). They were written for 0.5.3's model-pinned
+    lights; style.SW_VIEW_LIGHTS (lights following the view) gives the same Trimetric face colours,
+    so the preview keeps them whether or not the lights are pinned (only the boss front's diffuse
+    differs, see _pad_layers). It no longer follows Edit Scene's Lock environment (realview.locked):
+    the lights follow the camera unless LightsLockedToModel is on."""
+    try:
+        from . import style
+        return (tuple(map(int, App.Version()[:2])) >= (26, 3) and not style.scene_dark()
+                and style.current_scene() in (-1, 0))
+    except Exception:
+        return False
 
 
 def _separate_tools(tool):
@@ -533,17 +608,23 @@ def _pad_layers(feature, faces):
         back.diffuseColor = (0.22, 0.22, 0.198)
         back.emissiveColor = (0.89, 0.89, 0.59)
         back.transparency = 0.12
-        if (len(walls) == 4 and style.model_lights()
+        if (len(walls) == 4 and _sw_scene()
                 and all(isinstance(w.Surface, Part.Plane) for w in walls)):
-            from . import realview
             # Restrict additive back lighting to a straight rectangular boss.
             # A concave profile could show more than one rear wall in a pixel.
             axis0 = walls[0].normalAt(0, 0)
-            if realview.locked() and all(
+            if all(
                     abs(axis0.dot(w.normalAt(0, 0))) < 1e-6
                     or abs(axis0.dot(w.normalAt(0, 0))) > 1 - 1e-6 for w in walls[1:]):
                 front.ambientColor = back.ambientColor = (0., 0., 0.)
-                front.diffuseColor = (0.99, 0.99, 0.87)
+                # look-053: 0.99 is for the model-pinned lights (LightsLockedToModel); under
+                # SW_VIEW_LIGHTS 0.70 gives FE-8 (top #b2b29b)
+                try:
+                    from . import style as _style
+                    pinned = _style.model_lights()
+                except Exception:
+                    pinned = False
+                front.diffuseColor = (0.99, 0.99, 0.87) if pinned else (0.70, 0.70, 0.615)
                 front.emissiveColor = (0.24, 0.24, 0.18)
                 front.transparency = 0.11
                 back.diffuseColor = (0., 0., 0.)
@@ -557,19 +638,17 @@ def _pad_layers(feature, faces):
                 rear.addChild(blend)
                 rear.addChild(back)
                 return caps + walls, (len(caps), front, rear, (0.195, 0.18, 0.17))
-        if len(walls) == 1 and isinstance(walls[0].Surface, Part.Cylinder) and style.model_lights():
-            from . import realview
-            if realview.locked():
-                # With the default scene's soft ambient light, let the
-                # near wall catch the key and keep the far wall warm
-                # through the translucent cap.
-                front.ambientColor = back.ambientColor = (0., 0., 0.)
-                front.diffuseColor = (0.40, 0.40, 0.36)
-                front.emissiveColor = (0.395, 0.395, 0.315)
-                front.transparency = 0.25
-                back.diffuseColor = (0.035, 0.035, 0.0315)
-                back.emissiveColor = (0.87, 0.87, 0.64)
-                back.transparency = 0.085
+        if len(walls) == 1 and isinstance(walls[0].Surface, Part.Cylinder) and _sw_scene():
+            # With the default scene's soft ambient light, let the
+            # near wall catch the key and keep the far wall warm
+            # through the translucent cap.
+            front.ambientColor = back.ambientColor = (0., 0., 0.)
+            front.diffuseColor = (0.40, 0.40, 0.36)
+            front.emissiveColor = (0.395, 0.395, 0.315)
+            front.transparency = 0.25
+            back.diffuseColor = (0.035, 0.035, 0.0315)
+            back.emissiveColor = (0.87, 0.87, 0.64)
+            back.transparency = 0.085
         return caps + walls, (len(caps), front, back)
     except Exception as exc:
         _fw_log("pmpreview.pad_layers", exc)
@@ -624,8 +703,10 @@ class Preview(QtCore.QObject):
             if rgb is None and feature.TypeId in ("PartDesign::Pad", "PartDesign::Pocket"):
                 try:
                     from . import style, realview
-                    warm = style.model_lights() and realview.locked()
-                    scene = (warm, feature.TypeId == "PartDesign::Pad" and style.scene_dark())
+                    warm = _sw_scene()
+                    scene = (warm, feature.TypeId == "PartDesign::Pad" and style.scene_dark(),
+                             _cut_sw() and (cut_transparency(),
+                                            tuple(sorted(cut_colours().items()))))    # look-053b/c: a live switch redraws
                 except Exception:
                     pass
             key = (feature.Name, kind, rgb, scene, shape.hashCode(), shape.countElement("Face"),
@@ -732,9 +813,16 @@ class Preview(QtCore.QObject):
                 and getattr(_edited(), "TypeId", "") == "PartDesign::Pocket"):
             from pivy import coin
             from . import style, realview
-            warm = style.model_lights() and realview.locked()
+            warm = _sw_scene()
+            sw = _cut_sw()
+            look = cut_colours() if sw else None
             for node in self._style_nodes():
-                if isinstance(node, coin.SoMaterial):
+                if isinstance(node, coin.SoMaterial) and sw:
+                    node.diffuseColor.setValue(*look["diffuse"])
+                    node.ambientColor.setValue(*look["ambient"])
+                    node.emissiveColor.setValue(*look["emissive"])
+                    node.transparency = cut_transparency()
+                elif isinstance(node, coin.SoMaterial):
                     node.diffuseColor.setValue(0.30, 0.30, 0.29)
                     if warm:
                         # Compensate for the cool ambient light on the cut floor.
@@ -743,10 +831,12 @@ class Preview(QtCore.QObject):
                     else:
                         node.emissiveColor.setValue(0.05, 0.05, 0.05)
                     node.transparency = 0.62
-                elif (warm and isinstance(node, coin.SoSeparator) and node.getNumChildren()
+                elif ((warm or sw) and isinstance(node, coin.SoSeparator) and node.getNumChildren()
                       and isinstance(node.getChild(0), coin.SoBaseColor)):
                     # Show the end outline through the stock. Keep depth testing
                     # on the volume and isolate the line state in its separator.
+                    if sw and look["edge"] is not None:
+                        node.getChild(0).rgb.setValue(*look["edge"])    # look-053c CutPreviewEdge
                     depth = coin.SoDepthBuffer()
                     depth.test = False
                     depth.write = False
@@ -789,7 +879,8 @@ class Preview(QtCore.QObject):
         from pivy import coin
         for node in self._style_nodes():
             if isinstance(node, coin.SoMaterial):
-                node.transparency = CUT_TRANSPARENCY
+                # look-053b r2: the setting only with the SOLIDWORKS cut look (26.3+, CutPreviewSW)
+                node.transparency = cut_transparency() if _cut_sw() else CUT_TRANSPARENCY
             elif isinstance(node, coin.SoDepthBuffer):
                 node.test = True
 

@@ -15,6 +15,12 @@ _BRAND = re.compile("SolidWorks", re.IGNORECASE)
 _OURS = "Default"
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     try:
         App.Console.PrintLog("FreeCAD %s: %s\n" % (site, err))
@@ -61,7 +67,7 @@ def relabel():
 def install():
     try:
         for ms in (1500, 6000):
-            QtCore.QTimer.singleShot(ms, relabel)
+            _startq().later(ms, relabel)
     except Exception as error:
         _fw_log("navlabel.py:install", error)
 

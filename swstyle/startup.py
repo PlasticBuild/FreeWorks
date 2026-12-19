@@ -449,6 +449,11 @@ def init():
         from . import memtrim             # extapps/63: shape caches let go of a part when it closes
         memtrim.install()
         try:
+            from . import gcquiet         # speed-gc: Python's full collection runs while the user is idle
+            gcquiet.install()
+        except Exception as _fw_err:
+            _fw_log("startup.py:gcquiet", _fw_err)
+        try:
             from . import winreap         # winreap-1127: a closed window a newer one replaced is freed
             winreap.install()
         except Exception as _wr_err:

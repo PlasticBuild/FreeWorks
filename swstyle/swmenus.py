@@ -684,6 +684,7 @@ HELP = ("&Help", (
     S,
     ("FreeCAD Rx", C("SWStyle_Rx")),
     S,
+    ("Check for Updates...", C("SWStyle_CheckForUpdates")),
     ("About FreeCAD...", C("SWStyle_AboutFreeWorks")),
 ))
 
@@ -693,6 +694,94 @@ MENUS = BEFORE_WINDOW + AFTER_WINDOW
 
 _watch = None
 _actions_seen = -1
+
+# speed-swmenus: _hook runs every second. Two of its jobs walked a lot of Qt objects on every tick: all actions of the
+# hidden FreeCAD menus (keep_keys, ~2-3 ms) and every child of the main window to count its actions (~7 ms, and
+# 130-200 ms once in a while: PySide makes a wrapper for every child it has not seen yet). Now:
+#  - keep_keys walks again only when the hidden menus change (other menus, or a menu gained or lost an entry) or the
+#    main window's action count changes, and every KEYS_BACKSTOP ticks anyway (a submenu filled later);
+#  - the main window's children are counted only after a child was added to or removed from it (ChildAdded or
+#    ChildRemoved; new FreeCAD command actions are made under the main window) and every COUNT_BACKSTOP ticks anyway (a missed event).
+# Switch Mod/FreeWorks MenuHookCache (default on); off = every walk on every tick, as before. Turned off while FreeCAD
+# runs, the main-window filter stays installed (it only sets a flag) and a strip already queued finishes one menu per
+# turn: both harmless.
+CACHE_PARAM = "MenuHookCache"
+KEYS_BACKSTOP = 5
+COUNT_BACKSTOP = 30
+_keys_stamp = [None, 0]     # [stamp of the hidden menus the last walk saw, ticks since that walk]
+_kids = {"dirty": True, "ticks": 0, "filter": None}
+
+
+def _cache_on():
+    try:
+        return paths.params().GetBool(CACHE_PARAM, True)
+    except Exception:
+        return True
+
+
+class _KidsWatch(QtCore.QObject):
+    """Notes that the main window got or lost a child (a new command action is made there). Event types only: the
+    child itself is not touched (it may not be fully made yet when Qt sends ChildAdded)."""
+
+    def eventFilter(self, obj, event):
+        try:
+            if event.type() in (QtCore.QEvent.ChildAdded, QtCore.QEvent.ChildRemoved):
+                _kids["dirty"] = True     # review S1: a removal recounts too, so a later add always moves the count
+        except Exception:
+            pass
+        return False
+
+
+def _watch_kids(mw):
+    if _kids["filter"] is None:
+        _kids["filter"] = _KidsWatch()
+        mw.installEventFilter(_kids["filter"])
+        _kids["dirty"] = True
+
+
+def _menus_stamp(mw, natives):
+    """What keep_keys' walk depends on, cheaply: each hidden FreeCAD menu (its C++ object) and its entry count, and
+    the main window's action count. None (= walk every tick) when shiboken6 is missing (review S2)."""
+    try:
+        import shiboken6
+        return (len(mw.actions()),) + tuple((shiboken6.getCppPointer(m)[0], len(m.actions())) for m in natives)
+    except Exception:
+        return None
+
+
+def _keep_keys_cached(mw):
+    """keep_keys() only when the hidden FreeCAD menus changed since the last walk, or every KEYS_BACKSTOP ticks."""
+    natives = hidden_natives()
+    stamp = _menus_stamp(mw, natives)
+    _keys_stamp[1] += 1
+    if stamp is not None and stamp == _keys_stamp[0] and _keys_stamp[1] < KEYS_BACKSTOP:
+        return
+    keep_keys(mw, natives)
+    _keys_stamp[0] = _menus_stamp(mw, natives)      # keep_keys may have added actions to the main window
+    _keys_stamp[1] = 0
+
+
+def _action_count(mw):
+    """keys263: what drop_sequences depends on. The main window's own actions, and its plain QObject children:
+    FreeCAD 26.3 puts a group command's action (Sketcher_CompLine, "G, M") under a plain QObject made when its
+    workbench first loads, so the action count alone stayed the same and that two-key sequence kept holding G."""
+    n_act = n_obj = 0
+    for o in mw.children():
+        if isinstance(o, QtGui.QAction):
+            n_act += 1
+        elif type(o) is QtCore.QObject:
+            n_obj += 1
+    return n_act + 100000 * n_obj
+
+
+def _count_due():
+    """The main window's actions need counting: a child was added to it, or the backstop is due."""
+    _kids["ticks"] += 1
+    if _kids["dirty"] or _actions_seen < 0 or _kids["ticks"] >= COUNT_BACKSTOP:
+        _kids["dirty"] = False
+        _kids["ticks"] = 0
+        return True
+    return False
 built = []                  # (menu title, entries shown) after each open, for checks
 
 
@@ -1884,6 +1973,24 @@ _SPARE = {}       # objectName -> one of ours a workbench change took out of the
 _PARK = []
 
 
+def _closing():
+    """quitguard-1217: FreeCAD is quitting (teardown's flag, set at aboutToQuit). The menu hook and its parked-menu
+    strip/free calls then stop: they touch the menu bar and delete menus while FreeCAD takes the window down."""
+    try:
+        from . import teardown
+        if teardown.closing():
+            t = _watch
+            if t is not None:
+                try:
+                    t.stop()
+                except Exception:
+                    pass
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _parking():
     """A hidden widget outside the main window that holds the menus a workbench change left behind."""
     if not _PARK:
@@ -1996,7 +2103,7 @@ def _strip_later(menu):
     """A FreeCAD menu left out of the bar still holds FreeCAD's shared command actions, so Qt tells it every time a
     command's state changes (ActionChanged): with hundreds of left-over menus that was 53,000 events a round on the
     bench and grew all session (Reviewer soak round 9b). Emptied 2 s later, once FreeCAD has not put it back."""
-    cell = [menu, True]
+    cell = [menu, True, time.monotonic()]
     try:
         menu.destroyed.connect(lambda *_a, c=cell: c.__setitem__(1, False))
     except Exception:
@@ -2015,9 +2122,14 @@ def _strip(menu):
 
 
 def _strip_pending():
+    if _closing():
+        return
+    if _cache_on():
+        _strip_step()       # speed-swmenus: one menu per event-loop turn (all at once was 7-30 ms in one stall)
+        return
     cells = list(_STRIP)
     del _STRIP[:]
-    for menu, alive in cells:
+    for menu, alive, *_when in cells:
         if not alive:
             continue
         try:
@@ -2031,16 +2143,90 @@ def _strip_pending():
         QtCore.QTimer.singleShot(int(FREE_AFTER * 1000) + 1000, _free_pending)
 
 
+def _strip_step():
+    """Empties the next waiting menu, then comes back on the next turn of the event loop for the one after. A menu
+    parked meanwhile waits its own 2 s like the first one. The free timer starts once the queue is empty."""
+    if _closing():
+        return
+    while _STRIP:
+        wait = _STRIP[0][2] + 1.95 - time.monotonic()
+        if wait > 0:
+            QtCore.QTimer.singleShot(int(wait * 1000) + 1, _strip_step)
+            return
+        menu, alive, _when = _STRIP.pop(0)
+        if not alive:
+            continue
+        try:
+            parent = menu.parent()
+            if parent is not None and parent.objectName() == "SWLeftOutMenus":
+                _strip(menu)
+                _FREE.append((time.monotonic(), menu))
+                break
+        except Exception as _fw_err:
+            _fw_log("swmenus.py:strip", _fw_err)
+    if _STRIP:
+        QtCore.QTimer.singleShot(0, _strip_step)
+    elif _FREE:
+        QtCore.QTimer.singleShot(int(FREE_AFTER * 1000) + 1000, _free_pending)
+
+
 # Emptied FreeCAD menus still out of the bar FREE_AFTER seconds later are deleted (pkg252): FreeCAD 1.1 makes a new set
 # of menus on every workbench change and never deletes the old ones, so they piled up all session (Reviewer soak
 # round 10: ~18 menus a workbench change, 25,000 widgets after an hour, 3 MB a round). Never inside the bar's
 # ActionRemoved event (deleting there crashed FreeCAD): from a timer, long after FreeCAD let go of them, and only a
 # menu still parked, hidden and with no actions left.
 _FREE = []      # (time parked for good, menu)
+FREE_SUBS_PARAM = "FreeLeftOutSubmenus"
+
+
+def _free_with_submenus():
+    """leak-053: the menus with submenus were never freed (fh239 guard): ~7 top menus and ~130 submenus kept for
+    every workbench change (every sketch opened or closed), ~1 MB a part on the bench. Switch Mod/FreeWorks
+    FreeLeftOutSubmenus (default on); off = left alone, as before."""
+    try:
+        return paths.params().GetBool(FREE_SUBS_PARAM, True)
+    except Exception:
+        return False
+
+
+def _workbench_list_title():
+    """The View > Workbench submenu's title(s): Std_Workbench's menu text, as given and as translated (FreeCAD
+    titles the submenu with its action's translated text)."""
+    try:
+        text = Gui.Command.get("Std_Workbench").getInfo().get("menuText") or ""
+    except Exception:
+        return None
+    if not text:
+        return None
+    titles = {text.replace("&", "")}
+    try:
+        titles.add(QtCore.QCoreApplication.translate("StdCmdWorkbench", text).replace("&", ""))
+    except Exception as _fw_err:
+        _fw_log("swmenus.py:wbtitle", _fw_err)
+    return titles
+
+
+def _lift_pointer_menus(subs):
+    """FreeCAD 1.1 keeps a pointer to only one kind of submenu it puts in its menus: the View > Workbench list
+    (WorkbenchGroup::addTo connects the list refresh to a lambda holding the menu, with the group, not the menu, as
+    the receiver, so it is not cut when the menu goes). Those are moved to the holder and kept; every other submenu
+    is freed with its menu (their own signal connections have the menu as sender and go with it). Returns False
+    when the Workbench list's title is not known (then nothing is freed)."""
+    title = _workbench_list_title()
+    if not title:
+        return False
+    holder = _parking()
+    for sub in subs:
+        if sub.title().replace("&", "") in title:
+            sub.setParent(holder, sub.windowFlags())        # windowFlags kept: a QMenu is a popup window
+            sub.setProperty("swKeepMenu", True)
+    return True
 FREE_AFTER = 10.0
 
 
 def _free_pending():
+    if _closing():
+        return
     now = time.monotonic()
     keep = []
     import shiboken6
@@ -2054,13 +2240,16 @@ def _free_pending():
             parent = menu.parent()
             if parent is None or parent.objectName() != "SWLeftOutMenus" or menu.isVisible() or menu.actions():
                 continue        # put back or used again: FreeCAD's, left alone
-            if menu.findChildren(QtWidgets.QMenu):
+            subs = menu.findChildren(QtWidgets.QMenu)
+            if subs and not _free_with_submenus():
                 # fh239: an emptied menu still owns submenus FreeCAD keeps pointers to (View > Workbench: the
                 # workbench list refills it whenever Preferences are applied); deleting it crashed FreeCAD there
                 continue
             if QtWidgets.QApplication.activePopupWidget() is not None:
                 keep.append((when, menu))       # a menu is open: wait
                 continue
+            if subs and not _lift_pointer_menus(subs):
+                continue        # the Workbench list could not be told apart: left alone, as before
             # pkg261: through shiboken, not deleteLater: these menus are FreeCAD's (made in C++) and were
             # moved by setParent() from Python, so PySide kept their wrapper in the holder's child list
             # after a deleteLater (Reviewer soak: +64 QMenu and their QAction wrappers a round, never freed)
@@ -2124,6 +2313,8 @@ def _bar_settled(bar):
 
 
 def _hook():
+    if _closing():
+        return
     try:
         mw = Gui.getMainWindow()
         if mw is None:
@@ -2164,11 +2355,18 @@ def _hook():
                 continue                # windowmenu.py is off: FreeCAD's Windows menu is the Window menu
             if a.isVisible():
                 a.setVisible(False)
-        keep_keys(mw, hidden_natives())
+        cached = _cache_on()
+        if cached:
+            _watch_kids(mw)
+            _keep_keys_cached(mw)
+        else:
+            keep_keys(mw, hidden_natives())
         # pkg261: mw.children(), not findChildren(): PySide kept every wrapper findChildren() handed out, also after
         # FreeCAD deleted the action (Reviewer soak: ~900 dead QAction wrappers an hour)
-        count = sum(1 for o in mw.children() if isinstance(o, QtGui.QAction))
         global _actions_seen
+        count = _actions_seen
+        if not cached or _count_due():
+            count = _action_count(mw)
         if count != _actions_seen:
             from . import swkeys
             swkeys.drop_sequences(mw)
@@ -2247,6 +2445,8 @@ NO_DOCUMENT_HIDDEN = ("Edit", "Insert", "Window", "Help")
 
 def _no_document_menus():
     """SolidWorks 2024 with no document open shows only File, View and Tools (help: the ? button)."""
+    if _closing():
+        return
     try:
         show = App.ActiveDocument is not None
         for action in Gui.getMainWindow().menuBar().actions():

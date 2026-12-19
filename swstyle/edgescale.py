@@ -140,6 +140,16 @@ def scale(vo, f=None):
     if obj is None or getattr(obj, "Shape", None) is None or _is_link(obj):
         return 0
     f = factor() if f is None else f
+    if f == 1.0 and _fast_on() and _plain_part(vo, obj):
+        try:
+            key = (obj.Document.Name, obj.Name)
+        except Exception:
+            key = None
+        if key is not None and key not in _found:
+            # speed053l: at 100 % FreeCAD already draws LineWidth, and none of this object's nodes were ever set by
+            # us, so there is nothing to put back: no scene search (a search per object made opening a 41-object
+            # part ~150 ms slower). Nodes set at another scale are in _found and still go back to LineWidth.
+            return 0
     n = 0
     want = float(vo.LineWidth) * f
     for node in _styles_kept(vo, obj):
@@ -187,6 +197,8 @@ class _AppObserver:
     def slotActivateDocument(self, doc):
         # once per document and scale factor (a sweep walks every object's scene: switching windows stays quick)
         if self is _observer and (doc.Name, factor()) not in _swept:
+            if _opening(doc):
+                return      # speed053l: the sweep after the open covers it (one search per object, not two)
             _defer(0, _later_doc, doc.Name, doc)
 
     def slotDeletedDocument(self, doc):
@@ -211,6 +223,8 @@ class _AppObserver:
         # the view object is made after this signal: right after
         if self is _observer:
             document = obj.Document
+            if _fast_on() and getattr(document, "Restoring", False):
+                return      # speed053l: read from a file: the sweep after the open sets it
             _defer(0, _later_obj, document.Name, document, obj.Name, obj)
 
     def slotChangedObject(self, obj, prop):
@@ -224,6 +238,41 @@ class _AppObserver:
 
 
 _pending = {}  # document name -> expected document for a queued GUI sweep
+
+FAST = "EdgeScaleFast"
+
+
+def _fast_on():
+    """Mod/FreeWorks EdgeScaleFast (default on): no scene search at 100 %, one sweep per document read."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(FAST, True)
+    except Exception:
+        return True
+
+
+def _plain_part(vo, obj):
+    """A plain shape's view (FreeCAD draws its edges at LineWidth). Not datum planes, lines, points or coordinate
+    systems, nor a Body (its datum nodes): FreeCAD draws those at 1.5 x LineWidth and the pass puts them to
+    LineWidth at 100 % too (053l r3; review: they stayed at 3 px with the fast path)."""
+    try:
+        return (vo.isDerivedFrom("PartGui::ViewProviderPartExt") and obj.TypeId != "PartDesign::Body"
+                and not obj.isDerivedFrom("Part::Datum"))
+    except Exception:
+        return False
+
+
+def _opening(doc):
+    """True while restorehook still waits for this document to finish opening (it then calls
+    slotFinishRestoreDocument, which sweeps the document once)."""
+    if not _fast_on() or _restore_callback is None:
+        return False
+    try:
+        from . import restorehook
+        entry = restorehook._polling.get(doc.Name)
+        return entry is not None and entry[0] is doc
+    except Exception as _fw_err:
+        _fw_log("edgescale.py:opening", _fw_err)
+        return False
 _swept = set()
 
 
