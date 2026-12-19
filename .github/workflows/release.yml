@@ -6,9 +6,10 @@
 # .github/release/<tag>/assets/ is attached next to the zip. .github/ is export-ignored, so none of this enters the zip.
 # Without that file the old behaviour stays: a pre-release with generated notes (never offered by the in-app updater).
 # Upgrader: for a full release, when tools/upgrader/source/FreeWorksUpgrader.csproj is in the tag's tree, a second job
-# builds FreeWorks-Upgrader.exe from that source (.NET SDK 8, net48 reference assemblies, deterministic build) and
-# attaches it with its .sha256, plus tools/upgrader/FreeWorks-Update.FCMacro when present. tools/upgrader/ is
-# export-ignored, so it is not in the zip either.
+# builds FreeWorks-Upgrader.exe from that source (SDK pinned by its global.json, deterministic), checks it is
+# byte-identical to the reviewed exe pinned in .github/release/<tag>/upgrader.sha256, and attaches it with its
+# .sha256, plus tools/upgrader/FreeWorks-Update.FCMacro when present. tools/upgrader/ is export-ignored, so it is not
+# in the zip either.
 name: Release zip
 
 on:
@@ -94,7 +95,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         if: steps.has.outputs.build == 'true'
         with:
-          dotnet-version: "8.0.x"
+          global-json-file: tools/upgrader/source/global.json
 
       - name: Build FreeWorks-Upgrader.exe
         if: steps.has.outputs.build == 'true'
@@ -103,9 +104,15 @@ jobs:
           dotnet build tools/upgrader/source/FreeWorksUpgrader.csproj -c Release -o out
           mkdir -p up
           cp out/FreeWorks-Upgrader.exe up/
-          if [ -f out/FreeWorks-Upgrader.exe.config ]; then cp out/FreeWorks-Upgrader.exe.config up/; fi
           (cd up && sha256sum FreeWorks-Upgrader.exe > FreeWorks-Upgrader.exe.sha256 && cat FreeWorks-Upgrader.exe.sha256)
           if [ -f tools/upgrader/FreeWorks-Update.FCMacro ]; then cp tools/upgrader/FreeWorks-Update.FCMacro up/; fi
+          # The build is deterministic: the exe must be byte-identical to the reviewed one, whose sha256 the release
+          # pins in .github/release/<tag>/upgrader.sha256 ("<sha256>  FreeWorks-Upgrader.exe"). No pin = no publish.
+          PIN=".github/release/${GITHUB_REF_NAME}/upgrader.sha256"
+          test -f "$PIN" || { echo "missing $PIN: pin the reviewed exe's sha256"; exit 1; }
+          WANT=$(awk '{print $1; exit}' "$PIN"); GOT=$(awk '{print $1}' up/FreeWorks-Upgrader.exe.sha256)
+          if [ "$WANT" != "$GOT" ]; then echo "built exe $GOT differs from the reviewed $WANT"; exit 1; fi
+          echo "exe matches the reviewed build"
 
       - name: Attach it to the release
         if: steps.has.outputs.build == 'true'

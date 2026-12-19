@@ -12,4 +12,6 @@ Without notes.md the workflow makes a pre-release with generated notes, as befor
 
 Upgrader (for 0.5.3-and-older installs): keep its C# source in `tools/upgrader/source/` (FreeWorksUpgrader.csproj) and
 the macro in `tools/upgrader/FreeWorks-Update.FCMacro`. For a full release the workflow builds FreeWorks-Upgrader.exe
-from that source and attaches it with its .sha256 and the macro. `tools/upgrader/` is export-ignored (not in the zip).
+from that source (SDK pinned by tools/upgrader/source/global.json), checks it against the reviewed exe's sha256 in
+`.github/release/vX.Y.Z/upgrader.sha256` (`<sha256>  FreeWorks-Upgrader.exe`; missing or different = the job fails and
+nothing is attached), then attaches it with its .sha256 and the macro. `tools/upgrader/` is export-ignored (not in the zip).
