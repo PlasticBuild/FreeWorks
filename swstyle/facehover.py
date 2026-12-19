@@ -393,7 +393,8 @@ def near_edge(doc, obj, sub, at=None, any_box=False):
     wanted (a box of faces only), unless any_box."""
     import Part
     element = sub.rsplit(".", 1)[-1]
-    prefix = sub[:len(sub) - len(element)]
+    from . import picknames
+    prefix = picknames.plain_prefix(sub[:len(sub) - len(element)])
     try:
         view = Gui.getDocument(doc).ActiveView
         owner = App.getDocument(doc).getObject(obj)
@@ -666,6 +667,76 @@ def edge_spot(doc, obj, edge_sub, at):
     return None
 
 
+# idlecpu r2 (12-18): while an outline shows and the pointer has not moved, the 150 ms check asked the 3D view for a
+# pick every tick (getObjectInfo: a render pass on software GL), forever while the pointer rests on a face. Now a
+# still pointer is checked fully every STILL_EVERY ticks (~1 s); any pointer move or a changed view/document gets the
+# full check on the next tick as before. Switch IdleWakeShort (default on, read once; off = every tick, as before).
+STILL_EVERY = 7
+_still = {"on": None}
+
+
+def _still_key(pos):
+    try:
+        gdoc = Gui.ActiveDocument
+        view = gdoc.ActiveView if gdoc is not None else None
+        cam = view.getCamera() if view is not None and hasattr(view, "getCamera") else ""
+        doc = gdoc.Document if gdoc is not None else None
+        return (pos.x(), pos.y(), hash(cam), getattr(doc, "UndoCount", 0), len(getattr(doc, "Objects", ()) or ()),
+                getattr(doc, "Recomputing", False) if doc is not None else None)
+    except Exception:
+        return None
+
+
+def _still_skip(hover, pos):
+    """True when this tick can be skipped: same pointer place, camera and document as the last full check."""
+    if _still["on"] is None:
+        try:
+            _still["on"] = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("IdleWakeShort", True)
+        except Exception:
+            _still["on"] = True
+    if not _still["on"]:
+        return False
+    key = (_still_key(pos), hover.key)
+    if key[0] is None:
+        key = None
+    n = getattr(hover, "_still_n", 0)
+    if key is not None and key == getattr(hover, "_still_key", None) and n < STILL_EVERY - 1:
+        hover._still_n = n + 1
+        return True
+    hover._still_key, hover._still_n = key, 0
+    return False
+
+
+# speed-053z (12-18): while the pointer MOVES over a large part, the 150 ms check still picked the scene every tick
+# (getObjectInfo + getObjectsInfo, 80 + 70 ms each on an 806-face part), though the view had just had the move and
+# FreeCAD's own hover was current. A tick is skipped when the pointer moved since the last tick and the view's last
+# mouse move was at the pointer, with the same camera, document and outline (_still_key). A pointer that rests is not
+# skipped here: idlecpu's _still_skip above gives it its full check every STILL_EVERY ticks. Switch
+# FaceHoverPointerStill (default on, read once).
+_moved = {"on": None}
+
+
+def _moved_on():
+    if _moved["on"] is None:
+        try:
+            _moved["on"] = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("FaceHoverPointerStill", True)
+        except Exception:
+            _moved["on"] = True
+    return _moved["on"]
+
+
+def _moved_here(hover, pos):
+    """True when this tick can be skipped because the view had the pointer's last move (see above)."""
+    last = getattr(hover, "_moved_last_pos", None)
+    hover._moved_last_pos = (pos.x(), pos.y())
+    if not _moved_on() or last == (pos.x(), pos.y()):
+        return False
+    seen = getattr(hover, "_moved_key", None)
+    if seen is None or seen[0] is None:
+        return False
+    return seen == (_still_key(pos), hover.key)
+
+
 class _Observer:
     def __init__(self, owner):
         self.owner = owner
@@ -871,8 +942,12 @@ class FaceHover(QtCore.QObject):
                 dpr = obj.devicePixelRatioF() or 1.0
                 pos = event.position()
                 self.at = (pos.x() * dpr, (obj.height() - pos.y()) * dpr)
+                if _moved_on():
+                    g = event.globalPosition().toPoint()
+                    self._moved_key = (_still_key(g), self.key)
             except Exception:
                 self.at = None
+                self._moved_key = None
         t = event.type()
         if t in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease) and obj.inherits("QOpenGLWidget"):
             try:
@@ -1142,6 +1217,10 @@ class FaceHover(QtCore.QObject):
             return
         from PySide import QtGui
         pos = QtGui.QCursor.pos()
+        if _still_skip(self, pos):
+            return
+        if _moved_here(self, pos):
+            return
         w = QtWidgets.QApplication.widgetAt(pos)
         while w is not None and not w.inherits("QOpenGLWidget"):
             w = w.parentWidget() if not w.isWindow() else None

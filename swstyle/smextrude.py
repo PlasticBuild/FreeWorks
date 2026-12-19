@@ -310,11 +310,13 @@ class _CutGone:
         if nc is None:
             return
         doc, name = nc.Document.Name, nc.Name
-        QtCore.QTimer.singleShot(0, lambda: _drop(doc, name))
+        from . import calmpanel as _calm      # (Pad-close audit) after the panel's close
+        _calm.calm(lambda: _drop(doc, name), nc.Document, nc, tries=3000)    # 10 min (review N1)
 
     def slotFinishRestoreDocument(self, doc):
         name = doc.Name
-        QtCore.QTimer.singleShot(0, lambda: _opened(name))
+        from . import calmpanel as _calm
+        _calm.calm(lambda: _opened(name), doc)
 
 
 def _opened(doc_name):

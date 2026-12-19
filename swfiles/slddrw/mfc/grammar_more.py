@@ -1037,10 +1037,16 @@ def gtol_tol(r):
 
 @cls("moGtolItemDatum_c")
 def gtol_datum(r):
+    """A datum box: (u8 1 when used) its letter, then (u8 1 when it has one) its material condition modifier
+    ("<MOD-MMC>", or empty), then 4 bytes (drwcensus r9: RT1 L35 datum A with MMC, S01 datum boxes with an empty
+    modifier string; the old fixed 6 bytes only fitted a box without one)."""
     r.raw(4); used = r.u8(); r.raw(1)
     if used:
         r.cstr()                         # the datum letter
-    r.raw(6)
+    modified = r.u8(); r.raw(1)
+    if modified:
+        r.cstr()                         # the modifier, e.g. "<MOD-MMC>"
+    r.raw(4)
 
 
 @cls("moDatumTag_c")

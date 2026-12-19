@@ -60,7 +60,8 @@ def _select_subs(doc, name, prefix, subs):
 
 
 def _prefix(sub):
-    return sub[: len(sub) - len(sub.split(".")[-1])] if sub else ""
+    from . import picknames
+    return picknames.plain_prefix(sub[: len(sub) - len(sub.split(".")[-1])] if sub else "")
 
 
 def _top_shape(doc, name, sub):
@@ -377,14 +378,16 @@ def _row(form, label, text):
 
 def _len(x):
     try:
-        return App.Units.Quantity(x, App.Units.Length).UserString
+        from . import pmlength
+        return pmlength.doc_length_text(x)       # T3: the part's unit, not FreeCAD's autoscaled one
     except Exception:
         return "%.3f mm" % x
 
 
 def _area(x):
     try:
-        return App.Units.Quantity(x, App.Units.Area).UserString
+        from . import pmlength
+        return pmlength.doc_length_text(x, power=2)
     except Exception:
         return "%.3f mm^2" % x
 

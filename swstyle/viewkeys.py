@@ -46,6 +46,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from . import contextbar, middlemouse, wheelzoom
+from . import cmdinfo as _cmdinfo     # iconleak r1: getAction/getInfo leak in FreeCAD
 from .widgets import alive, watch_target
 
 Qt = QtCore.Qt
@@ -75,7 +76,7 @@ NOT_REPEATED = ("Std_Undo", "Std_Redo", "Std_Delete", "Std_Quit", "Std_New", "St
                 "Std_Revert", "Std_MergeProjects", "Std_SendToPythonConsole", "Sketcher_LeaveSketch",
                 "SWStyle_ShortcutBar", "SWStyle_ViewOrientation", "SWStyle_MouseGestures", "SWStyle_AutomaticRelations",
                 "SWStyle_Toggle", "SWStyle_ZoomAboutScreenCenter", "SWStyle_NewDocument", "SWStyle_Options",
-                "SWStyle_Open", "SWStyle_SaveAs")
+                "SWStyle_Open", "SWStyle_SaveAs", "SWStyle_Export")
 
 
 def repeatable(name):
@@ -309,8 +310,14 @@ class LastCommand(QtCore.QObject):
         except Exception:
             return
         known = set(names)
+        try:
+            present = _cmdinfo.action_names()   # iconleak r1: only commands that have an action are asked (getAction leaks)
+        except Exception:
+            present = None
         for name in names:
             if name in self._hooked or not repeatable(name):
+                continue
+            if present is not None and name not in present:
                 continue
             try:
                 actions = [a for a in Gui.Command.get(name).getAction() if isinstance(a, QtGui.QAction)]

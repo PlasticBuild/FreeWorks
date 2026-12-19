@@ -364,6 +364,33 @@ def _group_open(group):
     return content is not None and not content.isHidden()
 
 
+def _expandable(group):
+    """A box that folds. FreeCAD 26.3's task boxes no longer carry the "expandable" property (the
+    property read None on every box), so SolidWorks' fold defaults were skipped there: Linear Pattern
+    opened with Bodies, Instances to Skip and Instances to Vary unfolded (SolidWorks FE-5 shows them
+    folded). With no property, a box folds when its header has FreeCAD's fold mark or our chevron."""
+    value = group.property("expandable")
+    if value is not None:
+        return bool(value)
+    if not _fold_fallback_on():
+        return False
+    header = _header_of(group)
+    if header is None:
+        return False
+    if header.findChild(QtWidgets.QToolButton, TOP_CHEVRON) is not None:
+        return True
+    return any(type(w) is QtWidgets.QLabel and w.pixmap() is not None and not w.pixmap().isNull()
+               for w in header.children())
+
+
+def _fold_fallback_on():
+    try:
+        import FreeCAD
+        return FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("PMFoldWithoutProperty", True)
+    except Exception:
+        return True
+
+
 def _show_hide(group):
     try:
         QtCore.QMetaObject.invokeMethod(group, "showHide")
@@ -588,7 +615,7 @@ def _seed_folds(view, title):
         if not group.inherits("QSint::ActionGroup") or group.isHidden() or group.property("swlayout_fold"):
             continue
         key = (title, _group_title(group))
-        if key not in CLOSED or not group.property("expandable"):
+        if key not in CLOSED or not _expandable(group):
             continue
         group.setProperty("swlayout_fold", True)
         # a fold already running (the page memory folded it a moment ago) is not toggled again: a second
@@ -1431,6 +1458,9 @@ def _close_unit(edit):
     old = edit.blockSignals(True)
     try:
         edit.setText(new)
+        # pmkeys puts FreeCAD's text back before the box's next showEvent (no stray valueChanged)
+        edit.setProperty("fw_fc_text", text)
+        edit.setProperty("fw_sw_text", new)
         if start >= 0 and length:
             edit.setSelection(shift(start), shift(start + length) - shift(start))
         else:

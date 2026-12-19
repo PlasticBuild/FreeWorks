@@ -1,11 +1,64 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Renumber MFC object references in a walked Definition stream."""
+import contextlib
+import copy
+import os
 import struct
 from . import walker, grammar
+
+_ONCE = None   # drawingopen r1: {(stream bytes, start): Reader or WalkError} while a drawing opens
+
+
+@contextlib.contextmanager
+def walk_once():
+    """drawingopen r1 (post-release): while a drawing opens, the same Definition stream is walked once and the
+    walk is shared (it was walked about 12 times: once per view for hide and turn, and for notes, dimensions,
+    styles, center lines, symbols). Only the open's readers run inside; they only read the walk. Edits and saves
+    walk afresh. Off: Mod/FreeWorks/SolidWorksFiles DrawingWalkOnce = false, or env FW_DRW_WALK_ONCE=0."""
+    global _ONCE
+    if _ONCE is not None or not _walk_once_on():
+        yield
+        return
+    _ONCE = {}
+    try:
+        yield
+    finally:
+        _ONCE = None
+
+
+def _walk_once_on():
+    env = os.environ.get("FW_DRW_WALK_ONCE")
+    if env is not None:
+        return env != "0"
+    try:
+        import FreeCAD as App
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles").GetBool(
+            "DrawingWalkOnce", True)
+    except Exception:
+        return True
+
 
 def walk(data, start=36, bo_ends=None):
     """Walk a Definition stream. A broken-out section's embedded part model needs its end (bo_ends: model
     start -> end); without it the walk finds it (walk_brokenout)."""
+    if _ONCE is None or bo_ends is not None or type(data) is not bytes:
+        return _walk(data, start, bo_ends)
+    key = (data, start)
+    hit = _ONCE.get(key)
+    if hit is None:
+        if len(_ONCE) >= 8:
+            _ONCE.clear()
+        try:
+            hit = _walk(data, start, None)
+        except walker.WalkError as exc:
+            hit = exc
+        _ONCE[key] = hit
+    if isinstance(hit, walker.WalkError):
+        raise type(hit)(*hit.args)
+    return copy.copy(hit)   # drawpcache r1 (review N2): a caller that rebinds a field (altdel: r.trace = ...) keeps it
+
+
+def _walk(data, start=36, bo_ends=None):
     from . import grammar_more
     r = walker.Reader(data, grammar.G); r.p = start
     r.bo_ends = dict(bo_ends or {})

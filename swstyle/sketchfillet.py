@@ -215,6 +215,50 @@ def _guided_fillets(sketch, corners, radius, each, guides):
     return arcs, failed
 
 
+def _construction_set(sketch):
+    """Geometry that is construction already (the user's own construction circles and lines)."""
+    out = set()
+    for g in range(len(sketch.Geometry)):
+        try:
+            if sketch.getConstruction(g):
+                out.add(g)
+        except Exception:
+            pass
+    return out
+
+
+def _hide_corner_tangents(sketch, geo_before, helpers, construction_before=None):
+    """Hide (virtual space) the Tangent relations between the new fillet arc's two lines and the
+    construction lines FreeCAD keeps at the corner. Only the corner's own stubs count: geometry that
+    was construction before the fillet is the user's, and its Tangent stays shown (review T1; FreeCAD
+    moves the user's relation from the old line onto the new trimmed line, so it looks new)."""
+    if not helpers.hide_tool_relations_on():
+        return
+    geometry = sketch.Geometry
+    arcs = [g for g in range(geo_before, len(geometry)) if dimtools._kind(geometry[g]) == "arc"]
+    if not arcs:
+        return
+    arc = arcs[-1]
+    cons = sketch.Constraints
+    sides = set()
+    for c in cons:
+        if c.Type == "Tangent" and arc in (c.First, c.Second):
+            sides.add(c.Second if c.First == arc else c.First)
+    sides.discard(arc)
+    ids = []
+    for i, c in enumerate(cons):
+        if c.Type != "Tangent" or c.First < 0 or c.Second < 0:
+            continue
+        pair = (c.First, c.Second)
+        for a, b in (pair, pair[::-1]):
+            if (a in sides and b != arc and sketch.getConstruction(b) and not sketch.getVirtualSpace(i)
+                    and (construction_before is None or b not in construction_before)):
+                ids.append(i)
+                break
+    if ids:
+        sketch.setVirtualSpace(ids, True)
+
+
 def make_fillets(sketch, corners, radius, keep_corners=True, each=False):
     """Fillets every corner (points in sketch coordinates); (arcs made, corners that failed)."""
     arcs, failed = [], 0
@@ -226,6 +270,7 @@ def make_fillets(sketch, corners, radius, keep_corners=True, each=False):
             continue
         found = next((e for e in ends if e[2] == "line"), ends[0])
         before = len(geometry)
+        construction_before = _construction_set(sketch)
         keep = bool(keep_corners)
         if keep and constrained_only() and not corner_constraints(sketch, point):
             keep = False            # nothing holds the corner: no point is left there (SolidWorks)
@@ -240,6 +285,14 @@ def make_fillets(sketch, corners, radius, keep_corners=True, each=False):
             failed += 1
             continue
         geometry = sketch.Geometry
+        if keep:
+            # the kept corner's short construction lines are held to the fillet's lines by Tangent
+            # relations; SolidWorks draws only the arc's two Tangent glyphs (read 02 F1)
+            try:
+                from .fwsketch import helpers as _helpers
+                _hide_corner_tangents(sketch, before, _helpers, construction_before)
+            except Exception as _fw_err:
+                _fw_log("sketchfillet.py:hide corner tangents", _fw_err)
         new = [g for g in range(before, len(geometry)) if dimtools._kind(geometry[g]) == "arc"]
         if new:
             arcs.append(new[-1])

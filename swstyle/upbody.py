@@ -150,7 +150,8 @@ class _Watch:
             return
         if key in _busy or QtCore is None:
             return
-        QtCore.QTimer.singleShot(0, lambda d=key[0], n=key[1]: _later(d, n))
+        from . import calmpanel as _calm      # (Pad-close audit) not inside a panel's close or an undo
+        _calm.later(lambda d=key[0], n=key[1]: _later(d, n), obj.Document, obj, ms=1)
 
     def slotRecomputedObject(self, obj):
         """The body an extrude goes up to changed (a feature added, or edited so its faces are numbered again):
@@ -166,7 +167,8 @@ class _Watch:
                 if x.TypeId not in TYPES or getattr(x, "Type", "") != "UpToShape" or (doc.Name, x.Name) in _busy:
                     continue
                 if any(o is not None and _body_of(o) is body for o, _s in (x.UpToShape or [])) and _body_of(x) is not body:
-                    QtCore.QTimer.singleShot(0, lambda d=doc.Name, n=x.Name: _later(d, n))
+                    from . import calmpanel as _calm
+                    _calm.later(lambda d=doc.Name, n=x.Name: _later(d, n), doc, x, ms=1)
         except Exception:
             return
 
@@ -181,7 +183,8 @@ class _Watch:
             names = [x.Name for x in obj.InList if x.TypeId in TYPES and getattr(x, "Type", "") == "UpToShape"
                      and any(o is obj for o, _s in (x.UpToShape or []))]
             if names:
-                QtCore.QTimer.singleShot(0, lambda d=obj.Document.Name, b=body.Name, ns=names: _refill(d, b, ns))
+                from . import calmpanel as _calm      # a Cancel deletes the feature: after the panel's close
+                _calm.calm(lambda d=obj.Document.Name, b=body.Name, ns=names: _refill(d, b, ns), obj.Document, body, tries=3000)    # 10 min (review N1)
         except Exception:
             return
 

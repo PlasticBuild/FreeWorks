@@ -15,6 +15,12 @@
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -30,6 +36,7 @@ import sys
 
 import FreeCAD as App
 import FreeCADGui as Gui
+from . import cmdinfo as _cmdinfo     # iconleak r1: getAction/getInfo leak in FreeCAD
 from PySide import QtCore, QtGui, QtWidgets
 
 V = App.Vector
@@ -156,7 +163,7 @@ def load_icons():
             continue
         try:
             c = Gui.Command.get(cmd)
-            res = c.getInfo() if c is not None else None
+            res = _cmdinfo.info(c, cmd) if c is not None else None
             pm = (res or {}).get("pixmap", "")
         except Exception:
             continue
@@ -170,7 +177,7 @@ def load_icons():
             continue
         try:
             icon = QtGui.QIcon(path)
-            for a in c.getAction() or ():
+            for a in _cmdinfo.actions(c, cmd):
                 a.setIcon(icon)
         except Exception as _fw_err:
             _fw_log("drawings.py:137", _fw_err)
@@ -213,7 +220,7 @@ def drawn_command_icons():
             continue
         try:
             c = Gui.Command.get(name)
-            for a in (c.getAction() or ()) if c is not None else ():
+            for a in _cmdinfo.actions(c, name) if c is not None else ():
                 a.setIcon(icon)
                 n += 1
         except Exception as _fw_err:
@@ -322,7 +329,7 @@ def _active_page(doc, mdi, look=False):
         shown = widget.findChildren(QtWidgets.QGraphicsView) if widget is not None else []
         scenes = [v.scene() for v in shown]
         for p in pages:
-            scene = TechDrawGui.getSceneForPage(p)
+            scene = _tdscene().scene_for_page(p)
             if scene is not None and scene in scenes:
                 return p
     except Exception as _fw_err:
@@ -348,7 +355,7 @@ def page_view(page):
     """The QGraphicsView that shows page, else None."""
     try:
         import TechDrawGui
-        scene = TechDrawGui.getSceneForPage(page)
+        scene = _tdscene().scene_for_page(page)
         views = scene.views() if scene is not None else []
         return next((v for v in views if v.isVisible()), None)
     except Exception as _fw_err:
@@ -2670,6 +2677,12 @@ class ModelViewPanel(_SourcePick, _Panel):
         self.back_button.clicked.connect(lambda: self.go_page(1))
         self.sources.itemDoubleClicked.connect(lambda *a: self.go_page(2))
         self.thread_high1.toggled.connect(lambda on: (self.thread_high if on else self.thread_draft).setChecked(True))
+        if model_view_thread_sync_on():
+            # page 1's Cosmetic Thread Display shows what the view gets: it showed High quality while page 2 (the
+            # one used) held Draft quality, so Draft quality on page 1 did nothing (dead-control sweep 6)
+            (self.thread_high1 if self.thread_high.isChecked() else self.thread_draft1).setChecked(True)
+            self.thread_high.toggled.connect(
+                lambda on: self.thread_high1.isChecked() != on and (self.thread_high1 if on else self.thread_draft1).setChecked(True))
         self.projected1.toggled.connect(lambda on: self.projected.isChecked() != on and self.projected.setChecked(on))
         self.projected.toggled.connect(lambda on: self.projected1.isChecked() != on and self.projected1.setChecked(on))
         self.go_page(1)
@@ -3600,6 +3613,16 @@ COMMANDS = {
 }
 
 
+MODEL_VIEW_THREAD_PARAM = "ModelViewThreadSync"     # mvthread r2: on by default (no dead control)
+
+
+def model_view_thread_sync_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(MODEL_VIEW_THREAD_PARAM, True)
+    except Exception:
+        return True
+
+
 class _Command:
     def __init__(self, name):
         self.name = name
@@ -3690,7 +3713,7 @@ def register():
     for name in COMMANDS:
         if name not in Gui.listCommands():
             Gui.addCommand(name, _Command(name))
-    QtCore.QTimer.singleShot(2500, drawn_command_icons)     # the drawn set, once every drawing command is there
+    _startq().later(2500, drawn_command_icons)     # the drawn set, once every drawing command is there
 
 
 # --------------------------------------------------------------------------- Make Drawing from Part/Assembly
@@ -3848,6 +3871,9 @@ def fit_page(page):
     if teardown.closing() or not teardown.alive(page):
         return False
     try:
+        from . import windowmenu
+        if windowmenu.dead_sheet_open():
+            return False            # dpage r1: getPage() on a removed sheet's window crashes
         doc = page.Document
         gdoc = Gui.getDocument(doc.Name)
         for view in gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
@@ -3999,3 +4025,9 @@ def make_drawing(source=None, path=None, palette=True, template=None):
         from . import restorehook
         restorehook.later_in_document(doc, 500, lambda _: _modified(doc) if temp_path(doc) else None)
     return doc
+
+
+def _tdscene():
+    """tdscene r1: TechDraw's sheet scene, with the FreeCAD 26.3 fallback (getSceneForPage fails to wrap there)."""
+    from . import tdscene
+    return tdscene

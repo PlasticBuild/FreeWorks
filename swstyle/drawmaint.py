@@ -69,7 +69,12 @@ def is_dangling(dim):
 # suppressed, a feature added, hidden lines turned on): a dimension would then measure some other edge. SolidWorks
 # keeps it on its own edge, or shows it dangling. Each reference keeps a print of its geometry; when the geometry
 # at the index is no longer it, the same geometry is looked for elsewhere in the view and the dimension moved there.
-def _print(view, sub):
+def _print(view, sub, o=None):
+    """1099: a print is in model terms: view coordinates plus where the view's centre is (o, see _origin), so a
+    view that recentres (the plate 120 -> 160 moves its box centre) does not look like every edge moved."""
+    if o is None:
+        o = _origin(view)
+    ox, oy = o
     try:
         if sub.startswith("Edge"):
             e = view.getEdgeByIndex(int(sub[4:]))
@@ -78,22 +83,576 @@ def _print(view, sub):
             c = type(e.Curve).__name__
             a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
             if c == "Circle":
-                k = (round(e.Curve.Center.x, 3), round(e.Curve.Center.y, 3), round(e.Curve.Radius, 3))
+                k = (round(e.Curve.Center.x + ox, 3), round(e.Curve.Center.y + oy, 3), round(e.Curve.Radius, 3))
             else:
-                k = tuple(sorted([(round(a.x, 3), round(a.y, 3)), (round(b.x, 3), round(b.y, 3))]))
+                k = tuple(sorted([(round(a.x + ox, 3), round(a.y + oy, 3)), (round(b.x + ox, 3), round(b.y + oy, 3))]))
             return "%s|%s|%s" % (c, round(e.Length, 3), k)
         if sub.startswith("Vertex"):
             v = view.getVertexByIndex(int(sub[6:]))
             if v is None:
                 return None
-            return "Vertex|%s|%s" % (round(v.Point.x, 3), round(v.Point.y, 3))
+            return "Vertex|%s|%s" % (round(v.Point.x + ox, 3), round(v.Point.y + oy, 3))
     except Exception:
         return None
     return None
 
 
+# 1099: TechDraw draws a view centred on the box of what it shows, so when that box changes (a plate made longer)
+# every edge of the view moves, and a print in view coordinates no longer matched: the Ø dimension of hole A took
+# hole B, which now sat where A had been in the view. Prints add the view's centre in model terms. A view whose
+# drawing is not yet redone (its edges computed in the background) keeps the centre it was drawn with.
+_ORIG = {}          # (document, view) -> {"o": (x, y) the drawn edges are centred on, "g": what was drawn}
+
+
+def _drawn_sig(view):
+    try:
+        es = list(view.getVisibleEdges() or []) + list(view.getHiddenEdges() or [])
+    except Exception:
+        return None
+    if not es:
+        return None
+    try:
+        xs, ys = [], []
+        for e in es:
+            bb = e.BoundBox
+            xs += [bb.XMin, bb.XMax]
+            ys += [bb.YMin, bb.YMax]
+        return (len(es), round(min(xs), 3), round(max(xs), 3), round(min(ys), 3), round(max(ys), 3))
+    except Exception:
+        return (len(es),)
+
+
+def _live_origin(view):
+    try:
+        p = view.projectPoint(view.getGeometricCenter(), False)
+        x, y = p.x, p.y
+        rot = float(getattr(view, "Rotation", 0) or 0)
+        if abs(rot) > 1e-9:             # the drawn edges are turned about the view centre, the centre is not
+            import math
+            r = math.radians(rot)
+            x, y = x * math.cos(r) - y * math.sin(r), x * math.sin(r) + y * math.cos(r)
+        return (x, y)
+    except Exception:
+        return None
+
+
+def _origin(view):
+    try:
+        key = (view.Document.Name, view.Name)
+    except Exception:
+        return (0.0, 0.0)
+    pk = ("origin",) + key
+    if _PASS.get("on") and pk in _PASS:
+        return _PASS[pk]
+    live = _live_origin(view)
+    rec = _ORIG.get(key)
+    if live is None:
+        o = rec["o"] if rec else (0.0, 0.0)
+    else:
+        sig = _drawn_sig(view)
+        moved = rec is not None and (abs(live[0] - rec["o"][0]) > 1e-6 or abs(live[1] - rec["o"][1]) > 1e-6)
+        if moved and sig is not None and sig == rec["g"]:
+            o = rec["o"]                # the box changed but the view is not drawn again yet: as it was drawn
+        else:
+            o = live
+            _ORIG[key] = {"o": live, "g": sig}
+    if _PASS.get("on"):
+        _PASS[pk] = o
+    return o
+
+
+# 1099: prints in model terms are stored with a leading "@". Prints without it come from an older FreeWorks
+# (view coordinates); they are read in model terms with the view centre at the first look of this session, and
+# kept as read (_OLDPRINTS), not written back: opening and closing an older drawing does not make it modified.
+_OLDPRINTS = {}     # (document, dimension) -> (stored prints, the same in model terms)
+
+
+def _encoded(prints):
+    return ["@" + p if p else "" for p in prints]
+
+
+def _decoded(dim, raw, names):
+    if all(not p or p.startswith("@") for p in raw):
+        return [p[1:] if p else p for p in raw]
+    try:
+        key = (dim.Document.Name, dim.Name)
+    except Exception:
+        key = None
+    got = _OLDPRINTS.get(key)
+    if got is not None and got[0] == tuple(raw):
+        return list(got[1])
+    if len(raw) != len(names):
+        return raw
+    out = []
+    for (v, _s), p in zip(names, raw):
+        if p.startswith("@"):
+            out.append(p[1:])
+        elif p and v is not None:
+            out.append(_to_model(p, _origin(v)))
+        else:
+            out.append(p)
+    if key is not None:
+        _OLDPRINTS[key] = (tuple(raw), tuple(out))
+    return out
+
+
+def _to_model(pr, o):
+    """A print of an older FreeCAD (view coordinates) in model terms, taking the view centre as it is now."""
+    try:
+        import ast
+        kind, length, rest = pr.split("|", 2)
+        ox, oy = o
+        if kind == "Vertex":
+            return "Vertex|%s|%s" % (round(float(length) + ox, 3), round(float(rest) + oy, 3))
+        k = ast.literal_eval(rest)
+        if kind == "Circle":
+            k = (round(k[0] + ox, 3), round(k[1] + oy, 3), k[2])
+        else:
+            k = tuple(sorted([(round(a + ox, 3), round(b + oy, 3)) for a, b in k]))
+        return "%s|%s|%s" % (kind, length, k)
+    except Exception:
+        return pr
+
+
 def _kind(pr):
     return pr.split("|")[0] if pr else ""
+
+
+
+# 1096: an edge under a dimension's old index that was ALREADY in the view before the edit (under another
+# index) is another edge (hole B's circle after hole A was deleted), not the picked edge changed by a model
+# edit: the dimension goes dangling, as in SolidWorks. A changed edge (hole moved or bigger, plate longer) is
+# new to the view and still counts as the same edge, as before. Each view keeps the prints of its edges as
+# they were at the last look (cur) and at the look before it changed (prev).
+_VIEWS = {}         # (document, view) -> {"cur": frozenset of prints, "prev": frozenset or None}
+_PASS = {}          # view key -> prints, while one dangling() pass runs (each view read once per pass)
+
+
+def _all_prints(view):
+    out = set()
+    o = _origin(view)
+    for kind, get in (("Edge", view.getEdgeByIndex), ("Vertex", view.getVertexByIndex)):
+        i = 0
+        while i < 100000:
+            try:
+                ok = get(i) is not None
+            except Exception:
+                ok = False
+            if not ok:
+                break
+            pr = _print(view, "%s%d" % (kind, i), o)
+            if pr:
+                out.add(pr)
+            i += 1
+    return frozenset(out)
+
+
+def _before(view):
+    """The view's prints before its last change, or None when not known (first look since opening)."""
+    try:
+        key = (view.Document.Name, view.Name)
+    except Exception:
+        return None
+    now = _PASS.get(key)
+    if now is None:
+        now = _all_prints(view)
+        if _PASS.get("on"):
+            _PASS[key] = now
+    if not now:
+        return None
+    rec = _VIEWS.get(key)
+    if rec is None:
+        _VIEWS[key] = {"cur": now, "prev": None}
+        return None
+    if rec["cur"] != now:
+        rec["prev"], rec["cur"] = rec["cur"], now
+    return rec["prev"]
+
+
+def _changed_edge(view, pr, sub):
+    """1096: the one edge of the view that is new since the edit (not there before) and is the same kind and size
+    as the picked one: the picked edge moved (a hole moved 10 mm; the hole next to it took its index). None when
+    not known, none, or more than one (then the dimension goes dangling)."""
+    prev = _before(view)
+    if prev is None or not pr:
+        return None
+    kind = _kind(pr)
+    try:
+        size = pr.split("|", 2)[1] if kind != "Circle" else pr.rsplit(",", 1)[-1]
+    except Exception:
+        return None
+    what = "Vertex" if sub.startswith("Vertex") else "Edge"
+    if what == "Vertex":
+        return None                     # a point has no size to tell it by
+    found = []
+    o = _origin(view)
+    i = 0
+    while i < 100000:
+        name = "%s%d" % (what, i)
+        try:
+            ok = view.getEdgeByIndex(i) is not None
+        except Exception:
+            ok = False
+        if not ok:
+            break
+        got = _print(view, name, o)
+        if got and got not in prev and _kind(got) == kind:
+            try:
+                same = (got.rsplit(",", 1)[-1] == size) if kind == "Circle" else (got.split("|", 2)[1] == size)
+            except Exception:
+                same = False
+            if same:
+                found.append(name)
+                if len(found) > 1:
+                    return None
+        i += 1
+    return found[0] if found else None
+
+
+def _in_place(pr, now):
+    """(F12 L2) First look at a view since the drawing opened (no earlier edges to compare with), on an edge of a
+    pattern copy (_on_copy): the part may have been edited while the drawing was closed, and the edge under the
+    dimension's index may be another copy's (copies are numbered: a removed copy's number goes to the next one).
+    Only a change in place is taken as the same edge edited: a circle or arc with the same centre (another
+    radius), a line on the same carrier (made longer or shorter). Anything else goes dangling (visible; the user
+    picks again) instead of measuring another copy. (L2 r2) Edges that are not on a pattern copy keep the 1099
+    rule: a plate made wider or longer while the drawing was closed is followed as before."""
+    try:
+        kind = _kind(pr)
+        if kind != _kind(now):
+            return False
+        import ast
+        a = ast.literal_eval(pr.split("|", 2)[2])     # tuples of numbers (a print is read from the drawing file)
+        b = ast.literal_eval(now.split("|", 2)[2])
+        if kind == "Circle":
+            return abs(a[0] - b[0]) <= 2e-3 and abs(a[1] - b[1]) <= 2e-3
+        if kind == "Vertex":
+            return False
+        (ax, ay), (bx, by) = a
+        (cx, cy), (dx, dy) = b
+        ux, uy = bx - ax, by - ay
+        n = (ux * ux + uy * uy) ** 0.5
+        if n < 1e-9:
+            return False
+        ux, uy = ux / n, uy / n
+        # both ends of the new edge on the old edge's line, and the same direction
+        off = max(abs((cx - ax) * uy - (cy - ay) * ux), abs((dx - ax) * uy - (dy - ay) * ux))
+        # and the two overlap along the carrier (a copy further along the same line is another edge)
+        t0, t1 = sorted(((cx - ax) * ux + (cy - ay) * uy, (dx - ax) * ux + (dy - ay) * uy))
+        return kind == "Line" and off <= 2e-3 and t1 >= -2e-3 and t0 <= n + 2e-3
+    except Exception:
+        return False
+
+
+def _model_xy(view, p):
+    """A model point in print terms (see _print/_live_origin): the view's projection, turned with the view."""
+    q = view.projectPoint(p, False)
+    x, y = q.x, q.y
+    rot = float(getattr(view, "Rotation", 0) or 0)
+    if abs(rot) > 1e-9:
+        import math
+        r = math.radians(rot)
+        x, y = x * math.cos(r) - y * math.sin(r), x * math.sin(r) + y * math.cos(r)
+    return x, y
+
+
+def _on_copy(view, sub, now):
+    """(F12 L2 r2) True when the model element behind the view's edge (or point) sub, as it is now, is on a pattern
+    copy (persistrefs.copy_info: its family has 2 or more members; r3: with the source as owner, so copies are
+    also seen after a later feature, in the pattern features' own shapes). Found by projecting the source shapes' elements of the same kind onto the view and matching the print now (circle centre and radius, line ends,
+    point). Unknown (no match, no element map): False, the 1099 rule stands."""
+    try:
+        import ast
+        from . import drawviews, persistrefs
+        kind = _kind(now)
+        k = ast.literal_eval(now.split("|", 2)[2]) if kind != "Vertex" else tuple(float(x) for x in now.split("|")[1:3])
+        tol = 2e-3
+        for owner in drawviews.source_shapes(view):
+            try:
+                shape = owner.Shape
+            except Exception:
+                continue
+            if shape is None or shape.isNull():
+                continue
+            cache = {}
+            if kind == "Vertex":
+                for i, w in enumerate(shape.Vertexes, 1):
+                    x, y = _model_xy(view, w.Point)
+                    if abs(x - k[0]) <= tol and abs(y - k[1]) <= tol and \
+                            persistrefs.copy_info(shape, "Vertex%d" % i, cache, owner) is not None:
+                        return True
+                continue
+            for i, e in enumerate(shape.Edges, 1):
+                c = type(e.Curve).__name__
+                if kind == "Circle":
+                    if c != "Circle" or abs(e.Curve.Radius - k[2]) > tol:
+                        continue
+                    x, y = _model_xy(view, e.Curve.Center)
+                    hit = abs(x - k[0]) <= tol and abs(y - k[1]) <= tol
+                else:
+                    if len(e.Vertexes) < 2:
+                        continue
+                    ends = sorted([_model_xy(view, e.Vertexes[0].Point), _model_xy(view, e.Vertexes[-1].Point)])
+                    hit = all(abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol for a, b in zip(ends, k))
+                if hit and persistrefs.copy_info(shape, "Edge%d" % i, cache, owner) is not None:
+                    return True
+    except Exception as _fw_err:
+        _fw_log("drawmaint.py:_on_copy", _fw_err)
+    return False
+
+
+# (0.5.5, limits 1 and 2) A dimension on a pattern copy keeps that copy, as in SOLIDWORKS: the copy's numbers in its
+# pattern (persistrefs.copy_digits) are saved with the dimension (SWRefCopies, so also across a closed drawing);
+# when a count changes, the dimension goes to the same copy's edge, or dangles when that copy is gone.
+COPIES = "SWRefCopies"
+
+
+def _model_of(view, sub, now):
+    """(owner, name) of the source element behind the view's edge or point sub (print now) when it is on a pattern
+    copy, else None."""
+    try:
+        import ast
+        from . import drawviews, persistrefs
+        kind = _kind(now)
+        k = ast.literal_eval(now.split("|", 2)[2]) if kind != "Vertex" else tuple(float(x) for x in now.split("|")[1:3])
+        tol = 2e-3
+        for owner in drawviews.source_shapes(view):
+            try:
+                shape = owner.Shape
+            except Exception:
+                continue
+            if shape is None or shape.isNull():
+                continue
+            cache = {}
+            hits = []
+            if kind == "Vertex":
+                for i, w in enumerate(shape.Vertexes, 1):
+                    x, y = _model_xy(view, w.Point)
+                    if abs(x - k[0]) <= tol and abs(y - k[1]) <= tol:
+                        hits.append("Vertex%d" % i)
+            else:
+                for i, e in enumerate(shape.Edges, 1):
+                    if not _edge_matches(view, e, kind, k, tol):
+                        continue
+                    hits.append("Edge%d" % i)
+            hits = [h for h in hits if persistrefs.copy_info(shape, h, cache, owner) is not None]
+            if len(hits) > 1:
+                # several model elements draw as this one line (a boss's top and bottom rims in a top view): the
+                # one nearest the viewer is the one drawn visible
+                try:
+                    d = view.Direction
+                    def depth(h):
+                        el = shape.getElement(h)
+                        c = el.Curve.Center if hasattr(el, "Curve") and hasattr(el.Curve, "Center") else \
+                            (el.Point if hasattr(el, "Point") else el.CenterOfMass)
+                        return c.dot(d)
+                    best = max(hits, key=depth)
+                    if sum(1 for h in hits if abs(depth(h) - depth(best)) < 1e-6) == 1:
+                        hits = [best]
+                except Exception:
+                    pass
+            if len(hits) == 1:
+                return owner, hits[0]
+    except Exception as _fw_err:
+        _fw_log("drawmaint.py:_model_of", _fw_err)
+    return None
+
+
+def _edge_matches(view, e, kind, k, tol):
+    c = type(e.Curve).__name__
+    if kind == "Circle":
+        if c != "Circle" or abs(e.Curve.Radius - k[2]) > tol:
+            return False
+        x, y = _model_xy(view, e.Curve.Center)
+        return abs(x - k[0]) <= tol and abs(y - k[1]) <= tol
+    if kind != c or len(e.Vertexes) < 2:
+        return False
+    ends = sorted([_model_xy(view, e.Vertexes[0].Point), _model_xy(view, e.Vertexes[-1].Point)])
+    return all(abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol for a, b in zip(ends, k))
+
+
+def _copy_rec(view, sub, pr):
+    """The saved form of what copy the reference is on: [owner name, copy digits, sub, print], or "" """
+    import json
+    try:
+        from . import persistrefs
+        if not pr or not hasattr(persistrefs, "copy_digits"):
+            return ""
+        hit = _model_of(view, sub, pr)
+        if hit is None:
+            return ""
+        owner, name = hit
+        rec = persistrefs.copy_digits(owner, owner.Shape, name, {})
+        return json.dumps([owner.Name, rec, sub, pr]) if rec is not None else ""
+    except Exception as _fw_err:
+        _fw_log("drawmaint.py:_copy_rec", _fw_err)
+        return ""
+
+
+def _copy_follow(view, sub, pr, text):
+    """(0.5.5) The view's edge (or point) of the same pattern copy when the pattern's counts changed: its sub name,
+    "gone", or None (no record, counts unchanged, or not proven: the older rules decide)."""
+    import json
+    try:
+        from . import persistrefs
+        if not text or not hasattr(persistrefs, "follow_digits"):
+            return None
+        oname, rec, ssub, spr = json.loads(text)
+        if ssub != sub or spr != pr:
+            return None             # saved with another reference (stale)
+        owner = None
+        try:
+            from . import drawviews as _dv
+            for o in _dv.source_shapes(view):
+                if getattr(o, "Name", None) == oname:
+                    owner = o           # (the part can be in another document: the view's own source)
+                    break
+        except Exception:
+            owner = None
+        if owner is None:
+            owner = view.Document.getObject(oname)
+        if owner is None:
+            return None
+        same_counts = not persistrefs.digits_changed(rec, owner)
+        if same_counts and (_print(view, sub) or "") == pr:
+            return None         # nothing changed for it
+        # (0.5.5 r2) counts unchanged but its edge changed (a spacing edit while the drawing was closed): the same
+        # copy number, found again; it must still be the same size (no other kind of element)
+        got = persistrefs.follow_digits(rec, owner, owner.Shape, "", {})
+        if got in (None, "gone"):
+            return got
+        el = owner.Shape.getElement(got)
+        kind = _kind(pr)
+        o = _origin(view)
+        what = "Vertex" if sub.startswith("Vertex") else "Edge"
+        found = []
+        try:
+            top = 2 * (len(view.getVisibleEdges() or []) + len(view.getHiddenEdges() or [])) + 16
+        except Exception:
+            top = 400
+        if what == "Vertex":
+            top = 4 * top
+        for i in range(top):
+            # (an index can be empty while others after it are not: no stop at the first gap)
+            name = "%s%d" % (what, i)
+            try:
+                ok = (view.getVertexByIndex(i) if what == "Vertex" else view.getEdgeByIndex(i)) is not None
+            except Exception:
+                ok = False
+            if not ok:
+                continue
+            p = _print(view, name, o)
+            if p and _kind(p) == kind and (what == "Vertex" or not same_counts or p.split("|")[1] == pr.split("|")[1]):
+                import ast
+                if what == "Vertex":
+                    x, y = _model_xy(view, el.Point)
+                    k = tuple(float(t) for t in p.split("|")[1:3])
+                    if abs(x - k[0]) <= 2e-3 and abs(y - k[1]) <= 2e-3:
+                        found.append(name)
+                elif _edge_matches(view, el, kind, ast.literal_eval(p.split("|", 2)[2]), 2e-3):
+                    found.append(name)
+        if len(found) > 1 and len({_print(view, n, o) for n in found}) == 1:
+            # (0.5.5 follow-up) the copy's edge lies exactly on another of the same copy in this view (a Fillet's
+            # outer rim over the boss's foot, seen from the top): one and the same line on the sheet, so either is
+            # the dimension's edge (the value and the place cannot differ); the lowest view index, as the pick tool
+            return sorted(found, key=lambda n: int(n[len(what):]))[0]
+        return found[0] if len(found) == 1 else None
+    except Exception as _fw_err:
+        _fw_log("drawmaint.py:_copy_follow", _fw_err)
+        return None
+
+
+_CREC = {}      # (document, dimension) -> records not yet in the file (written at save: no "modified" on open)
+
+
+def _copies_of(dim):
+    if COPIES in dim.PropertiesList:
+        return list(getattr(dim, COPIES) or [])
+    return list(_CREC.get((dim.Document.Name, dim.Name), []))
+
+
+def _store_copies(dim, recs, write=False):
+    if COPIES not in dim.PropertiesList and not write:
+        _CREC[(dim.Document.Name, dim.Name)] = list(recs)
+        return
+    if COPIES not in dim.PropertiesList:
+        if not any(recs):
+            return
+        dim.addProperty("App::PropertyStringList", COPIES, "FreeCAD", "the pattern copy each reference is on")
+        dim.setPropertyStatus(COPIES, "Hidden")
+    if list(getattr(dim, COPIES)) != list(recs):
+        setattr(dim, COPIES, list(recs))
+
+
+def store_copies_at_save(doc):
+    """(0.5.5) Saving a drawing: the copy records of its dimensions go into the file (limit 2: a pattern changed
+    while the drawing is closed)."""
+    for (dn, name), recs in list(_CREC.items()):
+        if dn != doc.Name:
+            continue
+        dim = doc.getObject(name)
+        if dim is not None and any(recs):
+            try:
+                _store_copies(dim, recs, write=True)
+            except Exception as _fw_err:
+                _fw_log("drawmaint.py:store_copies", _fw_err)
+        _CREC.pop((dn, name), None)
+
+
+def follow_on():
+    try:
+        from . import persistrefs
+        return persistrefs.follow_on()
+    except Exception:
+        return False
+
+
+def _was_copy_size(view, pr):
+    """(F12 r8, K1; review prototype _was_copy_size) First look after open: could the SAVED print have been on a pattern copy? True when the print's
+    kind and size (circle radius, line length) is that of an element of what a pattern feature in the view's
+    sources repeats (its Originals' added/removed tool shapes). The old copy may be gone (3 -> 1 leaves no copy
+    to see), and an element of another feature can have taken its number: then the dimension dangles instead of
+    following it. A same-size element that is not patterned and moved while the drawing was closed dangles too
+    (visible; the user picks again)."""
+    try:
+        kind = _kind(pr)
+        if kind not in ("Circle", "Line"):
+            return False
+        import ast
+        k = ast.literal_eval(pr.split("|", 2)[2])
+        size = float(k[2]) if kind == "Circle" else float(pr.split("|", 2)[1])
+        tol = max(abs(size) * 1e-6, 2e-3)
+        from . import drawviews
+        for o in drawviews.source_shapes(view):
+            body = o if getattr(o, "TypeId", "") == "PartDesign::Body" else next(
+                (b for b in getattr(o, "InList", []) if b.TypeId == "PartDesign::Body"), None)
+            if body is None:
+                continue
+            for f in body.Group:
+                try:
+                    if not f.isDerivedFrom("PartDesign::Transformed"):
+                        continue
+                    for orig in list(getattr(f, "Originals", []) or []):
+                        tool = getattr(orig, "AddSubShape", None)
+                        if tool is None or tool.isNull():
+                            continue
+                        for e in tool.Edges:
+                            c = type(e.Curve).__name__
+                            if kind == "Circle" and c == "Circle" and abs(e.Curve.Radius - size) <= tol:
+                                return True
+                            if kind == "Line" and c == "Line" and abs(e.Length - size) <= tol:
+                                return True
+                except Exception:
+                    continue
+    except Exception as _fw_err:
+        _fw_log("drawmaint.py:_was_copy_size", _fw_err)
+    return False
+
+
+def _seen_before(view, now, pr):
+    """now (the print under the dimension's index) was already another edge of the view before the edit."""
+    prev = _before(view)
+    return prev is not None and now != pr and now in prev
 
 
 def _direction(view, sub):
@@ -108,6 +667,7 @@ def _direction(view, sub):
 def _find(view, pr, sub):
     """The index name of the view's edge (or point) whose print is pr, else None."""
     kind = "Vertex" if sub.startswith("Vertex") else "Edge"
+    o = _origin(view)
     i = 0
     while i < 100000:
         name = "%s%d" % (kind, i)
@@ -117,7 +677,7 @@ def _find(view, pr, sub):
             ok = False
         if not ok:
             return None
-        if _print(view, name) == pr:
+        if _print(view, name, o) == pr:
             return name
         i += 1
     return None
@@ -166,7 +726,7 @@ def _keep_references(dim):
     if "SWRefPrints" not in dim.PropertiesList:
         dim.addProperty("App::PropertyStringList", "SWRefPrints", "FreeCAD", "the geometry each reference is on")
         dim.setPropertyStatus("SWRefPrints", "Hidden")
-    old = list(dim.SWRefPrints or [])
+    raw = list(dim.SWRefPrints or [])
     names = []
     for view, subs in refs:
         for sub in (subs if isinstance(subs, (list, tuple)) else (subs,)):
@@ -177,12 +737,47 @@ def _keep_references(dim):
         dim.setPropertyStatus("SWRefSource", "Hidden")
         dim.SWRefSource = src
     swapped = dim.SWRefSource != src            # another shape in the view (a broken-out section): no model edit
+    for v in {id(v): v for v, _s in names if v is not None}.values():
+        # 1096: the view's edges as they are now, for the next edit (once per dangling() pass; a single
+        # call outside a pass reads the view only when it has no record yet, or in the fallback below)
+        if _PASS.get("on") or (v.Document.Name, v.Name) not in _VIEWS:
+            _before(v)
+    old = _decoded(dim, raw, names)
     if len(old) != len(names):                  # first look (or references changed): remember what they are on
-        dim.SWRefPrints = [_print(v, s) or "" for v, s in names]
+        first = [_print(v, s) or "" for v, s in names]
+        dim.SWRefPrints = _encoded(first)
         dim.SWRefSource = src
+        if follow_on():
+            _store_copies(dim, [_copy_rec(v, s, p) if v is not None else "" for (v, s), p in zip(names, first)],
+                          write=True)
         return "ok"
+    crecs = _copies_of(dim) if follow_on() else []
+    if follow_on() and len(crecs) != len(names) and all(
+            v is not None and (_print(v, s) or "") == p for (v, s), p in zip(names, old)):
+        # (0.5.5) an older dimension, unchanged: what copies it is on, learned now (kept until saved)
+        crecs = [_copy_rec(v, s, p) if p else "" for (v, s), p in zip(names, old)]
+        _store_copies(dim, crecs)
+    crecs = crecs if len(crecs) == len(names) else [""] * len(names)
+    new_crecs = list(crecs)
     new_names, prints, state = [], [], "ok"
-    for (view, sub), pr in zip(names, old):
+    for i_, ((view, sub), pr) in enumerate(zip(names, old)):
+        if follow_on() and crecs[i_] and view is not None and not swapped:
+            fol = _copy_follow(view, sub, pr, crecs[i_])
+            if fol == "gone":                   # its pattern copy is gone: dangling, as SOLIDWORKS
+                new_names.append(sub)
+                prints.append(pr)
+                state = "dangling"
+                continue
+            if fol is not None:                 # the same pattern copy, wherever it is now
+                np_ = _print(view, fol) or pr
+                new_names.append(fol)
+                prints.append(np_)
+                if fol != sub:
+                    state = "moved" if state != "dangling" else state
+                import json
+                d = json.loads(crecs[i_])
+                new_crecs[i_] = json.dumps([d[0], d[1], fol, np_])     # the digits stay the picked copy's
+                continue
         now = _print(view, sub) if view is not None and sub else None
         if not pr or now == pr:
             new_names.append(sub)
@@ -195,9 +790,17 @@ def _keep_references(dim):
             state = "moved"
             continue
         if not swapped and now and _kind(now) == _kind(pr) and (not sub.startswith("Edge") or _kind(pr) != "Line" or
-                                                                _direction(view, sub) is not None):
+                                                                _direction(view, sub) is not None) \
+                and not _seen_before(view, now, pr) and (_before(view) is not None or _in_place(pr, now)
+                     or (not _on_copy(view, sub, now) and not _was_copy_size(view, pr))):
             new_names.append(sub)               # the model edited (a length, a radius): the same edge changed
             prints.append(now)
+            continue
+        there = None if swapped or view is None else _changed_edge(view, pr, sub)
+        if there is not None:                   # 1096: its edge moved (a hole moved) and another took its index
+            new_names.append(there)
+            prints.append(_print(view, there) or pr)
+            state = "moved"
             continue
         new_names.append(sub)
         prints.append(pr)
@@ -211,8 +814,21 @@ def _keep_references(dim):
             else:
                 fixed.append((view, next(it)))
         dim.References2D = fixed
-    if list(dim.SWRefPrints or []) != list(prints):      # the same again: no write (it set the drawing modified)
-        dim.SWRefPrints = prints
+    if list(old) != list(prints):               # the same again: no write (it set the drawing modified)
+        dim.SWRefPrints = _encoded(prints)      # (an older drawing keeps its old prints until a real change)
+        if follow_on():
+            for i_, (pa, pb) in enumerate(zip(old, prints)):
+                if pa != pb and new_crecs[i_] == crecs[i_]:
+                    # changed by a model edit, not by a count change: the record goes with the new print
+                    try:
+                        import json
+                        d = json.loads(crecs[i_]) if crecs[i_] else None
+                        new_crecs[i_] = json.dumps([d[0], d[1], new_names[i_], pb]) if d else \
+                            _copy_rec(names[i_][0], new_names[i_], pb)
+                    except Exception:
+                        new_crecs[i_] = ""
+    if follow_on() and new_crecs != crecs:
+        _store_copies(dim, new_crecs, write=COPIES in dim.PropertiesList)
     if state != "dangling" and dim.SWRefSource != src:
         dim.SWRefSource = src                   # on its geometry again: later changes are model edits
     return state
@@ -390,6 +1006,15 @@ def dangling(doc):
     """The drawing's dangling dimensions (drawn in the dangling colour, or hidden with Hide dangling dimensions
     and annotations; the others back as they were). Dimensions follow their geometry first (keep_references),
     and balloons of suppressed components are hidden (component_annotations)."""
+    _PASS.clear()
+    _PASS["on"] = True                  # each view's edges read once in this pass
+    try:
+        return _dangling(doc)
+    finally:
+        _PASS.clear()
+
+
+def _dangling(doc):
     out = []
     hide = hide_dangling(doc)
     for o in doc.Objects:
@@ -633,6 +1258,19 @@ def _chamfers_later(name, doc):
 
 
 class _Observer:
+    def slotDeletedDocument(self, doc):
+        try:
+            for k in [k for k in _VIEWS if k[0] == doc.Name]:      # (1096) a later document of the same name starts clean
+                _VIEWS.pop(k, None)
+            for k in [k for k in _ORIG if k[0] == doc.Name]:
+                _ORIG.pop(k, None)
+            for k in [k for k in _OLDPRINTS if k[0] == doc.Name]:
+                _OLDPRINTS.pop(k, None)
+            for k in [k for k in _CREC if k[0] == doc.Name]:
+                _CREC.pop(k, None)
+        except Exception as _fw_err:
+            _fw_log("drawmaint.py:views forget", _fw_err)
+
     def slotRecomputedObject(self, obj):
         try:
             if obj.isDerivedFrom("TechDraw::DrawViewPart"):
@@ -673,6 +1311,7 @@ class _Observer:
                     _fw_log("drawmaint.py:601", _fw_err)
                 remember_values(doc)
                 keep_edge_tags(doc)
+                store_copies_at_save(doc)       # (0.5.5)
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: dimension values at save: %s\n" % error)
 
@@ -878,7 +1517,7 @@ def paint_out_of_date(page):
     from . import drawings as D
     try:
         import TechDrawGui
-        scene = TechDrawGui.getSceneForPage(page)
+        scene = _tdscene().scene_for_page(page)
     except Exception:
         scene = None
     if scene is None:
@@ -1085,6 +1724,7 @@ def _wrap_colors():
 def install():
     if _INSTALLED:
         return
+    _tdclose()
     _INSTALLED.append(_Observer())
     App.addDocumentObserver(_INSTALLED[0])
     try:
@@ -1103,3 +1743,21 @@ def install():
         drawattach.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: annotation attach: %s\n" % error)
+
+
+def _tdclose():
+    """tdclose r1: wait for TechDraw's background face work before a document closes (FreeCAD 26.3 crash)."""
+    try:
+        from . import tdclose
+        tdclose.install()
+    except Exception as error:
+        _fw_log("tdclose", error)
+
+
+_tdclose()                                   # also when only this module is imported (headless open/save, checks)
+
+
+def _tdscene():
+    """tdscene r1: TechDraw's sheet scene, with the FreeCAD 26.3 fallback (getSceneForPage fails to wrap there)."""
+    from . import tdscene
+    return tdscene

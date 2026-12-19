@@ -181,7 +181,7 @@ def _scene(page):
     from . import drawsheet
     # the scene of the sheet's open window, that window brought to the front (not TechDraw's doubleClicked: on an
     # open sheet it emptied the scene, bench FreeCAD 1.1); a sheet with no window yet is opened
-    scene = TechDrawGui.getSceneForPage(page)
+    scene = _tdscene().scene_for_page(page)
     sub = drawsheet.sheet_window(scene)
     if sub is not None:
         mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
@@ -190,7 +190,7 @@ def _scene(page):
     else:
         drawsheet.show_page(page)
         QtWidgets.QApplication.processEvents()
-        scene = TechDrawGui.getSceneForPage(page)
+        scene = _tdscene().scene_for_page(page)
     QtWidgets.QApplication.processEvents()
     # a sheet window opened just now fills its scene over the next event loops: wait until its item count settles
     # (items are only counted: touching TechDraw's items from Python, e.g. parentItem(), could delete them)
@@ -1019,3 +1019,9 @@ class ExportOptionsDialog(QtWidgets.QDialog):
         if DXF_CUSTOM_MAP:
             set_map(dict(stored_map(), enabled=self.map_on.isChecked()))
         self.accept()
+
+
+def _tdscene():
+    """tdscene r1: TechDraw's sheet scene, with the FreeCAD 26.3 fallback (getSceneForPage fails to wrap there)."""
+    from . import tdscene
+    return tdscene

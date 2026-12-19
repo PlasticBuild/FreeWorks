@@ -3891,7 +3891,8 @@ class MatePanel:
             return
         self.refs.append(ref)
         self.picked.append((root.Name, sub))
-        mid = _midpoint_pick(self.doc, root, sub)
+        # mateafter r2 (review F1): rcmenus.MIDPOINTS is keyed by names (doc, object, sub), not objects
+        mid = _midpoint_pick(self.doc.Name, root.Name, sub)
         if mid is not None:
             self.mids[tuple(ref)] = mid      # Select Midpoint: the edge picked at its middle, a point
         else:
@@ -3905,6 +3906,33 @@ class MatePanel:
         self._hold()
         if len(self.refs) == 2:
             self._preview()
+
+    def take_midpoint(self, doc, obj, sub, point):
+        """mateafter r2 (review F1): Select Midpoint on an edge this page already holds. rcmenus used to take the
+        edge out and put it back so the page heard the point, but the page's own un-pick then cleared the re-add
+        and the edge left Mate Selections. Now the point is handed over here. True when taken."""
+        try:
+            if doc != self.doc.Name or self.multi or self.editing is not None:
+                return False
+            root = self.doc.getObject(obj)
+            ref = ac.reference(self.asm, root, sub) if root is not None else None
+            if ref is None or not any(r == ref for r in self.refs):
+                return False
+            self.mids[tuple(ref)] = App.Vector(point)
+            self._list()
+            if len(self.refs) == 2:
+                if self.pending is not None:     # the mate shown so far was made from the edge: made again from its middle
+                    import UtilsAssembly
+                    start = getattr(self, "start", None)
+                    self.pending = None
+                    self.doc.abortTransaction()
+                    if start:                    # review N1: the parts go back first, as the Width path does
+                        UtilsAssembly.restoreAssemblyPartsPlacements(self.asm, start)
+                self._preview()
+            return True
+        except Exception as _fw_err:
+            _fw_log("asmpm.py:take_midpoint", _fw_err)
+            return False
 
     # ------------------------------------------------------------ Multiple mate mode
     def _hold_back(self):
@@ -4176,7 +4204,8 @@ class MatePanel:
                 continue
             comp, sub = r
             edge = ac.element(comp, sub)
-            prefix = sub.rsplit(".", 1)[0] + "." if "." in sub else ""
+            from . import picknames
+            prefix = picknames.plain_prefix(sub.rsplit(".", 1)[0] + "." if "." in sub else "")
             whole = ac.element(comp, prefix.rstrip(".")) if prefix else getattr(comp, "Shape", None)
             v0 = edge.Vertexes[0].Point
             name = None
@@ -5154,7 +5183,8 @@ def flip_smart(asm, joint):
 
 def _flat_face_of(comp, sub, edge):
     """The flat face a circular edge bounds, as an element name next to the edge's."""
-    prefix, _, _ = sub.rpartition(".")
+    from . import picknames
+    prefix = picknames.plain_prefix(sub.rpartition(".")[0])
     try:
         owner = ac.element(comp, prefix + ".") if prefix else comp.Shape
     except Exception:
@@ -5169,7 +5199,8 @@ def _flat_face_of(comp, sub, edge):
 def _round_holes(comp, sub, centre, axis, rim):
     """[(element, radius, pitch radius, angle point)] of the round faces of comp's part (sub's
     prefix) parallel to axis and off it: the holes of a pattern round the rim."""
-    prefix = sub.rpartition(".")[0]
+    from . import picknames
+    prefix = picknames.plain_prefix(sub.rpartition(".")[0])
     try:
         owner = ac.element(comp, prefix + ".") if prefix else comp.Shape
     except Exception:

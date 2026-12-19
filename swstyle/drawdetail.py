@@ -257,7 +257,7 @@ _ITEMS = {}         # id(scene) -> {view Name: item}
 def _scene(page):
     try:
         import TechDrawGui
-        return TechDrawGui.getSceneForPage(page)
+        return _tdscene().scene_for_page(page)
     except Exception:
         return None
 
@@ -451,3 +451,9 @@ def install():
     if not _INSTALLED:
         _INSTALLED.append(_Observer())
         App.addDocumentObserver(_INSTALLED[0])
+
+
+def _tdscene():
+    """tdscene r1: TechDraw's sheet scene, with the FreeCAD 26.3 fallback (getSceneForPage fails to wrap there)."""
+    from . import tdscene
+    return tdscene

@@ -55,7 +55,9 @@ def page_of(doc=None):
     try:
         view = Gui.activeView()
         if view is not None and hasattr(view, "getPage"):
-            return view.getPage()
+            from . import windowmenu
+            if not windowmenu.dead_sheet_open():        # dpage r1: getPage() of a removed sheet crashes
+                return view.getPage()
     except Exception as _fw_err:
         _fw_log("viewpalette.py:59", _fw_err)
     doc = doc or App.ActiveDocument

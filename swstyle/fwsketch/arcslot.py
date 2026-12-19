@@ -130,7 +130,10 @@ def add_arc_slot(sketch, method, pieces, reversed_, construction=False, add_geom
         else:
             cs.append(C("Coincident", first, I.MID, first + 1, I.END))
             cs.append(C("Coincident", first, I.MID, first + 2, I.END))
+    since = len(sketch.Constraints)
     sketch.addConstraint(cs)
+    from . import helpers
+    helpers.hide_tool_relations(sketch, since)
     return first
 
 

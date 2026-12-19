@@ -78,10 +78,11 @@ def resolution():
 
 # ---------------------------------------------------------------------- the part
 def targets(doc=None):
-    """The objects to print (the 3D Slicer's choice: picked bodies, the active body, else every visible solid)."""
+    """The objects to print: every visible solid of the part or assembly, as SOLIDWORKS' Print3D (the active
+    body or a stray pick printed one body of a multi-body part)."""
     from . import slicer
     try:
-        return slicer.printable(doc)
+        return slicer.printable(doc, whole=True)
     except Exception as error:
         _fw_log("targets", error)
         return []
@@ -1283,7 +1284,7 @@ class Print3DPanel:
         stem = (doc.Label if doc is not None else "Part")
         path, flt = QtWidgets.QFileDialog.getSaveFileName(Gui.getMainWindow(), "Save to File",
                                                           os.path.join(folder, stem + ".3mf"),
-                                                          "3D Manufacturing Format (*.3mf);;STL (*.stl)")
+                                                          "3MF (*.3mf);;STL (*.stl)")
         if not path:
             return
         ok, text = save_file(self.print_rows(), path)

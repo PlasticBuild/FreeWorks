@@ -90,6 +90,131 @@ POLLERS = frozenset([
     ("swstyle.viewspeeds", "install"),
     ("swstyle.windowmenu", "install"),
 ])
+# idlecpu r1 (12-18): pollers found still running with a part open and nothing happening (cloud profile, 1103s +
+# 053q r2 + 053o + 053s): each only follows something that changes after activity (a dialog, a sketch tool, the
+# window, the selection, a recompute, the draw style, the theme). Matched on the starting function's qualified name
+# (co_qualname), so one class's __init__ is not every __init__ in its module. Switch IdleRestMore (default on; read
+# once at start-up; off = these keep polling while idle, as before).
+POLLERS_MORE = frozenset([
+    ("swstyle.pmlength", "install"),
+    ("swstyle.pmnogrey", "install"),
+    ("swstyle.docbuttons", "DocButtons.__init__"),
+    ("swstyle.docbuttons", "PaneHandle.__init__"),
+    ("swstyle.scenebg", "SceneBackground.__init__"),
+    ("swstyle.simfit", "install"),
+    ("swstyle.sketchconflict", "install"),
+    ("swstyle.nativepms", "_PanelGoneGuard.__init__"),
+    ("swstyle.asmpartdrag", "install"),
+    ("swstyle.realview", "install"),
+    ("swstyle.smextrude", "register"),
+    ("swstyle.displaystates", "ConfigPane.__init__"),
+    ("swstyle.flatselect", "FlatSelection.__init__"),
+    # FreeCAD 1.1.4 only (26.3 leaves these stopped or never makes them): the status-bar readout fix (100 ms; FreeCAD
+    # rewrites that line on pointer moves only) and a hidden Tasks pane's PropertyManager header, drag handles and
+    # preview eye ticks (300 / 150 / 250 ms) with no dialog open
+    ("swstyle.statustips", "_move_readout"),
+    ("swstyle.propertymanager", "Header.__init__"),
+    ("swstyle.pmhandles", "HandleSet.__init__"),
+    ("swstyle.pmpreview", "Preview.__init__"),
+])
+# The PropertyManager ones rest (and calm) only while no task dialog is open: an open PropertyManager keeps its
+# 300 ms header tick, so a page its own code changes is dressed again within a tick, as before.
+PM_SITES = frozenset([
+    ("swstyle.propertymanager", "Header.__init__"),
+    ("swstyle.pmhandles", "HandleSet.__init__"),
+    ("swstyle.pmpreview", "Preview.__init__"),
+])
+
+
+def _pm_kept(key):
+    """A PropertyManager poller while a task dialog is open: left at full rate."""
+    if _sites.get(key) not in PM_SITES:
+        return False
+    try:
+        import FreeCADGui as Gui
+        return bool(Gui.Control.activeDialog())
+    except Exception:
+        return True
+_more = [None]              # IdleRestMore, read at the first poller start
+
+# idlecpu r2 (12-18): a bare pointer move (no button held, no key, no click, no window/selection/document change) only
+# needs the pollers that follow the pointer. Measured on Linux 1.1.4 with a part open and the mouse moved every 11-45 s:
+# each move woke ~75 pollers for 10 s, 3.9% of a core against stock's 2.3%. Now, while nothing else has happened for
+# DEEP_AFTER seconds:
+#  - the pollers in MOVE_SKIP are not started by a bare move at all (they follow commands, documents, sketches or the
+#    camera, none of which a bare move changes); the first other activity starts them as before;
+#  - the others rest again MOVE_DEEP_AFTER seconds after the last bare move instead of DEEP_AFTER.
+# Anything else (click, key, wheel, drag, window, selection, document) is a full wake with the old 10 s, as before.
+# Switch IdleWakeShort (default on; read once at start-up; off = every move is a full 10 s wake, as r1).
+MOVE_DEEP_AFTER = 3.0
+MOVE_SKIP = frozenset([
+    ("swstyle.shell", "enable"),          # Shell.refresh: CommandManager button states, tabs, status bar
+    ("swstyle.shell", "__init__"),        # Shell._watch: dialog / sketch / pane title tracking
+    ("swstyle.linestyles", "install"),    # sketch line styles drawn in the 3D view
+    ("swstyle.viewanim", "install"),      # a view turning on its own (started by a click, key, wheel or drag release)
+    ("swstyle.rollbackbar", "__init__"),  # rollback bar position in the tree
+    ("swstyle.tabstrip", "apply"),        # CommandManager tab row
+    ("swstyle.silhouette", "__init__"),   # silhouette edges after a camera or model change
+    ("swstyle.treerefs", "install"),      # tree reference markers
+])
+_short = [None]             # IdleWakeShort
+
+# idlecpu r3 (12-18): classified every poller ticks rests (82 on a part, dump in the package). Only these follow the
+# pointer itself, so only these are started by a bare move: the Selection Filter's pointer shape over the 3D view,
+# the status-bar coordinates FreeCAD rewrites on pointer moves, and Instant3D's arrows drawn at the pointer.
+# Everything else follows a click, key, wheel, drag, window, selection, document, dialog or camera change, which wake
+# them all as before. While a sketch is in edit or a task dialog (PropertyManager) is open, a bare move is a full wake
+# (hover feedback in sketch tools and PM handles). Switch IdleMoveWakeFew (default on; read once; off = r2:
+# MOVE_SKIP only). Needs IdleWakeShort on.
+MOVE_WAKE = frozenset([
+    ("swstyle.selfilter", "__init__"),
+    ("swstyle.statustips", "_move_readout"),
+    ("swstyle.instant3d", "start"),
+])
+_few = [None]               # IdleMoveWakeFew
+_editing = {"t": 0.0, "v": False}
+
+
+def _few_on():
+    if _few[0] is None:
+        _few[0] = _param("IdleMoveWakeFew")
+    return _few[0]
+
+
+class _AllBut(object):
+    """wake(skip=...) for r3: skip every site but MOVE_WAKE."""
+    def __contains__(self, site):
+        return site not in MOVE_WAKE
+
+    def __bool__(self):
+        return True
+_ALL_BUT_WAKE = _AllBut()
+
+
+def _busy_edit():
+    """A sketch in edit or a task dialog open (checked at most every 0.5 s: mouse moves come fast)."""
+    now = time.monotonic()
+    if now - _editing["t"] < 0.5:
+        return _editing["v"]
+    v = False
+    try:
+        import FreeCADGui as Gui
+        if Gui.Control.activeDialog():
+            v = True
+        else:
+            gdoc = Gui.ActiveDocument
+            vp = gdoc.getInEdit() if gdoc is not None else None
+            v = vp is not None
+    except Exception:
+        v = True
+    _editing["t"], _editing["v"] = now, v
+    return v
+
+
+def _short_on():
+    if _short[0] is None:
+        _short[0] = _param("IdleWakeShort")
+    return _short[0]
 _reg = []                   # [timer, base ms, slowed ms or None]  (slow_when_idle)
 _adopted = {}               # id(timer) -> weakref to a poller timer
 _stopped = {}               # id(timer) -> weakref: the timers resting stopped (and only those)
@@ -98,7 +223,7 @@ DRAG_HOLD = frozenset([("swstyle.rollbackbar", "__init__"), ("swstyle.tabstrip",
                        ("swstyle.shell", "__init__")])
 _sites = {}                 # id(timer) -> (module, function) that started it, for the POLLERS ones
 _held = {}                  # id(timer) -> weakref: the timers a drag stopped (and only those)
-_s = {"last": time.monotonic(), "slow": False, "deep": False, "timer": None, "ready": False, "hooked": False,
+_s = {"last": time.monotonic(), "last_real": time.monotonic(), "partial": False, "slow": False, "deep": False, "timer": None, "ready": False, "hooked": False,
       "rests": 0, "wakes": 0}
 _orig = {"start": None, "stop": None}
 
@@ -151,8 +276,20 @@ def _start_hook(self, *args):
                 _sites[key] = site
                 if key not in _adopted:
                     _adopt(self)
+            elif _more_on():
+                qual = (site[0], getattr(f.f_code, "co_qualname", site[1]))
+                if qual in POLLERS_MORE:
+                    _sites[key] = qual
+                    if key not in _adopted:
+                        _adopt(self)
     except Exception:
         pass
+
+
+def _more_on():
+    if _more[0] is None:
+        _more[0] = _param("IdleRestMore")
+    return _more[0]
 
 
 def _stop_hook(self, *args):
@@ -203,9 +340,15 @@ def calm():
     2 s after the last thing that happened (an opened file kept ~70 pollers at full rate until the 10 s rest:
     about 2 s of CPU after each open)."""
     _s["calm"] = True
+    pm_open = None
     for key, ref in list(_adopted.items()):
         if key in _calmed:
             continue
+        if key in _sites and _sites[key] in PM_SITES:
+            if pm_open is None:
+                pm_open = _pm_kept(key)
+            if pm_open:
+                continue
         timer = _live(ref)
         if timer is None:
             continue
@@ -238,14 +381,21 @@ def uncalm():
 def rest():
     """Stops every poller that is running (nothing is happening)."""
     _s["deep"] = True
+    _s["partial"] = False
     _s["rests"] += 1
     _watch_changes(True)
     stop = _orig["stop"] or QtCore.QTimer.stop
+    pm_open = None
     for key, ref in list(_adopted.items()):
         timer = _live(ref)
         if timer is None:
             _adopted.pop(key, None)
             continue
+        if key in _sites and _sites[key] in PM_SITES:
+            if pm_open is None:
+                pm_open = _pm_kept(key)
+            if pm_open:
+                continue
         try:
             if timer.isActive():
                 stop(timer)
@@ -254,20 +404,50 @@ def rest():
             _adopted.pop(key, None)
 
 
-def wake():
-    """Starts again every poller rest() stopped, at its own interval."""
+def _pm_resume():
+    """Resting, and a task dialog opened without any input (a macro): its PropertyManager pollers run again."""
+    keys = [k for k in _stopped if _sites.get(k) in PM_SITES]
+    if not keys or not _pm_kept(keys[0]):
+        return
+    start = _orig["start"] or QtCore.QTimer.start
+    for key in keys:
+        timer = _live(_stopped.pop(key))
+        try:
+            if timer is not None and not timer.isActive():
+                start(timer)
+        except RuntimeError:
+            pass
+
+
+def _follows_pointer(ref):
+    """r2 review F1: the frameless window's edge-cursor poll (shell.FrameHelper, started in its enable(), the same site
+    as Shell.refresh) follows the pointer: a bare move starts it."""
+    try:
+        t = _live(ref)
+        p = t.parent() if t is not None else None
+        return p is not None and type(p).__name__ == "FrameHelper"
+    except Exception:
+        return False
+
+
+def wake(skip=None):
+    """Starts again every poller rest() stopped, at its own interval. idlecpu r2: skip = sites left resting (a bare
+    pointer move); they stay in _stopped, and the next full wake starts them."""
     _s["deep"] = False
     _s["wakes"] += 1
     _watch_changes(False)
     start = _orig["start"] or QtCore.QTimer.start
     for key, ref in list(_stopped.items()):
+        if skip is not None and _sites.get(key) in skip and not _follows_pointer(ref):
+            continue
         timer = _live(ref)
         try:
             if timer is not None and not timer.isActive():
                 start(timer)
         except RuntimeError:
             pass
-    _stopped.clear()
+        _stopped.pop(key, None)
+    _s["partial"] = bool(skip) and bool(_stopped)
 
 
 def _in_3d_view(obj):
@@ -326,10 +506,28 @@ def dragging():
 
 _PRESS = QtCore.QEvent.MouseButtonPress
 _RELEASE = QtCore.QEvent.MouseButtonRelease
+_MOVES = tuple(getattr(QtCore.QEvent, n) for n in ("MouseMove", "TabletMove", "HoverMove") if hasattr(QtCore.QEvent, n))
+
+
+def _bare_move(event):
+    """idlecpu r2: a pointer move with no mouse button held."""
+    try:
+        if event is None or event.type() not in _MOVES:
+            return False
+        from PySide import QtWidgets
+        return QtWidgets.QApplication.mouseButtons() == QtCore.Qt.NoButton
+    except Exception:
+        return False
 
 
 def _activity(_obj=None, _event=None):
-    _s["last"] = time.monotonic()
+    now = time.monotonic()
+    _s["last"] = now
+    bare = _short_on() and _bare_move(_event)
+    if bare and _few_on() and _busy_edit():
+        bare = False        # idlecpu r3: sketching or a PropertyManager open: a move is work
+    if not bare:
+        _s["last_real"] = now
     if _event is not None:
         try:
             t = _event.type()
@@ -341,7 +539,9 @@ def _activity(_obj=None, _event=None):
         except Exception:
             pass
     if _s["deep"]:
-        wake()
+        wake((_ALL_BUT_WAKE if _few_on() else MOVE_SKIP) if bare and rest_enabled() else None)
+    elif _s["partial"] and not bare:
+        wake()              # idlecpu r2: the pollers a bare move left resting
     if _s.get("calm"):
         uncalm()            # extapps/70
     if _s["slow"]:
@@ -349,10 +549,35 @@ def _activity(_obj=None, _event=None):
     return False
 
 
+# idlecpu r4 (12-19, Linux 26.3): a pointer that stops over a button or the 3D view brings up a tooltip (QTipLabel)
+# or FreeCAD's notification label; their Show/Resize was taken as a window opening = a full wake of every poller for
+# the whole pause (4-7% of a core against stock's 2-3% at such stops). Pop-ups that only follow the pointer are not
+# activity. Switch IdlePopupsQuiet (default on; read once; off = r3).
+_popq = [None]
+_POPUP_CLASSES = ("QTipLabel", "Gui::NotificationLabel")
+
+
+def _popups_quiet():
+    if _popq[0] is None:
+        _popq[0] = _param("IdlePopupsQuiet")
+    return _popq[0]
+
+
+def _pointer_popup(obj):
+    try:
+        if obj.metaObject().className() in _POPUP_CLASSES:
+            return True
+        return (obj.windowType() == QtCore.Qt.ToolTip)
+    except Exception:
+        return False
+
+
 def _window_activity(obj, event):
     """Shown, resized, maximized, activated: only for windows (a tiled or maximized main window, a dialog opening)."""
     try:
         if obj.isWidgetType() and obj.isWindow():
+            if _popups_quiet() and _pointer_popup(obj):
+                return False
             _activity()
     except Exception:
         pass
@@ -408,13 +633,15 @@ def _tick():
         if up:
             drag_end()                  # the release went elsewhere
     if not enabled():
-        if _s["deep"]:
+        if _s["deep"] or _s["partial"]:
             wake()
         if _s.get("calm"):
             uncalm()
         if _s["slow"]:
             speed_up()
         return
+    if _s["deep"]:
+        _pm_resume()
     quiet = time.monotonic() - _s["last"]
     if rest_enabled():
         if _s["slow"]:
@@ -423,7 +650,9 @@ def _tick():
             calm()          # extapps/70: also takes in pollers started since the last calm
         elif _s.get("calm") and not calm_enabled():
             uncalm()
-        if not _s["deep"] and quiet > DEEP_AFTER:
+        quiet_real = time.monotonic() - _s["last_real"]
+        short = _short_on() and quiet_real > DEEP_AFTER and quiet > MOVE_DEEP_AFTER
+        if not _s["deep"] and (quiet > DEEP_AFTER or short):
             try:
                 held = QtCore.QCoreApplication.instance() is not None and \
                     __import__("PySide.QtWidgets", fromlist=["x"]).QApplication.mouseButtons() != QtCore.Qt.NoButton
@@ -432,7 +661,7 @@ def _tick():
             if not held:
                 rest()
         return
-    if _s["deep"]:
+    if _s["deep"] or _s["partial"]:
         wake()
     if not _s["slow"] and quiet > IDLE_AFTER:
         slow_down()

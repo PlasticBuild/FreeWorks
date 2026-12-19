@@ -35,6 +35,12 @@ from . import editobj
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -602,9 +608,22 @@ def sketch_entities_menu(more=False):
 CONSTRUCTION_KEYS = ("ConstructionPlane", "RelConstruction", "ConstructionGeometry")
 
 
+def _resolved_names():
+    """True: also read the resolved selection. In sketch edit FreeCAD 1.1.4 and 26.3 give the raw
+    name of a picked sketch line as ';g1.edge1', which none of the 'Edge' tests below match, so
+    Construction Geometry dropped off the pick bar and the Sketch Tools menu (pickname r1).
+    Switch Mod/FreeWorks SketchPickResolved."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SketchPickResolved", True)
+    except Exception:
+        return True
+
+
 def _has_sketch_pick():
     try:
-        selections = Gui.Selection.getSelectionEx("", 0)
+        selections = list(Gui.Selection.getSelectionEx("", 0))
+        if _resolved_names():
+            selections += list(Gui.Selection.getSelectionEx())
     except Exception:
         return False
     for s in selections:
@@ -636,8 +655,23 @@ def more_dimensions_menu(more=False):
     return submenu("MoreDimensions", T_MORE_DIMS, entries(MORE_DIMENSIONS), more)
 
 
+# SolidWorks 2024 (Part F read 79): a sketch tool's right-click Quick Snaps lists nine rows and no groups
+QUICK_SNAPS_SW = (
+    ("QSPoint", None), ("QSCenterPoint", None), ("QSMidpoint", None), ("QSQuadrant", None),
+    ("QSIntersection", None), ("QSNearest", None), ("QSTangent", None), ("QSHVPoint", "H/V Point Snap"),
+    ("QSGrid", None))
+
+
+def quick_snaps_sw():
+    """Mod/FreeWorks QuickSnapsMenuSW (default on): the right-click Quick Snaps in SolidWorks' nine rows."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("QuickSnapsMenuSW", True)
+    except Exception:
+        return True
+
+
 def quick_snaps_menu(more=False):
-    return submenu("QuickSnaps", T_QUICK_SNAPS, entries(QUICK_SNAPS), more)
+    return submenu("QuickSnaps", T_QUICK_SNAPS, entries(QUICK_SNAPS_SW if quick_snaps_sw() else QUICK_SNAPS), more)
 
 
 def zoom_menu(more=False):
@@ -661,13 +695,29 @@ def editing_sketch():
     return obj if obj is not None and obj.TypeId == "Sketcher::SketchObject" else None
 
 
+def _sketch_leaf(sub):
+    """The element of a raw (mode 0) sketch pick name: FreeCAD 1.1.4 and 26.3 name a picked sketch line
+    'Sketch.;g1.edge1' and a point ';g4v1.vertex6' in sketch edit; this gives 'Edge1', 'Vertex6' like the
+    resolved name (pickname r2). Switch Mod/FreeWorks SketchPickResolved."""
+    leaf = str(sub).split(".")[-1]
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SketchPickResolved", True):
+            return leaf
+    except Exception:
+        pass
+    for low, cap in (("edge", "Edge"), ("vertex", "Vertex")):
+        if leaf.startswith(low) and leaf[len(low):].isdigit():
+            return cap + leaf[len(low):]
+    return leaf
+
+
 def _sketch_pick_box(sketch):
     """The global bounding box of the sketch elements picked now (Edge/ExternalEdge/Vertex in edit)."""
     box = App.BoundBox()
     pl = sketch.getGlobalPlacement()
     for s in Gui.Selection.getSelectionEx("", 0):
         for sub in s.SubElementNames:
-            leaf = sub.split(".")[-1]
+            leaf = _sketch_leaf(sub)
             pts = []
             try:
                 if leaf.startswith("Edge"):
@@ -1081,9 +1131,14 @@ def chain_of(sketch, index):
     return sorted(chain)
 
 
+def _plainp(prefix):
+    from . import picknames
+    return picknames.plain_prefix(prefix)
+
+
 def select_chain(item, sketch, index):
     doc, name, sub = item[:3]
-    prefix = sub[:len(sub) - len("Edge%d" % (index + 1))]
+    prefix = _plainp(sub[:len(sub) - len("Edge%d" % (index + 1))])
     for j in chain_of(sketch, index):
         try:
             Gui.Selection.addSelection(doc, name, "%sEdge%d" % (prefix, j + 1))
@@ -1138,7 +1193,7 @@ def select_midpoint(item, sketch, index):
     if vertex is None:
         return
     doc, name, sub = item[:3]
-    prefix = sub[:len(sub) - len("Edge%d" % (index + 1))]
+    prefix = _plainp(sub[:len(sub) - len("Edge%d" % (index + 1))])
     try:
         Gui.Selection.clearSelection()
         Gui.Selection.addSelection(doc, name, "%sVertex%d" % (prefix, vertex + 1))
@@ -1266,7 +1321,7 @@ def _select_arc_midpoint(item, sketch, index):
     if vertex is None:
         return
     doc, name, sub = item[:3]
-    prefix = sub[:len(sub) - len("Edge%d" % (index + 1))]
+    prefix = _plainp(sub[:len(sub) - len("Edge%d" % (index + 1))])
     try:
         Gui.Selection.clearSelection()
         Gui.Selection.addSelection(doc, name, "%sVertex%d" % (prefix, vertex + 1))
@@ -1296,21 +1351,38 @@ def _edge_midpoint(doc, name, sub):
         return None
 
 
+def _plain_sub(sub):
+    """'Blk1.Pad.;#16:1;...,E.Edge4' and 'Blk1.Pad.Edge4' name the same pick (mateafter r2: the Mate page hears
+    a pick in one form, Select Midpoint keeps it in the other)."""
+    leaf = str(sub).split(".")[-1]
+    return _plainp(str(sub)[:len(str(sub)) - len(leaf)]) + leaf
+
+
 def _is_picked(doc, name, sub):
     try:
-        return any(s.DocumentName == doc and s.ObjectName == name and sub in s.SubElementNames
+        want = _plain_sub(sub)
+        return any(s.DocumentName == doc and s.ObjectName == name and
+                   (sub in s.SubElementNames or any(_plain_sub(n) == want for n in s.SubElementNames))
                    for s in Gui.Selection.getSelectionEx("", 0))
     except Exception:
         return False
 
 
+def _mid_key(doc, obj, sub):
+    if (doc, obj, sub) in MIDPOINTS:
+        return (doc, obj, sub)
+    want = _plain_sub(sub)
+    return next((k for k in MIDPOINTS if k[0] == doc and k[1] == obj and _plain_sub(k[2]) == want), None)
+
+
 def midpoint_pick(doc, obj, sub):
     """The global midpoint when this edge pick came from Select Midpoint (and is still picked), else None."""
-    p = MIDPOINTS.get((doc, obj, sub))
+    key = _mid_key(doc, obj, sub)
+    p = MIDPOINTS.get(key) if key is not None else None
     if p is None:
         return None
-    if not _is_picked(doc, obj, sub):
-        MIDPOINTS.pop((doc, obj, sub), None)
+    if not _is_picked(*key):
+        MIDPOINTS.pop(key, None)
         return None
     return App.Vector(p)
 
@@ -1352,6 +1424,16 @@ def select_edge_midpoint(item):
             Gui.Selection.addObserver(_MID_WATCH[0])
         except Exception as _fw_err:
             _fw_log("rcmenus.py:midpoint-watch", _fw_err)
+    try:
+        from . import asmpm
+        panel = getattr(asmpm, "OPEN", None)
+        if panel is not None and hasattr(panel, "take_midpoint") and _is_picked(doc, name, sub) \
+                and panel.take_midpoint(doc, name, sub, p):
+            Gui.getMainWindow().statusBar().showMessage(
+                "Midpoint of %s (%.2f, %.2f, %.2f)" % (sub.split(".")[-1], p.x, p.y, p.z), 6000)
+            return      # mateafter r2: the open Mate page has the edge; it takes the point directly
+    except Exception as _fw_err:
+        _fw_log("rcmenus.py:midpoint-mate", _fw_err)
     try:
         if _is_picked(doc, name, sub):
             Gui.Selection.removeSelection(doc, name, sub)   # picked again, so a PropertyManager hears the point
@@ -2807,7 +2889,7 @@ def select_tangency(item):
     if got is None:
         return
     _obj, index, shape = got
-    prefix = sub[:len(sub) - len("Edge%d" % index)]
+    prefix = _plainp(sub[:len(sub) - len("Edge%d" % index)])
     for j in tangent_edges(shape, index):
         try:
             Gui.Selection.addSelection(doc, name, "%sEdge%d" % (prefix, j))
@@ -2835,7 +2917,7 @@ def select_loop(item, flip=0):
     if got is None:
         return
     _obj, index, shape = got
-    prefix = sub[:len(sub) - len("Edge%d" % index)]
+    prefix = _plainp(sub[:len(sub) - len("Edge%d" % index)])
     for j in loop_edges(shape, index, flip):
         try:
             Gui.Selection.addSelection(doc, name, "%sEdge%d" % (prefix, j))
@@ -2879,7 +2961,7 @@ def picked_edge_pair():
     out = []
     for doc, name, sub in sel:
         leaf = sub.split(".")[-1]
-        out.append((sub[:len(sub) - len(leaf)], int(leaf[4:])))
+        out.append((_plainp(sub[:len(sub) - len(leaf)]), int(leaf[4:])))
     if out[0][0] != out[1][0]:
         return None
     return sel[0][0], sel[0][1], out[0][0], out[0][1], out[1][1]
@@ -2992,7 +3074,7 @@ def install(sh=None):
         App.Console.PrintWarning("FreeCAD: Alt hides a face: %s\n" % error)
     try:
         from . import simplifiedui      # SolidWorks 2026's "Simplified Interface" in the status bar (after the shell's)
-        QtCore.QTimer.singleShot(3000, simplifiedui.install)
+        _startq().later(3000, simplifiedui.install)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Simplified Interface note: %s\n" % error)
     try:

@@ -77,6 +77,9 @@ def _check_common(definition, view, a, b):
 def hide(definition, view):
     """New Definition body with ``view`` hidden."""
     a, b = _units(definition, view)
+    # drwcensus r3: a flag byte other than 0 / 1 is a layout not measured (e.g. projected views, where this offset
+    # reads 206), not a view that is already hidden or shown
+    _require(definition[b + B_HIDDEN] in (0, 1), "view %s: this view's layout is not the measured one" % view["name"])
     _require(definition[b + B_HIDDEN] == 0, "view %s is hidden already" % view["name"])
     _require(definition[a + A_FLAGS] == SHOWN_FLAG,
              "view %s: hiding this kind of view is not saved yet (only measured on model views)" % view["name"])
@@ -94,6 +97,9 @@ def hide(definition, view):
 def show(definition, view):
     """New Definition body with the hidden ``view`` shown again (the inverse of hide)."""
     a, b = _units(definition, view)
+    # drwcensus r3: a flag byte other than 0 / 1 is a layout not measured (e.g. projected views, where this offset
+    # reads 206), not a view that is already hidden or shown
+    _require(definition[b + B_HIDDEN] in (0, 1), "view %s: this view's layout is not the measured one" % view["name"])
     _require(definition[b + B_HIDDEN] == 1, "view %s is not hidden" % view["name"])
     _require(definition[a + A_FLAGS] == SHOWN_FLAG - 1,
              "view %s: showing this kind of view is not saved yet (only measured on model views)" % view["name"])

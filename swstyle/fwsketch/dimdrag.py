@@ -138,6 +138,19 @@ def _pick_under(tool, points_only):
         return False
 
 
+def _past_label(tool, sub):
+    """A curve or a part edge under a dimension's lines (not its text) that the dimension does
+    not use: the press is Smart Dimension's pick, as the hover shows."""
+    try:
+        p, px = tool.pointer()
+        if p is None or not px:
+            return False
+        return tool.label_yields(sub, p, px, tool.view.getCursorPos())
+    except Exception as _fw_err:
+        _fw_log("fwsketch/dimdrag.py:past-label", _fw_err)
+        return False
+
+
 def filter(tool, obj, event):
     if obj is not tool.viewport and obj is not getattr(tool, "quarter", None):
         return None
@@ -156,7 +169,8 @@ def filter(tool, obj, event):
             candidate = tool.sketch.Constraints[pre[1]]
             # Leave clicks over geometry to Smart Dimension, while a
             # symbol away from its geometry can still be dragged.
-            if not _pick_under(tool, candidate.Type in D.DIMENSIONAL):
+            if not _pick_under(tool, candidate.Type in D.DIMENSIONAL) \
+                    and not _past_label(tool, "Constraint%d" % (pre[1] + 1)):
                 label = candidate
         if label is not None:
             s.native = True

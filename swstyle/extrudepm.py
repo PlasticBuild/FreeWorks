@@ -358,6 +358,9 @@ class DirectionPick(QtCore.QObject):
             group.setFlat(True)
             group.setStyleSheet("QGroupBox { border: none; margin: 0; padding: 0; }")
         self.box.installEventFilter(self)
+        # panelleak-1217: the pick goes with its box (it was a child of the task view, which lives all session:
+        # one left behind per Extrude/Cut PM)
+        self.setParent(self.box)
         self.box.customContextMenuRequested.connect(self._menu)
         combo.currentIndexChanged.connect(self.sync)
         self.sync()
@@ -827,7 +830,7 @@ class PMArrow(instant3d._Instant3D):
         if self.parts is None or on == self.hover:
             return
         self.hover = on
-        self.parts[1].diffuseColor.setValue(*(instant3d.HOVER if on else ARROW_GREY))
+        self.parts[1].diffuseColor.setValue(*(instant3d.handle_hover() if on else ARROW_GREY))
 
     def press(self, pos):
         feat, prop, base, direction, factor = self.target
@@ -1101,8 +1104,30 @@ def frame_profile(feat):
     PropertyManager opens with the sketch in sight, so the view fits when it is not."""
     def go():
         if _edited() is feat and not _profile_in_view(feat):
-            Gui.SendMsgToActiveView("ViewFit")
+            _fit(getattr(Gui.ActiveDocument, "ActiveView", None) if Gui.ActiveDocument is not None else None)
     QtCore.QTimer.singleShot(700, go)
+
+
+def _fit(view):
+    """Fit All for the extrusion panel. FreeCAD's own fitAll() waits in a nested event loop for
+    its zoom animation (0.25-0.8 s), so the panel finished building only after the zoom.
+    With the switch PMFitNoWait (default on) the same end view is reached by camanim's
+    timer-driven move instead, which returns at once."""
+    try:
+        if App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("PMFitNoWait", True):
+            from . import camanim
+            if camanim.animate_to(view, None, True):
+                return
+    except Exception as error:
+        _fw_log("extrudepm.py:fit", error)
+    if view is None or not hasattr(view, "fitAll"):
+        # (053q r3, review Q1) a drawing page came to the front before the timer fired: as the old ViewFit did
+        try:
+            Gui.SendMsgToActiveView("ViewFit")
+        except Exception as error:
+            _fw_log("extrudepm.py:fit page", error)
+        return
+    view.fitAll()
 
 
 def turn_trimetric(feat):
@@ -1133,7 +1158,7 @@ def turn_trimetric(feat):
                 _frame_depth(feat, opening_cut=cut)
                 if _profile_in_view(feat):
                     return
-            view.fitAll()
+            _fit(view)
     except Exception as error:
         _fw_log("extrudepm.py:trimetric", error)
         from . import newdoc

@@ -287,6 +287,9 @@ def _end_spec_identity(payload: bytes, offset: int) -> bool:
 def _end_spec_header(
     payload: bytes, offset: int, code: int | None = None
 ) -> tuple[int, bool, int] | None:
+    # (speed r1) the two byte tests of the check below first: most offsets fail them, before five reads
+    if payload[offset + 2:offset + 4] != b"\x00\x00" or payload[offset + 16:offset + 18] != b"\x00\x00":
+        return None
     first_code = _u32(payload, offset + 18)
     directions = _u32(payload, offset + 4)
     boolean_word = _u32(payload, offset + 8)

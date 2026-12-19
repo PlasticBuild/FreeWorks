@@ -49,6 +49,147 @@ ARROW_PX = 70                # arrow length on screen
 HIT_PX = 9                   # pointer this close to the arrow grabs it
 COLOR = (0.16, 0.42, 0.85)   # SolidWorks' handle blue
 HOVER = (1.0, 0.55, 0.0)     # orange under the pointer, as SolidWorks highlights
+# SolidWorks 2024 read 80 (sw-80-*.jpg): the Instant3D arrow is ORANGE (~255,150,15) and turns TEAL (~25,170,175)
+# under the pointer. Mod/FreeWorks Instant3DArrowSW (default on); off = the blue/orange above.
+SW_COLOR = (1.0, 0.59, 0.06)
+SW_HOVER = (0.10, 0.67, 0.69)
+
+
+def _arrow_sw():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("Instant3DArrowSW", True)
+    except Exception:
+        return True
+
+
+def _beside_pick():
+    """Mod/FreeWorks Instant3DBesidePick (default on): SolidWorks 2024 read 80 (sw-80-face-click-triad-arrow.jpg):
+    a face clicked in the view shows a small X/Y triad (orange arrows, white dot, light-blue quarter ring) AT the
+    click, and the depth arrow stands apart from it, lower-left along the face."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("Instant3DBesidePick", True)
+    except Exception:
+        return True
+
+
+def _face_axes(normal):
+    """The face's X and Y (global): X along the global X seen on the face (Z when the face looks along X)."""
+    n = App.Vector(normal)
+    n.normalize()
+    for ref in (App.Vector(1, 0, 0), App.Vector(0, 0, 1), App.Vector(0, 1, 0)):
+        u = ref - n * n.dot(ref)
+        if u.Length > 0.3:
+            u.normalize()
+            v = n.cross(u)
+            v.normalize()
+            return u, v
+    return None
+
+
+BESIDE = 1.15       # the arrow's foot this many arrow lengths from the click, lower-left on the face
+
+
+def _beside(face, gpl, out, base, length):
+    """(arrow foot, face X, face Y) beside the click, or None (no room on the face: the arrow stays)."""
+    axes = _face_axes(gpl.Rotation.multVec(out))
+    if axes is None:
+        return None
+    u, v = axes
+    foot = base - (u + v) * (BESIDE * length / 1.4142)
+    try:
+        local = gpl.inverse().multVec(foot)
+        if not face.isInside(local, 1e-5, True):
+            return None
+    except Exception as err:
+        _fw_log("instant3d.beside", err)
+        return None
+    return foot, u, v
+
+
+def _pick_triad_node(triad, length):
+    from pivy import coin
+    at, u, v = triad
+    arm = length * 0.95
+    sep = coin.SoSeparator()
+    # the light-blue quarter ring between the arms
+    fan = coin.SoSeparator()
+    fm = coin.SoMaterial()
+    fm.diffuseColor.setValue(0.62, 0.84, 1.0)
+    fm.transparency.setValue(0.45)
+    pts = [at]
+    r = arm * 0.62
+    for k in range(13):
+        a = math.pi / 2 * k / 12
+        pts.append(at + u * (r * math.cos(a)) + v * (r * math.sin(a)))
+    fc = coin.SoCoordinate3()
+    fc.point.setValues(0, len(pts), [(p.x, p.y, p.z) for p in pts])
+    fs = coin.SoIndexedFaceSet()
+    idx = []
+    for k in range(1, len(pts) - 1):
+        idx += [0, k, k + 1, -1]
+    fs.coordIndex.setValues(0, len(idx), idx)
+    for child in (fm, fc, fs):
+        fan.addChild(child)
+    sep.addChild(fan)
+    for axis, name in ((u, "X"), (v, "Y")):
+        part = coin.SoSeparator()
+        m = coin.SoMaterial()
+        m.diffuseColor.setValue(*SW_COLOR)
+        line = coin.SoCoordinate3()
+        tip = at + axis * arm
+        line.point.setValues(0, 2, [(at.x, at.y, at.z), (tip.x, tip.y, tip.z)])
+        style = coin.SoDrawStyle()
+        style.lineWidth.setValue(3)
+        ls = coin.SoLineSet()
+        head = coin.SoSeparator()
+        hx = coin.SoTransform()
+        hx.translation.setValue(tip.x, tip.y, tip.z)
+        hx.rotation.setValue(coin.SbRotation(coin.SbVec3f(0, 1, 0), coin.SbVec3f(axis.x, axis.y, axis.z)))
+        cone = coin.SoCone()
+        cone.bottomRadius.setValue(length * 0.07)
+        cone.height.setValue(length * 0.18)
+        head.addChild(hx)
+        head.addChild(cone)
+        label = coin.SoSeparator()
+        lm = coin.SoMaterial()
+        lm.diffuseColor.setValue(0.0, 0.0, 0.0)
+        spot = at + axis * (arm + length * 0.22)
+        lt = coin.SoTranslation()
+        lt.translation.setValue(spot.x, spot.y, spot.z)
+        lf = coin.SoFont()
+        lf.size.setValue(14)
+        txt = coin.SoText2()
+        txt.string.setValue(name)
+        for child in (lm, lt, lf, txt):
+            label.addChild(child)
+        for child in (m, style, line, ls, head, label):
+            part.addChild(child)
+        sep.addChild(part)
+    dot = coin.SoSeparator()
+    dm = coin.SoMaterial()
+    dm.diffuseColor.setValue(1.0, 1.0, 1.0)
+    dt = coin.SoTranslation()
+    dt.translation.setValue(at.x, at.y, at.z)
+    ball = coin.SoSphere()
+    ball.radius.setValue(length * 0.06)
+    for child in (dm, dt, ball):
+        dot.addChild(child)
+    sep.addChild(dot)
+    return sep
+
+
+def _color():
+    return SW_COLOR if _arrow_sw() else COLOR
+
+
+def _hover():
+    return SW_HOVER if _arrow_sw() else HOVER
+
+
+def handle_hover():
+    """The hover colour of FreeWorks' drag handles (PropertyManager arrows too): SolidWorks' teal with
+    Instant3DArrowSW on, else the old orange (review N1, handlesw r1)."""
+    return _hover()
 STEP = 0.01                  # mm the depth is rounded to while dragging
 MIN_DEPTH = 0.01
 RULER_GAP_PX = 40            # ruler this far beside the arrow
@@ -149,6 +290,17 @@ def depth_handle(feature, face):
             return (("Length" if first else "Length2"), out, 1.0) if kind == "Length" else None
         return ("Length", out, 1.0) if feature.Type == "Length" else None
     return None
+
+
+def _value_text(v, unit, doc=None):
+    """T3/CG-1153: lengths in the part's unit and decimals (FreeCAD's UserString follows the live schema)."""
+    if unit == App.Units.Length:
+        try:
+            from . import pmlength
+            return pmlength.doc_length_text(v, doc=doc)
+        except Exception:
+            pass
+    return App.Units.Quantity(v, unit).UserString
 
 
 class _SketchDatum:
@@ -948,6 +1100,7 @@ class _Instant3D:
         if picked is None or not hasattr(view, "getPoint"):
             self.clear()
             return
+        self.pick_triad = None
         plane = plane_handle(picked[0]) if not picked[1] or picked[1].startswith("Face") else None
         found, hit = self._face_handle(*picked) if plane is None else (None, None)
         sketch = sketch_for(*picked, previous=self.sketch) if found is None and plane is None else None
@@ -975,6 +1128,11 @@ class _Instant3D:
             gpl = body.getGlobalPlacement() if body is not None else App.Placement()
             if prop in ("Length", "Length2") and feat.TypeId in ("PartDesign::Pad", "PartDesign::Pocket"):
                 base = self._depth_anchor(face, gpl, out)
+                if self._pick_point is not None and _beside_pick():
+                    moved = _beside(face, gpl, out, base, self._arrow_mm(view, base))
+                    if moved is not None:
+                        self.pick_triad = (base, moved[1], moved[2])
+                        base = moved[0]
             else:
                 base = gpl.multVec(_centre(face))
             value = getattr(feat, prop).Value
@@ -1020,7 +1178,7 @@ class _Instant3D:
         light = coin.SoLightModel()
         light.model.setValue(coin.SoLightModel.BASE_COLOR)
         mat = coin.SoMaterial()
-        mat.diffuseColor.setValue(*COLOR)
+        mat.diffuseColor.setValue(*_color())
         xf = coin.SoTransform()
         root.addChild(pick)
         root.addChild(light)
@@ -1043,6 +1201,18 @@ class _Instant3D:
         label.addChild(text)
         root.addChild(label)
         self._place(xf, base, direction)
+        triad = getattr(self, "pick_triad", None)
+        self.triad_xf = None
+        if triad is not None:
+            try:
+                # its own translation, so the X/Y triad rides along with the arrow while the depth is dragged
+                tsep = coin.SoSeparator()
+                self.triad_xf = coin.SoTranslation()
+                tsep.addChild(self.triad_xf)
+                tsep.addChild(_pick_triad_node(triad, self.length))
+                root.insertChild(tsep, 2)
+            except Exception as err:
+                _fw_log("instant3d.pick_triad", err)
         view.getSceneGraph().addChild(root)
         self.sep, self.view = root, view
         self.parts = (xf, mat, text)
@@ -1117,7 +1287,7 @@ class _Instant3D:
         if self.parts is None or on == self.hover:
             return
         self.hover = on
-        self.parts[1].diffuseColor.setValue(*(HOVER if on else COLOR))
+        self.parts[1].diffuseColor.setValue(*(_hover() if on else _color()))
 
     # ---------------------------------------------------------------- the pointer
     # A Qt filter on the view's viewport sees the mouse before FreeCAD: a press on the arrow
@@ -1572,6 +1742,7 @@ class _Instant3D:
                         turn.multVec(direction))
         else:
             self._place(self.parts[0], base + direction * self.drag["shift"], direction)
+            self._triad_shift(direction * self.drag["shift"])
         self._ruler_draw(v)
         self._show_value(v)
         # the model follows, at most every 80 ms so a heavy part keeps up with the pointer
@@ -1582,6 +1753,15 @@ class _Instant3D:
             self.recompute_timer.timeout.connect(self._apply)
         if not self.recompute_timer.isActive():
             self.recompute_timer.start()
+
+    def _triad_shift(self, offset):
+        xf = getattr(self, "triad_xf", None)
+        if xf is None:
+            return
+        try:
+            xf.translation.setValue(offset.x, offset.y, offset.z)
+        except Exception as err:
+            _fw_log("instant3d.triad_shift", err)
 
     def _apply(self):
         if self.drag is None or self.drag["value"] is None:
@@ -1649,7 +1829,7 @@ class _Instant3D:
         if self.parts is None:
             return
         unit = App.Units.Angle if self.target is not None and self.target[1] == "Angle" else App.Units.Length
-        self.parts[2].string.setValue(App.Units.Quantity(v, unit).UserString)
+        self.parts[2].string.setValue(_value_text(v, unit))
 
     def release(self):
         if self.drag is None:
@@ -1690,6 +1870,7 @@ class _Instant3D:
         if self.recompute_timer is not None:
             self.recompute_timer.stop()
         feat, prop = self.target[0], self.target[1]
+        self._triad_shift(App.Vector())
         if self.sketch is None:
             setattr(feat, prop, self.drag["v0"])
         self._ruler_clear()
@@ -2001,7 +2182,7 @@ class _SketchDims(_Instant3D):
         for h in self.handles:
             sep = coin.SoSeparator()
             mat = coin.SoMaterial()
-            mat.diffuseColor.setValue(*COLOR)
+            mat.diffuseColor.setValue(*_color())
             xf = coin.SoTranslation()
             xf.translation.setValue(h[2].x, h[2].y, h[2].z)
             ball = coin.SoSphere()
@@ -2069,7 +2250,7 @@ class _SketchDims(_Instant3D):
         if c.Type == "Angle":
             return App.Units.Quantity(math.degrees(v), App.Units.Angle).UserString
         prefix = "R" if c.Type == "Radius" else ("\u00d8" if c.Type == "Diameter" else "")
-        return prefix + App.Units.Quantity(v, App.Units.Length).UserString
+        return prefix + _value_text(v, App.Units.Length, self.sketch_obj.Document)
 
     def clear(self):
         self.close_editor()
@@ -2110,7 +2291,7 @@ class _SketchDims(_Instant3D):
         if k == self.active:
             return
         for j, n in enumerate(self.nodes):
-            n[1].diffuseColor.setValue(*(HOVER if j == k else COLOR))
+            n[1].diffuseColor.setValue(*(_hover() if j == k else _color()))
         self.active = k
 
     def _set_hover(self, on):

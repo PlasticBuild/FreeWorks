@@ -621,7 +621,16 @@ class _NewFeatures:
             except Exception:
                 names = []
             if names:
-                QtCore.QTimer.singleShot(0, lambda o=obj, n=names: _new_later(o, n))
+                # (Pad-close audit) after any panel / edit / transaction, by name: a Cancel deletes the feature
+                from . import calmpanel as _calm
+                d, on = obj.Document.Name, obj.Name
+
+                def run(d=d, on=on, n=names):
+                    doc = App.listDocuments().get(d)
+                    o = doc.getObject(on) if doc is not None else None
+                    if o is not None:
+                        _new_later(o, n)
+                _calm.calm(run, obj.Document, obj, tries=3000)    # 10 min: it must run once the user closes the panel
 
 
 def _new_later(obj, names=None):

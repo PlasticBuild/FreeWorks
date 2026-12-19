@@ -638,10 +638,18 @@ def open_model(v):
             continue
     try:
         App.setActiveDocument(doc.Name)
-        Gui.activateDocument(doc.Name)
+        # FreeCADGui has no activateDocument: the AttributeError sent every part loaded only for
+        # the drawing to the error path, so Open Part did nothing for it
         gd = Gui.getDocument(doc.Name)
         if not gd.mdiViewsOfType("Gui::View3DInventor"):
-            Gui.runCommand("Std_ViewCreate")
+            # A part loaded only for the drawing has no window. Std_ViewCreate acts on the active
+            # window's document (the drawing) and made nothing, so Open Part did nothing; make the
+            # part's own window, as asmmenu.open_part does.
+            try:
+                gd.createView("Gui::View3DInventor")
+            except Exception:
+                Gui.runCommand("Std_ViewCreate", 0)
+            Gui.setActiveDocument(doc.Name)
         else:
             gd.activeView()
     except Exception as _fw_err:

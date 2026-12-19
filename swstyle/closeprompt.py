@@ -394,13 +394,122 @@ def _pause_edit():
     raise RuntimeError(message)
 
 
+_ASSEMBLY = "active assembly"
+
+
+def _plain_assembly(vp):
+    """FreeWorks keeps an opened assembly active (FreeCAD's assembly edit) so its parts drag at
+    once, as in SolidWorks. That edit holds no unfinished work: Close leaves it like any other
+    window. Not while a PropertyManager is open, a part is edited in the assembly, or Move with
+    Triad is running (those still pause the Close). Switch: Mod/FreeWorks CloseActiveAssembly."""
+    try:
+        if vp is None or getattr(vp, "TypeId", "") != "AssemblyGui::ViewProviderAssembly":
+            return False
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(
+                "CloseActiveAssembly", True):
+            return False
+        if Gui.Control.activeDialog():
+            return False
+        from . import asmtools
+        if asmtools.editing():
+            return False
+        from . import asmmenu
+        if getattr(asmmenu, "TRIAD", None):
+            return False
+        return True
+    except Exception as _fw_err:
+        _fw_log("closeprompt.py:plain assembly", _fw_err)
+        return False
+
+
+def _riders(doc):
+    """Files FreeCAD loaded only for doc (an assembly's parts with no window of their own): they
+    close with it, so SolidWorks' Save Modified Documents lists them with the assembly. Without
+    this a part changed through the assembly closed with its changes lost, even after Save all.
+    Switch: Mod/FreeWorks CloseActiveAssembly."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(
+                "CloseActiveAssembly", True):
+            return []
+        live = App.listDocuments()
+
+        def windowless(d):
+            g = Gui.getDocument(d.Name)
+            return g is not None and not g.mdiViewsOfType("Gui::MDIView")
+
+        deps = [d for d in doc.getDependentDocuments() if d is not doc and windowless(d)]
+        if not deps:
+            return []
+        # one still needed by another open file with a window stays open: not a rider
+        keep = set()
+        for other in live.values():
+            if other is doc or other in deps or windowless(other):
+                continue
+            keep.update(id(d) for d in other.getDependentDocuments() if d is not other)
+        return [d for d in deps if id(d) not in keep]
+    except Exception as _fw_err:
+        _fw_log("closeprompt.py:riders", _fw_err)
+        return []
+
+
+def _kept_loaded(doc):
+    """A part whose last window closes while an open assembly (or drawing) with a window still
+    uses it: FreeCAD keeps it loaded for that file, as SolidWorks keeps it in memory, so there is
+    nothing to save or lose yet. SolidWorks asks nothing; the change is saved with the assembly.
+    Asking here and answering Don't Save marked the kept change as saved."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(
+                "CloseActiveAssembly", True):
+            return False
+        g = Gui.getDocument(doc.Name)
+        if g is None or g.getInEdit() is not None:
+            return False
+        for other in App.listDocuments().values():
+            if other is doc:
+                continue
+            og = Gui.getDocument(other.Name)
+            if og is None or not og.mdiViewsOfType("Gui::MDIView"):
+                continue
+            if any(d is doc for d in other.getDependentDocuments()):
+                return True
+        return False
+    except Exception as _fw_err:
+        _fw_log("closeprompt.py:kept loaded", _fw_err)
+        return False
+
+
+def _deps_first(docs):
+    """docs reordered so that each file comes after the files it uses (getDependentDocuments)."""
+    try:
+        docs = list(docs)
+        ids = {id(d) for d in docs}
+        uses = {}
+        for d in docs:
+            uses[id(d)] = {id(x) for x in d.getDependentDocuments() if x is not d and id(x) in ids}
+        out, done = [], set()
+        while len(out) < len(docs):
+            ready = [d for d in docs if id(d) not in done and uses[id(d)] <= done]
+            if not ready:            # a cycle: keep the rest in the order given
+                ready = [d for d in docs if id(d) not in done]
+            for d in ready:
+                out.append(d)
+                done.add(id(d))
+        return out
+    except Exception as _fw_err:
+        _fw_log("closeprompt.py:deps first", _fw_err)
+        return list(docs)
+
+
 def _edit_plan(docs):
-    """Only an identified sketch can be exited on behalf of Close."""
+    """Only an identified sketch, or a plain active assembly, can be exited on behalf of Close."""
     plan = {}
     for doc in _live_targets(docs):
         gui = Gui.getDocument(doc.Name)
         vp = gui.getInEdit() if gui is not None else None
         if vp is None:
+            continue
+        if _plain_assembly(vp):
+            plan[id(doc)] = (doc, doc.Name, doc.FileName, _ASSEMBLY)
             continue
         obj = getattr(vp, "Object", None)
         # A generic Cancel can target a different page. resetEdit can
@@ -427,6 +536,13 @@ def _leave_edit(docs, plan, watch):
         if App.listDocuments().get(name) is not doc or doc.FileName != path:
             _pause_edit()
         gui = Gui.getDocument(name)
+        if sketch is _ASSEMBLY:
+            if gui is None or not _plain_assembly(gui.getInEdit()) or getattr(doc, "Recomputing", False):
+                _pause_edit()
+            gui.resetEdit()
+            if App.listDocuments().get(name) is not doc or gui.getInEdit() is not None:
+                _pause_edit()
+            continue
         if (gui is None or getattr(gui.getInEdit(), "Object", None) is not sketch
                 or getattr(doc, "Recomputing", False)):
             _pause_edit()
@@ -448,6 +564,8 @@ def _feature_open(doc):
     """A feature (not a sketch) is being made or edited in this document."""
     try:
         vp = Gui.getDocument(doc.Name).getInEdit()
+        if _plain_assembly(vp):
+            return False
         obj = getattr(vp, "Object", None) if vp is not None else None
         return obj is not None and not obj.TypeId.startswith("Sketcher::")
     except Exception:
@@ -660,7 +778,9 @@ def _settle_watched(docs, watch):
     if any(not reviewed.current(d) for d in changed):
         return False
     saved = set()
-    for doc in chosen:
+    # asmclose r3: save a file before any chosen file that uses it. Saving an assembly before its
+    # part re-marks the assembly (link time stamp), and the close (Exit, Close All) stopped there.
+    for doc in _deps_first(chosen):
         if _edit_plan((doc,)):
             _pause_edit()
         if id(doc) not in shown or not reviewed.current(doc) or not _save(doc):
@@ -760,7 +880,62 @@ def _doc_of(sub):
     return None, False
 
 
-def _drawing_of_sheet(sub):
+def _task_on_sheet(sub):
+    """drwonewin r2: a TechDraw task (leader, annotation, view, dimension...) is open for this
+    drawing. Closing the sheet then closed the drawing under the task (cloud 26.3 crashed on the
+    next page). TechDraw tasks name no document, so a task with no document name counts for any
+    drawing window; one that names a document counts only for that drawing.
+    Switch: Mod/FreeWorks/Drawings RefuseSheetCloseWithTask."""
+    try:
+        if not Gui.Control.activeDialog():
+            return False
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings").GetBool(
+                "RefuseSheetCloseWithTask", True):
+            return False
+        drawing = _drawing_of_sheet(sub, any_sheet=True)
+        if drawing is None:
+            return False
+        td = Gui.Control.activeTaskDialog() if hasattr(Gui.Control, "activeTaskDialog") else None
+        name = td.getDocumentName() if td is not None and hasattr(td, "getDocumentName") else ""
+        if name:
+            return name == drawing.Name
+        # drwonewin r3: FreeWorks' own Python PropertyManagers name no document either; only a
+        # TechDraw task (its C++ task widget is up) holds a drawing's sheet
+        return _techdraw_task_up()
+    except Exception as _fw_err:
+        _fw_log("closeprompt.py:task on sheet", _fw_err)
+        return False
+
+
+def _techdraw_task_up():
+    """drwonewin r4: a TechDraw task is open, whether or not its page is on screen (left pane on the
+    FeatureManager page, or the dock hidden). Look only while a task dialog is up; a closed task's widget
+    may wait for deleteLater, so its presence alone is not enough."""
+    try:
+        if not Gui.Control.activeDialog():
+            return False
+    except Exception:
+        return False
+    for w in QtWidgets.QApplication.allWidgets():
+        try:
+            if not w.isHidden() and w.metaObject().className().startswith("TechDrawGui::Task"):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _whole_drawing():
+    """drwonewin r1: a SOLIDWORKS drawing is one window with its sheets as tabs, so closing it closes the drawing.
+    FreeCAD opens one window per sheet; with this switch on, closing any sheet window of a drawing-only document
+    closes the whole drawing (one prompt), not just that sheet. Off: only the last sheet window does (drwclose050)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/Drawings").GetBool("CloseSheetClosesDrawing", True)
+    except Exception:
+        return False
+
+
+def _drawing_of_sheet(sub, any_sheet=False):
     """drwclose050: the drawing document whose LAST sheet window sub is, or None. A SolidWorks drawing has only its
     sheet, so closing the sheet closes the drawing; FreeCAD kept the document open and its empty 3D window came up
     in the sheet's place. Only a document that is just a drawing (no part geometry) counts."""
@@ -775,6 +950,19 @@ def _drawing_of_sheet(sub):
         doc = page.Document
         if any(o.isDerivedFrom("Part::Feature") for o in doc.Objects):
             return None
+        # dpage r2: the original count, behind dead_sheet_open() (getPage() of a removed sheet's window crashes);
+        # it also works on FreeCAD 26.3, where sheet scenes cannot be read from Python
+        if windowmenu.dead_sheet_open():
+            return None
+        # sheetrm r1: never while FreeCAD deletes a sheet (a macro, the Python console, Delete in the tree): the
+        # window closes from inside the sheet's teardown, and a prompt there runs a nested event loop over a
+        # half-deleted drawing (FreeCAD 26.3 crashed in MDIViewPage::onHasMsg; 1.1.4 showed a stray prompt).
+        # The drawing stays open with its other sheets.
+        if getattr(page, "Removing", False) or doc.getObject(page.Name) is None \
+                or any(getattr(o, "Removing", False) for o in doc.Objects):
+            return None
+        if any_sheet:
+            return doc          # drwonewin r1: closing any sheet window closes the drawing
         gdoc = Gui.getDocument(doc.Name)
         views = gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage") if gdoc is not None else []
         if len(views) == 1 and views[0].getPage().Name == page.Name:
@@ -784,19 +972,63 @@ def _drawing_of_sheet(sub):
     return None
 
 
-def _close_drawing_left(name, drawing, binding):
+class _EditWatch:
+    """F1 (review of dpage r2): any change to the drawing after the prompt other than a Visibility flip counts as an
+    edit, with or without an undo step (full undo history, script edits)."""
+    def __init__(self, doc):
+        self.doc, self.edited = doc, False
+        try:
+            App.addDocumentObserver(self)
+        except Exception as _fw_err:
+            self.edited = True              # cannot watch: keep the old safe rule
+            _fw_log("closeprompt.py:editwatch", _fw_err)
+
+    def slotChangedObject(self, obj, prop):
+        try:
+            if prop != "Visibility" and obj.Document is self.doc:
+                self.edited = True
+        except Exception:
+            self.edited = True
+
+    def slotCreatedObject(self, obj):
+        self.slotChangedObject(obj, "")
+
+    def slotDeletedObject(self, obj):
+        self.slotChangedObject(obj, "")
+
+    def done(self):
+        try:
+            App.removeDocumentObserver(self)
+        except Exception:
+            pass
+        return self.edited
+
+
+def _undo_count(doc):
+    try:
+        return int(doc.UndoCount)
+    except Exception:
+        return None
+
+
+def _close_drawing_left(name, drawing, binding, undo=None, watch=None, whole=False):
     """After its last sheet window closed: the drawing document goes too (already asked about)."""
+    edited = watch.done() if watch is not None else None
     try:
         if (QtCore.QCoreApplication.closingDown()
                 or App.listDocuments().get(name) is not drawing
                 or getattr(drawing, "Recomputing", False)):
             return
         gdoc = Gui.getDocument(name)
-        if gdoc is None or gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
-            return                      # no reliable state or a sheet came back
-        if (gdoc.Modified or App.listDocuments().get(name) is not drawing
+        if gdoc is None or (not whole and gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage")):
+            return                      # no reliable state or a sheet came back (drwonewin: the other sheets go too)
+        if (App.listDocuments().get(name) is not drawing
                 or drawing.FileName != binding or getattr(drawing, "Recomputing", False)):
-            return                      # another edit or binding after the prompt
+            return                      # another binding after the prompt
+        if gdoc.Modified:
+            if undo is None or _undo_count(drawing) != undo or edited is not False:
+                return                  # another edit after the prompt
+            gdoc.Modified = False       # dpage r2: only the sheet's hiding changed it; answered in the prompt
         App.closeDocument(name)
     except Exception as _fw_err:
         _fw_log("closeprompt.py:close_drawing_left", _fw_err)
@@ -808,6 +1040,50 @@ def close_all():
         Gui.runCommand("Std_CloseAllWindows")
 
 
+def _called_off():
+    """qg r7/r8: a refused Close (main window or one of its document windows) stops FreeCAD's quit with no dialog:
+    start-up work teardown held since the main window's Close may run again. No-op unless that hold is up."""
+    try:
+        from . import teardown
+        teardown.close_called_off()
+    except Exception as _fw_err:
+        _fw_log("closeprompt.py:close_called_off", _fw_err)
+
+
+_resend = []
+
+
+def _deliver_main_close(mw, event):
+    """qg r11 (review r10 C5): deliver the main window's Close ourselves and read FreeCAD's answer. sendEvent returns
+    only when FreeCAD's closeEvent has returned (its own prompts included: an edited macro, another add-on's refusal),
+    so a refused Close is seen as such, with no window or time rule: the start-up work teardown holds since the Close
+    runs again. The event keeps FreeCAD's verdict, so Qt goes on (or stops) exactly as before.
+
+    Note (audit review of r11): the Close goes through the event filters twice, so filters installed on the main
+    window after this one, and application-level filters, see it twice (the first time before FreeCAD's closeEvent
+    has run). Today's handlers are safe with that (teardown's close watch only sets a flag); a new Close handler on
+    the main window must not act twice, or should check closeprompt._resend."""
+    _resend.append(True)
+    try:
+        QtCore.QCoreApplication.sendEvent(mw, event)
+    finally:
+        _resend.pop()
+    try:
+        accepted = event.isAccepted()
+    except Exception:
+        return True
+    if not accepted:
+        closing = False
+        try:
+            from . import teardown
+            closing = teardown.closing()
+        except Exception:
+            pass
+        if not closing:
+            _called_off()
+    return True
+
+
 class _CloseFilter(QtCore.QObject):
     def eventFilter(self, obj, event):
         if not isinstance(event, QtCore.QEvent):
@@ -816,40 +1092,64 @@ class _CloseFilter(QtCore.QObject):
             return False
         try:
             if obj is Gui.getMainWindow():
+                if _resend:
+                    return False        # qg r11: our own delivery below
                 if not settle(None):
                     event.ignore()
+                    _called_off()
                     return True
-                return False
+                return _deliver_main_close(obj, event)
             doc, last = _doc_of(obj)
             if doc is None and not QtCore.QCoreApplication.closingDown():
-                drawing = _drawing_of_sheet(obj)
+                if _task_on_sheet(obj):
+                    # drwonewin r2: as for a part with a feature PropertyManager open
+                    event.ignore()
+                    _called_off()
+                    window = Gui.getMainWindow()
+                    if window is not None:
+                        window.statusBar().showMessage("Finish or cancel the open task, then close the sheet.", 5000)
+                    return True
+                whole = _whole_drawing()
+                drawing = _drawing_of_sheet(obj, any_sheet=whole)
                 if drawing is not None:
-                    if not settle([drawing]):
+                    # asmclose r2: a part loaded only for the drawing closes with it: list and save it too
+                    if not settle(_riders(drawing) + [drawing]):
                         event.ignore()
+                        _called_off()
                         return True
                     # A zero timer can fire before Qt's DeferredDelete. The
                     # TechDraw canvas still needs its document during teardown.
                     from . import scratchdoc
                     if not scratchdoc.is_open(drawing):
                         event.ignore()
+                        _called_off()
                         return True
                     name, binding = drawing.Name, drawing.FileName
+                    # dpage r2: closing the sheet window hides the sheet (Visibility), which marks the document
+                    # changed again after the prompt; only a new undo step counts as another edit
+                    undo = _undo_count(drawing)
+                    watch = _EditWatch(drawing)
                     def after_window(*args):
-                        QtCore.QTimer.singleShot(0, lambda: _close_drawing_left(name, drawing, binding))
+                        QtCore.QTimer.singleShot(0, lambda: _close_drawing_left(name, drawing, binding, undo, watch, whole))
                     obj.destroyed.connect(after_window)
                     return False
             if doc is not None and _feature_open(doc):
                 # SolidWorks does not close a part while a feature PropertyManager is open
                 event.ignore()
+                _called_off()
                 return True
-            if doc is not None and last and not settle([doc]):
+            if doc is not None and last and _kept_loaded(doc):
+                return False
+            if doc is not None and last and not settle(_riders(doc) + [doc]):
                 event.ignore()
+                _called_off()
                 return True
         except Exception as error:
             # A prompt or owner lookup failed. Letting this event through
             # could strand work whose only file is a private holding copy.
             try:
                 event.ignore()
+                _called_off()
             except Exception as failure:
                 _close_failed(failure)
             _close_failed(error)

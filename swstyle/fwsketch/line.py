@@ -40,8 +40,10 @@ from . import relations as R
 from . import geom
 from . import topology
 from .snap import NORMAL_POINT, ANGLE_STEP, AXIS_ALIGN, PARALLEL, PERPENDICULAR
+from . import snap as _S
 from .toolbase import SketchTool, continuous_mode, fmt_length, fmt_angle, edited_sketch, param_bool, GENERAL_GROUP
 
+SNAP_GROUP = "User parameter:BaseApp/Preferences/Mod/Sketcher/Snap"
 TOOL_PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks/SketchTools"   # the Insert Line page's
 
 
@@ -65,6 +67,22 @@ def _snap_angle(seg, incoming, prefs, winner):
     return None
 
 
+def _angle_winner(d):
+    """The winner _snap_angle judges by. With FwAxisShowsAsAlignment (default on) an end placed on the
+    sketch's X/Y axis, or level/plumb with a point, counts as a direction snap: SolidWorks has no axis
+    lines and shows "length, angle" there (shot 32 along the X axis, shot 35 plumb over the origin).
+    _snap_angle still shows an angle only when the segment lies exactly on an angle step."""
+    w = d.winner
+    try:
+        if _S.axis_shows_as_alignment():
+            if w in (_S.AXIS, _S.AXIS_GRID, _S.AXIS_ALIGN_GRID, _S.ALIGNMENT, _S.EXTENSION) \
+                    or (w == _S.SKETCH_CURVE and d.geo in (I.H_AXIS, I.V_AXIS)):
+                return AXIS_ALIGN
+    except Exception as _fw_err:
+        _fw_log("fwsketch/line.py:_angle_winner", _fw_err)
+    return w
+
+
 def orientation():
     """The Insert Line page's Orientation for new lines: None (As sketched), else (name, unit direction,
     angle in radians). SolidWorks holds the line being drawn to it, not only the line made."""
@@ -82,6 +100,16 @@ def orientation():
         a = math.radians(degrees)
         return name, (math.cos(a), math.sin(a)), a
     return None
+
+
+def _perp_label_length_only():
+    """Mod/Sketcher/Snap FwPerpLabelLengthOnly (default on): no angle in the pointer label while a line
+    snaps perpendicular to the segment it leaves, as SOLIDWORKS."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(
+            "FwPerpLabelLengthOnly", True)
+    except Exception:
+        return True
 
 
 def fixed_length():
@@ -130,6 +158,12 @@ def _level_too(sk, geo, degrees=1.0):
             | set(getattr(sk, "PartiallyRedundantConstraints", []) or []):
         sk.delConstraint(k)
         sk.solve()
+
+
+def _quadrant_tangent_glyph_on():
+    """Mod/Sketcher/Snap FwQuadrantTangentGlyph (default on): the Tangent glyph of a level or plumb
+    line leaving a circle along it. Off = the old glyphs."""
+    return param_bool("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap", "FwQuadrantTangentGlyph", True)
 
 class LineTool(SketchTool):
     LINE, ARC = LINE, ARC   # so swstyle.rcmenus can test tool.segment == tool.ARC
@@ -250,7 +284,14 @@ class LineTool(SketchTool):
             n = length(seg)
             label = fmt_length(n)
             if n > 0 and free_line and self.transition == FREE and fixed is None and not self.typed_entry:
-                angle = _snap_angle(seg, self.dir_vec, self.snapper.p, d.winner)
+                incoming = self.dir_vec
+                if self.first_segment and self.previous_curve < 0 and _S.axis_shows_as_alignment():
+                    # sketchaxis r3: a first line not leaving a sketch entity (free, or from the origin / an axis)
+                    # is measured in SolidWorks' fixed frame: drawn left reads 0 deg (shot 32), drawn right
+                    # 180 deg (SW 2024 read snap-gui-04 (1)), straight up 90. Starting on the origin used the
+                    # X axis's own direction, which turned a leftward line into 180 deg.
+                    incoming = (1.0, 0.0)
+                angle = _snap_angle(seg, incoming, self.snapper.p, _angle_winner(d))
                 if angle is not None:
                     label += ", " + fmt_angle(angle)
                     if d.winner == ANGLE_STEP:
@@ -269,6 +310,12 @@ class LineTool(SketchTool):
                     self.sug2 = [R.Suggestion("CenterOnLine", d.geo, I.MID)
                                  if s.type == "Perpendicular" and s.geo == d.geo else s
                                  for s in self.sug2]
+                self._quadrant_tangent_glyph()
+                if label != fmt_length(n) and _perp_label_length_only() and any(
+                        s.type == "Perpendicular" and s.geo == self.previous_curve and s.geo >= 0 for s in self.sug2):
+                    # SOLIDWORKS 2024 (read 04b): while the Perpendicular glyph shows, the label is the
+                    # length alone
+                    self.readout(self.end_point, fmt_length(n))
             elif point_on_tangent and not self.suppress_transition:
                 self.sug2 = [s for s in self.seek(pos, (0.0, 0.0)) if s.type == "Coincident"]
             elif on_curve:
@@ -294,6 +341,10 @@ class LineTool(SketchTool):
             self.preview([pts], construction=[[center, pts[0]], [center, pts[-1]]])
             from .cursor import TANGENT as _T, PERPENDICULAR as _P
             self.preview_glyphs = [_T] if self.transition == TANGENT else [_P] if self.transition in (PERP_L, PERP_R) else []
+            if getattr(self, "STARTS_ON_END", False) and param_bool(SNAP_GROUP, "FwTangentArcNoGlyph", True):
+                # SolidWorks 2024 (T1 read 6): the Tangent Arc tool shows "A = .. R = .." and no glyph beside the
+                # pointer (the Line tool's arc leaving a segment keeps its own). Mod/Sketcher/Snap FwTangentArcNoGlyph
+                self.preview_glyphs = []
             self.readout(pos, "A = %s R = %s" % (fmt_angle(abs(math.degrees(arc_angle))), fmt_length(abs(radius))))
             # Shift can round the sweep away from the object under the
             # pointer. Do not attach that object to the displaced endpoint.
@@ -305,6 +356,35 @@ class LineTool(SketchTool):
                 return []
         self.sug2 = self.seek(pos, (0.0, 0.0))
         return self.sug2
+
+    def _quadrant_tangent_glyph(self):
+        """SolidWorks (snap-gui-02 G14): a level or plumb line leaving a circle along it (from a
+        quadrant) shows the Tangent glyph beside the Horizontal one while its end is placed; the
+        Tangent is added on the click (relations.prefer_tangent_between_circles, 5 degrees). The
+        glyph showed only the Horizontal/Vertical. Switch: Mod/Sketcher/Snap FwQuadrantTangentGlyph."""
+        try:
+            if not _quadrant_tangent_glyph_on():
+                return
+            if not any(s.type in ("Horizontal", "Vertical") and s.geo == I.GEO_UNDEF and s.pos == I.NONE
+                       for s in self.sug2):
+                return
+            start_sug = self.sug1 if self.sug1 else self.virtual_sug1
+            circle = R._circle_of(self.snapper.geometry, start_sug)
+            if circle == I.GEO_UNDEF:
+                return
+            c = I.point_of(self.snapper.geometry(circle), I.MID)
+            seg = sub(self.end_point, self.start)
+            n, r = length(seg), length(sub(self.start, c))
+            if n < 1e-7 or r < 1e-7:
+                return
+            radial = sub(self.start, c)
+            if abs((radial[0] * seg[0] + radial[1] * seg[1]) / (n * r)) > math.sin(math.radians(5.0)):
+                return
+            from .cursor import TANGENT as _T
+            if _T not in self.preview_glyphs:
+                self.preview_glyphs = list(self.preview_glyphs) + [_T]
+        except Exception as _fw_err:
+            _fw_log("line.py:quadrant tangent glyph", _fw_err)
 
     TANGENT_PIXELS = 8.0
 

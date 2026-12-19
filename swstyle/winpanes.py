@@ -702,7 +702,7 @@ def sync(*_args):
     try:
         if sh.left_pane is not None:
             sh._track_dialog()
-            if not dialog_elsewhere() and sh.tasks_wanted():
+            if not dialog_elsewhere() and sh.tasks_wanted() and not sh.show_tool_page():
                 sh.left_pane.select_name("Tasks")
     except Exception as _fw_err:
         _fw_log("winpanes.py:page", _fw_err)

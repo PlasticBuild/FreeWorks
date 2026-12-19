@@ -410,6 +410,15 @@ def show_cursor_coords():
     return param_bool(GENERAL_GROUP, "ShowCursorCoords", True)
 
 
+def midpoint_wake_on():
+    """midsnap r1: Mod/Sketcher/Snap FwMidpointWakeSW (default on): a line snapped at its midpoint is drawn as in
+    SolidWorks (pale dotted, blue end squares, yellow midpoint square). Off = the orange outline and dot."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool("FwMidpointWakeSW", True)
+    except Exception:
+        return True
+
+
 def length_unit():
     """(mm per unit, symbol) of the document's length unit, the one the status bar shows: inches in an
     IPS part. FreeCAD's US customary schema changes unit with the size (thou below a tenth of an inch,
@@ -1101,19 +1110,27 @@ class SketchTool(QtCore.QObject, ViewMath):
         sc.lines("relations", rel)
         sc.lines("snaps", snaps)
         hints, act = self.snapper.markers(d)
+        wake = self._midpoint_wake(d)
+        if wake is not None:
+            # midsnap r1: SolidWorks' look replaces the orange outline and the orange dot on that midpoint
+            act = [p for p in act if length(sub(p, wake[2])) > 1e-6 * (1.0 + length(wake[2]))]
         sc.points("hints", hints)
         sc.points("quadrants", getattr(self.snapper, "quadrant_marks", []))
         sc.points("active", act)
-        sc.lines("hover", self._hovered_curves(d))
+        sc.lines("hover", self._hovered_curves(d) if wake is None else [])
+        self._draw_wake(wake)
         glyphs = glyphs_for(self.suggestions) if not S.inference_suppressed() else []
         for g in getattr(self, "preview_glyphs", ()):     # what the segment itself is (a tangent arc's Tangent)
             if g not in glyphs:
                 glyphs.insert(0, g)
         white = list(getattr(self, "preview_alignments", ()))
         h, v = self.snapper.last_alignments_at(d.position)
-        if h:
+        ah, av = self.snapper.axis_alignment_at(d, self.suggestions) if not S.inference_suppressed() else (False, False)
+        h = h or (ah and HORIZONTAL not in glyphs)
+        v = v or (av and VERTICAL not in glyphs)
+        if h and HORIZONTAL not in white:
             white.append(HORIZONTAL)
-        if v:
+        if v and VERTICAL not in white:
             white.append(VERTICAL)
         try:
             _ensure_cursor(self.viewport, self.cursor.cursor())
@@ -1123,6 +1140,49 @@ class SketchTool(QtCore.QObject, ViewMath):
             _fw_log("fwsketch/toolbase.py:822", _fw_err)
 
     ON_CURVE = (S.SKETCH_CURVE, S.MIDPOINT, S.QUADRANT, S.TANGENT_POINT, S.NORMAL_POINT, S.INTERSECTION)
+
+    def _midpoint_wake(self, d):
+        """midsnap r1: (start, end, middle) of the sketch line the pointer snaps to at its midpoint, drawn the way
+        SolidWorks shows it (shots 33, 35). None otherwise, or with Mod/Sketcher/Snap FwMidpointWakeSW off."""
+        if d is None or d.winner != S.MIDPOINT or S.inference_suppressed() or not midpoint_wake_on():
+            return None
+        if getattr(self, "state", None) == getattr(self, "FIRST", object()) and \
+                param_bool("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap", "FwMidpointHoverOrange", True):
+            # SolidWorks 2024 (T1 read 2): hovering a line's middle before the first click turns the line orange with
+            # the Midpoint tile; the pale dotted wake (shots 33, 35) is while a segment is placed.
+            return None
+        geo = getattr(d, "geo", I.GEO_UNDEF)
+        if geo in (None, I.GEO_UNDEF):
+            return None
+        try:
+            import Part
+            g = self.snapper.geometry(geo)
+            if not isinstance(g, Part.LineSegment):
+                return None
+            a, b = (g.StartPoint.x, g.StartPoint.y), (g.EndPoint.x, g.EndPoint.y)
+            return a, b, ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+        except Exception:
+            return None
+
+    def _draw_wake(self, wake):
+        sc = self.scene
+        if sc is None or not hasattr(sc, "markers") or "wake_mid" not in sc.markers:
+            return
+        if wake is None:
+            if getattr(self, "_wake_shown", False):
+                sc.lines("wake_base", [])
+                sc.lines("wake_dots", [])
+                for name in ("wake_edges", "wake_ends", "wake_mid"):
+                    sc.points(name, [])
+                self._wake_shown = False
+            return
+        a, b, m = wake
+        sc.lines("wake_base", [[a, b]])
+        sc.lines("wake_dots", [[a, b]])
+        sc.points("wake_edges", [a, b, m])
+        sc.points("wake_ends", [a, b])
+        sc.points("wake_mid", [m])
+        self._wake_shown = True
 
     def _hovered_curves(self, d):
         """The entity (or both, at a crossing) the pointer snaps onto, outlined in the preselection

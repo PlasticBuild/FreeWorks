@@ -103,8 +103,9 @@ def _backup(data, start, end):
     # referenced instances: scan for the body shape
     i = start
     while i < end - 20:
-        if data[i + 1] & 0x80 and data[i + 2:i + 6] == b"\x01\x00\x00\x00" and data[i + 14:i + 16] == b"\x00\x00" \
-                and data[i + 16:i + 19] == CSTRING:
+        if data[i + 1] & 0x80 and data[i + 2:i + 6] == b"\x01\x00\x00\x00" and (
+                (data[i + 14:i + 16] == b"\x00\x00" and data[i + 16:i + 19] == CSTRING)
+                or data[i + 14:i + 16] == b"\xff\xff" or data[i + 15] & 0x80):   # dimtol: a tolerance object
             cands.append(i + 2)
         i += 1
     for body in sorted(set(cands)):
@@ -112,24 +113,77 @@ def _backup(data, start, end):
             continue
         value = struct.unpack_from("<d", data, body + 4)[0]
         p = body + 14
+        tol = None
         if data[p - 2:p] != b"\x00\x00":
-            continue
+            # dimtol: a moDimTolerance_c object instead of the null tag (declared ffff... or a 0x80nn reference)
+            tol = _tolerance(data, body + 12, end)
+            if tol is None:
+                continue
+            p = tol.pop("tail")
         pre = _cstring_at(data, p)
         if pre is None:
             continue
         prefix, p = pre
-        empties = 0
-        while empties < 3 and data[p:p + 4] == LABEL:
-            p += 4
-            empties += 1
-        if empties != 3:
+        extra = []                      # suffix, text above, text below (fidelity R1: e.g. " TYP", "THRU", "NOTE")
+        for _ in range(3):
+            got = _cstring_at(data, p)
+            if got is None:
+                break
+            extra.append(got[0])
+            p = got[1]
+        if len(extra) != 3 or data[p:p + 4] != b"\x00\x00\x00\x00":
             continue
         p += 4  # u32 0
         shown = _cstring_at(data, p)
         if shown is None:
             continue
-        return {"value": value, "prefix": prefix, "text": shown[0], "offset": body}
+        out = {"value": value, "prefix": prefix, "text": shown[0], "offset": body}
+        for k, t in zip(("suffix", "above", "below"), extra):
+            if t:
+                out[k] = t
+        if tol is not None:
+            out["tolerance"] = tol
+        return out
     return None
+
+
+TOLERANCE = b"moDimTolerance_c"
+
+
+def _tolerance(data, at, end):
+    """The moDimTolerance_c object at ``at`` (its class tag) inside a moDimBackupDef_c record: {"type", "plus",
+    "minus", "tail"} where tail is the offset of the record's prefix CString, or None. Declared form:
+    ffff, u16 schema, u16 length, the class name; referenced form: a 0x80nn tag. Body: u32 type, u32, then the
+    upper and lower values as doubles (metres or radians). The rest of the body (display fields and its own
+    texts) is skipped as the MFC grammar walks it (mfc/grammar_dims.py dim_tolerance): 109 bytes with empty texts."""
+    if data[at:at + 2] == b"\xff\xff":
+        n = struct.unpack_from("<H", data, at + 4)[0]
+        if data[at + 6:at + 6 + n] != TOLERANCE:
+            return None
+        body = at + 6 + n
+    elif data[at + 1] & 0x80:
+        body = at + 2
+    else:
+        return None
+    if body + 24 > end:
+        return None
+    kind = struct.unpack_from("<I", data, body)[0]
+    plus, minus = struct.unpack_from("<2d", data, body + 8)
+    if kind > 16 or not all(abs(v) < 10 for v in (plus, minus)):
+        return None
+    # the body as walked (mfc/grammar_dims.py dim_tolerance): 49 bytes, two texts, 36 bytes, three texts, u32 0
+    p = body + 49
+    for n in (2, 3):
+        for _ in range(n):
+            got = _cstring_at(data, p)
+            if got is None:
+                return None
+            p = got[1]
+        if n == 2:
+            p += 36
+    if p + 4 > end or data[p:p + 4] != b"\x00\x00\x00\x00":
+        return None
+    return {"type": kind, "plus": plus, "minus": minus, "tail": p + 4}
 
 
 def _why_not(data, start, end):
@@ -250,5 +304,7 @@ def read_dimensions(definition, keywords_xml, skipped=None):
             "prefix": back["prefix"], "text_xy": (x, y), "text_z": z, "view": view,
             "sheet": sheet_of_view.get(view), "entities": [], "offset": tag_end, "label_offset": mark + 4,
             "length": back["offset"] - tag_end,
+            **({"tolerance": back["tolerance"]} if back.get("tolerance") else {}),
+            **{k: back[k] for k in ("suffix", "above", "below") if back.get(k)},
         })
     return out

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 import struct
 
 from .archive import read_classes, read_scalars
@@ -146,6 +147,23 @@ def _stored_rotation(frame: _Frame) -> list[float]:
         u[1], v[1], n[1],
         u[2], v[2], n[2],
     ]
+
+
+
+def _own_plane_record_wins() -> bool:
+    """sketchown r1: a sketch that borrows its plane from the record before it ("Context" route, no plane
+    component of its own) but carries one plane record of its own that disagrees is placed on its own record.
+    Switch: User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles OwnSketchPlaneRecord (default True),
+    env FW_OWN_SKETCH_PLANE=0 turns it off."""
+    env = os.environ.get("FW_OWN_SKETCH_PLANE")
+    if env is not None:
+        return env not in ("0", "false", "False", "")
+    try:
+        import FreeCAD as App
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles").GetBool(
+            "OwnSketchPlaneRecord", True)
+    except Exception:
+        return True
 
 
 def _to_model(frame: _Frame) -> dict:
@@ -442,14 +460,22 @@ def _minimal_plane_data(record: bytes) -> _Frame | None:
     return _Frame(origin, (0.0, 0.0, 1.0), (1.0, 0.0, 0.0))
 
 
+_EIGHT_F64 = struct.Struct("<8d").unpack_from   # (speed r1) origin, normal x/y, u axis read in one call
+_TWO_F64 = struct.Struct("<2d").unpack_from
+
+
 def _compact_plane_data(record: bytes) -> list[_Frame]:
     if len(record) != 82 or record[64] != 0 or record[81] != 0:
         return []
-    native_origin = tuple(_f64(record, index * 8) for index in range(3))
-    origin = tuple(value * 1000.0 for value in native_origin)
-    normal_xy = (_f64(record, 24), _f64(record, 32))
-    u_axis = tuple(_f64(record, 40 + index * 8) for index in range(3))
-    v_xy = (_f64(record, 65), _f64(record, 73))
+    o0, o1, o2, n0, n1, u0, u1, u2 = _EIGHT_F64(record, 0)
+    # (speed r1) the two cheapest tests below, done before any tuple is built; they are repeated as before
+    if not 0.5 <= max(abs(u0), abs(u1), abs(u2)) <= 2.0:
+        return []
+    native_origin = (o0, o1, o2)
+    origin = (o0 * 1000.0, o1 * 1000.0, o2 * 1000.0)
+    normal_xy = (n0, n1)
+    u_axis = (u0, u1, u2)
+    v_xy = _TWO_F64(record, 65)
     if not all(math.isfinite(value) for value in origin + normal_xy + u_axis + v_xy):
         return []
     if max(abs(normal_xy[0]), abs(normal_xy[1])) > 1.0 + 1.0e-6:
@@ -494,25 +520,32 @@ class _PlaneDataIndex:
         self.minimal: list[_PlaneDataFrame] = []
         self.fixed: list[_PlaneDataFrame] = []
         self.compact: list[_PlaneDataFrame] = []
+        # (speed r1) same offsets and tests as before, cheapest byte test first: a minimal record has 0xF0 at
+        # +79 and 0 at +48, a fixed one 1 at +48, so most offsets are passed over without slicing a record
+        zero6 = b"\0" * 6
         for body in range(len(payload) - 80):
-            tagged = body in declared or (
-                body >= 8
-                and payload[body - 8:body - 2] == b"\0" * 6
-                and bool(_u16(payload, body - 2) & 0x8000)
-                and _u16(payload, body - 2) != 0xFFFF
-            )
-            if tagged and payload[body + 79] == 0xF0:
-                frame = _minimal_plane_data(payload[body:body + 81])
-                if frame is not None:
-                    self.minimal.append(_PlaneDataFrame(body, body + 81, frame))
-            if body not in declared:
+            flag = payload[body + 48]
+            if flag == 0 and payload[body + 79] == 0xF0:
+                tagged = body in declared or (
+                    body >= 8
+                    and payload[body - 8:body - 2] == zero6
+                    and bool(_u16(payload, body - 2) & 0x8000)
+                    and _u16(payload, body - 2) != 0xFFFF
+                )
+                if tagged:
+                    frame = _minimal_plane_data(payload[body:body + 81])
+                    if frame is not None:
+                        self.minimal.append(_PlaneDataFrame(body, body + 81, frame))
+            if flag == 1 and body not in declared:
                 frame = _fixed_face_frame(payload[body:body + 97])
                 if frame is not None:
                     self.fixed.append(_PlaneDataFrame(body, body + 97, frame))
         if not self.minimal and not self.fixed:
             return
+        zero24 = b"\0" * 24
         for body in range(len(payload) - 81):
-            if payload[body + 64] == 0 and payload[body + 81] == 0:
+            # a u axis of all-zero bytes can never pass (|u| must be 0.5 to 2): not read further
+            if payload[body + 64] == 0 and payload[body + 81] == 0 and payload[body + 40:body + 64] != zero24:
                 for frame in _compact_plane_data(payload[body:body + 82]):
                     self.compact.append(_PlaneDataFrame(body, body + 82, frame))
 
@@ -1083,6 +1116,22 @@ def read_sketch_frames(
                     direct_binding = True
                 elif direct_conflict and lane_default and component is None:
                     pass
+                elif (
+                    route is not None
+                    and route[0] == "Context"
+                    and not direct_conflict
+                    and component is not None
+                    and not index.has_component_frame(start, end)
+                    and (inverse or plane_data or face) is not None
+                    and not _coplanar(component, inverse or plane_data or face)
+                    and _own_plane_record_wins()
+                ):
+                    # sketchown r1: no plane reference and no plane component in this sketch's own records, so
+                    # both came from the sketch before it (ValveTransparentPart2 Sketch23 after Sketch5 on Plane1),
+                    # but its own records hold one plane that disagrees (the bottom face, y = -10, where the
+                    # stored body has Cut-Extrude13's bore along y). The sketch's own record is its support.
+                    frame = inverse or plane_data or face
+                    direct_binding = True
                 elif (
                     reference is not None
                     and component is None

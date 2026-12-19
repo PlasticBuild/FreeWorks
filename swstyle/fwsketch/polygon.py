@@ -34,20 +34,37 @@ from PySide import QtCore
 from .vec import sub, length
 from . import inference as I
 from . import geom
-from .toolbase import SketchTool, GENERAL_GROUP, param_bool, fmt_length, edited_sketch, toward
+from .toolbase import SketchTool, GENERAL_GROUP, param_bool, fmt_length, fmt_angle, edited_sketch, toward
 
 EPS = 1e-9
 PI = math.pi
+
+
+def centre_free():
+    """Mod/Sketcher/General FwPolygonCentreFree (default on): the centre click adds no relation to the
+    sketch's own geometry (SolidWorks snap read 02 G22)."""
+    return param_bool(GENERAL_GROUP, "FwPolygonCentreFree", True)
 
 
 def inscribed_circle():
     return param_bool(GENERAL_GROUP, "PolygonInscribedCircle", False)
 
 
+CORNER_AT_CLICK_OPTION = "FwPolygonCornerAtClick"   # Mod/Sketcher/General bool, default on
+
+
+def corner_at_click():
+    """(on by default) SolidWorks: the second click is a CORNER of the polygon also with "Inscribed
+    circle" (SW-READ-snap-gui-02 G21, -03 P1: a click level with the centre = the right-hand corner,
+    flat sides top and bottom, the circle inside touching the sides). False = the earlier FreeWorks way,
+    the middle of a side at the click."""
+    return param_bool(GENERAL_GROUP, CORNER_AT_CLICK_OPTION, True)
+
+
 def corner_for(centre, pointer, sides, inscribed):
     """The first corner for the pointer: the pointer itself, or with an inscribed circle the
-    corner half a side before it (cornerFor)."""
-    if not inscribed or sides < 3:
+    corner half a side before it (cornerFor) when FwPolygonCornerAtClick is off."""
+    if not inscribed or sides < 3 or corner_at_click():
         return pointer
     half = PI / sides
     c, s, k = math.cos(-half), math.sin(-half), 1.0 / math.cos(half)
@@ -170,16 +187,25 @@ class PolygonTool(SketchTool):
 
     def reset(self):
         super().reset()
+        self._sw_preview([])
         self.centre = None
         self.corner = None
         self.radius = 0.0
         self.sug = [[], []]
+
+    def _sw_preview(self, polylines):
+        try:
+            if self.scene is not None and "previewsw" in self.scene.sets:
+                self.scene.lines("previewsw", polylines)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/polygon.py:_sw_preview", _fw_err)
 
     def on_move(self, p, px):
         if self.state == self.FIRST:
             self.snapper.set_reference(None)
             d = self.snap(p, px)
             self.preview([])
+            self._sw_preview([])
             self.readout(d.position, "")
             self.sug[0] = self.seek(d.position, (0.0, 0.0))
             return self.sug[0]
@@ -190,13 +216,27 @@ class PolygonTool(SketchTool):
         self.corner = corner_for(self.centre, pos, self.sides, inscribed)
         self.radius = length(sub(self.corner, self.centre))
         circle_radius = self.radius * math.cos(PI / self.sides) if inscribed else self.radius
+        from .scene import sw_readouts
+        sw = sw_readouts()
         if self.radius > EPS:
             pts = corners_of(self.centre, self.corner, self.sides)
-            self.preview([pts + [pts[0]]], construction=[geom.circle_points(self.centre, circle_radius)],
-                         points=[self.centre])
+            if sw:
+                # SolidWorks (shot 42a): the polygon and its radius line in yellow, no circle yet
+                self.preview([])
+                self._sw_preview([pts + [pts[0]], [self.centre, pos]])
+            else:
+                self.preview([pts + [pts[0]]], construction=[geom.circle_points(self.centre, circle_radius)],
+                             points=[self.centre])
         else:
             self.preview([])
-        self.readout(pos, "%d sides, R = %s" % (self.sides, fmt_length(circle_radius)))
+            self._sw_preview([])
+        if sw:
+            # the pointer's distance and direction from the centre, along the radius line (shot 42a)
+            rel = sub(pos, self.centre)
+            self.readout(pos, "%s, %s" % (fmt_length(length(rel)),
+                                          fmt_angle(math.degrees(math.atan2(rel[1], rel[0])) % 360.0)))
+        else:
+            self.readout(pos, "%d sides, R = %s" % (self.sides, fmt_length(circle_radius)))
         self.sug[1] = [] if inscribed else self.seek(pos, (0.0, 0.0))
         return self.sug[1]
 
@@ -230,13 +270,20 @@ class PolygonTool(SketchTool):
             return
         if self.radius < EPS:
             return
+        self._sw_preview([])
         sug0, sug1 = list(self.sug[0]), list(self.sug[1])
         centre, corner, sides, inscribed = self.centre, self.corner, self.sides, inscribed_circle()
         sk = self.sketch
 
         def body():
             geos = make_regular_polygon(sk, sides, centre, corner, self.construction, inscribed, self.add_geometry)
-            self.add_relations(sug0, geos[-1], I.MID)
+            centre_sug = sug0
+            if centre_free():
+                # SolidWorks 2024 (snap read 02 G22): a polygon centred on a circle's centre gets no
+                # Coincident with it ("the polygon was just placed there"). The origin and the axes keep
+                # their relation (not read; FreeCAD users count on it).
+                centre_sug = [g for g in sug0 if getattr(g, "geo", 0) in (-1, -2)]
+            self.add_relations(centre_sug, geos[-1], I.MID)
             if not inscribed:
                 self.add_relations(sug1, geos[-2], I.END)
             # solved by transaction() right after (review 1119 perf3: one solve a tool action)

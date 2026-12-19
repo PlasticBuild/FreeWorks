@@ -84,7 +84,10 @@ def add_straight_slot(sketch, start, second, radius, centerpoint=None, construct
     cs.append(Sketcher.Constraint("Tangent", first + 1, I.END, first + 2, I.END))
     cs.append(Sketcher.Constraint("Tangent", first + 1, I.START, first + 3, I.END))
     cs.append(Sketcher.Constraint("Equal", first, first + 1))
+    since = len(sketch.Constraints)
     sketch.addConstraint(cs)
+    from . import helpers
+    helpers.hide_tool_relations(sketch, since)
     return first
 
 
@@ -203,6 +206,11 @@ class SlotTool(SketchTool):
             return
         construction = [[self.start, self.second]] if self.method == CENTERPOINT else []
         points = [self.anchor] if self.method == CENTERPOINT else []
+        from . import helpers
+        if self.method != CENTERPOINT and helpers.hide_tool_relations_on():
+            # SolidWorks' Straight Slot preview (shot 43b): the construction centreline and its middle point
+            construction = [[self.start, self.second]]
+            points = [((self.start[0] + self.second[0]) / 2.0, (self.start[1] + self.second[1]) / 2.0)]
         self.preview([slot_outline(self.start, self.second, self.radius)], construction=construction, points=points)
 
     # --- on-screen numeric input (fix65) ---------------------------------------------------------

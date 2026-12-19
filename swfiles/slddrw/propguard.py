@@ -29,6 +29,8 @@ ENABLED = True
 VIEW_TYPES = ("TechDraw::DrawViewPart", "TechDraw::DrawProjGroupItem", "TechDraw::DrawViewDetail",
               "TechDraw::DrawViewSection")
 WORDS = {
+    "LeaderParent": "parent view", "Scalable": "leader scaling", "SourceView": "source view",
+    "Source": "source spreadsheet",
     "Perspective": "perspective", "Focus": "perspective focus", "SeamVisible": "seam lines",
     "IsoVisible": "isometric lines", "SmoothHidden": "hidden tangent lines", "SeamHidden": "hidden seam lines",
     "IsoHidden": "hidden isometric lines", "IsoCount": "isometric line count", "CoarseView": "coarse view",
@@ -72,6 +74,13 @@ SYMBOL = ("Visibility", "Rotation", "Scale", "Caption")             # weld / fin
 TABLE = ("Visibility", "Rotation", "Scale", "Caption", "TextColor", "CellStart", "CellEnd")
 PAGE = ("ProjectionType",)
 LEADER = ("X", "Y", "WayPoints", "StartSymbol", "EndSymbol", "Visibility", "AutoHorizontal")
+# review053 drawings: also watch the link to the owner (balloon/leader parent view, table source spreadsheet).
+REVIEW053_EXTRA = {"BALLOON": ("SourceView",), "TABLE": ("Source",), "LEADER": ("LeaderParent", "Scalable")}
+
+
+def _watched(name, props):
+    from .. import review053
+    return REVIEW053_EXTRA[name] + props if review053.on("drawings") else props
 TOL = 1e-9
 
 
@@ -164,20 +173,20 @@ def _items(doc, layout):
         o = get(a.get("object"))
         if o is not None:
             yield o, "%s %s" % (a.get("kind") or "symbol", a.get("name")), \
-                BALLOON if o.TypeId == "TechDraw::DrawViewBalloon" else \
+                _watched("BALLOON", BALLOON) if o.TypeId == "TechDraw::DrawViewBalloon" else \
                 SYMBOL if o.TypeId == "TechDraw::DrawViewSymbol" else SHOWN, ()
     for t in layout.get("tables", []):
         o = get(t.get("object"))
         if o is not None:
-            yield o, "table %s" % t.get("name"), TABLE if o.TypeId == "TechDraw::DrawViewSpreadsheet" else SHOWN, ()
+            yield o, "table %s" % t.get("name"), _watched("TABLE", TABLE) if o.TypeId == "TechDraw::DrawViewSpreadsheet" else SHOWN, ()
     for a in layout.get("notes", []):
         o = get(a.get("leader"))
         if o is not None and o.TypeId == "TechDraw::DrawLeaderLine":
-            yield o, "the leader of note %r" % (a.get("text") or "")[:20], LEADER, ()
+            yield o, "the leader of note %r" % (a.get("text") or "")[:20], _watched("LEADER", LEADER), ()
     for a in layout.get("symbols", []):
         o = get(a.get("leader"))
         if o is not None and o.TypeId == "TechDraw::DrawLeaderLine":
-            yield o, "the leader of %s %s" % (a.get("kind") or "symbol", a.get("name")), LEADER, ()
+            yield o, "the leader of %s %s" % (a.get("kind") or "symbol", a.get("name")), _watched("LEADER", LEADER), ()
     for p in doc.Objects:
         if p.TypeId == "TechDraw::DrawPage":
             yield p, "sheet %s" % p.Label, PAGE, ()

@@ -829,7 +829,16 @@ def sw_name(obj, path):
 
 # ---------------------------------------------------------------------- File Properties and Measure
 FILE_PROPERTIES = ("SW-Mass", "SW-Density", "SW-Volume", "SW-SurfaceArea",
-                   "SW-CenterofMassX", "SW-CenterofMassY", "SW-CenterofMassZ")
+                   "SW-CenterofMassX", "SW-CenterofMassY", "SW-CenterofMassZ",
+                   # recentvals r3: the moments of inertia at the centre of mass (live, g*mm^2)
+                   "SW-Lxx", "SW-Lxy", "SW-Lxz", "SW-Lyx", "SW-Lyy", "SW-Lyz", "SW-Lzx", "SW-Lzy", "SW-Lzz",
+                   "SW-FlattenedMass")
+# recentvals r3: SOLIDWORKS 2024's File Properties list, in its order (capture sw-fileprops-flyout.jpg).
+# SW-Px/Py/Pz (principal moments) are worked out when taken (FreeCAD's expressions can't reach them).
+FILE_PROPERTIES_LIST = ("SW-Mass", "SW-FlattenedMass", "SW-Density", "SW-Volume", "SW-SurfaceArea",
+                        "SW-CenterofMassX", "SW-CenterofMassY", "SW-CenterofMassZ", "SW-Px", "SW-Py", "SW-Pz",
+                        "SW-Lxx", "SW-Lxy", "SW-Lxz", "SW-Lyx", "SW-Lyy", "SW-Lyz", "SW-Lzx", "SW-Lzy", "SW-Lzz")
+_INERTIA = {"x": 1, "y": 2, "z": 3}
 MEASURE = "Measure..."
 
 
@@ -841,6 +850,29 @@ def _measured_body(doc):
         if o.TypeId.startswith("Part::") and not o.InList and getattr(o, "Shape", None) is not None:
             return o
     return None
+
+
+def _one_solid(body):
+    """(expression path, shape) of the body's single solid: Shape itself, or Shape.Solids[0] when the Shape
+    is a Compound holding exactly one solid; None otherwise."""
+    try:
+        sh = body.Shape
+        if sh.ShapeType == "Solid":
+            return "Shape", sh
+        if len(sh.Solids) == 1:
+            return "Shape.Solids[0]", sh.Solids[0]
+    except Exception as _fw_err:
+        _fw_log("equations.py:one-solid", _fw_err)
+    return None
+
+
+def file_property_ready(doc, name):
+    """recentvals r4: False when the part can't give this File Property (no body, or inertia of a body with
+    several solids): its row is greyed."""
+    try:
+        return file_property(doc, name) is not None
+    except Exception:
+        return False
 
 
 def file_property(doc, name):
@@ -858,6 +890,30 @@ def file_property(doc, name):
             density = "<<%s>>.Density" % row.Label
     except Exception as _fw_err:
         _fw_log("equations.py:297", _fw_err)
+    inertia = name in ("SW-Px", "SW-Py", "SW-Pz") or name.startswith("SW-L") and len(name) == 6
+    solid = body.Shape
+    if inertia:
+        # recentvals r4 (review F1): a Compound body shape has no inertia; one solid in it is used, more
+        # than one leaves these rows greyed
+        ref = _one_solid(body)
+        if ref is None:
+            return None
+        b, solid = "<<%s>>.%s" % (body.Label, ref[0]), ref[1]
+    if name in ("SW-Px", "SW-Py", "SW-Pz"):
+        try:
+            k = float(App.ActiveDocument.getObject(body.Name).evalExpression("(%s * 1e-6)" % density)) \
+                if "<<" in density else float(density) * 1e-6
+            moments = sorted(solid.PrincipalProperties["Moments"])
+            return "%.12g" % (moments["xyz".index(name[-1].lower())] * k)
+        except Exception as _fw_err:
+            _fw_log("equations.py:principal", _fw_err)
+            return None
+    if name.startswith("SW-L") and len(name) == 6 and name[4] in "xyz" and name[5] in "xyz":
+        i, j = _INERTIA[name[4]], _INERTIA[name[5]]
+        sign = "" if i == j else "-"        # SOLIDWORKS' products of inertia: +integral(xy dm); FreeCAD's tensor holds minus
+        return "(%s%s.MatrixOfInertia.A%d%d * %s * 1e-6)" % (sign, b, i, j, density)
+    if name == "SW-FlattenedMass":
+        name = "SW-Mass"            # a part that is not sheet metal: the same as its mass (SOLIDWORKS)
     return {"SW-Volume": "%s.Volume" % b, "SW-SurfaceArea": "%s.Area" % b,
             "SW-Mass": "(%s.Volume * %s * 1e-6)" % (b, density), "SW-Density": "(%s * 1e-6)" % density,
             "SW-CenterofMassX": "%s.CenterOfMass.x" % b, "SW-CenterofMassY": "%s.CenterOfMass.y" % b,
@@ -1209,6 +1265,9 @@ def to_freecad(doc, text, units=None, target=None, missing=None, _cells=None):
     out = _lengths_in(text.strip().lstrip("="), sym)
     sole = _SOLE.fullmatch(out) is not None
     out = re.sub(r'\$PRP:"([^"]+)"', lambda m: file_property(doc, m.group(1)) or m.group(0), out)
+    # recentvals r2: SolidWorks' File Properties pick in a value box writes the link as "SW-Mass" (no $PRP:)
+    out = re.sub(r'"(SW-[A-Za-z]+)"', lambda m: (file_property(doc, m.group(1)) or m.group(0))
+                 if m.group(1) in FILE_PROPERTIES_LIST else m.group(0), out)
     out = _lower_functions(out)
     out = re.sub(r'"suppressed"', "1", out, flags=re.I)
     out = re.sub(r'"unsuppressed"', "0", out, flags=re.I)
@@ -1463,7 +1522,7 @@ def to_sw(doc, expr, units=None, owner=None, _display=None):
     expr = _units_out(expr, sym)
     if re.fullmatch(r"[+-]?%s" % _NUM, expr):
         return expr
-    for name in FILE_PROPERTIES:            # SW-Mass and SW-Density first: they hold SW-Volume's text
+    for name in FILE_PROPERTIES:            # SW-Mass and SW-Density first: they hold SW-Volume's text (SW-FlattenedMass last: same text as SW-Mass)
         fc = file_property(doc, name)
         if not fc:
             continue
@@ -1751,7 +1810,12 @@ class _ParkWatch:
     busy = False
 
     def slotRecomputedDocument(self, doc):
-        if _ParkWatch.busy or not any("Invalid" in o.State for o in doc.Objects):
+        if _ParkWatch.busy:
+            return
+        broken = any("Invalid" in o.State for o in doc.Objects)
+        # (eqfix E2) an equation waiting for a name is solved again once the name exists: an Undo of the dimension's
+        # delete, or the dimension added again. retry_pending only sets the ones whose names all exist.
+        if not broken and not pending(doc):
             return
         name = doc.Name
 
@@ -1761,8 +1825,12 @@ class _ParkWatch:
                 return
             _ParkWatch.busy = True
             try:
-                if park_broken(d):
+                if broken and park_broken(d):
                     d.recompute()
+                if pending(d):
+                    retry_pending(d, rebuild=True)
+            except Exception as _fw_err:
+                _fw_log("equations.py:parkwatch", _fw_err)
             finally:
                 _ParkWatch.busy = False
         if Gui is not None:
@@ -1801,7 +1869,8 @@ def evaluate(obj, path):
             if c.Type == "Angle":
                 import math
                 return App.Units.Quantity(math.degrees(v), App.Units.Angle).UserString
-            return App.Units.Quantity(v, App.Units.Length).UserString
+            from . import pmlength
+            return pmlength.doc_length_text(v, doc=obj.Document)    # T3: the part's unit
         except Exception as _fw_err:
             _fw_log("equations.py:756", _fw_err)
     if hasattr(v, "UserString"):

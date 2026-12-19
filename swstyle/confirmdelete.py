@@ -524,6 +524,35 @@ def _editing_sketch():
         return None
 
 
+def _sketch_leaf(sub):
+    """The element of a raw (mode 0) sketch pick name: FreeCAD 1.1.4 and 26.3 name a picked sketch line
+    'Sketch.;g1.edge1' and a point ';g4v1.vertex6' in sketch edit; this gives 'Edge1', 'Vertex6' like the
+    resolved name (pickname r2). Switch Mod/FreeWorks SketchPickResolved."""
+    leaf = str(sub).split(".")[-1]
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SketchPickResolved", True):
+            return leaf
+    except Exception:
+        pass
+    for low, cap in (("edge", "Edge"), ("vertex", "Vertex")):
+        if leaf.startswith(low) and leaf[len(low):].isdigit():
+            return cap + leaf[len(low):]
+    return leaf
+
+
+def _picked_flagged(sketch):
+    """True when a picked sketch edge has a dimension or an outside user (the Sketcher Confirm Delete case)."""
+    try:
+        for sel in Gui.Selection.getSelectionEx("", 0):
+            for sub in sel.SubElementNames:
+                e = _sketch_leaf(sub)
+                if e.startswith("Edge") and e[4:].isdigit() and any(edge_flags(sketch, int(e[4:]) - 1)):
+                    return True
+    except Exception as _fw_err:
+        _fw_log("confirmdelete.py: _picked_flagged", _fw_err)
+    return False
+
+
 def delete_in_sketch(sketch):
     """Asks about the picked entities that have dimensions or outside users. True when it
     handled the Delete (asked, and then ran FreeCAD's Delete on what goes, or nothing)."""
@@ -532,7 +561,7 @@ def delete_in_sketch(sketch):
     picks = []      # (object name, sub name as picked, element)
     for sel in Gui.Selection.getSelectionEx("", 0):
         for sub in sel.SubElementNames:
-            picks.append((sel.ObjectName, sub, sub.split(".")[-1]))
+            picks.append((sel.ObjectName, sub, _sketch_leaf(sub)))
     edges = [int(e[4:]) - 1 for _o, _s, e in picks if e.startswith("Edge") and e[4:].isdigit()]
     flagged = [g for g in edges if any(edge_flags(sketch, g))]
     if not flagged:
@@ -652,8 +681,106 @@ def _delete(*args):
 _state = {"action": None}
 
 
+# ---- the Delete key in a sketch's 3D view (sketchdelkey r1) ----------------------------------
+# In sketch edit FreeCAD 26.3's Sketcher takes the Delete key in the 3D view itself (its own key handler, not
+# Std_Delete), so the Sketcher Confirm Delete above never ran for a key press. A key filter on that view's viewport
+# (never app-wide) takes Delete only when a picked entity needs the question; anything else goes on to Sketcher.
+# Switch: Mod/FreeWorks/ConfirmDelete SketcherDeleteKey (default True).
+
+def _key_on():
+    try:
+        return params().GetBool("SketcherDeleteKey", True) and params().GetBool("SketcherAsk", True)
+    except Exception:
+        return True
+
+
+class _SketchDeleteKey(QtCore.QObject):
+    def eventFilter(self, watched, event):
+        try:
+            if not isinstance(event, QtCore.QEvent) or event.type() not in (QtCore.QEvent.KeyPress,
+                                                                            QtCore.QEvent.ShortcutOverride):
+                return False
+            if event.key() != QtCore.Qt.Key_Delete or event.modifiers() not in (QtCore.Qt.NoModifier,
+                                                                                QtCore.Qt.KeypadModifier):
+                return False
+            if not _key_on() or _passing[0]:
+                return False
+            sketch = _editing_sketch()
+            if sketch is None or not _picked_flagged(sketch):
+                return False
+            # 26.3's viewer hands Delete to Sketcher already on the ShortcutOverride that comes before the key
+            # press, so both are taken here; the question is asked once.
+            if event.isAutoRepeat() or _KEY.get("pending"):
+                event.accept()
+                return True
+            _KEY["pending"] = True
+            event.accept()
+            name = (sketch.Document.Name, sketch.Name)
+
+            def ask():
+                _KEY["pending"] = False
+                doc = App.listDocuments().get(name[0])
+                current = _editing_sketch()
+                if doc is None or current is None or (current.Document.Name, current.Name) != name:
+                    return
+                try:
+                    delete_in_sketch(current)
+                except Exception as error:
+                    App.Console.PrintWarning("FreeCAD Confirm Delete: %s\n" % error)
+            QtCore.QTimer.singleShot(0, ask)
+            return True
+        except Exception as _fw_err:
+            _fw_log("confirmdelete.py: delete key", _fw_err)
+            return False
+
+
+_KEY = {"filter": None}
+
+
+def _hook_view(gui_doc):
+    try:
+        view = gui_doc.ActiveView if gui_doc is not None else None
+        port = view.graphicsView().viewport() if view is not None and hasattr(view, "graphicsView") else None
+    except Exception:
+        port = None
+    if port is None:
+        return
+    if _KEY["filter"] is None:
+        _KEY["filter"] = _SketchDeleteKey()
+    # Qt asks the filter installed last first: put ours in front of the viewer's own key handling (which passes
+    # the Delete key straight to Sketcher) by installing it again each time a sketch is opened.
+    port.removeEventFilter(_KEY["filter"])
+    port.installEventFilter(_KEY["filter"])
+    port.setProperty("swstyle_sketch_delete_key", True)
+
+
+class _EditWatch:
+    def slotInEdit(self, view_provider):
+        obj = getattr(view_provider, "Object", None)
+        if getattr(obj, "TypeId", None) != SKETCH:
+            return
+        try:
+            gui_doc = Gui.getDocument(obj.Document.Name)
+        except Exception:
+            gui_doc = None
+        # the sketch's view is the active one once edit mode is up
+        for delay in (0, 500):
+            QtCore.QTimer.singleShot(delay, lambda: _hook_view(gui_doc if gui_doc is not None else Gui.ActiveDocument))
+
+
+def _watch_edits():
+    if _KEY.get("watch") is None:
+        _KEY["watch"] = _EditWatch()
+        try:
+            Gui.addDocumentObserver(_KEY["watch"])
+        except Exception as _fw_err:
+            _KEY["watch"] = None
+            _fw_log("confirmdelete.py: edit watch", _fw_err)
+
+
 def install():
     """FreeCAD's Delete action and Gui.runCommand('Std_Delete') come here first."""
+    _watch_edits()
     if not hasattr(Gui.runCommand, "swstyle_confirm_original"):
         original = Gui.runCommand
 

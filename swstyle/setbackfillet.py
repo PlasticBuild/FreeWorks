@@ -182,7 +182,74 @@ def setback_corner(solid, vertex, dirs, dists):
     return out
 
 
+_ENGULFED = []          # [(shape, edges, radii, faces)]: the last few seed answers (FilletQuickLean)
+_IN_KEEP = [False]
+
+
+def _lean_on():
+    try:
+        return App.ParamGet(_FW_PARAMS).GetBool("FilletQuickLean", True)
+    except Exception:
+        return True
+
+
 def engulfed_faces(shape, edges, radii, whole=True):
+    """See _engulfed_faces. The seeds (whole=False) are remembered for the same part, edges and
+    radii: the Fillet page asks for them (Keep features note) and the rebuild asks again for the
+    same pick, 0.8 s each on an 806-face plate."""
+    if whole or not _lean_on():
+        return _engulfed_faces(shape, edges, radii, whole)
+    edges, radii = list(edges), [float(r) for r in radii]
+    if len(edges) > 200:
+        return _engulfed_faces(shape, edges, radii, whole)
+    for row in _ENGULFED:
+        s, es, rs, out = row
+        if len(es) == len(edges) and s.isSame(shape) and _same_picks(es, rs, edges, radii):
+            return list(out)
+    out = _engulfed_faces(shape, edges, radii, whole)
+    _ENGULFED.insert(0, (shape, edges, radii, list(out)))
+    del _ENGULFED[4:]
+    return out
+
+
+def _same_picks(es, rs, edges, radii):
+    """The same edges with the same radii, in any order (the page lists them in pick order, the
+    rebuild in edge order). The answer does not depend on the order."""
+    left = list(zip(es, rs))
+    for e, r in zip(edges, radii):
+        k = next((i for i, (a, b) in enumerate(left) if b == r and a.isSame(e)), None)
+        if k is None:
+            return False
+        left.pop(k)
+    return not left
+
+
+def _page_quick(obj):
+    return _page_quick_target(obj) is not None
+
+
+def _page_quick_target(obj):
+    """obj is the feature of the open Fillet page and that page previews the quick way: a
+    rebuild FreeCAD or FreeWorks starts outside the page's own preview (rebuilding past a failed
+    feature) is a preview too, and must not do the full work that OK does (5.8 s on a pick)."""
+    if not _lean_on():
+        return None
+    try:
+        from . import filletpm
+        pg = filletpm.current()
+        f = getattr(pg, "feature", None) if pg is not None else None
+        if f is None or getattr(f, "Name", None) != obj.Name or f.Document is not obj.Document:
+            return None
+        return pg if pg._quick_preview() else None
+    except Exception:
+        return None
+
+
+def _memo_holds(base):
+    return any(row[0].isSame(base) for row in list(_DEFEAT.values()))
+
+
+def _engulfed_faces(shape, edges, radii, whole=True):
     """Faces of features (bosses, cuts) inside the fillet's reach of the picked edges: not one
     of the faces the edges join, not a face at an edge's end, and within the radius. whole: with
     every face joined to them (the whole boss or cut, see _whole_features)."""
@@ -270,16 +337,44 @@ def engulfed_faces(shape, edges, radii, whole=True):
     zone = Part.makeCompound(tubes)
     bounds = App.BoundBox(zone.BoundBox)
     bounds.enlarge(1e-4)
+    boxes = None
+    if len(tubes) > 1 and _reach_boxes_on():
+        # picks far apart (holes across a plate): the zone's box covers most of the part, so
+        # test each face only against the tubes whose own box it meets (same answer: a tube
+        # whose box misses the face adds nothing to the common)
+        try:
+            boxes = []
+            for t in tubes:
+                b = App.BoundBox(t.BoundBox)
+                b.enlarge(1e-4)
+                boxes.append(b)
+        except Exception:
+            boxes = None
     out = []
     for f in candidates:
-        if not bounds.intersect(f.BoundBox):
+        fb = f.BoundBox
+        if not bounds.intersect(fb):
             continue
+        against = zone
+        if boxes is not None:
+            hit = [t for t, b in zip(tubes, boxes) if b.intersect(fb)]
+            if not hit:
+                continue
+            if len(hit) < len(tubes):
+                against = hit[0] if len(hit) == 1 else Part.makeCompound(hit)
         try:
-            if f.common(zone).Area > 1e-6:
+            if f.common(against).Area > 1e-6:
                 out.append(f)
         except Exception:
             continue
     return _whole_features(shape, out, near) if whole else out
+
+
+def _reach_boxes_on():
+    try:
+        return App.ParamGet(_FW_PARAMS).GetBool("FilletReachBoxes", True)
+    except Exception:
+        return True
 
 
 def _whole_features(shape, seeds, near):
@@ -329,6 +424,82 @@ def _normal(face):
         return None
 
 
+_FW_PARAMS = "User parameter:BaseApp/Preferences/Mod/FreeWorks"
+DEFEAT_MEMO = "FilletDefeatMemo"     # switch: remember OpenCascade's defeaturing per part shape + faces
+_DEFEAT = {}                          # (shape hash, face numbers) -> (the base itself, "ok"/"err", result or error text)
+# The base is kept in the entry: hashCode() is the shape's address, and a rebuilt part can land at the
+# address of a freed one; holding the base keeps its address taken, and isSame() confirms the match.
+_DEFEAT_KEEP = 8
+
+
+QUICK = [False]      # set by filletpm while its page builds the live preview (switch FilletQuickPreview)
+SKIPPED = set()      # what a quick preview left for OK: "keep" (Keep features), "rescue" (FreeWorks' passes)
+
+
+def quick_skip(what):
+    """True when a slow step is left for OK because a live preview is building."""
+    if QUICK[0]:
+        SKIPPED.add(what)
+        return True
+    return False
+
+
+def _defeat_memo_on():
+    try:
+        return App.ParamGet(_FW_PARAMS).GetBool(DEFEAT_MEMO, True)
+    except Exception:
+        return True
+
+
+def _defeature(base, faces):
+    """base.defeaturing(faces), remembered: a Fillet rebuilds several times while its page is open
+    (preview, the hair-less retries, every radius typed, OK) and OpenCascade's defeaturing of the
+    same faces of the same part gives the same answer each time; on a part like saddle it takes
+    20 s or more and fails, every time. The part's shape hash changes whenever the part before
+    the fillet rebuilds, so a changed part is always worked out again."""
+    if not _defeat_memo_on():
+        if quick_skip("keep"):
+            raise RuntimeError("Keep features is worked out on OK.")
+        return base.defeaturing(faces)
+    try:
+        all_faces = base.Faces
+        nums = []
+        for f in faces:
+            k = next((i for i, g in enumerate(all_faces, 1) if g.isSame(f)), None)
+            if k is None:
+                if quick_skip("keep"):
+                    raise RuntimeError("Keep features is worked out on OK.")
+                return base.defeaturing(faces)
+            nums.append(k)
+        key = (base.hashCode(), round(base.Volume, 6), len(all_faces), tuple(sorted(nums)))
+    except Exception:
+        return base.defeaturing(faces)
+    hit = _DEFEAT.get(key)
+    if hit is not None and not hit[0].isSame(base):
+        hit = None                      # another part at the same address: work it out again
+        _DEFEAT.pop(key, None)
+    if hit is not None:
+        _kept, kind, value = hit
+        if kind == "err":
+            raise RuntimeError(value)
+        return value.copy() if value is not None else None
+    if quick_skip("keep"):
+        raise RuntimeError("Keep features is worked out on OK.")
+    try:
+        got = base.defeaturing(faces)
+    except Exception as err:
+        _remember(key, (base, "err", str(err)))
+        raise
+    _remember(key, (base, "ok", got.copy() if got is not None else None))
+    return got
+
+
+def _remember(key, row):
+    _DEFEAT[key] = row
+    while len(_DEFEAT) > _DEFEAT_KEEP:
+        _DEFEAT.pop(next(iter(_DEFEAT)))
+
+
 def without_features(base, pairs):
     """(base with the engulfed features taken out, pairs on its edges); unchanged when none."""
     source_edges = base.Edges
@@ -336,6 +507,11 @@ def without_features(base, pairs):
     seeds = engulfed_faces(base, edges, [r for i, r in pairs], whole=False)
     if not seeds:
         return base, pairs
+    if _IN_KEEP[0] and QUICK[0] and _lean_on() and not _memo_holds(base):
+        # the preview skips the defeaturing anyway (worked out on OK): finding the whole
+        # features to take off (3 s a pick on an 806-face plate) was thrown away
+        quick_skip("keep")
+        raise RuntimeError("Keep features is worked out on OK.")
     import Part
     near = [f for e in edges for f in base.ancestorsOfType(e, Part.Face)]
     clean = None
@@ -360,7 +536,7 @@ def without_features(base, pairs):
             continue
         too_big = False
         try:
-            got = base.defeaturing(faces)
+            got = _defeature(base, faces)
         except Exception:
             continue
         if got is None or got.isNull() or not got.isValid() or abs(got.Volume - base.Volume) < 1e-9:
@@ -681,7 +857,25 @@ class SetbackFilletFeature:
                 or "PartialStartRef" not in obj.PropertiesList:
             self.setup(obj)
         follow_names(obj)
-        whole = self._execute(obj)
+        page = _page_quick_target(obj) if not QUICK[0] else None
+        if page:
+            QUICK[0] = True
+            skipped = set(SKIPPED)
+            SKIPPED.clear()
+        try:
+            whole = self._execute(obj)
+        finally:
+            if page:
+                QUICK[0] = False
+                # what this build left for OK must reach the page too, or OK could keep a quick
+                # result (review F1: the page only copies SKIPPED when its own preview ends)
+                try:
+                    page._skipped = set(getattr(page, "_skipped", None) or ()) | set(SKIPPED)
+                    if SKIPPED:
+                        page._quick_built = True
+                except Exception as _fw_err:
+                    _fw_log("setbackfillet.py:sticky skipped", _fw_err)
+                SKIPPED.update(skipped)
         base = obj.BaseFeature.Shape
         obj.Shape = partial_edge(base, whole, self._pairs, *partial_span(obj))
 
@@ -945,7 +1139,11 @@ def keep_features(base, pairs, setbacks, round_corners, corners, obj):
     """Keep features on where FreeCAD's fillet runs into a boss or cut inside its radius: the
     edge is rounded as if the feature were not there, then the feature goes back on (its
     material added, its cut taken out), as SolidWorks does. None when there is no such feature."""
-    clean, new_pairs, new_setbacks = _clean(base, pairs, setbacks)
+    _IN_KEEP[0] = True
+    try:
+        clean, new_pairs, new_setbacks = _clean(base, pairs, setbacks)
+    finally:
+        _IN_KEEP[0] = False
     if clean is base:
         return None
     new_corners = [(next((x for x in clean.Vertexes if (x.Point - v.Point).Length < 1e-7), v),

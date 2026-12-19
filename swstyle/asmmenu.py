@@ -2133,11 +2133,25 @@ def mates_folder_items(shell, target, view):
             ("Isolate", "Isolate", lambda: _isolate_all(asm), bool(mates)),
             ("GoTo", "Go To...", lambda: fmmenu.go_to(view, doc), True),
             ("NewFolder", "Create New Folder", lambda: asmfolder.create_new_folder(asm), True),
-            ("Collapse", "Collapse Items", lambda: fmmenu.collapse(view), True),
-            ("Rename", "Rename tree item", lambda: fmmenu.rename(view, target), True),
-            ("TreeItems", "Hide/Show Tree Items...", fmmenu.tree_items, True),
+        ] + _folder_tail(view, target) + [
             ("-", None, None, False),
             ("Customize", "Customize Menu", None, True)]
+
+
+def _folder_tail(view, target):
+    """The Mates folder's last rows. SolidWorks 2024 (read 9c, an assembly with no mates yet): Rename tree item,
+    Hide/Show Tree Items..., Collapse Items (FreeWorks had Collapse Items first). Switch Mod/FreeWorks
+    MatesFolderOrderSW; off = the old order."""
+    from . import fmmenu
+    rows = {"Collapse": ("Collapse", "Collapse Items", lambda: fmmenu.collapse(view), True),
+            "Rename": ("Rename", "Rename tree item", lambda: fmmenu.rename(view, target), True),
+            "TreeItems": ("TreeItems", "Hide/Show Tree Items...", fmmenu.tree_items, True)}
+    try:
+        sw = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("MatesFolderOrderSW", True)
+    except Exception:
+        sw = True
+    order = ("Rename", "TreeItems", "Collapse") if sw else ("Collapse", "Rename", "TreeItems")
+    return [rows[k] for k in order]
 
 
 # ----------------------------------------------------------------------------- top assembly row (rmbtop-1127)

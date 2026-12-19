@@ -121,6 +121,8 @@ STL_INFO = "STLShowInfo"              # Show STL info before file saving
 STL_PREVIEW = "STLPreview"            # Preview before saving file
 STL_KEEP_SPACE = "STLKeepSpace"       # Do not translate STL output data to positive space
 STL_SINGLE = "STLSingleFile"          # Save all components of an assembly in a single file
+# Off by default, as SolidWorks ships it: an assembly's STL is one file per component; ticked (Options...), one file
+STL_SINGLE_DEFAULT = False
 STL_UNITS = (("Millimeters", 1.0), ("Centimeters", 0.1), ("Meters", 0.001), ("Inches", 1 / 25.4), ("Feet", 1 / 304.8),
              ("Microns", 1000.0))
 RESOLUTIONS = {"Coarse": (0.5, 30.0), "Fine": (0.05, 10.0)}
@@ -682,22 +684,34 @@ def _solids(doc, writer=None, *, flat_copies=None):
             if flat:
                 out = flat
     else:
-        bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body"]
-        if bodies:
-            out = [b for b in bodies if b.Visibility] or bodies
-        else:
-            # sv107: a parent counts in this document only (an assembly linking the part is not one)
-            # fh201: a sketch (a Part::Feature too) only with Export sketch entities, below (it was always written)
-            out = [o for o in doc.Objects if o.isDerivedFrom("Part::Feature") and not _parents(o) and o.Visibility
-                   and not _is_curve_feature(o) and not o.isDerivedFrom("Sketcher::SketchObject")]
-            # parts grouped in App::Part containers (an imported STEP assembly): the top containers,
-            # so a STEP export keeps the structure
-            out += [o for o in doc.Objects if o.TypeId == "App::Part" and not _parents(o) and o.Visibility]
+        # gui146: a Body with nothing in it (a new part's own Body) has no shape and is left out, and the visible
+        # top-level shapes beside the Bodies (a Part workbench Cube) are written with them: SolidWorks exports
+        # every solid and surface body of the part. Before, any Body hid the loose shapes, so a part made of an
+        # empty Body and a Cube exported nothing.
+        bodies = [o for o in doc.Objects if o.TypeId == "PartDesign::Body" and not _null_shape(o)]
+        # sv107: a parent counts in this document only (an assembly linking the part is not one)
+        # fh201: a sketch (a Part::Feature too) only with Export sketch entities, below (it was always written)
+        loose = [o for o in doc.Objects if o.isDerivedFrom("Part::Feature") and o.TypeId != "PartDesign::Body"
+                 and not _parents(o) and o.Visibility and not _is_curve_feature(o)
+                 and not o.isDerivedFrom("Sketcher::SketchObject") and not o.isDerivedFrom("Part::Datum")]
+        # parts grouped in App::Part containers (an imported STEP assembly): the top containers,
+        # so a STEP export keeps the structure
+        loose += [o for o in doc.Objects if o.TypeId == "App::Part" and not _parents(o) and o.Visibility]
+        out = [b for b in bodies if b.Visibility] or ([] if loose else bodies)
+        out += loose
     if export_option("Export 3D Curve features", True):
         out += [o for o in doc.Objects if o not in out and _is_curve_feature(o)]
     if export_option("Export sketch entities", False):
         out += [o for o in doc.Objects if o not in out and o.isDerivedFrom("Sketcher::SketchObject") and o.Visibility]
     return out
+
+
+def _null_shape(o):
+    """True when o has no shape to write (an empty Body, a feature that failed)."""
+    try:
+        return o.Shape.isNull()
+    except Exception:
+        return True
 
 
 def _parents(o):
@@ -1463,7 +1477,7 @@ def stl_flags():
     p = paths.params()
     return {"unit": p.GetString(STL_UNIT, "Millimeters"), "info": p.GetBool(STL_INFO, False),
             "preview": p.GetBool(STL_PREVIEW, False), "keep": p.GetBool(STL_KEEP_SPACE, False),
-            "single": p.GetBool(STL_SINGLE, False)}
+            "single": p.GetBool(STL_SINGLE, STL_SINGLE_DEFAULT)}
 
 
 def _stl_mesh(objs, dev, ang):
@@ -2210,7 +2224,7 @@ class StlOptions(QtWidgets.QDialog):
                           (STL_SINGLE, "Save all components of an assembly in a single file")):
             c = QtWidgets.QCheckBox(text)
             c.setObjectName("FW_" + key)
-            c.setChecked(paths.params().GetBool(key, False))
+            c.setChecked(paths.params().GetBool(key, STL_SINGLE_DEFAULT if key == STL_SINGLE else False))
             self.checks[key] = c
             lay.addWidget(c)
         # exportopts-1119: Preview is shown under Show STL info only when that is on (no greyed box)
@@ -2394,7 +2408,12 @@ DRAWING_WRITERS = ("pdf", "dxf", "dwg", "svg")
 # export87: SolidWorks 2024's File Format list, the formats FreeCAD writes (no ACIS, Parasolid, eDrawings, HCG)
 FORMATS = (("IGES 5.3", ("iges",)), ("STEP", ("step203", "step214", "step242")), ("VRML", ("vrml",)),
            ("STL/3MF/AMF", ("stl", "3mf", "mesh")), ("PDF", ("partpdf",)), ("TIF/JPG/PNG", ("image", "drawimage")),
-           ("DXF/DWG", ("partdxf", "partdwg")))
+           ("DXF/DWG", ("partdxf", "partdwg")), ("IFC", ("ifc",)))
+IFC_PARAMS = "User parameter:BaseApp/Preferences/Mod/Arch"     # FreeCAD's IFC writer settings (BIM)
+IFC_UNIT_DEFAULT = 0          # ifcUnit: 0 metric (metre), 1 imperial (foot); BIM exportIFC.getPreferences
+IFC_BREP_DEFAULT = False      # ifcExportAsBrep: "Force export as BREP", off in FreeCAD 26.3
+# The Save as types whose writer follows Output coordinate system (fh237): SolidWorks shows the drop-down for them
+CS_WRITERS = ("step203", "step214", "step242", "iges", "stl", "3mf", "mesh")
 FORMAT_ALIASES = {"IGES": "IGES 5.3", "STL": "STL/3MF/AMF", "3MF": "STL/3MF/AMF", "AMF": "STL/3MF/AMF"}
 STEP_SCHEMES = (("AP203", "step203"), ("AP214", "step214"), ("AP242", "step242"))
 # stepopts94: SolidWorks' Export > STEP "Output as" is FreeCAD's own STEP scheme setting (Preferences >
@@ -2475,6 +2494,7 @@ class ExportOptions(QtWidgets.QDialog):
         self.rows = {}
         for f in ("VRML", "PDF", "TIF/JPG/PNG", "DXF/DWG"):
             self.panes[f] = self._rows_pane(f)
+        self.panes["IFC"] = self._ifc()
         for f, _w in FORMATS:
             self.stack.addWidget(self.panes[f])
         self.format.currentTextChanged.connect(lambda f: self.stack.setCurrentWidget(self.panes[f]))
@@ -2616,6 +2636,40 @@ class ExportOptions(QtWidgets.QDialog):
         lay.addStretch(1)
         return pane
 
+    def _ifc(self):
+        """SolidWorks' System Options - IFC rows FreeCAD's IFC writer has: Units (Meters / Feet) and how solids are
+        written (BREP, or FreeCAD's own choice: extrusions where it can). OmniClass / Uniclass, Custom Properties
+        and Material and Mass Properties are left out: FreeCAD's IFC writer has nothing for them."""
+        pane = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(pane)
+        arch = App.ParamGet(IFC_PARAMS)
+        box = QtWidgets.QGroupBox("Output as")
+        bl = QtWidgets.QGridLayout(box)
+        bl.addWidget(QtWidgets.QLabel("Units:"), 0, 0)
+        self.ifc_unit = QtWidgets.QComboBox()
+        self.ifc_unit.setObjectName("FW_ExportIfcUnit")
+        self.ifc_unit.addItem("Meters", 0)
+        self.ifc_unit.addItem("Feet", 1)
+        self.ifc_unit.setCurrentIndex(max(0, self.ifc_unit.findData(arch.GetInt("ifcUnit", IFC_UNIT_DEFAULT))))
+        bl.addWidget(self.ifc_unit, 0, 1)
+        lay.addWidget(box)
+        how = QtWidgets.QGroupBox("IFC4 Export / Save")
+        hl = QtWidgets.QVBoxLayout(how)
+        self.ifc_brep = QtWidgets.QRadioButton("BREP")
+        self.ifc_brep.setObjectName("FW_ExportIfcBrep")
+        self.ifc_auto = QtWidgets.QRadioButton("Extrusions where possible, else BREP")
+        self.ifc_auto.setObjectName("FW_ExportIfcAuto")
+        # FreeCAD 26.3's own defaults (BIM preferences-ifc-export.ui): ifcUnit 0 = metric, ifcExportAsBrep off
+        # ("Force export as BREP" unticked = extrusions where possible). Read with those so an unset key shows
+        # what FreeCAD writes today, and OK only writes a key the user changed.
+        self._ifc_was = (arch.GetInt("ifcUnit", IFC_UNIT_DEFAULT), arch.GetBool("ifcExportAsBrep", IFC_BREP_DEFAULT))
+        (self.ifc_brep if self._ifc_was[1] else self.ifc_auto).setChecked(True)
+        hl.addWidget(self.ifc_brep)
+        hl.addWidget(self.ifc_auto)
+        lay.addWidget(how)
+        lay.addStretch(1)
+        return pane
+
     def _cs_row(self, layout, fmt):
         """fh253: SolidWorks' Output coordinate system, the last row of IGES, STEP and STL/3MF (System Options >
         Export has it since fh237; Save As > Options left it out). -- default -- and the document's own
@@ -2687,6 +2741,14 @@ class ExportOptions(QtWidgets.QDialog):
                                                                                    int(self.iges_out.currentData()))
         elif fmt == "STEP" and self.schemes:
             set_step_scheme(self.scheme())       # stepopts94: the STEP type picked is kept, as SolidWorks
+        elif fmt == "IFC":
+            arch = App.ParamGet(IFC_PARAMS)
+            unit, brep = int(self.ifc_unit.currentData()), self.ifc_brep.isChecked()
+            was = getattr(self, "_ifc_was", (IFC_UNIT_DEFAULT, IFC_BREP_DEFAULT))
+            if unit != was[0]:
+                arch.SetInt("ifcUnit", unit)
+            if brep != was[1]:
+                arch.SetBool("ifcExportAsBrep", brep)
         elif fmt == "STL/3MF/AMF":
             self.stl.accept()
             p = paths.params()
@@ -2809,6 +2871,43 @@ def show_pdf(path, opener=None):
         return False
 
 
+# The type names as the Open and Save As boxes show them: each type by its short name, as the file's extension
+# says it ("PDF (*.pdf)", not "Adobe Portable Document Format (*.pdf)"). Names SolidWorks already gives short keep
+# its own wording (Dxf, Dwg, Tif, IGES, STL, VRML, Rhino). The lists above keep the long names as the
+# types' ids (save_as(path, label) and the checks use them); only the box shows these.
+SHORT_TYPE_NAMES = {
+    "3D Manufacturing Format": "3MF",
+    "Additive Manufacturing File": "AMF",
+    "Adobe Portable Document Format": "PDF",
+    "Portable Network Graphics": "PNG",
+    "Wavefront OBJ": "OBJ",
+    "Scalable Vector Graphics": "SVG",
+}
+TYPE_NAMES = "SaveAsTypeNames"      # param: "short" (default), "both" (PDF - Adobe Portable...), "full"
+
+
+def type_name(name):
+    """A Save as type's name as the box shows it (see SHORT_TYPE_NAMES)."""
+    short = SHORT_TYPE_NAMES.get(name)
+    if short is None:
+        return name
+    try:
+        how = _fw_params().GetString(TYPE_NAMES, "short")
+    except Exception:
+        how = "short"
+    if how == "full":
+        return name
+    if how == "both":
+        return "%s - %s" % (short, name)
+    return short
+
+
+def type_label(label):
+    """A whole type label ("Dxf (*.dxf)") with its name as the boxes show it ("DXF (*.dxf)")."""
+    name, sep, pattern = label.partition(" (")
+    return type_name(name) + sep + pattern
+
+
 def save_dialog(doc):
     # MERGE-CHECK: frozen and live both changed this block; kept frozen (live text in swstylemerge050 README)
     """Show the Save As types and options for the current document."""
@@ -2828,7 +2927,7 @@ def save_dialog(doc):
     types = []
     for label, extensions, writer in save_types(doc):
         name, sep, pattern = label.partition(" (")
-        types.append((tr(name) + sep + pattern, extensions, writer))
+        types.append((tr(type_name(name)) + sep + pattern, extensions, writer))
     box.setNameFilters([t[0] for t in types])
     start = doc.FileName or os.path.join(last_folder(), doc.Label + ".FCStd")
     box.setDirectory(os.path.dirname(start))
@@ -2887,6 +2986,19 @@ def save_dialog(doc):
     except Exception as _fw_err:
         _fw_log("saveas.py:1001", _fw_err)
     options.clicked.connect(show_options)
+    # SolidWorks: "Add a description" link; clicked, it turns into the text box (a description already there: the box)
+    box.description_link = QtWidgets.QLabel('<a href="#">%s</a>' % tr("Add a description"), box)
+    box.description_link.setObjectName("FW_SaveAsDescriptionLink")
+
+    def edit_description(*_a):
+        box.description_link.setVisible(False)
+        box.description.setVisible(True)
+        box.description.setFocus()
+    box.description_link.linkActivated.connect(edit_description)
+    has_text = bool(box.description.text())
+    box.description.setVisible(has_text)
+    box.description_link.setVisible(not has_text)
+    _output_cs_combo(box, doc)
     lay = box.layout()
     # SolidWorks' Save As rows under the type: Save as copy and continue / open, Include all referenced
     # components with Add prefix / Add suffix, and Advanced (the referenced files one by one)
@@ -2958,13 +3070,21 @@ def save_dialog(doc):
         linked = bool(referenced_documents(doc))
     except Exception:
         linked = False
+    box._fw_linked = linked
     box.include_refs.setVisible(linked)
     advanced.setVisible(linked)
     if isinstance(lay, QtWidgets.QGridLayout):
         r = lay.rowCount()
         lay.addWidget(QtWidgets.QLabel(tr("Description:"), box), r, 0)
-        lay.addWidget(box.description, r, 1)
+        desc = QtWidgets.QWidget(box)
+        dl = QtWidgets.QHBoxLayout(desc)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.addWidget(box.description_link)
+        dl.addWidget(box.description, 1)
+        lay.addWidget(desc, r, 1)
         lay.addWidget(options, r, 2)
+        lay.addWidget(box.output_cs_label, r + 1, 0)
+        lay.addWidget(box.output_cs, r + 1, 1)
         lay.addWidget(extras, lay.rowCount(), 0, 1, lay.columnCount())
 
     def chosen(label):
@@ -2977,6 +3097,7 @@ def save_dialog(doc):
         if writer in TEMPLATE_WRITERS:
             box.setDirectory(templates_dir())   # SolidWorks goes to the templates folder for a template type
         box.setDefaultSuffix(ext)
+        _follow_copy_mode(box, writer)
     # The non-native dialog's selection also changes from the keyboard and
     # selectNameFilter(). Qt does not emit filterSelected for all those paths.
     type_combo = box.findChild(QtWidgets.QComboBox, "fileTypeCombo")
@@ -2986,7 +3107,268 @@ def save_dialog(doc):
         box.filterSelected.connect(chosen)
     chosen(types[0][0])
     _save_size(box)             # lookaudit-1120 AB1
+    if native_save_as():
+        # SolidWorks' Save As is the Windows file box with its rows added; the Qt box above keeps the
+        # choices and runs Options..., Advanced and the type changes for it
+        return _NativeBox(box, types, options, advanced), types
     return box, types
+
+
+NATIVE_SAVE_AS = "NativeSaveAs"     # param, default on: the Windows Save As box (off: the Qt box)
+
+
+def native_save_as():
+    """Whether Save As shows the Windows file box (Windows only; FW_QT_SAVEAS=1 or the param off: the Qt box)."""
+    if os.environ.get("FW_QT_SAVEAS"):
+        return False
+    try:
+        from . import winsavedlg
+        return winsavedlg.AVAILABLE and _fw_params().GetBool(NATIVE_SAVE_AS, True)
+    except Exception as error:
+        _fw_log("saveas.py:native", error)
+        return False
+
+
+class _NativeBox(object):
+    """The Windows Save As box in place of the Qt box: the same calls as the QFileDialog that save_as and
+    the first-save box use (exec, selectedFiles, selectedNameFilter, setDirectory, selectFile), and every
+    other name (description, save_mode, include_refs, affix, show_pdf, part_save_year...) is the Qt box's,
+    which takes the rows' values back when Save is pressed. If the Windows box cannot be made, the Qt box shows."""
+    DESC, MODE, REFS, AFFIX_MODE, AFFIX, ADVANCED, SHOW_PDF, OPTIONS, OUTPUT_CS = range(1, 10)
+
+    def __init__(self, box, types, options, advanced):
+        self.__dict__.update(_box=box, _types=types, _options=options, _advanced=advanced, _files=[],
+                             _filter=None, _folder=None, _file=None, _used_qt=False, _dlg=None)
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["_box"], name)
+
+    def __setattr__(self, name, value):
+        if name.startswith("_fw_") or name in self.__dict__:
+            self.__dict__[name] = value
+        else:
+            setattr(self._box, name, value)
+
+    def setDirectory(self, folder):
+        self._box.setDirectory(folder)
+        self.__dict__["_folder"] = folder if isinstance(folder, str) else self._box.directory().absolutePath()
+
+    def selectFile(self, name):
+        self._box.selectFile(name)
+        self.__dict__["_file"] = name
+
+    def selectNameFilter(self, label):
+        self._box.selectNameFilter(label)
+
+    def selectedFiles(self):
+        return self._box.selectedFiles() if self._used_qt else list(self._files)
+
+    def selectedNameFilter(self):
+        return self._filter or self._box.selectedNameFilter()
+
+    def _file_name(self):
+        if self._file is not None:
+            return os.path.basename(self._file)
+        edit = self._box.findChild(QtWidgets.QLineEdit, "fileNameEdit")
+        return edit.text() if edit is not None else ""
+
+    def _sync(self):
+        """Show the rows the Qt box shows for the type picked (Options... only for a type with options...)."""
+        dlg, box = self._dlg, self._box
+        if dlg is None:
+            return
+        linked = not box.include_refs.isHidden()
+        dlg.hide(self.REFS, not linked)
+        dlg.hide(self.ADVANCED, self._advanced.isHidden())
+        refs_on = linked and dlg.checked(self.REFS)
+        dlg.hide(self.AFFIX_MODE, not refs_on)
+        dlg.hide(self.AFFIX, not refs_on)
+        dlg.hide(self.SHOW_PDF, box.show_pdf.isHidden())
+        dlg.hide(self.OPTIONS, self._options.isHidden())
+        dlg.hide(self.MODE, box.save_plain.isHidden())      # hidden for an export type (SW 2024 read)
+        dlg.hide(self.OUTPUT_CS, box.output_cs.isHidden())
+
+    def _item(self, cid, item):
+        """A save mode picked in the Windows box: the Qt box keeps it (a type change then leaves it alone)."""
+        box = self._box
+        if cid == self.MODE and item in (0, 1, 2):
+            button = box.save_mode.button(item)
+            if button is not None and not button.isChecked():
+                button.setChecked(True)
+        elif cid == self.AFFIX_MODE:
+            (box.add_suffix if item == 1 else box.add_prefix).setChecked(True)
+        elif cid == self.OUTPUT_CS and 0 <= item < box.output_cs.count():
+            box.output_cs.setCurrentIndex(item)
+
+    def _pick_type(self, index):
+        """A type picked in the Windows box: the Qt box follows (Options..., templates folder, Show PDF)."""
+        box, dlg = self._box, self._dlg
+        label = self._types[index][0]
+        before = box.directory().absolutePath()
+        box.selectNameFilter(label)
+        try:
+            box.filterSelected.emit(label)      # selectNameFilter does not say so; hooks listen to it
+        except Exception as error:
+            _fw_log("saveas.py:native type", error)
+        after = box.directory().absolutePath()
+        if after != before:
+            dlg.set_folder(after)       # a template type goes to the templates folder
+        dlg.set_default_ext(self._types[index][1][0])
+        self._sync()
+
+    def _button(self, cid):
+        box, dlg = self._box, self._dlg
+        if cid == self.OPTIONS:
+            before = box.selectedNameFilter()
+            self._options.click()
+            now = box.selectedNameFilter()
+            if now != before:           # STEP's Output as picks that Save as type
+                labels = [t[0] for t in self._types]
+                if now in labels:
+                    dlg.set_type(labels.index(now))
+                    dlg.set_default_ext(self._types[labels.index(now)][1][0])
+            self._sync()
+        elif cid == self.ADVANCED:
+            gone = []
+            mark = lambda: gone.append(True)        # noqa: E731
+            box.rejected.connect(mark)
+            try:
+                self._advanced.click()      # Advanced saves from its own box; the Save As box goes with it
+            finally:
+                box.rejected.disconnect(mark)
+            if gone:
+                dlg.close()
+
+    def _check(self, cid, on):
+        if cid == self.REFS:
+            self._box.include_refs.setChecked(on)
+        self._sync()
+
+    def exec(self):
+        from . import winsavedlg
+        box = self._box
+        types = self._types
+        labels = [t[0] for t in types]
+        current = box.selectedNameFilter()
+        index = labels.index(current) if current in labels else 0
+        folder = self._folder or box.directory().absolutePath()
+        dlg = winsavedlg.SaveDialog(tr("Save As"), [(t[0], t[1]) for t in types], index, folder,
+                                    self._file_name(), types[index][1][0])
+        dlg.add_edit(self.DESC, tr("Description:"), box.description.text())
+        dlg.add_radios(self.MODE, [(0, tr("Save as")), (1, tr("Save as copy and continue")),
+                                   (2, tr("Save as copy and open"))], max(0, box.save_mode.checkedId()))
+        dlg.add_check(self.REFS, tr("Include all referenced components"), box.include_refs.isChecked())
+        dlg.add_radios(self.AFFIX_MODE, [(0, tr("Add prefix")), (1, tr("Add suffix"))],
+                       1 if box.add_suffix.isChecked() else 0)
+        dlg.add_edit(self.AFFIX, "", box.affix.text())
+        dlg.add_button(self.ADVANCED, tr("Advanced"))
+        dlg.add_check(self.SHOW_PDF, tr("Show PDF after saving"), box.show_pdf.isChecked())
+        dlg.add_button(self.OPTIONS, tr("Options..."))
+        dlg.add_combo(self.OUTPUT_CS, [(i, box.output_cs.itemText(i)) for i in range(box.output_cs.count())],
+                      max(0, box.output_cs.currentIndex()), tr("Output Coordinate System:"))
+        linked = not box.include_refs.isHidden()
+        refs_on = linked and box.include_refs.isChecked()
+        for cid, hidden in ((self.REFS, not linked), (self.ADVANCED, self._advanced.isHidden()),
+                            (self.AFFIX_MODE, not refs_on), (self.AFFIX, not refs_on),
+                            (self.SHOW_PDF, box.show_pdf.isHidden()), (self.OPTIONS, self._options.isHidden()),
+                            (self.MODE, box.save_plain.isHidden()), (self.OUTPUT_CS, box.output_cs.isHidden())):
+            dlg.hide(cid, hidden)
+        dlg.on_type = self._pick_type
+        dlg.on_button = self._button
+        dlg.on_check = self._check
+        dlg.on_item = self._item
+        self.__dict__["_dlg"] = dlg
+        try:
+            owner = int(Gui.getMainWindow().winId())
+        except Exception:
+            owner = 0
+        try:
+            path = dlg.show(owner)
+        except Exception as error:
+            # the Windows box could not be made here: the Qt box, as before
+            _fw_log("saveas.py:native box", error)
+            self.__dict__["_dlg"] = None
+            self.__dict__["_used_qt"] = True
+            return box.exec()
+        finally:
+            for error in dlg.errors:
+                _fw_log("saveas.py:native box event", error)
+        self.__dict__["_dlg"] = None
+        if not path:
+            return 0
+        label = labels[dlg.result_index if dlg.result_index is not None and dlg.result_index < len(labels) else index]
+        box.selectNameFilter(label)
+        box.description.setText(dlg.value(self.DESC, box.description.text()) or "")
+        mode = dlg.value(self.MODE)
+        button = box.save_mode.button(mode if mode in (0, 1, 2) else 0)
+        if button is not None:
+            button.setChecked(True)
+        box.include_refs.setChecked(bool(dlg.value(self.REFS, False)) and not box.include_refs.isHidden())
+        (box.add_suffix if dlg.value(self.AFFIX_MODE) == 1 else box.add_prefix).setChecked(True)
+        box.affix.setText(dlg.value(self.AFFIX, "") or "")
+        box.show_pdf.setChecked(bool(dlg.value(self.SHOW_PDF, False)))
+        cs = dlg.value(self.OUTPUT_CS)
+        if cs is not None and 0 <= cs < box.output_cs.count():
+            box.output_cs.setCurrentIndex(cs)
+        self.__dict__.update(_files=[path], _filter=label)
+        return 1
+
+    exec_ = exec
+
+
+def _is_copy_type(writer):
+    """A Save as type that writes a copy in another format: the open model stays bound to its own file. An
+    assembly saved as a part is one too (SW 2024 read S7: the window stays the assembly)."""
+    return writer != "native" and writer not in TEMPLATE_WRITERS
+
+
+def _follow_copy_mode(box, writer):
+    """SolidWorks (SW 2024 read): another file format hides the save modes and the referenced-components rows
+    (an export never becomes the open document) and shows Output Coordinate System instead; the save mode picked
+    is kept and comes back with the model's own type."""
+    try:
+        export = _is_copy_type(writer)
+        for w in (box.save_plain, box.save_continue, box.save_open):
+            w.setVisible(not export)
+        linked = getattr(box, "_fw_linked", False)
+        box.include_refs.setVisible(linked and not export)
+        advanced = box.findChild(QtWidgets.QPushButton, "FW_SaveAsAdvanced")
+        if advanced is not None:
+            advanced.setVisible(linked and not export)
+        on = linked and not export and box.include_refs.isChecked()
+        for w in (box.add_prefix, box.add_suffix, box.affix):
+            w.setVisible(on)
+        cs = getattr(box, "output_cs", None)
+        if cs is not None:
+            shown = writer in CS_WRITERS
+            cs.setVisible(shown)
+            box.output_cs_label.setVisible(shown)
+    except Exception as error:
+        _fw_log("saveas.py:copy mode", error)
+
+
+def _output_cs_combo(box, doc):
+    """SolidWorks' Output Coordinate System drop-down for the export types that follow it: -- default -- and the
+    document's own coordinate systems (the same setting as System Options > Export)."""
+    box.output_cs_label = QtWidgets.QLabel(tr("Output Coordinate System:"), box)
+    box.output_cs = QtWidgets.QComboBox(box)
+    box.output_cs.setObjectName("FW_SaveAsOutputCS")
+    box.output_cs.addItem(CS_DEFAULT, "")
+    try:
+        for o in coordinate_systems(doc):
+            box.output_cs.addItem(o.Label, o.Label)
+    except Exception as error:
+        _fw_log("saveas.py:output cs", error)
+    box.output_cs.setCurrentIndex(max(0, box.output_cs.findData(paths.params().GetString(OUTPUT_CS, ""))))
+    box.output_cs.setVisible(False)
+    box.output_cs_label.setVisible(False)
+
+
+def _keep_output_cs(box, writer):
+    """The Output Coordinate System picked in Save As, kept as System Options > Export keeps it."""
+    cs = getattr(box, "output_cs", None)
+    if cs is not None and writer in CS_WRITERS:
+        paths.params().SetString(OUTPUT_CS, cs.currentData() or "")
 
 
 def _open_elsewhere(doc, path):
@@ -3042,7 +3424,8 @@ def _restore_dialog_description(doc, source, pending):
         App.Console.PrintWarning("FreeCAD: Could not restore the document description. Please check it.\n")
 
 
-def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepted=None, _first_writer=None):
+def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepted=None, _first_writer=None,
+            export=False):
     """Save As: shows the box (or uses path and the type label, for checks) and writes the file.
     mode: "save", "copy" (Save as copy and continue) or "copy_open" (Save as copy and open); refs: (prefix,
     suffix) for Include all referenced components (both given by the box when it is shown).
@@ -3058,9 +3441,13 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepte
         owner = doc.Name
         if _accepted is None:
             box, types = save_dialog(doc)
+            if export:
+                _preset_export(box, types)
             initial_description = box.description.text()
             if not box.exec():
                 return None
+            if export:
+                _remember_export(box.selectedNameFilter(), types)
         else:
             # The first-save dialog already ran. Preserve the originally
             # displayed description, not the submitted value as a new default.
@@ -3080,6 +3467,11 @@ def save_as(doc=None, path=None, label=None, mode="save", refs=None, *, _accepte
             return None
         part_save_year = getattr(box, "part_save_year", None)
         mode = ("save", "copy", "copy_open")[mode_id]
+        chosen_entry = next((t for t in types if t[0] == label), None)
+        if chosen_entry is not None:
+            _keep_output_cs(box, chosen_entry[2])
+            if _is_copy_type(chosen_entry[2]) and mode == "save":
+                mode = "copy"           # the save modes are hidden for an export: it is a copy
         if box.include_refs.isChecked():
             refs = (box.affix.text() if box.add_prefix.isChecked() else "",
                     box.affix.text() if box.add_suffix.isChecked() else "")
@@ -4045,12 +4437,16 @@ def open_dialog():
     every = sorted({e for _l, exts in types for e in exts})
     # fh196: SolidWorks lists All Files last, and its Open starts on its own files (SOLIDWORKS Files), here FreeCAD
     # Files; the type picked last is kept after that (open124)
-    filters = [t[0] for t in types] + ["All readable files (%s)" % " ".join("*." + e for e in every), "All Files (*.*)"]
+    # short type names, as Save As shows them (3MF, DXF, DWG...)
+    filters = [type_label(t[0]) for t in types] + [
+        "All readable files (%s)" % " ".join("*." + e for e in every), "All Files (*.*)"]
     box.setNameFilters(filters)
     box.selectNameFilter(next((f for f in filters if f.startswith("FreeCAD Files")), filters[0]))
     # open124: SolidWorks keeps the file type picked last (the folder is kept already)
     try:
         last = paths.params().GetString(OPEN_FILTER, "")
+        if last not in filters:
+            last = type_label(last)         # kept before the short names: "Dxf (*.dxf)" -> "DXF (*.dxf)"
         if last in filters:
             box.selectNameFilter(last)
         box.filterSelected.connect(lambda f: paths.params().SetString(OPEN_FILTER, f))
@@ -4202,7 +4598,218 @@ def open_dialog():
     box.accepted.connect(lambda: _remember_choices(box))
     _follow_import_options(box)
     _open_size(box)             # startup-1120 N6
+    if native_open():
+        # SolidWorks' Open is the Windows file box with its rows added; the Qt box above keeps the choices
+        return _NativeOpenBox(box, box.nameFilters(), refs)
     return box
+
+
+NATIVE_OPEN = "NativeOpen"      # param, default on: the Windows Open box (off: the Qt box)
+
+
+def native_open():
+    """Whether Open shows the Windows file box (Windows only; FW_QT_OPEN=1 or the param off: the Qt box)."""
+    if os.environ.get("FW_QT_OPEN"):
+        return False
+    try:
+        from . import winsavedlg
+        return winsavedlg.AVAILABLE and _fw_params().GetBool(NATIVE_OPEN, True)
+    except Exception as error:
+        _fw_log("saveas.py:native open", error)
+        return False
+
+
+class _NoPreview(object):
+    """The hidden Qt box's preview while the Windows box is up: Windows shows its own preview pane, so the
+    saved model is not drawn for each file clicked."""
+    def show_model(self, _path):
+        return True
+
+    def __getattr__(self, _name):
+        return lambda *_a, **_k: None
+
+
+class _NativeOpenBox(object):
+    """The Windows Open box in place of the Qt box, as _NativeBox is for Save As: exec, selectedFiles,
+    setDirectory and selectFile are its own; every other name (mode, configurations, display_states, speedpak,
+    skip_hidden, read_only, previous_version...) is the hidden Qt box's, which takes the rows' values when
+    Open is pressed. The file clicked runs the Qt box's own picking (Mode list, configurations, display states,
+    References..., Options...), and the rows follow it. Quick Filter has no place in the Windows box (Windows
+    no longer filters its list for a program), so it is left out there; the Qt box keeps it (NativeOpen off)."""
+    MODE, CONFIG, STATE, REFS, SPEEDPAK, SKIP, OPTIONS, OPEN_AS = range(21, 29)
+    OPEN, OPEN_READ_ONLY, PREVIOUS = 0, 1, 2
+
+    def __init__(self, box, filters, refs):
+        d = self.__dict__
+        d.update(_n_box=box, _n_filters=list(filters), _n_refs=refs, _n_files=[], _n_folder=None, _n_file=None,
+                 _n_used_qt=False, _n_dlg=None, _n_lists={})
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["_n_box"], name)
+
+    def __setattr__(self, name, value):
+        if name in self.__dict__:
+            self.__dict__[name] = value
+        else:
+            setattr(self._n_box, name, value)
+
+    def setDirectory(self, folder):
+        self._n_box.setDirectory(folder)
+        self.__dict__["_n_folder"] = folder if isinstance(folder, str) else self._n_box.directory().absolutePath()
+
+    def selectFile(self, name):
+        self._n_box.selectFile(name)
+        self.__dict__["_n_file"] = name
+
+    def selectedFiles(self):
+        return self._n_box.selectedFiles() if self._n_used_qt else list(self._n_files)
+
+    # ------------------------------------------------------------ rows <- the hidden Qt box
+    @staticmethod
+    def _combo_items(combo):
+        return [combo.itemText(i) for i in range(combo.count())]
+
+    def _fill(self, cid, combo):
+        """A Windows combo box shows the Qt combo's items and current item."""
+        items = self._combo_items(combo)
+        self._n_lists[cid] = items
+        if self._n_dlg is not None:
+            self._n_dlg.set_items(cid, list(enumerate(items)), max(0, combo.currentIndex()))
+
+    def _sync(self):
+        box, dlg = self._n_box, self._n_dlg
+        if dlg is None:
+            return
+        self._fill(self.MODE, box.mode)
+        self._fill(self.CONFIG, box.configurations)
+        self._fill(self.STATE, box.display_states)
+        dlg.hide(self.CONFIG, box.configurations.isHidden())
+        dlg.hide(self.STATE, box.display_states.isHidden())
+        dlg.hide(self.REFS, self._n_refs.isHidden())
+        dlg.hide(self.SPEEDPAK, box.speedpak.isHidden())
+        dlg.hide(self.SKIP, box.skip_hidden.isHidden())
+        dlg.hide(self.OPTIONS, box.import_options.isHidden())
+
+    def _picked(self, path):
+        """A file clicked in the Windows list: the Qt box's own picking, then the rows follow it."""
+        box = self._n_box
+        box._fw_picked = path or ""
+        _open_file_picked(box, path or "")
+        _follow_import_options(box)
+        self._sync()
+
+    def _qt_files(self):
+        # The Qt box's helpers (References..., Show previous versions, import options) read its selection
+        path = self._n_box._fw_picked if os.path.isfile(getattr(self._n_box, "_fw_picked", "") or "") else ""
+        return [path] if path else []
+
+    def _type(self, index):
+        box = self._n_box
+        if 0 <= index < len(self._n_filters):
+            label = self._n_filters[index]
+            box.selectNameFilter(label)
+            try:
+                box.filterSelected.emit(label)      # remembers it (open124) and follows import options
+            except Exception as error:
+                _fw_log("saveas.py:native open type", error)
+        self._sync()
+
+    def _item(self, cid, item):
+        box = self._n_box
+        combo = {self.MODE: box.mode, self.CONFIG: box.configurations, self.STATE: box.display_states}.get(cid)
+        if combo is not None and 0 <= item < combo.count():
+            combo.setCurrentIndex(item)
+            if cid == self.CONFIG:
+                self._fill(self.STATE, box.display_states)      # the states of that configuration
+
+    def _check(self, cid, on):
+        box = self._n_box
+        {self.SPEEDPAK: box.speedpak, self.SKIP: box.skip_hidden}.get(cid, QtWidgets.QCheckBox()).setChecked(on)
+
+    def _button(self, cid):
+        if cid == self.REFS:
+            self._n_refs.click()
+        elif cid == self.OPTIONS:
+            self._n_box.import_options.click()
+
+    # ------------------------------------------------------------ show
+    def exec(self):
+        from . import winsavedlg
+        box = self._n_box
+        filters = self._n_filters
+        current = box.selectedNameFilter()
+        index = filters.index(current) if current in filters else 0
+        folder = self._n_folder or box.directory().absolutePath()
+        types = [(f, tuple(re.findall(r"\*\.([\w]+|\*)", f)) or ("*",)) for f in filters]
+        dlg = winsavedlg.OpenDialog("Open", types, index, folder,
+                                    os.path.basename(self._n_file) if self._n_file else "")
+        real_preview, box.preview = box.preview, _NoPreview()
+        dlg.add_combo(self.MODE, list(enumerate(self._combo_items(box.mode))), max(0, box.mode.currentIndex()),
+                      "Mode:")
+        dlg.add_check(self.SPEEDPAK, "Use Speedpak", box.speedpak.isChecked())
+        dlg.add_check(self.SKIP, "Do not load hidden components", box.skip_hidden.isChecked())
+        dlg.add_combo(self.CONFIG, list(enumerate(self._combo_items(box.configurations))), 0, "Configuration:")
+        dlg.add_combo(self.STATE, list(enumerate(self._combo_items(box.display_states))), 0, "Display State:")
+        dlg.add_button(self.REFS, "References...")
+        dlg.add_button(self.OPTIONS, "Options...")
+        dlg.add_open_dropdown(self.OPEN_AS, [(self.OPEN, "Open"), (self.OPEN_READ_ONLY, "Open Read-only"),
+                                             (self.PREVIOUS, "Show previous versions")])
+        for cid, hidden in ((self.CONFIG, True), (self.STATE, True), (self.REFS, True),
+                            (self.SPEEDPAK, box.speedpak.isHidden()), (self.SKIP, box.skip_hidden.isHidden()),
+                            (self.OPTIONS, box.import_options.isHidden())):
+            dlg.hide(cid, hidden)
+        dlg.on_selection = self._picked
+        dlg.on_type = self._type
+        dlg.on_item = self._item
+        dlg.on_check = self._check
+        dlg.on_button = self._button
+        box.selectedFiles = self._qt_files          # the Qt box's helpers see the file clicked in the Windows box
+        self.__dict__["_n_dlg"] = dlg
+        try:
+            owner = int(Gui.getMainWindow().winId())
+        except Exception:
+            owner = 0
+        try:
+            first = dlg.show(owner)
+        except Exception as error:
+            _fw_log("saveas.py:native open box", error)
+            self.__dict__.update(_n_dlg=None, _n_used_qt=True)
+            del box.selectedFiles
+            box.preview = real_preview
+            return box.exec()
+        finally:
+            for error in dlg.errors:
+                _fw_log("saveas.py:native open box event", error)
+        self.__dict__["_n_dlg"] = None
+        files = list(dlg.result_paths) if first else []
+        if not files:
+            del box.selectedFiles
+            return 0
+        if len(files) == 1:
+            self._picked(files[0])      # the rows of the file opened (a name typed was never clicked)
+            for cid, combo in ((self.MODE, box.mode), (self.CONFIG, box.configurations),
+                               (self.STATE, box.display_states)):
+                item = dlg.value(cid)
+                if item is not None and 0 <= item < combo.count() and \
+                        self._n_lists.get(cid, self._combo_items(combo)) == self._combo_items(combo):
+                    combo.setCurrentIndex(item)
+        box.speedpak.setChecked(bool(dlg.value(self.SPEEDPAK, False)))
+        box.skip_hidden.setChecked(bool(dlg.value(self.SKIP, False)))
+        box.selectedFiles = lambda: list(files)
+        how = dlg.value(self.OPEN_AS, self.OPEN)
+        box.read_only = how in (self.OPEN_READ_ONLY, self.PREVIOUS)
+        if how == self.PREVIOUS:
+            dlgv = PreviousVersionsDialog(files[0], Gui.getMainWindow())
+            if not (dlgv.versions and dlgv.exec() and dlgv.chosen):
+                del box.selectedFiles
+                return 0
+            box.previous_version = dlgv.chosen
+        self.__dict__["_n_files"] = files
+        remember_folder(files[0])
+        box.accept()            # the Qt box's accepted hooks (the choices kept for the files)
+        return 1
+
+    exec_ = exec
 
 
 OPEN_SIZE = "OpenDialogSize"
@@ -4709,12 +5316,10 @@ def missing_parts(path):
     import zipfile
     try:
         with zipfile.ZipFile(path) as z:
-            names = set(z.namelist())
-            xml = z.read("Document.xml").decode("utf-8", "replace")
+            # dmgbrep r3 (review S1): the same rule as damage() (XLink* skipped, names unescaped, UTF-8 zip names)
+            return missing_entries(zip_names(z), z.read("Document.xml"))
     except Exception:
         return []
-    wanted = re.findall(r'<(?!XLink\b)\w+\b[^>]*?\sfile="([^"]+)"', xml)
-    return sorted({w for w in wanted if w and w not in names})
 
 
 def _tell_missing_parts(path, doc=None):
@@ -5029,6 +5634,10 @@ def _open_file(path, mode="Resolved", speedpak=False, skip_hidden=False, *, conf
                 got = importlib.import_module(name).open(path)
             except Exception as e:
                 error = error_here = e
+        if name == "importFreeWorksCAD" and error_here is None and \
+                got is getattr(importlib.import_module(name), "QUEUED", ()):
+            # opennest r1: another file is opening; this one opens (and is named) when that one is done
+            return None
         new = set(App.listDocuments()) - before
         if not new and name == "importDXF" and got is None and error_here is None:
             # fh166: Cancel in the DXF Import box: nothing is opened and nothing is said (it said the file could
@@ -5036,7 +5645,12 @@ def _open_file(path, mode="Resolved", speedpak=False, skip_hidden=False, *, conf
             return None
         if not new:
             continue
-        doc = App.getDocument(new.pop())
+        # opennest r1: the document the reader returned (another may have opened meanwhile), else the new one
+        try:
+            mine = got.Name if isinstance(got, App.Document) else None
+        except Exception:
+            mine = None
+        doc = App.getDocument(mine if mine in new else new.pop())
         if name == "importDXF":
             _close_import_step("DXF Post-processing")
         if not doc.Objects:
@@ -5464,6 +6078,72 @@ def _tell_not_opened(failed):
         _fw_log("saveas.py:not-opened", _fw_err)
 
 
+EXPORT_TYPE = "LastExportType"      # param: the Save as type the Export button last wrote (its name before " (")
+
+
+def _export_label(types):
+    """Export's first type: the one last exported to, else STL (SolidWorks' usual export), else the first
+    type that is not FreeCAD's own document."""
+    want = _fw_params().GetString(EXPORT_TYPE, "STL")
+    for t in types:
+        if t[0].partition(" (")[0] == want:
+            return t[0]
+    for t in types:
+        if t[2] == "stl":
+            return t[0]
+    return next((t[0] for t in types if t[2] not in ("native",) and t[2] not in TEMPLATE_WRITERS), types[0][0])
+
+
+def _preset_export(box, types):
+    """Export opens Save As set to export: the last export type and Save as copy and continue, so the model
+    stays bound to its own file. The whole part or assembly is written; nothing has to be picked first."""
+    label = _export_label(types)
+    box.selectNameFilter(label)
+    try:
+        box.filterSelected.emit(label)
+    except Exception as error:
+        _fw_log("saveas.py:export preset", error)
+    box.save_continue.setChecked(True)
+
+
+def _remember_export(label, types):
+    entry = next((t for t in types if t[0] == label), None)
+    if entry is not None and entry[2] != "native" and entry[2] not in TEMPLATE_WRITERS:
+        _fw_params().SetString(EXPORT_TYPE, label.partition(" (")[0])
+
+
+class ExportCommand:
+    """File > Export / the Export button: FreeCAD's own Export wrote only the objects picked first ("Select
+    the objects to export") in its own box. SolidWorks exports the whole part or assembly from Save As, so
+    Export opens Save As set to the last export type (STL first) and Save as copy and continue."""
+    def GetResources(self):
+        return {"MenuText": "Export...", "Pixmap": "document-save-as",
+                "ToolTip": "Saves the whole part, assembly or drawing as another file type (STL, STEP, IGES...).",
+                "CmdType": "ForEdit"}
+
+    def Activated(self):
+        doc = App.ActiveDocument
+        if doc is None:
+            return
+        source = doc.FileName
+
+        def run():
+            try:
+                from . import scratchdoc
+                if App.ActiveDocument is not doc or not scratchdoc.is_open(doc) or doc.FileName != source:
+                    App.Console.PrintWarning("FreeCAD: the document changed. Choose Export again.\n")
+                    return
+                save_as(doc, export=True)
+            except Exception as error:
+                _fw_log("saveas.py:ExportCommand", error)
+                App.Console.PrintError("FreeCAD: Export: %s\n" % error)
+
+        QtCore.QTimer.singleShot(0, run)
+
+    def IsActive(self):
+        return App.ActiveDocument is not None
+
+
 class SaveAsCommand:
     def GetResources(self):
         return {"MenuText": "Save As...", "Pixmap": "document-save-as",
@@ -5744,6 +6424,45 @@ def _opened_clean(doc):
 
 # ---------------------------------------------------------------- dmg151: a damaged file opens read-only
 _OBJECT = re.compile(r'<Object\s+type="[^"]*"\s+name="([^"]+)"')
+_LISTED_FILE = re.compile(rb'<(\w+)\b[^>]*?\sfile="([^"]+)"')   # <Part ... file="Pad.Shape.brp"/>, element maps, included files
+
+
+def zip_names(z):
+    """dmgbrep r2: the zip's entry names as FreeCAD wrote them. FreeCAD writes UTF-8 names without the zip UTF-8 flag
+    (0x800), so zipfile reads them as cp437 ("cafe\u0301" -> mojibake); turn those back into UTF-8 (review D3)."""
+    out = set()
+    for info in z.infolist():
+        name = info.filename
+        if not info.flag_bits & 0x800:
+            try:
+                name = name.encode("cp437").decode("utf-8")
+            except UnicodeError:
+                pass
+        out.add(name)
+    return out
+
+
+def missing_entries(names, xml):
+    """dmgbrep: the files Document.xml names (shapes, element maps, included files) that the zip does not hold,
+    sorted. names = zip_names(z). A regex over the bytes already read plus the zip's name list: no parse, no extra
+    file read (~5 ms average over 46 FreeCAD example files).
+    r2 (review D1-D3): <XLink*> file="..." names ANOTHER document (a link to another file), never a zip entry: skipped;
+    attribute values are XML-escaped ("a &amp; b.txt"): unescaped before comparing; zip names fixed by zip_names()."""
+    from xml.sax.saxutils import unescape
+    have = set(names)
+    want = set()
+    for tag, value in _LISTED_FILE.findall(xml):
+        if tag.startswith(b"XLink"):
+            continue
+        want.add(unescape(value.decode("utf-8", "replace"), {"&quot;": '"', "&apos;": "'"}))
+    return sorted(want - have)
+
+
+def _missing_text(missing):
+    shown = ", ".join(missing[:4]) + (", ..." if len(missing) > 4 else "")
+    return ("%d of its saved shape files %s missing (%s)" % (len(missing), "is" if len(missing) == 1 else "are", shown)
+            if any(m.lower().endswith((".brp", ".brep")) for m in missing)
+            else "%d of the files it lists %s missing (%s)" % (len(missing), "is" if len(missing) == 1 else "are", shown))
 
 
 def damage(path):
@@ -5754,9 +6473,11 @@ def damage(path):
     import xml.etree.ElementTree as ET
     try:
         with zipfile.ZipFile(path) as z:
-            if "Document.xml" not in z.namelist():
+            names = z.namelist()
+            if "Document.xml" not in names:
                 return 0, "it has no Document.xml"
             xml = z.read("Document.xml")
+            names = zip_names(z)
     except Exception as error:
         return 0, "it could not be read (%s)" % error
     try:
@@ -5767,13 +6488,39 @@ def damage(path):
         listed = re.search(r'<Objects\s+Count="(\d+)"', text)      # the count comes before the list
         return max(named, int(listed.group(1)) if listed else 0, 1), "its Document.xml is cut off or damaged"
     objects = root.find("Objects")
+    # dmgbrep: Document.xml whole, but a shape file it names is not in the zip (FreeCAD then reads every object and
+    # shows the shape empty or rebuilds it, with only a Report view line): damaged, like a cut-off file
+    missing = missing_entries(names, xml)
     if objects is None:
-        return 0, ""
+        return 0, (_missing_text(missing) if missing else "")
     try:
         count = int(objects.get("Count", "0"))
     except ValueError:
         count = len(objects.findall("Object"))
-    return count, ""
+    return count, (_missing_text(missing) if missing else "")
+
+
+def _quick_whole(path):
+    """speed053l: the object count of a whole Document.xml, without building its tree (ElementTree built ~50 ms
+    of tree per open of a 41-object part just to read one count); None when it is not whole: then damage()
+    decides. Whole = every file it names is in the zip, it ends with </Document>, and expat, with no handlers,
+    reads it to the end: the same well-formedness test ElementTree makes (both are expat), so a file garbled in
+    the middle that FreeCAD still reads (FreeCAD 1.1.4 skips the junk) is caught as before (053l r2; damaged-file
+    gate rows docxml_garbled*)."""
+    import zipfile
+    from xml.parsers import expat
+    try:
+        with zipfile.ZipFile(path) as z:
+            data = z.read("Document.xml")       # zipfile checks the entry's CRC
+            if missing_entries(zip_names(z), data):
+                return None         # dmgbrep: a listed shape file is missing: damage() decides and says so
+        if not data.rstrip().endswith(b"</Document>"):
+            return None
+        expat.ParserCreate().Parse(data, True)  # raises ExpatError where ElementTree raises ParseError
+        listed = re.search(rb'<Objects\s+Count="(\d+)"', data)
+        return int(listed.group(1)) if listed else None
+    except Exception:
+        return None
 
 
 def listed_objects(path):
@@ -5848,6 +6595,14 @@ def _module_loads(module):
         return False
 
 
+def _quick_open_on():
+    """Mod/FreeWorks QuickOpenCheck (default on): skip the full Document.xml parse for a whole file."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("QuickOpenCheck", True)
+    except Exception:
+        return True
+
+
 def _opened_damaged(doc):
     """SolidWorks refuses a corrupt file and says so. FreeCAD opened a .FCStd whose Document.xml was missing or
     cut off as an empty or partial part with only a Report view line, and Save then wrote that over the whole
@@ -5856,8 +6611,13 @@ def _opened_damaged(doc):
     path = _READ_FROM.pop(doc.Name, "") or getattr(doc, "FileName", "") or ""
     if not path.lower().endswith(".fcstd") or not os.path.isfile(path):
         return
-    expected, why = damage(path)
     read = len(doc.Objects)
+    partial = bool(getattr(doc, "Partial", False))
+    quick = _quick_whole(path) if _quick_open_on() else None
+    if quick is not None and (read >= quick or partial):
+        _opened_newer(doc, path)        # the usual case: whole file, everything read
+        return
+    expected, why = damage(path)
     # fh186: a part a drawing or assembly needs is loaded only in part (FreeCAD's partial loading: only the
     # objects it links to), so fewer items than the file has is not damage; SolidWorks opens it quietly
     partial = bool(getattr(doc, "Partial", False))
@@ -5885,7 +6645,7 @@ def workbench_text(doc, missing):
     parts = ["the %s workbench (%s)" % (m, ", ".join(n[:6]) + (", ..." if len(n) > 6 else "")) for m, n in sorted(missing.items())]
     return ("%s is not damaged, but it uses objects from %s, which is not installed or did not load, so FreeCAD "
             "could not open those objects.\n\nIt was opened read-only so that Save cannot drop them from the file. "
-            "Install the workbench (Tools > Addon manager) and open the file again, or use File > Save As to keep "
+            "Install the workbench (Tools > Add-Ins..., then Addon Manager...) and open the file again, or use File > Save As to keep "
             "the rest under a new name." % (name, " and ".join(parts)))
 
 
@@ -6017,9 +6777,26 @@ def install_drop():
     if app is None:
         return None
     f = _DropOpens(app)
-    app.installEventFilter(f)
+    if not _shared_drop(f):
+        app.installEventFilter(f)
     _DROP.append(f)
     return f
+
+
+def _shared_drop(f):
+    """speed053b: file drops ride on the add-on's one application filter (events.py) instead of a QApplication filter
+    of their own, which every Qt event in FreeCAD went through (see pmkeys._shared_filter). Drag and drop events only.
+    Switch: Mod/FreeWorks SharedEventFilters (default on). True when registered there."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SharedEventFilters", True):
+            return False
+        from . import events
+        events.register("saveas.dropopens", (QtCore.QEvent.DragEnter, QtCore.QEvent.DragMove, QtCore.QEvent.Drop),
+                        f.eventFilter, first=True)
+        return True
+    except Exception as _fw_err:
+        _fw_log("saveas.py:shared drop", _fw_err)
+        return False
 
 
 def install_smart_save():
@@ -6051,6 +6828,7 @@ def install_smart_save():
 
 def register():
     Gui.addCommand("SWStyle_SaveAs", SaveAsCommand())
+    Gui.addCommand("SWStyle_Export", ExportCommand())
     Gui.addCommand("SWStyle_Open", OpenCommand())
     try:
         install_smart_save()

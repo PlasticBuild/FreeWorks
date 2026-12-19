@@ -437,6 +437,12 @@ class FileSearch(QtWidgets.QFrame):
             return True
         return False
 
+    def closeEvent(self, event):
+        # crashclass-r1: stop filtering the child search box before Qt deletes the popup (WA_DeleteOnClose)
+        from . import deleteguard
+        deleteguard.drop_filters(self, getattr(self, "box", None))
+        super().closeEvent(event)
+
     def open_current(self):
         item = self.list.currentItem()
         if item is None:
@@ -1195,7 +1201,7 @@ OWN_KEYS = ("A", "D", "N", "Y")
 def single_keys():
     from . import keys
     out = set(OWN_KEYS)
-    for _, key in keys.KEYS:
+    for _, key in keys.effective_keys():
         if key and "," not in key:
             out.add(QtGui.QKeySequence(key).toString())
     return out
@@ -1216,7 +1222,7 @@ def drop_copies(widget=None):
     except Exception as _fw_err:
         _fw_log("swkeys.py:drop-overrides", _fw_err)
         moved = {}
-    for name, key in list((n, k) for n, k in keys.KEYS if n not in moved) + list(moved.items()):
+    for name, key in list((n, k) for n, k in keys.effective_keys() if n not in moved) + list(moved.items()):
         if not key:
             continue
         try:
@@ -1235,6 +1241,26 @@ def drop_copies(widget=None):
     return cleared
 
 
+def _user_sequences():
+    """keyguard-1218: commands with a two-key sequence the user set themselves. FreeCAD's shortcut list
+    holds only keys someone changed: the look writes only its own commands (keys.KEYS, kept ones
+    excepted), so any other entry, and a kept one, is the user's."""
+    try:
+        from . import keys, style
+        if not style._keyguard_on(App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks")):
+            return set()
+        own = dict(keys.KEYS)
+        kept = style.user_shortcuts_kept()
+        out = set()
+        for kind, name, key in style._contents(keys.SHORTCUT):
+            if kind == "String" and "," in (key or "") and (name not in own or name in kept):
+                out.add(name)
+        return out
+    except Exception as _fw_err:
+        _fw_log("swkeys.py:user-sequences", _fw_err)
+        return set()
+
+
 def drop_sequences(widget=None):
     """FreeCAD's two-key sequences (W, 1 for a workbench, T, 1 for the tree...) make Qt hold a
     plain SolidWorks key back to wait for the second one. Takes those sequences off. Returns the
@@ -1243,11 +1269,14 @@ def drop_sequences(widget=None):
     if widget is None:
         return []
     singles = single_keys()
+    kept = _user_sequences()
     cleared = []
     for action in widget.findChildren(QtGui.QAction):
         seq = action.shortcut()
         if seq.count() < 2:
             continue
+        if action.objectName() in kept:
+            continue        # keyguard-1218: the user's own two-key sequence stays
         first = QtGui.QKeySequence(seq[0]).toString()
         if first in singles:
             if action.objectName():

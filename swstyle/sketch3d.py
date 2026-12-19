@@ -20,6 +20,15 @@ from . import editobj
 _FW_SEEN = set()
 
 
+
+def _space_handle_sw():
+    """Switch Mod/Sketcher/General FwSpaceHandleAtStart (default on): the 3D Line tool's plane handle
+    sits at the segment's start as in SolidWorks, not at the pointer."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool("FwSpaceHandleAtStart", True)
+    except Exception:
+        return True
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -2737,7 +2746,24 @@ if GUI:
             p = self.cursor_pos
             if p is None or self.tool is None:
                 return
-            x, y = self.cursor()
+            sw_anchor = _space_handle_sw() and hasattr(self.tool, "chain")
+            if sw_anchor:
+                # SolidWorks 2024 (snap read 03, 3D-2): no handle before the first click; after it the
+                # handle sits at the line's start and stays there while the pointer moves.
+                try:
+                    start = self.tool.prev() if self.tool.chain else None
+                except Exception:
+                    start = None
+                if start is None:
+                    return
+                p = start
+                try:
+                    sp = self.to_screen(p)
+                    x, y = (sp[0], sp[1]) if sp is not None else self.cursor()
+                except Exception:
+                    x, y = self.cursor()
+            else:
+                x, y = self.cursor()
             size = 30.0 * self.ratio * self.world_per_px(x, y, p)
             if size <= 0:
                 return
@@ -6409,7 +6435,8 @@ def make_sketch_plane(s, refs, size=None, how=None):
 # =================================================================== tools
 def _fmt(value):
     try:
-        return App.Units.Quantity(value, App.Units.Length).UserString
+        from . import pmlength
+        return pmlength.doc_length_text(value)   # T3: the part's unit (MKS: 0.06 m, not 63.43 mm)
     except Exception:
         return "%.2f mm" % value
 

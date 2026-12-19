@@ -749,6 +749,28 @@ def _refresh(sketch, update_gui=True):
         _fw_log("sketchtoolpm.py:306", _fw_err)
 
 
+def elsewhere(page):
+    """toolpage r2: the user switched to another document window while this tool page's sketch is still being
+    edited in its own window. The page stays (SolidWorks keeps the PropertyManager of the window behind) and comes
+    back with that window. Param ToolPageKeepsPane."""
+    try:
+        from . import paths
+        if not paths.params().GetBool("ToolPageKeepsPane", True):
+            return False
+        sketch = getattr(page, "sketch", None)
+        if sketch is None:
+            return False
+        doc = sketch.Document
+        front = Gui.ActiveDocument
+        if front is None or front.Document is doc:
+            return False
+        own = Gui.getDocument(doc.Name)
+        edit = own.getInEdit() if own is not None else None
+        return edit is not None and getattr(edit, "Object", None) is sketch
+    except Exception:
+        return False
+
+
 class _Host(QtCore.QObject):
     """Shows one page at a time in the left pane and closes it when the sketch closes."""
 
@@ -823,6 +845,20 @@ class _Host(QtCore.QObject):
 
     def _check(self):
         page = self.page
+        if page is not None and alive(page) and elsewhere(page):
+            # another document window is in front; the sketch is still open in its own. That window
+            # shows its tree; the page comes back with the sketch's window (toolpage r2).
+            pane = self.pane
+            if pane is not None and alive(pane) and pane.current_name() == PAGE:
+                pane.select_name("Model")
+            self.away = True
+            return
+        if getattr(self, "away", False):
+            self.away = False
+            pane = self.pane
+            if page is not None and alive(page) and pane is not None and alive(pane) \
+                    and pane.pages.get(PAGE) is page and pane.current_name() != PAGE:
+                pane.select_name(PAGE)
         if page is None:
             self.timer.stop()
             return

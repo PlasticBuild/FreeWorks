@@ -86,6 +86,12 @@ def _targets(shell):
         # Only the controls still in the bar should be hidden or restored.
         layout = bar.layout()
         layouts = [layout] + layout.findChildren(QtWidgets.QLayout) if layout is not None else []
+        try:        # statusslots: the right-end items sit in their own container's row
+            from . import statusslots
+            if statusslots.layout() is not None:
+                layouts.append(statusslots.layout())
+        except Exception:
+            pass
         for name in STATUS_HIDE:
             for w in bar.findChildren(QtWidgets.QWidget, name):
                 if any(row.indexOf(w) >= 0 for row in layouts):

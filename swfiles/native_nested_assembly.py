@@ -7,6 +7,7 @@ from pathlib import Path, PureWindowsPath
 
 from . import msg, params, warn
 from . import native_mates
+from . import review053
 
 
 def has_subassembly(root):
@@ -154,6 +155,8 @@ def open_tree(doc, root, path, read_tree_api, *, copied=None, pin_source=True, r
         found = {child.path: child.path for child, _matrix in leaves}
     bodies = {}
     nested_definitions = {}
+    guard = review053.on("assemblies")
+    checked_slots = {}
     subassemblies = []
     hierarchy_count = 0
     placed = 0
@@ -188,10 +191,22 @@ def open_tree(doc, root, path, read_tree_api, *, copied=None, pin_source=True, r
             if local is None:
                 missing += 1
                 continue
-            key = (os.path.normcase(os.path.realpath(local)), occurrence.config_id)
+            config = occurrence.config_id
+            if guard and copied is None:
+                # review053: zero in the inline tree can accompany a named configuration.
+                # Match the flat reader for that case and keep distinct names apart.
+                if not adapter._slot_agrees(checked_slots, local, occurrence.config_name, config):
+                    from .sldasm import fcbridge
+                    fcbridge.note_dropped(doc, f"{name}: configuration {occurrence.config_name!r} "
+                                               f"cannot be verified in slot {config}")
+                    missing += 1
+                    continue
+                if not config and occurrence.config_name:
+                    config = occurrence.config_name
+            key = (os.path.normcase(os.path.realpath(local)), config)
             if key not in bodies:
                 try:
-                    result = adapter._part_body(doc, local, read_tree_api, configuration=occurrence.config_id)
+                    result = adapter._part_body(doc, local, read_tree_api, configuration=config)
                 except Exception as exc:
                     warn(f"{occurrence.name}: {exc}")
                     result = None
@@ -213,6 +228,16 @@ def open_tree(doc, root, path, read_tree_api, *, copied=None, pin_source=True, r
         _verify_copied_sources(copied)
         if missing or len(bodies) != 2 or any(not result or result[1] != "tree" for result in bodies.values()):
             raise ValueError("The renamed native component feature trees did not reconstruct")
+    unresolved = False
+    if guard:
+        from .sldasm import fcbridge
+        subfiles = set()
+        unresolved = copied is None and adapter._unresolved_subassembly(root, path, subfiles)
+        if missing or unresolved:
+            fcbridge.mark_incomplete(doc)
+        elif copied is None:
+            fcbridge.remember_component_files(doc, path, found, subfiles)
+        fcbridge.report_dropped(doc, missing)
     doc.Meta = {**dict(doc.Meta), "FreeWorksSource":os.path.abspath(path), "FreeWorksSourceKind":"sldasm"}
     if copied is not None:
         from .native_nested_copy_save import MARKER, SAVED_MARKER, SOURCE_PINS, pin_stamp
@@ -225,7 +250,7 @@ def open_tree(doc, root, path, read_tree_api, *, copied=None, pin_source=True, r
     made = total = 0
     if read_mates is None:
         read_mates = params().GetBool("ReadMates", True)
-    if links and read_tree_api is not False and read_mates:
+    if links and not unresolved and read_tree_api is not False and read_mates:
         if copied is not None:
             _restore_copied_mates(top, links, nested_definitions, copied)
         else:

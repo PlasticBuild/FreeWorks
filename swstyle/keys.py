@@ -336,6 +336,31 @@ def settings():
     return tuple((SHORTCUT, "String", name, key) for name, key in KEYS)
 
 
+def effective_keys():
+    """keyguard-1218: KEYS as this profile has them: a FreeCAD shortcut the user set themselves stays on
+    its command (style.user_shortcuts_kept), and a SolidWorks key the user's own key already uses has
+    no command. Without kept keys (or with the KeepUserShortcuts switch off) this is KEYS."""
+    try:
+        from . import style
+        kept = style.user_shortcuts_kept() if style._keyguard_on(App.ParamGet(
+            "User parameter:BaseApp/Preferences/Mod/FreeWorks")) else {}
+    except Exception as _fw_err:
+        _fw_log("keys.py:effective", _fw_err)
+        kept = {}
+    if not kept:
+        return KEYS
+    taken = {QtGui.QKeySequence(v).toString() for v in kept.values() if v}
+    out = []
+    for name, key in KEYS:
+        if name in kept:
+            out.append((name, kept[name]))
+        elif key and QtGui.QKeySequence(key).toString() in taken:
+            out.append((name, ""))
+        else:
+            out.append((name, key))
+    return tuple(out)
+
+
 def _shell():
     try:
         from . import shell
@@ -488,7 +513,8 @@ class ShortcutBar(QtWidgets.QMenu):
     def showEvent(self, e):
         super().showEvent(e)
         if self._search_first:
-            QtCore.QTimer.singleShot(0, lambda: self.search.setFocus(Qt.PopupFocusReason))
+            from . import safe_later as _sl     # crashclass-r1: skipped when the bar is gone by then
+            _sl.later(0, lambda: self.search.setFocus(Qt.PopupFocusReason), self, "search")
 
     # SW help (Shortcut Bars): arrow keys move through the tools, Alt + Down opens the selected tool's menu, Enter runs it,
     # Esc dismisses the bar (QMenu already does). Off by default: Customize option ShortcutBarArrowKeys.
@@ -1334,7 +1360,7 @@ def drop_group_copies(window=None):
     "Ambiguous shortcut overload" and runs neither. Takes the key off every other command's
     action. Returns the names it cleared."""
     window = window or Gui.getMainWindow()
-    owner = {QtGui.QKeySequence(key).toString(): name for name, key in KEYS if key}
+    owner = {QtGui.QKeySequence(key).toString(): name for name, key in effective_keys() if key}
     try:
         from . import customizedlg      # Customize > Keyboard's keys win over the defaults (rcmenus 11-26)
         for name, key in customizedlg.key_overrides().items():

@@ -124,6 +124,33 @@ def add_helper(sketch, g, kind, needs):
     return sketch.addGeometry(_tagged(g, kind, needs), True)
 
 
+HIDE_TOOL_RELATIONS = "FwHideToolRelations"     # Mod/Sketcher/General bool, default on
+
+
+def hide_tool_relations_on():
+    """(on by default) The relations a Slot or a Sketch Fillet makes for its own shape are kept but not
+    drawn, as SolidWorks: a slot shows only its centreline's Horizontal (FINDINGS shot 43c, read 02 G8/G9/G25),
+    a fillet only its two Tangent glyphs (read 02 F1). False = all drawn, as before."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(HIDE_TOOL_RELATIONS, True)
+    except Exception:
+        return True
+
+
+def hide_tool_relations(sketch, since, keep=None):
+    """Put the relations from index since on into virtual space (kept, solved, not drawn), except those
+    keep(constraint) says to show."""
+    if not hide_tool_relations_on():
+        return
+    try:
+        cons = sketch.Constraints
+        ids = [i for i in range(since, len(cons)) if keep is None or not keep(cons[i])]
+        if ids:
+            sketch.setVirtualSpace(ids, True)
+    except Exception as err:
+        _log("hide tool relations", err)
+
+
 def _hide_relations(sketch, indices):
     try:
         sketch.setVirtualSpace(list(indices), True)

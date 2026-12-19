@@ -51,7 +51,8 @@ class Manipulator:
         if "SWStyle_NewDocument" in have:
             items.append({"insert": "SWStyle_NewDocument", "menuItem": "Std_New"})
         # SolidWorks' Open and Save As boxes (saveas.py) take the place of FreeCAD's in the File menu
-        for ours, theirs in (("SWStyle_Open", "Std_Open"), ("SWStyle_SaveAs", "Std_SaveAs")):
+        for ours, theirs in (("SWStyle_Open", "Std_Open"), ("SWStyle_SaveAs", "Std_SaveAs"),
+                            ("SWStyle_Export", "Std_Export")):
             if ours in have:
                 items += [{"insert": ours, "menuItem": theirs}, {"remove": theirs}]
         if "SWStyle_Options" in have:
@@ -386,6 +387,18 @@ def init():
     except Exception as _fw_err:
         _fw_log("startup.py:mainwin", _fw_err)
     try:
+        # infoleak r2: FreeCAD.listDocuments() leaks a string per open document per call (doclist.py)
+        from . import doclist
+        doclist.install()
+    except Exception as _fw_err:
+        _fw_log("startup.py:doclist", _fw_err)
+    try:
+        # iconleak r1: Gui.getIcon leaks a little per call, and 47 kB per unknown name on 26.3 (cmdinfo.py)
+        from . import cmdinfo
+        cmdinfo.install_icons()
+    except Exception as _fw_err:
+        _fw_log("startup.py:iconcache", _fw_err)
+    try:
         # FreeCAD's own settings as they were before FreeWorks, so a removed or disabled add-on
         # leaves stock FreeCAD as it was (toolbars showing again at every close)
         from . import stockrestore
@@ -448,6 +461,11 @@ def init():
         multibody.install()
         from . import memtrim             # extapps/63: shape caches let go of a part when it closes
         memtrim.install()
+        try:
+            from . import gcquiet         # speed-gc: Python's full collection runs while the user is idle
+            gcquiet.install()
+        except Exception as _fw_err:
+            _fw_log("startup.py:gcquiet", _fw_err)
         try:
             from . import winreap         # winreap-1127: a closed window a newer one replaced is freed
             winreap.install()

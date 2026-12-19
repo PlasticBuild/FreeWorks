@@ -4814,9 +4814,34 @@ def punches(view):
 PUNCH_WIDTHS = (50, 80, 80, 140)
 
 
+def _punch_props(doc):
+    """docprops051: Document Properties > Tables > Punch (SOLIDWORKS 2024 read): (decimals or None for the old
+    look, numbered tags, tag angle degrees, tag offset mm); None when the read's rows are off."""
+    try:
+        from . import drawdocprops as DP
+        if not DP._read051() or doc is None:
+            return None
+        prec = str(DP.prop(doc, "punch_prec") or ".12")
+        n = len(prec.split(".", 1)[1]) if "." in prec else 0
+        return (n, str(DP.prop(doc, "punch_alpha")) == "1, 2, 3...", float(DP.prop(doc, "punch_tag_angle") or 0.0),
+                float(DP.prop(doc, "punch_tag_offset") or 0.0))
+    except Exception as _fw_err:
+        _fw_log("drawtables.py:punch-props", _fw_err)
+        return None
+
+
+def _loc(v, n):
+    """A location at n decimals, trailing zeroes kept except on a whole number (SOLIDWORKS' Remove only on zero)."""
+    t = ("%%.%df" % n) % v
+    if n and float(t) == int(float(t)):
+        t = "%d" % int(round(float(t)))
+    return "0" if t in ("-0", "-0." + "0" * n) else t
+
+
 def punch_rows(view, origin):
     rows = [["TAG", "X LOC", "Y LOC", "PUNCH TYPE"]]
     tags = []
+    pp = _punch_props(getattr(view, "Document", None))
     kinds = []
     items = sorted(punches(view), key=lambda q: (-q[0].y, q[0].x))
     for c, w, h in items:
@@ -4829,7 +4854,12 @@ def punch_rows(view, origin):
         letter = COLS[kinds.index(kind) % 26]
         count[letter] = count.get(letter, 0) + 1
         tag = "%s%d" % (letter, count[letter])
-        rows.append([tag, "%g" % round(c.x - origin.x, 2), "%g" % round(c.y - origin.y, 2), kind])
+        if pp is None:
+            rows.append([tag, "%g" % round(c.x - origin.x, 2), "%g" % round(c.y - origin.y, 2), kind])
+        else:
+            if pp[1]:
+                tag = "%d.%d" % (kinds.index(kind) + 1, count[letter])     # 1, 2, 3...: type.instance
+            rows.append([tag, _loc(c.x - origin.x, pp[0]), _loc(c.y - origin.y, pp[0]), kind])
         tags.append((tag, c))
     return rows, tags
 
@@ -4844,9 +4874,13 @@ def make_punch_table(page, view, origin, at):
     t.SWHoleOrigin = origin
     x0, y0 = D.view_position(view)
     k = DV.view_scale(view)
+    pp = _punch_props(page.Document)
+    dx = dy = 3.0
+    if pp is not None:          # Tag angle/offset from profile center (on the sheet)
+        dx, dy = pp[3] * math.cos(math.radians(pp[2])), pp[3] * math.sin(math.radians(pp[2]))
     for tag, c in tags:
         s = DA.svg_symbol(page, "PunchTag", '<text x="0" y="1.2" font-family="osifont, Arial" font-size="3.5" '
-                          'text-anchor="middle">%s</text>' % tag, 3, (x0 + c.x * k + 3, y0 + c.y * k + 3),
+                          'text-anchor="middle">%s</text>' % tag, 3, (x0 + c.x * k + dx, y0 + c.y * k + dy),
                           "Punch Tag %s" % tag, "PunchTag")
         s.addProperty("App::PropertyString", "SWTag", "FreeCAD", "table tag")
         s.SWTag = tag
@@ -4856,6 +4890,14 @@ def make_punch_table(page, view, origin, at):
 
 WELD_WIDTHS = (70, 50, 80, 120, 100, 110, 90)     # the last: WELD MASS; wide enough for the headers in the document font (AR2)
 WELD_HEAD = ["ITEM NO.", "QTY.", "WELD SIZE", "SYMBOL", "WELD LENGTH", "WELD MATERIAL"]
+
+
+def _both_sides_one(doc):
+    try:
+        from . import drawdocprops as DP
+        return DP._read051() and bool(DP.prop(doc, "weld_both_one"))
+    except Exception:
+        return False
 
 
 def model_weld_rows(page, view=None):
@@ -4873,6 +4915,7 @@ def model_weld_rows(page, view=None):
             if s is not None and s.Document not in docs:
                 docs.append(s.Document)
     kinds, qty, length, mass = [], {}, {}, {}
+    doc_of_page = page.Document
     for doc in docs:
         for o in doc.Objects:
             if not weweld.is_weld_bead(o):
@@ -4903,7 +4946,15 @@ def model_weld_rows(page, view=None):
                 key = (size, sym, weld_mat)     # Weld Bead Properties: a bead's own material gets its own row
                 if key not in kinds:
                     kinds.append(key)
-                qty[key] = qty.get(key, 0) + len(beads)
+                n = len(beads)
+                if path.get("other") and _both_sides_one(doc_of_page):
+                    # weldqty r1: Document Properties > Tables > Weld "Set the quantity of 'Both Sides' weld bead
+                    # as 1" (SOLIDWORKS 2024 read): a both-sides weld counts its arrow side only
+                    try:
+                        n = len(weweld.path_shapes(doc, dict(path, other=False), list(o.Sources))) or n
+                    except Exception as _fw_err:
+                        _fw_log("drawtables.py:both-sides", _fw_err)
+                qty[key] = qty.get(key, 0) + n
                 run = sum(weweld._bead_length(b) for b in beads)
                 length[key] = length.get(key, 0.0) + run
                 if bead_weight(doc) == "Mass" and per_m > 0:

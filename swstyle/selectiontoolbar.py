@@ -205,13 +205,31 @@ class _ShapeSet:
         return True
 
 
+def _exact_boxes_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("FilletPreviewLean", True)
+    except Exception:
+        return True
+
+
 def _near_faces(faces):
     # A trimmed surface midpoint can lie in a hole. Still run the exact
     # distance check on every face whose bounds could contain the point.
     out = []
+    exact = _exact_boxes_on()
     for face in faces:
         try:
-            box = face.BoundBox
+            box = None
+            if exact:
+                # a shown face's BoundBox comes from its 3D mesh and falls short of a curved
+                # face (0.002-0.004 mm on a 12 mm hole wall): "Connected to feature" then left
+                # out every hole wall of a plate (FilletPreviewLean)
+                try:
+                    box = face.optimalBoundingBox(False, False)
+                except Exception:
+                    box = None
+            if box is None or not box.isValid():
+                box = face.BoundBox
             if not box.isValid():
                 raise ValueError()
             box.enlarge(1e-5)

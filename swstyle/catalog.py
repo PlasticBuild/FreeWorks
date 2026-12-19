@@ -68,7 +68,7 @@ c("Save", "Save", ("SWStyle_Save", "Std_Save"), "STANDARD_SAVE")
 c("SaveAs", "Save As", ("SWStyle_SaveAs", "Std_SaveAs",), "STANDARD_SAVEAS")
 c("SaveAll", "Save All", ("SWStyle_SaveAll", "Std_SaveAll"), "STANDARD_SAVEALL")     # extapps78
 c("SaveCopy", "Save a Copy", ("Std_SaveCopy",), "STANDARD_SAVE_WITH_OPTIONS_SWXPB")
-c("Export", "Export", ("Std_Export",), "STANDARD_SAVEAS")
+c("Export", "Export", ("SWStyle_Export", "Std_Export"), "STANDARD_SAVEAS")     # whole model, no pick first
 c("Import", "Import", ("Std_Import",), "STANDARD_OPEN")
 c("Print", "Print", ("SWStyle_Print", "Std_Print"), "STANDARD_PRINT")
 c("PrintPreview", "Print Preview", ("SWStyle_PrintPreview", "Std_PrintPreview"), "STANDARD_PRINT_PREVIEW")

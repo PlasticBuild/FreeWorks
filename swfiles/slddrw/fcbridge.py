@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 
 from . import reader
+from .. import review053
 
 META_KIND = "slddrw-general"
 META_LAYOUT = "FreeWorksDrawingLayout"
@@ -54,6 +55,8 @@ def _open_once(doc, path, bridge):
         if ext == ".sldasm":
             assembly.open_assembly(str(path), doc)
             how = "assembly"
+        elif not bridge and ext == ".sldprt":
+            how = _cached_model_part(doc, path)
         else:
             _, how = part.open_part(str(path), doc, read_tree=True)
     finally:
@@ -62,9 +65,67 @@ def _open_once(doc, path, bridge):
     bodies = [o for o in new if o.TypeId == "PartDesign::Body"]
     if ext == ".sldasm":
         tops = [o for o in new if not o.InList and hasattr(o, "Shape")]
-        return (tops or bodies or new), how, new
+        return (_placed_components(tops) or tops or bodies or new), how, new
     tops = bodies or [o for o in new if hasattr(o, "Shape") and not o.InList]
     return tops, how, new
+
+
+def _placed_components(tops):
+    """An assembly's components as TechDraw sources, each at its place: the links in each top assembly's group.
+    TechDraw given the Assembly object itself draws every component at its part's own origin (the links'
+    placements are dropped: RT1 L00/L35/A10, all parts piled on the origin, center marks off by the placement)."""
+    out = []
+    for top in tops:
+        if top.TypeId != "Assembly::AssemblyObject":
+            return []
+        out += [o for o in top.Group if o.TypeId == "App::Link" and getattr(o, "LinkedObject", None) is not None]
+    return out
+
+
+def _model_context(doc):
+    """drawpcache r2 (second review F1): the cache key of a drawing's model also names what the drawing document
+    already holds when the model opens. A fresh open's object names and origin labels depend on it (a second model's
+    Origin is Origin002 / XY_Plane001, and FreeCAD's naming sees the other model's planes), so an entry made in one
+    drawing gave another drawing names and labels a fresh open there does not give. Same drawing, same models in the
+    same order: same key, so reopening a drawing still hits."""
+    import hashlib
+    import json
+    held = sorted((o.Name, o.TypeId, o.Label) for o in doc.Objects)
+    return "drawing:" + hashlib.sha256(json.dumps(held).encode("utf-8")).hexdigest()[:24]
+
+
+def _cached_model_part(doc, path):
+    """drawpcache r1 (post-release): a drawing's part model is merged from the part cache when the same bytes were
+    rebuilt before by the same code and FreeCAD (partcache r1c key rules, plus context "drawing"); otherwise it is
+    rebuilt as before and offered to the cache, which stores it only when any fresh open would give the same."""
+    import time
+    import FreeCAD as App
+    from .. import part, partcache, assembly
+    k = parts = None
+    if partcache.drawings_enabled():
+        try:
+            k, parts = partcache.key(str(path), None, True, context=_model_context(doc))
+            partcache._trace("key %s %s (drawing)" % (k[:12], path))
+            hit = partcache.load(doc, k)
+            if hit is not None:
+                partcache.replay(doc, str(path), k, hit[0])
+                doc.recompute()
+                assembly._merged_bodies(doc, hit[0])
+                return hit[1]
+        except Exception as exc:
+            App.Console.PrintLog("Drawing import: part cache not used for %s (%s)\n" % (path.name, exc))
+            partcache._trace("not used %s: %r" % (path.name, exc))
+            k = None
+    if k is None:
+        _, how = part.open_part(str(path), doc, read_tree=True)
+        return how
+    before = set(o.Name for o in doc.Objects)
+    t0 = time.monotonic()
+    with partcache.watch_budget() as budget, partcache.watch_side_effects(doc) as effects:
+        _, how = part.open_part(str(path), doc, read_tree=True)
+    new = [o for o in doc.Objects if o.Name not in before]
+    partcache.store(new, k, parts, how, budget, effects, seconds=time.monotonic() - t0)
+    return how
 
 
 def _remove(doc, objects):
@@ -101,6 +162,12 @@ def _open_model(doc, path):
 
 
 def open_drawing(path, layout=None):
+    from .mfc import renumber
+    with renumber.walk_once():   # drawingopen r1: the Definition stream is walked once for the whole open
+        return _open_drawing(path, layout)
+
+
+def _open_drawing(path, layout=None):
     import FreeCAD as App
     import TechDraw  # noqa: F401  (registers the TechDraw types)
     from .. import doc_name
@@ -109,6 +176,16 @@ def open_drawing(path, layout=None):
     install_gemini_dims()
     path = Path(path)
     layout = layout or reader.read(path)
+    try:   # each turned view's angle, for the center marks' sheet points (drwcensus r5: W70 / W71)
+        from . import viewrot
+        from ..sldasm import container
+        if viewrot.ENABLED:
+            definition = container.read(str(path)).get("Contents/Definition")
+            layout["_turns"] = {v["name"]: a for v in layout["views"] if v.get("position")
+                                for a in [_view_turn(definition, v)] if a}
+    except Exception as exc:
+        layout["_turns"] = {}
+        layout["_turns_error"] = str(exc)
     doc = App.newDocument(doc_name(path.stem))
     try:
         models = {}
@@ -145,7 +222,9 @@ def open_drawing(path, layout=None):
             page.Template = template
             page.Scale = s["scale"]
             page.ProjectionType = "Third angle"
+            _mark_standard(page)
             pages[s["name"]] = page
+        _mark_units(pages, layout)
         made = {}
         # plain views first: detail and section views are built on their parent view
         order = sorted(layout["views"], key=lambda v: v.get("kind") in ("detail", "section", "alternate"))
@@ -205,6 +284,7 @@ def open_drawing(path, layout=None):
                     n.pop("leader", None)
                     warnings.append("Note %r: its leader is not shown (%s)" % (n["text"][:20], exc))
         doc.recompute()
+        _wait_for_views(made, layout)   # drwwait r1: in the GUI the views' lines come from a background thread
         _center_marks(doc, layout, made, warnings)
         _center_lines(layout, made, warnings)
         _dimensions(doc, layout, made, warnings)
@@ -242,16 +322,19 @@ def open_drawing(path, layout=None):
                 warnings.append("Hidden views may be shown (%s)" % exc)
         from . import viewrot
         if viewrot.ENABLED:    # views SOLIDWORKS keeps rotated open rotated (drwprops-w02-c W69)
-            try:
-                from ..sldasm import container
-                definition = container.read(str(path)).get("Contents/Definition")
-                for v in layout["views"]:
-                    obj = doc.getObject(v.get("object") or "")
-                    a = viewrot.angle(definition, v) if obj is not None and v.get("position") else None
-                    if a:
-                        obj.Rotation = math.degrees(a)
-            except Exception as exc:
-                warnings.append("Rotated views may open unrotated (%s)" % exc)
+            # the turns read once above (_view_turn: viewrot.angle, or the front-view layout's turn, drwcensus r6:
+            # W70 / W71); one view that does not turn leaves the others turned (r6 review N1, N2)
+            if layout.get("_turns_error"):
+                warnings.append("Rotated views may open unrotated (%s)" % layout["_turns_error"])
+            for v in layout["views"]:
+                a = (layout.get("_turns") or {}).get(v["name"])
+                obj = doc.getObject(v.get("object") or "") if a else None
+                if obj is None:
+                    continue
+                try:
+                    obj.Rotation = math.degrees(a)
+                except Exception as exc:
+                    warnings.append("View %s may open unrotated (%s)" % (v["name"], exc))
         try:   # what each view, note, sheet and balloon had when opened, and each view's display style (saveguard)
             from . import saveguard
             source_bytes = path.read_bytes()
@@ -292,6 +375,141 @@ def _undo_mark(doc):
     return int(getattr(doc, "UndoCount", 0) or 0), bool(getattr(doc, "HasPendingTransaction", False))
 
 
+DRAWING_STANDARD = "ISO"
+
+
+def _mark_standard(page):
+    """isodims r1: the drafting standard an opened SOLIDWORKS drawing is taken to have. The file's standard is not read
+    yet (its detailing record moISO_c is the same in all 39 test drawings), and every SOLIDWORKS drawing checked
+    (SW read drwlook055) is ISO; until now the sheet's Third angle projection made FreeCAD take it as ANSI, so its
+    dimensions broke the dimension line and diameters got a shoulder. Marked as already applied, so Document
+    Properties OK does not flip the views. Switch Mod/FreeWorks/SolidWorksFiles DrawingAssumeISO (on;
+    off = as before: the standard follows the projection). drwunits r1: the sheet is First angle, as every
+    SOLIDWORKS ISO drawing read (switch DrawingFirstAngle, on)."""
+    try:
+        from .. import params
+        if not params().GetBool("DrawingAssumeISO", True):
+            return
+        if "SWDraftStandard" not in page.PropertiesList:
+            page.addProperty("App::PropertyString", "SWDraftStandard", "FreeCAD", "drafting standard last applied")
+        page.SWDraftStandard = DRAWING_STANDARD
+        if params().GetBool("DrawingFirstAngle", True):
+            # drwunits r1: SOLIDWORKS ISO sheets are First angle (SW read drwstd055: all 6 drawings); the views
+            # keep their places (opened projected views are plain views), only the sheet's projection changes
+            page.ProjectionType = "First angle"
+    except Exception as exc:
+        import FreeCAD as App
+        App.Console.PrintLog("FreeCAD: drawing standard: %s\n" % exc)
+
+
+# drwunits r1: the length unit the drawing shows, from its own dimensions: the number SOLIDWORKS drew ("4.72") over
+# the dimension's value in metres (0.12). SW read drwstd055: every test drawing is IPS (.12 in), and FreeCAD showed
+# them in mm (120 where SOLIDWORKS shows 4.72).
+UNIT_RATIOS = (("in", 1000.0 / 25.4), ("mm", 1000.0), ("cm", 100.0), ("m", 1.0))
+_NUMBER = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
+
+
+def shown_unit(layout):
+    """"in", "mm", "cm" or "m": the unit most of the drawing's length dimensions are shown in, None when none tells."""
+    votes = {}
+    for d in layout.get("dimensions", []):
+        if d.get("kind") not in ("linear", "diameter", "radius", "distance"):
+            continue
+        try:
+            value = float(d.get("value") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        text = re.sub(r"<[^>]*>", " ", str(d.get("text") or ""))
+        text = text.split("STACK")[0]
+        m = _NUMBER.search(text)
+        if value <= 1e-9 or m is None:
+            continue
+        shown = float(m.group(0).replace(",", "."))
+        if shown <= 0:
+            continue
+        ratio = shown / value
+        for unit, k in UNIT_RATIOS:
+            places = len(m.group(0).split(".")[1]) if "." in m.group(0) else 0
+            if abs(shown - value * k) <= 0.51 * 10.0 ** -places + 1e-9:     # within the shown rounding
+                votes[unit] = votes.get(unit, 0) + 1
+                break
+    return max(votes, key=votes.get) if votes else None
+
+
+IMPERIAL_DECIMAL = "Imperial decimal (in, lb)"
+
+
+_REDRAW = []
+
+
+def _redraw_dims(doc):
+    for o in doc.Objects:
+        if o.TypeId == "TechDraw::DrawViewDimension":
+            try:
+                o.recompute()           # drawn again in the unit system now in force (no touch, no undo step)
+            except Exception as exc:
+                import FreeCAD as App
+                App.Console.PrintLog("FreeCAD: dimension redraw %s: %s\n" % (o.Name, exc))
+
+
+def _on_window(_window):
+    """drwunits r2: FreeCAD formats a dimension in the ACTIVE document's unit system when it is drawn, so a drawing
+    redrawn while an mm part is in front (a model change) keeps mm text after you go back to it (seen on 26.3:
+    120.00 instead of 4.72). Going back to a window of a drawing with its own unit system draws its dimensions
+    again, once FreeCAD has switched to that unit system. Switch Mod/FreeWorks/SolidWorksFiles DrawingUnitsRedraw."""
+    try:
+        import FreeCAD as App
+        import FreeCADGui as Gui
+        from .. import params
+        from PySide import QtCore
+        if not params().GetBool("DrawingUnitsRedraw", True):
+            return
+        gdoc = Gui.activeDocument()
+        doc = gdoc.Document if gdoc is not None else None
+        if doc is None or getattr(doc, "UnitSystem", IMPERIAL_DECIMAL) != IMPERIAL_DECIMAL:
+            return
+        if not any(o.TypeId == "TechDraw::DrawViewDimension" for o in doc.Objects):
+            return
+        name = doc.Name
+        QtCore.QTimer.singleShot(0, lambda: name in App.listDocuments() and _redraw_dims(App.getDocument(name)))
+    except Exception as exc:
+        import FreeCAD as App
+        App.Console.PrintLog("FreeCAD: drawing units redraw: %s\n" % exc)
+
+
+def _install_units_redraw():
+    import FreeCAD as App
+    if _REDRAW or not getattr(App, "GuiUp", False):
+        return
+    try:
+        import FreeCADGui as Gui
+        area = Gui.getMainWindow().centralWidget()
+        area.subWindowActivated.connect(_on_window)
+        _REDRAW.append(area)
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD: drawing units redraw hook: %s\n" % exc)
+
+
+def _mark_units(pages, layout):
+    """drwunits r1: an opened drawing whose dimensions are shown in inches gets FreeCAD's Imperial decimal unit system
+    (the document's own: Document Properties > Units then reads IPS), so TechDraw draws its dimensions in inches as
+    SOLIDWORKS does (4.72, not 120). Only "in" is marked (mm is FreeCAD's default).
+    Switch Mod/FreeWorks/SolidWorksFiles DrawingShownUnits (on)."""
+    try:
+        from .. import params
+        if not params().GetBool("DrawingShownUnits", True) or not pages:
+            return
+        if shown_unit(layout) != "in":
+            return
+        doc = list(pages.values())[0].Document
+        if "UnitSystem" in doc.PropertiesList and IMPERIAL_DECIMAL in doc.getEnumerationsOfProperty("UnitSystem"):
+            doc.UnitSystem = IMPERIAL_DECIMAL
+            _install_units_redraw()
+    except Exception as exc:
+        import FreeCAD as App
+        App.Console.PrintLog("FreeCAD: drawing units: %s\n" % exc)
+
+
 def _settle_later(doc, layout, source_bytes):
     """In the GUI, Document Properties and System Options restyle new views a moment after they are made (a section
     or detail view's label, a section's hatch, the edge display of System Options), and the drawing reader's views
@@ -324,7 +542,7 @@ def _settle(dname, layout, source_bytes, mark, sha):
         try:   # each dimension's text as it shows now (the stored layout: it carries the models' shape keys)
             from . import dimtextsave
             stored = json.loads(doc.Meta[META_LAYOUT])
-            dimtextsave.record(doc, stored)
+            dimtextsave.record(doc, stored, settle=True)   # dimsettle r1: an edit made meanwhile stays an edit
             doc.Meta = {**doc.Meta, META_LAYOUT: json.dumps(stored)}
         except Exception:
             pass
@@ -444,7 +662,7 @@ def _storable(layout):
                                             "direction", "x_direction", "record", "exact", "object",
                                             "model_found", "model_file", "parent")} for v in layout["views"]]
     keep["notes"] = [{k: n.get(k) for k in ("text", "position", "record", "sheet", "exact", "object", "balloon",
-                                            "leader")}
+                                            "leader", "view_label")}
                      for n in layout["notes"]]
     keep["symbols"] = [{k: a.get(k) for k in ("name", "kind", "record", "sheet", "position", "view", "object", "xy",
                                               "leader", "attach", "texts", "label", "symbol", "tolerance", "datums",
@@ -507,10 +725,71 @@ def _axes(view):
     return x, z.cross(x)
 
 
+def _view_turn(definition, view):
+    """The view's turn on the sheet (radians, counter-clockwise), 0.0 unturned, None when it does not read. As
+    dimadd's reader (drwrot-w01: first moUnitComponent_c byte +99 is 1 in a turned view; the angle is the second
+    one's double at +1009, viewrot.angle, or at +865 on SOLIDWORKS's front-view layout)."""
+    try:
+        return _view_turn_read(definition, view)
+    except Exception:   # one view that does not read leaves the others (r6 review N1)
+        return None
+
+
+def _view_turn_read(definition, view):
+    import struct
+    from . import viewrot
+    try:
+        _drp, (ua, ub), _arp = viewrot._objects(definition, view)
+    except viewrot.RotateRefused:
+        return None
+    if definition[ua + 99] == 0:
+        return 0.0
+    if definition[ua + 99] != 1:
+        return None
+    a = viewrot.angle(definition, view)
+    if a:
+        return a
+    cands = [struct.unpack_from("<d", definition, ub + k)[0] for k in (865, 1009) if ub + k + 8 <= len(definition)]
+    cands = [c for c in cands if c == c and 1e-9 < abs(c) <= 2 * math.pi + 1e-9]
+    return cands[0] if len(cands) == 1 else None
+
+
 def _snap(view, lx, ly, s):
     import math
     near = sorted((abs(math.hypot(cx - lx, cy - ly) - r), cx, cy, r) for cx, cy, r in _view_circles(view))
     return near[0][1:] if near and near[0][0] * s <= CENTER_SNAP_MM else None
+
+
+CENTER_FOLLOW_DEG = 1.0   # cmfollow r1: the stored edge point must sit at its stored edge angle about the new circle
+
+
+def _follow(view, lx, ly, t):
+    """cmfollow r1. A SOLIDWORKS center mark is tied to its circle edge, so when the model changed after the drawing
+    was saved (a bigger or smaller hole or cylinder) SOLIDWORKS shows the mark on the changed circle. The file keeps
+    only a point on the old circle and its edge parameter t (the angle of that point about the old centre), so the
+    old centre lies on the line from the point back along that angle. A view circle is taken when the point sits at
+    angle t about its centre (within CENTER_FOLLOW_DEG) and between half and twice its radius from it; the nearest
+    such circle (radius closest to the point's distance) wins. None when no circle fits (a turned or mirrored view
+    never fits: the mark stays out, as before). Switch Mod/FreeWorks/SolidWorksFiles CenterMarkFollowCircle (on)."""
+    try:
+        from .. import params
+        if t is None or not params().GetBool("CenterMarkFollowCircle", True):
+            return None
+    except Exception:
+        return None
+    best = None
+    for cx, cy, r in _view_circles(view):
+        d = math.hypot(lx - cx, ly - cy)
+        if r <= 0 or not (0.5 * r <= d <= 2.0 * r):
+            continue
+        a = math.atan2(ly - cy, lx - cx)
+        off = abs((a - t + math.pi) % (2 * math.pi) - math.pi)
+        if math.degrees(off) > CENTER_FOLLOW_DEG:
+            continue
+        key = abs(d - r)
+        if best is None or key < best[0]:
+            best = (key, cx, cy, r)
+    return best[1:] if best else None
 
 
 CENTER_LINE_EXT_MM = 2.0   # SOLIDWORKS's drawn center line runs 2 mm past its edges (ann-ladder A03, 4 lines)
@@ -532,25 +811,59 @@ def _straight_edges(view):
 
 def _edge_pair(edges, wanted, tol):
     """Indices (i, j) of the two view edges that are the two wanted segments (view units) moved by one common
-    shift of at most tol, either way round and with y either way up; None if there is no such pair."""
+    shift of at most tol, either way round and with y either way up; None if there is no such pair. When no pair
+    matches end to end, a view edge may be part of its wanted segment (on it, at least half its length): TechDraw
+    splits an edge where another body's edge lies along it (RT1 L00/L35/A10 View2: the block's bottom edge on the
+    plate's top edge), SOLIDWORKS keeps it whole."""
+    for part in (False, True):
+        hit = _edge_pair_once(edges, wanted, tol, part)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _edge_pair_once(edges, wanted, tol, part):
     def same(e, w, flip, t):
         (_i, p, q), (a, b) = e, w
         a = (a[0] + t[0], a[1] * flip + t[1]); b = (b[0] + t[0], b[1] * flip + t[1])
         near = lambda u, v: abs(u[0] - v[0]) <= 1e-3 and abs(u[1] - v[1]) <= 1e-3  # noqa: E731  (mm)
-        return (near(p, a) and near(q, b)) or (near(p, b) and near(q, a))
+        if (near(p, a) and near(q, b)) or (near(p, b) and near(q, a)):
+            return True
+        if not part:
+            return False
+        L = math.hypot(b[0] - a[0], b[1] - a[1])
+        if L < 1e-9 or math.hypot(q[0] - p[0], q[1] - p[1]) < L / 2:
+            return False
+        ux, uy = (b[0] - a[0]) / L, (b[1] - a[1]) / L
+        for u in (p, q):
+            along = (u[0] - a[0]) * ux + (u[1] - a[1]) * uy
+            off = abs((u[0] - a[0]) * uy - (u[1] - a[1]) * ux)
+            if off > 1e-3 or along < -1e-3 or along > L + 1e-3:
+                return False
+        return True
     best = None
     for flip in (1, -1):
         w1, w2 = wanted
-        m1 = ((w1[0][0] + w1[1][0]) / 2, (w1[0][1] + w1[1][1]) / 2 * flip)
-        for e1 in edges:
-            t = ((e1[1][0] + e1[2][0]) / 2 - m1[0], (e1[1][1] + e1[2][1]) / 2 - m1[1])
-            if math.hypot(*t) > tol or not same(e1, w1, flip, t):
-                continue
-            for e2 in edges:
-                if e2[0] != e1[0] and same(e2, w2, flip, t):
-                    if best is None or math.hypot(*t) < best[0]:
-                        best = (math.hypot(*t), e1[0], e2[0])
+        for order in ((w1, w2), (w2, w1)) if part else ((w1, w2),):
+            u1, u2 = order
+            m1 = ((u1[0][0] + u1[1][0]) / 2, (u1[0][1] + u1[1][1]) / 2 * flip)
+            for e1 in edges:
+                # the shift: from the edge that matches end to end (its midpoint)
+                t = ((e1[1][0] + e1[2][0]) / 2 - m1[0], (e1[1][1] + e1[2][1]) / 2 - m1[1])
+                if math.hypot(*t) > tol or not _whole(e1, u1, flip, t):
+                    continue
+                for e2 in edges:
+                    if e2[0] != e1[0] and same(e2, u2, flip, t):
+                        if best is None or math.hypot(*t) < best[0]:
+                            best = (math.hypot(*t), e1[0], e2[0]) if order[0] is w1 else (math.hypot(*t), e2[0], e1[0])
     return best[1:] if best else None
+
+
+def _whole(e, w, flip, t):
+    (_i, p, q), (a, b) = e, w
+    a = (a[0] + t[0], a[1] * flip + t[1]); b = (b[0] + t[0], b[1] * flip + t[1])
+    near = lambda u, v: abs(u[0] - v[0]) <= 1e-3 and abs(u[1] - v[1]) <= 1e-3  # noqa: E731  (mm)
+    return (near(p, a) and near(q, b)) or (near(p, b) and near(q, a))
 
 
 def _center_lines(layout, views, warnings):
@@ -586,6 +899,111 @@ def _center_lines(layout, views, warnings):
         warnings.append("Center lines not shown (their edges were not found in the view): %s" % ", ".join(missed))
 
 
+WAIT_FOR_VIEWS_S = 20.0   # drwwait r1: the longest one drawing's opening waits for its views' lines, in all
+WAIT_PER_VIEW_S = 10.0    # ... and for any one view (a view that never shows a line is given up on)
+WAIT_SAME_CHECKS, WAIT_STEP_MS = 3, 60   # a view's edges must read the same 3 times, 60 ms apart
+# drwempty r1: sources TechDraw does not draw (origin axes/planes/points), left out when asking whether a view can draw
+_ORIGIN_TYPES = ("App::Origin", "App::Line", "App::Plane", "App::Point")
+
+
+def _wait_for_views(views, layout):
+    """drwwait r1. In the FreeCAD window TechDraw works out a new (or just changed) view's lines in a background
+    thread, so right after doc.recompute() a view has no edges yet (a box view: 0 edges, then 4 after 0.7 s on
+    26.3, 2 s on 1.1.4). Center marks, center lines and dimensions are matched to those edges, so without this
+    every one of them was "not found" and dimensions were shown as text in the GUI (headless runs compute in
+    line and never saw it). Waits, letting Qt run but not user input, until every view with a model shows edges:
+    at most WAIT_PER_VIEW_S for one view in one call and WAIT_FOR_VIEWS_S for all calls of one opening together.
+    Not used headless. Switch: Mod/FreeWorks/SolidWorksFiles DrawingWaitForViews (default on; off = as before)."""
+    import FreeCAD as App
+    if not getattr(App, "GuiUp", False) or not views:
+        return
+    try:
+        from .. import params
+        if not params().GetBool("DrawingWaitForViews", True):
+            return
+        from PySide import QtCore
+    except Exception:
+        return
+    import time
+    try:   # the GUI's new-view timers run during this wait, before open_drawing sets the document's source at its
+        # end; Document Properties' auto insert asks for it to leave a SOLIDWORKS drawing's views alone (without
+        # this it added its own center marks, and an unchanged Save As saw 24 added cosmetic lines)
+        doc = next(iter(views.values())).Document
+        if not str((doc.Meta or {}).get("FreeWorksSourceKind", "")).startswith("slddrw"):
+            doc.Meta = {**doc.Meta, "FreeWorksSourceKind": META_KIND}
+    except Exception:
+        pass
+
+    skip_empty = params().GetBool("DrawingWaitSkipEmpty", True)
+    drawable = {}
+
+    def has_geometry(v):
+        """drwempty r1: False when none of the view's sources has a shape TechDraw could draw (an assembly whose
+        parts were not found, only origin axes/planes): such a view never shows a line, and waiting on it cost the
+        full WAIT_PER_VIEW_S (about 11 s to open a drawing of an assembly with missing parts). Any doubt: True."""
+        if not skip_empty:
+            return True
+        key = id(v)
+        if key not in drawable:
+            try:
+                import Part
+                found = False
+                for src in list(getattr(v, "Source", None) or []) + list(getattr(v, "XSource", None) or []):
+                    if getattr(src, "TypeId", "") in _ORIGIN_TYPES:
+                        continue
+                    sh = Part.getShape(src)
+                    if not sh.isNull() and (sh.Edges or sh.Vertexes):
+                        found = True
+                        break
+                drawable[key] = found
+            except Exception:
+                drawable[key] = True
+        return drawable[key]
+
+    def shown(v):
+        """What the view shows now: None when there is nothing to wait for, else (edge count, rounded box)."""
+        try:
+            if not (list(getattr(v, "Source", None) or []) or list(getattr(v, "XSource", None) or [])):
+                return None             # nothing to draw (no model): nothing to wait for
+            edges = v.getVisibleEdges()
+            if not edges and not has_geometry(v):
+                return None             # drwempty r1: its model has no shape (parts not found): never draws
+            if not edges:
+                return ()
+            xs = [p for e in edges for p in (e.BoundBox.XMin, e.BoundBox.XMax)]
+            ys = [p for e in edges for p in (e.BoundBox.YMin, e.BoundBox.YMax)]
+            return (len(edges), round(min(xs), 4), round(max(xs), 4), round(min(ys), 4), round(max(ys), 4))
+        except Exception:
+            return None                 # deleted or not a part view: never wait on it
+    now = time.monotonic()
+    until = min(layout.setdefault("_wait_until", now + WAIT_FOR_VIEWS_S), now + WAIT_PER_VIEW_S)
+    flags = QtCore.QEventLoop.ExcludeUserInputEvents
+    # a view is ready once it shows edges and the same edges WAIT_SAME_CHECKS times in a row (a first background pass
+    # can be replaced by a second one, e.g. after its cosmetics are added: matching against the first gave marks
+    # recorded off their holes on 1.1.4, so an unchanged Save As saw them as moved)
+    last, same = {}, {}
+    waiting = list(views.values())
+    while waiting and time.monotonic() < until:
+        still = []
+        for v in waiting:
+            now_shown = shown(v)
+            if now_shown is None:
+                continue
+            key = id(v)
+            if now_shown and now_shown == last.get(key):
+                same[key] = same.get(key, 0) + 1
+                if same[key] >= WAIT_SAME_CHECKS:
+                    continue
+            else:
+                same[key] = 0
+            last[key] = now_shown
+            still.append(v)
+        waiting = still
+        if waiting:
+            QtCore.QCoreApplication.processEvents(flags, 50)
+            QtCore.QThread.msleep(WAIT_STEP_MS)
+
+
 def _center_marks(doc, layout, views, warnings):
     """SOLIDWORKS center marks -> cosmetic center marks in their TechDraw view (view coordinates, unscaled, Y up).
 
@@ -595,7 +1013,7 @@ def _center_marks(doc, layout, views, warnings):
     (learnt from the parent's own marks), minus the detail anchor. A detail copy whose circle is outside the
     detail circle is not drawn, as in SOLIDWORKS."""
     import FreeCAD as App
-    missed = []
+    missed, follows = [], []
     offsets = {}  # view name -> (dx, dy): view coordinates minus model coordinates on the view axes (mm)
     marks = sorted(layout.get("center_marks", []),
                    key=lambda c: getattr(views.get(c.get("view")), "TypeId", "") == "TechDraw::DrawViewDetail")
@@ -619,13 +1037,23 @@ def _center_marks(doc, layout, views, warnings):
         else:
             lx = (cm["position"][0] * 1000 - float(getattr(view.X, "Value", view.X))) / s
             ly = (cm["position"][1] * 1000 - float(getattr(view.Y, "Value", view.Y))) / s
+            turn = (layout.get("_turns") or {}).get(cm.get("view"))
+            if turn:   # a turned view: the sheet point turned back into the view's own frame
+                c, t = math.cos(-turn), math.sin(-turn)
+                lx, ly = lx * c - ly * t, lx * t + ly * c
         hit = _snap(view, lx, ly, s)
+        followed = False
+        if hit is None and not detail and not turn:
+            hit = _follow(view, lx, ly, cm.get("parameter"))
+            followed = hit is not None
         if hit is None:
             if not detail:
                 missed.append(cm["name"])
             continue
+        if followed:
+            follows.append(cm["name"])
         cx, cy, r = hit
-        if not detail and view.Name not in offsets:
+        if not detail and not followed and view.Name not in offsets:
             x, y = _axes(view)
             offsets[view.Name] = (lx - m.dot(x), ly - m.dot(y))
         ends = []
@@ -640,6 +1068,9 @@ def _center_marks(doc, layout, views, warnings):
         cm.update(object=view.Name, view=view.Label, snapped=True, centre=(cx, cy), ends=ends)
     if missed:
         warnings.append("Center marks not shown (their circle was not found in the view): %s" % ", ".join(missed))
+    if follows:   # cmfollow r1
+        warnings.append("Center marks moved to their circle, which changed size in the model since the drawing was "
+                        "saved: %s" % ", ".join(follows))
     if layout.get("center_marks"):
         doc.recompute()
 
@@ -654,6 +1085,8 @@ def _dimensions(doc, layout, views, warnings):
     except ImportError:
         techdraw = None
     if techdraw is not None:  # attaches by value next to the label: radius, diameter, length, angle
+        doc.recompute()
+        _wait_for_views(views, layout)   # drwwait r1: center marks / lines just touched the views
         techdraw.place(doc, layout, views, warnings)
         return
     for d in layout["dimensions"]:
@@ -1065,17 +1498,90 @@ def _label_names(source, raw_labelled):
     return dict(zip(before, after)) if len(before) == len(after) else None
 
 
+def _check_dimension_inventory(writer, layout, got, source, archive, gone, names,
+                               deletes, hides, shows, copies):
+    """review053 drawings: check surviving decoded rows and, where readable, the underlying display records."""
+    from collections import Counter
+    from ..sldasm import container
+    from . import dimdelete, dimhide
+
+    def verify(before, after, native=False):
+        expected = Counter()
+        removed = set(deletes)
+        for view, name, kind, hidden in before:
+            key = (view, name)
+            if view in gone:
+                continue
+            if key in removed:
+                continue
+            if native and key in hides:
+                hidden = True
+            elif native and key in shows:
+                hidden = False
+            view = names.get(view, view)
+            expected[view, name, kind, hidden] += 1
+        for view, donor, new in copies:
+            kinds = [k for v, n, k, _ in before if (v, n) == (view, donor)]
+            if kinds:
+                expected[names.get(view, view), new, kinds[0], False if native else None] += 1
+        remaining = {(v, n) for v, n, _, _ in after}
+        for view, name in removed:
+            writer._require((names.get(view, view), name) not in remaining,
+                            "Read back: deleted dimension %s in %s remains; nothing was written" % (name, view))
+        missing = expected - Counter(after)
+        if missing:
+            view, name, _, _ = next(iter(missing))
+            writer._require(False, "Read back: dimension %s in %s is missing or changed unexpectedly; "
+                            "nothing was written" % (name, view))
+
+    def decoded(rows):
+        return [(d.get("view"), d.get("name"), d.get("kind"), None) for d in rows]
+
+    verify(decoded(layout.get("dimensions", ())), decoded(got.get("dimensions", ())))
+
+    def records(data):
+        found, reader_, tree = dimdelete.view_dimensions(data)
+        rows = []
+        for view, (_, dims) in found.items():
+            for disp, name in dims:
+                try:
+                    hidden = data[dimhide._flag_at(data, reader_, tree, disp)] == dimhide.HIDDEN
+                except dimhide.DimensionHideRefused:
+                    hidden = None
+                rows.append((view, name, tree.name[disp], hidden))
+        return rows
+
+    try:
+        original = container.read(str(source)).get(dimdelete.DEFINITION)
+        final = archive.get(dimdelete.DEFINITION)
+        if original == final and not (hides or shows or copies or deletes):
+            return
+        before = records(original)
+    except (dimdelete.WalkError, dimdelete.DimensionRefused):
+        return  # Unsupported original archive. Only decoded rows could be checked.
+    if before:
+        try:
+            after = records(final)
+        except (dimdelete.WalkError, dimdelete.DimensionRefused):
+            writer._require(False, "Cannot verify the finished drawing dimensions; nothing was written")
+        verify(before, after, native=True)
+
+
 def _final_check(writer, raw, source, layout, moves, scales, deleted, added, added_notes, texts, deleted_notes=(),
-                 names=None):
+                 names=None, deletes=(), hides=(), shows=(), copies=()):
     """Read the finished drawing bytes back once (save-safety D8): deleted views gone, added views and notes
     there, every other view still there at its place (or its new place) and scale."""
     from ..sldasm import container
     try:
-        got = reader.read_streams(container.parse(raw).get, str(source))
+        archive = container.parse(raw)
+        got = reader.read_streams(archive.get, str(source))
     except Exception as exc:
         writer._require(False, "The finished drawing does not read back (%s); nothing was written" % exc)
     views = {v["name"]: v for v in got["views"]}
     gone = {v["name"] for v in deleted}
+    if review053.on("drawings"):
+        _check_dimension_inventory(writer, layout, got, source, archive, gone, names or {},
+                                   deletes, hides, shows, copies)
     for v in layout["views"]:
         if v["name"] in gone:
             writer._require(v["name"] not in views, "Read back: deleted view %s is still there; nothing was written"
@@ -1144,11 +1650,40 @@ def save_as(doc, target):
     pages = {o.Label: o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"}
     if [s["name"] for s in layout["sheets"]] != [p.Label for p in doc.Objects if p.TypeId == "TechDraw::DrawPage"]:
         refused.append("sheets were added, removed, renamed or reordered")
+    guard = review053.on("drawings")
+    # review053 drawings: a detached TechDraw object still exists, can be valid and visible, and
+    # keeps its internal name. Saving it on the old sheet loses the user's edit.
+    owners = {}
+    for sheet, page in pages.items():
+        for item in page.Views:
+            owners.setdefault(item.Name, []).append(sheet)
+
+    def on_sheet(obj, sheet, label):
+        if not guard:
+            return True
+        attached = owners.get(obj.Name, [])
+        if len(attached) == 1 and (not sheet or attached[0] == sheet):
+            return True
+        refused.append("%s was detached or changed sheets" % label)
+        return False
+
+    # Deleted objects are handled by the specialized annotation writers.
+    # A surviving leader can be moved independently of its annotation.
+    for section in ("symbols", "tables", "notes") if guard else ():
+        for row in layout.get(section, ()):
+            for key in ("object", "leader"):
+                if section == "notes" and key == "object":
+                    continue  # checked with note text below
+                obj = doc.getObject(row.get(key) or "")
+                if obj is not None:
+                    on_sheet(obj, row.get("sheet"), obj.Name)
+    view_sheets = {v["name"]: v.get("sheet") for v in layout["views"]}
     for v in layout["views"]:
         obj = doc.getObject(v.get("object") or "")
         if obj is None:
             deleted.append(v)
             continue
+        on_sheet(obj, v.get("sheet"), "view %s" % v["name"])
         if abs(obj.Scale - v["scale"]) > 1e-12:
             scales[v["name"]] = obj.Scale
         if (obj.Direction - App.Vector(*v["direction"])).Length > 1e-9 or (
@@ -1162,8 +1697,15 @@ def save_as(doc, target):
         if n.get("balloon"):
             continue   # shown as a balloon symbol: annsave checks it
         obj = doc.getObject(n.get("object") or "")
+        if n.get("view_label"):   # a detail / section view's label (reader._view_labels): edits not measured yet
+            if obj is None or "\n".join(obj.Text) != n["text"] or any(
+                    abs(a - b) > 1e-9 for a, b in zip((obj.X.Value / 1000, obj.Y.Value / 1000), n["position"])):
+                refused.append("the label of a view (%r) was changed (not saved yet)" % n["text"].split("\n")[0])
+            continue
         if obj is None:
             deleted_notes.append(n["text"])     # written natively (delnote.py) after the writer
+            continue
+        if not on_sheet(obj, n.get("sheet"), "note %s" % obj.Name):
             continue
         if "\n".join(obj.Text) != n["text"]:
             texts[n["text"]] = "\n".join(obj.Text)
@@ -1199,6 +1741,10 @@ def save_as(doc, target):
     dim_hides, dim_shows = [], []
     for d in layout.get("dimensions", []):
         obj = doc.getObject(d.get("object") or "")
+        if obj is not None and d.get("view") not in gone_views:
+            sheet = view_sheets.get(d.get("view"))
+            if not on_sheet(obj, sheet, "dimension %s" % d["name"]):
+                continue
         if obj is not None and d.get("view") not in gone_views and hasattr(obj, "Visibility"):
             if not obj.Visibility and not d.get("hidden"):
                 if dimhide.ENABLED and d.get("view"):
@@ -1660,7 +2206,8 @@ def save_as(doc, target):
             App.Console.PrintWarning("FreeWorks: no drawing thumbnail (%s)\n" % exc)
     # read the finished bytes back once (D8); renamed and re-lettered views are looked up by their new names
     _final_check(writer, raw, source, layout, moves, scales, deleted, added, added_notes, texts, deleted_notes,
-                 label_names)
+                 label_names, dim_deletes, dim_hides, dim_shows,
+                 [(v, c, n) for (v, c, _), n in zip(dim_adds, names)] if dim_adds else [])
 
     # edited parts: exported now into a temp folder beside the target, moved in after the drawing (D5)
     staged = []

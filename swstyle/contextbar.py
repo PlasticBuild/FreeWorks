@@ -490,6 +490,9 @@ def _feature_icon(obj):
 
 
 # --------------------------------------------------------------------------- entries
+ROW_BREAK = "RowBreak"      # an entry that only starts a new row of the bar
+
+
 class Entry:
     __slots__ = ("key", "label", "icon", "tip", "run", "enabled")
 
@@ -1119,15 +1122,21 @@ class Bar(QtWidgets.QWidget):
             b.setParent(None)
             b.deleteLater()
         self.buttons = []
-        x = 2
+        x = y = 2
+        widest = 0
         for entry in entries:
+            if getattr(entry, "key", None) == ROW_BREAK:
+                # a second row (SolidWorks' sketch pick bar: relations on top, the sketch line below; T1 read 68)
+                widest = max(widest, x)
+                x, y = 2, y + BUTTON[1]
+                continue
             b = (getattr(entry, "make", None) or Button)(entry, self)     # an entry may bring its own button (a named drop-down)
-            b.move(x, 2)
+            b.move(x, y)
             b.clicked.connect(lambda checked=False, e=entry: self.chosen.emit(e))
             b.show()
             self.buttons.append(b)
             x += b.width()
-        self.resize(x + 2, BUTTON[1] + 4)
+        self.resize(max(widest, x) + 2, y + BUTTON[1] + 2)
 
     def keys(self):
         return [b.entry.key for b in self.buttons]

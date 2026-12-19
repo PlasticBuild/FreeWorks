@@ -144,8 +144,53 @@ def _hidden_feature(obj):
         return False
 
 
+def _seam_faces(shape):
+    """The faces that can hold a seam: every face whose surface isn't a plane (a plane never closes on itself;
+    review F1: closed B-spline/offset/extrusion faces from lofts and sweeps hold seams too). None when the surfaces
+    can't be read (then every face is looked at)."""
+    out = []
+    try:
+        for face in shape.Faces:
+            if type(face.Surface).__name__ != "Plane":
+                out.append(face)
+    except Exception:
+        return None
+    return out
+
+
+def _seam_edges_fast(shape):
+    """seam_edges by way of the faces that can hold a seam only (same answer, open speed 12-19)."""
+    faces = _seam_faces(shape)
+    if faces is None:
+        return None
+    if not faces:
+        return []
+    edges = shape.Edges
+    where = {}
+    for i, e in enumerate(edges):
+        where.setdefault(e.hashCode(), []).append(i)
+    cand = {}
+    for face in faces:
+        for fe in face.Edges:
+            for i in where.get(fe.hashCode(), ()):
+                if i not in cand and edges[i].isSame(fe) and edges[i].isSeam(face):
+                    cand[i] = face
+    if not cand:
+        return []
+    import Part
+    # as seam_edges: only an edge with one face in the whole shape (a seam shared with another face is a real edge)
+    return sorted(i for i in cand if len(shape.ancestorsOfType(edges[i], Part.Face)) == 1)
+
+
 def seam_edges(shape):
     """0-based indices into shape.Edges of seam edges (cheap: only edges with one face are looked at)."""
+    if paths.params().GetBool("FastShapeScans", True):
+        try:
+            got = _seam_edges_fast(shape)
+            if got is not None:
+                return got
+        except Exception as _fw_err:
+            _fw_log("displayextras.py:seamfast", _fw_err)
     out = []
     try:
         edges = shape.Edges

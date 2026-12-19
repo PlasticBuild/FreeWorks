@@ -31,6 +31,54 @@ from .widgets import alive
 
 Qt = QtCore.Qt
 TITLE = "Hole Position"
+SW_SETTING = "HolePositionsSW"      # Mod/FreeWorks: SOLIDWORKS' Positions tab look (shots 54, 54b)
+SW_HEADER = "Hole Positions"
+SW_BEFORE = ("Do one of the following to position the Holes:\n\n"
+             " -Select the face for the hole or slot position.\n"
+             " -To select an existing 2D sketch, click 2D Sketch.")
+SW_BEFORE_3D = "-To create holes on multiple faces, click 3D Sketch."
+SW_AFTER = ("Use the dimensions and other sketch tools to position the hole or slot.\n\n"
+            "Click on the 'Type' tab to define the hole or slot specification and size.")
+
+
+# SOLIDWORKS 2024 read 84 (sw-84-hole-preview.jpg, view normal to the face): a placed hole is a flat olive
+# see-through disc (118,129,113 over the 133,155,178 face) with a thin yellow rim (221,241,32).
+# Mod/FreeWorks HolePreviewSW (default on); off = the darker fill and gold rim before.
+SW_FILL = (0.40, 0.40, 0.19)
+SW_FILL_TRANSPARENCY = 0.5
+SW_RIM = (0.87, 0.95, 0.13)
+
+
+def preview_sw():
+    try:
+        from . import paths
+        return paths.params().GetBool("HolePreviewSW", True)
+    except Exception:
+        return True
+
+
+def positions_sw():
+    """SOLIDWORKS' Positions tab: "Hole Positions", its words in the yellow message box, tab icons."""
+    try:
+        from . import paths
+        return paths.params().GetBool(SW_SETTING, True)
+    except Exception:
+        return True
+
+
+def message_box(parent):
+    """An empty pale yellow message box (propertymanager's swMessage="info" look) and its layout."""
+    box = QtWidgets.QFrame(parent)
+    box.setObjectName("SWHolePositionsMessageBox")
+    box.setProperty("swMessage", "info")
+    box.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+    # its own sheet too: the sketch's Hole Position page is not under the feature pages' sheet
+    box.setStyleSheet("QFrame#SWHolePositionsMessageBox { background: #fafd88; border: 1px solid #fafd88; }"
+                      " QFrame#SWHolePositionsMessageBox QLabel { color: #000000; background: transparent; }")
+    lay = QtWidgets.QVBoxLayout(box)
+    lay.setContentsMargins(6, 6, 6, 6)
+    lay.setSpacing(8)
+    return box, lay
 
 
 def _diameters(spec):
@@ -103,7 +151,8 @@ class _Rings:
         if self._marker is not None:
             self._marker.whichChild = 0 if on else -1
         if self._edge is not None:
-            self._edge.rgb.setValue(*((1., .94, .1) if on else (.72, .73, .28)))
+            # SOLIDWORKS draws the hole preview the same whether or not its points are being placed (read 84)
+            self._edge.rgb.setValue(*(SW_RIM if preview_sw() else ((1., .94, .1) if on else (.72, .73, .28))))
 
     def _remove_fixed(self):
         self._marker = self._edge = None
@@ -138,10 +187,11 @@ class _Rings:
         depth.write = False
         light = coin.SoLightModel()
         light.model = coin.SoLightModel.BASE_COLOR
+        sw = preview_sw()
         color = coin.SoBaseColor()
-        color.rgb.setValue(1, 0.88, 0.09)
+        color.rgb.setValue(*(SW_RIM if sw else (1, 0.88, 0.09)))
         style = coin.SoDrawStyle()
-        style.lineWidth = 2.0
+        style.lineWidth = 1.5 if sw else 2.0
         points = coin.SoCoordinate3()
         points.point.setValues(0, len(coords), coords)
         lines = coin.SoLineSet()
@@ -163,8 +213,8 @@ class _Rings:
             self._edge = color
             fill = coin.SoSeparator()
             mat = coin.SoMaterial()
-            mat.diffuseColor.setValue(.14, .2, .07)
-            mat.transparency.setValue(.66)
+            mat.diffuseColor.setValue(*(SW_FILL if sw else (.14, .2, .07)))
+            mat.transparency.setValue(SW_FILL_TRANSPARENCY if sw else .66)
             face = coin.SoFaceSet()
             face.startIndex = (count - 1) * 65
             face.numVertices.set1Value(0, 64)
@@ -272,8 +322,18 @@ class HolePositionPage(sketchtoolpm.ToolPage):
     def build(self):
         self.tabs = QtWidgets.QTabBar(self.body)
         self.tabs.setObjectName("SWHolePositionTabs")
-        self.tabs.addTab("Type")
-        self.tabs.addTab("Positions")
+        if positions_sw():
+            try:
+                from . import holespec
+                self.tabs.addTab(holespec.type_icon(), "Type")
+                self.tabs.addTab(holespec.positions_icon(), "Positions")
+            except Exception as _fw_err:
+                _fw_log("holeposition.py:tab-icons", _fw_err)
+        if self.tabs.count() != 2:
+            while self.tabs.count():
+                self.tabs.removeTab(0)
+            self.tabs.addTab("Type")
+            self.tabs.addTab("Positions")
         self.tabs.setCurrentIndex(1)
         self.tabs.setExpanding(True)
         self.tabs.setDrawBase(False)
@@ -283,12 +343,19 @@ class HolePositionPage(sketchtoolpm.ToolPage):
         row.setContentsMargins(8, 0, 8, 6)
         row.addWidget(self.tabs)
         self.column.addWidget(holder)
-        g = self.group("Hole Position")
-        text = QtWidgets.QLabel("Click on the face for each hole. Dimensions and relations place the points "
-                                "exactly; other sketch tools work here too.\nThe Type tab changes the hole.", g.body)
+        sw = positions_sw()
+        g = self.group(SW_HEADER if sw else "Hole Position")
+        text = QtWidgets.QLabel(SW_AFTER if sw else (
+                                "Click on the face for each hole. Dimensions and relations place the points "
+                                "exactly; other sketch tools work here too.\nThe Type tab changes the hole."), g.body)
         text.setObjectName("SWHolePositionMessage")
         text.setWordWrap(True)
-        g.content.addWidget(text)
+        if sw:
+            box, box_lay = message_box(g.body)
+            box_lay.addWidget(text)
+            g.content.addWidget(box)
+        else:
+            g.content.addWidget(text)
         self.count_label = QtWidgets.QLabel("", g.body)
         self.count_label.setObjectName("SWHolePositionCount")
         g.content.addWidget(self.count_label)

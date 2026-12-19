@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide import QtCore, QtGui
 
 from . import iconpacks
+from . import cmdinfo as _cmdinfo     # infoleak r1: Command.getInfo() leaks in FreeCAD
 
 _pack = iconpacks.selection()
 _ROOT, _DRAWN = iconpacks.roots(_pack)
@@ -113,6 +114,79 @@ def pixmap_path(name, fallback=""):
     return str(path)
 
 
+# startfast-1218: the pack's picture folders are read once per session (one directory read each, no stat per file):
+# family() used to glob every family folder and stat every candidate (about 0.15 s of each start). The pack folders do
+# not change while FreeCAD runs; a new pack or theme reads them again. Mod/FreeWorks IconFolderIndex (default on).
+_LISTS = {}
+_SIZED = {}
+
+
+def _folder_index_on():
+    try:
+        import FreeCAD as App
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("IconFolderIndex", True)
+    except Exception:
+        return True
+
+
+_INDEX = [None]
+
+
+def _listing(folder):
+    """{entry name: is a folder} of folder, read once; {} when it is not there."""
+    key = str(folder)
+    got = _LISTS.get(key)
+    if got is None:
+        got = {}
+        try:
+            import os
+            with os.scandir(key) as it:
+                for entry in it:
+                    try:
+                        got[entry.name] = entry.is_dir()
+                    except OSError:
+                        got[entry.name] = False
+        except OSError:
+            pass
+        _LISTS[key] = got
+    return got
+
+
+def _is_dir(folder):
+    if _INDEX[0] is None:
+        _INDEX[0] = _folder_index_on()
+    if not _INDEX[0]:
+        return folder.is_dir()
+    return bool(_listing(folder.parent).get(folder.name))
+
+
+def _sized_pngs(folder):
+    """[(size, path)] of the <size>.png files in folder (any order), as folder.glob("*.png") found them."""
+    if _INDEX[0] is None:
+        _INDEX[0] = _folder_index_on()
+    out = []
+    if _INDEX[0]:
+        key = _SIZED.get(folder)
+        if key is not None:
+            return key
+        base = str(folder)
+        sep = "/" if "/" in base else "\\"
+        for name, is_dir in _listing(folder).items():
+            if not is_dir and name.endswith(".png"):
+                try:
+                    out.append((int(name[:-4]), base + sep + name))     # a plain path: str(Path) was most of the time
+                except ValueError:
+                    continue
+        _SIZED[folder] = out
+        return out
+    for item in folder.glob("*.png"):
+        try:
+            out.append((int(item.stem), item))
+        except ValueError:
+            continue
+    return out
+
+
 def family(name, large=False):
     """Multi-size QIcon for one SolidWorks icon family (20, 32, 40, 64, ... px files).
     large (welcomefit-1120): a big picture (Welcome and New tiles, 48-100 px): in a dark theme every size is
@@ -128,6 +202,9 @@ def family(name, large=False):
         return icon
     if not name:
         return QtGui.QIcon()
+    shaded = _shaded_view(name)
+    if shaded is not None:
+        return shaded
     if native_style() and name != "FLYOUT_ADD_INS":
         native = _native_family(name)
         if native is not None:
@@ -167,23 +244,14 @@ def family(name, large=False):
             # darkpack-1127: the pack's own dark artwork (icons/dark/png/<family>) is used as drawn, every size;
             # before, Dark always lifted the Light files (adapt_for_dark), so the authored dark pictures (the
             # dark-housing Rebuild traffic light) were never shown
-            for item in own.glob("*.png"):
-                try:
-                    size = int(item.stem)
-                except ValueError:
-                    continue
+            for size, item in _sized_pngs(own):
                 icon.addFile(str(item), QtCore.QSize(size, size))
             if not icon.isNull():
                 _authored.add(icon.cacheKey())
                 _cache[key] = icon
                 return icon
-        if folder.is_dir():
-            files = []
-            for item in folder.glob("*.png"):
-                try:
-                    files.append((int(item.stem), item))
-                except ValueError:
-                    continue
+        if _is_dir(folder):
+            files = _sized_pngs(folder)
             for size, item in sorted(files):
                 if dark and (large or size <= DARK_MAX_PX):
                     pix = dark_pixmap(str(item))
@@ -196,6 +264,39 @@ def family(name, large=False):
             icon = _family_fallback(name)
         _cache[key] = icon
     return icon
+
+
+def _shaded_view(name, command=None):
+    """viewicons-1218: the Recolored choice's standard views as SOLIDWORKS draws them (the face the view shows
+    filled in); None for every other family, the other icon choices, or with ShadedViewIcons off. command: a
+    catalog key; only the view commands themselves (Orthographic borrows the Front family and keeps its own)."""
+    if _pack != iconpacks.RECOLORED or not name.startswith("VIEWORIENT_"):
+        return None
+    from . import viewicons
+    if name not in viewicons.NAMES or not viewicons.on():
+        return None
+    if command is not None and command not in viewicons.KEYS:
+        return None
+    dark = _dark()
+    key = ("shaded view", name, dark)
+    icon = _cache.get(key)
+    if icon is None:
+        icon = viewicons.icon(name, dark)
+        if icon is None:
+            return None
+        if dark:
+            _authored.add(icon.cacheKey())     # drawn for the dark panes: not lifted again
+        _cache[key] = icon
+    return icon
+
+
+def _shaded_native(command):
+    """viewicons r2: the cube for one of FreeCAD's view commands (Std_ViewFront ...) or SWStyle_Standard*, else None."""
+    if _pack != iconpacks.RECOLORED or not command.startswith(("Std_View", "SWStyle_Standard")):
+        return None
+    from . import viewicons
+    name = viewicons.NATIVES.get(command)
+    return _shaded_view(name) if name else None
 
 
 # drawnfam-1119: a family the pack lacks falls back to a pack family of the same picture, then to FreeWorks'
@@ -254,7 +355,7 @@ def dark_folder(name):
         outline = folder.parent / "FW_TDX_Quadrants"
         if (outline / "20.png").is_file() and (outline / "64.png").is_file():
             return outline
-    return folder if folder.is_dir() else None
+    return folder if _is_dir(folder) else None
 
 
 def dark_fc_text():
@@ -426,6 +527,9 @@ def has(name):
 def command_icon(cmd, native_action=None):
     if cmd.icon == "FLYOUT_ADD_INS":
         return family(cmd.icon)
+    shaded = _shaded_view(cmd.icon or "", getattr(cmd, "key", ""))
+    if shaded is not None:
+        return shaded
     if native_style():
         for name in cmd.natives:
             icon = _native_command_icon(name)
@@ -739,6 +843,10 @@ def _command_pictures(registered=None):
                     names.append(x)
             for name in names:
                 out.setdefault(name, pic)
+            for name in cmd.natives:            # viewicons r2: FreeCAD's own view commands get the cubes too
+                shaded = _shaded_native(name)
+                if shaded is not None:
+                    out.setdefault(name, shaded)
         except Exception:
             stamp = None  # A transient failure must not poison later retries.
             continue
@@ -846,8 +954,8 @@ def apply_command_icons(pending=None):
             # Most catalog aliases have no registered FreeCAD command.
             # A menu copy can still exist by object name, even during unload.
             acts = list(by_name.get(name, ()))
-            if registered is None or name in registered:
-                try:
+            if (registered is None or name in registered) and (not by_name or name in by_name):
+                try:            # iconleak r1: a command with no action under the window has none to give (getAction leaks)
                     c = Gui.Command.get(name)
                     if c is not None:
                         for a in (c.getAction() or ()):
@@ -955,8 +1063,59 @@ def _actions_for(names):
 
 
 def _apply_later():
-    if not _cmd_icons.get("classic"):
-        refresh_command_icons()
+    """2.5 s after each workbench switch. speed053c: skipped when nothing it reads changed since the last pass (same
+    look, pack and theme, same commands, same actions in the window, each still showing the picture the pass left).
+    A sketch opened and closed switches the workbench twice; each full pass cost 35-100 ms, which showed as a hitch
+    while typing in the next page."""
+    if _cmd_icons.get("classic"):
+        return
+    quiet = _quiet_refresh_on()
+    if quiet and _cmd_icons.get("stamp") is not None and _refresh_stamp() == _cmd_icons["stamp"]:
+        _cmd_icons["skipped"] = _cmd_icons.get("skipped", 0) + 1
+        return
+    refresh_command_icons()
+    _cmd_icons["stamp"] = _refresh_stamp() if quiet else None
+
+
+QUIET_REFRESH = "QuietPollers"
+
+
+def _quiet_refresh_on():
+    try:
+        import FreeCAD as App
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(QUIET_REFRESH, True)
+    except Exception:
+        return True
+
+
+def _let_go(found):
+    try:
+        from . import letgo
+        letgo.let_go(found)
+    except Exception:
+        pass
+
+
+def _refresh_stamp():
+    """What refresh_command_icons() works from, or None when it cannot be read (then the pass runs)."""
+    try:
+        import FreeCADGui as Gui
+        mw = Gui.getMainWindow()
+        if mw is None:
+            return None
+        action_type = getattr(QtGui, "QAction", None)
+        if action_type is None:
+            from PySide import QtWidgets
+            action_type = QtWidgets.QAction
+        # r2 (review I1, I2): each action by C++ address AND object name, with the picture it shows now, so FreeCAD
+        # changing the icon of an action that already exists (construction mode, the Arc/Circle dropdown keeping the
+        # last sub-command's picture) also counts as a change and gets the full pass that puts ours back
+        found = mw.findChildren(action_type)
+        actions = frozenset((_pointer(a), a.objectName(), a.icon().cacheKey()) for a in found)
+        _let_go(found)       # letgo-1218: only read here; don't leave a wrapper per action behind
+        return (_generation, _pack, _dark(), native_style(), stock(), _registered_commands(), actions)
+    except Exception:
+        return None
 
 
 def _assign_icon(action, icon, pending=None):
@@ -1040,7 +1199,7 @@ def _named_to_stock():
                 continue
             try:
                 c = Gui.Command.get(name)
-                pixmap = (c.getInfo() or {}).get("pixmap", "") if c is not None else ""
+                pixmap = _cmdinfo.info(c, name).get("pixmap", "") if c is not None else ""
             except Exception:
                 continue
             if not pixmap or pixmap not in replaced or not _action_alive(a):
@@ -1077,7 +1236,7 @@ def _native_command_icon(name, *, stock_only=False):
     try:
         import FreeCADGui as Gui
         c = Gui.Command.get(name)
-        pixmap = (c.getInfo() or {}).get("pixmap", "") if c is not None else ""
+        pixmap = _cmdinfo.info(c, name).get("pixmap", "") if c is not None else ""
         return native_resource(pixmap, stock_only=stock_only, use_v3=False)
     except Exception:
         pass
@@ -1209,9 +1368,11 @@ def _apply_named_icons(pending=None):
             name = action.objectName()
             if name not in commands or name.startswith(("FreeWorks_", "SWStyle_")):
                 continue
+            if name not in images and _shaded_native(name) is not None:
+                images[name] = _shaded_native(name)
             if name not in images:
                 command = Gui.Command.get(name)
-                pixmap = (command.getInfo() or {}).get("pixmap", "") if command else ""
+                pixmap = _cmdinfo.info(command, name).get("pixmap", "") if command else ""
                 leaf = Path(pixmap).stem
                 images[name] = native_resource(pixmap) if leaf in replaced else None
             image = images[name]
@@ -1254,6 +1415,8 @@ def switch_pack(pack):
     _ROOT, _DRAWN = iconpacks.roots(pack)
     _FAMILY_ROOT = iconpacks.roots(iconpacks.V3)[0] if pack == iconpacks.RECOLORED else _ROOT
     _fwv2_map.clear()
+    _LISTS.clear()
+    _SIZED.clear()
     _dark_names["queue"] = None
     if _dark_names.get("timer") is not None:
         _dark_names["timer"].stop()
@@ -1288,10 +1451,106 @@ def _schedule_command_icons():
         import FreeCADGui as Gui
         mw = Gui.getMainWindow()
         if mw is not None and not _cmd_icons["hooked"]:
-            mw.workbenchActivated.connect(lambda *_a: QtCore.QTimer.singleShot(2500, _apply_later))
+            mw.workbenchActivated.connect(_after_switch)
             _cmd_icons["hooked"] = True
     except Exception:
         pass
+
+
+_switches = [0]     # speed053p: workbench switches seen; a pass from an older switch is left to the newer one's
+
+
+def _after_switch(*_args):
+    _switches[0] += 1
+    seq = _switches[0]
+    import time
+    if seq == 1:
+        _switches.append(time.monotonic())
+    if time.monotonic() - _switches[1] < 8.0 and _start_when_quiet():     # FreeCAD's start-up switches (two on 26.3)
+        _QuietStart(lambda: _apply_after_switch(seq))
+        return
+    QtCore.QTimer.singleShot(2500, lambda: _apply_after_switch(seq))
+
+
+def _start_when_quiet():
+    """startfast-1218: Mod/FreeWorks StartIconsWhenQuiet (default on). The first workbench switch is FreeCAD starting
+    up; its pass waited a fixed 2.5 s, about 1.2 s after start-up's own work was over (the window then froze for the
+    pass and only went quiet then). It now runs once the event loop has been quiet for 0.3 s (at least 0.5 s and at
+    most 2.5 s after the switch). Later switches keep the 2.5 s wait (speed053p)."""
+    try:
+        import FreeCAD as App
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("StartIconsWhenQuiet", True)
+    except Exception:
+        return False
+
+
+class _QuietStart:
+    """Calls then() once the event loop has had no turn slower than 40 ms for QUIET s (MIN..MAX s after it starts)."""
+    STEP_MS, QUIET, MIN, MAX = 50, 0.3, 0.5, 2.5
+    _live = []
+
+    def __init__(self, then):
+        import time
+        self.then = then
+        self.t0 = self.last = time.monotonic()
+        self.quiet_from = None
+        self.timer = QtCore.QTimer()
+        self.timer.setInterval(self.STEP_MS)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start()
+        _QuietStart._live.append(self)
+
+    def _stop(self):
+        try:
+            self.timer.stop()
+            self.timer.timeout.disconnect(self._tick)
+        except Exception:
+            pass
+        try:
+            _QuietStart._live.remove(self)
+        except ValueError:
+            pass
+
+    def _tick(self):
+        import sys
+        import time
+        now = time.monotonic()
+        late = now - self.last - self.STEP_MS / 1000.0
+        self.last = now
+        try:
+            teardown = sys.modules.get(__package__ + ".teardown") if __package__ else None
+            if teardown is not None and (teardown.closing() or teardown.quit_starting()):
+                self._stop()
+                return
+        except Exception:
+            pass
+        if late > 0.04:
+            self.quiet_from = None
+        elif self.quiet_from is None:
+            self.quiet_from = now
+        waited = now - self.t0
+        if waited >= self.MAX or (waited >= self.MIN and self.quiet_from is not None and now - self.quiet_from >= self.QUIET):
+            self._stop()
+            self.then()
+
+
+def _apply_after_switch(seq):
+    """speed053p: the pass 2.5 s after a workbench switch, unless another switch came since (its own pass follows
+    2.5 s after it and reads the same state then). Opening a sketch and clicking Extrude within 2.5 s switched
+    twice, and the first switch's pass (35-50 ms) landed between the Extrude page's dressing and its first paint."""
+    if seq != _switches[0] and pm_open_quick():
+        _cmd_icons["superseded"] = _cmd_icons.get("superseded", 0) + 1
+        return
+    _apply_later()
+
+
+def pm_open_quick():
+    """Mod/FreeWorks PMOpenQuick (default on, live): the speed053p changes (off = 1103g behaviour)."""
+    try:
+        import FreeCAD as App
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("PMOpenQuick", True)
+    except Exception:
+        return True
 
 
 def remove_freecad_overrides():

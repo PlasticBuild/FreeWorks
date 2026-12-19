@@ -1329,8 +1329,9 @@ def _patch_sets():
 
 
 def install_core():
-    _patch_ccx()
-    _patch_sets()
+    from . import afterimport          # startfast-1218 (LazyFemPatches)
+    afterimport.when_imported("femtools.ccxtools", _patch_ccx)
+    afterimport.when_imported("femmesh.meshsetsgetter", _patch_sets)
     _patch_run()
 
 

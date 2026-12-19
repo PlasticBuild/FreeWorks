@@ -64,6 +64,12 @@ def bind(box, remove=None, clear=None):
     """The page's own way to take an item (row) or all of them out of this list."""
     _bound[id(box)] = (box, remove, clear)
     _watch(box)
+    # pmleak r1: the entry goes with its box like _filters below. Kept, the remove/clear callbacks
+    # (lambdas on the page's field helper) kept each closed Extrude page's field helpers and their widget wrappers.
+    try:
+        box.destroyed.connect(lambda *_a, k=id(box): _bound.pop(k, None))
+    except Exception:
+        pass
 
 
 def _bound_of(box):
@@ -349,6 +355,8 @@ class _Names(QtWidgets.QStyledItemDelegate):
         model = index.model()
         texts = [model.data(model.index(r, 0, index.parent())) for r in range(index.row() + 1)]
         shown = sw_names([str(t or "") for t in texts])[-1]      # pick-449: owner kept only in an assembly / sketch
+        if _newest(option, index):
+            return _paint_newest(painter, option, shown)
         if shown == str(texts[-1] or ""):
             return super().paint(painter, option, index)
         opt = QtWidgets.QStyleOptionViewItem(option)
@@ -357,6 +365,53 @@ class _Names(QtWidgets.QStyledItemDelegate):
         w = opt.widget
         style = w.style() if w is not None else QtWidgets.QApplication.style()
         style.drawControl(QtWidgets.QStyle.CE_ItemViewItem, opt, painter, w)
+
+
+# lookgap-1217 (pmlistsel): SolidWorks draws the newest item of a pick box in the selected-row blue with white text
+# (study shots 47 Fillet "Edge<1>", 52b Shell "Face<1>"). 1103j2 drew the selected item in the pale list
+# selection colour, so it barely showed. Now a pick box's selected item (the page keeps its newest pick selected; a
+# clicked item too) is drawn in that blue; with nothing selected, the last item is. Pick boxes only (colour strip).
+# Mod/FreeWorks PMListNewestItem (default True) = False: the 1103j2 look.
+NEWEST_PARAM = "PMListNewestItem"
+NEWEST_BG = "#0078d7"
+NEWEST_TEXT = "#ffffff"
+
+
+def _newest_on():
+    try:
+        from . import paths
+        return paths.params().GetBool(NEWEST_PARAM, True)
+    except Exception:
+        return True
+
+
+def _newest(option, index):
+    try:
+        box = option.widget
+        if not isinstance(box, QtWidgets.QListWidget) or not box.property("swstrip") or not _newest_on():
+            return False
+        if option.state & QtWidgets.QStyle.State_Selected:
+            return True         # the page keeps its newest pick selected (Fillet, Chamfer, Shell...), or a clicked item
+        model = index.model()
+        if index.row() != model.rowCount(index.parent()) - 1:
+            return False
+        return not box.selectionModel().hasSelection()
+    except Exception as _fw_err:
+        _fw_log("pmboxes:newest", _fw_err)
+        return False
+
+
+def _paint_newest(painter, option, text):
+    painter.save()
+    try:
+        painter.fillRect(option.rect, QtGui.QColor(NEWEST_BG))
+        painter.setPen(QtGui.QColor(NEWEST_TEXT))
+        painter.setFont(option.font)
+        rect = option.rect.adjusted(3, 0, -2, 0)
+        painter.drawText(rect, int(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft),
+                         option.fontMetrics.elidedText(text, QtCore.Qt.ElideRight, rect.width()))
+    finally:
+        painter.restore()
 
 
 _names = {}         # id(list) -> (list, delegate)

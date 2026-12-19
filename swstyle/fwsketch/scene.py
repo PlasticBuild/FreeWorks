@@ -32,8 +32,32 @@ DEFAULT_COLORS = {"SnapGuideCandidateColor": (0.90, 0.93, 0.63), "SnapGuideRelat
 # SolidWorks 2024 on our PC (solidworks-study shots 34-35) and the 2026 recording: the candidates
 # dotted, the relation in use a SOLID blue line, an alignment that only places the point dotted blue.
 CANDIDATE_PATTERN, LOCKED_PATTERN, SNAP_PATTERN = 0x9249, 0xFFFF, 0xAAAA
+SW_READOUTS_OPTION = "FwSketchReadoutsSW"   # Mod/Sketcher/Snap bool, default on
+# SolidWorks' Polygon preview: the whole polygon and its radius line in yellow (solidworks-study shot 42a)
+POLYGON_PREVIEW_COLOR = (1.0, 1.0, 0.0)
+
+
+def sw_readouts():
+    """(on by default) Tool readouts and previews as SolidWorks shows them (SKETCHGAP-1217):
+    Centerpoint Arc "A = 90°" (SW-READ-snap-gui-02 G1), 3 Point Corner Rectangle width "d = 0.8"
+    (FINDINGS shot 39), Polygon "0.79, 0°" with a yellow preview and its radius line (shot 42a).
+    False = the earlier readouts and preview."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/Snap").GetBool(SW_READOUTS_OPTION, True)
+    except Exception:
+        return True
+
+
 # the small yellow diamonds SolidWorks puts on the quadrants of a woken circle or arc
 QUADRANT_COLOR = (1.0, 0.92, 0.16)
+# midsnap r1: a line the pointer snaps to at its midpoint, as SolidWorks draws it (shots 33, 35): pale dotted line
+# (light blue dots on pale green), blue squares on its ends, a yellow square on its midpoint, dark square edges
+WAKE_BASE_COLOR = (0xA4 / 255.0, 0xDA / 255.0, 0xBC / 255.0)
+WAKE_DOT_COLOR = (0x4F / 255.0, 0xA8 / 255.0, 0xE8 / 255.0)
+WAKE_DOT_PATTERN = 0xCCCC
+WAKE_END_COLOR = (0x55 / 255.0, 0xA8 / 255.0, 0xFF / 255.0)
+WAKE_MID_COLOR = (0xFD / 255.0, 0xFD / 255.0, 0x13 / 255.0)
+WAKE_EDGE_COLOR = (0x1E / 255.0, 0x2A / 255.0, 0x3A / 255.0)
 CONSTRUCTION_PATTERN = 0xFFCC  # dash-dot, as the look sets for construction lines
 # SolidWorks' "Item Conflicts" yellow and "Item is Unsolvable" red (packages 26 and 34)
 CONFLICT_COLOR = (0xD6 / 255.0, 0xE4 / 255.0, 0x0C / 255.0)
@@ -138,7 +162,7 @@ def readout_font(ratio=1.0):
 class Scene:
     """Line sets: candidates, relations, snaps (inference lines), preview, construction (preview
     of construction geometry), hover (the part's edge under the pointer, preselect colour). Marker
-    sets: hints (hollow), active (filled), points, hover. One text readout."""
+    sets: hints (hollow), active (filled), points, hover; wake_* = midsnap r1. One text readout."""
 
     def __init__(self, view, matrix, ratio):
         from pivy import coin
@@ -168,11 +192,14 @@ class Scene:
                 ("snaps", SNAP_PATTERN, color("SnapGuideSnapColor"), 1),
                 ("construction", CONSTRUCTION_PATTERN, color("ConstructionColor"), 1),
                 ("preview", 0xFFFF, color("CreateLineColor"), 2),
+                ("previewsw", 0xFFFF, POLYGON_PREVIEW_COLOR, 2),
                 ("hover", 0xFFFF, color("PreselectColor"), 3),
                 ("conflict", 0xFFFF, conflict_color(), 2),
                 ("unsolvable", 0xFFFF, unsolvable_color(), 2),
                 ("dangling", 0xFFFF, dangling_color(), 2),
-                ("ghost", 0xFFFF, ghost_color(), 1)):
+                ("ghost", 0xFFFF, ghost_color(), 1),
+                ("wake_base", 0xFFFF, WAKE_BASE_COLOR, 2),
+                ("wake_dots", WAKE_DOT_PATTERN, WAKE_DOT_COLOR, 2)):
             sep = coin.SoSeparator()
             c = coin.SoBaseColor()
             c.rgb = col
@@ -196,7 +223,10 @@ class Scene:
                                   ("hover", color("PreselectColor"), _marker("CIRCLE_FILLED", 9, ratio)),
                                   ("conflict", conflict_color(), _marker("CIRCLE_FILLED", 7, ratio)),
                                   ("unsolvable", unsolvable_color(), _marker("CIRCLE_FILLED", 7, ratio)),
-                                  ("dangling", dangling_color(), _marker("CIRCLE_FILLED", 7, ratio))):
+                                  ("dangling", dangling_color(), _marker("CIRCLE_FILLED", 7, ratio)),
+                                  ("wake_edges", WAKE_EDGE_COLOR, _marker("SQUARE_FILLED", 9, ratio)),
+                                  ("wake_ends", WAKE_END_COLOR, _marker("SQUARE_FILLED", 7, ratio)),
+                                  ("wake_mid", WAKE_MID_COLOR, _marker("SQUARE_FILLED", 7, ratio))):
             sep = coin.SoSeparator()
             c = coin.SoBaseColor()
             c.rgb = col

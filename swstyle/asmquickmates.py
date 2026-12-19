@@ -22,6 +22,7 @@ import math
 
 import FreeCAD as App
 import FreeCADGui as Gui
+from PySide import QtCore, QtGui, QtWidgets
 
 from . import asmcore as ac
 
@@ -131,7 +132,149 @@ def make(asm, kind, p1, p2):
         Gui.Selection.clearSelection()
     except Exception as _fw_err:
         _fw_log("asmquickmates.py:132", _fw_err)
+    try:
+        show_after(joint)
+    except Exception as _fw_err:
+        _fw_log("asmquickmates.py:after", _fw_err)
     return joint
+
+
+# --------------------------------------------------------------------------- after a quick mate (quickmateafter r1)
+# SolidWorks: Tools > Customize > Toolbars > Context toolbar "Show flip alignment and lock rotation after quick
+# mates" (on by default, FINDINGS Session 2): after a quick mate a small toolbar beside the pointer offers Flip Mate
+# Alignment, and Lock Rotation for a concentric mate. FreeWorks had the option but nothing behind it for quick mates
+# (only the Mate PM's pop-up read it). Switch Mod/FreeWorks QuickMateAfterBar.
+_AFTER = {"bar": None}
+
+
+def after_on():
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("QuickMateAfterBar", True):
+            return False
+        from . import asmrefopts
+        return bool(asmrefopts.customize("FlipAlignment"))
+    except Exception:
+        return False
+
+
+class _AfterBar(QtWidgets.QFrame):
+    def __init__(self, joint):
+        from . import asmpm, asmmenu
+        super().__init__(Gui.getMainWindow(), QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint)
+        self.setObjectName("FW_QuickMateAfter")
+        self.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
+        t = asmpm._tokens()
+        self.setStyleSheet("QFrame#FW_QuickMateAfter { background: %s; border: 1px solid %s; }" % (t["pane"], t["line_mid"]))
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(2)
+        self.joint = joint
+        self.doc_name = joint.Document.Name
+        flip = asmpm._square("FlipAlignment", "FW_AfterFlip", "Flip Mate Alignment", size=26)
+        flip.setCheckable(False)
+        flip.clicked.connect(lambda: self._run(asmmenu.flip_alignment))
+        lay.addWidget(flip)
+        self.lock = None
+        try:
+            concentric = ac.mate_type(joint) == "Concentric"
+        except Exception:
+            concentric = False
+        if concentric:
+            self.lock = asmpm._square("LockRotation", "FW_AfterLock", "Lock Rotation", size=26)
+            self.lock.setCheckable(True)
+            self.lock.setChecked(bool(getattr(joint, ac.LOCK_PROP, False)))
+            self.lock.clicked.connect(lambda: self._run(asmmenu.toggle_lock))
+            lay.addWidget(self.lock)
+        # r2 (review F1): the bar goes when its mate does (Undo, Delete) or its document closes or loses focus
+        self.alive = QtCore.QTimer(self)
+        self.alive.setInterval(250)
+        self.alive.timeout.connect(self._check)
+        self.alive.start()
+        # goes with the next click in the 3D view or Esc there, as a context toolbar does. An object filter on
+        # the view only (never a new app-wide filter: the speed-053j rule), put on after this click is delivered
+        self.view = None
+        QtCore.QTimer.singleShot(0, self._watch)
+
+    def joint_alive(self):
+        try:
+            doc = App.getDocument(self.doc_name)
+            if doc.getObject(self.joint.Name) is not self.joint:
+                return False
+            removing = getattr(self.joint, "isRemoving", None)
+            return not (callable(removing) and removing())
+        except Exception:
+            return False
+
+    def _check(self):
+        try:
+            active = Gui.ActiveDocument.Document.Name if Gui.ActiveDocument is not None else None
+        except Exception:
+            active = None
+        if not self.joint_alive() or active != self.doc_name:
+            QtCore.QTimer.singleShot(0, hide_after)
+            return
+        self._sync_lock()
+
+    def _sync_lock(self):
+        """review M1: the Lock button shows the mate's own lock (an Undo of the Lock click turns it back)."""
+        try:
+            if self.lock is not None:
+                locked = bool(getattr(self.joint, ac.LOCK_PROP, False))
+                if self.lock.isChecked() != locked:
+                    self.lock.setChecked(locked)
+        except Exception as _fw_err:
+            _fw_log("asmquickmates.py:sync_lock", _fw_err)
+
+    def _run(self, fn):
+        if not self.joint_alive():
+            QtCore.QTimer.singleShot(0, hide_after)
+            return          # a dead mate: nothing to do (no empty transaction, no ReferenceError)
+        fn(self.joint)
+        self._sync_lock()
+
+    def _watch(self):
+        try:
+            self.view = Gui.ActiveDocument.ActiveView.graphicsView().viewport()
+            self.view.installEventFilter(self)
+        except Exception:
+            self.view = None
+
+    def eventFilter(self, obj, event):
+        try:
+            t = event.type()
+            if t == QtCore.QEvent.MouseButtonPress or (t == QtCore.QEvent.KeyPress and event.key() == QtCore.Qt.Key_Escape):
+                QtCore.QTimer.singleShot(0, hide_after)
+        except RuntimeError:
+            pass
+        return False
+
+
+def show_after(joint):
+    hide_after()
+    if joint is None or not after_on():
+        return None
+    bar = _AfterBar(joint)
+    bar.adjustSize()
+    bar.move(QtGui.QCursor.pos() + QtCore.QPoint(18, 18))
+    bar.show()
+    _AFTER["bar"] = bar
+    return bar
+
+
+def hide_after():
+    bar = _AFTER.get("bar")
+    _AFTER["bar"] = None
+    if bar is None:
+        return
+    # r2: each step on its own - the 3D view is gone with its document, and its error must not keep the bar up
+    for step in (lambda: bar.alive.stop(),
+                 lambda: bar.view.removeEventFilter(bar) if bar.view is not None else None,
+                 lambda: bar.hide(),
+                 lambda: bar.deleteLater()):
+        try:
+            step()
+        except (RuntimeError, AttributeError):
+            pass
 
 
 def entries(shell):

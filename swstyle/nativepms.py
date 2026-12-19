@@ -35,6 +35,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 from . import unitbox    # number boxes that take units and arithmetic (SolidWorks)
+from . import cmdinfo as _cmdinfo     # iconleak r1: getAction/getInfo leak in FreeCAD
 
 from . import contextbar, dimtools, relationspm, sketchtoolpm
 from .widgets import alive
@@ -205,6 +206,8 @@ class _ToolOptionsPage(sketchtoolpm.ToolPage):
         return label
 
     def _poll(self):
+        if sketchtoolpm.elsewhere(self):
+            return       # toolpage r2: another window is in front; the tool waits in its own
         if _tool_running():
             self.seen, self.idle = True, 0
             self.cursor = _cursor_key()
@@ -1074,9 +1077,11 @@ class MirrorPage(sketchtoolpm.ToolPage):
         for sub in picks:
             if sub != line:
                 self.picked(sub, clear=False)
+        self.instant = False
         if line is not None and self.entities:
             self.target = "about"
             self.picked(line, clear=False)
+            self.instant = self.axis is not None and bool(self.entities)
         if self.entities and self.axis is None:
             # SolidWorks: entities picked before the tool fill Entities to mirror, and Mirror about
             # is the active box, waiting for the line
@@ -1372,7 +1377,23 @@ class MirrorCommand:
     def Activated(self):
         sketch = contextbar.sketch_in_edit()
         if sketch is not None:
-            sketchtoolpm.open_page(MirrorPage(sketch))
+            page = MirrorPage(sketch)
+            sketchtoolpm.open_page(page)
+            if getattr(page, "instant", False) and mirror_preselect_instant():
+                # SolidWorks (read 100): entities and the mirror line picked first are mirrored at once
+                # and no PropertyManager stays open; one Undo takes it back
+                try:
+                    page.accept()
+                except Exception as error:
+                    App.Console.PrintWarning("FreeCAD: Mirror Entities: %s\n" % error)
+
+
+def mirror_preselect_instant():
+    """Mod/Sketcher/General FwMirrorPreselectInstant (default on)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool("FwMirrorPreselectInstant", True)
+    except Exception:
+        return True
 
 
 class CenterlineCommand:
@@ -2415,6 +2436,18 @@ class FwRectanglePage(_FwToolPage, _ToolOptionsPage):
         for key in ("cx", "cy"):
             for w in self.fields[key]:
                 w.setVisible(center)
+        try:
+            from . import sketchdetails
+            if sketchdetails.on():
+                # sketchmsg2 (SOLIDWORKS 2024 shot 04): the Rectangle PropertyManager has Rectangle Type and
+                # Parameters only; For construction is set on the lines afterwards (Line Properties)
+                self.construction.setChecked(False)
+                self._options_group.setVisible(False)
+                running = _fw_tool()
+                if running is not None and running is self._own_tool():
+                    running.construction = False
+        except Exception as _fw_err:
+            _fw_log("nativepms.py:sketchmsg2", _fw_err)
         self.construction.toggled.connect(self._to_tool)
         self.lines.toggled.connect(self._to_tool)
         self.line_kind.buttonClicked.connect(self._lines_picked)
@@ -2753,7 +2786,7 @@ class _Watcher(QtCore.QObject):
     def hook_actions(self):
         for name in PAGES:
             try:
-                actions = Gui.Command.get(name).getAction()
+                actions = _cmdinfo.actions(Gui.Command.get(name), name)
             except Exception:
                 actions = []
             for action in actions:
@@ -2767,7 +2800,7 @@ class _Watcher(QtCore.QObject):
             names = []
         for name in names:
             try:
-                actions = Gui.Command.get(name).getAction()
+                actions = _cmdinfo.actions(Gui.Command.get(name), name)
             except Exception:
                 actions = []
             for action in actions:
@@ -2946,7 +2979,9 @@ def _run_feature_command(original, name, args, kw):
     _active_body_from_picks()
     _breadcrumb("start %s %s" % (name, _state()))
     try:
-        result = original(name, *args, **kw)
+        from . import quickrebuild      # speed-053u: no event loop inside the new feature's own rebuilds
+        with quickrebuild.quiet(name):
+            result = original(name, *args, **kw)
     except Exception as e:
         _breadcrumb("failed %s: %s" % (name, e))
         raise
@@ -3047,12 +3082,28 @@ class _PanelGoneGuard(QtCore.QObject):
 _panel_guard = [None]
 
 
+PANEL_GUARD = "nativepms.panelgone"
+
+
 def _install_panel_guard():
+    """The guard runs inside the add-on's shared application filter (events.py), ahead of every
+    handler there, as it ran when it was its own filter (installed after the shared one, so Qt ran it
+    first). Each Python application filter costs every event in FreeCAD a trip into Python: one less
+    makes a workbench switch (leaving a sketch) ~15-30 ms quicker. Switch: Mod/FreeWorks
+    SharedEventFilters (off = its own application filter, as before)."""
     if _panel_guard[0] is None:
         try:
             guard = _PanelGoneGuard()
-            QtWidgets.QApplication.instance().installEventFilter(guard)
             _panel_guard[0] = guard
+            shared = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SharedEventFilters", True)
+            if shared:
+                from . import events
+                events.register(PANEL_GUARD, _PanelGoneGuard.TYPES, guard.eventFilter, pre=True)
+                if not events.installed():          # no shared filter to run in: its own filter, as before
+                    events.unregister(PANEL_GUARD)
+                    shared = False
+            if not shared:
+                QtWidgets.QApplication.instance().installEventFilter(guard)
         except Exception as _fw_err:
             _fw_log("nativepms.py: panel gone guard install", _fw_err)
 

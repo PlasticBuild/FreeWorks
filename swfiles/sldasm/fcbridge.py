@@ -19,6 +19,8 @@ import json
 import os
 import shutil
 
+from .. import review053
+
 MARKER = "FreeWorksNativeAssembly"
 PROFILE_SKIP = ("ujoint.sldasm", "crank sub.sldasm")   # measured layouts with their own reader
 
@@ -30,6 +32,281 @@ REFUSED_HINT = (". Nothing was saved. Undo these changes or save as a FreeCAD fi
 
 class Refused(ValueError):
     pass
+
+
+_OMITTED = "FreeWorksUnloadedComponent"
+_OMITTED_REASON = ("Some assembly components were not loaded. Restore missing files and reopen "
+                   "the assembly before saving in SOLIDWORKS format.")
+
+
+def mark_incomplete(doc):
+    if doc.Meta.get(_OMITTED):
+        return
+    doc.Meta = dict(doc.Meta, **{_OMITTED: "1"})
+    for obj in doc.Objects:
+        if obj.TypeId == "Assembly::AssemblyObject" and not hasattr(obj, "FwIncompleteAssembly"):
+            obj.addProperty("App::PropertyBool", "FwIncompleteAssembly", "FreeWorks",
+                            "Missing components at import. Restore files and reopen the source.")
+            obj.FwIncompleteAssembly = True
+            obj.setEditorMode("FwIncompleteAssembly", 1)
+
+
+def _guard_loaded(state):
+    # The import snapshot distinguishes failed loads from later intentional removals.
+    for item in [state, *(state.get("subs") or {}).values()]:
+        expected = set(item.get("parts", ())) | set(item.get("subasms", ()))
+        if expected.difference(item.get("fc", {}).get("components", {})):
+            raise Refused(_OMITTED_REASON)
+
+
+def _reference_snapshot(res, state):
+    """Keep one digest per source and each parent-to-file resolution made at open."""
+    from . import reader
+    hashes = {reader._key(sub["source"]): sub["sha256"] for sub in state["subs"].values()}
+    bindings = set()
+    for tree in res["assemblies"].values():
+        for row in tree["components"]:
+            source = row.get("file")
+            if not source or row.get("_load_issue"):
+                continue
+            key = reader._key(source)
+            if key not in hashes:
+                try:
+                    hashes[key] = _sha(source)
+                except OSError:
+                    hashes[key] = None
+            bindings.add((os.path.abspath(tree["file"]), row.get("stored_file") or source, key))
+    return {"hashes": hashes, "bindings": sorted(bindings)}
+
+
+def _check_references(state, target):
+    from . import components, reader
+    dest = reader._key(target)
+    source_dir = os.path.dirname(os.path.abspath(state["source"]))
+    pins = state.get("reference_snapshot", {})
+    # Older saved documents only kept hashes of the nested assembly files.
+    hashes = dict(pins.get("hashes", {}))
+    for sub in state.get("subs", {}).values():
+        hashes[reader._key(sub["source"])] = sub["sha256"]
+    for parent, stored, original in pins.get("bindings", ()):
+        current = components.resolve_file(stored, parent)
+        if not current or reader._key(current) != original or original not in hashes:
+            raise Refused("The reference to %s changed. Reopen the assembly before saving."
+                          % components._basename(stored))
+    targets = set()
+    for source, digest in hashes.items():
+        name = os.path.basename(source)
+        output = reader._key(os.path.join(os.path.dirname(dest), _beside(source, source_dir)))
+        if dest in (source, output) or output in targets:
+            raise Refused("The save would replace a referenced file named %s. Choose another name or folder." % name)
+        targets.add(output)
+        try:
+            current = _sha(source) if os.path.isfile(source) else None
+        except OSError:
+            current = None
+        same = digest and current == digest
+        if not same and digest and current and _accept_outside_change(name, source):
+            refresh_reference(source, digest, current)
+            hashes[source] = current
+            same = True
+        if not same:
+            raise Refused("%s changed or is missing on disk. Reopen the assembly before saving." % name)
+    return hashes
+
+
+COMPONENT_FILES = "FreeWorksAssemblyReferences"
+
+
+def remember_component_files(doc, path, parts, subfiles):
+    """Pin resolved component files independently of the native mate snapshot."""
+    from . import reader
+    sources = {reader._key(p) for p in parts.values() if p}
+    bindings = [(parent, stored, reader._key(local)) for parent, stored, local in sorted(subfiles)]
+    sources.update(key for _, _, key in bindings)
+    if not sources:
+        return
+    try:
+        hashes = {key: _sha(key) for key in sorted(sources)}
+        pin = {"source": os.path.abspath(path), "sha256": _sha(path),
+               "reference_snapshot": {"hashes": hashes, "bindings": bindings}}
+    except OSError:
+        mark_incomplete(doc)
+        return
+    # A caller may import several files into one FreeCAD assembly. Preserve each
+    # earlier snapshot even if the next import uses the same file or component.
+    if COMPONENT_FILES in doc.Meta:
+        try:
+            previous = json.loads(doc.Meta[COMPONENT_FILES])
+            earlier = previous.pop("earlier", [])
+            if not isinstance(earlier, list) or not previous["reference_snapshot"]["hashes"]:
+                raise ValueError
+        except (AttributeError, KeyError, TypeError, ValueError):
+            mark_incomplete(doc)
+            return
+        if previous != pin:
+            earlier = [item for item in earlier if item != pin]
+            earlier.append(previous)
+        if earlier:
+            pin["earlier"] = earlier
+    doc.Meta = dict(doc.Meta, **{COMPONENT_FILES: json.dumps(pin)})
+
+
+# review053 assemblies: components left out at open, shown once per document (R3).
+_DROPPED = {}
+
+
+def note_dropped(doc, text):
+    """A component was left out at open because review053 could not verify it."""
+    from .. import warn
+    warn(text)
+    _DROPPED.setdefault(getattr(doc, "Name", ""), []).append(text)
+
+
+def report_dropped(doc, missing=0):
+    """Once the open finished: say which components were left out and that a native save is blocked."""
+    rows = _DROPPED.pop(getattr(doc, "Name", ""), [])
+    if not rows and not missing:
+        return
+    from .. import tell
+    count = max(len(rows), missing)
+    text = ("%d component%s left out when this assembly was opened, so it can't be saved as a SOLIDWORKS assembly. "
+            "It can still be viewed and saved as a FreeCAD file. Fix or restore the files, then open it again."
+            % (count, " was" if count == 1 else "s were"))
+    if rows:
+        text += "\n\n" + "\n".join(rows[:12]) + ("\n..." if len(rows) > 12 else "")
+    tell(text, icon="warning")
+
+
+# review053 assemblies: files FreeCAD itself saved while an assembly that references them is open (A1).
+def _refresh_hashes(node, key, before, after):
+    """Replace before with after in every referenced-file hash table (reference_snapshot "hashes") under node.
+    An assembly's own source hash ("source"/"sha256": the base its native save edits) is never refreshed: a save
+    over an assembly or subassembly still needs a reopen, as in 0.5.4. Returns the number replaced."""
+    count = 0
+    if isinstance(node, dict):
+        hashes = node.get("hashes")
+        if isinstance(hashes, dict) and hashes.get(key) == before:
+            hashes[key] = after
+            count += 1
+        for name, value in node.items():
+            if name != "hashes":
+                count += _refresh_hashes(value, key, before, after)
+    elif isinstance(node, list):
+        for value in node:
+            count += _refresh_hashes(value, key, before, after)
+    return count
+
+
+def refresh_reference(path, before, after, documents=None):
+    """FreeCAD wrote path: an open assembly that recorded the file as it was just before (hash before) now records
+    after. A recorded hash that differs from before (the file was changed outside FreeCAD first) is left alone, so
+    that change is still caught at save. Returns the names of the documents updated."""
+    from . import reader
+    if not before or not after or before == after:
+        return []
+    import FreeCAD as App
+    key = reader._key(path)
+    updated = []
+    for doc in documents if documents is not None else App.listDocuments().values():
+        meta = dict(doc.Meta)
+        changed = False
+        for name in (COMPONENT_FILES, MARKER):
+            if name not in meta:
+                continue
+            try:
+                data = json.loads(meta[name])
+            except (TypeError, ValueError):
+                continue
+            if _refresh_hashes(data, key, before, after):
+                meta[name] = json.dumps(data)
+                changed = True
+        if changed:
+            doc.Meta = meta
+            updated.append(doc.Name)
+    if updated:
+        App.Console.PrintLog("FreeCAD files: %s saved; open assemblies %s keep it as their reference\n"
+                             % (os.path.basename(path), ", ".join(updated)))
+    return updated
+
+
+class own_write:
+    """with own_write(path): ...  around a FreeCAD save of a SOLIDWORKS file that open assemblies may reference."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.before = None
+
+    def __enter__(self):
+        if review053.on("assemblies"):
+            try:
+                self.before = _sha(self.path) if os.path.isfile(self.path) else None
+            except OSError:
+                self.before = None
+        return self
+
+    def __exit__(self, kind, value, tb):
+        if kind is None and self.before:
+            try:
+                refresh_reference(self.path, self.before, _sha(self.path))
+            except OSError:
+                pass
+        return False
+
+
+def _accept_outside_change(name, source):
+    """The GUI asks whether to keep a referenced file that changed outside FreeCAD (R2). Headless: no."""
+    import FreeCAD as App
+    if not App.GuiUp:
+        return False
+    try:
+        from PySide import QtGui
+        box = QtGui.QMessageBox
+        answer = box.question(
+            None, "Save assembly",
+            "%s changed on disk after this assembly was opened.\n\n"
+            "Save the assembly anyway, referencing the changed file? The assembly keeps your unsaved changes, and "
+            "the component keeps its old shape in this window until the assembly is opened again.\n\n"
+            "Choose No to cancel the save; nothing is written." % name,
+            box.Yes | box.No, box.No)
+        return answer == box.Yes
+    except Exception:
+        return False
+
+
+def guard_complete(doc, target=None):
+    meta = doc.Meta
+    if meta.get(_OMITTED) or meta.get("FreeWorksMissingPartPreview") or any(
+            (o.TypeId == "Assembly::AssemblyObject" and hasattr(o, "FwIncompleteAssembly"))
+            or (o.TypeId == "Mesh::Feature" and hasattr(o, "FwMissingInstance"))
+            for o in doc.Objects):
+        raise Refused(_OMITTED_REASON)
+    if COMPONENT_FILES in meta and target is not None:
+        try:
+            pin = json.loads(meta[COMPONENT_FILES])
+            earlier = pin.get("earlier", [])
+            if not isinstance(earlier, list):
+                raise Refused("Cannot verify earlier component imports. Reopen the assembly.")
+            for item in [pin, *earlier]:
+                if not item["reference_snapshot"]["hashes"]:
+                    raise Refused("The component file list is empty. Reopen the assembly.")
+                if "sha256" in item and _sha(item["source"]) != item["sha256"]:
+                    raise Refused("%s changed on disk. Reopen the assembly before saving."
+                                  % os.path.basename(item["source"]))
+                _check_references(item, target)
+        except Refused:
+            raise
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+            raise Refused("Cannot verify the assembly references. Reopen the assembly.") from exc
+    if MARKER in meta:
+        try:
+            state = json.loads(meta[MARKER])
+            _guard_loaded(state)
+            if target is not None:
+                _check_references(state, target)
+        except Refused:
+            raise
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+            raise Refused("Cannot verify the original assembly component list.") from exc
 
 
 def _sha(path):
@@ -655,6 +932,9 @@ def _opener(res, read_tree_api):
                     got = _assembly_plane(self._asm, e["assembly_plane"])
                     if got is None:
                         return None, "the assembly has no %s to mate to" % e["datum"]
+                    if e.get("stand_in"):
+                        self.notes.append("%s: its other side is the assembly's %s; its %s (facing the same way) "
+                                          "stands in for it" % (row["name"], e["datum"], e["stand_in"]))
                     out.append(got)
                     continue
                 named = _DATUM_ROLES.get(e.get("datum") or "")       # a part's own Front Plane or Origin needs no cache
@@ -721,6 +1001,21 @@ def _opener(res, read_tree_api):
             return e
 
         def component(self, asm, c):
+            if not review053.on("assemblies"):
+                return self._load_component(asm, c)
+            try:
+                if c.get("_load_issue"):
+                    raise ValueError(c["_load_issue"])
+                if c.get("reference_conflict"):
+                    raise ValueError("subassembly file ID differs from the stored reference; component omitted")
+                return self._load_component(asm, c)
+            except Exception as exc:
+                note_dropped(self.top_doc, "%s: left out (%s)" % (c.get("name") or "component", exc))
+                mark_incomplete(self.top_doc)
+                mark_incomplete(asm.Document)
+                raise
+
+        def _load_component(self, asm, c):
             try:
                 return self._component(asm, c)
             except Exception as exc:
@@ -834,16 +1129,24 @@ def _opener(res, read_tree_api):
             from .. import assembly
             doc = asm.Document
             parts, bodies = self.parts_of[doc.Name]
+            guard = review053.on("assemblies")
+            if not hasattr(self, "_verified_slots"):
+                self._verified_slots = {}
+            if guard and not assembly._slot_agrees(self._verified_slots, c["file"], config, c.get("_config_id")):
+                raise ValueError("%s: configuration %r cannot be verified in slot %s" %
+                                 (c["name"], config, c.get("_config_id")))
             key = (asmrt._key(c["file"]), config)
             body = bodies.get(key)
             if body is None:
+                # review053: a single saved configuration can still have the wrong name, and retrying
+                # without the requested name can silently substitute geometry. Off: the 1103s fallbacks.
                 import inspect
-                if "configuration" not in inspect.signature(assembly._part_body).parameters:
+                if not guard and "configuration" not in inspect.signature(assembly._part_body).parameters:
                     return super().component(asm, c)        # a part opener without configurations
                 try:
                     body, _how = assembly._part_body(doc, c["file"], self.read_tree_api, configuration=config)
                 except Exception as exc:
-                    if not self._configs_of(c["file"]) > 1:
+                    if not guard and not self._configs_of(c["file"]) > 1:
                         return super().component(asm, c)
                     raise ValueError("%s: its configuration %s could not be opened (%s)" % (c["name"], config, exc))
                 parts.addObject(body)
@@ -895,8 +1198,11 @@ def _opener(res, read_tree_api):
                     row["entities"] = row["entities"] + [got]
                     self.notes.append("%s: its other side is the assembly's %s (the file stores no geometry for "
                                       "it; found from where the part sits)" % (row["name"], got["datum"]))
+            self.DEFER_DROP = True
             joints = super().mates(asm, tree, links)
             _tangent_sides(joints, self.notes)
+            if hasattr(self, "drop_unheld"):
+                self.drop_unheld()      # after the Tangent sides are turned: they decide whether the assembly holds
             _hold_file_pose(asm, tree, links, joints, self.notes)
             return joints
 
@@ -917,6 +1223,22 @@ def _opener(res, read_tree_api):
 NOTICE_LINES = 25
 
 
+INFO_NOTE = "found from where the part sits)"
+
+
+def quiet_notes(notes):
+    """asmnotice r1: True when every note only reports how a made mate found its side (switch
+    Mod/FreeWorks/SolidWorksFiles QuietMadeMateNotes, default on)."""
+    try:
+        import FreeCAD as App
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles").GetBool(
+                "QuietMadeMateNotes", True):
+            return False
+    except Exception:
+        pass
+    return bool(notes) and all(str(n).endswith(INFO_NOTE) for n in notes)
+
+
 def open_notice(path, counts, notes):
     """One notice when the assembly did not come across whole: the mates not made and every note, so it never
     opens looking complete. A dialog in the GUI (as the drawing open and the assembly save do), warnings otherwise."""
@@ -929,6 +1251,13 @@ def open_notice(path, counts, notes):
         if "%s_made" % key in counts and counts["%s_made" % key] < counts.get(key, 0):
             head.append("%d of %d %s were made." % (counts["%s_made" % key], counts[key], what))
     if not head and not notes:
+        return False
+    if not head and quiet_notes(notes):
+        # asmnotice r1: every mate was made and the notes only say how a side was found (the assembly's
+        # own plane, from where the part sits). Nothing was lost, so no warning box: Report view only.
+        import FreeCAD as App
+        for note in notes:
+            App.Console.PrintMessage("FreeCAD files: %s: %s\n" % (os.path.basename(path), note))
         return False
     lines = list(notes[:NOTICE_LINES])
     if len(notes) > NOTICE_LINES:
@@ -980,6 +1309,14 @@ def open_native(path, doc=None, read_tree_api=None):
     from . import reader
 
     res = reader.read(path)
+    guard = review053.on("assemblies")
+    for tree in res["assemblies"].values() if guard else ():
+        for row in tree.get("components", ()):
+            expected = row.get("reference_stamp")
+            if expected and row.get("file"):
+                child = res["assemblies"].get(reader._key(row["file"]), {})
+                if child.get("model_stamp") and child["model_stamp"] != expected:
+                    row["reference_conflict"] = True
     op = _opener(res, read_tree_api)
     with tree_deadline(parts=part_count(res)):
         asm = op.build(path, doc)
@@ -999,6 +1336,9 @@ def open_native(path, doc=None, read_tree_api=None):
         tree = res["assemblies"][key]
         subs[key] = dict(_state(tree["file"], tree, sub), doc=sub.Document.Name, asm=sub.Name)
     state["subs"] = subs
+    if guard:
+        state["reference_snapshot"] = _reference_snapshot(res, state)
+        report_dropped(asm.Document)
     d = asm.Document
     d.Meta = dict(d.Meta, **{MARKER: json.dumps(state),
                              "FreeWorksOpenReport": json.dumps({"counts": c, "notes": op.notes})})
@@ -1067,6 +1407,9 @@ def _sub_edits(state, dst):
 
 def plan(asm, state):
     """(mate_values, limits, moves, aligns, depths, gears) from the changes since open; raises Refused for others."""
+    if review053.on("assemblies"):
+        guard_complete(asm.Document)
+        _guard_loaded(state)
     now = snapshot(asm)
     return plan_states(state, _added(state, _unrenamed(state, now)), component_renames(state, now))
 
@@ -1624,6 +1967,36 @@ def _reference_plan(src, dst, written=()):
     return out
 
 
+def _target_stamp(path):
+    """Identify the destination as it was when saving began."""
+    if not os.path.lexists(path):
+        return None
+    if not os.path.isfile(path) or os.path.islink(path):
+        raise Refused("Cannot safely replace %s." % path)
+    st = os.stat(path)
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, _sha(path)
+
+
+def _check_target(path, stamp):
+    if _target_stamp(path) != stamp:
+        raise Refused("The destination %s changed during saving. Check it before trying again." % path)
+
+
+def _install_assembly(writer, tmp, target, stamp):
+    if stamp is not None:
+        _check_target(target, stamp)
+        writer.publish(tmp, target)
+        return
+    try:
+        if os.name == "nt":
+            os.rename(tmp, target)
+        else:
+            os.link(tmp, target)
+            writer.discard(tmp)
+    except FileExistsError as exc:
+        raise Refused("The destination %s appeared during saving." % target) from exc
+
+
 def _copy_planned(pairs):
     """Copy each (file, target) through a temp file; a target that appeared meanwhile must hold the same bytes."""
     import tempfile
@@ -1648,6 +2021,82 @@ def _copy_planned(pairs):
             raise
         copied.append(target)
     return copied
+
+
+
+def _copy_planned_review053(pairs, *, state=None, destination=None, written=(), targets=None, installed=None):
+    """review053 assemblies: verify all staged references before installing any. Never replace a racing destination."""
+    import tempfile
+    from . import reader
+    pending = {}
+    copied = []
+    try:
+        for source, target in pairs:
+            key = reader._key(target)
+            if key in pending:
+                raise Refused("Two references have the same destination.")
+            directory = os.path.dirname(target)
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".fw-", suffix=".tmp", dir=directory)
+            os.close(fd)
+            pending[key] = (source, target, tmp)
+            shutil.copy2(source, tmp)
+
+        if state is not None:
+            # Copying can take time. Recheck the resolution and hashes once all copies exist.
+            hashes = _check_references(state, destination)
+            skipped = {reader._key(t) for t in written}
+            source_dir = os.path.dirname(os.path.abspath(state["source"]))
+            dest_dir = os.path.dirname(os.path.abspath(destination))
+            for source, expected in hashes.items():
+                output = reader._key(os.path.join(dest_dir, _beside(source, source_dir)))
+                if reader._key(dest_dir) == reader._key(source_dir) or output == source or output in skipped:
+                    continue
+                # Previously identical targets were omitted from the plan. Check those too.
+                check = pending[output][2] if output in pending else output
+                if not os.path.isfile(check) or _sha(check) != expected:
+                    raise Refused("Cannot verify the saved reference %s." % os.path.basename(output))
+        else:
+            hashes = {}
+
+        ready = []
+        for source, target, tmp in pending.values():
+            if reader._key(source) not in hashes and not _same_bytes(source, tmp):
+                raise Refused("The copy of %s did not match its source." % os.path.basename(target))
+            if os.path.lexists(target):
+                if _same_bytes(tmp, target):
+                    continue
+                raise Refused("A different file named %s appeared during the save." % os.path.basename(target))
+            ready.append((target, tmp))
+
+        for path, stamp in (targets or {}).items():
+            _check_target(path, stamp)
+        for target, tmp in ready:
+            try:
+                if os.name == "nt":
+                    os.rename(tmp, target)  # Windows rename fails if target exists.
+                    pending.pop(reader._key(target))
+                else:
+                    os.link(tmp, target)    # Atomic create without replacing anything.
+            except FileExistsError as exc:
+                raise Refused("A file named %s appeared during the save." % os.path.basename(target)) from exc
+            copied.append(target)
+            if installed is not None:
+                installed.append(target)
+        return copied
+    finally:
+        for _, _, tmp in pending.values():
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            except PermissionError:
+                # copy2 may have propagated the Windows read-only attribute to our temp.
+                if os.name != "nt":
+                    raise
+                import stat
+                os.chmod(tmp, stat.S_IWRITE)
+                os.unlink(tmp)
 
 
 def _copy_references(src, dst):
@@ -1679,6 +2128,10 @@ def save_native(doc, path):
     """Save As SOLIDWORKS assembly for a document this reader opened."""
     from .. import msg
     from . import writer
+    guard = review053.on("assemblies")
+    if guard:
+        targets = {path: _target_stamp(path)}
+        guard_complete(doc, path)
     state = json.loads(doc.Meta[MARKER])
     src = state["source"]
     if not os.path.isfile(src):
@@ -1721,6 +2174,12 @@ def save_native(doc, path):
     # Nothing reaches the target folder until every file is built and verified: the subassemblies and the top are
     # staged as temp files beside their targets, a name clash with another file is refused up front, the
     # unchanged references are copied, then the subassemblies and last the top replace their targets.
+    for sub_src, target, _ in subs if guard else ():
+        stamp = _target_stamp(target)
+        if stamp is not None and stamp[-1] != _sha(sub_src):
+            raise Refused("A different file named %s already exists. Choose another folder." % target)
+        targets[target] = stamp
+    installed = []
     refs = _reference_plan(src, path, [t for _s, t, _p in subs])
     staged = []
     try:
@@ -1740,11 +2199,25 @@ def save_native(doc, path):
         except writer.WriteError as exc:
             raise Refused(str(exc))
         staged.append((top_tmp, path))
-        copied = _copy_planned(refs)
+        if guard:
+            copied = _copy_planned_review053(refs, state=state, destination=path,
+                                             written=[target for _, target, _ in subs], targets=targets,
+                                             installed=installed)
+        else:
+            copied = _copy_planned(refs)
         while staged:
             tmp, target = staged[0]
-            writer.publish(tmp, target)
+            if guard:
+                _install_assembly(writer, tmp, target, targets[target])
+            else:
+                writer.publish(tmp, target)
             staged.pop(0)
+            installed.append(target)
+    except (OSError, Refused) as exc:
+        if guard and installed:
+            raise Refused("Assembly save incomplete. Files already saved: %s. %s"
+                          % (", ".join(map(str, installed)), exc)) from exc
+        raise
     finally:
         for tmp, _t in staged:
             writer.discard(tmp)

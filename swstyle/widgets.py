@@ -17,6 +17,7 @@ def _fw_log(site, err):
     except Exception:
         return
 
+import weakref
 import sys
 
 import FreeCAD as App
@@ -24,6 +25,7 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 from .i18n import command_label, tr
+from . import cmdinfo as _cmdinfo     # infoleak r1: Command.getInfo() leaks in FreeCAD
 from . import catalog, checkstate, featureflow, icons, style
 
 # cmtabs-1120: a small flyout button shows the item last picked from it, as SolidWorks does
@@ -103,14 +105,57 @@ def colour(value):
     return QtGui.QColor(value)
 
 
+# drwwait r1: objects Qt has deleted, as seen by their destroyed signal. A wrapper PySide made for a C++ object it
+# does not own (findChildren, a drawing sheet's view, the MDI view of a closed document) is not told when C++
+# deletes it, so objectName() on it read freed memory: SIGSEGV in viewkeys / pencil attach() after a drawing was
+# closed (1.1.4). id -> weak reference of the wrapper, so a later wrapper reusing the id is not taken as dead.
+_SEEN = {}
+_GONE = {}
+
+
+def _ref(obj):
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return None
+
+
+def _seen(obj):
+    """Hook obj's destroyed signal once (QObjects only); a no-op for anything else."""
+    key = id(obj)
+    ref = _SEEN.get(key)
+    if ref is not None and ref() is obj:
+        return
+    r = _ref(obj)
+    if r is None:
+        return
+    try:
+        obj.destroyed.connect(lambda *_a, _k=key, _r=r: _GONE.__setitem__(_k, _r))
+    except Exception:
+        return
+    _SEEN[key] = r
+    if len(_SEEN) > 4096:   # drop entries whose wrapper is gone
+        for k in [k for k, v in _SEEN.items() if v() is None]:
+            _SEEN.pop(k, None)
+            _GONE.pop(k, None)
+
+
+def _gone(obj):
+    ref = _GONE.get(id(obj))
+    return ref is not None and ref() is obj
+
+
 def alive(obj):
     if obj is None:
         return False
+    if _gone(obj):
+        return False
     try:
         obj.objectName()
-        return True
     except (RuntimeError, AttributeError):
         return False
+    _seen(obj)
+    return True
 
 
 def watch_target(widget, owner):
@@ -135,6 +180,18 @@ def watch_target(widget, owner):
     return False
 
 
+def _teardown_keeps(timer):
+    """backstop-1217: True for a safetimer pool timer that holds a call teardown scheduled (exit_cleanly's os._exit
+    backstop). safetimer._at_quit leaves it armed; stopping it here left a check run that hit a modal box inside the
+    shutdown (a nested event loop) waiting for ever."""
+    try:
+        import sys
+        st = sys.modules.get((__package__ or "swstyle") + ".safetimer")
+        return st is not None and isinstance(timer, st._ShotTimer) and timer._fn is not None and st._quit_ok(timer._fn)
+    except Exception:
+        return False
+
+
 def release_python_hooks():
     """Run when FreeCAD's event loop ends (QApplication.aboutToQuit), before FreeCAD shuts Python
     down. Qt keeps sending events to the add-on's application-wide event filters and firing its
@@ -145,6 +202,11 @@ def release_python_hooks():
     app = QtWidgets.QApplication.instance()
     if app is None:
         return 0
+    try:
+        from . import gcquiet
+        gcquiet.thaw()      # speed-gc review G1: objects set aside by gc.freeze() are invisible to gc.get_objects()
+    except Exception:
+        gc.unfreeze()
     count = 0
     for obj in gc.get_objects():
         try:
@@ -152,6 +214,8 @@ def release_python_hooks():
                 continue
             module = type(obj).__module__ or ""
             if isinstance(obj, QtCore.QTimer):
+                if _teardown_keeps(obj):
+                    continue        # backstop-1217: exit_cleanly's os._exit backstop stays armed (safetimer keeps it too)
                 obj.stop()
                 count += 1
                 continue
@@ -464,11 +528,11 @@ class Binding(QtCore.QObject):
                 continue
             self.native = name
             try:
-                self.info = command.getInfo() or {}
+                self.info = _cmdinfo.info(command, name)
             except Exception:
                 self.info = {}
             try:
-                actions = [a for a in command.getAction() if isinstance(a, QtGui.QAction)]
+                actions = [a for a in _cmdinfo.actions(command, name) if isinstance(a, QtGui.QAction)]
             except Exception:
                 actions = []
             if actions:
@@ -609,7 +673,9 @@ class Binding(QtCore.QObject):
             icon = icons.initials(self.cmd.label)
         return icon
 
-    def tooltip(self):
+    def tooltip(self, picture=True):
+        """picture=False (startfast-1218): the text alone, for a button being built; its ToolTip event asks again with
+        the picture when the tip is about to show."""
         cmd = self.cmd
         # Customize > Toolbars > Tooltips: none, small (the name), or large (name and help)
         try:
@@ -635,7 +701,7 @@ class Binding(QtCore.QObject):
             # Large tooltips with images (SolidWorks' default): the command's picture beside the text;
             # "without images" keeps the text alone
             from . import customizedlg
-            if customizedlg.option("TooltipStyle") == 0:
+            if picture and customizedlg.option("TooltipStyle") == 0:
                 path = _tip_picture(cmd.key, self.icon())
                 if path:
                     text = ("<table cellspacing=0 cellpadding=2><tr><td valign=top><img src='%s' width=32 height=32></td>"
@@ -718,7 +784,9 @@ class Binding(QtCore.QObject):
                 QtCore.QTimer.singleShot(0, self.update_state)
                 return
         if self.action is not None and alive(self.action):
-            self.action.trigger()
+            from . import quickrebuild      # speed-053u: no event loop inside the new feature's own rebuilds
+            with quickrebuild.quiet(self.native):
+                self.action.trigger()
         elif self.native:
             try:
                 Gui.runCommand(self.native, 0)
@@ -813,6 +881,20 @@ def _hover_status(button, on):
 
 
 _TIP_PICTURES = {}
+_LAZY_TIPS = [None]
+
+
+def _lazy_tips():
+    """startfast-1218: a CommandManager button is built with its tooltip's text only; the picture beside it (a 32 px
+    file written to the user cache) is made when the tooltip first shows (the button's ToolTip event already builds
+    the tip again then). About 120 buttons at start made and wrote one picture each. Mod/FreeWorks LazyTipPictures
+    (default on)."""
+    if _LAZY_TIPS[0] is None:
+        try:
+            _LAZY_TIPS[0] = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("LazyTipPictures", True)
+        except Exception:
+            _LAZY_TIPS[0] = True
+    return _LAZY_TIPS[0]
 
 
 def _tip_picture(key, icon):
@@ -880,7 +962,7 @@ class CommandButton(QtWidgets.QWidget):
         self.setMouseTracking(True)
         self.setAttribute(Qt.WA_Hover, True)
         self.setFont(ui_font(points=RIBBON_POINTS if kind in ("large", "stack", "grid") else 9.0))
-        self.setToolTip(self.binding.tooltip())
+        self.setToolTip(self.binding.tooltip(picture=not _lazy_tips()))     # startfast-1218
         self.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
         self._lines = command_label(self.binding.cmd, large=kind == "large").split("\n")
         self.k = ui_scale()

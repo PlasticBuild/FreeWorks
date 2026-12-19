@@ -275,11 +275,20 @@ def _handler(obj, event):
             elif (len(event.text()) == 1 and event.text().isalpha()
                   and any(u.startswith(event.text()) for u, _ in UNITS)
                   and _is_length_field(spin) and suggestions_enabled()
+                  and not _no_row(spin)
                   and re.fullmatch(r"\s*[+-]?[\d.,]+\s*", spin.lineEdit().text())):
                 _show_popup(spin)
     except Exception as error:
         App.Console.PrintLog("FreeCAD pmunits: %s\n" % error)
     return False
+
+
+def _no_row(spin):
+    try:
+        from . import pmvalues
+        return pmvalues.no_unit_row(spin)
+    except Exception:
+        return False
 
 
 def install():

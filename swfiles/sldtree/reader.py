@@ -406,10 +406,26 @@ def _read(path: str, configuration: int | None = None) -> dict | None:
         from . import mirror_part
 
         mirror_part.annotate(tree, resolved[1], source)
+    if resolved is not None:
+        try:                               # cvsketch r1: sketches made only of converted entities
+            from . import converted_sketches
+
+            converted_sketches.annotate(tree, resolved[1], names)
+        except Exception:                  # r2 (review S2): a failure here leaves those sketches empty, never the tree
+            pass
     from .open_profile_parent import annotate as annotate_open_profile_parent
 
     annotate_open_profile_parent(tree)
     return tree if tree["features"] else None
+
+
+def _fillet_edges_on() -> bool:
+    """filletedges r3: the file path goes into the tree only when FilletDecodedEdges is on."""
+    try:
+        from ..fwedges import enabled
+        return enabled()
+    except Exception:
+        return False
 
 
 def read_tree(path: str, *, configuration: int | None = None) -> dict | None:
@@ -421,7 +437,10 @@ def read_tree(path: str, *, configuration: int | None = None) -> dict | None:
     """
 
     try:
-        return _read(path, configuration)
+        tree = _read(path, configuration)
+        if isinstance(tree, dict) and _fillet_edges_on():
+            tree.setdefault("source_path", os.fspath(path))   # filletedges r1: stored faces for fwedges
+        return tree
     except Exception as exc:
         _log(f"{os.fspath(path)!r}: {type(exc).__name__}: {exc}")
         return None

@@ -1013,7 +1013,7 @@ def sheet_in_front(page):
 def sheet_image(page, width, height):
     """The sheet drawn at width x height pixels on white (no selection highlight, no grid), as it prints."""
     import TechDrawGui
-    scene = TechDrawGui.getSceneForPage(page)
+    scene = _tdscene().scene_for_page(page)
     w, h = D.sheet_size(page)
     image = QtGui.QImage(max(int(width), 1), max(int(height), 1), QtGui.QImage.Format_RGB32)
     image.fill(QtGui.QColor("white"))
@@ -1214,3 +1214,9 @@ def register():
         t.timeout.connect(_bar_tick)
         t.start(600)
         _TIMER.append(t)
+
+
+def _tdscene():
+    """tdscene r1: TechDraw's sheet scene, with the FreeCAD 26.3 fallback (getSceneForPage fails to wrap there)."""
+    from . import tdscene
+    return tdscene

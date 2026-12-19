@@ -555,6 +555,271 @@ class UnitSuggest(QtCore.QObject):
         return False
 
 
+def unit_row_on():
+    """unitrow r1: Mod/FreeWorks UnitRowSW (default on): the Modify box's units follow SolidWorks 2026 (PC read
+    12-18): a "Units >" row under the box after the first character, its flyout lists the units, a pick appends
+    one; a letter typed by hand hides the row and marks the text yellow with a green check. Off = the older list."""
+    try:
+        from .. import paths
+        return paths.params().GetBool("UnitRowSW", True)
+    except Exception:
+        return True
+
+
+UNIT_ROW_YELLOW = "#b5a800"     # r2 (live SW 2024 read): the TEXT turns olive-yellow, the field stays white
+
+
+def _green_check():
+    pix = QtGui.QPixmap(14, 14)
+    pix.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pix)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    p.setPen(QtGui.QPen(QtGui.QColor(0x1E, 0x9E, 0x3A), 2.2))
+    p.drawPolyline([QtCore.QPointF(2, 7), QtCore.QPointF(6, 11), QtCore.QPointF(12, 3)])
+    p.end()
+    return QtGui.QIcon(pix)
+
+
+def _empty_rows_on():
+    """recentvals r2: Mod/FreeWorks RecentValuesSW also gives the Modify box its emptied-box rows."""
+    try:
+        from .. import pmvalues
+        return pmvalues.recent_values_on()
+    except Exception:
+        return False
+
+
+class UnitRow(QtCore.QObject):
+    """unitrow r1, SolidWorks 2026 Modify box (PC read 12-18): no unit row until the first character is typed;
+    then one collapsed "Units >" row under the value box. Clicking it opens a flyout to the right (A, cm, ft, in, m,
+    uin, um, mil, mm, nm); a pick appends that suffix to the number ("25mm") and the row hides. A letter typed by
+    hand hides the row and the text turns yellow with a green check; nothing is completed."""
+
+    def __init__(self, edit, angle):
+        super().__init__(edit)
+        from .. import pmunits
+        self.edit = edit
+        self.units = UNITS_ANGLE if angle else tuple(u for u, _f in pmunits.UNITS)
+        self.row = QtWidgets.QListWidget()
+        self.row.setObjectName("SWUnitRow")
+        self.row.setWindowFlags(QtCore.Qt.ToolTip | QtCore.Qt.FramelessWindowHint)
+        self.row.setAttribute(QtCore.Qt.WA_ShowWithoutActivating)
+        self.row.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.row.addItem("Units  \u25b8")
+        self.row.itemClicked.connect(self._clicked)
+        if _empty_rows_on():
+            # recentvals: a side list opens on hover; with RecentValuesSW off the row opens on a click only,
+            # as unitrow r3 (review N1)
+            self.row.setMouseTracking(True)
+            self.row.itemEntered.connect(self._clicked)
+        self.row.destroyed.connect(self._row_gone)
+        self.menu = None
+        self.check = None
+        self.marked = False
+        edit.textEdited.connect(self.typed)
+        edit.installEventFilter(self)
+        box = edit.parentWidget()
+        if isinstance(box, QtWidgets.QAbstractSpinBox):
+            box.installEventFilter(self)
+        edit.destroyed.connect(self.row.deleteLater)
+
+    @property
+    def list(self):
+        """unitrow r3: ModifyBox and EquationList read unit_suggest.list (UnitSuggest's list): here the row."""
+        return self.row
+
+    def _row_gone(self):
+        self.row = None
+
+    def _letters(self, text):
+        return any(ch.isalpha() or ch in "\u00c5\u00b5\u03bc" for ch in text)
+
+    def unfinished_unit(self, text):
+        """r2: letters after the number that are not (yet) a whole unit name: "25c", "2c" (not "25cm")."""
+        m = re.search(r"([A-Za-z\u00c5\u00b5\u03bc]+)\s*$", text)
+        if not m:
+            return self._letters(text)
+        word = m.group(1).lower()
+        return word not in [u.lower() for u in self.units] + ["a"]
+
+    def typed(self, text):
+        from .. import pmunits
+        text = text or ""
+        if getattr(self, "_linkblue", False) and not text.lstrip().startswith('"'):
+            self._linkblue = False
+            self.edit.setStyleSheet("")
+        if text.lstrip().startswith("=") or text.lstrip().startswith('"'):
+            self.hide_row()
+            self.mark(False)
+            return
+        if self._letters(text):
+            self.hide_row()
+            self.mark(self.unfinished_unit(text))
+            return
+        self.mark(False)
+        if not text.strip():
+            # recentvals r2 (SOLIDWORKS 2024 read): an emptied Modify box lists Functions > and File Properties >
+            # (no recent values there)
+            if _empty_rows_on():
+                self.show_row(("Functions  \u25b8", "File Properties  \u25b8"))
+            else:
+                self.hide_row()
+            return
+        if not pmunits.suggestions_enabled():
+            self.hide_row()
+            return
+        self.show_row()
+
+    def _clicked(self, item):
+        if item is None:
+            return
+        t = item.text()
+        if t.startswith("Units"):
+            if self.menu is None or not self.menu.isVisible() or self.menu.objectName() != "SWUnitRowUnits":
+                self.open_menu()
+        elif t.startswith("Functions"):
+            self._side("SWUnitRowFunctions", item)
+        elif t.startswith("File Properties"):
+            self._side("SWUnitRowFileProps", item)
+
+    def _side(self, name, item):
+        if self.menu is not None and self.menu.isVisible():
+            if self.menu.objectName() == name:
+                return
+            self.menu.close()
+        from .. import equations, pmvalues
+        menu = QtWidgets.QMenu(self.edit)
+        menu.setObjectName(name)
+        if name == "SWUnitRowFunctions":
+            for f in pmvalues.FUNCTIONS:
+                menu.addAction(f, lambda f=f: self._put("=" + f, f))
+        else:
+            for n in equations.FILE_PROPERTIES_LIST:
+                act = menu.addAction(pmvalues.file_prop_icon(), n, lambda n=n: self._put('"%s"' % n, None, link=True))
+                act.setEnabled(equations.file_property_ready(App.ActiveDocument, n))
+        self.menu = menu
+        rect = self.row.visualItemRect(item)
+        self.row.setCurrentItem(item)
+        menu.popup(self.row.viewport().mapToGlobal(QtCore.QPoint(rect.right() + 2, rect.top())))
+        return menu
+
+    def _put(self, text, func, link=False):
+        self.hide_row()
+        self.edit.setText(text)
+        at = len(text)
+        if func and "(" in func:
+            at = 1 + func.index("(") + 1
+        self.edit.setCursorPosition(at)
+        if link:
+            from .. import pmvalues
+            self.edit.setStyleSheet("QLineEdit { color: %s; }" % pmvalues.LINK_BLUE)
+            self._linkblue = True
+        self.edit.setFocus()
+        if not link:
+            self.edit.textEdited.emit(text)     # the "=" list follows the function (a whole link needs no list)
+
+    def show_row(self, items=("Units  \u25b8",)):
+        if self.row is None:
+            return
+        if [self.row.item(i).text() for i in range(self.row.count())] != list(items):
+            self.row.clear()
+            for t in items:
+                self.row.addItem(t)
+        try:
+            from .. import pmvalues
+            self.row.setStyleSheet(pmvalues.RECENT_ROW_STYLE if _empty_rows_on() else "")
+            if _empty_rows_on() and not isinstance(self.row.itemDelegate(), pmvalues._SubArrow):
+                self._arrows = pmvalues._SubArrow(self.row)
+                self.row.setItemDelegate(self._arrows)
+        except Exception as _fw_err:
+            _fw_log("fwsketch/modifybox.py:row-style", _fw_err)
+        from ..pmvalues import place_suggestions
+        h = (self.row.sizeHintForRow(0) or 18) * self.row.count() + 2 * self.row.frameWidth() + 2
+        w = max(110, self.row.sizeHintForColumn(0) + 16)
+        place_suggestions(self.edit, self.row, w, h, panel=self.edit.window())
+        self.row.setCurrentRow(-1)
+        self.row.show()
+        self.row.raise_()
+
+    def hide_row(self):
+        if self.menu is not None and self.menu.isVisible():
+            self.menu.close()
+        if self.row is not None:
+            self.row.hide()
+
+    def visible(self):
+        return self.row is not None and self.row.isVisible()
+
+    def open_menu(self):
+        if self.row is None:
+            return None
+        menu = QtWidgets.QMenu(self.edit)
+        menu.setObjectName("SWUnitRowUnits")
+        for unit in self.units:
+            menu.addAction(unit, lambda u=unit: self.pick(u))
+        self.menu = menu
+        rect = self.row.visualItemRect(self.row.item(0))
+        self.row.setCurrentRow(0)
+        menu.popup(self.row.viewport().mapToGlobal(QtCore.QPoint(rect.right() + 2, rect.top())))
+        return menu
+
+    def pick(self, unit):
+        from .. import pmunits
+        text = self.edit.text().strip()
+        bare = pmunits.number_text(text) or text
+        self.edit.setText(bare + unit)
+        self.edit.setCursorPosition(len(self.edit.text()))
+        self.hide_row()
+        self.edit.setFocus()
+
+    def mark(self, on):
+        if on == self.marked:
+            return
+        self.marked = on
+        box = self.edit.parentWidget()
+        spin = box if isinstance(box, QtWidgets.QAbstractSpinBox) else None
+        if on:
+            # r2: olive-yellow text on the normal field; the green check takes the spin arrows' place
+            self.edit.setStyleSheet("QLineEdit { color: %s; }" % UNIT_ROW_YELLOW)
+            if self.check is None:
+                self.check = self.edit.addAction(_green_check(), QtWidgets.QLineEdit.TrailingPosition)
+                self.check.setObjectName("SWUnitRowCheck")
+            self.check.setVisible(True)
+            if spin is not None:
+                self._arrows = spin.buttonSymbols()
+                w = self.edit.width()
+                spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
+                QtCore.QTimer.singleShot(0, lambda w=w: self._keep_width(w))
+        else:
+            self.edit.setStyleSheet("")
+            if self.check is not None:
+                self.check.setVisible(False)
+            if spin is not None and getattr(self, "_arrows", None) is not None:
+                spin.setButtonSymbols(self._arrows)
+                self._arrows = None
+
+    def _keep_width(self, w):
+        """The 26.3 theme can collapse a spin box's line edit when its arrows go (pmvalues note): give it back."""
+        try:
+            if self.edit.width() < max(20, w // 2):
+                self.edit.setMinimumWidth(w)
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, obj, event):
+        if not isinstance(event, QtCore.QEvent):
+            return False
+        t = event.type()
+        if t in (QtCore.QEvent.FocusOut, QtCore.QEvent.Hide):
+            if not (self.menu is not None and self.menu.isVisible()):
+                if self.row is not None:
+                    self.row.hide()
+            return False
+        if t == QtCore.QEvent.KeyPress and event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+            self.hide_row()
+        return False
+
+
 def _starts(shown, key):
     """The "=" list's filter: the typed word starts the row (its quotes aside; modifyeq-050: or the $ of $PRP)."""
     try:
@@ -624,8 +889,9 @@ class EquationList(QtCore.QObject):
         if not text.lstrip().startswith("="):
             self.list.hide()
             return
-        if self.box.unit_suggest.list is not None:
-            self.box.unit_suggest.list.hide()
+        units = getattr(self.box.unit_suggest, "list", None)     # unitrow r3: UnitRow's list is its row
+        if units is not None:
+            units.hide()
         _at, word = self._word()
         key = word.lstrip('"').lower()
         self.list.clear()
@@ -872,14 +1138,14 @@ class ModifyBox(QtWidgets.QDialog):
         layout.setSpacing(3)
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(1)
-        self.check = self.button(CHECK_SVG, "Save the current value and exit the dialog", self.accept)
+        self.check = self.button(CHECK_SVG, "Save the current value and exit the dialog.", self.accept)
         self.check.setDefault(True)
-        self.cross = self.button(CROSS_SVG, "Restore the original value and exit the dialog", self.reject)
-        self.rebuild_button = self.button(REBUILD_SVG, "Rebuild the sketch with the current value", self.rebuild)
+        self.cross = self.button(CROSS_SVG, "Restore the original value and exit the dialog.", self.reject)
+        self.rebuild_button = self.button(REBUILD_SVG, "Regenerate the model with the current value.", self.rebuild)
         for b in (self.check, self.cross, self.rebuild_button):
             row.addWidget(b)
         # SolidWorks' Mark dimension to be imported into a drawing: on for a new dimension
-        self.mark_button = self.button(MARK_SVG, "Mark dimension to be imported into a drawing", self.toggle_mark)
+        self.mark_button = self.button(MARK_SVG, "Mark dimension to be imported into a drawing.", self.toggle_mark)
         self.mark_button.setObjectName("SketcherModifyMark")
         self.mark_button.setCheckable(True)
         self.mark_button.setChecked(marked(sketch, index))
@@ -887,9 +1153,9 @@ class ModifyBox(QtWidgets.QDialog):
         self.own_transaction = False   # True: the box's transaction holds only its own change (no empty undo step)
         self.reverse_button = None
         if self.constraint.Type in ("DistanceX", "DistanceY"):
-            self.reverse_button = self.button(REVERSE_SVG, "Reverse the sense of the dimension", self.reverse)
+            self.reverse_button = self.button(REVERSE_SVG, "Reverse the sense of the dimension.", self.reverse)
             row.addWidget(self.reverse_button)
-        self.increment_button = self.button(INCREMENT_SVG, "Reset spin increment value", self.show_increment)
+        self.increment_button = self.button(INCREMENT_SVG, "Reset spin increment value.", self.show_increment)
         self.increment_button.setObjectName("SketcherModifyIncrement")
         row.addWidget(self.increment_button)
         row.addWidget(self.mark_button)
@@ -929,7 +1195,7 @@ class ModifyBox(QtWidgets.QDialog):
         self.value = self.make_value_widget()
         self._full_value_text()
         self.value.setToolTip("%s (Enter a value or start with = to create an equation)" % kind_of(self.constraint))
-        self.unit_suggest = UnitSuggest(self.line_edit(), self.angle)
+        self.unit_suggest = (UnitRow if unit_row_on() else UnitSuggest)(self.line_edit(), self.angle)
         self.equation_list = EquationList(self)
         # SolidWorks: a dimension an equation drives opens with its equation (="Width" * 2); one on
         # a linked value opens with its value, and a new value changes every dimension on it
@@ -1055,10 +1321,12 @@ class ModifyBox(QtWidgets.QDialog):
     def eventFilter(self, obj, event):
         if isinstance(event, QtCore.QEvent) and event.type() == QtCore.QEvent.KeyPress \
                 and event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter) and self.isVisible():
-            for chooser in (self.unit_suggest.list, self.equation_list.list):
+            # unitrow r3: the Units row holds no value to pick (its flyout does), so Enter always takes the value
+            pickable = None if isinstance(self.unit_suggest, UnitRow) else getattr(self.unit_suggest, "list", None)
+            for chooser in (pickable, self.equation_list.list):
                 if chooser is not None and chooser.isVisible() and chooser.currentRow() >= 0:
                     return False        # Enter picks the row first
-            for chooser in (self.unit_suggest.list, self.equation_list.list):
+            for chooser in (getattr(self.unit_suggest, "list", None), self.equation_list.list):
                 if chooser is not None:
                     chooser.hide()
             self.accept()
@@ -1130,7 +1398,7 @@ class ModifyBox(QtWidgets.QDialog):
         clicked (SolidWorks' way) would otherwise be lost (relations stock-08, real-click run)."""
         edit = self.line_edit()
         text = edit.text().strip() if edit is not None else ""
-        if not text or text.startswith("=") or self._as_opened(text):
+        if not text or text.startswith("=") or text.startswith('"') or self._as_opened(text):
             return None
         try:
             from .. import unitbox
@@ -1217,6 +1485,8 @@ class ModifyBox(QtWidgets.QDialog):
     def expression(self):
         edit = self.line_edit()
         text = edit.text().strip() if edit is not None else ""
+        if re.fullmatch(r'"[^"]+"', text):
+            return text             # recentvals r3: a picked File Property ("SW-Mass") is a link
         return text[1:].strip() if text.startswith("=") else None
 
     def apply_value(self, first=False):

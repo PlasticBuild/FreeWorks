@@ -10,6 +10,7 @@ import os
 
 from . import bcinfo, components, container, mateslist
 from . import records as R
+from .. import review053
 
 MATES = "Contents/Config-0-MatesList"
 LIMIT_CLASSES = ("moMateLimitDistanceDim_c", "moMateLimitAngleDim_c")
@@ -111,6 +112,10 @@ def _mate_rows(arch, version=17000):
                "entities": [], "data": {}}
         if d is not None and d.offset is not None:
             row["entities"] = _entities(d)
+            if len([e for e in row["entities"] if e.get("ref") or e.get("datum")]) < 2:
+                for e in _assembly_datum_sides(ml, d.offset, d.end, arch, m.type):
+                    if e.get("ref") and not any(x.get("datum") == e["datum"] and x.get("component") is None for x in row["entities"]):
+                        row["entities"].append(e)
             if d.value is not None:
                 row["value"] = d.value
             if d.value2 is not None:
@@ -139,6 +144,87 @@ def _mate_rows(arch, version=17000):
 
 
 RESOLVED = "Contents/Config-0-ResolvedFeatures"
+LWDATA = "Contents/Config-0-LWDATA"
+# a mate side on the assembly's own datum: the side's record holds no component (41 zero bytes, then -1 where a
+# component's id stands) and, after the float 20.0, the id of the assembly feature (hydraulic assembly: Position
+# Base 1 -> Top Plane 4, Position Base 2 -> Origin 6, Position base 3 -> Axis1 21; motion_path_tutorial Parallel2/3
+# -> PLANE1 80). The ids are the assembly's ResolvedFeatures ids.
+_NO_COMP = b"\x00" * 41 + b"\xff\xff\xff\xff"
+_ASM_DATUM_ROLE = {"Front Plane": ("XY_Plane", [0.0, 0.0, 1.0]), "Top Plane": ("XZ_Plane", [0.0, 1.0, 0.0]),
+                   "Right Plane": ("YZ_Plane", [1.0, 0.0, 0.0])}
+_ORIENT_ONLY = ("PARALLEL", "PERPENDICULAR", "ANGLE")
+
+
+def _assembly_datums(arch):
+    """{feature id: name} of the assembly's own features, and {name: unit normal} of its planes (LWDATA)."""
+    import struct
+    ids, normals = {}, {}
+    rf = arch.get(RESOLVED)
+    if rf:
+        for o, s, e in R.strings(rf):
+            if e + 12 <= len(rf) and rf[e + 7] == 0xC0:
+                ids[struct.unpack_from("<I", rf, e + 8)[0]] = s
+    lw = arch.get(LWDATA)
+    if lw:
+        for o, s, e in R.strings(lw):
+            if s in ids.values() and e + 60 <= len(lw):
+                n = [struct.unpack_from("<d", lw, e + k)[0] for k in (36, 44, 52)]
+                if all(v == v for v in n) and abs(sum(v * v for v in n) - 1.0) < 1e-9:
+                    normals.setdefault(s, n)
+    return ids, normals
+
+
+def _assembly_datum_sides(ml, lo, hi, arch, kind):
+    """Entities for the sides of one mate that are on the assembly's own datums (see _NO_COMP)."""
+    import struct
+    out = []
+    i = ml.find(_NO_COMP, lo, hi)
+    if i < 0:
+        return out
+    cache = getattr(arch, "_fw_asm_datums", None)
+    if cache is None:
+        cache = _assembly_datums(arch)
+        try:
+            arch._fw_asm_datums = cache
+        except Exception:
+            pass
+    ids, normals = cache
+    while 0 <= i < hi:
+        if ml[i - 3] == 0x80 and ml[i - 2:i] == b"\x02\x00":
+            j = ml.find(b"\x00\x00\xa0\x41\x00\x00", i + 41, min(hi, i + 170))
+            if j >= 0 and j + 10 <= hi:
+                name = ids.get(struct.unpack_from("<I", ml, j + 6)[0])
+                e = _datum_entity(name, normals.get(name), kind) if name else None
+                if e is not None:
+                    e["offset"] = i
+                    out.append(e)
+        i = ml.find(_NO_COMP, i + 1, hi)
+    return out
+
+
+# a side on the assembly's Origin is read too, but not made yet: with it, FreeCAD's solver moved parts in 8 of the 24
+# hydraulic test files (only the Origin side of Position Base 2 is decoded; Position base 3's Axis1 is not)
+ORIGIN_SIDES = False
+
+
+def _datum_entity(name, normal, kind):
+    base = {"component": None, "datum": name, "text": name, "radius": 0.0, "geometry_offset": None,
+            "assembly_datum": True}
+    if name == "Origin":
+        if not ORIGIN_SIDES:
+            return dict(base, ref=None, point=None, dir=None)
+        return dict(base, assembly_plane="Origin", ref="Point", point=[0.0, 0.0, 0.0], dir=None)
+    if name in _ASM_DATUM_ROLE:
+        role, n = _ASM_DATUM_ROLE[name]
+        return dict(base, assembly_plane=role, ref="Plane", point=[0.0, 0.0, 0.0], dir=n)
+    # a plane of the assembly's own (PLANE1): FreeCAD's assembly has no such plane; for a mate that only turns
+    # the part (Parallel, Perpendicular, Angle) the origin plane facing the same way stands in for it
+    if normal is not None and kind in _ORIENT_ONLY:
+        for datum, (role, n) in _ASM_DATUM_ROLE.items():
+            if abs(abs(sum(a * b for a, b in zip(n, normal))) - 1.0) < 1e-9:
+                return dict(base, assembly_plane=role, ref="Plane", point=[0.0, 0.0, 0.0], dir=list(normal),
+                            stand_in=datum)
+    return dict(base, ref=None, point=None, dir=None)
 # a blind cut's depth is D1 and four copies at these offsets from D1's value (SOLIDWORKS 2024 saves)
 _DEPTH_COPIES = (397, 421, 559, 583)
 
@@ -217,6 +303,20 @@ def _components(arch, path, version, comps, occ):
                "matrix": components.to_matrix_mm(c.transform), "transform_si": c.transform,
                "fixed": fixed, "hidden": c.hidden, "suppressed": c.suppressed, "flexible": c.flexible,
                "instance": c.instance, "config": c.config, "sw_id": c.sw_id}
+        if review053.on("assemblies"):
+            # Keep the stored path for diagnostics only when resolution failed.
+            # The binary occurrence and XML reference must describe the same item.
+            if local is None:
+                row["_load_issue"] = "component file was not resolved"
+            elif o is not None and not c.suppressed:
+                if c.sw_id and str(o.obj_id) != c.sw_id:
+                    row["_load_issue"] = "component ID disagrees with Config-0"
+                elif c.config and o.config and c.config != o.config:
+                    row["_load_issue"] = "configuration %r disagrees with Config-0 %r" % (c.config, o.config)
+            if row["kind"] == "part" and c.config_id is not None:
+                row["_config_id"] = c.config_id
+            if row["kind"] == "asm":
+                row["reference_stamp"] = components.reference_stamp(arch.get("Header2"), c.file)
         if local is None:
             notes.append("%s: its file %s was not found next to the assembly" % (c.name, components._basename(c.file)))
         out.append(row)
@@ -236,7 +336,8 @@ def read_one(path):
     feats, fnotes = _features(path, arch)
     return {"file": os.path.abspath(path), "version": version, "components": rows, "mates": mates,
             "mate_folders": [], "comp_folders": [], "patterns": [], "features": feats,
-            "notes": notes + mnotes + fnotes}, comps
+            "notes": notes + mnotes + fnotes,
+            **({"model_stamp": components.model_stamp(arch.get("ModelStamps"))} if review053.on("assemblies") else {})}, comps
 
 
 def read(path):
@@ -255,6 +356,7 @@ def read(path):
         res["assemblies"][_key(p)] = tree
         res["errors"].extend("%s: %s" % (os.path.basename(p), n) for n in tree["notes"])
         for c in tree["components"]:
-            if c["kind"] == "asm" and c["file"] and os.path.isfile(c["file"]):
+            if (c["kind"] == "asm" and not c.get("_load_issue")
+                    and c["file"] and os.path.isfile(c["file"])):
                 todo.append(c["file"])
     return res

@@ -23,6 +23,9 @@ from .mfc import renumber, reserialize
 from .mfc.walker import WalkError
 
 ENABLED = True
+# drwcensus r2b: a dimension with a tolerance (moDimTolerance_c) is readable since drwcensus r1, but deleting or hiding
+# one has not been opened in SOLIDWORKS yet (witness drw-dimtol-edit-01). False = refuse; True once that kit passes.
+TOLERANCED = False
 DEFINITION = "Contents/Definition"
 VIEWS = ("moAbsoluteView", "moDetailView", "moSectionAssemView", "moUnfoldedView")
 FOLDER = "moDetailFolder_c"
@@ -86,6 +89,17 @@ def view_dimensions(data, r=None, a=None):
     return out, r, a
 
 
+def has_tolerance(r, a, disp):
+    """True when display dimension disp carries a moDimTolerance_c object (declared or referenced in its span)."""
+    s, e = a.tag_at[disp], r.ends[disp]
+    if any(name == "moDimTolerance_c" and s <= at < e for name, at in r.objects.values()):
+        return True
+    return any(kind == "cls" and s <= at < e and r.classes.get(idx) == "moDimTolerance_c" for at, idx, kind in r.refs)
+
+
+TOLERANCE_REFUSAL = "dimension %s in %s has a tolerance: deleting or hiding it is not saved yet (not checked in SOLIDWORKS)"
+
+
 def definition_delete(data, deletes):
     """New Definition without the dimensions deletes = [(view name, dimension name)]."""
     try:
@@ -107,6 +121,8 @@ def definition_delete(data, deletes):
             raise DimensionRefused("dimension %s in %s %s" % (name, view, "is not in the file" if not hits else
                                                              "is there %d times" % len(hits)))
         disp = hits[0]
+        if not TOLERANCED and has_tolerance(r, a, disp):
+            raise DimensionRefused(TOLERANCE_REFUSAL % (name, view))
         lo, hi = a.tag_at[disp], r.ends[disp]
         for at, idx, kind in r.refs:
             if kind in ("obj", "big") and idx == disp and not lo <= at < hi:

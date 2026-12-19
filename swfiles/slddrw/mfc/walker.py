@@ -4,7 +4,28 @@
 Each class reader consumes its body with r.<primitive>() calls and r.ptr() for object pointers.
 r.ptr() reads a tag: 0 = NULL, ffff = new class + object, 0x8000|c = new object of class c, else a reference.
 Every reference site is recorded, so the archive can be renumbered exactly."""
+import os
+import re
 import struct
+
+# drawingopen r1 (post-release): skip_to_tag tests only places a tag can start. Same result as the byte loop.
+# Off: Mod/FreeWorks/SolidWorksFiles DrawingFastTagScan = false, or env FW_DRW_FAST_SCAN=0.
+_HIGH = re.compile(rb"[\x80-\xff]")
+
+
+def _fast_skip():
+    env = os.environ.get("FW_DRW_FAST_SCAN")
+    if env is not None:
+        return env != "0"
+    try:
+        import FreeCAD as App
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles").GetBool(
+            "DrawingFastTagScan", True)
+    except Exception:
+        return True
+
+
+FAST_SKIP = _fast_skip()
 
 class WalkError(Exception):
     pass
@@ -62,11 +83,33 @@ class Reader:
         return bool(v & 0x8000) and (v & 0x7fff) in self.classes
     def skip_to_tag(self, limit=1 << 20):
         """Skip a tail that holds no pointers, up to the next class tag (measured layouts only)."""
+        if FAST_SKIP and isinstance(self.d, (bytes, bytearray)):
+            return self._skip_to_tag_fast(limit)
         q = self.p
         while q < len(self.d) and not self.is_tag(q):
             q += 1
             if q - self.p > limit:
                 raise WalkError("no tag within %d bytes of %d" % (limit, self.p))
+        self.p = q
+    def _skip_to_tag_fast(self, limit):
+        """drawingopen r1: the same stop as the byte-by-byte loop above. A tag's second byte has its top bit set
+        (0x8000 | class index, or 0xffff for a new class), so only places where the NEXT byte is >= 0x80 are
+        tested; every other place is_tag() would refuse. Stops at the first tag, else at the end; refused exactly
+        when the byte loop would be (no tag in the first limit + 1 places, all inside the stream)."""
+        d, start = self.d, self.p
+        n = len(d)
+        q = start
+        while q < n:
+            m = _HIGH.search(d, q + 1)
+            if m is None:
+                q = n
+                break
+            q = m.start() - 1
+            if self.is_tag(q):
+                break
+            q += 1
+        if q - start > limit:
+            raise WalkError("no tag within %d bytes of %d" % (limit, start))
         self.p = q
     def ptr(self, want=None):
         at = self.p

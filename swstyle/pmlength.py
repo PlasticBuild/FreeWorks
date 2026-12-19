@@ -443,6 +443,17 @@ def copy_units(source, other):
         watch_view_editor(other)
 
 
+def doc_length_text(mm, power=1, doc=None, places=None, sep=" ", with_unit=True):
+    """T3/CG-1153: a length (area, volume) in the PART's unit and decimals, as SOLIDWORKS shows every readout.
+    FreeCAD's UserString follows the live schema and autoscales (MKS writes 63.43 mm in a metre part)."""
+    sym, k = unit(doc)
+    n = min(8, length_decimals(doc)) if places is None else int(places)
+    text = _shown(float(mm) / k ** power, n, converted=True)
+    if not with_unit:
+        return text
+    return text + sep + sym + ("^%d" % power if power > 1 else "")
+
+
 def length_decimals(doc=None):
     try:
         from . import unitspage
@@ -670,11 +681,33 @@ def convert_text(text, sym, k, places=None):
     return _TEXT_LEN.sub(one, text)
 
 
+def _layout_safe():
+    """itemat-safe r1 switch: Mod/FreeWorks LayoutItemSafe (default on). Off = the old itemAt reads."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("LayoutItemSafe", True)
+    except Exception:
+        return True
+
+
 def _label_row_box(label):
     """The box a form row puts beside a "Margin (mm)" label, when it is a plain number box with no unit."""
     p = label.parentWidget()
     lay = p.layout() if p is not None else None
     if not isinstance(lay, QtWidgets.QFormLayout):
+        return None
+    if _layout_safe():
+        # itemat-safe r1: find the row by the label itself and read the field through pmfields, so no QLayoutItem
+        # wrapper is kept over FreeCAD's form (it rebuilds forms when a page changes mode; a kept item can alias)
+        row, role = lay.getWidgetPosition(label)
+        if row < 0 or role != QtWidgets.QFormLayout.LabelRole:
+            return None
+        from .pmfields import _forget
+        f = lay.itemAt(row, QtWidgets.QFormLayout.FieldRole)
+        w = f.widget() if f is not None else None
+        _forget(f)
+        del f
+        if isinstance(w, QtWidgets.QDoubleSpinBox) and not w.suffix().strip() and _python_made(w):
+            return w
         return None
     for r in range(lay.rowCount()):
         it = lay.itemAt(r, QtWidgets.QFormLayout.LabelRole)

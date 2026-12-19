@@ -179,10 +179,22 @@ class Opener:
 
     @staticmethod
     def _save(doc):
+        # The import's own write to the holding file: not the user's first Save,
+        # so the drawing save watcher must not answer it with the Save As box.
+        saving = None
+        try:
+            from swstyle import drawings as _d
+            saving = _d._SAVING
+            saving.append(doc.Name)
+        except Exception:
+            saving = None
         try:
             doc.save()
         except Exception as exc:
             App.Console.PrintLog("FreeCAD files: %s not saved to its holding file (%s)\n" % (doc.Label, exc))
+        finally:
+            if saving is not None and doc.Name in saving:
+                saving.remove(doc.Name)
 
     def resolve(self, links, name):
         ""
@@ -273,6 +285,13 @@ class Opener:
         from . import mates as matesmod
         joints = {}
         rows = list(tree.get("mates", []))
+        order = {id(r): i for i, r in enumerate(rows)}
+        self._retried = []
+        decoded = []                    # mates with a side on the assembly's own Origin/plane read from the file
+        pose = {c: App.Placement(c.Placement) for c in asmcore.components(asm)}
+        made = []                       # (file index, joint) of the standard mates, for _file_order
+        if tangent_retries():
+            rows.sort(key=lambda r: r.get("type") == "TANGENT")    # axes and distances first (i181, stable sort)
         later = []
         for row in rows:
             self.counts["mates"] += 1
@@ -288,8 +307,14 @@ class Opener:
                 why = "error: %s" % exc
             if why is None:
                 self._named(asm, before, row, joints)
+                if joints.get(row["name"]) is not None:
+                    made.append((order[id(row)], joints[row["name"]]))
+                    if any(e.get("assembly_datum") for e in row.get("entities") or ()):
+                        decoded.append(row["name"])
             else:
                 self.notes.append("%s: %s" % (row["name"], why))
+        if tangent_retries():
+            _file_order(asmcore.joint_group(asm), made)
         for row in later:               # the mates a limit or a mechanical mate rides on come first
             before = set(o.Name for o in asmcore.joint_group(asm).Group)
             try:
@@ -302,7 +327,26 @@ class Opener:
                 self.notes.append("%s: %s" % (row["name"], why))
         if later or rows:
             asmcore.solve(asm)
+        self._drop_pending = (asm, joints, pose, decoded)
+        if not getattr(self, "DEFER_DROP", False):
+            self.drop_unheld()
         return joints
+
+    def drop_unheld(self):
+        """Leave out a retried Tangent, then a mate with a side read on the assembly's own datum, when the whole
+        assembly solved from the file pose moves a component and holds without it. A subclass that fixes up the
+        joints after mates() (which Tangent side is which) sets DEFER_DROP and calls this once it has."""
+        pending, self._drop_pending = getattr(self, "_drop_pending", None), None
+        if pending is None:
+            return
+        asm, joints, pose, decoded = pending
+        if self._retried:
+            self.counts["mates_made"] -= _drop_unheld_retries(asm, joints, self._retried, pose, self.notes)
+        if decoded:
+            self.counts["mates_made"] -= _drop_unheld_retries(
+                asm, joints, decoded, pose, self.notes,
+                why="its side on the assembly's own datum was read from the file, but the whole assembly then "
+                    "moves a component")
 
     def _named(self, asm, before, row, joints):
         from swstyle import asmcore
@@ -334,7 +378,22 @@ class Opener:
         return out, None
 
     def standard(self, ac, asm, links, row):
-        """mates.make with components inside subassemblies found too."""
+        """mates.make with components inside subassemblies found too. A Tangent that FreeCAD would make by moving
+        a component is made again a few times first (tangentretry, see tangent_retries())."""
+        why = self._standard_once(ac, asm, links, row)
+        if why != MOVE_REFUSAL or row.get("type") != "TANGENT":
+            return why
+        for attempt in range(tangent_retries()):
+            why = self._standard_once(ac, asm, links, row)
+            if why != MOVE_REFUSAL:
+                App.Console.PrintLog("FreeCAD files: %s made on try %d\n" % (row.get("name"), attempt + 2))
+                if why is None:
+                    self.__dict__.setdefault("_retried", []).append(row.get("name"))
+                return why
+        return why
+
+    def _standard_once(self, ac, asm, links, row):
+        """One try of standard()."""
         from . import mates as matesmod
         kind = matesmod.KINDS.get(row["type"])
         if kind is None:
@@ -381,7 +440,7 @@ class Opener:
                 joint.Proxy.flipOnePart(joint)      # back, so each try starts from the mate as made
         asm.Document.removeObject(joint.Name)
         matesmod._restore(asm, before)
-        return "FreeCAD would move a component to make it"
+        return MOVE_REFUSAL
 
     def advanced(self, ac, asm, links, row):
         refs, why = self._refs(links, row)
@@ -965,3 +1024,95 @@ def export_assembly(asm, path):
         tell("%s was saved. Not everything came across:\n\n%s" % (os.path.basename(path), "\n".join(notes)),
              icon="warning")
     return res
+
+
+MOVE_REFUSAL = "FreeCAD would move a component to make it"
+
+
+def tangent_retries():
+    """How many more times a Tangent refused with MOVE_REFUSAL is made again (tangentretry, i181).
+
+    Setting Mod/FreeWorks/SolidWorksFiles TangentRetries (int, default 6; 0 = off as before);
+    FW_TANGENT_RETRIES overrides it. FreeCAD's solve when a plane-to-round Tangent is made can put the part on
+    the far side of the plane (U-Joint Tangent2: pin-2 pulled 38.1 mm, twice the radius), and whether it does
+    changes from one joint object to the next, not with the input: 4 in 10 identical opens left the mate out.
+    Each try still has to hold the file pose (nothing moved, the mate satisfied), so a try is only accepted
+    when FreeCAD keeps the parts where the file has them; a refused try removes its joint and restores
+    every placement, as before.
+    """
+    env = os.environ.get("FW_TANGENT_RETRIES")
+    try:
+        if env is not None:
+            return max(0, int(env))
+        return max(0, params().GetInt("TangentRetries", 6))
+    except Exception:
+        return 6
+
+
+def _file_order(group, made):
+    """i181 solves Tangent mates last; put the standard mates back in file order in the Mates folder, as SOLIDWORKS
+    lists them and as the SOLIDWORKS-side writer reads them (it builds the mate list in joint-group order). Only the
+    slots these joints already hold are permuted; ground, folders and other objects keep their places."""
+    try:
+        items = list(group.Group)
+        names = {joint.Name for _index, joint in made}
+        slots = [i for i, obj in enumerate(items) if obj.Name in names]
+        if len(slots) != len(made):
+            return
+        for slot, (_index, joint) in zip(slots, sorted(made, key=lambda pair: pair[0])):
+            items[slot] = joint
+        if [o.Name for o in items] != [o.Name for o in group.Group]:
+            group.Group = items
+    except Exception as exc:
+        import FreeCAD as App
+        App.Console.PrintLog("FreeCAD files: mate order kept as solved (%s)\n" % exc)
+
+
+def _drop_unheld_retries(asm, joints, retried, pose, notes, tol=1e-4,
+                         why="made on a retry, but the whole assembly then moves a component"):
+    """tangentretry r4 (r3 + held() by movement only): a Tangent made on a retry held the file pose when it was made, but the whole assembly solved
+    with it may still carry a part away (UJoint-del-last: pin-2 38.1 mm, the far side of the plane, on the next
+    recompute; u-co1-par: 0.36 deg off and nine mates "do not hold" at Save As). Solve the whole assembly from the
+    file pose; when it moves anything, leave out the retried Tangents, newest first, one at a time, keeping a removal
+    only when the rest then holds. Every placement goes back to the file pose."""
+    import FreeCAD as App
+
+    def reset():
+        for c, p in pose.items():
+            if not c.Placement.isSame(p, 1e-12):
+                c.Placement = p
+
+    def held():
+        reset()
+        # judged by movement only: MbD can report a failed solve (iterNo > iterMax) while nothing moves at all,
+        # and that is a hold (UJoint-del-mid Tangent2 on 1.1.4; second review of r3, F1)
+        try:
+            asm.solve()
+        except Exception:
+            return False
+        ok = all(
+            (c.Placement.Base - p.Base).Length <= tol and c.Placement.Rotation.isSame(p.Rotation, 1e-6)
+            for c, p in pose.items())
+        reset()
+        return ok
+
+    try:
+        if held():
+            return 0
+        for name in reversed(list(retried)):
+            j = joints.get(name)
+            if j is None or not hasattr(j, "Suppressed"):
+                continue
+            j.Suppressed = True
+            if held():
+                asm.Document.removeObject(j.Name)
+                joints.pop(name, None)
+                notes.append("%s: %s (%s)" % (name, MOVE_REFUSAL, why))
+                App.Console.PrintLog("FreeCAD files: %s left out: the assembly holds without it\n" % name)
+                return 1
+            j.Suppressed = False
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD files: retried tangents kept (%s)\n" % exc)
+    finally:
+        reset()
+    return 0

@@ -13,6 +13,12 @@ from .i18n import command_label, tr
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -1894,7 +1900,7 @@ class Shell(QtCore.QObject):
         style.mark_applied()
         style.apply_settings()
         style.apply_palette()
-        QtCore.QTimer.singleShot(1500, keys.drop_group_copies)
+        _startq().later(1500, keys.drop_group_copies)
 
         # top: quick access + CommandManager + tabs, alone on the first toolbar row
         self.top_tb = QtWidgets.QToolBar("CommandManager", mw)
@@ -1963,6 +1969,11 @@ class Shell(QtCore.QObject):
         self._status_hidden = []
         self._nav_hidden_before = []
         self._hide_status_extras()
+        try:        # statusslots: SOLIDWORKS' fixed slots for the right end of the status bar (switch StatusSlotsSW)
+            from . import statusslots
+            statusslots.install(mw.statusBar())
+        except Exception as _fw_err:
+            _fw_log("shell.py:statusslots", _fw_err)
 
         mb = mw.menuBar()
         self._menubar_heights = (mb.minimumHeight(), mb.maximumHeight())
@@ -2603,11 +2614,19 @@ class Shell(QtCore.QObject):
         page = self.left_pane.pages.get("Tasks")
         if page is None:
             return None
-        for w in page.findChildren(QtWidgets.QWidget):
+        found = page.findChildren(QtWidgets.QWidget)
+        hit = None
+        for w in found:
             if _class(w) == "SketcherGui::TaskSketcherTool":
-                self._sketch_tool_box = w
-                return w
-        return None
+                hit = w
+                break
+        self._sketch_tool_box = hit      # held here before the rest are let go
+        try:
+            from . import letgo     # letgo-1218
+            letgo.let_go(found)
+        except Exception:
+            pass
+        return hit
 
     def tasks_wanted(self):
         """SolidWorks keeps the FeatureManager tree up while a sketch is edited and
@@ -2638,12 +2657,44 @@ class Shell(QtCore.QObject):
         except Exception:
             return True
 
+    def tool_page_up(self):
+        """toolpage r1/r2: one of our sketch tool pages (Circle, Rectangle... the SolidWorks PropertyManager) is
+        open for the document shown. FreeCAD 26.3's Circle tool shows its own Tool Parameters box ~50 ms after our
+        page opened; the pane then went to FreeCAD's "Sketch Edit" dialog and stayed there. r2 (review F1): decided
+        by the page and its document, not by the pane's current page (a window switch had put the pane on Model).
+        Param ToolPageKeepsPane."""
+        try:
+            from . import paths
+            if not paths.params().GetBool("ToolPageKeepsPane", True):
+                return False
+            page = getattr(self, "sketch_tool_page", None)
+            if page is None or not alive(page) or self.left_pane is None:
+                return False
+            if self.left_pane.pages.get("SketchTool") is not page:
+                return False
+            sketch = getattr(page, "sketch", None)
+            gdoc = Gui.ActiveDocument
+            if sketch is not None and gdoc is not None:
+                return sketch.Document is gdoc.Document
+            return True
+        except Exception as _fw_err:
+            _fw_log("shell.py:tool_page_up", _fw_err)
+            return False
+
+    def show_tool_page(self):
+        """The pane back on our sketch tool page (after a window switch). True when it is."""
+        if not self.tool_page_up():
+            return False
+        if self.left_pane.current_name() != "SketchTool":
+            self.left_pane.select_name("SketchTool")
+        return True
+
     def _track_dialog(self):
         want = self.tasks_wanted()
         if want and not self._was_dialog:
             if self.in_sketch():
                 self._tool_only(True)
-            if self._auto_show_pm():
+            if self._auto_show_pm() and not self.show_tool_page():
                 self.left_pane.select_name("Tasks")
             QtCore.QTimer.singleShot(50, self._style_task_buttons)
         elif not want and self._was_dialog:

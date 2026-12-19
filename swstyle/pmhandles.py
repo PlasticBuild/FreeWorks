@@ -173,6 +173,17 @@ def revolve(view, feature, side):
     return spin, centre, way, 180.0 / (math.pi * r.Length), _spin_value(spin), App.Units.Angle
 
 
+# lookgap-1217: Mod/FreeWorks ShellHandleNeedsPreview (default True): the Shell thickness arrow only while Show preview
+# is ticked. SolidWorks' Shell page with Show preview off (its default) shows the picked face and no arrow (shot 52b);
+# False = the 1103j2 arrow at all times.
+SHELL_HANDLE_PARAM = "ShellHandleNeedsPreview"
+
+
+def _params():
+    from . import paths
+    return paths.params()
+
+
 def _dressup(kind):
     """FreeWorks' Shell / Draft page (filletpm) when it is the one open, else None."""
     try:
@@ -204,6 +215,10 @@ def shell(view, feature):
     spin = getattr(panel, "thickness", None)
     if spin is None or not _alive(spin) or not spin.isVisible():
         return None
+    preview = getattr(panel, "show_preview", None)
+    if (preview is not None and _alive(preview) and not preview.isChecked()
+            and _params().GetBool(SHELL_HANDLE_PARAM, True)):
+        return None             # lookgap-1217: SolidWorks' Shell with Show preview off has no arrow (study shot 52b)
     got = _panel_face(panel)
     if got is None:
         base = getattr(panel, "base", None)
@@ -225,6 +240,10 @@ def draft(view, feature):
     spin = getattr(panel, "angle", None)
     if spin is None or not _alive(spin) or not spin.isVisible():
         return None
+    preview = getattr(panel, "show_preview", None)
+    if (preview is not None and _alive(preview) and not preview.isChecked()
+            and _params().GetBool("DraftPicksSW", True)):
+        return None             # SW read 89: Draft with Show preview off has no angle arrow on the face
     got = _panel_face(panel)
     if got is None:
         return None
@@ -395,12 +414,13 @@ class PMHandle(instant3d._Instant3D):
         if self.parts is None or on == self.hover:
             return
         self.hover = on
-        self.parts[1].diffuseColor.setValue(*(instant3d.HOVER if on else GREY))
+        self.parts[1].diffuseColor.setValue(*(instant3d.handle_hover() if on else GREY))
 
     def _show_value(self, v):
         if self.parts is None:
             return
-        self.parts[2].string.setValue(App.Units.Quantity(v, self.unit).UserString)
+        from . import instant3d
+        self.parts[2].string.setValue(instant3d._value_text(v, self.unit))
 
     def _read(self):
         if isinstance(self.sink, tuple):
@@ -794,7 +814,7 @@ class Connectors:
         if self.mat is None or on == self.hover:
             return
         self.hover = on
-        self.mat.diffuseColor.setValue(*(instant3d.HOVER if on else CONNECTOR))
+        self.mat.diffuseColor.setValue(*(instant3d.handle_hover() if on else CONNECTOR))
 
     def on_event(self, event):
         t = event.type()

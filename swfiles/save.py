@@ -222,6 +222,20 @@ def _multi_configuration(doc):
     return max(counts or [1])
 
 
+def _own_write(fn):
+    """review053 assemblies (A1): a SOLIDWORKS file this save writes stays the accepted reference of the open
+    assemblies that use it (sldasm/fcbridge.own_write; nothing happens with the setting off)."""
+    import functools
+
+    @functools.wraps(fn)
+    def run(first, path, *args, **kwargs):
+        from .sldasm import fcbridge
+        with fcbridge.own_write(path):
+            return fn(first, path, *args, **kwargs)
+    return run
+
+
+@_own_write
 def export_native_trial(doc, path, *, part_year=None):
     from . import native_export
     if os.path.splitext(str(path))[1].lower() == ".sldprt":
@@ -258,6 +272,7 @@ def _copy_unchanged(snapshot, path):
     msg("Saved %s: the part was not changed, so its original SOLIDWORKS file was kept as is." % path)
 
 
+@_own_write
 def save_part_document(doc, path, *, part_year=None):
     """Save As .SLDPRT of a whole document (the Save As dialog): see save_guard for the order tried."""
     from . import save_guard
@@ -487,6 +502,7 @@ def export_supporting(doc, path):
     msg("Saved %s with the standalone trial writer." % path)
 
 
+@_own_write
 def export_part(objs, path, *, part_year=None):
     """Save As .SLDPRT / .PRTDOT of the selected objects: see save_guard for the order tried."""
     from . import save_guard
@@ -854,6 +870,12 @@ def export_assembly(objs, path):
     tracked = any(asm.Document.Meta.get(key)
                   for key in (BORE_MATES, GRID_MATES, LINEAR_PATTERN, MIXED_MATES, NAMED_ASSEMBLY, MARKER, SAVED_MARKER, NATIVE_UJOINT))
     from .sldasm import fcbridge
+    from . import review053
+    if review053.on("assemblies"):
+        try:
+            fcbridge.guard_complete(asm.Document, path if fcbridge.COMPONENT_FILES in asm.Document.Meta else None)
+        except fcbridge.Refused as exc:
+            raise SaveError(str(exc)) from exc
     # an assembly opened from the SLDASM file alone is written into a copy of that file; this comes before the
     # standalone trial writer, which is on whenever SOLIDWORKS is not used and only knows its own layouts
     if extension == ".sldasm" and asm.Document.Meta.get(fcbridge.MARKER) and not tracked:
@@ -861,7 +883,7 @@ def export_assembly(objs, path):
             return fcbridge.save_native(asm.Document, path)
         except fcbridge.Refused as exc:
             raise SaveError("%s can't be saved as a SOLIDWORKS assembly without the other CAD program: %s."
-                            % (asm.Document.Label, exc))
+                            % (asm.Document.Label, str(exc).rstrip(".")))
     if (extension == ".asmdot" or (extension == ".sldasm" and tracked)
             or native_export.use_trial("sldasm")):
         try:
@@ -961,6 +983,7 @@ def export_assembly(objs, path):
              icon="warning")
 
 
+@_own_write
 def export(objs, path):
     from . import native_supporting
 

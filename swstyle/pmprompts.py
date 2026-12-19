@@ -236,6 +236,15 @@ def _page_message(view):
         if not lines or not lines[0].startswith(_PICK_WORDS):
             continue
         line = lines[0]
+        if _select_wording():
+            # sketchmsg2: the Message as SOLIDWORKS writes it on the status bar ("Select ...", full stop kept)
+            if line.rstrip(":") == "Select" and len(lines) > 1:      # "Select:\n1) A plane or a planar face ..."
+                item = lines[1].lstrip("1)").strip()
+                line = "Select " + (item[:1].lower() + item[1:])
+            for old, new in (("Please select ", "Select "), ("Please pick ", "Select ")):
+                if line.startswith(old):
+                    line = new + line[len(old):]
+            return line.strip()
         if line.rstrip(":") == "Select" and len(lines) > 1:      # "Select:\n1) A plane or a planar face ..."
             line = "Pick " + lines[1].lstrip("1)").strip()
             line = line[:5] + line[5].lower() + line[6:] if len(line) > 6 else line
@@ -378,8 +387,81 @@ def prompt():
             or _page_message(views[0] if views else None) or _generic(title))
 
 
+# sketchmsg2-1218: SOLIDWORKS' status-bar prompts say "Select ...", as its PropertyManager messages do
+# (solidworks-study FINDINGS: Shell "Select faces to remove", Edit Sketch "Select a plane on which to create a
+# sketch for the entity."). With the switch on, a page's own Message is shown as written (no "Pick" rewrite, the
+# full stop kept), every FreeWorks prompt that starts "Pick" starts "Select", and the prompts with a SOLIDWORKS
+# reading use its exact words. Switch Mod/FreeWorks SketchDetailsSW (sketchdetails.py; default on).
+SW_EXACT = {
+    "Pick the faces to open, then set the wall thickness": "Select faces to remove",       # Shell (FINDINGS)
+    "Click the center, then a corner": "Click center and then a corner",                  # Center Rectangle (FINDINGS)
+}
+
+
+def _select_wording():
+    try:
+        from . import sketchdetails
+        return sketchdetails.on()
+    except Exception:
+        return True
+
+
+def sw_words(text):
+    """The prompt in SOLIDWORKS' words (see SW_EXACT); text unchanged with the switch off."""
+    if not text or not _select_wording():
+        return text
+    if text in SW_EXACT:
+        return SW_EXACT[text]
+    if text.startswith("Pick where "):          # review N2: "Select where the target is" reads oddly
+        return "Click where " + text[len("Pick where "):]
+    if text.startswith("Pick "):
+        return "Select " + text[5:]
+    return text
+
+
+class _LabelWords(QtCore.QObject):
+    """A PropertyManager label that says "Pick ..." is rewritten before it is drawn, also when its page writes it
+    again later (review N1): the box and the status bar say "Select", as SOLIDWORKS does."""
+
+    def eventFilter(self, label, event):
+        try:
+            if event.type() == QtCore.QEvent.Paint:
+                _relabel(label)
+        except Exception as _fw_err:
+            _fw_log("pmprompts.py:label words", _fw_err)
+        return False
+
+
+def _relabel(label):
+    text = label.text()
+    if text.startswith("Pick "):
+        new = sw_words(text.split("\n", 1)[0]) + ("\n" + text.split("\n", 1)[1] if "\n" in text else "")
+        if new != text:
+            label.setText(new)
+
+
+def sw_label_words(view):
+    """Every "Pick ..." label on the page in SOLIDWORKS' words (switch SketchDetailsSW). Called when the page is
+    dressed (propertymanager), before it is first drawn."""
+    if view is None or not _select_wording():
+        return
+    try:
+        watch = _state.get("label_filter")
+        if watch is None:
+            watch = _state["label_filter"] = _LabelWords()
+        for label in view.findChildren(QtWidgets.QLabel):
+            if label.text().startswith("Pick ") and not label.property("fw_sw_words"):
+                label.setProperty("fw_sw_words", True)
+                label.installEventFilter(watch)
+                _relabel(label)
+    except RuntimeError:
+        return
+
+
 def _ours(text):
-    return text in OURS or text == _state.get("last")
+    if text in OURS or text == _state.get("last"):
+        return True
+    return _select_wording() and text in {sw_words(t) for t in OURS}
 
 
 def _stale_note(text):
@@ -437,7 +519,7 @@ def _tick():
                 return
         except Exception as _fw_err:
             _fw_log("pmprompts.py:statusmsg", _fw_err)
-        want = prompt()
+        want = sw_words(prompt())
         if want:
             if now != want and (not now or _ours(now) or _stale_note(now)):
                 bar.showMessage(want, 0)

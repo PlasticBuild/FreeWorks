@@ -314,10 +314,83 @@ def _profile_parents(feature: dict, raw: list[dict], by_source: dict[int, dict],
         and candidate["name"]
         and (source is None or candidate.get("source_id") is not None and candidate["source_id"] < source)
     ]
+    candidates.sort(key=lambda candidate: (candidate.get("source_id") is None, candidate.get("source_id") or candidate["ordinal"]))
+    if candidates and _claimed_skip_on():
+        # sgprofile r1: no Profile link stored (shaft gear "tooth profile", a 2025 Boss-Extrude). The latest
+        # earlier sketch was Sketch2, which "gear body" names as its own (DissectableChildren 17), so both
+        # pads were built from the gear circle, the tooth sketch Sketch1 stayed unused and "tooth copies"
+        # fused 78 copies of the disc (192 s, then out of time: 8.6 % off). A sketch another feature names
+        # explicitly is not this feature's; the guess takes the latest earlier sketch no one else names.
+        # A sketch that another unlinked feature would take by the same guess stays that feature's (saddle:
+        # Extrude1 guesses Sketch1, so Loft1 keeps Sketch2 although Extrude2 names Sketch2 too).
+        claimed = _claimed_sketches(raw, by_source, feature)
+        if candidates[-1]["name"] in claimed:
+            taken = claimed | _guessed_by_others(raw, feature)
+            free = [candidate for candidate in candidates if candidate["name"] not in taken]
+            if free:
+                candidates = free
     if candidates:
         candidates.sort(key=lambda candidate: (candidate.get("source_id") is None, candidate.get("source_id") or candidate["ordinal"]))
         return [candidates[-1]["name"]]
     return []
+
+
+def _claimed_skip_on() -> bool:
+    """sgprofile r1 switch: Mod/FreeWorks/SolidWorksFiles ProfileGuessSkipsClaimed (default on);
+    env FW_PROFILE_SKIP_CLAIMED=0/1 wins. Off = the old guess (latest earlier sketch)."""
+    import os
+    env = os.environ.get("FW_PROFILE_SKIP_CLAIMED")
+    if env is not None:
+        return env != "0"
+    try:
+        import FreeCAD
+        return FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks/SolidWorksFiles").GetBool(
+            "ProfileGuessSkipsClaimed", True)
+    except Exception:
+        return True
+
+
+_GUESS_KINDS = ("extru", "boss", "cut", "revol", "sweep", "loft", "rib", "hole", "blend")
+
+
+def _guessed_by_others(raw: list[dict], feature: dict) -> set:
+    """The sketch each other unlinked profile feature (no Profile / DissectableChildren) takes by the plain
+    guess: the latest sketch saved before it."""
+    sketches = sorted((row for row in raw if _token(row.get("xml_tag", "")) == "sketch"
+                       and _token(row.get("kind", "")) != "origin" and row.get("name")
+                       and row.get("source_id") is not None), key=lambda row: row["source_id"])
+    out = set()
+    for other in raw:
+        if other is feature or other.get("source_id") is None or _token(other.get("xml_tag", "")) == "sketch":
+            continue
+        properties = other.get("properties") or {}
+        if properties.get("Profile") or properties.get("DissectableChildren"):
+            continue
+        tag, kind = _token(other.get("xml_tag", "")), _token(other.get("kind", ""))
+        if not (tag in ("extrusion", "cut") or any(kind.startswith(k) for k in _GUESS_KINDS)):
+            continue
+        before = [row for row in sketches if row["source_id"] < other["source_id"]]
+        if before:
+            out.add(before[-1]["name"])
+    return out
+
+
+def _claimed_sketches(raw: list[dict], by_source: dict[int, dict], feature: dict) -> set:
+    """Names of the sketches that features other than this one link explicitly (Profile / DissectableChildren)."""
+    claimed = set()
+    for other in raw:
+        if other is feature or _token(other.get("xml_tag", "")) == "sketch":
+            continue
+        properties = other.get("properties") or {}
+        for key in ("Profile", "DissectableChildren"):
+            for part in str(properties.get(key) or "").split(","):
+                try:
+                    parent = by_source.get(int(part.strip()))
+                except ValueError:
+                    continue
+                if parent is not None and parent.get("name") and _token(parent.get("xml_tag", "")) == "sketch":
+                    claimed.add(parent["name"])
+    return claimed
 
 
 def _plane(feature: dict) -> dict:
@@ -358,6 +431,29 @@ def _dressup_parents(value: dict | None, names: list[NameRecord]) -> list[str]:
         if name and name not in parents:
             parents.append(name)
     return parents
+
+
+def _edge_paths(value: dict | None) -> list:
+    """filletedges r1: each edge reference's components as (source, stamp, local id).
+    r3: only when the FilletDecodedEdges switch is on (review N1: keeps tree comparisons unchanged)."""
+    try:
+        from ..fwedges import enabled
+        if not enabled():
+            return []
+    except Exception:
+        return []
+    out = []
+    for reference in (value or {}).get("references", []):
+        try:
+            paths = reference["paths"]
+            # filletedges r4: some references keep each component as its own one-component path
+            # (PhoneStand Fillet1: 22 of 24); join them, else the first path holds all components
+            use = paths if paths and all(len(path) == 1 for path in paths) else paths[:1]
+            comps = [(c["source"], c["identity"], c["local_id"]) for path in use for c in path]
+        except (KeyError, TypeError):
+            return []
+        out.append(comps)
+    return out
 
 
 def build_tree(
@@ -584,6 +680,9 @@ def build_tree(
                         item["angle"] = parsed
             elif kind == "fillet":
                 item.update({"type": "Fillet", "kind": "fillet", "edges": dressup.get("edges", [])})
+                paths = _edge_paths(dressup)
+                if paths:
+                    item["edge_paths"] = paths   # filletedges r1: read by swfiles/fwedges.py
                 radius = _length(feature, owned.get(index, {}), "D1", "Radius")
                 if radius is not None:
                     item["radius"] = radius

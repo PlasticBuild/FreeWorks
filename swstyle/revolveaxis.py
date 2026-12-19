@@ -50,6 +50,23 @@ def _axis_combo():
     return None
 
 
+def _retry(feature, tries):
+    """(Pad-close audit) the next try, by name, only while the Revolve panel is open."""
+    from . import calmpanel as _calm
+    try:
+        d, on = feature.Document.Name, feature.Name
+    except Exception:
+        return
+
+    def run():
+        import FreeCADGui as Gui
+        doc = App.listDocuments().get(d)
+        o = doc.getObject(on) if doc is not None else None
+        if o is not None and Gui.Control.activeDialog():
+            use_centerline(o, tries + 1)
+    _calm.later(run, feature.Document, feature, ms=100, tries=40)
+
+
 def use_centerline(feature, tries=0):
     """Puts the panel's axis on the sketch's one centerline; retries until the panel shows."""
     try:
@@ -61,7 +78,7 @@ def use_centerline(feature, tries=0):
     sketch = sketch[0] if isinstance(sketch, tuple) else sketch
     if sketch is None or sketch.TypeId != "Sketcher::SketchObject":
         if sketch is None and tries < 20:
-            QtCore.QTimer.singleShot(100, lambda: use_centerline(feature, tries + 1))
+            _retry(feature, tries)
         return
     lines = centerlines(sketch)
     if len(lines) != 1:
@@ -72,7 +89,7 @@ def use_centerline(feature, tries=0):
     combo = _axis_combo()
     if combo is None:
         if tries < 20:
-            QtCore.QTimer.singleShot(100, lambda: use_centerline(feature, tries + 1))
+            _retry(feature, tries)
         return
     # the list is: vertical, horizontal, the construction lines, the base axes, select reference
     if combo.count() > 2:
@@ -158,7 +175,18 @@ class _Observer:
                 _FRESH[obj.Document.Name + "." + obj.Name] = time.time()
             if obj.TypeId in TYPES and not obj.Document.Restoring and \
                     App.ParamGet(PARAMS).GetBool("RevolveAboutCenterline", True):
-                QtCore.QTimer.singleShot(0, lambda: use_centerline(obj))
+                # (Pad-close audit) it fills the open Revolve panel: only while that panel is open and the feature
+                # still exists (a Cancel deletes it), never while quitting, undoing or rebuilding
+                from . import calmpanel as _calm
+                d, on = obj.Document.Name, obj.Name
+
+                def run(d=d, on=on):
+                    import FreeCADGui as Gui
+                    doc = App.listDocuments().get(d)
+                    o = doc.getObject(on) if doc is not None else None
+                    if o is not None and Gui.Control.activeDialog():
+                        use_centerline(o)
+                _calm.later(run, obj.Document, obj, tries=40)
         except Exception as _fw_err:
             _fw_log("revolveaxis.py:90", _fw_err)
 

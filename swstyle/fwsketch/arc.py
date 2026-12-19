@@ -102,7 +102,11 @@ class ArcTool(SketchTool):
                          points=[self.center])
         else:
             self.preview([])
-        self.readout(pos, fmt_angle(math.degrees(self.arc_angle)))
+        from .scene import sw_readouts
+        if sw_readouts():
+            self.readout(pos, "A = %s" % fmt_angle(abs(math.degrees(self.arc_angle))))
+        else:
+            self.readout(pos, fmt_angle(math.degrees(self.arc_angle)))
         # the end lies on the circle from the second click, along the pointer's direction: what the
         # pointer snapped to holds the end only when the end is there (within the snap distance), or
         # the click would pull the radius and drag what is already drawn (monkey "no jump" 11-19)

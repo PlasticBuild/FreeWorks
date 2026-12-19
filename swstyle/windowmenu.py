@@ -235,32 +235,157 @@ def _doc_of_title(title):
     return None
 
 
+SHEET_SW = "SheetWindowsSW"      # sheetwin r1: SOLIDWORKS' drawing window names and Window menu order (read sheetwindow)
+SHEET_KEY = "fwSheetDocPage"     # sheetwin r1: the (document, page) a sheet window was matched to
+
+
+def sheet_windows_sw():
+    try:
+        return paths.params().GetBool(SHEET_SW, True)
+    except Exception:
+        return True
+
+
+def _remember_sheet(sub=None):
+    """sheetwin r1: when a sheet window becomes active, keep which drawing and page it shows (26.3)."""
+    try:
+        area = mdi()
+        sub = sub if sub is not None else (area.activeSubWindow() if area is not None else None)
+        if sub is None or not sheet_windows_sw() or sub.property(SHEET_KEY):
+            return
+        if dead_sheet_open():
+            return              # review merge: getPage() on a removed sheet's window crashes (dpage r1)
+        w = sub.widget()
+        if w is None or "MDIViewPage" not in w.metaObject().className():
+            return
+        active = App.ActiveDocument
+        pname = Gui.activeView().getPage().Name
+        page = active.getObject(pname) if active is not None else None
+        if page is not None and any(g.metaObject().className() == "TechDrawGui::QGVPage" and g.scene() is not None
+                                    and g.scene().objectName() == page.Name
+                                    for g in w.findChildren(QtWidgets.QGraphicsView)):
+            sub.setProperty(SHEET_KEY, active.Name + "/" + page.Name)
+    except Exception as _fw_err:
+        _fw_log("windowmenu.py:remember-sheet", _fw_err)
+
+
+def _watch_sheets(area):
+    if area is None or area.property("fwSheetWatch"):
+        return
+    area.setProperty("fwSheetWatch", True)
+    area.subWindowActivated.connect(lambda sub: _remember_sheet(sub))
+def live_page_windows(doc):
+    """dpage r1: [(page, [scene views])] for the drawing sheets of doc that still exist. Never asks a sheet window
+    for its page: MDIViewPage.getPage() on a window whose sheet was just removed (by a macro or the Python console)
+    reads freed memory and crashes FreeCAD. Pages are taken from the document instead."""
+    import TechDrawGui
+    out = []
+    for page in list(doc.Objects):
+        try:
+            if page.TypeId != "TechDraw::DrawPage":
+                continue
+            scene = _tdscene().scene_for_page(page)
+            out.append((page, list(scene.views()) if scene is not None else []))
+        except (RuntimeError, AttributeError, ReferenceError):
+            continue
+    return out
+
+
+def dead_sheet_open():
+    """dpage r1: True while a sheet window is still open whose sheet a macro (or the Python console) already removed.
+    Asking such a window for its page (MDIViewPage.getPage()) crashes FreeCAD, so callers skip it until the window
+    has closed. A sheet window's objectName is its page's internal Name."""
+    try:
+        live = set()
+        for doc in App.listDocuments().values():
+            for o in doc.Objects:
+                if o.TypeId == "TechDraw::DrawPage":
+                    live.add(o.Name)
+        mw = Gui.getMainWindow()
+        area = mw.findChild(QtWidgets.QMdiArea) if mw is not None else None
+        windows = 0
+        for sub in (area.subWindowList() if area is not None else []):
+            w = sub.widget()
+            if w is not None and "MDIViewPage" in w.metaObject().className():
+                windows += 1
+                if w.objectName() not in live:
+                    return True
+        # FreeCAD 1.1.4 can drop the window from the area first while the document still lists its view
+        views = 0
+        for name in App.listDocuments():
+            gdoc = Gui.getDocument(name)
+            if gdoc is not None:
+                views += len(gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"))
+        if views > windows:
+            return True
+    except (RuntimeError, AttributeError, ReferenceError, NameError):
+        return True
+    return False
+
+
 def _sheet_page(sub):
     """Match the actual graphics scene. Separate drawings often both show Sheet1."""
+    second = _second_sheet(sub)
+    if second is not False:
+        return second           # sheetnewwin r1: our second window of a sheet keeps its page by name
     widget = sub.widget()
     if widget is None or "MDIViewPage" not in widget.metaObject().className():
         return None
-    import TechDrawGui
+    if dead_sheet_open():
+        return None             # dpage r1: a removed sheet's window is still open
+    scenes_ok = False
     for name, doc in App.listDocuments().items():
         try:
-            try:
-                gdoc = Gui.getDocument(name)
-            except NameError:
-                # The GUI document goes away before the App entry during
-                # close. Other live drawings may still own this sheet.
-                continue
-            if gdoc is None:
-                continue
-            for view in gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
-                # getPage() can create a fresh Python wrapper for the same page.
-                page = doc.getObject(view.getPage().Name)
-                if page is None:
-                    continue
-                scene = TechDrawGui.getSceneForPage(page)
-                if scene is not None and any(sub.isAncestorOf(v) for v in scene.views()):
+            for page, views in live_page_windows(doc):
+                if views:
+                    scenes_ok = True
+                if any(sub.isAncestorOf(v) for v in views):
                     return page
         except (RuntimeError, AttributeError, ReferenceError):
             continue  # another drawing can already be closing
+    if scenes_ok:
+        return None
+    return _sheet_page_by_name(sub, widget)
+
+
+def _sheet_page_by_name(sub, widget):
+    """dpage r2: FreeCAD 26.3 cannot hand its sheet scenes to Python (getSceneForPage: "Failed to wrap object").
+    A sheet window's objectName is its sheet's internal Name: one open sheet window of that Name in all open
+    documents is the answer. Two documents with an open sheet of the same Name: the active window's own page
+    (Gui.activeView()) when sub is the active window, else unknown (None, as before)."""
+    want = widget.objectName()
+    found = []
+    for name, doc in App.listDocuments().items():
+        try:
+            gdoc = Gui.getDocument(name)
+            if gdoc is None:
+                continue
+            for view in gdoc.mdiViewsOfType("TechDrawGui::MDIViewPage"):
+                page = view.getPage()       # safe: dead_sheet_open() was False
+                if page is not None and page.Name == want:
+                    found.append(doc.getObject(page.Name))
+        except (RuntimeError, AttributeError, ReferenceError, NameError):
+            continue
+    found = [p for p in found if p is not None]
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1 and sheet_windows_sw():
+        kept = sub.property(SHEET_KEY)      # sheetwin r1: the drawing and page last seen active in this window
+        if kept:
+            dname, _s, pname = str(kept).partition("/")
+            for page in found:
+                if page.Document.Name == dname and page.Name == pname:
+                    return page
+    if len(found) > 1:
+        try:
+            area = sub.mdiArea()
+            if area is not None and area.activeSubWindow() is sub:
+                view = Gui.activeView()
+                page = view.getPage() if view is not None and hasattr(view, "getPage") else None
+                if page is not None and page.Name == want:
+                    return page.Document.getObject(page.Name)
+        except (RuntimeError, AttributeError, ReferenceError):
+            pass
     return None
 
 
@@ -602,6 +727,9 @@ def arrange_icons():
 
 def document_of(sub):
     """The App document shown in an MDI sub-window, or None (a start page, a browser)."""
+    second = _second_sheet(sub)
+    if second is not False:
+        return second.Document if second is not None else None
     try:
         w = sub.widget()
         if w is not None and "MDIViewPage" in w.metaObject().className():
@@ -617,8 +745,8 @@ def _sheet_name(sub, title):
     """mbar-1126: a drawing sheet window as SW lists it: "Draw1 - Sheet1", " *" when changed."""
     try:
         w = sub.widget()
-        if w is None or not any(v.metaObject().className() == "TechDrawGui::QGVPage"
-                                for v in w.findChildren(QtWidgets.QGraphicsView)):
+        if _second_sheet(sub) is False and (w is None or not any(
+                v.metaObject().className() == "TechDrawGui::QGVPage" for v in w.findChildren(QtWidgets.QGraphicsView))):
             return None
         import os
         page = _sheet_page(sub)
@@ -655,6 +783,14 @@ def window_name(sub, subs=None):
             name += " *"
     except Exception as _fw_err:
         _fw_log("windowmenu.py:name", _fw_err)
+    if sheet_windows_sw():
+        try:
+            from . import swtitles      # sheetwin r1: SOLIDWORKS lists "1 Sketch1 of Part2 *" while a sketch is edited
+            edited = swtitles._in_edit(doc)
+            if edited:
+                name = "%s of %s" % (edited, name)
+        except Exception as _fw_err:
+            _fw_log("windowmenu.py:name-edit", _fw_err)
     return name
 
 
@@ -754,7 +890,10 @@ def fill(menu):
         _live_row(act, "Link Views", LINK_TEXT)     # winhelp-1126: SolidWorks lists it with one view too
     if has_doc:
         act = _action(menu, "New Window")
-        if on_sheet:
+        if on_sheet and _sheetnewwin().on():
+            # sheetnewwin r1 (read sheetwindow): SOLIDWORKS opens a second window of the sheet
+            act.triggered.connect(lambda checked=False: _sheetnewwin().new_window())
+        elif on_sheet:
             # winnew050: FreeCAD shows a drawing's sheet in one window; Std_ViewCreate made an empty 3D window
             _live_row(act, "New Window", SHEET_WINDOW_TEXT)
         else:
@@ -769,11 +908,17 @@ def fill(menu):
     if subs:
         act = _action(menu, "Close All")
         act.triggered.connect(_close_all)
-    if App.listDocuments():
+    sw_order = sheet_windows_sw()
+
+    def browse_row():
         act = _action(menu, "Browse Open Documents...")
         act.setShortcut(QtGui.QKeySequence("Ctrl+Tab"))      # shown only; the key is the command's (keys.py)
         act.setShortcutContext(QtCore.Qt.WidgetShortcut)
         act.triggered.connect(browse_open_documents)
+        return act
+
+    if App.listDocuments() and not sw_order:
+        browse_row()
     try:
         from . import swmenus                   # SolidWorks' pictures beside New Window ... Close All (rcmenus pkg192)
         for a in menu.actions():
@@ -803,6 +948,23 @@ def fill(menu):
             act.setChecked(sub is current)
             act.setStatusTip(i18n.tr("Makes this window the active one."))
             act.triggered.connect(lambda checked=False, s=sub: _bring_up(s))
+            if sw_order:
+                act.setProperty("swSourceLabel", "")      # a window, not a menu entry Customize Menu lists
+    if sw_order:
+        # sheetwin r1 (read sheetwindow 2): ... Close All, the windows, Browse Open Documents..., Customize Menu
+        try:
+            if App.listDocuments():
+                act = browse_row()
+                from . import swmenus
+                pic = swmenus._menu_icon("Browse Open Documents...")
+                if pic is not None:
+                    act.setIcon(pic)
+            if has_doc:
+                from . import swmenus
+                swmenus._add_customize_menu(menu, "Window")
+                swmenus._customized(menu, "Window")
+        except Exception as _fw_err:
+            _fw_log("windowmenu.py:sw-order", _fw_err)
     try:
         from . import rcaccel
         rcaccel.decorate_bar(menu)      # SolidWorks' access letters, as the other menu-bar menus (job 80)
@@ -1007,7 +1169,23 @@ class BrowseDocuments(QtWidgets.QDialog):
         self.setStyleSheet("QDialog#SWBrowseOpenDocuments { border: 1px solid palette(mid); }")
         import os
         docs = list(App.listDocuments().values())
-        for doc in docs:
+        self._subs = {}
+        rows_by_window = _browse_windows()
+        if rows_by_window:
+            # sheetnewwin r2 (read sheetwindow 7): SOLIDWORKS shows one picture per document WINDOW, named as the
+            # Window list names it ("Draw1 - Sheet1 *" twice for a drawing with a second window)
+            docs = rows_by_window
+            active = mdi().activeSubWindow() if mdi() is not None else None
+            for i, (sub, doc) in enumerate(rows_by_window):
+                item = QtWidgets.QListWidgetItem(QtGui.QIcon(_thumbnail(doc)), window_name(sub))
+                item.setToolTip(doc.FileName or i18n.tr("(not saved)"))
+                item.setData(QtCore.Qt.UserRole, doc.Name)
+                item.setData(QtCore.Qt.UserRole + 1, i)
+                self._subs[i] = sub
+                self.list.addItem(item)
+                if sub is active:
+                    self.list.setCurrentItem(item)
+        for doc in ([] if rows_by_window else docs):
             name = os.path.basename(doc.FileName) if doc.FileName else doc.Label
             try:
                 if Gui.getDocument(doc.Name).Modified:
@@ -1072,7 +1250,19 @@ class BrowseDocuments(QtWidgets.QDialog):
     def accept(self):
         item = self.list.currentItem()
         if item is not None:
-            show_document(item.data(QtCore.Qt.UserRole))
+            sub = self._subs.get(item.data(QtCore.Qt.UserRole + 1)) if getattr(self, "_subs", None) else None
+            if sub is not None and _alive_sub(sub):
+                _bring_up(sub)              # sheetnewwin r2: the very window picked
+                try:
+                    doc = document_of(sub)
+                    if doc is not None:
+                        Gui.setActiveDocument(doc.Name)
+                        if mdi() is not None and mdi().activeSubWindow() is not sub:
+                            mdi().setActiveSubWindow(sub)
+                except Exception as _fw_err:
+                    _fw_log("windowmenu.py:browse-window", _fw_err)
+            else:
+                show_document(item.data(QtCore.Qt.UserRole))
         super().accept()
 
 
@@ -1151,6 +1341,11 @@ def _hook():
             for a in native:
                 a.setVisible(True)
             return
+        if _sheetnewwin().on():
+            _sheetnewwin().install(mdi())   # sheetnewwin r1: a second sheet window in front = its drawing active
+        if sheet_windows_sw():
+            _watch_sheets(mdi())        # sheetwin r1
+            _remember_sheet()
         if not native:
             return
         for a in native:
@@ -1207,3 +1402,60 @@ def remove():
     if _watch is not None:
         _watch.stop()
     _watch = None
+
+
+def _tdscene():
+    """tdscene r1: TechDraw's sheet scene, with the FreeCAD 26.3 fallback (getSceneForPage fails to wrap there)."""
+    from . import tdscene
+    return tdscene
+
+
+def _sheetnewwin():
+    """sheetnewwin r1: Window > New Window on a drawing sheet."""
+    from . import sheetnewwin
+    return sheetnewwin
+
+
+def _second_sheet(sub):
+    """sheetnewwin r1: False when sub is not one of our second sheet windows, else its page (None when gone)."""
+    try:
+        m = _sheetnewwin()
+        if not m.is_second(sub):
+            return False
+        return m.page_of(sub)
+    except Exception as _fw_err:
+        _fw_log("windowmenu.py:second-sheet", _fw_err)
+        return False
+
+
+def _alive_sub(sub):
+    try:
+        sub.objectName()
+        return sub in _windows()
+    except RuntimeError:
+        return False
+
+
+def _browse_windows():
+    """sheetnewwin r2: [(window, document)] for Browse Open Documents, one per document window, in the Window list's
+    order; a drawing's empty 3D window behind its sheet is left out. [] when the switch is off (one per document)."""
+    try:
+        if not _sheetnewwin().browse_by_window():
+            return []
+        area = mdi()
+        subs = _windows()
+        behind = _drawing_model_windows(area, subs) if area is not None else {}
+        out = []
+        for sub in subs:
+            if sub in behind:
+                continue
+            doc = document_of(sub)
+            if doc is not None:
+                out.append((sub, doc))
+        shown = {d.Name for _s, d in out}
+        if any(name not in shown for name in App.listDocuments()):
+            return []           # a document with no window of its own: keep the one-per-document list
+        return out
+    except Exception as _fw_err:
+        _fw_log("windowmenu.py:browse-windows", _fw_err)
+        return []

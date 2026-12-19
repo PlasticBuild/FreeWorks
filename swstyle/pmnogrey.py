@@ -141,6 +141,34 @@ def _show(w):
         lab.show()
 
 
+def _layout_safe():
+    """itemat-safe r1 switch: Mod/FreeWorks LayoutItemSafe (default on). Off = the old itemAt reads."""
+    try:
+        import FreeCAD
+        return FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("LayoutItemSafe", True)
+    except Exception:
+        return True
+
+
+def _form_part(lay, row, role):
+    """(widget, layout, cell present) of one form cell, without keeping the QLayoutItem wrapper (itemat-safe r1: FreeCAD rebuilds
+    its task forms when a page changes mode, and a kept item wrapper can alias a later Qt object)."""
+    from .pmfields import _forget
+    item = lay.itemAt(row, role)
+    if item is None:
+        return None, None, False
+    w = item.widget()
+    if w is not None and not isinstance(w, QtWidgets.QWidget):
+        w = None
+    sub = item.layout() if w is None else None
+    if sub is not None and not isinstance(sub, QtWidgets.QLayout):
+        sub = None
+    if sub is None:
+        _forget(item)
+    del item
+    return w, sub, True
+
+
 def _field_hidden(item):
     """True when a form row's field (a widget, or a layout of widgets) is hidden by the page."""
     w = item.widget()
@@ -154,18 +182,39 @@ def _field_hidden(item):
     return bool(ws) and all(x.isHidden() for x in ws)
 
 
+def _field_hidden_safe(w, lay):
+    """_field_hidden on a (widget, layout) pair; the inner layout is read through pmfields.sub_widget."""
+    if w is not None:
+        return w.isHidden()
+    if lay is None:
+        return False
+    from .pmfields import sub_widget
+    ws = [sub_widget(lay, i) for i in range(lay.count())]
+    ws = [x for x in ws if x is not None]
+    return bool(ws) and all(x.isHidden() for x in ws)
+
+
 def _orphans(view):
     """Form labels follow their field: hidden while it is hidden, shown again with it."""
     n = 0
+    safe = _layout_safe()
     for lay in view.findChildren(QtWidgets.QFormLayout):
         try:
             for r in range(lay.rowCount()):
-                li = lay.itemAt(r, QtWidgets.QFormLayout.LabelRole)
-                fi = lay.itemAt(r, QtWidgets.QFormLayout.FieldRole)
-                lab = li.widget() if li is not None else None
-                if lab is None or fi is None or not isinstance(lab, QtWidgets.QLabel) or lab.property(KEEP):
-                    continue
-                gone = _field_hidden(fi)
+                if safe:
+                    lab, _sub, _has = _form_part(lay, r, QtWidgets.QFormLayout.LabelRole)
+                    fw, fl, has_field = _form_part(lay, r, QtWidgets.QFormLayout.FieldRole)
+                    if lab is None or not has_field or not isinstance(lab, QtWidgets.QLabel) \
+                            or lab.property(KEEP):
+                        continue
+                    gone = _field_hidden_safe(fw, fl)
+                else:
+                    li = lay.itemAt(r, QtWidgets.QFormLayout.LabelRole)
+                    fi = lay.itemAt(r, QtWidgets.QFormLayout.FieldRole)
+                    lab = li.widget() if li is not None else None
+                    if lab is None or fi is None or not isinstance(lab, QtWidgets.QLabel) or lab.property(KEEP):
+                        continue
+                    gone = _field_hidden(fi)
                 if gone and not lab.isHidden():
                     lab.setProperty(ORPHAN, True)
                     lab.hide()
@@ -188,7 +237,8 @@ def sweep(view=None):
     if view is None:
         return 0
     n = 0
-    for w in view.findChildren(QtWidgets.QWidget):
+    found = view.findChildren(QtWidgets.QWidget)
+    for w in found:
         if not isinstance(w, CONTROLS):
             continue
         try:
@@ -207,7 +257,13 @@ def sweep(view=None):
             continue
         except Exception as _fw_err:
             _fw_log("pmnogrey:sweep", _fw_err)
-    return n + _orphans(view)
+    n += _orphans(view)
+    try:
+        from . import letgo     # letgo-1218: state lives in Qt properties; the wrappers are not needed after the pass
+        letgo.let_go(found)
+    except Exception:
+        pass
+    return n
 
 
 def tool_page():

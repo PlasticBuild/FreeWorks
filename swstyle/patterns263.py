@@ -307,7 +307,16 @@ class _EditWatch:
             return
         from PySide import QtCore
         doc, name = feat.Document.Name, feat.Name
-        QtCore.QTimer.singleShot(0, lambda: self._swap(doc, name))
+        from . import calmpanel as _calm
+
+        def run(doc=doc, name=name):
+            # (Pad-close audit) only while that very feature is still the one in edit (else the edit already ended)
+            import FreeCADGui as Gui
+            gd = Gui.getDocument(doc) if doc in App.listDocuments() else None
+            vp = gd.getInEdit() if gd is not None else None
+            if vp is not None and getattr(getattr(vp, "Object", None), "Name", None) == name:
+                self._swap(doc, name)
+        _calm.later(run, feat.Document, feat, ms=1, tries=20)
 
     def _swap(self, doc_name, name):
         try:

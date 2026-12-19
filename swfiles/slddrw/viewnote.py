@@ -61,6 +61,8 @@ def carry(definition, layout, view_moves):
     lists = delnote._view_note_items(r, definition, tuple(symedit.KINDS) if symedit.carry_on() else ())
     if not lists:
         return definition
+    # r9b: kinds the walk reads but no SOLIDWORKS witness has checked under an edit (renumber.UNVERIFIED)
+    kinds = renumber.unverified(r)
     out = bytearray(definition)
     spans = [(o, r.ends[oi]) for oi, (c, o) in r.objects.items() if c.endswith("View") and c != "moDrSheet"]
     for count_at, items in lists:
@@ -70,6 +72,9 @@ def carry(definition, layout, view_moves):
                     None)
         if view is None or view["name"] not in view_moves:
             continue
+        if kinds:
+            raise ValueError("moving a view with notes of its own is not saved yet for a drawing that also has %s "
+                             "(not checked against SOLIDWORKS yet)" % ", ".join(kinds))
         dx = view_moves[view["name"]][0] - view["position"][0]
         dy = view_moves[view["name"]][1] - view["position"][1]
         for a, b in items:

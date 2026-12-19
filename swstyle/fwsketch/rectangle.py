@@ -36,6 +36,16 @@ TITLES = {CORNER: "Corner Rectangle", CENTER: "Center Rectangle", THREE_CORNER: 
           THREE_CENTER: "3 Point Center Rectangle", PARALLELOGRAM: "Parallelogram"}
 FROM_CORNERS, FROM_MIDPOINTS = "From Corners", "From Midpoints"
 CENTERED = (CENTER, THREE_CENTER)
+
+
+def three_point_sw_relations():
+    """rect3pt r1: Mod/Sketcher/General FwThreePointRectRelationsSW (default on): 3 Point Corner/Center Rectangle
+    relations as SolidWorks adds them (one Parallel pair, Perpendicular at both corners of the first side)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool(
+            "FwThreePointRectRelationsSW", True)
+    except Exception:
+        return True
 THREE_CLICKS = (THREE_CORNER, THREE_CENTER, PARALLELOGRAM)
 
 
@@ -215,7 +225,12 @@ class RectangleTool(SketchTool):
             # width and height, as SolidWorks shows them while a rectangle is drawn
             self.readout(pos, "x = %s, y = %s" % (fmt_length(w), fmt_length(h)))
         else:
-            self.readout(pos, "%s x %s" % (fmt_length(w), fmt_length(h)))
+            from .scene import sw_readouts
+            if self.method == THREE_CORNER and sw_readouts():
+                # SolidWorks shows the width being set: "d = 0.8" (FINDINGS, shot 39)
+                self.readout(pos, "d = %s" % fmt_length(h))
+            else:
+                self.readout(pos, "%s x %s" % (fmt_length(w), fmt_length(h)))
         slot = 2 if three else 1
         self.sug[slot] = self.seek(pos, (0.0, 0.0))
         return self.sug[slot]
@@ -355,6 +370,12 @@ class RectangleTool(SketchTool):
                 cs.append(Sketcher.Constraint(type_a, first + 2))
                 cs.append(Sketcher.Constraint(type_b, first + 1))
                 cs.append(Sketcher.Constraint(type_b, first + 3))
+            elif method != PARALLELOGRAM and three_point_sw_relations():
+                # rect3pt r1: SolidWorks (shots 39, 40, FINDINGS): Parallel on the first side and its opposite,
+                # Perpendicular at both corners of the first side (same shape as Parallel x2 + Perpendicular x1)
+                cs.append(Sketcher.Constraint("Parallel", first, first + 2))
+                cs.append(Sketcher.Constraint("Perpendicular", first, first + 1))
+                cs.append(Sketcher.Constraint("Perpendicular", first, first + 3))
             else:
                 cs.append(Sketcher.Constraint("Parallel", first, first + 2))
                 cs.append(Sketcher.Constraint("Parallel", first + 1, first + 3))
@@ -384,7 +405,9 @@ class RectangleTool(SketchTool):
                     # Hole Position includes the center instance until the user skips it.
                     guide = self.construction or holewizard.choices(sk) is None
                     point = self.add_geometry(Part.Point(App.Vector(center[0], center[1], 0)), guide)
-                    if method == CENTER and frm != FROM_MIDPOINTS and centre_on_diagonals():
+                    if bare_rectangle() and param_bool(BARE_GROUP, "FwAutoOffBareCenterPoint", False):
+                        pass        # autorel r1: Automatic relations off, the centre point stays free (SW read 02 G5)
+                    elif method == CENTER and frm != FROM_MIDPOINTS and centre_on_diagonals():
                         # SolidWorks: Coincident with each diagonal (FwCenterRectOnDiagonals)
                         cs.append(Sketcher.Constraint("PointOnObject", point, I.START, l1))
                         cs.append(Sketcher.Constraint("PointOnObject", point, I.START, l2))

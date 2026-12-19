@@ -11,6 +11,7 @@ Mates are read through the SolidWorks API when available. The standalone trial
 also reads the measured origin-plane mate layout directly from the assembly.
 """
 import os
+import time
 
 import FreeCAD as App
 
@@ -18,6 +19,7 @@ from . import doc_name, msg, params, warn
 from . import native_datum_assembly
 from . import part as partmod
 from . import swapp
+from . import review053
 from .djb_import import _asm
 
 
@@ -116,6 +118,12 @@ def _nested_child_siblings(root, leaves, path):
 
 
 def open_assembly(path, doc=None, read_tree_api=None, *, configuration=None):
+    from . import openquiet
+    with openquiet.window():    # openquiet r1: per-recompute look work runs once, after the open
+        return _open_assembly(path, doc, read_tree_api, configuration=configuration)
+
+
+def _open_assembly(path, doc=None, read_tree_api=None, *, configuration=None):
     if read_tree_api is not False:
         try:                    # the whole tree through SolidWorks: subassemblies, patterns, folders...
             from . import asmrt
@@ -134,6 +142,39 @@ def open_assembly_template(path, *, document=None, new_name=None):
         document.Label = label
     source = None if new_name is not None else path
     return native_datum_assembly.open_into(_make_assembly(document, document.Label), source, layout)
+
+
+def _unresolved_subassembly(root, path, resolved=None):
+    # The parent may still have inline leaf geometry after a referenced assembly goes missing.
+    from .sldasm import components
+    header = None
+    stamps = {}
+    for item in root.children:
+        if item.suppressed or item.doc_type == "PART":
+            continue
+        if item.doc_type != "ASSEMBLY" or not item.path or not item.children:
+            return True
+        local = components.resolve_file(item.path, path)
+        if not local or not os.path.isfile(local):
+            return True
+        from .sldasm import container
+        try:
+            if header is None:
+                header = container.read(path).get("Header2") or b""
+            expected = components.reference_stamp(header, item.path)
+            if expected and local not in stamps:
+                stamps[local] = components.model_stamp(container.read(local).get("ModelStamps"))
+            actual = stamps.get(local)
+        except (OSError, ValueError):
+            return True
+        if expected and actual and expected != actual:
+            warn("%s: subassembly file ID differs from the stored reference. Native assembly save disabled." % item.name)
+            return True
+        if resolved is not None:
+            resolved.add((os.path.abspath(path), item.path, os.path.abspath(local)))
+        if _unresolved_subassembly(item, local, resolved):
+            return True
+    return False
 
 
 def open_components(path, doc=None, read_tree_api=None, *, configuration=None):
@@ -232,8 +273,17 @@ def open_components(path, doc=None, read_tree_api=None, *, configuration=None):
     folder.Label = "Parts"
     bodies = {}                 # (local file, configuration) -> body
     trees = {}
+    guard = review053.on("assemblies")
+    checked_slots, rejected_slots = {}, set()
     for comp, _m in leaves:
         local = files.get(comp.path)
+        if (guard and local and not swapp.use_solidworks()
+                and not _slot_agrees(checked_slots, local, comp.config_name, comp.config_id)):
+            rejected_slots.add(id(comp))
+            from .sldasm import fcbridge
+            fcbridge.note_dropped(doc, "%s: configuration %r cannot be verified in slot %s" %
+                                  (comp.name, comp.config_name, comp.config_id))
+            continue
         key = (local, _wanted_configuration(comp, restored_mates))
         if not local or key in bodies:
             continue
@@ -253,6 +303,9 @@ def open_components(path, doc=None, read_tree_api=None, *, configuration=None):
     first = True
     links = {}                  # SolidWorks component name ("crank-1") -> link
     for comp, matrix in leaves:
+        if id(comp) in rejected_slots:
+            missing += 1
+            continue
         body = bodies.get((files.get(comp.path), _wanted_configuration(comp, restored_mates)))
         if body is None:
             missing += 1
@@ -270,6 +323,14 @@ def open_components(path, doc=None, read_tree_api=None, *, configuration=None):
             _fix(asm, link)
             first = False
         placed += 1
+    if guard:
+        from .sldasm import fcbridge
+        subfiles = set()
+        if missing or _unresolved_subassembly(root, path, subfiles):
+            fcbridge.mark_incomplete(doc)
+        else:
+            fcbridge.remember_component_files(doc, path, files, subfiles)
+        fcbridge.report_dropped(doc, missing)
     meta = dict(doc.Meta)
     meta.update({"FreeWorksSource": os.path.abspath(path), "FreeWorksSourceKind": "sldasm"})
     doc.Meta = meta
@@ -328,6 +389,23 @@ def open_components(path, doc=None, read_tree_api=None, *, configuration=None):
     return doc
 
 
+def _slot_agrees(cache, path, name, number):
+    """Check known configuration names and slots before reusing a body."""
+    if not name or number is None:
+        return True
+    from .native_named_configuration_records import active_part_scope
+    key = (path, name)
+    if key not in cache:
+        try:
+            scope = active_part_scope(path, name)
+            cache[key] = scope[0] if scope else None
+        except (OSError, ValueError):
+            cache[key] = False
+    slot = cache[key]
+    # Legacy single Default configurations can carry nonzero reference IDs.
+    return slot is not False and (slot is None or str(number) == str(slot))
+
+
 def _wanted_configuration(comp, restored_mates=None):
     """The part configuration an assembly component uses: the measured configuration id where the
     mate restore read it, else the configuration name stored with the component (None: the part's own)."""
@@ -340,7 +418,8 @@ def _wanted_configuration(comp, restored_mates=None):
 def _configured_part_body(doc, path, read_tree_api, configuration, component="", notes=None):
     """_part_body for the configuration the assembly asks for. When that configuration cannot be read
     from the part file (no such name, or its solid was not saved), the part opens in its saved active
-    configuration, with a note, as it did before configurations were honoured."""
+    configuration, with a note, as it did before configurations were honoured. With review053 assemblies on and
+    no SOLIDWORKS, the component is left out instead, so a native save stays blocked."""
     if configuration is None:
         return _part_body(doc, path, read_tree_api)
     before = set(o.Name for o in doc.Objects)
@@ -352,6 +431,9 @@ def _configured_part_body(doc, path, read_tree_api, configuration, component="",
                 doc.removeObject(name)
             except Exception:
                 pass
+        if review053.on("assemblies") and not swapp.use_solidworks():
+            raise ValueError("configuration %s of %s unavailable (%s)" % (
+                configuration, os.path.basename(path), exc)) from exc
         note = ("%s: configuration %s of %s not read (%s); opened its saved configuration" % (
             component or "component", configuration, os.path.basename(path), exc))
         (notes.append if notes is not None else warn)(note)
@@ -367,12 +449,71 @@ def _label_configuration(body, path, configuration, bodies):
         body.Label = "%s (%s)" % (os.path.splitext(os.path.basename(path))[0], configuration)
 
 
+def _cached_open_part(doc, path, read_tree_api, configuration):
+    """partcache r1: a part already rebuilt for an earlier assembly open (same bytes, same code, same FreeCAD) is
+    merged from the cache; otherwise it is rebuilt and stored. Returns (new objects or None, how)."""
+    from . import partcache
+    k = parts = None
+    if partcache.enabled():
+        try:
+            k, parts = partcache.key(path, configuration, read_tree_api)
+            partcache._trace("key %s %s" % (k[:12], path))
+            hit = partcache.load(doc, k)
+            if hit is not None:
+                partcache.replay(doc, path, k, hit[0])
+                doc.recompute()
+                _merged_bodies(doc, hit[0])
+                return hit
+        except Exception as exc:
+            App.Console.PrintLog("FreeCAD files: part cache not used for %s (%s)\n" % (os.path.basename(path), exc))
+            partcache._trace("not used %s: %r" % (os.path.basename(path), exc))
+            k = None
+    if k is None:
+        _doc, how = partmod.open_part(path, doc, read_tree_api, configuration=configuration, assembly_context=True)
+        return None, how
+    before = set(o.Name for o in doc.Objects)
+    t0 = time.monotonic()
+    with partcache.watch_budget() as budget, partcache.watch_side_effects(doc) as effects:
+        _doc, how = partmod.open_part(path, doc, read_tree_api, configuration=configuration, assembly_context=True)
+    new = [o for o in doc.Objects if o.Name not in before]
+    partcache.store(new, k, parts, how, budget, effects, seconds=time.monotonic() - t0)
+    return new, how
+
+
+def _merged_bodies(doc, objs):
+    """What a rebuilt Body gets from FreeWorks when it is made (the Material row), which a merge skips because
+    the document is importing."""
+    if not any(o.TypeId == "PartDesign::Body" for o in objs):
+        return
+    try:
+        from PySide import QtCore
+        from swstyle import material
+        from . import partcache
+        name = doc.Name
+
+        def first_body():
+            # as material's observer does for a Body made while no panel is up: the document's Material row
+            # (made once), then every body takes its material
+            d = App.listDocuments().get(name)
+            if d is None:
+                return
+            obj = material.row(d)
+            if obj is None:
+                obj = material._quiet_make(d)
+            material._to_bodies(d, obj)
+            partcache._trace("material row %s: %s" % (name, material.row(d) is not None))
+        QtCore.QTimer.singleShot(0, first_body)
+    except Exception as exc:
+        App.Console.PrintLog("FreeCAD files: material row not scheduled (%s)\n" % exc)
+
+
 def _part_body(doc, path, read_tree_api, *, configuration=None):
     """Opens a part file into doc and returns its single body (several solids: a Part holding
     them)."""
     before = set(o.Name for o in doc.Objects)
-    _doc, how = partmod.open_part(path, doc, read_tree_api, configuration=configuration, assembly_context=True)
-    new = [o for o in doc.Objects if o.Name not in before]
+    new, how = _cached_open_part(doc, path, read_tree_api, configuration)
+    if new is None:
+        new = [o for o in doc.Objects if o.Name not in before]
     bodies = [o for o in new if o.TypeId == "PartDesign::Body"]
     name = os.path.splitext(os.path.basename(path))[0]
     if len(bodies) == 1:

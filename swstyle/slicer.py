@@ -879,13 +879,16 @@ _ENGINE_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------- the part from FreeCAD
-def printable(doc=None, selection=None):
+def printable(doc=None, selection=None, whole=False):
     """The objects to print: the picked bodies/solids, else the active body, else every visible
-    solid that is not inside another one's history."""
+    solid that is not inside another one's history. whole: every visible solid, whatever is picked or
+    active (Print3D, as SOLIDWORKS prints the whole part or assembly)."""
     import FreeCADGui as Gui
     doc = doc or App.ActiveDocument
     if doc is None:
         return []
+    if whole:
+        selection = []
     picked = []
     for obj in (selection if selection is not None else [s.Object for s in Gui.Selection.getSelectionEx("", 0)]):
         body = obj if obj.TypeId == "PartDesign::Body" else _body_of(obj)
@@ -899,7 +902,7 @@ def printable(doc=None, selection=None):
         body = view.getActiveObject("pdbody") if view is not None else None
     except Exception:
         body = None
-    if body is not None and _solid(body):
+    if body is not None and _solid(body) and not whole:
         return [body]
     out = []
     for obj in doc.Objects:
@@ -908,7 +911,8 @@ def printable(doc=None, selection=None):
         if obj.TypeId != "PartDesign::Body" and _body_of(obj) is not None:
             continue
         # used up by a later feature (a Part Cut's tool, a fused shape): print the result only
-        if any(_solid(p) and p.TypeId != "PartDesign::Body" for p in obj.InList):
+        # (this document's own users only: an assembly elsewhere linking the body is not one)
+        if any(p.Document is obj.Document and _solid(p) and p.TypeId != "PartDesign::Body" for p in obj.InList):
             continue
         out.append(obj)
     return out

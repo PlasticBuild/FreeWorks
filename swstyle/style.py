@@ -322,18 +322,47 @@ DARK_VIEW_LIGHTS = ((LIGHTS, "Boolean", "EnableBacklight", True),
                     (LIGHTS, "Unsigned Long", "BacklightColor", 0xFFFFFFFF))
 
 
+# look-053: SOLIDWORKS' default lights follow the view (a face turned toward you brightens as you
+# rotate; no face goes black). 0.5.3 pinned them to the model in the Light theme, so the part's
+# front face stayed dark (#51535f) in every view. Mod/FreeWorks LightsLockedToModel = True brings
+# the pinned lights back (off by default).
+LOCKED_LIGHTS = "LightsLockedToModel"
+
+
 def model_lights(name=None):
-    """Default Light scene on the 26.3 renderer."""
-    return ((name or current_theme()) == "Light" and current_scene() in (-1, 0)
+    """Lights pinned to the model (the 0.5.3 Light scene on the 26.3 renderer): only when
+    LightsLockedToModel is on."""
+    try:
+        wanted = paths.params().GetBool(LOCKED_LIGHTS, False)
+    except Exception:
+        wanted = False
+    return (wanted and (name or current_theme()) == "Light" and current_scene() in (-1, 0)
             and tuple(map(int, App.Version()[:2])) >= (26, 3))
 
 
-def view_lights(name=None):
-    """Balance the native directional lights on the 26.3 renderer.
+# look-053: SOLIDWORKS' part shading on the 26.3 renderer, lights following the view, fitted to
+# our SOLIDWORKS 2024 shots of a box in *Trimetric (FE-3: top #b8bdd3, front #51535f, right
+# #7d8093; measured here: #b1b6d0, #51535f, #7d8093) and the isometric plate (#a0a5bb, #51545f,
+# #7c8092; here #b3b8d3, #51535f, #76798b). One key light from the upper right in front of the
+# viewer plus SOLIDWORKS' strong ambient: a face turned away from the key keeps #51535f, never
+# black. The ambient part of new parts is the part colour's shadow tone (0x51535F).
+SW_VIEW_LIGHTS = ((VIEW, "Unsigned Long", "DefaultSpecularColor", 0x1A1A1AFF),
+                  (VIEW, "Integer", "DefaultShapeShininess", 10),
+                  (VIEW, "Unsigned Long", "DefaultAmbientColor", 0x51535FFF),
+                  (LIGHTS, "Integer", "AmbientLightIntensity", 100),
+                  (LIGHTS, "Unsigned Long", "AmbientLightColor", 0xFFFFFFFF),
+                  (LIGHTS, "Boolean", "EnableHeadlight", True),
+                  (LIGHTS, "String", "HeadlightDirection", "(-0.372,-0.677,-0.635)"),
+                  (LIGHTS, "Integer", "HeadlightIntensity", 73),
+                  (LIGHTS, "Unsigned Long", "HeadlightColor", 0xFFFFFFFF),
+                  (LIGHTS, "Boolean", "EnableFillLight", False),
+                  (LIGHTS, "Boolean", "EnableBacklight", False))
 
-    Adjust the key independently on dark scenes, which also have a left
-    light. Retain the old renderer's settings on earlier releases.
-    """
+
+def view_lights(name=None):
+    """The lights on the 26.3 renderer: SOLIDWORKS' view-following shading (SW_VIEW_LIGHTS) for every
+    theme, or the 0.5.3 model-pinned Light scene when LightsLockedToModel is on. Earlier releases keep
+    the old renderer's settings."""
     dark_view = scene_dark(name)
     base = DARK_VIEW_LIGHTS if dark_view else ((LIGHTS, "Boolean", "EnableBacklight", False),)
     if tuple(map(int, App.Version()[:2])) < (26, 3):
@@ -347,8 +376,14 @@ def view_lights(name=None):
         # A narrow reflection from the fill light brightens the top at
         # Trimetric without washing it out in Top or Isometric. Only change
         # the defaults for new objects, never an existing shape's material.
+        # look-053 r2: also put back what SW_VIEW_LIGHTS changes (stock ambient for new parts, the
+        # head and fill lights on), so switching LightsLockedToModel on gives 0.5.3's look exactly.
         return ((VIEW, "Unsigned Long", "DefaultSpecularColor", 0x838383FF),
                 (VIEW, "Integer", "DefaultShapeShininess", 71),
+                (VIEW, "Unsigned Long", "DefaultAmbientColor", 0x555555FF),
+                (LIGHTS, "Boolean", "EnableHeadlight", True),
+                (LIGHTS, "Unsigned Long", "HeadlightColor", 0xFFFFFFFF),
+                (LIGHTS, "Boolean", "EnableFillLight", True),
                 (LIGHTS, "Integer", "AmbientLightIntensity", 100),
                 (LIGHTS, "Unsigned Long", "AmbientLightColor", 0xDBE3FFFF),
                 (LIGHTS, "String", "HeadlightDirection", "(-0.705734,0.029273,-0.707872)"),
@@ -359,16 +394,8 @@ def view_lights(name=None):
                 (LIGHTS, "String", "BacklightDirection", "(0.963562,0.157251,0.216381)"),
                 (LIGHTS, "Integer", "BacklightIntensity", 25),
                 (LIGHTS, "Unsigned Long", "BacklightColor", 0xFFFFFFFF))
-    if dark_view:
-        key, level, fill, amount = "(-0.50,-0.497,-0.644)", 96, "(0,0,-1)", 38
-    else:
-        key, level, fill, amount = "(-0.56,-0.48,-0.346)", 81, "(0.07,-0.008,-0.699)", 70
-    return base + ((LIGHTS, "Integer", "AmbientLightIntensity", 20),
-                   (LIGHTS, "Unsigned Long", "AmbientLightColor", 0xFFFFFFFF),
-                   (LIGHTS, "String", "HeadlightDirection", key),
-                   (LIGHTS, "Integer", "HeadlightIntensity", level),
-                   (LIGHTS, "String", "FillLightDirection", fill),
-                   (LIGHTS, "Integer", "FillLightIntensity", amount))
+    # look-053: every theme gets SOLIDWORKS' shading (SOLIDWORKS' Dark keeps the same part look).
+    return SW_VIEW_LIGHTS
 
 
 _applied_style = None     # the Qt style set_theme put in place (Qt hides it behind QStyleSheetStyle)
@@ -574,6 +601,299 @@ def _lookup(path, kind, name):
     return False, None
 
 
+SHORTCUT_GROUP = "User parameter:BaseApp/Preferences/Shortcut"
+KEYGUARD_WRITTEN = "KeyGuardWritten"     # {command: key} the look last wrote into FreeCAD's shortcuts
+KEYGUARD_KEPT = "KeyGuardKept"           # {command: key} the user's own keys the look leaves alone
+
+
+def _keyguard_on(store):
+    """keyguard-1218: switch Mod/FreeWorks KeepUserShortcuts (default on)."""
+    try:
+        return store.GetBool("KeepUserShortcuts", True)
+    except Exception:
+        return True
+
+
+def _norm_key(text):
+    try:
+        return QtGui.QKeySequence(text or "").toString()
+    except Exception:
+        return text or ""
+
+
+def _keep_user_shortcuts(store, backup, settings):
+    """keyguard-1218: SolidWorks' keys never overwrite a FreeCAD shortcut the user set themselves.
+
+    A shortcut is the user's own when FreeCAD's shortcut list had the entry before the look first
+    wrote it (the backup says it existed), or when it no longer holds the key the look wrote last
+    time (changed since in FreeCAD's own Customize > Keyboard, or by a macro). Its entry is left
+    as it is, and the backup takes the user's key, so switching the look off keeps it too. A
+    SolidWorks key that the user's own key already uses is not given to the SolidWorks command
+    (two commands on one key would make neither work). Returns the entries still to write.
+    """
+    if not _keyguard_on(store):
+        return settings
+    try:
+        written = json.loads(store.GetString(KEYGUARD_WRITTEN, "") or "{}")
+    except ValueError:
+        written = {}
+    try:
+        kept = json.loads(store.GetString(KEYGUARD_KEPT, "") or "{}")
+    except ValueError:
+        kept = {}
+    entries = {(p, n): e for e in backup["settings"] for p, _k, n, _x, _o in [e]}
+    user = {}
+    for path, kind, name, value in settings:
+        if path != SHORTCUT_GROUP or kind != "String":
+            continue
+        exists, current = _lookup(path, kind, name)
+        entry = entries.get((path, name))
+        if name in kept:
+            if exists and _norm_key(current) == _norm_key(value) and name not in written:
+                kept.pop(name, None)            # the user's key is the SolidWorks one now
+            else:
+                user[name] = current if exists else ""
+                continue
+        if name in written:
+            if exists and _norm_key(current) != _norm_key(written[name]):
+                user[name] = current             # changed after the look wrote it
+                if entry is not None:
+                    entry[3], entry[4] = True, current
+        elif entry is not None and entry[3] and _norm_key(entry[4]) != _norm_key(value):
+            user[name] = entry[4]                # the user's own before the look came
+    keys_taken = {_norm_key(v): n for n, v in user.items() if v}
+    out = []
+    new_written = {}
+    for e in settings:
+        path, kind, name, value = e
+        if path == SHORTCUT_GROUP and kind == "String":
+            if name in user:
+                continue
+            taker = keys_taken.get(_norm_key(value)) if value else None
+            if taker is not None and taker != name:
+                e = (path, kind, name, "")       # the user's own key wins
+                value = ""
+            new_written[name] = value
+        out.append(e)
+    kept.update(user)
+    for name in [n for n in kept if n not in user]:
+        kept.pop(name, None)
+    store.SetString(KEYGUARD_WRITTEN, json.dumps(new_written))
+    store.SetString(KEYGUARD_KEPT, json.dumps(kept))
+    return tuple(out)
+
+
+def _user_changed_shortcuts(store):
+    """keyguard-1218: commands whose FreeCAD shortcut no longer holds the key the look wrote."""
+    if not _keyguard_on(store):
+        return set()
+    try:
+        written = json.loads(store.GetString(KEYGUARD_WRITTEN, "") or "{}")
+    except ValueError:
+        return set()
+    out = set()
+    for name, key in written.items():
+        exists, current = _lookup(SHORTCUT_GROUP, "String", name)
+        if exists and _norm_key(current) != _norm_key(key):
+            out.add(name)
+    return out
+
+
+PREFGUARD_WRITTEN = "PrefGuardWritten"   # {"group|name": value} the look last wrote of GUARDED_PREFS
+PREFGUARD_KEPT = "PrefGuardKept"         # {"group|name": value} the user's own values the look leaves alone
+_P = "User parameter:BaseApp/Preferences/"
+# prefguard-1218: FreeCAD behaviour settings the look sets at every start (not its colours and theme). A
+# value the user set themselves in FreeCAD's own Preferences (or before FreeWorks came) stays theirs.
+GUARDED_PREFS = {
+    (_P + "View", "ShowNaviCube"), (_P + "View", "CornerCoordSystem"), (_P + "View", "ShowAxisCross"),
+    (_P + "General", "ShowTaskWatcher"), (_P + "RecentFiles", "RecentFiles"), (_P + "Document", "MaxUndoSize"),
+    (_P + "TreeView", "VisibilityIcon"), (_P + "TreeView", "ItemSpacing"), (_P + "TreeView", "CheckBoxesSelection"),
+    (_P + "Mod/Sketcher", "HideUnits"), (_P + "Mod/Sketcher/Tools", "OnViewParameterVisibility"),
+}
+
+
+# prefguard r2 (review P1): FreeCAD 26.3's own values for GUARDED_PREFS. Stock FreeCAD writes these itself (RecentFiles at
+# every start, the rest when Preferences is closed with OK), so an entry holding one is not the user's choice.
+FC_DEFAULTS = {
+    (_P + "View", "ShowNaviCube"): True, (_P + "View", "CornerCoordSystem"): True, (_P + "View", "ShowAxisCross"): False,
+    (_P + "General", "ShowTaskWatcher"): True, (_P + "RecentFiles", "RecentFiles"): 4,
+    (_P + "Document", "MaxUndoSize"): 20, (_P + "TreeView", "VisibilityIcon"): True,
+    (_P + "TreeView", "ItemSpacing"): 0, (_P + "TreeView", "CheckBoxesSelection"): False,
+    (_P + "Mod/Sketcher", "HideUnits"): False, (_P + "Mod/Sketcher/Tools", "OnViewParameterVisibility"): 1,
+}
+
+
+# userguard-1219 (switch KeepUserLights): the 26.3 light and shading entries the look writes (SW_VIEW_LIGHTS, the
+# LightsLockedToModel set, the Dark backlight) are guarded too, so a colour or light the user changes in FreeCAD's
+# Preferences stays. FreeCAD 26.3's own values, as Preferences > OK writes them on a new profile:
+LIGHT_PREFS = {
+    (VIEW, "DefaultAmbientColor"): 0x555555FF, (VIEW, "DefaultSpecularColor"): 0x888888FF,
+    (VIEW, "DefaultShapeShininess"): 90,
+    (LIGHTS, "AmbientLightIntensity"): 20, (LIGHTS, "AmbientLightColor"): 0xFFFFFFFF,
+    (LIGHTS, "HeadlightIntensity"): 90, (LIGHTS, "HeadlightColor"): 0xFFFFFFFF,
+    (LIGHTS, "HeadlightDirection"): "(0.6841049,-0.12062616,-0.7193398)",
+    (LIGHTS, "FillLightIntensity"): 40, (LIGHTS, "FillLightColor"): 0xE6FAFFFF,
+    (LIGHTS, "FillLightDirection"): "(-0.6403416,0.7631294,0.087155744)",
+    (LIGHTS, "BacklightIntensity"): 60, (LIGHTS, "BacklightColor"): 0xF5F5EEFF,
+    (LIGHTS, "BacklightDirection"): "(-0.7544065,-0.63302225,-0.17364818)",
+    (LIGHTS, "EnableHeadlight"): None, (LIGHTS, "EnableFillLight"): None, (LIGHTS, "EnableBacklight"): None,
+}
+
+
+def _lights_guarded(store):
+    """userguard-1219: switch Mod/FreeWorks KeepUserLights (default on)."""
+    try:
+        return store.GetBool("KeepUserLights", True)
+    except Exception:
+        return True
+
+
+def _guarded(store):
+    """The (group, name) entries _keep_user_prefs leaves to the user once they change them."""
+    if _lights_guarded(store):
+        return GUARDED_PREFS | set(LIGHT_PREFS)
+    return GUARDED_PREFS
+
+
+def _defaults_keep(store):
+    """userguard-1219: switch Mod/FreeWorks KeepUserDefaultChoices (default on). On, a value the user sets after
+    the look wrote its own is theirs even when it is FreeCAD's default (the navigation cube or task watcher
+    switched back on); prefguard r2 sent those back to the look's value at each start."""
+    try:
+        return store.GetBool("KeepUserDefaultChoices", True)
+    except Exception:
+        return True
+
+
+def _vector(text):
+    """userguard r2: "(x,y,z)" as three floats, else None."""
+    if not isinstance(text, str):
+        return None
+    t = text.strip()
+    if not (t.startswith("(") and t.endswith(")")):
+        return None
+    try:
+        out = tuple(float(x) for x in t[1:-1].split(","))
+    except ValueError:
+        return None
+    return out if len(out) == 3 else None
+
+
+def _same(a, b):
+    """userguard r2 (review F1): equal by meaning. 26.3's Light Sources page writes a direction back with more
+    digits ("(-0.37201154,-0.67702097,-0.63501966)" for "(-0.372,-0.677,-0.635)", "(0,6.123234e-17,-1)" for
+    "(0,0,-1)"), which is not a change; directions are compared as numbers to 1e-4."""
+    if a == b:
+        return True
+    va, vb = _vector(a), _vector(b)
+    if va is None or vb is None:
+        return False
+    return all(abs(x - y) <= 1e-4 for x, y in zip(va, vb))
+
+
+def _users_value(path, name, value):
+    """prefguard r2: True when value is not FreeCAD's own default for the entry (so the user chose it)."""
+    if (path, name) in LIGHT_PREFS:
+        return LIGHT_PREFS[(path, name)] is None or not _same(value, LIGHT_PREFS[(path, name)])
+    return (path, name) not in FC_DEFAULTS or value != FC_DEFAULTS[(path, name)]
+
+
+def _changed_by_user(store, path, name, value):
+    """A value found in place of the one the look wrote last time is the user's: always with
+    KeepUserDefaultChoices, else (prefguard r2) only when it is not FreeCAD's default. A light entry that holds
+    FreeCAD's own value is never the user's (Preferences > OK writes the Light Sources page's values back)."""
+    if (path, name) in LIGHT_PREFS:
+        return _users_value(path, name, value)
+    return _defaults_keep(store) or _users_value(path, name, value)
+
+
+def _prefguard_on(store):
+    """prefguard-1218: switch Mod/FreeWorks KeepUserSettings (default on)."""
+    try:
+        return store.GetBool("KeepUserSettings", True)
+    except Exception:
+        return True
+
+
+def _keep_user_prefs(store, backup, settings):
+    """prefguard-1218: as _keep_user_shortcuts, for GUARDED_PREFS. A value is the user's own when the entry
+    existed with another value before the look first wrote it, or no longer holds the value the look wrote
+    last time. The entry is left alone and the backup takes the user's value. An entry the user also set
+    in the Options box (user_settings) is the Options box's: that already wins."""
+    if not _prefguard_on(store):
+        return settings
+    try:
+        written = json.loads(store.GetString(PREFGUARD_WRITTEN, "") or "{}")
+    except ValueError:
+        written = {}
+    try:
+        kept = json.loads(store.GetString(PREFGUARD_KEPT, "") or "{}")
+    except ValueError:
+        kept = {}
+    own = {(e[0], e[2]) for e in user_settings() if len(e) == 4}
+    entries = {(p, n): e for e in backup["settings"] for p, _k, n, _x, _o in [e]}
+    guarded = _guarded(store)
+    user = {}
+    for path, kind, name, value in settings:
+        if (path, name) not in guarded or (path, name) in own:
+            continue
+        tag = path + "|" + name
+        exists, current = _lookup(path, kind, name)
+        entry = entries.get((path, name))
+        if tag in kept:
+            if not exists or _same(current, value) or not _changed_by_user(store, path, name, current):
+                kept.pop(tag, None)
+            else:
+                user[tag] = current
+                continue
+        if tag in written:
+            if exists and not _same(current, written[tag]) and _changed_by_user(store, path, name, current):
+                user[tag] = current
+                if entry is not None:
+                    entry[3], entry[4] = True, current
+        elif entry is not None and entry[3] and not _same(entry[4], value) and _users_value(path, name, entry[4]):
+            user[tag] = entry[4]
+    out = []
+    new_written = {}
+    for e in settings:
+        path, kind, name, value = e
+        tag = path + "|" + name
+        if (path, name) in guarded:
+            if tag in user:
+                continue
+            new_written[tag] = value
+        out.append(e)
+    kept = dict(user)
+    store.SetString(PREFGUARD_WRITTEN, json.dumps(new_written))
+    store.SetString(PREFGUARD_KEPT, json.dumps(kept))
+    return tuple(out)
+
+
+def _user_changed_prefs(store):
+    """prefguard-1218: (group, name) of GUARDED_PREFS that no longer hold the value the look wrote."""
+    if not _prefguard_on(store):
+        return set()
+    try:
+        written = json.loads(store.GetString(PREFGUARD_WRITTEN, "") or "{}")
+    except ValueError:
+        return set()
+    out = set()
+    for tag, value in written.items():
+        path, _, name = tag.rpartition("|")
+        for k, n, v in _contents(path):
+            if n == name and not _same(v, value) and _changed_by_user(store, path, name, v):
+                out.add((path, name))
+    return out
+
+
+def user_shortcuts_kept():
+    """{command: key} the look leaves alone (the user's own), for Customize and the user guide."""
+    try:
+        return json.loads(paths.params().GetString(KEYGUARD_KEPT, "") or "{}")
+    except ValueError:
+        return {}
+
+
 def apply_settings():
     store = paths.params()
     initial = getattr(App, "_freeworks_navigation_before_gui", None)
@@ -602,6 +922,8 @@ def apply_settings():
     for path in SNAPSHOT_GROUPS:
         if path not in backup["groups"]:
             backup["groups"][path] = [list(item) for item in _contents(path)]
+    settings = _keep_user_shortcuts(store, backup, settings)
+    settings = _keep_user_prefs(store, backup, settings)
     store.SetString("Backup", json.dumps(backup))
     for path, kind, name, value in settings:
         try:
@@ -631,8 +953,16 @@ def restore_settings():
     except ValueError:
         store.RemString("Backup")
         return False
+    changed = _user_changed_shortcuts(store)
+    prefs_changed = _user_changed_prefs(store)
     for path, kind, name, exists, old in backup.get("settings", []):
         grp = App.ParamGet(path)
+        if path == SHORTCUT_GROUP and name in changed:
+            # keyguard-1218: a key the user set while the look was on stays theirs
+            continue
+        if (path, name) in prefs_changed:
+            # prefguard-1218: a FreeCAD setting the user changed while the look was on stays theirs
+            continue
         if path == MAINWINDOW and name == "QtStyle" and exists and not _known_style(old):
             # exitstyle-1127: a QtStyle Qt has no style for ("FreeCAD" in our profile) put back at close made
             # FreeCAD switch its application style while closing: "Access violation" after "Destruct
@@ -1395,9 +1725,21 @@ def _dialog_qss():
 
 
 def qss():
-    """The main window's style sheet for the current theme. The status bar is 22 px: our SolidWorks 2026
-    recording has its 12 px text in a 21-22 px bar; at 16 px the text was cut off at the bottom."""
-    sheet = fill(QSS_TEMPLATE, status_h="%dpx" % int(round(22 * ui_scale())))
+    """Keep the compact bar unless the host supplies 26.3's native mouse hints."""
+    hint = None
+    if App.GuiUp:
+        import FreeCADGui as Gui
+        win = Gui.getMainWindow()
+        if win is not None:
+            hint = win.findChild(QtWidgets.QLabel, "hintLabel")
+    native = hint is not None and hint.inherits("Gui::InputHintWidget")
+    scale = ui_scale()
+    sheet = fill(QSS_TEMPLATE, status_h="%dpx" % round((28 if native else 22) * scale))
+    if native:
+        # Qt reserves five pixels around the row. Remove the top whitespace
+        # in the 26 px hint table so its 22 px mouse fits without resizing
+        # the bar on every tool change. Keep the host's markup untouched.
+        sheet += "\nQStatusBar QLabel#hintLabel { min-height: 0px; margin-top: -%dpx; }\n" % round(3 * scale)
     try:
         if dark():
             sheet += fill(DARK_QSS)

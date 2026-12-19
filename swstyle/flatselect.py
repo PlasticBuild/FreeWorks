@@ -22,6 +22,14 @@ SelectionColor), drawn as set, like SolidWorks' lines.
 
 Off in sketch edit (the sketcher draws its own selection) and above MAX_FACES picked faces.
 Param FlatSelection (default on).
+
+A part or feature picked whole (in the tree) is drawn as SolidWorks draws it (shot 14, SolidWorks 2024
+Trimetric): shaded cyan that keeps the part's shape, top #34d2ff, front #0093fd, side #00aefd, with
+the part's edges, hidden ones too, as thin light lines on top. The fill is lit by the view's own
+lights: SolidWorks' picked tones sit on one straight line against its unpicked tones (G 210/147/174 vs
+184/83/125), so they are the same lighting with a brighter, bluer material. Param WholePickShadedSW
+(default on; off = the flat fill above). FreeCAD 26.3+ with look-053's view lights only (the material is
+fitted to them): earlier FreeCAD and LightsLockedToModel keep the flat fill.
 """
 from . import editobj
 
@@ -56,6 +64,14 @@ FILL_OFFSET = 0.5       # the model's faces sit at polygon offset 1: the fill si
 EDGE_WIDTH = 2.5        # picked edge width in pixels
 EDGE_DEPTH = 0.9999     # depth range of the edge lines: a hair in front of the model's edges
 MAX_FACES = 300
+WHOLE_SETTING = "WholePickShadedSW"
+# Fitted on a Trimetric plate against shot 14 under FreeWorks' camera headlight: the front face gets no
+# direct light (as the unpicked front, #51535f = ambient only), side and top get 0.28 and 0.67 of it.
+WHOLE_DIFFUSE = (0.0, 0.376, 0.0)
+WHOLE_AMBIENT = (0.0, 0.0, 0.0)
+WHOLE_EMISSIVE = (0.0, 0.576, 1.0)
+WHOLE_EDGE = (0x40 / 255.0, 0xa8 / 255.0, 0xf6 / 255.0)   # shot 14: hidden edges show as light lines
+WHOLE_EDGE_WIDTH = 1.0
 COARSE = 1e6            # tessellate() keeps a finer mesh already on the face: FreeCAD's own
 
 
@@ -64,6 +80,28 @@ def enabled():
         return paths.params().GetBool(SETTING, True)
     except Exception:
         return True
+
+
+def whole_shaded():
+    """Whole picks shaded: the setting, on the 26.3 renderer with look-053's view-following lights (the
+    material is fitted to them). Earlier FreeCAD and LightsLockedToModel keep the flat fill."""
+    try:
+        if not paths.params().GetBool(WHOLE_SETTING, True):
+            return False
+        if tuple(map(int, App.Version()[:2])) < (26, 3):
+            return False
+        from . import style
+        return not style.model_lights()
+    except Exception:
+        return False
+
+
+def _is_whole(key):
+    """A face of a part or feature picked whole: its pick names no sub-element."""
+    try:
+        return key[2].rsplit(".", 1)[-1] == ""
+    except Exception:
+        return False
 
 
 def _rgb(packed):
@@ -141,7 +179,7 @@ def _own_shape(obj):
         return None
 
 
-def _picked_faces(edges=None):
+def _picked_faces(edges=None, wholes=None):
     """(doc name, world-space face, cache key, object's own shape) for each picked face, at most MAX_FACES + 1. A part or feature
     picked whole (a tree pick) gives all its faces. Picked edges go to the list `edges`, if given."""
     import Part
@@ -182,6 +220,8 @@ def _picked_faces(edges=None):
                     if len(out) + len(whole.Faces) > MAX_FACES:
                         continue                # too big: FreeCAD's own look
                     own = _own_shape(obj)
+                    if wholes is not None:
+                        wholes.append((doc.Name, whole))
                     out.extend((doc.Name, f, (doc.Name, obj.Name, sub, i), own) for i, f in enumerate(whole.Faces))
                     continue
                 if not leaf.startswith("Face"):
@@ -393,24 +433,44 @@ class FlatSelection(QtCore.QObject):
         if not enabled() or _in_sketch():
             return
         edges = []
-        faces = _picked_faces(edges)
+        wholes = []
+        faces = _picked_faces(edges, wholes)
         if len(faces) > MAX_FACES:
             faces = []
+            wholes = []
         if not faces and not edges:
             return
         from pivy import coin
         by_doc = {}
         from . import measure
         highlight = measure.picked_rgb() if measure.current() is not None else None
+        shaded = not highlight and whole_shaded()
+        if not shaded:
+            wholes = []
         tones = {} if highlight else _boss_tones(faces) or _cut_tones(faces)
+        lit_by_doc = {}
         for name, face, key, own in faces:
             try:
                 points, triangles = _mesh(face, key, own)
             except Exception as _fw_err:
                 _fw_log("flatselect.py:mesh", _fw_err)
                 continue
-            if triangles:
+            if triangles and shaded and _is_whole(key):
+                lit_by_doc.setdefault(name, []).append((points, triangles))
+                by_doc.setdefault(name, [])
+            elif triangles:
                 by_doc.setdefault(name, []).append((points, triangles, tones.get(key)))
+        outline_by_doc = {}
+        for name, shape in wholes:
+            for edge in shape.Edges:
+                try:
+                    box = edge.BoundBox
+                    pts = edge.discretize(Deflection=max(1e-4, (box.XLength + box.YLength + box.ZLength) / 3000.0))
+                except Exception as _fw_err:
+                    _fw_log("flatselect.py:outline", _fw_err)
+                    continue
+                if len(pts) > 1:
+                    outline_by_doc.setdefault(name, []).append(pts)
         lines_by_doc = {}
         for name, edge in edges:
             try:
@@ -455,6 +515,12 @@ class FlatSelection(QtCore.QObject):
                     index.extend((base + a, base + b, base + c, -1))
             for child in (pick, light, colour):
                 node.addChild(child)
+            lit = lit_by_doc.get(name)
+            if lit:
+                node.addChild(self._lit_fill(lit, views[0], name))
+            outline = outline_by_doc.get(name)
+            if outline:
+                node.addChild(self._outline(outline))
             if index:
                 fill = coin.SoSeparator()
                 offset = coin.SoPolygonOffset()
@@ -507,7 +573,85 @@ class FlatSelection(QtCore.QObject):
                     self.nodes.append((root, node))
                 except Exception as _fw_err:
                     _fw_log("flatselect.py:add", _fw_err)
-            self.drawn += len(meshes) + len(strips)
+            self.drawn += len(meshes) + len(strips) + len(lit or ())
+
+    def _lit_fill(self, meshes, view, doc_name):
+        """The whole pick's faces, lit by the view's lights in SolidWorks' picked-body material."""
+        from pivy import coin
+        sep = coin.SoSeparator()
+        sep.setName("SWWholePickShaded")
+        model = coin.SoLightModel()
+        model.model = coin.SoLightModel.PHONG
+        mat = coin.SoMaterial()
+        mat.diffuseColor.setValue(*WHOLE_DIFFUSE)
+        mat.ambientColor.setValue(*WHOLE_AMBIENT)
+        mat.emissiveColor.setValue(*WHOLE_EMISSIVE)
+        mat.specularColor.setValue(0.0, 0.0, 0.0)
+        hints = coin.SoShapeHints()
+        hints.vertexOrdering = coin.SoShapeHints.COUNTERCLOCKWISE
+        hints.shapeType = coin.SoShapeHints.UNKNOWN_SHAPE_TYPE      # lit from both sides
+        hints.creaseAngle = 0.6
+        offset = coin.SoPolygonOffset()
+        offset.setName("SWFlatSelectionOffset")
+        try:
+            factor, units = self._kept_offset(view, doc_name)
+        except Exception:
+            factor, units = FILL_OFFSET, FILL_OFFSET
+        offset.factor = factor
+        offset.units = units
+        points, index = [], []
+        for pts, tris in meshes:
+            base = len(points)
+            points.extend((p.x, p.y, p.z) for p in pts)
+            for a, b, c in tris:
+                index.extend((base + a, base + b, base + c, -1))
+        coords = coin.SoCoordinate3()
+        coords.point.setValues(0, len(points), points)
+        faceset = coin.SoIndexedFaceSet()
+        faceset.coordIndex.setValues(0, len(index), index)
+        for child in (model, mat, offset, hints, coords, faceset):
+            sep.addChild(child)
+        return sep
+
+    def _outline(self, strips):
+        """Every edge of the whole pick as a light line: the seen ones at the model's own line width,
+        so its dark edges are covered (shot 14 shows none), hidden ones thin, on top of everything."""
+        from pivy import coin
+        try:
+            ratio = self.shell.window.devicePixelRatioF()
+        except Exception:
+            ratio = 1.0
+        try:
+            model_width = float(App.ParamGet(VIEW).GetInt("DefaultShapeLineWidth", 2))
+        except Exception:
+            model_width = 2.0
+        sep = coin.SoSeparator()
+        sep.setName("SWWholePickEdges")
+        model = coin.SoLightModel()
+        model.model = coin.SoLightModel.BASE_COLOR
+        col = coin.SoBaseColor()
+        col.rgb.setValue(*WHOLE_EDGE)
+        flat = [(p.x, p.y, p.z) for pts in strips for p in pts]
+        lcoords = coin.SoCoordinate3()
+        lcoords.point.setValues(0, len(flat), flat)
+        for child in (model, col, lcoords):
+            sep.addChild(child)
+        for width, seen in ((max(model_width, WHOLE_EDGE_WIDTH), True), (WHOLE_EDGE_WIDTH, False)):
+            part = coin.SoSeparator()
+            draw = coin.SoDrawStyle()
+            draw.lineWidth = width * ratio
+            depth = coin.SoDepthBuffer()
+            if seen:
+                depth.range.setValue(0.0, EDGE_DEPTH)    # a hair in front of the model's own edges
+            else:
+                depth.test = False
+                depth.write = False
+            lineset = coin.SoLineSet()
+            lineset.numVertices.setValues(0, len(strips), [len(pts) for pts in strips])
+            for child in (draw, depth, lineset):
+                part.addChild(child)
+            sep.addChild(part)
+        return sep
 
     def remove(self):
         self.clear()

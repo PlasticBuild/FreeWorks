@@ -24,6 +24,12 @@ Mod/FreeWorks/Scene and are put on each view again after FreeCAD starts.
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -1358,7 +1364,7 @@ def register():
         params().SetBool("LockEnvironment", True)
     except Exception as _fw_err:
         _fw_log("scenepm.py:lockon", _fw_err)
-    QtCore.QTimer.singleShot(3000, _restore)
+    _startq().later(3000, _restore)
 
 
 def _restore():

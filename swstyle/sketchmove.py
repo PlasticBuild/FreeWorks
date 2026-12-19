@@ -718,6 +718,57 @@ class _EntitiesPage(sketchtoolpm.ToolPage):
         bad = list(self.sketch.ConflictingConstraints) + list(self.sketch.RedundantConstraints)
         self.show_note("This over-defines the sketch." if bad else "", bool(bad))
 
+    # snapread04 (SOLIDWORKS 2024 reads MK-1 and 04b): Move, Copy, Rotate and Stretch keep their result on the
+    # check and stay open for the next one; the check with nothing done closes the page. Mod/FreeWorks
+    # MoveStaysOpenSW (default on).
+    STAYS_OPEN = False
+
+    def accept(self):
+        picked = bool(self.entities) or bool(getattr(self, "points_picked", None))
+        if not self.STAYS_OPEN or not move_stays_open() or not picked or not self._moved():
+            return super().accept()
+        if not self._take_active_spin():
+            return False
+        self._deferred_commit()
+        try:
+            if self.finish() is False:
+                return False
+        except Exception as error:
+            App.Console.PrintWarning("FreeCAD: %s: %s\n" % (self.TITLE, error))
+        if self._open:
+            self.doc.commitTransaction()
+            try:
+                App.closeActiveTransaction()
+            except Exception as _fw_err:
+                _fw_log("sketchmove.py:stay-commit", _fw_err)
+            self._open = False
+        self._snapshot = None
+        self._filling = True
+        try:
+            self.times = 1
+            self._reset_kept()
+        finally:
+            self._filling = False
+        self._after_kept()
+        self.show_note("", False)
+        return False
+
+    def _reset_kept(self):
+        """The page's values back at their start for the next one (called while _filling)."""
+
+    def _after_kept(self):
+        pass
+
+    def _moved(self):
+        try:
+            if not self._open or not self.ready() or not self.placed():
+                return False
+            t = self.placement() if self.COPY else _power(self.placement(), self.times)
+            return t.Base.Length >= 1e-9 or abs(math.remainder(t.Rotation.Angle, 2 * math.pi)) >= 1e-12
+        except Exception as _fw_err:
+            _fw_log("sketchmove.py:moved", _fw_err)
+            return False
+
     def ready(self):
         return True
 
@@ -870,6 +921,17 @@ class MovePage(_EntitiesPage):
     PIXMAP = "Sketcher_Translate"
     TRANSACTION = "Move Entities"
     _outline = None
+
+    STAYS_OPEN = True
+
+    def _reset_kept(self):
+        self.dx.setValue(0.0)
+        self.dy.setValue(0.0)
+        self._base_point = self._to_point = self._hover = None
+
+    def _after_kept(self):
+        self._remove_outline()
+        self._show_points()
 
     def _remove_outline(self):
         entry, self._outline = self._outline, None
@@ -1045,6 +1107,9 @@ class MovePage(_EntitiesPage):
         super().finish()
         _params().SetBool("ByXY", self.by_xy.isChecked())
 
+def move_stays_open():
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("MoveStaysOpenSW", True)
+
 
 class CopyPage(MovePage):
     TITLE = "Copy"
@@ -1068,6 +1133,19 @@ class RotatePage(_EntitiesPage):
     ICON = "SKETCH_ROTATE_ENTITIES"
     PIXMAP = "Sketcher_Rotate"
     TRANSACTION = "Rotate Entities"
+
+    STAYS_OPEN = True
+
+    def build(self):
+        super().build()
+        if move_stays_open():
+            self.repeat.hide()      # SOLIDWORKS 2024's Rotate page has no Repeat (read 04b)
+
+    def _reset_kept(self):
+        # the centre stays; the angle starts again at 0 for the next turn
+        self.angle.setValue(0.0)
+        self._turn_ref = None
+        self._turn_set = False
 
     def parameters(self, g):
         self.centre_note = QtWidgets.QLabel("Center of rotation: pick a point.", g.body)

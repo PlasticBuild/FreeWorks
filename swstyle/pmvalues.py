@@ -495,6 +495,146 @@ def _beside(box, popup):
     return point
 
 
+RECENT_MAX = 10
+LINK_BLUE = "#0000ff"
+TIP_TAIL = "Enter a value or start with = to create an equation"
+RECENT_ROW_STYLE = ("QListWidget::item:hover, QListWidget::item:selected "
+                    "{ background: #0078d7; color: white; }")
+
+
+_PROP_ICON = []
+
+
+def file_prop_icon():
+    """r3: the red property mark SOLIDWORKS puts before each File Property (capture sw-fileprops-flyout.jpg):
+    a red box with a white S and a small yellow pencil."""
+    if _PROP_ICON:
+        return _PROP_ICON[0]
+    pix = QtGui.QPixmap(32, 32)
+    pix.fill(Qt.transparent)
+    p = QtGui.QPainter(pix)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    p.setPen(QtGui.QPen(QtGui.QColor(80, 0, 0), 2))
+    p.setBrush(QtGui.QColor(196, 32, 36))
+    p.drawRoundedRect(QtCore.QRectF(2, 4, 24, 24), 4, 4)
+    font = p.font()
+    font.setBold(True)
+    font.setPixelSize(19)
+    p.setFont(font)
+    p.setPen(QtGui.QColor(255, 255, 255))
+    p.drawText(QtCore.QRectF(2, 4, 20, 24), Qt.AlignCenter, "S")
+    p.setPen(QtGui.QPen(QtGui.QColor(70, 40, 0), 1))
+    p.setBrush(QtGui.QColor(245, 190, 40))
+    p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(18, 26), QtCore.QPointF(28, 12), QtCore.QPointF(31, 15),
+                                   QtCore.QPointF(21, 29), QtCore.QPointF(17, 30)]))
+    p.end()
+    _PROP_ICON.append(QtGui.QIcon(pix))
+    return _PROP_ICON[0]
+
+
+class _SubArrow(QtWidgets.QStyledItemDelegate):
+    """r3: a row that opens a flyout shows its name on the left and ">" at the right edge (SOLIDWORKS)."""
+
+    def paint(self, painter, option, index):
+        text = index.data(Qt.DisplayRole) or ""
+        if not text.endswith("\u25b8"):
+            return super().paint(painter, option, index)
+        opt = QtWidgets.QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = text[:-1].rstrip()
+        style = opt.widget.style() if opt.widget is not None else QtWidgets.QApplication.style()
+        style.drawControl(QtWidgets.QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+        painter.save()
+        selected = bool(opt.state & (QtWidgets.QStyle.State_Selected | QtWidgets.QStyle.State_MouseOver))
+        painter.setPen(QtGui.QColor(255, 255, 255) if selected else opt.palette.color(QtGui.QPalette.Text))
+        painter.drawText(opt.rect.adjusted(0, 0, -6, 0), Qt.AlignRight | Qt.AlignVCenter, ">")
+        painter.restore()
+
+
+def recent_values_on():
+    """recentvals r1: Mod/FreeWorks RecentValuesSW (default on)."""
+    try:
+        from . import paths
+        return paths.params().GetBool("RecentValuesSW", True)
+    except Exception:
+        return False
+
+
+def _recent_key(kind):
+    return "RecentValuesLength" if kind == "length" else "RecentValuesAngle"
+
+
+def _recent_size(kind, text):
+    """For sorting: the value in mm (or degrees)."""
+    from . import pmunits
+    m = re.fullmatch(r"\s*([+-]?[\d.]+)\s*([A-Za-z\u00c5]*)\s*", text)
+    if not m:
+        return 0.0
+    num, unit = float(m.group(1)), m.group(2)
+    if kind == "length":
+        return num * dict(pmunits.UNITS).get(unit, 1.0)
+    return num * (57.29577951308232 if unit == "rad" else 1.0)
+
+
+_SESSION = {}
+
+
+def _shown(kind, size):
+    """r3: a kept value in the document's unit, at most 2 decimals ("0.2in" for 5 mm in an inch part)."""
+    if kind == "length":
+        try:
+            _v, factor, unit = App.Units.Quantity(size, App.Units.Length).getUserPreferred()
+            unit = {'"': "in", "\u2033": "in", "'": "ft", "\u00b5m": "um"}.get(unit, unit)
+            if unit and float(factor) > 0:
+                return ("%.2f" % (size / float(factor))).rstrip("0").rstrip(".") + unit
+        except Exception as _fw_err:
+            _fw_log("pmvalues.py:recent-shown", _fw_err)
+        return ("%.2f" % size).rstrip("0").rstrip(".") + "mm"
+    return ("%.2f" % size).rstrip("0").rstrip(".") + "deg"
+
+
+def recent_values(kind):
+    """The recently used values of one kind, smallest first, in the document's unit (SOLIDWORKS 2024 read:
+    5, 9, 30, 40, 60 mm shown as 0.2in ... 2.36in). The list is the one this session started with: values
+    taken now are kept for the next session, as SOLIDWORKS' list did not change within a session."""
+    if kind not in _SESSION:
+        try:
+            from . import paths
+            raw = paths.params().GetString(_recent_key(kind), "")
+        except Exception:
+            raw = ""
+        _SESSION[kind] = sorted({round(_recent_size(kind, v), 9) for v in raw.split(";") if v})
+    out = []
+    for size in _SESSION[kind]:
+        text = _shown(kind, size)
+        if text not in out:
+            out.append(text)
+    return out
+
+
+def remember_value(kind, raw):
+    """Keeps raw ("25", "1.18in") as number + unit ("25mm"); the newest RECENT_MAX are kept."""
+    from . import paths, pmunits
+    text = (raw or "").strip().replace(",", ".")
+    m = re.fullmatch(r"([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)\s*([A-Za-z\u00c5]*)", text)
+    if not m:
+        return False
+    num, unit = m.group(1), m.group(2)
+    units = [u for u, _f in pmunits.UNITS] if kind == "length" else ["deg", "rad"]
+    if unit and unit not in units:
+        return False
+    try:
+        num = "%g" % float(num)
+    except ValueError:
+        return False
+    recent_values(kind)                 # this session's list is taken before the store changes
+    value = ("%.6f" % _recent_size(kind, num + (unit or ("mm" if kind == "length" else "deg")))).rstrip("0").rstrip(".")
+    key = _recent_key(kind)
+    old = [v for v in paths.params().GetString(key, "").split(";") if v and v != value]
+    paths.params().SetString(key, ";".join(([value] + old)[:RECENT_MAX]))
+    return True
+
+
 class _OutsideClick(QtCore.QObject):
     """A press anywhere but on the list takes the list down without picking from it; the press goes on to where it
     was made (the field below, the graphics area, OK)."""
@@ -546,7 +686,7 @@ class _Choices(QtWidgets.QListWidget):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.itemClicked.connect(lambda item: field.pick(item))
         self.setMouseTracking(True)         # hovering the Units row opens its sub-list (SolidWorks)
-        self.itemEntered.connect(lambda item: field.pick(item) if item.data(Qt.UserRole) == "\x01" else None)
+        self.itemEntered.connect(lambda item: field.pick(item) if item.data(Qt.UserRole) in ("\x01", "\x02", "\x03") else None)
         # the list lives on the main window: it goes with its field, or it stayed up over the next
         # page after OK closed this one with a number still being typed (and ate the next click)
         field.box.destroyed.connect(self.deleteLater)
@@ -584,6 +724,15 @@ class Field(QtCore.QObject):
                 self.edit.setValidator(None)        # "10in" and "10+5" may be typed
                 self.edit.textEdited.connect(self._typed)
             self.edit.textEdited.connect(self._check_text)
+            self._typed_raw = None
+            try:
+                QtCore.QTimer.singleShot(0, self, self._sw_tooltip)
+            except Exception as _fw_err:
+                _fw_log("pmvalues.py:tip", _fw_err)
+            try:
+                box.editingFinished.connect(self._remember)
+            except Exception as _fw_err:
+                _fw_log("pmvalues.py:recent-connect", _fw_err)
         box.installEventFilter(self)
 
     # ---- Alt: a tenth of the increment
@@ -694,6 +843,10 @@ class Field(QtCore.QObject):
         if self.box.property("fw_inline_sizing"):
             return
         self._show_tick(True)
+        if no_unit_row(self.box):
+            if self.suggesting:
+                self.hide_list()
+            return
         raw = text
         if not self.quantity:
             for cut in (self.box.suffix(), ):
@@ -703,9 +856,17 @@ class Field(QtCore.QObject):
         # the user has only entered digits. Complete only the typed prefix.
         if self.quantity:
             raw = raw[:self.edit.cursorPosition()]
+        self._typed_raw = raw
+        if recent_values_on() and self._kind() in ("length", "angle"):
+            if self._recent_list(raw):
+                return
         # A plain length or angle gets just the non-focusing Units row.
         # Keep the user's digits intact, including an unfinished decimal.
         from . import pmunits
+        if self._unfinished_mark(raw):
+            if self.suggesting:
+                self.hide_list()
+            return
         numeric = (self._kind() in ("length", "angle")
                    and pmunits.number_text(raw) == raw.strip())
         if not pmunits.suggestions_enabled() or (not numeric and not self.suggestions(raw)):
@@ -735,11 +896,232 @@ class Field(QtCore.QObject):
         self.popup.show()
         self.popup.raise_()
 
+    # ---- recentvals r1 (live SolidWorks 2024 read, Extrude Depth): the list under the field
+    def _recent_list(self, raw):
+        """An emptied field: recently used values, then Functions > and File Properties >. A number being typed:
+        the recent values that start with it, then Units >. A letter (or anything else): no list here. Shown
+        under the field, as SolidWorks does. True when this list took over (or hid the list)."""
+        from . import pmunits
+        text = (raw or "").strip()
+        rows = []
+        if text == "":
+            rows = [(v, "\x00" + v) for v in recent_values(self._kind())]
+            rows += [("Functions  \u25b8", "\x02"), ("File Properties  \u25b8", "\x03")]
+        elif pmunits.number_text(text) == text and _plain_number(text):
+            rows = [(v, "\x00" + v) for v in recent_values(self._kind())
+                    if v.startswith(text) and v != text]
+            if not pmunits.suggestions_enabled():
+                if not rows:
+                    return False
+            else:
+                rows.append(("Units  \u25b8", "\x01"))
+        else:
+            return False
+        if self.popup is None:
+            self.popup = _Choices(self)
+        self.popup.clear()
+        self.popup.setStyleSheet(RECENT_ROW_STYLE)        # r2: hovered row blue, white text (SolidWorks read)
+        if not isinstance(self.popup.itemDelegate(), _SubArrow):
+            self.popup._arrows = _SubArrow(self.popup)
+            self.popup.setItemDelegate(self.popup._arrows)
+        for shown, data in rows:
+            item = QtWidgets.QListWidgetItem(shown)
+            item.setData(Qt.UserRole, data)
+            self.popup.addItem(item)
+        row = self.popup.sizeHintForRow(0) or 18
+        width = max(self.box.width(), 126, self.popup.sizeHintForColumn(0) + 16)
+        self._recent_size = (width, row * len(rows) + 2 * self.popup.frameWidth() + 2)
+        place_suggestions(self.box, self.popup, *self._recent_size)
+        self.popup.setCurrentRow(-1)
+        self.suggesting = True
+        try:
+            pmunits._hide_popup()
+        except Exception as _fw_err:
+            _fw_log("pmvalues.py:recent-hide", _fw_err)
+        self.popup.show()
+        self.popup.raise_()
+        # the page may move the field right after this (the "field is empty" note above it): place again
+        # once the page has laid itself out, so the list stays under the field
+        for ms in (0, 60):
+            QtCore.QTimer.singleShot(ms, self, self._place_recent_again)
+        return True
+
+    def _place_recent_again(self):
+        try:
+            popup = self.popup
+            if popup is not None and _alive(popup) and popup.isVisible() and _alive(self.box) \
+                    and getattr(self, "_recent_size", None):
+                place_suggestions(self.box, popup, *self._recent_size)
+        except Exception as _fw_err:
+            _fw_log("pmvalues.py:recent-place", _fw_err)
+
+    def _row_point(self, data):
+        popup = self.popup
+        if popup is not None and _alive(popup) and popup.isVisible():
+            for i in range(popup.count()):
+                if popup.item(i).data(Qt.UserRole) == data:
+                    rect = popup.visualItemRect(popup.item(i))
+                    popup.setCurrentRow(i)
+                    return popup.viewport().mapToGlobal(QtCore.QPoint(rect.right() + 2, rect.top()))
+        return self.box.mapToGlobal(QtCore.QPoint(self.box.width(), self.box.height()))
+
+    def _side_menu(self, name):
+        old = getattr(self, "_menu", None)
+        if old is not None and _alive(old) and old.isVisible():
+            if old.objectName() == name:
+                return None
+            old.close()
+        menu = QtWidgets.QMenu(self.box)
+        menu.setObjectName(name)
+        self._menu = menu
+        return menu
+
+    def _functions_menu(self):
+        """Functions >: picking one starts an equation with it ("=sin()", the cursor between the brackets)."""
+        menu = self._side_menu("SWValueFunctions")
+        if menu is None:
+            return getattr(self, "_menu", None)
+        for f in FUNCTIONS:
+            menu.addAction(f, lambda f=f: self._start_function(f))
+        menu.popup(self._row_point("\x02"))
+        return menu
+
+    def _start_function(self, f):
+        menu = getattr(self, "_menu", None)
+        if menu is not None and _alive(menu) and menu.isVisible():
+            menu.close()
+        self.hide_list()
+        self.equation = True
+        text = "=" + f
+        self.edit.setText(text)
+        self.edit.setModified(True)
+        self.edit.setCursorPosition(1 + (f.index("(") + 1 if "(" in f else len(f)))
+        self.edit.setFocus()
+        self._check_text(text)
+
+    def _file_properties_old(self):
+        """r1 (not used): (name, number) of the file's custom properties that read as numbers."""
+        out = []
+        try:
+            from . import customprops, fileprops
+            doc = App.ActiveDocument
+            if doc is None:
+                return out
+            seen = set()
+            config = fileprops.active_configuration(doc)
+            for rows in (fileprops.read_config(doc, config), customprops.read(doc)):
+                for n, kind, v in rows:
+                    if n.lower() in seen:
+                        continue
+                    seen.add(n.lower())
+                    got = customprops.evaluate(doc, kind, v, config)
+                    try:
+                        num = float(str(got).strip().replace(",", "."))
+                    except (TypeError, ValueError):
+                        continue
+                    out.append((n, "%g" % num))
+        except Exception as _fw_err:
+            _fw_log("pmvalues.py:file-props", _fw_err)
+        return out
+
+    def _file_props_menu(self):
+        """File Properties >: the file's number properties (picking one puts its value in), and the File
+        Properties dialog to add one."""
+        menu = self._side_menu("SWValueFileProps")
+        if menu is None:
+            return getattr(self, "_menu", None)
+        # r2 (SOLIDWORKS 2024 read): the part's mass properties by their SW- names; a pick links one ("SW-Mass")
+        for name in equations.FILE_PROPERTIES_LIST:
+            act = menu.addAction(file_prop_icon(), name, lambda n=name: self._link_property(n))
+            act.setEnabled(equations.file_property_ready(App.ActiveDocument, name))
+        menu.popup(self._row_point("\x03"))
+        return menu
+
+    def _link_property(self, name):
+        menu = getattr(self, "_menu", None)
+        if menu is not None and _alive(menu) and menu.isVisible():
+            menu.close()
+        self.hide_list()
+        self.equation = True
+        text = '"%s"' % name             # r3 (capture sw-fileprop-link-pm.jpg): the quoted name only, in blue
+        self.edit.setText(text)
+        self.edit.setModified(True)
+        self.edit.setCursorPosition(len(text))
+        self.edit.setFocus()
+        self.edit.setStyleSheet("QLineEdit { color: %s; }" % LINK_BLUE)   # SolidWorks shows the link in blue
+        self._linkblue = True
+        self._check_text(text)
+
+    def _open_file_props(self):
+        self.hide_list()
+        try:
+            from . import fileprops
+            fileprops.show(App.ActiveDocument, 1)       # the Custom tab
+        except Exception as _fw_err:
+            _fw_log("pmvalues.py:file-props-open", _fw_err)
+
+    def _sw_tooltip(self):
+        """r2: SolidWorks' value-box tip, "Depth (Enter a value or start with = to create an equation)"."""
+        try:
+            if not recent_values_on() or not _alive(self.box) or no_unit_row(self.box) \
+                    or self._kind() not in ("length", "angle"):
+                return
+            tip = self.box.toolTip() or ""
+            if TIP_TAIL in tip:
+                # FreeWorks' own tip is the bare sentence: SolidWorks names the box first ("Depth (...)")
+                if tip.strip() == TIP_TAIL and self.box.objectName() in ("lengthEdit", "lengthEdit2"):
+                    self.box.setToolTip("Depth (%s)" % TIP_TAIL)
+                return
+            plain = QtGui.QTextDocumentFragment.fromHtml(tip).toPlainText().strip() if "<" in tip else tip.strip()
+            if not plain and self.box.objectName() == "lengthEdit":
+                plain = "Depth"
+            if not plain or "\n" in plain or len(plain) > 40:
+                return          # a long help text: leave it
+            self.box.setToolTip("%s (%s)" % (plain, TIP_TAIL))
+        except Exception as _fw_err:
+            _fw_log("pmvalues.py:sw-tip", _fw_err)
+
+    def _remember(self):
+        """A value typed into a length or angle field and taken goes to the recently used values."""
+        raw, self._typed_raw = getattr(self, "_typed_raw", None), None
+        try:
+            if not raw or not recent_values_on() or self.equation or no_unit_row(self.box):
+                return
+            kind = self._kind()
+            if kind not in ("length", "angle"):
+                return
+            remember_value(kind, raw)
+        except Exception as _fw_err:
+            _fw_log("pmvalues.py:remember", _fw_err)
+
+    def _unfinished_mark(self, raw):
+        """unitrow r2 (live SolidWorks 2024 read): letters typed after the number that are not yet a whole unit
+        ("25c") hide the list and turn the text olive-yellow with a green check; a whole unit ("25cm") is black
+        again. Mod/FreeWorks UnitRowSW. True while marked."""
+        on = False
+        try:
+            from . import paths, pmunits
+            if paths.params().GetBool("UnitRowSW", True) and self._kind() in ("length", "angle"):
+                m = re.fullmatch(r"\s*[+-]?[\d.,]+\s*([A-Za-z\u00c5\u00b5\u03bc]+)\s*", raw or "")
+                if m:
+                    units = [u for u, _f in pmunits.UNITS] if self._kind() == "length" else ["deg", "rad"]
+                    on = m.group(1).lower() not in [u.lower() for u in units] + ["a"]
+        except Exception as _fw_err:
+            _fw_log("pmvalues.py:unfinished", _fw_err)
+        if on != bool(getattr(self, "_marked", False)):
+            self._marked = on
+            self.edit.setStyleSheet("QLineEdit { color: #b5a800; }" if on else "")
+            if self.tick is not None:
+                self.tick.setIcon(_green_tick() if on else self._grey_icon)
+        return on
+
     def _units_menu(self):
         from . import pmunits
         old = getattr(self, "_menu", None)
         if old is not None and _alive(old) and old.isVisible():
-            return old
+            if old.objectName() == "SWValueUnits":
+                return old
+            old.close()
         menu = QtWidgets.QMenu(self.box)
         menu.setObjectName("SWValueUnits")
         units = [u for u, _f in pmunits.UNITS] if self._kind() == "length" else ["deg", "rad"]
@@ -796,7 +1178,8 @@ class Field(QtCore.QObject):
             p.setPen(pen)
             p.drawPolyline([QtCore.QPointF(2, 7), QtCore.QPointF(6, 11), QtCore.QPointF(12, 3)])
             p.end()
-            self.tick = self.edit.addAction(QtGui.QIcon(pix), QtWidgets.QLineEdit.TrailingPosition)
+            self._grey_icon = QtGui.QIcon(pix)
+            self.tick = self.edit.addAction(self._grey_icon, QtWidgets.QLineEdit.TrailingPosition)
             self.tick.setObjectName("SWValueTick")
             self.tick.setToolTip("Take the value")
             self.tick.triggered.connect(self.commit)
@@ -815,6 +1198,11 @@ class Field(QtCore.QObject):
     def done_typing(self):
         self.suggesting = False
         self.hide_list()
+        if getattr(self, "_marked", False):
+            self._marked = False
+            self.edit.setStyleSheet("")
+            if self.tick is not None:
+                self.tick.setIcon(self._grey_icon)
         self._show_tick(False)
 
     def commit(self):
@@ -842,6 +1230,12 @@ class Field(QtCore.QObject):
     def end_equation(self):
         self.equation = False
         self.hide_list()
+        self._unblue()
+
+    def _unblue(self):
+        if getattr(self, "_linkblue", False) and self.edit is not None:
+            self._linkblue = False
+            self.edit.setStyleSheet("")
 
     def choices(self):
         obj = _edited_object()
@@ -863,6 +1257,7 @@ class Field(QtCore.QObject):
         if self.popup is None:
             self.popup = _Choices(self)
         self.popup.clear()
+        self.popup.setStyleSheet("")
         group = None
         for insert, shown, kind in self.choices():
             if kind != group:
@@ -899,6 +1294,12 @@ class Field(QtCore.QObject):
         if insert == "\x01":
             self._units_menu()
             return
+        if insert == "\x02":
+            self._functions_menu()
+            return
+        if insert == "\x03":
+            self._file_props_menu()
+            return
         if insert.startswith("\x00"):
             self._replace(insert[1:])
             return
@@ -928,6 +1329,8 @@ class Field(QtCore.QObject):
         text = self.edit.text().strip()
         if text.startswith(MARK.strip()):
             text = text[1:].strip()
+        if self.equation and re.fullmatch(r'"[^"]+"', text):
+            text = "=" + text           # recentvals r3: a picked File Property ("SW-Mass") is a link
         if not text.startswith("="):
             self.end_equation()
             return False
@@ -1117,6 +1520,27 @@ def reverse_icon():
             icon.addPixmap(pix)
     _reverse["icon"] = icon
     return icon
+
+
+def _green_tick():
+    pix = QtGui.QPixmap(14, 14)
+    pix.fill(Qt.transparent)
+    p = QtGui.QPainter(pix)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    p.setPen(QtGui.QPen(QtGui.QColor(0x1E, 0x9E, 0x3A), 2.2))
+    p.drawPolyline([QtCore.QPointF(2, 7), QtCore.QPointF(6, 11), QtCore.QPointF(12, 3)])
+    p.end()
+    return QtGui.QIcon(pix)
+
+
+def no_unit_row(box):
+    """unitrow r1: SolidWorks 2026 shows no Units row under the dimension PropertyManager's Primary Value (PC read
+    12-18). Mod/FreeWorks UnitRowSW off = the row as before."""
+    try:
+        from . import paths
+        return box.objectName() == "SWDimensionValue" and paths.params().GetBool("UnitRowSW", True)
+    except Exception:
+        return False
 
 
 def install(view):

@@ -53,14 +53,68 @@ def split_spec(spec):
     return spec[:m.start()], spec[m.end():]
 
 
-def record(doc, layout):
+def record(doc, layout, settle=False):
     """Remember each attached dimension's FormatSpec and Arbitrary (called by open_drawing after the dimensions are
-    placed); dimensions shown as text are left out."""
+    placed); dimensions shown as text are left out.
+
+    settle=True (dimsettle r1, the GUI's re-record a few seconds after opening): the restyle that re-record exists for
+    only changes a dimension's number format, never its own text. A dimension whose text around the number (prefix,
+    suffix) or whole-text override differs from what was recorded at open was edited by the user (a macro or a
+    property edit makes no undo step, so the re-record could not tell) and keeps its open-time record, so Save As
+    still sees the edit. Before, the edit was taken as the new baseline and silently not saved.
+    Switch Mod/FreeWorks/SolidWorksFiles DimTextSettleKeepEdits (on)."""
+    keep = settle and _settle_keeps()
+    upper = keep and _upper_dims(doc)
     for d in layout.get("dimensions", []):
         obj = doc.getObject(d.get("object") or "")
         if obj is not None and obj.TypeId == "TechDraw::DrawViewDimension" and hasattr(obj, "FormatSpec"):
-            d["format_spec"] = obj.FormatSpec
-            d["arbitrary"] = bool(getattr(obj, "Arbitrary", False))
+            spec, arb = obj.FormatSpec, bool(getattr(obj, "Arbitrary", False))
+            if keep and "format_spec" in d and _text_edited(d["format_spec"], bool(d.get("arbitrary")), spec, arb, upper):
+                continue
+            d["format_spec"] = spec
+            d["arbitrary"] = arb
+
+
+def _upper_dims(doc):
+    """dimsettle r2: True when the drawing's Document Properties say "All uppercase for dimensions and hole callouts"
+    (drawdocprops restyles the text around the number to upper case in the GUI: that is not a user edit)."""
+    try:
+        from swstyle import drawdocprops
+        return bool(dict(drawdocprops.defaults(), **drawdocprops.stored(doc)).get("upper_dims"))
+    except Exception:
+        return False
+
+
+def _upper(spec):
+    try:
+        from swstyle import drawdocprops
+        return drawdocprops._upper_spec(spec or "")
+    except Exception:
+        return (spec or "").upper()
+
+
+def _settle_keeps():
+    try:
+        from .. import params
+        return params().GetBool("DimTextSettleKeepEdits", True)
+    except Exception:
+        return True
+
+
+def _text_edited(old_spec, old_arb, spec, arb, upper=False):
+    """True when the dimension's own text changed between two records (not only its number format).
+    upper (dimsettle r2): the drawing's "All uppercase for dimensions" is on, so the recorded text upper-cased the
+    way Document Properties does it is not an edit either."""
+    if old_arb or arb:
+        return old_arb != arb or old_spec != spec
+    old, new = split_spec(old_spec), split_spec(spec)
+    if old is None or new is None:
+        return False            # no single number format on one side: re-record as before
+    if old != new and upper:
+        up = split_spec(_upper(old_spec))
+        if up is not None and up == new:
+            return False
+    return old != new
 
 
 def edits(doc, layout, deleted_views=()):

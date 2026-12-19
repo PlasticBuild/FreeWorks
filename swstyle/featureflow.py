@@ -127,7 +127,7 @@ def _is_empty(sketch):
     return not sketch.Geometry and not sketch.ExternalGeometry
 
 
-def _leave_for_feature(sketch, select):
+def _leave_for_feature(sketch, select, native=None):
     """Only the sketch reset observer may retire a new, empty sketch."""
     try:
         doc, name = sketch.Document, sketch.Name
@@ -143,7 +143,9 @@ def _leave_for_feature(sketch, select):
         holewizard.forget(name, sketch)
         rib.forget_sketch(name)
         sketchstart.forget_resume(doc.Name, name)
-        Gui.runCommand("Sketcher_LeaveSketch", 0)
+        from . import quickrebuild      # speed-053u: the close is part of the feature's click (no event loop inside)
+        with quickrebuild.quiet(native):
+            Gui.runCommand("Sketcher_LeaveSketch", 0)
         if not current() or gui.getInEdit() is not None:
             return False
         Gui.Selection.clearSelection()
@@ -371,7 +373,7 @@ def run(native):
         _body_to_tip(native)
         return False
     empty = _is_empty(sketch)
-    if not _leave_for_feature(sketch, not empty and native in SKETCH_FEATURES):
+    if not _leave_for_feature(sketch, not empty and native in SKETCH_FEATURES, native):
         return True
     # Let the closed sketch's task panel go before the feature opens its own.
     _start_when_free(native, profile=sketch if not empty and native in ("PartDesign_Pad", "PartDesign_Pocket") else None)
@@ -480,7 +482,7 @@ def _leave_sketch_then(native):
     except Exception as _fw_err:
         _fw_log("featureflow.py:leave-ask", _fw_err)
     select = not _is_empty(sketch) and _insert_natives().get(native) in _SKETCH_INPUT
-    if not _leave_for_feature(sketch, select):
+    if not _leave_for_feature(sketch, select, native):
         return True
     _start_when_free(native)
     return True
@@ -562,10 +564,15 @@ def handing_off(sketch):
 _launch_ticket = None
 
 
-def _start_when_free(native, tries=20, profile=None, replace=False):
+FIRST_TRY_MS = 0       # speed053: the first look as soon as the events queued by the sketch close have run
+RETRY_MS = 25          # then every 25 ms while the sketch's panel is still there (two seconds at most, as before)
+
+
+def _start_when_free(native, tries=80, profile=None, replace=False):
     """pkg108: the feature command runs once the sketch's task panel is really gone (on the PC a
     0 ms timer still found it there and FreeCAD crashed in the new command, pmsw2 Helix Boss);
-    checked every 100 ms, two seconds at most."""
+    go() checks that the panel is gone before it starts anything, so it may look early.
+    speed053: first look at 0 ms, then every 25 ms (was a fixed 100 ms wait, then every 100 ms), two seconds at most."""
     global _launch_ticket
     ticket = _launch_ticket = object()
     doc, gui = App.ActiveDocument, Gui.ActiveDocument
@@ -624,11 +631,11 @@ def _start_when_free(native, tries=20, profile=None, replace=False):
             if not waiting:
                 _pending_profiles.pop(ticket, None)
 
-    def schedule():
+    def schedule(first=False):
         try:
-            QtCore.QTimer.singleShot(100, go)
+            QtCore.QTimer.singleShot(FIRST_TRY_MS if first else RETRY_MS, go)
         except Exception:
             _pending_profiles.pop(ticket, None)
             raise
 
-    schedule()
+    schedule(first=True)

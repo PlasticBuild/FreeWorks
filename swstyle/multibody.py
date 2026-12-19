@@ -1408,7 +1408,12 @@ def apply_colours(body, colours):
         if i in face_colour:
             r, g, b = face_colour[i]
             m.DiffuseColor = (r, g, b)
-            m.AmbientColor = (r * 0.3, g * 0.3, b * 0.3)
+            try:                    # look-053: the ambient share of a colour (0.565 on 26.3+, else 0.3)
+                from .appearance import shadow as _share
+                shadow = _share()
+            except Exception:
+                shadow = 0.3
+            m.AmbientColor = (r * shadow, g * shadow, b * shadow)
         out.append(m)
     vobj.ShapeAppearance = out
 
@@ -3481,7 +3486,9 @@ class _Observer:
             if obj.TypeId == "PartDesign::Body" or _solid_feature(obj):
                 doc_name = obj.Document.Name        # the name, not the document: it may be closed before the timer runs
                 name = obj.Name
-                QtCore.QTimer.singleShot(0, lambda: _drop_orphans(doc_name, name))
+                # (Pad-close audit) a Cancel deletes the feature: this ran inside the panel's close; now after it
+                from . import calmpanel as _calm
+                _calm.calm(lambda: _drop_orphans(doc_name, name), obj.Document, tries=3000)    # 10 min (review N1)
         except Exception as _fw_err:
             _fw_log("multibody.py:3020", _fw_err)
 

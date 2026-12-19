@@ -4582,7 +4582,8 @@ def _copy_props(copy, changed):
 
 # ----------------------------------------------------------------------------- Hinge
 def _prefix(element):
-    return element.rsplit(".", 1)[0] + "." if "." in element else ""
+    from . import picknames
+    return picknames.plain_prefix(element.rsplit(".", 1)[0] + "." if "." in element else "")
 
 
 def circle_edge(comp, elem):

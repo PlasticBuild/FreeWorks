@@ -318,6 +318,16 @@ def apply(raw, layout, edits, outlines=None):
     from ..sldasm import container
     from . import caches
     definition = container.parse(raw).get(DEFINITION)
+    # r9b: kinds the walk reads but no SOLIDWORKS witness has checked under an edit (renumber.UNVERIFIED): the
+    # same refusal as dimdelete, addnote, delnote, delview, adddetail, addsection
+    from .mfc import renumber
+    from .mfc.walker import WalkError
+    try:
+        kinds = renumber.unverified(renumber.walk(definition))
+    except WalkError:
+        kinds = []      # the per-view walk below gives the plain refusal
+    _require(not kinds, "rotating views is not saved yet for a drawing that also has %s (not checked against "
+             "SOLIDWORKS yet)" % ", ".join(kinds))
     views = {v["name"]: v for v in layout["views"]}
     for name in sorted(edits, key=lambda n: -(views.get(n, {}).get("record") or 0)):
         v = views.get(name)

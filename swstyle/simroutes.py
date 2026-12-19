@@ -665,7 +665,8 @@ if Gui is not None:
             c.natives = (name,) + tuple(rest)
             done += 1
         _hook_edit()
-        _patch_ccx()
+        from . import afterimport          # startfast-1218 (LazyFemPatches)
+        afterimport.when_imported("femtools.ccxtools", _patch_ccx)
         _hook_recover()
         return done
 

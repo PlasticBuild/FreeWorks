@@ -57,6 +57,16 @@ def _helper(obj):
         return False
 
 
+def _fast_scans():
+    """Mod/FreeWorks FastShapeScans (default on): count faces/solids and test the likely faces first instead of
+    building a Python object for every face of every shape (same answers; open speed 12-19)."""
+    try:
+        from . import paths
+        return paths.params().GetBool("FastShapeScans", True)
+    except Exception:
+        return True
+
+
 def is_surface_body(obj):
     """A feature whose result is a surface body: faces, no solid, not a sketch, plane or body feature."""
     try:
@@ -69,7 +79,12 @@ def is_surface_body(obj):
         if "Invalid" in obj.State and (obj.Shape.isNull()):
             return False
         shape = getattr(obj, "Shape", None)
-        if shape is None or shape.isNull() or not shape.Faces or shape.Solids:
+        if shape is None or shape.isNull():
+            return False
+        if _fast_scans():
+            if shape.countElement("Face") == 0 or shape.countElement("Solid") > 0:
+                return False
+        elif not shape.Faces or shape.Solids:
             return False
         body = obj.getParentGeoFeatureGroup() if hasattr(obj, "getParentGeoFeatureGroup") else None
         if body is not None and body.TypeId == "PartDesign::Body" and obj in getattr(body, "Group", []):

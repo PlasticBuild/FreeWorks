@@ -19,8 +19,27 @@ FRAME_H_MM = 7.0
 LINE_MM = 0.25
 THIN_MM = 0.18
 
-# swGtolGeomCharSymbol codes seen in saved frames; others are shown as their code until a capture names them
-GTOL_SYMBOLS = {}
+# swGtolGeomCharSymbol_e (SOLIDWORKS swconst 32.5.0.48, read from its type library: log/rebuild/gtol_enum.txt of the
+# native-compat lab; 23 POSITION is the code in every captured frame). Glyphs as osifont draws them: all are in the
+# osifont of FreeCAD 26.3; FreeCAD 1.1.4's osifont lacks the perpendicular sign (a box there). The open runouts
+# (27, 28) and the button / square modifiers (29, 30) have no frame glyph yet: shown as their code, with a warning.
+GTOL_SYMBOLS = {
+    "12": "",            # swGcsNONE
+    "13": "\u232f",      # swGcsSYMMETRY
+    "14": "\u23e4",      # swGcsSTRAIGHT
+    "15": "\u23e5",      # swGcsFLAT
+    "16": "\u25cb",      # swGcsROUND (circularity)
+    "17": "\u232d",      # swGcsCYL (cylindricity)
+    "18": "\u2312",      # swGcsLINEPROF
+    "19": "\u2313",      # swGcsSURFPROF
+    "20": "\u2220",      # swGcsANG (angularity)
+    "21": "\u27c2",      # swGcsPERP
+    "22": "\u2afd",      # swGcsPARALLEL (double solidus: in both osifonts)
+    "23": "\u2316",      # swGcsPOSITION
+    "24": "\u25ce",      # swGcsCONC
+    "25": "\u2197",      # swGcsCIRCRUNOUT
+    "26": "\u2330",      # swGcsTOTALRUNOUT
+}
 
 
 def _mm(xy):
@@ -379,7 +398,7 @@ def make_table(doc, page, t):
     view.CellStart = "A1"
     view.CellEnd = "%s%d" % (_col(len(edges) - 2), len(ys))
     view.TextSize = TEXT_MM * 0.8 * TABLE_UNIT
-    view.LineWidth = THIN_MM * TABLE_UNIT
+    view.LineWidth = THIN_MM     # tablelook r1: TechDraw draws LineWidth / Scale in the 0.1 mm table units = mm on the sheet
     page.addView(view)
     view.ScaleType = "Custom"
     view.Scale = 1.0 / TABLE_UNIT

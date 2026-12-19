@@ -61,6 +61,16 @@ def _color(key, default):
     return (((u >> 24) & 255) / 255.0, ((u >> 16) & 255) / 255.0, ((u >> 8) & 255) / 255.0)
 
 
+DEPTH_OUTSIDE = "DepthDimOutside"   # dimlook r1, Mod/FreeWorks: a box's depth beside the part (SolidWorks)
+
+
+def depth_outside():
+    try:
+        return paths.params().GetBool(DEPTH_OUTSIDE, True)
+    except Exception:
+        return True
+
+
 def driving_color():
     return _color("ConstrainedDimColor", (0.0, 0.0, 0.0))
 
@@ -563,6 +573,10 @@ def _rect_depth(feature, dim, view):
         if abs(normal.dot(view.getViewDirection())) > .995:
             return None
         offset = (pts[j] - a).normalize() * (span * .125)
+        if depth_outside():
+            # SolidWorks (Instant3D on a picked face, shot 12): the extension lines carry on past the
+            # corner, along the profile edge, so the depth sits beside the part, not on its face
+            offset = -offset
         return a, a + offset, b + offset, b
     except Exception as exc:
         _fw_log("featuredimshow.rect_depth", exc)
@@ -604,6 +618,19 @@ def _rect_text(coin, sep, dim, lines, run, view):
         return None
     if facing > 0:
         right = -right
+    if depth_outside():
+        # dimlook r1: the depth now sits outside the corner, so read the text the way SolidWorks
+        # does: left to right on screen (bottom to top when the line stands upright), never mirrored
+        try:
+            p0 = view.getPointOnScreen(run[1])
+            pr = view.getPointOnScreen(run[1] + right)
+            dx, dy = pr[0] - p0[0], pr[1] - p0[1]          # screen y grows upwards here
+            if dx < -1e-6 * (abs(dx) + abs(dy)) or (abs(dx) <= 0.05 * abs(dy) and dy < 0):
+                right = -right
+            if right.cross(up).dot(view.getViewDirection()) > 0:
+                up = -up
+        except Exception as exc:
+            _fw_log("featuredimshow.rect_text", exc)
     dim.point += up * (size * .8)
     return _plane_text(coin, sep, dim, lines[0], right, up, size)
 

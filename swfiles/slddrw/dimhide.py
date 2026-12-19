@@ -62,12 +62,24 @@ def _flag_at(data, r, a, disp):
     return flag
 
 
-def _text_at(data, a, disp):
+def _text_at(data, r, a, disp):
     """(offset, length) of the display text cached in the dimension's backup definition."""
     backups = [o for o in a.subtree(disp) if a.name[o] == "moDimBackupDef_c"]
     if len(backups) != 1:
         raise DimensionHideRefused("not the measured layout")
-    p = a.body_at[backups[0]] + 14
+    b = backups[0]
+    p = a.body_at[b] + 12                        # u32 1, f64 value, then the tolerance pointer
+    site = [s for s in a.children[b] if s[0] == p]
+    if not site:
+        if data[p:p + 2] != b"\x00\x00":
+            raise DimensionHideRefused("not the measured layout")
+        p += 2                                   # no tolerance (NULL)
+    elif site[0][1] == "new":                    # a moDimTolerance_c object written in place (drwcensus r1)
+        if a.name.get(site[0][2]) != "moDimTolerance_c":
+            raise DimensionHideRefused("not the measured layout")
+        p = r.ends[site[0][2]]
+    else:                                        # a reference to a tolerance object written earlier
+        p += 6 if site[0][1] == "big" else 2
     for _ in range(4):
         p = _cstr(data, p)
     p += 4
@@ -104,13 +116,15 @@ def definition_hide(data, hides):
         if len(hits) != 1:
             raise DimensionHideRefused("dimension %s in %s %s" % (name, view, "is not in the file" if not hits else
                                                                   "is there %d times" % len(hits)))
+        if not dimdelete.TOLERANCED and dimdelete.has_tolerance(r, a, hits[0]):
+            raise DimensionHideRefused(dimdelete.TOLERANCE_REFUSAL % (name, view))
         if (view, name) in done:
             continue
         done.add((view, name))
         flag = _flag_at(data, r, a, hits[0])
         if data[flag] == HIDDEN:
             continue
-        at, n = _text_at(data, a, hits[0])
+        at, n = _text_at(data, r, a, hits[0])
         patches += [(flag, 1, bytes([HIDDEN])), (at, n, EMPTY)]
     if not patches:
         return data
@@ -137,6 +151,8 @@ def definition_show(data, shows):
         if len(hits) != 1:
             raise DimensionHideRefused("dimension %s in %s %s" % (name, view, "is not in the file" if not hits else
                                                                   "is there %d times" % len(hits)))
+        if not dimdelete.TOLERANCED and dimdelete.has_tolerance(r, a, hits[0]):
+            raise DimensionHideRefused(dimdelete.TOLERANCE_REFUSAL % (name, view))
         if (view, name) in done:
             continue
         done.add((view, name))

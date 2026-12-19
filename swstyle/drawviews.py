@@ -3007,6 +3007,17 @@ def hatch_broken_section_later(page, bv, tries=40):
         App.Console.PrintWarning("FreeCAD: broken section hatch: %s\n" % error)
 
 
+def _break_gap_default(doc):
+    """docprops051: Document Properties > Detailing > View break lines > Gap (SOLIDWORKS 2024 read), 10 mm."""
+    try:
+        from . import drawdocprops
+        if drawdocprops._read051() and doc is not None:
+            return float(drawdocprops.prop(doc, "vb_gap") or 10.0)
+    except Exception as _fw_err:
+        _fw_log("drawviews.py:break-gap", _fw_err)
+    return 10.0
+
+
 class BreakPanel(D._Panel):
     TITLE = "Broken View"
     PIXMAP = "TechDraw_BrokenView"
@@ -3032,7 +3043,7 @@ class BreakPanel(D._Panel):
         self.gap = QtWidgets.QDoubleSpinBox(box)
         self.gap.setObjectName("SWBreakGap")
         self.gap.setRange(0.1, 1000)
-        self.gap.setValue(10.0)
+        self.gap.setValue(_break_gap_default(getattr(self, "doc", None) or App.ActiveDocument))
         self.gap.setSuffix("mm")
         self.gap.valueChanged.connect(self.update_break)
         g.addWidget(self.gap)

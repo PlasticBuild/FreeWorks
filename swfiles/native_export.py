@@ -1263,6 +1263,13 @@ def export_document(doc, filename, *, part_year=None):
     target = Path(filename).absolute()
     extension = target.suffix.lstrip(".").lower()
     _require(doc is not None and available(extension), "The standalone native writer is unavailable")
+    from . import review053
+    if extension in ("sldasm", "asmdot") and review053.on("assemblies"):
+        from .sldasm import fcbridge
+        try:
+            fcbridge.guard_complete(doc, target)
+        except fcbridge.Refused as exc:
+            _require(False, str(exc))
     from . import native_fresh_sketch_save
     from .part import SKETCH_ONLY_SOURCE, SPARE_SKETCH_SOURCE
 

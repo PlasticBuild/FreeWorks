@@ -123,7 +123,7 @@ def occurrences(c):
 
 class Component:
     __slots__ = ("name", "base", "instance", "file", "doc_type", "config", "transform", "suppressed",
-                 "hidden", "flexible", "sw_id", "stamp", "children", "xml_ref")
+                 "hidden", "flexible", "sw_id", "stamp", "children", "xml_ref", "config_id")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -163,6 +163,7 @@ def tree(xml_bytes, own_name=None):
             shown = ref.get("swComponentName") or base
             kids.append(Component(
                 name="%s-%d" % (shown, inst), base=base, instance=inst, file=fpath, doc_type=doc_type,
+                config_id=ref.get("swConfigurationId") or sub.get("swConfigurationId"),
                 config=ref.get("swConfigurationName") or sub.get("swConfigurationName"),
                 transform=parse_transform(ref.get("swTransform")),
                 suppressed=(ref.get("swSuppressed") or "NO").upper() == "YES",
@@ -210,3 +211,30 @@ def resolve_file(stored, asm_path):
         pass
     native = stored.replace("\\", os.sep) if os.sep != "\\" else stored
     return native if os.path.isfile(native) else None
+
+
+def reference_stamp(header, stored):
+    """Measured short Unicode Header2 reference. A stamp match alone never proves identity."""
+    if not header or not stored or not stored.lower().endswith(".sldasm"):
+        return None
+    encoded = stored.encode("utf-16le")
+    if len(encoded) >= 510:
+        return None
+    prefix = b"\xff\xfe\xff"
+    needle = prefix + bytes([len(encoded)//2]) + encoded
+    start = header.find(needle)
+    if start < 0 or header.find(needle, start + 1) >= 0:
+        return None
+    i = start + len(needle) + 2
+    if header[i:i+3] != prefix or i + 4 > len(header) or header[i+3] == 255:
+        return None
+    j = i + 4 + 2 * header[i+3]
+    if header[j:j+3] != b"\x03\x00\x00" or header[j+7:j+10] != prefix:
+        return None
+    return int.from_bytes(header[j+3:j+7], "little") or None
+
+
+def model_stamp(data):
+    if data and len(data) == 12:
+        return int.from_bytes(data[:4], "little") or None
+    return None

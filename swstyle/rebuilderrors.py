@@ -84,6 +84,14 @@ def _dangling_ids(sketch):
     if not out and len(geos) > linked:
         # no flag to tell which: FreeCAD keeps the lost ones after the linked ones
         out = [-3 - k for k in range(linked, len(geos))]
+    # (post-release) an external edge whose pattern copy is gone, held lost by persistrefs (FreeCAD renamed it to
+    # another copy; ExternalGeometry cannot carry a lost mark)
+    try:
+        from . import persistrefs
+        if persistrefs.ext_guard_on():
+            out += [i for i in persistrefs.lost_externals(sketch) if i not in out]
+    except Exception as _fw_err:
+        _fw_log("rebuilderrors.py:lost_ext", _fw_err)
     # a broken link (object or element gone) is dangling too
     try:
         from .relationspm import external_references
@@ -119,6 +127,17 @@ def dangling(sketch):
 
 
 def dangling_text(sketch):
+    try:
+        from . import persistrefs
+        held = persistrefs.lost_externals(sketch) if persistrefs.ext_guard_on() else {}
+    except Exception:
+        held = {}
+    if held:
+        # (post-release) the sketch still shows the edge FreeCAD renamed it to: say why it is dangling
+        # (r3, review N1) a MultiTransform count change also holds edges whose copy still exists elsewhere
+        return ("The sketch uses %d model edge(s) of a pattern copy that is gone or was renumbered; FreeCAD now gives "
+                "another copy's edge under that name. After a pattern count change, re-pick the edges taken from that "
+                "pattern (Convert Entities)." % len(held))
     rels = dangling_relations(sketch)
     if rels:
         return ("The sketch has %d dangling relation(s) or dimension(s): the model edge they use is "
@@ -455,6 +474,16 @@ def install():
         persistrefs.install()
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: persistent references not installed (%s)\n" % error)
+    try:
+        from . import lostbind           # lostbind-r1: a binder whose face or edge is gone is an error, not the whole part
+        lostbind.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: lost binder picks not installed (%s)\n" % error)
+    try:
+        from . import dressheld          # (0.5.5 follow-up) a dress-up built without picks on a gone pattern copy
+        dressheld.install()
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: held dress-up picks not installed (%s)\n" % error)
 
 
 def _patch():

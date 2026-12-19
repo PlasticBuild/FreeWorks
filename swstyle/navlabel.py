@@ -15,6 +15,45 @@ _BRAND = re.compile("SolidWorks", re.IGNORECASE)
 _OURS = "Default"
 
 
+def _real_event(wrong):
+    """The event Qt passed, when PySide handed over the stale wrapper of a Qt-owned layout item that
+    Qt deleted without telling it (same address). None when it is anything else."""
+    try:
+        try:
+            import shiboken6 as shiboken
+        except ImportError:
+            import shiboken2 as shiboken
+        if not isinstance(wrong, QtWidgets.QLayoutItem) or isinstance(wrong, (QtCore.QObject, QtWidgets.QLayout)) \
+                or not shiboken.isValid(wrong):
+            return None
+        # Qt passes event() only an event, so the item that wrapper stood for is gone. Dropping it also stops
+        # Python from deleting that address again if the wrapper thought it owned the item.
+        address = shiboken.getCppPointer(wrong)[0]
+        shiboken.invalidate(wrong)
+        return shiboken.wrapInstance(address, QtCore.QEvent)
+    except Exception as error:
+        _fw_log("navlabel.py:event", error)
+        return None
+
+
+def _drop_wrapper(obj):
+    """Forget the wrapper made for this one call, so it cannot outlive the event Qt deletes."""
+    try:
+        try:
+            import shiboken6 as shiboken
+        except ImportError:
+            import shiboken2 as shiboken
+        shiboken.invalidate(obj)
+    except Exception as error:
+        _fw_log("navlabel.py:event", error)
+
+
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     try:
         App.Console.PrintLog("FreeCAD %s: %s\n" % (site, err))
@@ -61,7 +100,7 @@ def relabel():
 def install():
     try:
         for ms in (1500, 6000):
-            QtCore.QTimer.singleShot(ms, relabel)
+            _startq().later(ms, relabel)
     except Exception as error:
         _fw_log("navlabel.py:install", error)
 
@@ -147,9 +186,20 @@ class MouseButton(QtWidgets.QToolButton):
             p.end()
 
     def event(self, event):
-        if event.type() in (QtCore.QEvent.Show, QtCore.QEvent.Enter, QtCore.QEvent.ToolTip):
-            self._tip()
-        return super().event(event)
+        fresh = None
+        if not isinstance(event, QtCore.QEvent):
+            # navlabel-1217: PySide can hand event() the dead wrapper of a Qt-owned layout item that used
+            # to live at this event's address. Drop that wrapper and wrap the address as the event it is.
+            event = fresh = _real_event(event)
+            if event is None:
+                return False
+        try:
+            if event.type() in (QtCore.QEvent.Show, QtCore.QEvent.Enter, QtCore.QEvent.ToolTip):
+                self._tip()
+            return super().event(event)
+        finally:
+            if fresh is not None:
+                _drop_wrapper(fresh)
 
     @QtCore.Slot()
     def _tip(self):

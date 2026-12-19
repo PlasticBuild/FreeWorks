@@ -563,10 +563,10 @@ def same_place(sketch, geo1, pos1, geo2, pos2):
         return False
 
 
-def element_under(sketch, p, radius, skip=(), *, points_only=False):
+def element_under(sketch, p, radius, skip=(), *, points_only=False, external=False):
     """The sketch point or curve within radius of p (sketch coordinates) as a Pick: what lies
     under a dimension's label that follows the pointer (SolidWorks picks through the label of
-    the dimension being made)."""
+    the dimension being made). external: also the sketch's reference curves (ExternalEdgeN)."""
     at = V(p[0], p[1], 0)
     best = None
     try:
@@ -589,7 +589,14 @@ def element_under(sketch, p, radius, skip=(), *, points_only=False):
     if points_only:
         return None
     vertex = None
-    for i, g in enumerate(sketch.Geometry):
+    curves = list(enumerate(sketch.Geometry))
+    if external:
+        try:
+            # ExternalGeo[0] and [1] are the axes; ExternalGeo[k] is geo -k-1 ("ExternalEdge<k-1>")
+            curves += [(-k - 1, g) for k, g in enumerate(sketch.ExternalGeo) if k >= 2]
+        except Exception as _fw_err:
+            _fw_log("fwsketch/dimension.py:external-under", _fw_err)
+    for i, g in curves:
         if i in skip or isinstance(g, Part.Point):
             continue
         try:
@@ -629,8 +636,122 @@ def element_under(sketch, p, radius, skip=(), *, points_only=False):
         except Exception:
             continue
         if d <= radius and (best is None or d < best[0]):
-            best = (d, Pick(i, I.NONE, "Edge%d" % (i + 1)))
+            name = "Edge%d" % (i + 1) if i >= 0 else "ExternalEdge%d" % (-i - 2)
+            best = (d, Pick(i, I.NONE, name))
     return best[1] if best is not None else None
+
+
+# SoDatumLabel.datumtype values (Gui/SoDatumLabel.h)
+_ANGLE, _DISTANCE, _DISTANCEX, _DISTANCEY, _RADIUS, _DIAMETER, _SYMMETRIC, _ARCLENGTH = range(8)
+
+
+def _label_node(index):
+    """FreeCAD's SoDatumLabel drawing constraint index in the sketch being edited, or None."""
+    try:
+        from .. import dimdisplay
+        _parent, group = dimdisplay._parent_and_group(Gui.ActiveDocument.ActiveView)
+        if group is None or not 0 <= index < group.getNumChildren():
+            return None
+        sep = group.getChild(index)
+        if sep.getNumChildren() < 1:
+            return None
+        node = sep.getChild(0)
+        if node.getTypeId().getName().getString() != "SoDatumLabel":
+            return None
+        return node
+    except Exception as _fw_err:
+        _fw_log("fwsketch/dimension.py:label-node", _fw_err)
+        return None
+
+
+def label_text_box(node, px):
+    """(centre x, y, half width, half height, angle) of a SoDatumLabel's value text in sketch
+    units, as SoDatumLabel::getLabelTextCenter places it; the text size is estimated from the
+    font size and the string (the drawn image size is not readable from Python). None when the
+    label has no text place (symmetric, too few points)."""
+    n = node.pnts.getNum()
+    if n < 2:
+        return None
+    p1, p2 = node.pnts[0], node.pnts[1]
+    x1, y1, x2, y2 = p1[0], p1[1], p2[0], p2[1]
+    kind = node.datumtype.getValue()
+    a = node.param1.getValue()
+    angle = 0.0
+    try:
+        size = float(node.size.getValue())
+    except Exception:
+        size = 12.0
+    try:
+        parts = [node.string[k] for k in range(node.string.getNum())]
+        text = "".join(x.getString() if hasattr(x, "getString") else str(x) for x in parts)
+    except Exception:
+        text = ""
+    half_h = 0.5 * 1.3 * size * px
+    half_w = 0.5 * max(len(text), 3) * 0.62 * size * px
+    if kind in (_DISTANCE, _DISTANCEX, _DISTANCEY):
+        if kind == _DISTANCE:
+            dx, dy = x2 - x1, y2 - y1
+        elif kind == _DISTANCEX:
+            dx, dy = (1.0 if x2 - x1 >= 1e-7 else -1.0), 0.0
+        else:
+            dx, dy = 0.0, (1.0 if y2 - y1 >= 1e-7 else -1.0)
+        length = math.hypot(dx, dy)
+        if length < 1e-12:
+            return None
+        dx, dy = dx / length, dy / length
+        nx, ny = -dy, dx
+        proj = (x2 - x1) * nx + (y2 - y1) * ny
+        mx, my = 0.5 * (x1 + proj * nx + x2), 0.5 * (y1 + proj * ny + y2)
+        b = node.param2.getValue()
+        cx, cy = mx + nx * a + dx * b, my + ny * a + dy * b
+        angle = math.atan2(dy, dx)
+    elif kind in (_RADIUS, _DIAMETER):
+        dx, dy = x2 - x1, y2 - y1
+        length = math.hypot(dx, dy)
+        if length < 1e-12:
+            return None
+        dx, dy = dx / length, dy / length
+        cx, cy = x2 + a * dx, y2 + a * dy
+        angle = math.atan2(dy, dx)
+    elif kind == _ANGLE:
+        mid = node.param2.getValue() + 0.5 * node.param3.getValue()
+        cx, cy = x1 + 2.0 * a * math.cos(mid), y1 + 2.0 * a * math.sin(mid)
+    elif kind == _ARCLENGTH and n >= 3:
+        p3 = node.pnts[2]
+        vx, vy = 0.5 * (x2 + p3[0]) - x1, 0.5 * (y2 + p3[1]) - y1
+        length = math.hypot(vx, vy)
+        if length < 1e-12:
+            return None
+        cx, cy = x1 + vx / length * (a + 2 * half_h), y1 + vy / length * (a + 2 * half_h)
+    else:
+        return None
+    return cx, cy, half_w, half_h, angle
+
+
+def on_label_text(index, p, px):
+    """True when p (sketch coordinates) is on the value text of dimension index (with a few
+    pixels to spare), False when it is on the label's lines only; None when unknown."""
+    node = _label_node(index)
+    if node is None or p is None or not px:
+        return None
+    try:
+        box = label_text_box(node, px)
+    except Exception as _fw_err:
+        _fw_log("fwsketch/dimension.py:label-text", _fw_err)
+        return None
+    if box is None:
+        return None
+    cx, cy, half_w, half_h, angle = box
+    c, s = math.cos(angle), math.sin(angle)
+    ox, oy = p[0] - cx, p[1] - cy
+    along, across = ox * c + oy * s, -ox * s + oy * c
+    spare = 3.0 * px
+    return abs(along) <= half_w + spare and abs(across) <= half_h + spare
+
+
+def referenced_geos(c):
+    """The geometry ids a constraint uses."""
+    return {g for g in (c.First, c.Second, c.Third) if g != UNDEF}
 
 
 def outline(g):
@@ -1266,9 +1387,57 @@ class DimensionTool(SketchTool):
         if p is None or not subs or not subs[0].startswith("Constraint"):
             return None
         if self.indexes or self._waiting_for_target():
-            return element_under(self.sketch, p, max(px * 8.0, 1e-6))
-        return element_under(self.sketch, p, max(px * 6.0, 1e-6),
-                             points_only=not _relation_glyph(self.sketch, subs[0]))
+            return element_under(self.sketch, p, max(px * 8.0, 1e-6), external=True)
+        relation = _relation_glyph(self.sketch, subs[0])
+        pick = element_under(self.sketch, p, max(px * 6.0, 1e-6), points_only=not relation)
+        if pick is None and not relation:
+            pick = self.curve_past_label(subs[0], p, px)
+        return pick
+
+    def _label_index(self, sub):
+        try:
+            index = int(sub[len("Constraint"):]) - 1
+            c = self.sketch.Constraints[index]
+        except Exception:
+            return None, None
+        return index, c
+
+    def curve_past_label(self, sub, p, px):
+        """A curve (sketch or reference) under a placed dimension's extension or dimension line
+        that the dimension does not use: Smart Dimension picks it. In FreeCAD 1.1 those lines
+        take the preselection, so a part's wall under the extension line of a circle's diameter
+        could not be picked (the click opened the diameter's Modify box). The value text still
+        belongs to the dimension, and so does the dimension's own geometry."""
+        index, c = self._label_index(sub)
+        if c is None or c.Type not in DIMENSIONAL or p is None or not px:
+            return None
+        if on_label_text(index, p, px) is not False:
+            return None
+        return element_under(self.sketch, p, max(px * 6.0, 1e-6), skip=referenced_geos(c), external=True)
+
+    def label_yields(self, sub, p, px, model_pos):
+        """True when a press on placed dimension sub (its lines, not its text) is over a curve or
+        a part edge that Smart Dimension should pick instead (what show_model_hover lights)."""
+        if self.curve_past_label(sub, p, px) is not None:
+            return True
+        index, c = self._label_index(sub)
+        if c is None or c.Type not in DIMENSIONAL or on_label_text(index, p, px) is not False:
+            return False
+        try:
+            self.pixel = px
+            return self._model_candidate(p, model_pos) is not None
+        except Exception as _fw_err:
+            _fw_log("fwsketch/dimension.py:label-yields", _fw_err)
+            return False
+
+    def _label_text_preselected(self, p, px):
+        subs = TB.preselected_subs(self.sketch)
+        if p is None or not subs or not subs[0].startswith("Constraint"):
+            return False
+        index, c = self._label_index(subs[0])
+        if c is None or c.Type not in DIMENSIONAL:
+            return False
+        return on_label_text(index, p, px) is not False
 
     def show_model_hover(self):
         if not self.hover_pending or TB.active() is not self or self.scene is None:
@@ -1302,6 +1471,11 @@ class DimensionTool(SketchTool):
             except Exception as error:
                 _fw_log("dimension.py:occluded-hover", error)
                 self.clear_hover()
+        if not on_sketch and not self.indexes and not self._waiting_for_target() \
+                and self._label_text_preselected(p, px):
+            # the click goes to that dimension's text (its Modify box): light no part edge under it
+            self.clear_hover()
+            return
         hit = self._model_edge(pixel) if not on_sketch else None
         found = hit
         if found is None and not on_sketch and p is not None and px > 0.0 and self.snapper.p.model:

@@ -31,7 +31,9 @@ def display_dim(r):
 
 @cls("moDimBackupDef_c")
 def dim_backup_def(r):
-    r.raw(14); r.cstr(); r.cstr(); r.cstr(); r.cstr()   # value ..., prefix
+    r.raw(12)                            # u32 1, the value
+    r.ptr(want=("moDimTolerance_c",))    # its tolerance, NULL without one (drw-dimtol witnesses)
+    r.cstr(); r.cstr(); r.cstr(); r.cstr()   # prefix, ...
     r.raw(4); r.cstr()                   # display text
     r.raw(52); r.cstr(); r.cstr(); r.raw(12); r.cstr(); r.raw(40); r.cstr()
 
@@ -56,14 +58,16 @@ def _parameter_tail(r):
     measured lead bytes (RD1-RD4, D1@Sketch1, D1@Boss-Extrude1). No tag guessing: archive indices change
     when objects are inserted, so a scan for "something that looks like a tag" is not stable."""
     angle = r.objects[r.owner[-1]][0] == "moAngleParameter_c"
-    if struct.unpack_from("<I", r.d, r.p + 3)[0] != 0xFFFFFFFF:
+    if _tolerance_tag(r) or struct.unpack_from("<I", r.d, r.p + 3)[0] != 0xFFFFFFFF:
         if angle:
-            r.raw(85)
+            r.raw(1); r.ptr(want=("moDimTolerance_c",)); r.raw(82)
             return
         # a length: 23 bytes, its frame (a transform: rotated for a dimension on an isometric view), a direction,
         # then its dimension planes (none on a front view; one plane on a part face on an isometric view:
         # drwrot-w01 W76/W77), then 22 bytes. 109 bytes in all without planes and frame.
-        r.raw(23)
+        r.raw(1)
+        r.ptr(want=("moDimTolerance_c",))   # the dimension's tolerance, NULL without one (drw-dimtol witnesses)
+        r.raw(20)
         xform(r)
         r.raw(2); r.f64(3); r.u8()
         for _ in range(r.u32()):
@@ -76,6 +80,23 @@ def _parameter_tail(r):
             r.p = q; r.cstr(); return
         q += 1
     raise_unknown(r, "driving dimension parameter without its name")
+
+
+def _tolerance_tag(r):
+    """A reference dimension's parameter whose tolerance object follows its first byte (declared or a class
+    reference); a NULL tag there reads as before."""
+    t = r.d[r.p + 1:r.p + 3]
+    if t == b"\xff\xff":
+        return r.d[r.p + 7:r.p + 23] == b"moDimTolerance_c"
+    return len(t) == 2 and bool(t[1] & 0x80) and r.classes.get(struct.unpack("<H", t)[0] & 0x7FFF) == "moDimTolerance_c"
+
+
+@cls("moDimTolerance_c")
+def dim_tolerance(r):
+    """A dimension's tolerance (drw-dimtol witnesses, SOLIDWORKS 2024): u32 type (0 none, 2 bilateral, 3 limit,
+    4 symmetric), u32, upper and lower values (metres or radians), display settings with two texts, more
+    settings, three texts and u32 0: 109 bytes with empty texts."""
+    r.raw(49); r.cstr(); r.cstr(); r.raw(36); r.cstr(); r.cstr(); r.cstr(); r.raw(4)
 
 
 @cls("moDimPlaneEntTag_c")

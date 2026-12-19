@@ -9,6 +9,12 @@ with a shape the validity check refuses)."""
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -38,6 +44,16 @@ def _kept(key, default=False):
     return bool(optionspages.stored(key[0], key[1], default))
 
 
+def _fast_scans():
+    """Mod/FreeWorks FastShapeScans (default on): count faces/solids and test the likely faces first instead of
+    building a Python object for every face of every shape (same answers; open speed 12-19)."""
+    try:
+        from . import paths
+        return paths.params().GetBool("FastShapeScans", True)
+    except Exception:
+        return True
+
+
 # Mesh BREP bodies ------------------------------------------------------------------------------
 def is_mesh_brep(obj):
     """A body made from a mesh: every face a flat triangle (Part > Shape from Mesh, imported STL)."""
@@ -47,9 +63,49 @@ def is_mesh_brep(obj):
     shape = getattr(obj, "Shape", None)
     if shape is None or not hasattr(shape, "isNull") or not hasattr(shape, "Faces"):
         return False
-    if shape.isNull() or len(shape.Faces) < 4:
+    if shape.isNull():
         return False
-    for face in shape.Faces:
+    if _fast_scans():
+        # the count without a Python face each, and the first face first: almost every body fails on it
+        if shape.countElement("Face") < 4:
+            return False
+        f1 = shape.getElement("Face1")
+        if len(f1.Edges) != 3 or type(f1.Surface).__name__ != "Plane":
+            return False
+    elif len(shape.Faces) < 4:
+        return False
+    key = None
+    if _same_skip_on():
+        # AfterRebuildSkipSame: every rebuild asked again for each unchanged part (806 faces copied
+        # each time). The entry keeps the shape itself, so its address can't be reused by another.
+        try:
+            key = (obj.Document.Name, obj.Name)
+            hit = _MESH_BREP.get(key)
+            if hit is not None and hit[0].isPartner(shape):
+                return hit[1]
+        except Exception:
+            key = None
+    result = _mesh_faces(shape)
+    if key is not None:
+        _MESH_BREP[key] = (shape, result)
+    return result
+
+
+_MESH_BREP = {}     # (doc, object) -> (shape, answer)
+
+
+def _same_skip_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("AfterRebuildSkipSame", True)
+    except Exception:
+        return True
+
+
+def _mesh_faces(shape):
+    faces = shape.Faces
+    if len(faces) < 4:
+        return False
+    for face in faces:
         if len(face.Edges) != 3 or type(face.Surface).__name__ != "Plane":
             return False
     return True
@@ -117,11 +173,26 @@ def maximize_active():
 
 
 class _Observer:
+    def slotDeletedDocument(self, doc):
+        # AfterRebuildSkipSame memo: a closed document's shapes are let go (second review N1)
+        try:
+            name = doc.Name
+            for key in [k for k in _MESH_BREP if k[0] == name]:
+                _MESH_BREP.pop(key, None)
+        except Exception as _fw_err:
+            _fw_log("optionsextras6.py:memo doc", _fw_err)
+
+    def slotDeletedObject(self, obj):
+        try:
+            _MESH_BREP.pop((obj.Document.Name, obj.Name), None)
+        except Exception as _fw_err:
+            _fw_log("optionsextras6.py:memo obj", _fw_err)
+
     def slotCreatedDocument(self, doc):
         try:
             if True:        # look-audit addinapps-1120: always, the removed row's default (SolidWorks maximizes)
                 from PySide import QtCore
-                QtCore.QTimer.singleShot(300, maximize_active)       # once its window is made
+                _startq().later(300, maximize_active)       # once its window is made
         except Exception as _fw_err:
             _fw_log("optionsextras6.py:122", _fw_err)
 

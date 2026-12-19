@@ -244,6 +244,10 @@ class StretchPage(sketchmove.MovePage):
         self.show_note("")
         self.changed()
 
+    def _after_kept(self):
+        super()._after_kept()
+        self._activate(self.from_to.isChecked())     # the next stretch starts at its base point
+
     def wants_point(self):
         return self.base_active and self.from_to.isChecked() and self._to_point is None
 

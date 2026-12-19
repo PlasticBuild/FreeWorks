@@ -66,7 +66,7 @@ def face_mode(run=None, interactive=False):
     try:
         import FreeCADGui as Gui
         if run:
-            Gui.getMainWindow().statusBar().showMessage("Pick a face in a drawing view", 0)
+            Gui.getMainWindow().statusBar().showMessage(__import__("importlib").import_module(".pmprompts", __package__).sw_words("Pick a face in a drawing view"), 0)
     except Exception as _fw_err:
         _fw_log("drawscene.py:face_mode", _fw_err)
 

@@ -34,6 +34,13 @@ from .widgets import ui_font
 
 DEFAULT_DENSITY = 1000.0   # kg/m^3, SolidWorks' density when no material is set
 INCLUDE_HIDDEN = False     # Include hidden bodies/components (the dialog's check box)
+
+
+def _mass_sw():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("MassDialogSW", True)
+    except Exception:
+        return True
 OVERRIDE_META = "SWMassOverride"
 
 # SolidWorks unit systems: (length unit, its size in mm, plural name, mass unit, its size in g, plural name)
@@ -147,6 +154,20 @@ def _solids_of(obj):
         return []
 
 
+# Include hidden bodies/components counts the bodies and components the user hid, as SolidWorks; FreeCAD's
+# hidden helper copies of other shapes (binders) are not bodies. Mod/FreeWorks MassHiddenUserBodiesOnly.
+HELPER_TYPES = ("PartDesign::SubShapeBinder", "PartDesign::ShapeBinder", "Part::SubShapeBinder")
+
+
+def _helper_copy(obj):
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("MassHiddenUserBodiesOnly", True):
+            return False
+    except Exception:
+        pass
+    return getattr(obj, "TypeId", "") in HELPER_TYPES
+
+
 def _targets():
     """Selected objects, else every visible top-level body or solid in the document."""
     doc = App.ActiveDocument
@@ -162,11 +183,14 @@ def _targets():
     objs = []
     for obj in doc.Objects:
         try:
-            if obj.InList and any(_solids_of(p) for p in obj.InList if p.TypeId != "App::Part"):
+            if obj.InList and any(_solids_of(p) for p in obj.InList if p.TypeId != "App::Part" and not _helper_copy(p)):
                 continue
             vo = getattr(obj, "ViewObject", None)
-            if vo is not None and not vo.Visibility and not INCLUDE_HIDDEN:
-                continue
+            if vo is not None and not vo.Visibility:
+                if not INCLUDE_HIDDEN:
+                    continue
+                if _helper_copy(obj):
+                    continue    # a hidden binder copy is not a body the user hid (SolidWorks' hidden bodies)
         except Exception:
             continue
         if getattr(obj, "FwWeldBead", "") or type(getattr(obj, "Proxy", None)).__name__ == "WeldBead":
@@ -1283,7 +1307,9 @@ class MassPropertiesDialog(QtWidgets.QDialog):
         Gui.Selection.addObserver(self._observer)
         self.hidden = QtWidgets.QCheckBox("Include hidden bodies/components")
         self.hidden.setObjectName("SWMassIncludeHidden")
-        self.hidden.setChecked(paths.params().GetBool("MassIncludeHidden", False))
+        # SolidWorks 2024 read (94): Include hidden bodies/components starts ticked, and Show weld bead
+        # mass is always listed (also on a part with no weld beads). Switch Mod/FreeWorks MassDialogSW.
+        self.hidden.setChecked(paths.params().GetBool("MassIncludeHidden", _mass_sw()))
         layout.addWidget(self.hidden)
         self.com = QtWidgets.QCheckBox("Create Center of Mass feature")
         self.com.setObjectName("SWMassCreateCOM")
@@ -1517,7 +1543,7 @@ class MassPropertiesDialog(QtWidgets.QDialog):
                 self.items.addItem(title)                         # nothing picked: the part, as SolidWorks lists it
             doc = App.ActiveDocument
             beads = bool(weld_beads(doc))
-            self.weld.setVisible(beads)         # SolidWorks shows the switch when there are weld beads
+            self.weld.setVisible(beads or _mass_sw())   # SolidWorks 2024 lists it on every part (read 94)
             weld = weld_mass(doc, self._stored()) if beads and self.weld.isChecked() else None
             try:
                 from . import material

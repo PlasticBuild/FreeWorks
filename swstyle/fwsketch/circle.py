@@ -348,7 +348,13 @@ class CircleTool(SketchTool):
         def body():
             geo = self.add_geometry(Part.Circle(App.Vector(center[0], center[1], 0), App.Vector(0, 0, 1), radius))
             if self.method == CENTER:
-                self.add_relations(sugs[0], geo, I.MID)
+                centre_sug = sugs[0]
+                if param_bool(GENERAL_GROUP, "FwCircleCentreEndFree", True):
+                    # SolidWorks (snap read 03 case 10, read 97): a centre clicked on a sketch line's end
+                    # adds no Coincident; the origin and curves keep theirs
+                    centre_sug = [x for x in centre_sug if not (getattr(x, "type", None) == "Coincident"
+                                  and getattr(x, "geo", -1) >= 0 and getattr(x, "pos", 0) in (1, 2))]
+                self.add_relations(centre_sug, geo, I.MID)
                 self.add_relations(sugs[1], geo, I.NONE)
             else:
                 for s in sugs:

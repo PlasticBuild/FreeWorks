@@ -327,6 +327,19 @@ def normal_line_through_center():
 
 
 AXIS_LINE_OPTION = "FwIntersectionOnAxisLine"
+AXIS_ALIGN_LOOK_OPTION = "FwAxisShowsAsAlignment"   # Mod/Sketcher/Snap bool, default on
+
+
+def axis_shows_as_alignment():
+    """(on by default) A point the pointer puts on the sketch's X or Y axis is shown the way SolidWorks
+    shows a point level with (or plumb over) the origin, which has no axis lines: a white H or V glyph
+    beside the pointer (solidworks-study shot 35: yellow Horizontal + white Vertical, shot 37: no relation),
+    and the line readout keeps its angle (shot 32 "1.7, 0 deg" along the X axis from the origin)."""
+    try:
+        import FreeCAD as App
+        return App.ParamGet(CTRL_ALL_GROUP).GetBool(AXIS_ALIGN_LOOK_OPTION, True)
+    except Exception:
+        return True
 
 
 def intersection_on_axis_line():
@@ -1399,6 +1412,22 @@ class Snapper:
         h = any(g.kind == G.ALIGN_H for g in self.last_guides.guides)
         v = any(g.kind == G.ALIGN_V for g in self.last_guides.guides)
         return h, v
+
+    def axis_alignment_at(self, d, suggestions=()):
+        """(horizontal, vertical) for a point placed on the X (horizontal) or Y (vertical) axis away from
+        the origin with no relation to that axis: SolidWorks' white alignment glyph (no axis lines there)."""
+        try:
+            if not axis_shows_as_alignment() or d.winner not in (SKETCH_CURVE, AXIS, AXIS_GRID) \
+                    or d.geo not in (I.H_AXIS, I.V_AXIS):
+                return False, False
+            if not self.pixel_size > 0.0 or dist(d.position, (0.0, 0.0)) <= 2.0 * self.p.radius * self.pixel_size:
+                return False, False
+            if any(getattr(s, "geo", None) == d.geo or getattr(s, "geo2", None) == d.geo for s in suggestions):
+                return False, False
+            return d.geo == I.H_AXIS, d.geo == I.V_AXIS
+        except Exception as _fw_err:
+            _fw_log("fwsketch/snap.py:axis_alignment_at", _fw_err)
+            return False, False
 
     # --- what is drawn -----------------------------------------------------------------------
     def markers(self, d):

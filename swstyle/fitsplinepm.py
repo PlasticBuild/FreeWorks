@@ -161,7 +161,16 @@ class _Observer:
             if obj.isDerivedFrom("Sketcher::SketchObject") and LINKS in obj.PropertiesList:
                 # after the change, not inside its notification
                 from PySide import QtCore
-                QtCore.QTimer.singleShot(0, lambda o=obj: _refit_later(o))
+                # (Pad-close audit) live while the sketch is edited, but not inside an undo, a rebuild or quit
+                from . import calmpanel as _calm
+                d, on = obj.Document.Name, obj.Name
+
+                def run(d=d, on=on):
+                    doc = App.listDocuments().get(d)
+                    o = doc.getObject(on) if doc is not None else None
+                    if o is not None:
+                        _refit_later(o)
+                _calm.later(run, obj.Document, obj, ms=1)
         except Exception as _fw_err:
             _fw_log("fitsplinepm.py:157", _fw_err)
 

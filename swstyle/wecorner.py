@@ -1087,7 +1087,7 @@ class Panel:
             point = None
         if point is None:
             try:
-                Gui.getMainWindow().statusBar().showMessage("Pick a vertex or a point on the model first.", 4000)
+                Gui.getMainWindow().statusBar().showMessage(__import__("importlib").import_module(".pmprompts", __package__).sw_words("Pick a vertex or a point on the model first."), 4000)
             except Exception as _fw_err:
                 _fw_log("wecorner.py:1083", _fw_err)
             return False

@@ -143,6 +143,90 @@ def _sheet_order(raw):
     return names, active
 
 
+# A detail or section view's label is a note whose text is a template of view-label variables, e.g.
+# "<VLNAME> <VLLABEL>\r\n<VLSCALE> <VLSCALEV>"; Keywords keeps it with the variables blanked (" \n "). Three copies
+# of the template follow in the Definition (drwcensus r3, 9 ladder drawings, detail and section): the placed one
+# (label point right after it), an empty one, and one followed by u32 0 and the values in order (VLNAME VLLABEL
+# VLSCALE VLSCALEV: "DETAIL" "A" "SCALE" "4 : 1"; a section's "SECTION" "B-B").
+VIEW_LABEL_VARS = ("<VLNAME>", "<VLLABEL>", "<VLSCALE>", "<VLSCALEV>")
+
+
+def _cstring_at(data, p):
+    """(text, end) of the CString at p, or (None, p)."""
+    if data[p:p + 3] != b"\xff\xfe\xff" or data[p + 3] == 0xFF:
+        return None, p
+    n = data[p + 3]
+    try:
+        return data[p + 4:p + 4 + 2 * n].decode("utf-16-le"), p + 4 + 2 * n
+    except UnicodeDecodeError:
+        return None, p
+
+
+def _stored_axes(data, start, end):
+    """(direction, x_direction) of a model view whose orientation is the bare "*" (the model's current view, not a
+    named one): its 3 x 3 orientation matrix, stored after the text (drwcensus r8: RT1 L00 / L35 / A10 View3,
+    five equal copies from +4916; columns = view X, view Y, view direction). None unless every orthonormal
+    3 x 3 in the segment is the same matrix."""
+    found = set()
+    p = start
+    while p + 72 <= end:
+        m = struct.unpack_from("<9d", data, p)
+        if all(abs(x) <= 1.0 + 1e-9 for x in m):
+            rows = (m[0:3], m[3:6], m[6:9])
+            if all(abs(sum(x * x for x in r) - 1) < 1e-9 for r in rows) and all(
+                    abs(sum(a * b for a, b in zip(rows[i], rows[j]))) < 1e-9 for i, j in ((0, 1), (0, 2), (1, 2))):
+                found.add(tuple(round(x, 12) for x in m))
+        p += 1
+    if len(found) != 1:
+        return None
+    m = found.pop()
+    x_dir, y_dir, view_dir = (m[0], m[3], m[6]), (m[1], m[4], m[7]), (m[2], m[5], m[8])
+    cross = (view_dir[1] * x_dir[2] - view_dir[2] * x_dir[1], view_dir[2] * x_dir[0] - view_dir[0] * x_dir[2],
+             view_dir[0] * x_dir[1] - view_dir[1] * x_dir[0])      # Y = direction x X, as TechDraw takes it
+    if any(abs(a - b) > 1e-6 for a, b in zip(cross, y_dir)):
+        return None
+    return view_dir, x_dir
+
+
+def _view_labels(data):
+    """[(template, keywords text, label point offset, resolved text)] of the view-label notes, in file order."""
+    out, pending = [], []
+    for m in re.finditer("<VLNAME>".encode("utf-16-le"), data):
+        p = m.start() - 4
+        tpl, end = _cstring_at(data, p)
+        if not tpl or not tpl.startswith("<VLNAME>"):
+            continue
+        xy = _f(data, end, 2)
+        if (xy and data[end:end + 4] != b"\x00\x00\x00\x00" and data[end:end + 3] != b"\xff\xfe\xff"
+                and all(abs(c) <= 1.5 for c in xy) and any(abs(c) > 1e-6 for c in xy)):
+            # the placed copy (a section label can sit below the sheet: MkPin-L08-section B-B at y -16.7 mm)
+            pending.append((tpl, end))
+            continue
+        if data[end:end + 4] != b"\x00\x00\x00\x00" or not pending:
+            continue
+        values, q = [], end + 4
+        for _ in VIEW_LABEL_VARS:
+            v, q2 = _cstring_at(data, q)
+            if v is None:
+                break
+            values.append(v)
+            q = q2
+        if len(values) != len(VIEW_LABEL_VARS):
+            continue
+        k = next((i for i, (t, _e) in enumerate(pending) if t == tpl), None)
+        if k is None:
+            continue
+        t, at = pending.pop(k)
+        text = t
+        for var, val in zip(VIEW_LABEL_VARS, values):
+            text = text.replace(var, val)
+        blank = t
+        for var in VIEW_LABEL_VARS:
+            blank = blank.replace(var, "")
+        out.append((t, blank.replace("\r\n", "\n"), at, text.replace("\r\n", "\n")))
+    return out
+
+
 def _f(data, off, n=1):
     if off < 0 or off + 8 * n > len(data):
         return None
@@ -368,7 +452,7 @@ def read_streams(streams_get, source=""):
                     centre = _centre_record(data, at_settings, orient[0], width, height) if ASM_CENTRE else None
                     if centre:
                         rec.update(position=centre[:2], scale=centre[2], exact=True, centre_by="content")
-                d_x = ORIENTATIONS.get(orient[1])
+                d_x = ORIENTATIONS.get(orient[1]) or (_stored_axes(data, orient[0], end) if orient[1] == "*" else None)
                 if d_x:
                     rec["direction"], rec["x_direction"] = d_x
                 else:
@@ -446,11 +530,26 @@ def read_streams(streams_get, source=""):
     # follows the text; the second text copy of each note (no placement after it) is skipped.
     notes, used = [], {}
     blank = 0
+    labels = None
     for node in kw.findall("Note"):
         text = node.text or ""
         if not text:
             blank += 1   # fidelity R5: said in a warning below, not dropped silently
             continue
+        if not text.strip() and data.find(_cstring_bytes(text)) < 0:   # a detail / section view's label
+            if labels is None:
+                labels = _view_labels(data)
+            k = next((i for i, lb in enumerate(labels) if lb[1] == text), None)
+            if k is not None:
+                _t, _b, at, shown = labels.pop(k)
+                xy = _f(data, at, 2)
+                sheet = sheet_of(at) or active
+                note = {"text": shown, "position": tuple(xy), "record": at, "sheet": sheet, "exact": True,
+                        "view_label": True}
+                notes.append(note)
+                if sheet in by_sheet:
+                    by_sheet[sheet]["notes"].append(note)
+                continue
         pattern = _cstring_bytes(text)
         hit = data.find(pattern, used.get(text, -1) + 1)
         first = hit
@@ -495,8 +594,14 @@ def read_streams(streams_get, source=""):
             # fidelity R2: every dimension object in the archive must be shown or named in a warning
             try:
                 from .mfc import renumber
-                objs = renumber.walk(data).objects.values()
-                total = sum(1 for c, _o in objs if re.fullmatch(r"mo(Display[A-Za-z]*Dim|[A-Za-z]*DisplayDim)_c", c))
+                walked = renumber.walk(data)
+                # a section view's cut feature keeps its own end-condition dimensions (moSection_c > moEndSpec_c:
+                # distance / angle) with no value record and the label at 0, 0, i.e. not placed on the sheet
+                # (drwcensus r4: all 20 in the 296-drawing census), so they are not counted as dimensions not shown
+                inside = [(at, walked.ends[i]) for i, (c, at) in walked.objects.items() if c == "moEndSpec_c"]
+                total = sum(1 for c, at in walked.objects.values()
+                            if re.fullmatch(r"mo(Display[A-Za-z]*Dim|[A-Za-z]*DisplayDim)_c", c)
+                            and not any(s <= at < e for s, e in inside))
             except Exception:
                 total = None   # layout not walkable: the decoder's own list is all there is
             if total is not None and total > len(dims) + len(skipped):

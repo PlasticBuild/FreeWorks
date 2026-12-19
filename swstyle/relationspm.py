@@ -992,6 +992,29 @@ def _midline_keys(sketch, indices):
     return keys
 
 
+def _converted_line_name(sketch, c):
+    """SolidWorks (read 99, Convert Entities on a model face): a converted level or plumb line is listed as
+    Horizontal / Vertical, not On Edge. Mod/Sketcher/General FwConvertListsHV (default on); other
+    converted entities stay On Edge."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool("FwConvertListsHV", True):
+            return None
+        g = c.First if c.First >= 0 else c.Second
+        geo = sketch.Geometry[g]
+        if type(geo).__name__ != "LineSegment":
+            return None
+        d = geo.EndPoint - geo.StartPoint
+        if d.Length < 1e-9:
+            return None
+        if abs(d.y) <= 1e-7 * d.Length:
+            return "Horizontal"
+        if abs(d.x) <= 1e-7 * d.Length:
+            return "Vertical"
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:converted_line_name", _fw_err)
+    return None
+
+
 def _held_group(name):
     """(name prefix of the group, SolidWorks relation name) for a constraint that is part of
     one Offset Entities / On Edge relation (offsetentities, convertentities), else None."""
@@ -1024,6 +1047,7 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
     locks = _locks(sketch, constraints)
     in_locks = {j for indices, _ in locks.values() for j in indices}
     counts = {}
+    origin_points = set()
     out = []
     groups = {i: _pattern_of(c) for i, c in enumerate(constraints) if c.Name}
     patterns = {}
@@ -1055,6 +1079,8 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
             indices = tuple(j for j, o in enumerate(constraints) if o.Name.startswith(prefix))
             if base is None:            # a relation group: named as its relation
                 base = "Coradial" if prefix.startswith(GROUP_PREFIX + "C") else relation_name(sketch, c)
+            elif base == "On Edge":
+                base = _converted_line_name(sketch, constraints[indices[0]]) or base
             if i != indices[0]:
                 continue        # one row for the whole group, at its first member
             keys = []
@@ -1092,6 +1118,25 @@ def existing_relations(sketch, items, everything=False, any_of=False, where=None
         counts[base] = number + 1
         if covered(keys):
             out.append((indices, "%s%d" % (base, number)))
+        if base in ("Horizontal", "Vertical") and c.Name and c.Name.startswith("FWOnEdge_"):
+            # read 99: a converted corner on the sketch origin is listed as its own Coincident
+            for j in indices:
+                o = constraints[j]
+                if o.Type != "Coincident" or o.First < 0:
+                    continue
+                pk = _ref(o.First, int(o.FirstPos))
+                if origin_points:
+                    break               # one corner sits on the origin: one row (the lines meet there)
+                try:
+                    at = sketch.getPoint(o.First, int(o.FirstPos))
+                except Exception:
+                    continue
+                if abs(at.x) < 1e-7 and abs(at.y) < 1e-7:
+                    origin_points.add(pk)
+                    n = counts.get("Coincident", 0)
+                    counts["Coincident"] = n + 1
+                    if covered([pk]):
+                        out.append(((j,), "Coincident%d" % n))
     return out
 
 
@@ -1311,6 +1356,14 @@ def external_references(sketch):
                 other = False
             out[-3 - k] = (obj, sub, found, other)
             k += 1
+    try:
+        from . import persistrefs       # (post-release) its pattern copy is gone: FreeCAD's name is another copy's
+        if persistrefs.ext_guard_on():
+            for i in persistrefs.lost_externals(sketch):
+                if i in out:
+                    out[i] = (out[i][0], out[i][1], False, out[i][3])
+    except Exception as _fw_err:
+        _fw_log("relationspm.py:lost_ext", _fw_err)
     return out
 
 

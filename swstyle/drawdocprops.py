@@ -195,6 +195,26 @@ TD_DIMENSIONS = "User parameter:BaseApp/Preferences/Mod/TechDraw/Dimensions"
 DUAL_TOL_PRECISIONS = ("Same as nominal", "0", ".1", ".12", ".123")
 
 
+def _read051():
+    try:
+        from . import optionspages
+        return optionspages.read051()
+    except Exception:
+        return False
+
+
+LOC_TEXTS = ("Sheet", "Zone", "None")
+LOC_SIZES = ("Tight Fit", "1 Character", "2 Characters", "3 Characters", "4 Characters", "5 Characters")
+
+
+def _location_label_sw():
+    try:
+        from . import drawannot
+        return drawannot.location_label_sw()
+    except Exception:
+        return False
+
+
 def S(key, text, kind, default, more=None):
     return {"key": key, "text": text, "kind": kind, "default": default, "more": more}
 
@@ -272,9 +292,18 @@ def pages():
          []),
         ("Datums", [("Datum feature display type", [
             S("datum_frame", "Frame style", "combo", "Square", DA.DATUM_FRAMES),
-            S("datum_leader", "Leader style", "combo", "Filled triangle", DA.DATUM_LEADERS)])], []),
+            S("datum_leader", "Leader style", "combo", "Filled triangle", DA.DATUM_LEADERS)])] + ([
+            # docprops051 (SOLIDWORKS 2024 read): Datum features > Next label, the letter of the next datum symbol
+            ("Datum features", [S(ROW + "Datums:Next label", "Next label", "text", "A")])] if _read051() else []), []),
         ("Geometric Tolerances", [("Leader", [S("pm:Geometric Tolerance:SWAnnotArrow", "Leader style", "combo",
                                                  "Filled arrow", ("Filled arrow", "Open arrow", "Dot", "Filled triangle", "None"))])], []),
+    ] + ([
+        # loclabel r1 (SOLIDWORKS 2024 read): Annotations > Location Label
+        ("Location Label", [("Text", [S("loc_upper", "Upper", "combo", "Sheet", LOC_TEXTS),
+                                      S("loc_lower", "Lower", "combo", "Zone", LOC_TEXTS),
+                                      S("loc_same", "Don't add same sheet number", "bool", True)]),
+                            ("Style", [S("loc_size", "Size", "combo", "2 Characters", LOC_SIZES)])], []),
+    ] if _location_label_sw() else []) + [
         ("Notes", [(None, [S("pm:Note:SWNoteFontSize", "Font height", "num", 3.5, (0.5, 50.0, "mm")),
                            S("pm:Note:SWNoteUpper", "All uppercase", "bool", False),
                            S("note_align", "Text alignment", "combo", "Left", NOTE_ALIGNS)]),
@@ -336,7 +365,7 @@ def pages():
         ("Centerlines", [S("cl_over", "Extension", "num", 2.0, (0.0, 50.0, "mm"))]),
     ], [])
     tables = ("Tables", [("Text", [S("tbl_height", "Font height", "num", 3.5, (0.5, 50.0, "mm"))]),
-                         ("Border", [S("tbl_line", "Line thickness", "combo", "0.35mm", THICK),
+                         ("Border", [S("tbl_line", "Line thickness", "combo", "0.18mm", THICK),     # SW: 0.0071 in
                                      S("tbl_box", "Box thickness", "combo", "Thin", THICKNESS_NAMES),
                                      S("tbl_grid", "Grid thickness", "combo", "Thin", THICKNESS_NAMES)])], [
         ("Bill of Materials", [(None, [S("bom_noqty", "Do not add QTY next to configuration name", "bool", False),
@@ -344,12 +373,24 @@ def pages():
                                        S("bom_missing", "Missing component", "combo", MISSING[0], MISSING)])], []),
         ("Hole", [(None, [S("hole_alpha", "Alpha/numerical control", "combo", HOLE_CONTROL[0], HOLE_CONTROL),
                           S("hole_origin", "Origin indicator", "combo", ORIGIN_MARKS[0], ORIGIN_MARKS)])], []),
+    ] + ([
+        # docprops051: Tables > Punch (SOLIDWORKS 2024 read): what the Punch Table and its tags use
+        ("Punch", [("Location precision", [S("punch_prec", "Precision", "combo", ".12", PRECISIONS)]),
+                   ("Alpha/numerical control", [S("punch_alpha", "Tags", "combo", HOLE_CONTROL[0], HOLE_CONTROL)]),
+                   ("Tag angle/offset from profile center", [
+                       S("punch_tag_angle", "Angle", "num", 45.0, (-360.0, 360.0, "\u00b0")),
+                       S("punch_tag_offset", "Offset", "num", 7.874, (0.0, 100.0, "mm"))])], []),
+    ] if _read051() else []) + [
         ("Revision", [("Revision symbol shapes", [S("rev_shape", "Shape", "combo", "Triangle", REV_SHAPES)]),
                       ("Alpha/numerical control", [S("rev_control", "Start with", "combo", REV_CONTROL[0],
                                                      REV_CONTROL)]),
                       ("Multi-sheet style", [S("rev_multi", "Style", "combo", REV_MULTI[0], REV_MULTI)]),
                       (None, [S("pm:Revision Table:SWRevAutoSymbol", "Enable symbol when adding new revision", "bool",
                                 True)])], []),
+    ] + ([
+        # weldqty r1 (SOLIDWORKS 2024 read): Tables > Weld
+        ("Weld", [(None, [S("weld_both_one", "Set the quantity of 'Both Sides' weld bead as 1", "bool", False)])], []),
+    ] if _read051() else []) + [
     ] + [(p, _part_rows(p), []) for p in TABLE_SUBS])
     views = ("Views", [   # SolidWorks: Views, with a page for each view type under it
         (None, [S("lbl_on", "Display labels under new views", "bool", True)]),
@@ -391,7 +432,12 @@ def pages():
                          True)]),
         ("Display data", [S("save_tess", "Save tessellated data for drawings with shaded and draft quality views",
                             "bool", True)]),
-    ], [])
+    ] + ([
+        # docprops051 (SOLIDWORKS 2024 read): rows the drawing already uses
+        (None, [S(ROW + "Detailing:Hide dangling dimensions and annotations", "Hide dangling dimensions and annotations",
+                  "bool", False)]),
+        ("View break lines", [S("vb_gap", "Gap", "num", 10.0, (0.1, 1000.0, "mm"))]),
+    ] if _read051() else []), [])
     sheets = ("Drawing Sheets", [("Sheet format/size", [
         S("sheet_own", "Use different sheet format for new sheets", "bool", False),
         S("sheet_format", "Sheet format", "combo", "A (ANSI) Landscape", _sheet_names())]),
@@ -920,6 +966,136 @@ def _upper_spec(spec):
     return "".join(p if i % 2 else upper_text(p) for i, p in enumerate(parts))
 
 
+upper_spec = _upper_spec        # public name (dimtextsave's settle re-record compares with it)
+
+
+# ------------------------------------------------------------------ notelook r1
+NOTE_TYPES = ("TechDraw::DrawViewAnnotation", "TechDraw::DrawViewBalloon", "TechDraw::DrawLeaderLine")
+LEADER_MM = 0.18                # SOLIDWORKS ISO note / balloon leader thickness (SW read drwlook055: 0.0071 in)
+
+
+def _note_look_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("DocPropsNoteLook", True)
+    except Exception:
+        return True
+
+
+def _td_label_defaults():
+    """(font, size mm, leader width mm) TechDraw gives a new note, balloon and leader."""
+    font, size = "osifont", 5.0
+    try:
+        g = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/Labels")
+        font = g.GetString("LabelFont", "osifont") or "osifont"
+        size = g.GetFloat("LabelSize", 5.0) or 5.0
+    except Exception as _fw_err:
+        _fw_log("drawdocprops.py:notelook defaults", _fw_err)
+    return font, float(size), 0.35
+
+
+def _mm(q):
+    return float(getattr(q, "Value", q))
+
+
+def apply_note_look(obj, v):
+    """notelook r1: a note, balloon or leader that still has TechDraw's own look (osifont 5 mm, 0.35 mm leader) takes
+    the drawing's annotation font and height and a thin leader, as in SOLIDWORKS (Document Properties > Annotations:
+    ISO Century Gothic 3.5 mm, leaders 0.18 mm; SW read drwlook055). A font, size or width set on the item itself
+    (by the file or the user) is kept. Switch Mod/FreeWorks DocPropsNoteLook (on)."""
+    if not _note_look_on():
+        return
+    font0, size0, width0 = _td_label_defaults()
+    font, size = v.get("ann_font") or "", v.get("ann_height")
+    vo = getattr(obj, "ViewObject", None)
+    tid = obj.TypeId
+    if tid == "TechDraw::DrawViewAnnotation":
+        if font and (obj.Font or "") in (font0, "osifont") and obj.Font != font:
+            obj.Font = font
+        if size and abs(_mm(obj.TextSize) - size0) < 1e-6 and abs(size - size0) > 1e-6:
+            obj.TextSize = float(size)
+        return
+    if vo is None:
+        return
+    if tid == "TechDraw::DrawViewBalloon":
+        if font and hasattr(vo, "Font") and (vo.Font or "") in (font0, "osifont") and vo.Font != font:
+            vo.Font = font
+        if size and hasattr(vo, "Fontsize") and abs(_mm(vo.Fontsize) - size0) < 1e-6 and abs(size - size0) > 1e-6:
+            vo.Fontsize = float(size)
+        try:
+            apply_balloon_size(obj)
+        except Exception as _fw_err:
+            _fw_log("drawdocprops.py:balloon size", _fw_err)
+    if hasattr(vo, "LineWidth") and abs(_mm(vo.LineWidth) - width0) < 1e-6:
+        vo.LineWidth = LEADER_MM
+
+
+BALLOON_DIA_MM = 10.16          # SOLIDWORKS balloon circle, "2 Characters" (SW read drwlook055: 0.400 in)
+
+
+def _balloon_size_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("DocPropsBalloonSize", True)
+    except Exception:
+        return True
+
+
+def balloon_text_radius(text, font, size_mm):
+    """The radius (mm) TechDraw 26.3 gives a circular balloon at ShapeScale 1: half the diagonal of its label's box.
+    The label font is sized so its capital height is the font size (QGIView::exactFontSize), and the label box has
+    TechDraw's 4-unit text margin on each side (Rez: 10 scene units per mm). Measured on 26.3: 1, 12, 123, A1 within
+    0.1 mm of this."""
+    import math
+    px = max(1, int(round(float(size_mm) * 10.0)))
+    f = QtGui.QFont(font or "osifont")
+    f.setPixelSize(px)
+    cap = QtGui.QFontMetricsF(f).capHeight() or px * 0.7
+    f.setPixelSize(max(1, int(round(px * px / cap))))
+    fm = QtGui.QFontMetricsF(f)
+    w = fm.horizontalAdvance(text or " ")
+    return math.hypot(w / 2.0 + 4.0, fm.height() / 2.0 + 4.0) / 10.0
+
+
+def apply_balloon_size(b):
+    """balloonsize r1: a circular balloon that still has ShapeScale 1 is drawn at SOLIDWORKS' "2 Characters" circle
+    (10.16 mm) when its text fits; longer text keeps TechDraw's tight circle (SOLIDWORKS grows it too).
+    Switch Mod/FreeWorks DocPropsBalloonSize (on)."""
+    if not _balloon_size_on() or getattr(b, "BubbleShape", "") != "Circular":
+        return
+    if abs(float(getattr(b, "ShapeScale", 1.0)) - 1.0) > 1e-9:
+        return
+    vo = getattr(b, "ViewObject", None)
+    if vo is None or not hasattr(vo, "Fontsize"):
+        return
+    a = balloon_text_radius(str(b.Text or ""), getattr(vo, "Font", ""), _mm(vo.Fontsize))
+    k = (BALLOON_DIA_MM / 2.0) / a if a > 0 else 1.0
+    if k > 1.0 + 1e-6:
+        b.ShapeScale = round(k, 4)
+
+
+def _note_look_later(dname, name):
+    try:
+        doc = App.getDocument(dname)
+        obj = doc.getObject(name)
+        if obj is not None:
+            apply_note_look(obj, dict(defaults(), **stored(doc)))
+    except Exception as error:
+        _fw_log("drawdocprops.py:notelook", error)
+
+
+def _own_tolerance(dim):
+    """drwwait r2: True when dim shows a tolerance or a basic box that Document Properties did not give it, so its text
+    is not "the plain value" to restyle. A SOLIDWORKS drawing's dimensions are made with the file's tolerances while
+    it opens; restyling them to the document's tolerance (None) dropped those in the GUI (headless never restyles).
+    Switch Mod/FreeWorks DocPropsKeepOwnTolerance (on)."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("DocPropsKeepOwnTolerance", True):
+            return False
+        return bool(dim.TheoreticalExact or getattr(dim, "ArbitraryTolerances", False)
+                    or abs(float(dim.OverTolerance)) > 1e-12 or abs(float(dim.UnderTolerance)) > 1e-12)
+    except Exception:
+        return False
+
+
 def apply_dimension(dim, v):
     """The document's dimension settings on dim (its value text only while it is still the plain value and has
     no options of its own from the Dimension PM)."""
@@ -968,6 +1144,8 @@ def apply_dimension(dim, v):
             _fw_log("drawdocprops.py:follow precision", _fw_err)
         return
     plain = PLAIN.match(dim.FormatSpec or "")
+    if plain and getattr(dim, "SWDocDefaults", "") != "1" and _own_tolerance(dim):
+        plain = None        # drwwait r2: its tolerance is its own (read from the file, or set in TechDraw): kept
     if plain:
         if "SWDocPrefix" not in dim.PropertiesList:
             dim.addProperty("App::PropertyString", "SWDocPrefix", "FreeCAD", "the sign before the value (diameter, radius)")
@@ -1056,14 +1234,30 @@ TEXT_DEFAULTS = {"Diameter": "Broken leader, horizontal text", "Radius": "Broken
                  "Angle": "Solid leader, aligned text", "Linear": "Solid leader, aligned text"}
 
 
+# isodims r1: SOLIDWORKS' ISO default draws diameter and radius text along a straight leader with no shoulder
+# (SW read drwlook055, item 8: "single straight leader ... text at the far end, no shoulder", aligned)
+TEXT_DEFAULTS_ISO = dict(TEXT_DEFAULTS, Diameter="Solid leader, aligned text", Radius="Solid leader, aligned text")
+
+
+def text_default(page, standard):
+    """The Text position a dimension type has until its row is set: ANSI's, or ISO's for the other standards.
+    Switch Mod/FreeWorks DocPropsIsoTextDefaults (on; off = ANSI's for every standard, as before)."""
+    try:
+        iso = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("DocPropsIsoTextDefaults", True)
+    except Exception:
+        iso = True
+    return (TEXT_DEFAULTS_ISO if iso and standard and standard != "ANSI" else TEXT_DEFAULTS)[page]
+
+
 def text_position(dim, vo, standard):
     """Document Properties > Dimensions > <type> > Text position (and Diameter's Display second outside arrow)
     as TechDraw's dimension style. Linear and Angle keep the standard's style unless their row was changed."""
     if getattr(dim, "SWTextPosition", ""):
         return                                   # the dimension's own Custom Text Position
     page = TEXT_PAGES.get(dim.Type, "Linear")
-    want = row(dim.Document, page, "Text position", TEXT_DEFAULTS[page])
-    if page in ("Linear", "Angle") and want == TEXT_DEFAULTS[page]:
+    default = text_default(page, standard)
+    want = row(dim.Document, page, "Text position", default)
+    if page in ("Linear", "Angle") and want == default:
         pass
     elif want == "Broken leader, horizontal text":
         vo.StandardAndStyle = "ASME Referencing" if standard == "ANSI" else "ISO Referencing"
@@ -1139,6 +1333,8 @@ def apply_all(doc):
                 apply_table(o, v)
             elif o.TypeId == "TechDraw::DrawViewSymbol" and getattr(o, "SWAnnotation", ""):
                 apply_annotation(o, v)
+            elif o.TypeId in NOTE_TYPES:
+                apply_note_look(o, v)
             elif LINE_FONT_MORE and o.TypeId == "TechDraw::DrawGeomHatch":
                 hatch_weight(o, v)
         except Exception as error:
@@ -1764,6 +1960,8 @@ class _Observer:
         if tid in ("TechDraw::DrawViewDimension", "TechDraw::DrawViewBalloon") or \
                 (LAYER_PER_TYPE and tid in ("TechDraw::DrawViewSymbol", "TechDraw::DrawViewSpreadsheet")):
             QtCore.QTimer.singleShot(0, lambda n=obj.Name, dn=doc.Name: _on_current_layer(dn, n))
+        if tid in NOTE_TYPES and stored(doc):          # notelook r1: a new note, balloon or leader
+            QtCore.QTimer.singleShot(0, lambda n=obj.Name, dn=doc.Name: _note_look_later(dn, n))
         if LINE_FONT_MORE and tid == "TechDraw::DrawGeomHatch" and stored(doc):     # a new area hatch
             QtCore.QTimer.singleShot(0, lambda n=obj.Name, dn=doc.Name: _line_font_later(dn, n))
         if tid not in ("TechDraw::DrawViewDimension", "TechDraw::DrawViewSpreadsheet", "TechDraw::DrawViewPart",
@@ -2062,7 +2260,7 @@ def show_last_pictures(doc):
             if page is None:
                 continue
             _head, svg = pic.split("|", 1)
-            scene = TechDrawGui.getSceneForPage(page)
+            scene = _tdscene().scene_for_page(page)
             if scene is None:
                 continue
             if any(str(it.data(1) or "") == "SWLastPicture:" + v.Name for it in scene.items()):
@@ -3338,3 +3536,9 @@ def register():
         if name not in Gui.listCommands():
             Gui.addCommand(name, _Command(name))
     start()
+
+
+def _tdscene():
+    """tdscene r1: TechDraw's sheet scene, with the FreeCAD 26.3 fallback (getSceneForPage fails to wrap there)."""
+    from . import tdscene
+    return tdscene

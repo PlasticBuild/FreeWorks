@@ -136,6 +136,9 @@ RELATIONS_SNAPS = ("Relations/Snaps", [
         Bool(SNAP, "FwAutoOffBareRectangle", True, "Rectangles add no relations of their own with Automatic relations off",
              "With Automatic relations off, a rectangle or parallelogram is placed with no Horizontal, "
              "Vertical, Parallel, Perpendicular or Equal on its sides. The corners still join"),
+        Bool(SNAP, "FwAutoOffBareCenterPoint", True, "Center Rectangle's center point stays free with Automatic relations off",
+             "As SolidWorks: with Automatic relations off the center point gets no relation to the construction "
+             "diagonals. Off: it stays on them"),
         Bool(SNAP, "FwTangentArcAutomatic", True, "Tangent arc's tangency is an automatic relation",
              "Holding Ctrl at the tangent arc's end click leaves out its Tangent; the arc still starts "
              "at the end point", needs="FwCtrlSuppressesAllRelations", indent=True),
@@ -276,11 +279,11 @@ SKETCH = ("Sketch", [
              "Center Rectangle: center point Coincident with both diagonals",
              "The center point gets a Coincident with each construction diagonal. "
              "Off: it sits at the Midpoint of one diagonal"),
-        Bool(GENERAL, "FwEllipseAxisEndCoincident", False,
+        Bool(GENERAL, "FwEllipseAxisEndCoincident", True,
              "Ellipse: an axis end placed on a point stays at that point",
              "Placing an ellipse's first axis end on an existing point makes the point Coincident with the "
              "axis end, so it stays there when the ellipse moves. Off: the point lies on the ellipse and can slide along it"),
-        Bool(GENERAL, "FwSlotAlignCenterline", False,
+        Bool(GENERAL, "FwSlotAlignCenterline", True,
              "Slots: Horizontal or Vertical goes on the centerline",
              "A straight slot drawn level or upright gets its Horizontal or Vertical on the construction "
              "centerline. Off: on a side line"),
@@ -291,7 +294,7 @@ SKETCH = ("Sketch", [
              "Sketch Fillet keeps only constrained corners",
              "Keep constrained corners leaves a corner point only where the corner has dimensions or "
              "relations; cleared, a corner with dimensions or relations asks before they are deleted"),
-        Bool(GENERAL, "FwFilletEqualChain", False,
+        Bool(GENERAL, "FwFilletEqualChain", True,
              "Sketch Fillet ties each fillet Equal to the one before",
              "Filleting several corners at once makes each fillet Equal to the previous one (Equal1 to Equal2, "
              "Equal2 to Equal3). Off: every fillet is Equal to the first"),
@@ -612,8 +615,11 @@ SW_SNAPS_ON = (
     "FwIntersectionOnAxisLine", "FwPartialEllipseEnds", "FwSnapModelCurves", "FwInferenceLinesSW2024",
     "FwTangentSnapCurves", "FwThreePointArcTangent", "FwQuickParallelLevelLines",
     "FwAutoOffBareRectangle", "FwTangentArcAutomatic",   # SW GUI read 02 (G3/G5/G6, G10b)
+    "FwAutoOffBareCenterPoint",   # autorel r1: SW GUI read 02 G5 (Center Rectangle, auto off: no centre relations)
 )
-SW_GENERAL_ON = ("FwRelationsOneRow", "FwCenterRectOnDiagonals")   # FwCenterRectOnDiagonals: SW GUI read 02 G23   # Sketch page rows that match SolidWorks, same rule
+SW_GENERAL_ON = ("FwRelationsOneRow", "FwCenterRectOnDiagonals",
+                 "FwSlotAlignCenterline", "FwEllipseAxisEndCoincident",   # autorel r1: SW GUI read 02 G8/G25, G24
+                 "FwLineCloseKeepsTool", "FwFilletEqualChain")   # autorel r2: SW GUI read 03 T3, sw-snap-02 t15   # FwCenterRectOnDiagonals: SW GUI read 02 G23   # Sketch page rows that match SolidWorks, same rule
 
 
 def _sw_snaps_on():
@@ -624,6 +630,25 @@ def _sw_snaps_on():
         for key in keys:
             if grp.GetBool(key, True) != grp.GetBool(key, False):   # no stored value
                 grp.SetBool(key, True)
+
+
+# autorel r3/r4: the four Sketch rows that autorel r1/r2 turned on (SW GUI read 02 G8/G25/G24, read 03 T3,
+# sw-snap-02 t15) were off by default before. r3 dropped a stored False once, on the belief that Preferences OK
+# stores every row. It does not: every published 0.5.x (v0.5.0-rc1 .. v0.5.3, 0.5.4) writes a row only when its box
+# was changed on the page (Setting.save -> changed()), and FreeCAD's own dialog stores nothing for these plain
+# check boxes (checked on 26.3: all pages visited + OK on 0.5.4 stores none of the four). So a stored False is
+# always the user's own choice and is kept (r4); a row never touched has no stored value and _sw_snaps_on turns it
+# on. The marker is still set, so a later version can tell this profile was seen.
+AUTOREL_ROWS = ("FwSlotAlignCenterline", "FwEllipseAxisEndCoincident", "FwLineCloseKeepsTool", "FwFilletEqualChain")
+AUTOREL_SET = "AutorelDefaultsSet"   # in the look's own group
+
+
+def _autorel_once():
+    from . import paths
+    own = paths.params()
+    if own.GetBool(AUTOREL_SET, False):
+        return
+    own.SetBool(AUTOREL_SET, True)
 
 
 SNAP_RADIUS_RESET = "SnapRadiusReset1"   # in Mod/Sketcher/Snap: the 8 px to 5 px move is done
@@ -644,6 +669,10 @@ def _snap_radius_once():
 
 def register():
     """Adds the two pages and the command. Call once while FreeCAD starts."""
+    try:
+        _autorel_once()      # before _sw_snaps_on: a dropped old-default False is then stored True
+    except Exception as error:
+        App.Console.PrintWarning("FreeCAD: sketch relation defaults not moved: %s\n" % error)
     try:
         _sw_snaps_on()
     except Exception as error:

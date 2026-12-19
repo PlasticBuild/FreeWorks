@@ -13,6 +13,12 @@ own words; SolidWorks' help texts are not copied.
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -195,18 +201,80 @@ def _tidy_bar(label):
         _place_before(bar, label, info)
 
 
-def _place_before(bar, label, info):
-    order = []
+def _layout_safe():
+    """itemat-safe r1 switch: Mod/FreeWorks LayoutItemSafe (default on). Off = the old itemAt walk."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("LayoutItemSafe", True)
+    except Exception:
+        return True
+
+
+def _bar_order(bar):
+    """The status bar's widgets in its own order (the index insertPermanentWidget counts in).
+    itemat-safe r1: QStatusBar rebuilds its inner layouts on every add/remove, and every itemAt() leaves a
+    QLayoutItem wrapper behind (PySide keeps it with the layout) that later aliases another Qt object (the
+    statusslots crash on 26.3). No item is asked for: each of the bar's widgets is placed by QLayout.indexOf()
+    in the layout that holds it (layouts are QObjects, so their wrappers die with them), the nested layouts by
+    their own indexOf() in their parent layout. Layout order, as Qt draws it."""
     lay = bar.layout()
-    stack = [lay] if lay is not None else []
-    while stack:
-        sub = stack.pop(0)
-        for i in range(sub.count()):
-            item = sub.itemAt(i)
-            if item.widget() is not None:
-                order.append(item.widget())
-            elif item.layout() is not None:
-                stack.insert(0, item.layout())
+    if not _layout_safe():
+        order = []
+        stack = [lay] if lay is not None else []
+        while stack:
+            sub = stack.pop(0)
+            for i in range(sub.count()):
+                item = sub.itemAt(i)
+                if item.widget() is not None:
+                    order.append(item.widget())
+                elif item.layout() is not None:
+                    stack.insert(0, item.layout())
+        return order
+    if not isinstance(lay, QtWidgets.QLayout) or not _valid(lay):
+        return _bar_order_by_x(bar)
+    try:
+        layouts = [lay] + [x for x in lay.findChildren(QtWidgets.QLayout) if _valid(x)]
+
+        def place(w):
+            for sub in layouts:
+                i = sub.indexOf(w)
+                if i >= 0:
+                    path = [i]
+                    cur = sub
+                    while cur is not lay:
+                        up = cur.parent()
+                        if not isinstance(up, QtWidgets.QLayout):
+                            return None
+                        path.insert(0, up.indexOf(cur))
+                        cur = up
+                    return path
+            return None
+        placed = []
+        for w in bar.findChildren(QtWidgets.QWidget):       # not only direct children: FreeCAD 26.3 nests them
+            key = place(w)
+            if key is not None:
+                placed.append((key, w))
+        placed.sort(key=lambda kw: kw[0])
+        return [w for _key, w in placed]
+    except RuntimeError:
+        return _bar_order_by_x(bar)
+
+
+def _valid(obj):
+    try:
+        import shiboken6
+        return shiboken6.isValid(obj)
+    except Exception:
+        return True
+
+
+def _bar_order_by_x(bar):
+    """Fallback order: the bar's own widgets left to right (shown first, hidden ones after, as they lie)."""
+    ws = [w for w in bar.findChildren(QtWidgets.QWidget, "", QtCore.Qt.FindDirectChildrenOnly) if w.isWindow() is False]
+    return sorted(ws, key=lambda w: (w.isHidden(), w.x()))
+
+
+def _place_before(bar, label, info):
+    order = _bar_order(bar)
     order = [w for w in order if not isinstance(w, QtWidgets.QSizeGrip) and w is not label]
     if info not in order:
         return
@@ -253,17 +321,7 @@ def _move_readout(bar):
         timer.start()
         _STATE["readout_timer"] = timer
         # the status bar's widgets in its own order (the index insertPermanentWidget counts in)
-        order = []
-        stack = [bar.layout()]
-        while stack:
-            lay = stack.pop(0)
-            for i in range(lay.count()):
-                item = lay.itemAt(i)
-                if item.widget() is not None:
-                    order.append(item.widget())
-                elif item.layout() is not None:
-                    stack.insert(0, item.layout())
-        order = [w for w in order if not isinstance(w, QtWidgets.QSizeGrip)]
+        order = [w for w in _bar_order(bar) if not isinstance(w, QtWidgets.QSizeGrip)]
         info = bar.findChild(QtWidgets.QWidget, "SWStatusInfo")
         index = order.index(info) if info in order else -1
         bar.insertPermanentWidget(index, label, 0)
@@ -285,7 +343,7 @@ def install():
     if "filter" in _STATE:
         return
     for ms in (0, 3000, 15000):         # FreeCAD may set up its status bar after the add-on starts
-        QtCore.QTimer.singleShot(ms, _hook_bar)
+        _startq().later(ms, _hook_bar)
     app = QtWidgets.QApplication.instance()
     if app is None:
         return

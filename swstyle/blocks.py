@@ -1811,6 +1811,22 @@ def _vertex_of(sketch, geo, pos):
     return None
 
 
+
+def _sketch_leaf(sub):
+    """The element of a raw (mode 0) sketch pick name: FreeCAD 1.1.4 and 26.3 name a picked sketch line
+    'Sketch.;g1.edge1' and a point ';g4v1.vertex6' in sketch edit; this gives 'Edge1', 'Vertex6' like the
+    resolved name (pickname r2). Switch Mod/FreeWorks SketchPickResolved."""
+    leaf = str(sub).split(".")[-1]
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SketchPickResolved", True):
+            return leaf
+    except Exception:
+        pass
+    for low, cap in (("edge", "Edge"), ("vertex", "Vertex")):
+        if leaf.startswith(low) and leaf[len(low):].isdigit():
+            return cap + leaf[len(low):]
+    return leaf
+
 def _select_whole(sketch, rec):
     """SolidWorks: a click on one entity of a block picks the block: all its entities light up
     (fix67)."""
@@ -1819,6 +1835,7 @@ def _select_whole(sketch, rec):
         have = set()
         for o in Gui.Selection.getSelectionEx(sketch.Document.Name, 0):
             have.update(o.SubElementNames)
+            have.update("." + _sketch_leaf(n) for n in o.SubElementNames)
         for g in geos:
             sub = "Edge%d" % (g + 1)
             if sub not in have and not any(h.endswith("." + sub) for h in have):

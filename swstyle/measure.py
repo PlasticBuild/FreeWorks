@@ -803,6 +803,18 @@ CALLOUT_FILL = (255, 255, 225)      # pale callout fill, the colour of SolidWork
 CALLOUT_EDGE = (96, 96, 96)
 CALLOUT_INK = (0, 0, 0)
 _LABEL_IMAGES = {}                  # (text, scale) -> (w, h, bytes): pivy cannot read an SoSFImage back
+# SolidWorks 2024 read (93), Measure on one edge: the callout on the model is a white two-cell box
+# "Length: | 0.98in" with a black edge, and a dark leader with a small open circle at each end.
+# Switch Mod/FreeWorks MeasureCalloutSW (default on; off = the pale one-cell callout, orange leader).
+SW_CALLOUT_EDGE = (0, 0, 0)
+SW_LEADER = (0.1, 0.1, 0.1)
+
+
+def sw_callout():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("MeasureCalloutSW", True)
+    except Exception:
+        return True
 
 
 def _label_scale():
@@ -813,10 +825,12 @@ def _label_scale():
         return 1.0
 
 
-def label_image(text, scale=None):
-    """(width, height, RGBA bytes bottom row first) of a boxed callout holding text."""
+def label_image(text, scale=None, cells=False):
+    """(width, height, RGBA bytes bottom row first) of a boxed callout holding text.
+    cells: a one-line "Name: value" drawn as SolidWorks' white two-cell box."""
     scale = _label_scale() if scale is None else scale
-    key = (text, scale)
+    cells = bool(cells) and "\n" not in text and ": " in text
+    key = (text, scale, cells)
     if key in _LABEL_IMAGES:
         return _LABEL_IMAGES[key]
     font = QtGui.QFont(QtWidgets.QApplication.font())
@@ -824,7 +838,9 @@ def label_image(text, scale=None):
     font.setStyleHint(QtGui.QFont.SansSerif)
     metrics = QtGui.QFontMetrics(font)
     pad_x, pad_y = int(round(5 * scale)), int(round(2 * scale))
-    rows = [line.partition(": ") for line in text.splitlines()] if "\n" in text else []
+    rows = [line.partition(": ") for line in text.splitlines()] if ("\n" in text or cells) else []
+    if cells:
+        rows = [(k + ":", _, v) for k, _, v in rows]
     row_h = metrics.height() + 2 * pad_y
     if rows:
         split = max(metrics.horizontalAdvance(k) for k, _, v in rows) + 2 * pad_x + 1
@@ -838,14 +854,14 @@ def label_image(text, scale=None):
     painter = QtGui.QPainter(img)
     try:
         painter.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
-        pen = QtGui.QPen(QtGui.QColor(*CALLOUT_EDGE))
+        pen = QtGui.QPen(QtGui.QColor(*(SW_CALLOUT_EDGE if cells else CALLOUT_EDGE)))
         pen.setWidth(max(1, int(round(scale))))
         painter.setPen(pen)
         painter.drawRect(0, 0, w - 1, h - 1)
         painter.setPen(QtGui.QColor(*CALLOUT_INK))
         painter.setFont(font)
         if rows:
-            painter.setPen(QtGui.QColor(172, 172, 172))
+            painter.setPen(QtGui.QColor(*((0, 0, 0) if cells else (172, 172, 172))))
             painter.drawLine(split, 1, split, h - 2)
             for i in range(1, len(rows)):
                 painter.drawLine(1, i * row_h + 1, w - 2, i * row_h + 1)
@@ -859,6 +875,18 @@ def label_image(text, scale=None):
             painter.drawText(QtCore.QRect(0, 0, w, h), QtCore.Qt.AlignCenter, text)
     finally:
         painter.end()
+    if cells and rows:
+        # SolidWorks' leader meets the box at the line between its two cells: put that line in the
+        # middle of a wider see-through image, which label_node centres on the leader's end.
+        half = max(split, w - split)
+        wide = QtGui.QImage(2 * half, h, QtGui.QImage.Format_RGBA8888)
+        wide.fill(QtGui.QColor(0, 0, 0, 0))
+        p2 = QtGui.QPainter(wide)
+        try:
+            p2.drawImage(half - split, 0, img)
+        finally:
+            p2.end()
+        img, w = wide, 2 * half
     img = img.mirrored(False, True)      # Coin images start at the bottom row
     bits = img.constBits()
     try:
@@ -878,16 +906,18 @@ def label_image(text, scale=None):
     return w, h, data
 
 
-def label_node(text, centred=False):
+def label_node(text, centred=False, cells=False):
     """A screen-aligned callout box for the current translation (left-bottom corner, or centred)."""
     from pivy import coin
-    w, h, data = label_image(text)
+    w, h, data = label_image(text, cells=cells)
     node = coin.SoImage()
     node.setName("SWMeasureLabel")
     node.image.setValue(coin.SbVec2s(w, h), 4, data)
     if centred:
         node.horAlignment = coin.SoImage.CENTER
         node.vertAlignment = coin.SoImage.HALF
+    elif cells and "\n" not in text and ": " in text:
+        node.horAlignment = coin.SoImage.CENTER
     return node
 
 
@@ -952,17 +982,22 @@ class _Drawing:
             sep.setName("SWMeasureCallout")
             colour = coin.SoBaseColor()
             table = "\n" in text
-            colour.rgb.setValue(*((0.5, 0.5, 0.5) if table else (0.9, 0.45, 0.0)))
+            sw = sw_callout() and not table
+            colour.rgb.setValue(*((0.5, 0.5, 0.5) if table else (SW_LEADER if sw else (0.9, 0.45, 0.0))))
             sep.addChild(colour)
             end = at + (self._table_offset(view, at, text) if table else offset)
             coords = coin.SoCoordinate3()
             coords.point.setValues(0, 2, [(at.x, at.y, at.z), (end.x, end.y, end.z)])
             sep.addChild(coords)
             sep.addChild(coin.SoLineSet())
+            if sw:                      # the small open circles at both ends of SolidWorks' leader
+                ends = coin.SoMarkerSet()
+                ends.markerIndex = coin.SoMarkerSet.CIRCLE_LINE_7_7
+                sep.addChild(ends)
             move = coin.SoTranslation()
             move.translation.setValue(end.x, end.y, end.z)
             sep.addChild(move)
-            sep.addChild(label_node(text, centred=table))
+            sep.addChild(label_node(text, centred=table, cells=sw))
             root.addChild(sep)
         view.getSceneGraph().addChild(root)
         self.node, self.view = root, view

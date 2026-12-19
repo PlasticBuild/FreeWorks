@@ -166,9 +166,40 @@ def _retitle(widget, old, new):
     for header in group.findChildren(QtWidgets.QWidget):
         if header.inherits("QSint::TaskHeader"):
             for l in header.findChildren(QtWidgets.QWidget):
-                if hasattr(l, "text") and callable(l.text) and l.text() in _native_variants(old):
+                if hasattr(l, "text") and callable(l.text) and _title_matches(l.text(), old):
                     l.setText(new)
                     return True
+    return False
+
+
+# FreeCAD 26.3 puts the feature kind in front of these box titles ("Additive Pipe Parameters",
+# "Subtractive Loft Parameters", "Additive Pipe Section Orientation"), so the plain names stopped matching
+# and the boxes kept FreeCAD's titles. Mod/FreeWorks SweepLoftTitlesPrefixed (default on) also matches those.
+_KIND_PREFIXES = ("Additive ", "Subtractive ")
+
+
+def _prefixed_titles_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SweepLoftTitlesPrefixed", True)
+    except Exception:
+        return True
+
+
+def _title_matches(text, old):
+    names = _native_variants(old)
+    if text in names:
+        return True
+    if not _prefixed_titles_on():
+        return False
+    for kind in _KIND_PREFIXES:
+        if not text.startswith(kind):
+            continue
+        rest = text[len(kind):]
+        if rest in names:
+            return True
+        for noun in ("Pipe ", "Loft "):
+            if rest.startswith(noun) and rest[len(noun):] in names:
+                return True
     return False
 
 

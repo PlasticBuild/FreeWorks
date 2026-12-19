@@ -165,22 +165,21 @@ def preview_text(sketch, element):
         return None
     name = type(g).__name__
     if name == "LineSegment":
-        return length_text(g.length())
+        return length_text(g.length(), sketch.Document)
     if name == "Circle":
-        return "⌀" + length_text(g.Radius * 2.0)
+        return "⌀" + length_text(g.Radius * 2.0, sketch.Document)
     if name == "ArcOfCircle":
-        return "R" + length_text(g.Radius)
+        return "R" + length_text(g.Radius, sketch.Document)
     return None
 
 
-def length_text(mm):
+def length_text(mm, doc=None):
+    """T3/CG-1153: the number in the part's own unit and decimals (MKS autoscaled 63.43 mm to '63.43' in a metre part)."""
     try:
-        _s, factor, _unit = App.Units.Quantity(abs(mm), App.Units.Length).getUserPreferred()
-        value = abs(mm) / factor if factor else abs(mm)
+        from . import pmlength
+        return pmlength.doc_length_text(abs(mm), doc=doc, with_unit=False)
     except Exception:
-        value = abs(mm)
-    decimals = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
-    return "%.*f" % (decimals, value)
+        return "%.2f" % abs(mm)
 
 
 def show_preview(pos=None):
@@ -324,8 +323,34 @@ def sketch_bar(sketch, subs, relations):
     top, second, _pressed = row_entries(sketch, "point" if one_point else "none")
     out = [e for e in relations if e.key != "RelConstruction"]      # Construction Geometry: second line
     out += [e for e in top if e.key == PREVIEW]
+    if two_rows():
+        # SolidWorks 2024 (T1 read 68): a picked line's bar has two rows, Horizontal, Vertical, Fix and the dimension
+        # preview on top, then the nine icons of the sketch line, Select Other first. Select Other lists what was
+        # under the pointer at the pick (the pointer is on the bar when it is clicked).
+        rc = _rc()
+        try:
+            view = rc._view()
+            at = tuple(view.getCursorPos()) if view is not None else None
+        except Exception:
+            at = None
+        pos = QtGui.QCursor.pos()
+        row = []
+        for e in second:
+            if e.key == "SelectOther":
+                e = contextbar.Entry(e.key, e.label, e.icon, e.tip, lambda p=pos, a=at: rc.select_other(p, a))
+            row.append(e)
+        return out + [contextbar.Entry(contextbar.ROW_BREAK, "", None, "", lambda: None)] + row
     out += [e for e in second if e.key != "SelectOther"]
     return out
+
+
+def two_rows():
+    """Mod/FreeWorks PickBarTwoRowsSW (default on): the sketch pick bar in SolidWorks' two rows."""
+    try:
+        from . import paths
+        return paths.params().GetBool("PickBarTwoRowsSW", True)
+    except Exception:
+        return True
 
 
 def hook_sketch_bar():
@@ -690,9 +715,9 @@ def properties(tool, sketch):
 def value_text(sketch, index):
     c = sketch.Constraints[index]
     if c.Type == "Angle":
-        decimals = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
-        return "%.*f" % (decimals, math.degrees(abs(c.Value)))
-    return length_text(c.Value)
+        from . import pmlength
+        return pmlength._shown(math.degrees(abs(c.Value)), pmlength.angle_decimals(sketch.Document))
+    return length_text(c.Value, sketch.Document)
 
 
 def _flags(sketch, prop):

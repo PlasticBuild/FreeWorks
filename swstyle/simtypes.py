@@ -1245,7 +1245,8 @@ def install_core():
     _patch_pipeline()
     _patch_kind()
     _patch_run()
-    _patch_ccx()
+    from . import afterimport          # startfast-1218 (LazyFemPatches)
+    afterimport.when_imported("femtools.ccxtools", _patch_ccx)
     try:
         from . import simtopology
         simtopology.install()                  # Material Mass, a Topology Study's plot

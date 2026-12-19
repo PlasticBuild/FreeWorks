@@ -523,7 +523,8 @@ def install():
     for key, label, natives, tip, caption in KEYS:
         if key not in catalog.BY_KEY:
             catalog.BY_KEY[key] = catalog.c(key, label, natives, None, tip, caption=caption)
-    _shim()
+    from . import afterimport          # startfast-1218 (LazyFemPatches)
+    afterimport.when_imported("femmesh.meshsetsgetter", _shim)
     if HOOK["hook"] is None:
         HOOK["hook"] = EditHook()
         Gui.addDocumentObserver(HOOK["hook"])

@@ -133,8 +133,10 @@ def import_cloud(path):
 def _length_text(mm):
     """A length in the user's unit system (inch parts read inches), as FreeCAD writes any length."""
     try:
-        text = App.Units.Quantity(float(mm), App.Units.Length).UserString
-        return "%.3f mm" % mm if text.endswith(" mm") else text      # millimetres keep their three decimals
+        from . import pmlength
+        sym = pmlength.unit()[0]
+        # millimetres keep their three decimals; T3: other parts in their own unit (MKS autoscaled to mm)
+        return "%.3f mm" % mm if sym == "mm" else pmlength.doc_length_text(float(mm))
     except Exception as _fw_err:
         return "%.3f mm" % mm
 

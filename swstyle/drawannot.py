@@ -10046,8 +10046,10 @@ class LocationLabelPanel(D._Panel):
         if view is None:
             self.say("Click a section view or a detail view.")
             return True
-        lines = location_text(view)
         a, b, c, d = DV.view_box(view) if view.TypeId != "TechDraw::DrawViewDetail" else _detail_box(view)
+        if location_label_sw():
+            return self._bubble(view, ((a + c) / 2, b - 8))
+        lines = location_text(view)
         at = ((a + c) / 2, b - 8)
         body = "".join('<text x="0" y="%g" font-family="osifont, Arial" font-size="%g" text-anchor="middle">%s</text>'
                        % (j * TEXT_SIZE * 1.4, TEXT_SIZE, _esc(s)) for j, s in enumerate(lines))
@@ -10061,6 +10063,69 @@ class LocationLabelPanel(D._Panel):
         self.doc.recompute()
         self.say("Label placed. Click another view, or OK.")
         return True
+
+
+    def _bubble(self, view, at):
+        """loclabel r1: SOLIDWORKS' Location Label, a Circular Split Line bubble: the sheet number above and the
+        zone below of where the view's section line or detail circle is (Document Properties > Location Label)."""
+        upper, lower = location_bubble_texts(view)
+        from . import drawdocprops as DP
+        size = str(DP.prop(self.doc, "loc_size") or "2 Characters")
+        body, reach = balloon_svg(upper, at, None, "Circular Split Line", fit=size, lower=lower)
+        obj = svg_symbol(self.page, "LocationLabel", body, reach, at,
+                         "Location Label%d" % _count(self.doc, "LocationLabel"), "LocationLabel")
+        obj.addProperty("App::PropertyStringList", "SWLines", "FreeCAD", "label lines")
+        obj.SWLines = [upper, lower]
+        obj.addProperty("App::PropertyString", "SWView", "FreeCAD", "labeled view")
+        obj.SWView = view.Name
+        self.made.append(obj)
+        self.doc.recompute()
+        self.say("Label placed. Click another view, or OK.")
+        return True
+
+
+def location_label_sw():
+    """Mod/FreeWorks LocationLabelSW (default on): the Location Label is SOLIDWORKS' split bubble (sheet number
+    and zone); off: the older text label (SECTION A-A / SCALE / LOCATION)."""
+    return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("LocationLabelSW", True)
+
+
+def _sheets(doc):
+    return [o for o in doc.Objects if o.TypeId == "TechDraw::DrawPage"]
+
+
+def _page_of(view):
+    for o in view.InList:
+        if o.TypeId == "TechDraw::DrawPage":
+            return o
+        if o.TypeId == "TechDraw::DrawProjGroup":
+            for q in o.InList:
+                if q.TypeId == "TechDraw::DrawPage":
+                    return q
+    return None
+
+
+def location_bubble_texts(view):
+    """(upper, lower) of a Location Label on section or detail view `view`: the sheet number and the zone of
+    its counterpart (the section line or detail circle on the parent view), as Document Properties >
+    Location Label sets them (Upper Sheet, Lower Zone, Don't add same sheet number)."""
+    from . import drawdocprops as DP
+    doc = view.Document
+    base = getattr(view, "BaseView", None)
+    page, bpage = _page_of(view), (_page_of(base) if base is not None else None)
+    zone, sheet = "", ""
+    if base is not None and bpage is not None:
+        bx, by = D.view_position(base)
+        if view.TypeId == "TechDraw::DrawViewDetail":
+            bk = DV.view_scale(base)
+            bx, by = bx + view.AnchorPoint.x * bk, by + view.AnchorPoint.y * bk
+        zone = sheet_zone(bpage, bx, by)
+        sheets = _sheets(doc)
+        sheet = str(sheets.index(bpage) + 1) if bpage in sheets else ""
+        if bpage is page and bool(DP.prop(doc, "loc_same")):
+            sheet = ""          # Don't add same sheet number
+    val = {"Sheet": sheet, "Zone": zone, "None": ""}
+    return val.get(str(DP.prop(doc, "loc_upper") or "Sheet"), sheet), val.get(str(DP.prop(doc, "loc_lower") or "Zone"), zone)
 
 
 def _detail_box(v):

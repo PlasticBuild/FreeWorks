@@ -96,6 +96,26 @@ def _cosmetic():
     return App.ParamGet(cosmeticthread.PARAMS)
 
 
+def _keep_rows():
+    """navtaskrows-1218: switch Mod/FreeWorks OptionsNaviTaskRows (default on): the "Display navigation cube" and
+    "Show task watcher" rows. The look turns both off at every start; a choice made here is the user's own (kept by
+    style.set_user_setting), which is the only way to keep FreeCAD's default "on" under prefguard r2."""
+    try:
+        return _fw().GetBool("OptionsNaviTaskRows", True)
+    except Exception:
+        return True
+
+
+def _navitask_rows(which):
+    if not _keep_rows():
+        return []
+    if which == "display":
+        return [LookBool(VIEW, "ShowNaviCube", False, "Display navigation cube",
+                         "FreeCAD's navigation cube in the corner of each 3D view")]
+    return [LookBool("General", "ShowTaskWatcher", False, "Show task watcher",
+                     "FreeCAD's task watcher (suggested next steps) in the task pane when no command is running")]
+
+
 # ---------------------------------------------------------------- setting kinds
 class BoolFn(Bool):
     """A check box over read() and write(value) instead of one parameter."""
@@ -1822,11 +1842,25 @@ def _grid_auto_write(on):
     _sketches_grid("GridAuto", bool(on))
 
 
+def _body_own_mesh(o):
+    """A Body in its usual "Through" display: its own mesh is never shown, it keeps a coarse mesh
+    setting of its own (filletpm BodyOwnMeshLean), and setting it would copy the value to all its
+    features. Image Quality reads and writes the features instead."""
+    try:
+        if getattr(o, "TypeId", "") != "PartDesign::Body":
+            return False
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("BodyOwnMeshLean", True):
+            return False
+        return getattr(o.ViewObject, "DisplayModeBody", "Through") == "Through"
+    except Exception:
+        return False
+
+
 def _each_view_object(prop, value):
     doc = App.ActiveDocument
     for o in doc.Objects if doc else []:
         vo = getattr(o, "ViewObject", None)
-        if vo is not None and hasattr(vo, prop):
+        if vo is not None and hasattr(vo, prop) and not _body_own_mesh(o):
             try:
                 setattr(vo, prop, value)
             except Exception as _fw_err:
@@ -1846,7 +1880,8 @@ def _doc_quality(text, prop, fallback):
                 _fw_log("optionspages.py:1332", _fw_err)
         for o in doc.Objects:
             vo = getattr(o, "ViewObject", None)
-            if vo is not None and prop in getattr(vo, "PropertiesList", ()) and getattr(o, "Shape", None) is not None:
+            if vo is not None and prop in getattr(vo, "PropertiesList", ()) and getattr(o, "Shape", None) is not None \
+                    and not _body_own_mesh(o):
                 try:
                     return float(getattr(vo, prop))
                 except Exception:
@@ -2230,7 +2265,7 @@ def apply_quality_to_parts(doc=None, deviation=None, angular=None):
     for d in referenced_part_documents(doc):
         for o in d.Objects:
             vo = getattr(o, "ViewObject", None)
-            if vo is None:
+            if vo is None or _body_own_mesh(o):
                 continue
             for prop, value in (("Deviation", deviation), ("AngularDeflection", angular)):
                 if prop in vo.PropertiesList:
@@ -2425,6 +2460,7 @@ def _general():
                    _corner_write),
             Fixed("Auto-show PropertyManager", True, "The PropertyManager opens with each command"),
             L("Auto-size PropertyManager when panels are split", True),
+        ] + _navitask_rows("general") + [
             Fixed("Automatically edit macro after recording", False,
                   "The macro opens in FreeCAD's macro editor when recording stops"),
             _no_debugger(_tipped(L("Stop VSTA debugger on macro exit", True),    # BB39 OP-2: what it does in FreeCAD
@@ -2474,21 +2510,21 @@ def _general():
         ("Software updates", [
             BoolFn("UpdateCheck", "Check for updates automatically", lambda: _fw().GetBool("UpdateCheck", True),
                    lambda v: _fw().SetBool("UpdateCheck", bool(v)),
-                   "Off: FreeCAD never looks for a newer version by itself"),
-            TextFn("UpdateRepo", "Update repository (owner/name)", lambda: _fw().GetString("UpdateRepo", ""),
+                   "Off: no check at start-up (Help > Check for Updates still works)"),
+            TextFn("UpdateRepo", "Update repository (owner/name)", lambda: _fw().GetString("UpdateRepo", "") or "PlasticBuild/FreeWorks",
                    lambda v: _fw().SetString("UpdateRepo", v), "The GitHub repository the updates come from"),
             TextFn("UpdateToken", "Access token", lambda: _fw().GetString("UpdateToken", ""),
                    lambda v: _fw().SetString("UpdateToken", v),
                    "A GitHub token with read access, needed for a private repository; kept in this FreeCAD's "
                    "user settings", secret=True),
             Button("Check for Updates Now", lambda d: __import__("swstyle.selfupdate", fromlist=["x"]).check_now(d),
-                   "Looks now, whatever the switch says"),
+                   "Opens Help > Check for Updates: installed and latest version, Install Update"),
             Button("Go Back to Previous Version", lambda d: __import__("swstyle.selfupdate", fromlist=["x"]).go_back(d),
                    "Puts back the version kept at the last update, the next time FreeCAD starts"),
         ]),
         ("Stock FreeCAD", [    # stockswitch-050
             Button("Switch to Stock FreeCAD...", lambda d: __import__("swstyle.stockswitch", fromlist=["x"]).run(d),
-                   "Turns FreeCAD's interface add-on off from the next start, as Tools > Addon manager does. "
+                   "Turns FreeCAD's interface add-on off from the next start, as the Addon Manager (Tools > Add-Ins..., Addon Manager...) does. "
                    "Files and settings are kept; the box says how to turn it on again"),
         ]),
         # optdead-1120: optl24's "Allow cosmetic threads for upgrade" row is taken off again: FreeCAD files
@@ -2574,7 +2610,7 @@ def _sketch():
             Bool(SK_GENERAL, "FwPolygonEditPlaced", False, "Polygon Sides change the polygon just placed",
                  "In the Polygon PropertyManager, Sides and Inscribed/Circumscribed circle redraw the polygon "
                  "just placed, until New Polygon or the next polygon is started"),
-            Bool(SK_GENERAL, "FwLineCloseKeepsTool", False, "Line tool stays on after a closed profile",
+            Bool(SK_GENERAL, "FwLineCloseKeepsTool", True, "Line tool stays on after a closed profile",
                  "Closing a profile with the Line tool ends only the chain: the tool stays on and the next "
                  "click starts a new profile (Esc or Select ends it)"),
             Bool(SK_GENERAL, "FwDynamicMirrorSymbols", False, "Dynamic Mirror shows symmetry symbols",
@@ -2688,6 +2724,7 @@ def _display():
             Fixed("Display notes flat to screen", True),
             BoolFn("ReferenceTriad", "Display reference triad", lambda: _fw().GetBool("ReferenceTriad", True),
                    _triad_write),
+        ] + _navitask_rows("display") + [
             BoolFn("DrawingScrollbars", "Display scrollbars in graphics view for drawings",
                    lambda: stored("Display", "Display scrollbars in graphics view for drawings", True),
                    lambda v: set_stored("Display", "Display scrollbars in graphics view for drawings", bool(v)),
@@ -3968,6 +4005,25 @@ SUB_PAGES = {
                   ("Weld bead", (("Bead weight", "Mass from bead volume"),
                                  ("Mass per unit length (kg/m)", 0.25))),),
 }
+
+
+def read051():
+    """docprops051 (SOLIDWORKS 2024 read detailing051, 12-18): Document Properties rows and choices as that read.
+    Mod/FreeWorks DocPropsRead051 (default on; the Options pages follow it at the next start)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("DocPropsRead051", True)
+    except Exception:
+        return True
+
+
+if read051():
+    # Chamfer > Chamfer text format: SOLIDWORKS' four choices in its order, and the "X" format (X or x)
+    CHOICES[("Chamfer", "Format")] = ("1 X 1", "1 X 45\u00b0", "45\u00b0 X 1", "C1")
+    CHOICES[("Chamfer", "X format")] = ("X", "x")
+    SUB_PAGES["Chamfer"] = SUB_PAGES["Chamfer"][:1] + (("Chamfer text format", (("Format", "1 X 45\u00b0"),
+                                                                                ("X format", "X"))),) + \
+        SUB_PAGES["Chamfer"][2:]
+    GREYED[("Chamfer", "X format")] = DRAWING_ONLY
 
 
 def _sub_page(page):

@@ -472,6 +472,26 @@ def _held(sketch, geo):
     return None
 
 
+def copies_hv():
+    """Mod/Sketcher/General FwOffsetCopiesHV (default on): an offset of a Horizontal or Vertical line gets the
+    same Horizontal or Vertical relation instead of Parallel (SolidWorks read 98: Horizontal, Vertical, the corner
+    Coincident and one Offset relation on the new chain)."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/General").GetBool("FwOffsetCopiesHV", True)
+    except Exception:
+        return True
+
+
+def _keep_direction(sketch, C, g, base):
+    """The relation that keeps the offset line g along its base line: Parallel, or the base's own
+    Horizontal / Vertical (same freedom removed, SolidWorks' list)."""
+    if base >= 0 and copies_hv():
+        held = _held(sketch, base)
+        if held is not None:
+            return C(held, g)
+    return C("Parallel", g, base)
+
+
 def _distance(sketch, base, g, d):
     """The offset's distance from its base. A point-to-line or circle-to-circle distance has no
     side, so a big change to the base can flip the offset across it; for a base line held
@@ -558,11 +578,11 @@ def make_offset(sketch, geos, distance, reverse=False, bidirectional=False, cap=
             batch = n >= 4 and all(base >= 0 and _kind(p) == "line" and not tangent
                                    for p, base, _, tangent in parts)
             if batch:
-                _line_constraints(sketch, [C("Parallel", g, part[1]) for part, g in zip(parts, ids)])
+                _line_constraints(sketch, [_keep_direction(sketch, C, g, part[1]) for part, g in zip(parts, ids)])
             else:
                 for (p, base, _r, _t), g in zip(parts, ids):
                     if _kind(p) == "line":
-                        held = dimtools.attempt(sketch, C("Parallel", g, base))
+                        held = dimtools.attempt(sketch, _keep_direction(sketch, C, g, base))
                     else:
                         held = dimtools.attempt(sketch, C("Coincident", g, 3, base, 3))
                     if base < 0:        # offset from a model edge: SolidWorks' one Offset Entities relation

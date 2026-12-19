@@ -1307,10 +1307,23 @@ def _shape_key(s):
 _SOLID_ONLY = ("PartDesign::FeatureAddSub", "PartDesign::DressUp", "PartDesign::Transformed", "PartDesign::Boolean")
 
 
+def _same_skip_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("AfterRebuildSkipSame", True)
+    except Exception:
+        return True
+
+
 def _surface(obj):
     try:
         if any(obj.isDerivedFrom(t) for t in _SOLID_ONLY):
             return False    # extapps/70: always a solid; reading its Shape copies it (2 ms each on a big part)
+        if obj.TypeId == "PartDesign::Body" and _same_skip_on():
+            # AfterRebuildSkipSame: a Body's shape is its Tip's; a solid-only Tip makes it a solid.
+            # Reading the Body's Shape copies it (13 ms each on an 806-face part, 4 times per rebuild).
+            tip = getattr(obj, "Tip", None)
+            if tip is not None and any(tip.isDerivedFrom(t) for t in _SOLID_ONLY):
+                return False
         s = obj.Shape
         if s.isNull():
             return False

@@ -57,7 +57,7 @@ def _page_of(o):
 def _scene(page):
     try:
         import TechDrawGui
-        return TechDrawGui.getSceneForPage(page)
+        return _tdscene().scene_for_page(page)
     except Exception:
         return None
 
@@ -173,3 +173,9 @@ def install():
     m = _Moved()
     App.addDocumentObserver(m)
     _OBS.append(m)
+
+
+def _tdscene():
+    """tdscene r1: TechDraw's sheet scene, with the FreeCAD 26.3 fallback (getSceneForPage fails to wrap there)."""
+    from . import tdscene
+    return tdscene

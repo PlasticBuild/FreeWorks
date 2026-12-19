@@ -72,7 +72,7 @@ def moved_picks(doc):
             base, subs = obj.Base
             if not sigs or base is None or "Invalid" in base.State:
                 continue
-            want = [picksgeo.match(base.Shape, sig) or picksgeo.match_near(base.Shape, sig) for _sub, sig in sigs]
+            want = picksgeo.found_again(obj, base.Shape, sigs)      # 1096: only the same elements
             if None not in want and want != list(subs):
                 out.append(obj)
         except Exception:
@@ -248,9 +248,77 @@ def _fallback(obj):
 _carried = [0]      # how many carry_on passes changed something (for the checks)
 
 
+def _page_previewing(doc):
+    """A Fillet or Chamfer page is open on doc and still previews: its failed preview feature is
+    the page's to show, and rebuilding the whole body past it after every pick cost ~5 s on an
+    806-face plate. The pass runs once the page is closed (OK rebuilds the full way, Cancel puts
+    the feature back). Switch RebuildCarryAfterPage."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("RebuildCarryAfterPage", True):
+            return False
+        from . import filletpm
+        pg = filletpm.current()
+        if pg is None or getattr(pg, "_full", False):
+            return False
+        pdoc = getattr(pg, "doc", None)
+        return pdoc is not None and getattr(pdoc, "Name", None) == doc.Name
+    except Exception:
+        return False
+
+
+_deferred = set()   # documents whose pass waits for a page to close
+_retry_after = set()    # documents whose retry (re-pick + rebuild) also waits for the page (RebuildRetryAfterPage)
+
+
+def _retry_waits(doc):
+    """The retry pass (re-pick moved edges, rebuild the failed features and what follows) waits too
+    while a Fillet or Chamfer page previews on doc: the page's own preview feature "failed" with
+    edges that "moved" was re-picked behind the person's back and the whole document rebuilt, 9 s a
+    pick on an 806-face plate. Switch RebuildRetryAfterPage."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("RebuildRetryAfterPage", True):
+            return False
+    except Exception:
+        return False
+    return _page_previewing(doc)
+
+
+def _defer(doc, retry=False):
+    if retry:
+        _retry_after.add(doc.Name)
+    if doc.Name in _deferred:
+        return
+    _deferred.add(doc.Name)
+
+    def again(name=doc.Name):
+        _deferred.discard(name)
+        try:
+            d = App.getDocument(name)
+        except Exception:
+            _retry_after.discard(name)
+            return              # closed meanwhile
+        if _page_previewing(d):
+            _defer(d)           # still open: look again later, nothing else runs meanwhile
+            return
+        if name in _retry_after:
+            _retry_after.discard(name)
+            _later(name)        # retries if failures are left, else the carry-on pass
+            return
+        _carry_later(name)
+    try:
+        from PySide import QtCore
+        QtCore.QTimer.singleShot(500, again)
+    except Exception as _fw_err:
+        _deferred.discard(doc.Name)
+        _fw_log("rebuildretry.py:defer", _fw_err)
+
+
 def carry_on(doc):
     """Rebuild past the failed features of each body, as SolidWorks does. True when something changed."""
     if doc.Name in _busy:
+        return False
+    if _page_previewing(doc):
+        _defer(doc)
         return False
     changed = False
     _busy.add(doc.Name)
@@ -295,6 +363,7 @@ class _Watch:
             from . import picksgeo          # a document opened later under the same name starts clean
             for k in [k for k in picksgeo._good if k[0] == doc.Name]:
                 picksgeo._good.pop(k, None)
+                picksgeo._good_maps.pop(k, None)
             for k in [k for k in picksgeo._links_good if k[0] == doc.Name]:
                 picksgeo._links_good.pop(k, None)
         except Exception as _fw_err:
@@ -309,6 +378,10 @@ class _Watch:
     def slotRecomputedDocument(self, doc):
         RECOMPUTES[0] += 1
         if doc.Name in _busy:
+            return
+        if _retry_waits(doc):
+            _remember(doc)
+            _defer(doc, retry=True)     # re-pick, rebuild and carry on once the page is closed
             return
         failed = _failures(doc)
         _remember(doc)

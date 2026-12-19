@@ -412,6 +412,12 @@ def apply_image_quality(doc):
         vo = getattr(o, "ViewObject", None)
         if vo is None or "Deviation" not in vo.PropertiesList or "AngularDeflection" not in vo.PropertiesList:
             continue
+        try:
+            from .optionspages import _body_own_mesh
+            if _body_own_mesh(o):
+                continue        # BodyOwnMeshLean: its features carry the quality; a Body's would be copied to them
+        except Exception as _fw_err:
+            _fw_log("docstyle.py:body_own_mesh", _fw_err)
         key = (doc.Name, o.Name)
         if key not in _quality:
             _quality[key] = (vo.Deviation, vo.AngularDeflection.Value if hasattr(vo.AngularDeflection, "Value")

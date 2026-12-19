@@ -604,7 +604,8 @@ def edge_normal(obj, sub):
     flat face the edge bounds, else the normal of the plane the edge lies in. None when there is none."""
     try:
         edge = obj.getSubObject(sub)       # in global coordinates
-        owner = sub.rsplit(".", 1)[0] + "." if "." in sub else ""
+        from . import picknames
+        owner = picknames.plain_prefix(sub.rsplit(".", 1)[0] + "." if "." in sub else "")
         shape = obj.getSubObject(owner) if owner else obj.Shape
         if not owner:
             shape = shape.copy()

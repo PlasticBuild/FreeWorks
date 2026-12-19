@@ -1494,13 +1494,20 @@ def chamfer_text(chamfer, lead, fmt="1 X 45°", precision=2, length_tol=None, an
 
     def A():
         return tol_text(ang, a_txt, at[0], at[1], at[2], max(an, 1 if at[0] != "None" else 0), "°")
+    x = "X"
+    try:     # docprops051: Document Properties > Chamfer > "X" format (X or x), SOLIDWORKS 2024
+        from . import optionspages as _OP
+        if _OP.read051() and str(_doc_row(App.ActiveDocument, "Chamfer", "X format", "X")) == "x":
+            x = "x"
+    except Exception as _fw_err:
+        _fw_log("drawdimtools.py:x-format", _fw_err)
     if fmt == "45° X 1":
-        return "%s X %s" % (A(), L(d1))
+        return "%s %s %s" % (A(), x, L(d1))
     if fmt == "1 X 1":
-        return "%s X %s" % (L(d1), L(d2))
+        return "%s %s %s" % (L(d1), x, L(d2))
     if fmt == "C1" and abs(ang - 45) < 0.05:
         return "C%s" % L(d1)
-    return "%s X %s" % (L(d1), A())
+    return "%s %s %s" % (L(d1), x, A())
 
 
 def _chamfer_body(page, view, chamfer, lead, text_at, text):

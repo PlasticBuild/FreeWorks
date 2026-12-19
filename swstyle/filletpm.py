@@ -141,6 +141,71 @@ PREVIEW_YELLOW = (1.0, 0.93, 0.45)
 NEUTRAL_CYAN = (0.0, 0.85, 1.0)  # Draft's neutral plane, picked
 FACES_PINK = (0.95, 0.35, 0.75)
 
+# SW read 89 (sw-reads-1218/sw-89-draft-pm.jpg, Draft Manual, SW 2024): the face to draft is flat light pink 253,174,253,
+# both picked faces have a thin blue rim, and the labels are white boxes with a thin dark edge on a thin leader with small
+# open circles at its ends ("Neutral Plane", "Draft Face"). Mod/FreeWorks DraftPicksSW (default on); off = 1103s look.
+DRAFT_SW_PARAM = "DraftPicksSW"
+DRAFT_SW_PINK = (253 / 255.0, 174 / 255.0, 253 / 255.0)
+DRAFT_SW_RIM = (0.35, 0.62, 0.96)
+DRAFT_SW_LEADER = (0.25, 0.25, 0.25)
+
+
+def draft_picks_sw():
+    try:
+        return paths.params().GetBool(DRAFT_SW_PARAM, True)
+    except Exception:
+        return True
+
+
+_DRAFT_LABELS = {}
+
+
+def _draft_label_image(text):
+    """(w, h, RGBA bottom row first): SolidWorks' white label box with a thin dark edge."""
+    key = text
+    if key in _DRAFT_LABELS:
+        return _DRAFT_LABELS[key]
+    font = QtGui.QFont(QtWidgets.QApplication.font())
+    font.setPixelSize(11)
+    metrics = QtGui.QFontMetrics(font)
+    w = metrics.horizontalAdvance(text) + 12
+    h = metrics.height() + 8
+    img = QtGui.QImage(w, h, QtGui.QImage.Format_RGBA8888)
+    img.fill(QtGui.QColor("white"))
+    painter = QtGui.QPainter(img)
+    try:
+        painter.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
+        painter.setPen(QtGui.QColor(100, 100, 100))
+        painter.drawRect(0, 0, w - 1, h - 1)
+        painter.setPen(QtGui.QColor(30, 30, 30))
+        painter.setFont(font)
+        painter.drawText(QtCore.QRect(0, 0, w, h), QtCore.Qt.AlignCenter, text)
+    finally:
+        painter.end()
+    img = img.mirrored(False, True)
+    data = b"".join(bytes((c.red(), c.green(), c.blue(), c.alpha()))
+                    for y in range(h) for x in range(w) for c in (img.pixelColor(x, y),))
+    _DRAFT_LABELS[key] = (w, h, data)
+    return w, h, data
+
+# lookgap-1217: a face in Shell's Faces to Remove box is drawn flat cyan #84FFFD in SolidWorks (study shot 52b, uniform
+# over the face; the box's own strip stays blue). 1103j2 drew it #63c2ff (sky blue). Mod/FreeWorks ShellFaceColor (packed
+# RGBA, default 0x84FFFDFF); 0 = the 1103j2 colour.
+SHELL_FACE_PARAM = "ShellFaceColor"
+SHELL_FACE_DEFAULT = 0x84FFFDFF
+SHELL_FACE_OLD = (0.39, 0.76, 1.0)
+
+
+def shell_face_colour():
+    try:
+        packed = paths.params().GetUnsigned(SHELL_FACE_PARAM, SHELL_FACE_DEFAULT)
+        if not packed:
+            return SHELL_FACE_OLD
+        return ((packed >> 24) & 255) / 255.0, ((packed >> 16) & 255) / 255.0, ((packed >> 8) & 255) / 255.0
+    except Exception:
+        return SHELL_FACE_OLD
+
+
 _current = None
 _created = {}       # "doc.name" -> when FreeCAD made a fillet or chamfer (its own command)
 _observers = []
@@ -429,12 +494,86 @@ def _face_buckets(skin):
         return None
 
 
+def _pick_lean_on():
+    try:
+        return App.ParamGet(PARAMS_FW).GetBool("FilletPickLean", True)
+    except Exception:
+        return True
+
+
+def _paint_now(page):
+    # FreeCAD 26.3 can hand back a stale viewport wrapper: paint the visible 3D widgets instead
+    try:
+        try:
+            from PySide6.QtOpenGLWidgets import QOpenGLWidget as gl
+        except ImportError:
+            gl = getattr(QtWidgets, "QOpenGLWidget", None)
+        if gl is None:
+            return
+        for w in Gui.getMainWindow().findChildren(gl):
+            if w.isVisible():
+                w.repaint()
+    except Exception as _fw_err:
+        _fw_log("filletpm.py:paint now", _fw_err)
+
+
+def _paint_first():
+    """The 3D view's paint, before the timers already queued (FilletOkPaintFirst). A plain repaint()
+    of FreeCAD 26.3's GL view only marks it; the paint comes with the window's update request."""
+    try:
+        try:
+            from PySide6.QtOpenGLWidgets import QOpenGLWidget as gl
+        except ImportError:
+            gl = getattr(QtWidgets, "QOpenGLWidget", None)
+        if gl is None:
+            return 0
+        shown = [w for w in Gui.getMainWindow().findChildren(gl) if w.isVisible()]
+        for w in shown:
+            w.update()
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.UpdateRequest)
+        return len(shown)
+    except Exception as _fw_err:
+        _fw_log("filletpm.py:paint first", _fw_err)
+        return 0
+
+
+def _known_valid(shape):
+    try:
+        from . import multiradius
+        return multiradius.known_valid(shape)
+    except Exception:
+        return shape.isValid()
+
+
+def _exact_boxes_on():
+    try:
+        return App.ParamGet(PARAMS_FW).GetBool("FilletPreviewLean", True)
+    except Exception:
+        return True
+
+
+PARAMS_FW = "User parameter:BaseApp/Preferences/Mod/FreeWorks"
+BODY_MESH = (5.0, 90.0)     # Deviation, AngularDeflection (deg) of a Body's own unseen mesh (BodyOwnMeshLean)
+
+
 def _base_face_index(base_shape):
     # only the base faces whose box holds the point can be at 1e-5 from it: a big part's result
     # face is measured against one or two faces, not the whole skin (1.3 s on a 60-feature part)
     skin = []
+    exact = _exact_boxes_on()
     for f in base_shape.Faces:
-        box = App.BoundBox(f.BoundBox)
+        box = None
+        if exact:
+            # a face's BoundBox comes from its 3D mesh once it is shown, and falls short of a
+            # curved face (a 12 mm hole wall's box ended 0.002-0.004 mm inside the wall): the
+            # result's wall midpoint then fell outside it and the page painted all 400 hole walls
+            # of a plate as new fillet faces (FilletPreviewLean)
+            try:
+                box = App.BoundBox(f.optimalBoundingBox(False, False))
+            except Exception:
+                box = None
+        if box is None or not box.isValid():
+            box = App.BoundBox(f.BoundBox)
         box.enlarge(1e-4)
         skin.append((box, f))
     kept = {}       # base faces the result still holds as they are (the boolean shares them): no measure
@@ -462,8 +601,34 @@ def _preview_faces(panel):
     return faces
 
 
+_NEW_FACES = []     # [(base, result, faces)]: the last answers for whole shapes (FilletPreviewLean)
+
+
 def new_faces(base_shape, result_shape, names=False, *, _index=None):
-    """The faces of the result that the fillet or chamfer made (not on the base's faces)."""
+    """The faces of the result that the fillet or chamfer made (not on the base's faces). The
+    selection toolbar asks this for every feature of the body on each pick in the page, with the
+    same shapes each time (0.3 s a pick on an 806-face plate): the answer is remembered."""
+    if _index is not None or not _exact_boxes_on() or base_shape is None or result_shape is None:
+        return _new_faces(base_shape, result_shape, names, _index=_index)
+    try:
+        for b, r, out in _NEW_FACES:
+            if b.isEqual(base_shape) and r.isEqual(result_shape):
+                return list(out[1] if names else out[0])
+    except Exception as _fw_err:
+        _fw_log("filletpm.py:new faces memo", _fw_err)
+    faces = _new_faces(base_shape, result_shape, False)
+    labels = []
+    for f in faces:
+        k = next((i for i, g in enumerate(result_shape.Faces, 1) if g.isSame(f)), None)
+        labels.append("Face%d" % k if k else None)
+    if None in labels:
+        return _new_faces(base_shape, result_shape, names) if names else faces
+    _NEW_FACES.insert(0, (base_shape, result_shape, (tuple(faces), tuple(labels))))
+    del _NEW_FACES[4:]
+    return list(labels) if names else faces
+
+
+def _new_faces(base_shape, result_shape, names=False, *, _index=None):
     import Part
     made = []
     skin, kept = _index if _index is not None else _base_face_index(base_shape)
@@ -578,10 +743,70 @@ def _full_patch(face, surface, u0, u1, v0, v1):
         return False
 
 
+_CLIP_CURVES = ("Line2d", "Line2dSegment", "BSplineCurve2d", "BezierCurve2d",
+                "Circle2d", "ArcOfCircle2d", "Ellipse2d", "ArcOfEllipse2d")
+
+
+def _section_clip_on():
+    try:
+        return App.ParamGet(PARAMS_FW).GetBool("FilletSectionClip2D", True)
+    except Exception:
+        return True
+
+
+def _iso_clip(face, across_u, w, lo, hi):
+    """The stretches of the iso line at w (u = w when across_u, else v = w) that lie on the face,
+    worked out in the face's parameter plane: cross the line with each edge's 2D curve and keep
+    the stretches whose middle is on the face. Returns None when unsure, so the caller lets
+    OpenCascade clip it as before (a boundary lying along the line, a curve ending on it,
+    a 2D curve type not listed, or any error)."""
+    try:
+        import Part
+        span = hi - lo
+        if not span > 0:
+            return None
+        pad = span * 1e-3 + 1e-6
+        V2 = App.Base.Vector2d
+        if across_u:
+            line = Part.Geom2d.Line2dSegment(V2(w, lo - pad), V2(w, hi + pad))
+        else:
+            line = Part.Geom2d.Line2dSegment(V2(lo - pad, w), V2(hi + pad, w))
+        cuts = []
+        for edge in face.Edges:
+            curve, a, b = face.curveOnSurface(edge)
+            if type(curve).__name__ not in _CLIP_CURVES:
+                return None
+            ends = [curve.value(a), curve.value(b)]
+            if any(abs((q.x if across_u else q.y) - w) < 1e-7 for q in ends):
+                return None                      # touches the line at an end: unsure
+            for pt in line.intersectCC(curve, 1e-9):
+                t = curve.parameter(pt)
+                if not a - 1e-9 <= t <= b + 1e-9:
+                    q = curve.value(min(max(t, a), b))
+                    if (q - pt).length() >= 1e-7:
+                        continue                 # on the curve's line, past this edge
+                cuts.append(pt.y if across_u else pt.x)
+        stops = [lo] + sorted(c for c in cuts if lo < c < hi) + [hi]
+        out = []
+        for s0, s1 in zip(stops, stops[1:]):
+            if s1 - s0 < 1e-9:
+                continue
+            m = (s0 + s1) * .5
+            if face.isPartOfDomain(*((w, m) if across_u else (m, w))):
+                if out and out[-1][1] == s0:
+                    out[-1][1] = s1
+                else:
+                    out.append([s0, s1])
+        return out
+    except Exception:
+        return None
+
+
 def _section_curves(faces, count=6):
     """SolidWorks draws a fillet's preview with yellow cross-section curves across the round
     (ChatGPT F11-04): curves across each curved face, the short way."""
     out = []
+    clip2d = _section_clip_on()
     for face in faces[:60]:
         try:
             if type(face.Surface).__name__ == "Plane":
@@ -611,6 +836,14 @@ def _section_curves(faces, count=6):
                 if full:
                     out.append(c)
                     continue
+                if clip2d:
+                    # clip in the face's 2D parameter plane: about 15 times quicker than a kernel
+                    # common() per line, same pieces (FilletSectionClip2D)
+                    w = u0 + (u1 - u0) * t if across_u else v
+                    pieces = _iso_clip(face, across_u, w, *((v0, v1) if across_u else (u0, u1)))
+                    if pieces is not None:
+                        out += [(su.uIso(w) if across_u else su.vIso(w)).toShape(a, b) for a, b in pieces]
+                        continue
                 part = c.common(face)            # trimmed to the face
                 out += part.Edges or ([c] if face.isInside(c.valueAt((c.FirstParameter + c.LastParameter) / 2.0), 1e-3, True) else [])
         except Exception:
@@ -889,6 +1122,93 @@ class Overlay:
                 node.addChild(n)
             sep.addChild(node)
 
+    def show_callouts(self, rims, rim_colour, callouts, layer="draft_sw"):
+        """SolidWorks' picked-face rims and boxed labels: callouts [(point on the face, text, (dx, dy) px, align)].
+        The label keeps its screen offset from the face point while the view is zoomed or turned, as in SolidWorks
+        (a sensor on the camera moves the leader's far end and the label)."""
+        self._callout_stop()
+        if self.root is None:
+            return
+        sep = self._layer(layer)
+        if not rims and not callouts:
+            return
+        depth = coin.SoDepthBuffer()
+        depth.test = False
+        sep.addChild(depth)
+        if rims:
+            self._lines(sep, rims, rim_colour, 2)
+        leader = DRAFT_SW_LEADER
+        try:
+            from . import style as _style
+            if _style.current_theme() not in ("Light", None):
+                leader = (0.80, 0.80, 0.82)     # the thin dark leader would vanish on the dark gradient
+        except Exception as error:
+            _fw_log("filletpm.py:draft leader theme", error)
+        placed = []
+        for point, text, offset, align in callouts:
+            node = coin.SoSeparator()
+            colour = coin.SoBaseColor()
+            colour.rgb = leader
+            style = coin.SoDrawStyle()
+            style.lineWidth = 1
+            coords = coin.SoCoordinate3()
+            coords.point.setValues(0, 2, [(point.x, point.y, point.z)] * 2)
+            ends = coin.SoMarkerSet()
+            ends.markerIndex = coin.SoMarkerSet.CIRCLE_LINE_5_5
+            for n in (colour, style, coords, coin.SoLineSet(), ends):
+                node.addChild(n)
+            move = coin.SoTranslation()
+            node.addChild(move)
+            w, h, data = _draft_label_image(text)
+            image = coin.SoImage()
+            image.image.setValue(coin.SbVec2s(w, h), 4, data)
+            image.horAlignment = coin.SoImage.CENTER if align == "above" else coin.SoImage.LEFT
+            image.vertAlignment = coin.SoImage.BOTTOM if align == "above" else coin.SoImage.HALF
+            node.addChild(image)
+            sep.addChild(node)
+            placed.append((point, offset, coords, move))
+        self._callouts = placed
+        self._callout_place()
+        try:
+            camera = self.view.getCameraNode()
+            self._callout_sensor = coin.SoNodeSensor(lambda *a: self._callout_place(), None)
+            self._callout_sensor.attach(camera)
+            self._callout_camera = camera
+        except Exception as error:
+            _fw_log("filletpm.py:draft callout sensor", error)
+
+    def _callout_place(self):
+        """Each label's end of the leader at its screen offset from the face point, for the camera as it is now."""
+        view = self.view
+        if view is None:
+            return
+        try:
+            camera = view.getCameraNode()
+            if camera is not getattr(self, "_callout_camera", camera) and getattr(self, "_callout_sensor", None):
+                self._callout_sensor.detach()           # the view swapped its camera (perspective/orthographic)
+                self._callout_sensor.attach(camera)
+                self._callout_camera = camera
+        except Exception as error:
+            _fw_log("filletpm.py:draft callout camera", error)
+        for point, (dx, dy), coords, move in getattr(self, "_callouts", ()):
+            try:
+                x, y = view.getPointOnViewport(point)
+                end = view.getPointOnFocalPlane((x + dx, y + dy))
+                coords.point.set1Value(1, end.x, end.y, end.z)
+                move.translation.setValue(end.x, end.y, end.z)
+            except Exception as error:
+                _fw_log("filletpm.py:draft callout", error)
+
+    def _callout_stop(self):
+        sensor = getattr(self, "_callout_sensor", None)
+        if sensor is not None:
+            try:
+                sensor.detach()
+            except Exception as error:
+                _fw_log("filletpm.py:draft callout stop", error)
+        self._callout_sensor = None
+        self._callouts = []
+
     def show_paint(self, painted, flat=False, layer="paint"):
         """Faces filled each in its colour [(face, rgb)] (DraftXpert's Draft Analysis)."""
         if self.root is None:
@@ -929,7 +1249,7 @@ class Overlay:
         """Shell highlights openings even with preview off. Draw offsets over the fill."""
         if self.root is None:
             return
-        self.show_paint([(face, (0.39, 0.76, 1.0)) for face in removed], flat=True)
+        self.show_paint([(face, shell_face_colour()) for face in removed], flat=True)
         self._preview_style_nodes = None
         self.preview.removeAllChildren()
         if faces:
@@ -1038,6 +1358,7 @@ class Overlay:
             self._preview_style_nodes = nodes
 
     def remove(self):
+        self._callout_stop()
         if self.root is not None:
             try:
                 from . import scenedetach; scenedetach.detach_later(self.view.getSceneGraph(), self.root)   # issue #17: not mid-traversal
@@ -2789,7 +3110,20 @@ class DressUpPanel:
         before = list(self.items)
         if self._add(obj, sub):
             self.update()
-            self._strip_after(before)
+            if _pick_lean_on() and self.TYPE in (FILLET, CHAMFER):
+                # the preview first, then the selection toolbar (its edge sets took 0.8-2.4 s on an
+                # 806-face plate before anything was drawn): paint the view now, build the toolbar
+                # on the next turn of the event loop (FilletPickLean)
+                _paint_now(self)
+                items = list(self.items)
+                QtCore.QTimer.singleShot(0, lambda: self._strip_later(before, items))
+            else:
+                self._strip_after(before)
+
+    def _strip_later(self, before, items):
+        if self.closing or list(self.items) != items or _current is not self:
+            return          # picked again, or closed, meanwhile: that pick placed its own toolbar
+        self._strip_after(before)
 
     def _strip_after(self, before):
         """The selection toolbar next to a newly picked edge (SolidWorks), else away."""
@@ -3069,10 +3403,12 @@ class DressUpPanel:
                         self.apply(f)
                     self._build_preview()
                 bad = "Invalid" in f.State or not f.isValid() or f.Shape.isNull()
-                if bad and self.TYPE == FILLET and self._hair_less(f):
+                if bad and self.TYPE == FILLET and not same and getattr(self, "_quick_built", False):
+                    self._skipped = set(getattr(self, "_skipped", ())) | {"hair"}   # tried on OK
+                elif bad and self.TYPE == FILLET and self._hair_less(f):
                     bad = False
                 if not bad and not same and self.TYPE == FILLET and len(self.items) > 1 and \
-                        not f.Shape.isValid():
+                        not _known_valid(f.Shape):
                     # OpenCascade "made" it but the solid fails its own check (the wheel's four hub
                     # circles at R5): SolidWorks would round them, so OK tries it in passes
                     bad = True
@@ -3126,13 +3462,18 @@ class DressUpPanel:
                                    "it has" if len(soft) == 1 else "they have", "is" if len(soft) == 1 else "are"))
             except Exception as error:
                 text = str(error)
+        if text and not self.ok and self._left_for_ok() and not missing:
+            text += " FreeWorks tries other ways to make it when you click OK."
         self.message.setText(text)
         self.message.setVisible(bool(text))
         self.message.setStyleSheet("color: #c00000;" if self.ok is False and self.items and not missing else "")
         self._show_base()
         self._fill()
         self._draw()
-        if not self.ok and getattr(self, "_brep_fail", False) and not getattr(self, "_live_retry", False):
+        if not self.ok and getattr(self, "_brep_fail", False) and getattr(self, "_quick_built", False) \
+                and not getattr(self, "_live_retry", False):
+            self._skipped = set(getattr(self, "_skipped", ())) | {"passes"}   # made in passes on OK
+        elif not self.ok and getattr(self, "_brep_fail", False) and not getattr(self, "_live_retry", False):
             # a few edges OpenCascade refuses: SolidWorks previews them, so FreeWorks' own fillet
             # (passes, overflow, corner blend) is tried at once; many edges wait for OK (slow)
             try:
@@ -3146,6 +3487,39 @@ class DressUpPanel:
                 finally:
                     self._live_retry = False
 
+    def _hair_less_hopeless(self, f, r):
+        """True when OpenCascade's plain fillet of the picked edges fails a hair less too, so the
+        two retries (and the rebuild back to the typed radius) cannot help. Each retry rebuilds the
+        whole feature with its rescue passes, tens of seconds on a large part; the plain fillet on
+        the part before the feature is a few seconds at most. Switch FilletHairLessCheck."""
+        try:
+            if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("FilletHairLessCheck", True):
+                return False
+            radii = [float(x) for x in (getattr(f, "ItemRadii", None) or [])]
+            if any(abs(x - r) > 1e-9 for x in radii if x > 0):
+                return False                        # radii per item: keep the full retries
+            edges = self._edges_of_items()
+            if not edges or self.base is None:
+                return False
+            shape = self.base.Shape
+            if getattr(f, "KeepFeatures", False):
+                # Keep features: the rebuild fillets the part with the features under the round taken
+                # off, which can take r less a hair where the raw part cannot (crown over a boss)
+                from . import setbackfillet
+                if setbackfillet.engulfed_faces(shape, edges, [r] * len(edges), whole=False):
+                    return False
+            for less in (1e-6, 1e-5):
+                try:
+                    out = shape.makeFillet(r - less, edges)
+                    if out is not None and not out.isNull() and out.isValid():
+                        return False
+                except Exception:
+                    pass
+            return True
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:hair_less_check", _fw_err)
+            return False
+
     def _hair_less(self, f):
         """OpenCascade cannot make two fillets that meet exactly (R21 across a 42 mm wall, a
         full round crown) while SolidWorks does: the radius a micrometre less gives the same round
@@ -3156,6 +3530,8 @@ class DressUpPanel:
             return False
         r = float(getattr(f, prop))
         if r <= 1e-6:
+            return False
+        if self._hair_less_hopeless(f, r):
             return False
         try:
             for less in (1e-6, 1e-5):
@@ -3257,16 +3633,151 @@ class DressUpPanel:
         while it builds, and Esc stops it. No events run during a rebuild, so an Esc pressed during
         a slow one (SLOW_PREVIEW) arrives just after it ends and is caught then: the preview is
         dropped, the page and its picks stay, and the green check still makes the feature."""
-        from . import rebuildstatus
+        from . import rebuildstatus, setbackfillet
         rebuildstatus.PREVIEW[0] = True
+        quick = self._quick_preview()
+        setbackfillet.SKIPPED.clear()
+        setbackfillet.QUICK[0] = quick
+        self._quick_built = quick
         began = time.monotonic()
         try:
-            self.doc.recompute()
+            if quick and self._feature_only():
+                # FilletPreviewFeatureOnly: the page shows the base and draws the new faces itself, so the
+                # preview rebuilds only the feature. The Body's rebuild re-meshed the whole part on every
+                # pick for nothing (its own mesh is not shown): 6 s a pick on an 806-face plate. OK rebuilds it.
+                self.doc.recompute([self.feature])
+                self._body_waits = True
+            else:
+                self.doc.recompute()
+                self._body_waits = False
         finally:
             rebuildstatus.PREVIEW[0] = False
+            setbackfillet.QUICK[0] = False
+            self._skipped = set(setbackfillet.SKIPPED) if quick else set()
         self._preview_cancelled = False
         if time.monotonic() - began >= SLOW_PREVIEW:
             _catch_esc(self)
+
+    def _feature_only(self):
+        """A quick Fillet/Chamfer preview of a feature in this page's body rebuilds only that feature.
+        Switch FilletPreviewFeatureOnly (off: the whole document, as before)."""
+        f = getattr(self, "feature", None)
+        if f is None or self.TYPE not in (FILLET, CHAMFER):
+            return False
+        try:
+            if not App.ParamGet(PARAMS_FW).GetBool("FilletPreviewFeatureOnly", True):
+                return False
+            return (self.body is not None and f.Document.Name == self.doc.Name
+                    and f.Name in [o.Name for o in self.body.Group])
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:feature_only", _fw_err)
+            return False
+
+    def _lean_body_mesh(self):
+        """BodyOwnMeshLean: the Body's own mesh is never shown in its usual "Through" display mode, yet
+        FreeCAD re-meshes it after every rebuild at the part's fine curve setting (FreeWorks' 8°: 6 s on
+        an 806-face plate). On OK, with no feature of the body shown, it gets a coarse mesh setting of
+        its own (BODY_MESH). FreeCAD copies a Body's mesh setting to all its features, so each feature
+        gets its own back at once; hidden, they are only marked for their next showing, no mesh is made.
+        The setting is kept in the file, so this happens once per body."""
+        body = self.body
+        try:
+            if body is None or not App.ParamGet(PARAMS_FW).GetBool("BodyOwnMeshLean", True):
+                return False
+            vo = body.ViewObject
+            if vo is None or getattr(vo, "DisplayModeBody", "Through") != "Through":
+                return False
+            dev, ang = BODY_MESH
+            if float(vo.Deviation) >= dev - 1e-9 and float(vo.AngularDeflection) >= ang - 1e-6:
+                return False
+            feats = [o for o in body.Group if getattr(o, "ViewObject", None) is not None
+                     and "AngularDeflection" in o.ViewObject.PropertiesList
+                     and "Deviation" in o.ViewObject.PropertiesList]
+            base = self.base if self.base is not None and self.base in feats else None
+            if base is not None and base.ViewObject.Visibility:
+                base.ViewObject.Visibility = False      # hidden by OK's _restore anyway
+            if any(o.ViewObject.Visibility for o in feats):
+                return False                            # a shown feature would be re-meshed twice
+            keep = [(o, float(o.ViewObject.Deviation), float(o.ViewObject.AngularDeflection)) for o in feats]
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:lean_body_mesh", _fw_err)
+            return False
+        hidden = False
+        try:
+            if vo.Visibility:
+                vo.Visibility = False       # no mesh of the old shape now: OK's rebuild gives the Body its new one
+                hidden = True
+            vo.AngularDeflection = ang
+            vo.Deviation = dev
+            for o, d, a in keep:
+                if abs(float(o.ViewObject.Deviation) - d) > 1e-12:
+                    o.ViewObject.Deviation = d
+                if abs(float(o.ViewObject.AngularDeflection) - a) > 1e-9:
+                    o.ViewObject.AngularDeflection = a
+            return "hidden" if hidden else True
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:lean_body_mesh", _fw_err)
+            # half done: each feature gets its own setting back, and the Body is "hidden" so OK shows it again
+            for o, d, a in keep:
+                try:
+                    if abs(float(o.ViewObject.Deviation) - d) > 1e-12:
+                        o.ViewObject.Deviation = d
+                    if abs(float(o.ViewObject.AngularDeflection) - a) > 1e-9:
+                        o.ViewObject.AngularDeflection = a
+                except Exception:
+                    pass
+            return "hidden" if hidden else False
+
+    def _body_catch_up(self):
+        """The Body (and what follows the feature) left for OK by a feature-only preview."""
+        if getattr(self, "_body_waits", False):
+            self._body_waits = False
+            self.doc.recompute()
+
+    def _quick_preview(self):
+        """The live preview leaves Keep features' defeaturing and FreeWorks' rescue passes (and
+        the hair-less retries) for OK, so a pick or a typed size never waits on them: on a part
+        they cannot help they took 20 s to minutes per change. OK then builds it the full way.
+        Switch FilletQuickPreview."""
+        if getattr(self, "_full", False):
+            return False
+        try:
+            return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("FilletQuickPreview", True)
+        except Exception:
+            return True
+
+    def _left_for_ok(self):
+        return bool(getattr(self, "_skipped", None)) and not self._fail_fast()
+
+    def _fail_fast(self):
+        """A big part (more faces than the FilletRescueMaxFaces setting, default 500) whose preview
+        failed: OK shows the error at once, as SolidWorks does, instead of the full build with its
+        rescue passes (107 s on an 806-face plate for a fillet that still could not be made). A
+        preview that worked still gets its full build (Keep features) on OK."""
+        if self.ok:
+            return False
+        try:
+            limit = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetInt("FilletRescueMaxFaces", 500)
+            if limit <= 0 or self.base is None:
+                return False
+            return self.base.Shape.countElement("Face") > limit
+        except Exception as _fw_err:
+            _fw_log("filletpm.py:fail_fast", _fw_err)
+            return False
+
+    def _full_build(self):
+        """OK after a quick preview that left work out: build the feature the full way once."""
+        if not self._left_for_ok() or self.feature is None:
+            return
+        self._full = True
+        try:
+            try:
+                self.feature.touch()
+            except Exception as _fw_err:
+                _fw_log("filletpm.py:full touch", _fw_err)
+            self.update()
+        finally:
+            self._skipped = set()
 
     def _cancel_preview(self):
         self._preview_cancelled = True
@@ -3553,10 +4064,27 @@ class DressUpPanel:
             except Exception as _fw_err:
                 _fw_log("filletpm.py:accept_missing", _fw_err)
             return False
+        self._full_build()      # a quick preview left Keep features / rescue passes for OK
+        if not self.ok and getattr(self, "_quick_built", False) and self._fail_fast():
+            return False        # big part: the preview's error stands, no passes (FilletRescueMaxFaces)
         if not self.ok and getattr(self, "_brep_fail", False) and self.try_passes(self.feature):
             self.update()       # OpenCascade refused the edges in one go: made in passes (multiradius)
         if not self.ok:
             return False
+        lean = self._lean_body_mesh()
+        caught = getattr(self, "_body_waits", False)
+        try:
+            self._body_catch_up()
+        finally:
+            if lean == "hidden":
+                try:
+                    self.body.ViewObject.Visibility = True
+                except Exception as _fw_err:
+                    _fw_log("filletpm.py:lean_body_show", _fw_err)
+        if caught and App.ParamGet(PARAMS_FW).GetBool("FilletOkPaintFirst", True):
+            # FilletOkPaintFirst: OK's catch-up rebuild queues FreeWorks' after-rebuild work (seam
+            # edges, picks, bodies, open edges); show the finished part first, as the preview did
+            _paint_first()
         self.remember()
         if self.feature is not None and self.feature.TypeId in (FILLET, CHAMFER):
             try:
@@ -6249,7 +6777,8 @@ class DraftPanel(DressUpPanel):
             base = self.base.Shape
             for sub in self.items:
                 try:
-                    pink = (0.62, 0.34, 0.66) if faces else (1.0, 0.565, 0.89)
+                    pink = (0.62, 0.34, 0.66) if faces else (
+                        DRAFT_SW_PINK if self._manual_plane() and draft_picks_sw() else (1.0, 0.565, 0.89))
                     picked.append((base.getElement(sub), pink))
                 except Exception as error:
                     _fw_log("filletpm.py:draft face", error)
@@ -6324,7 +6853,34 @@ class DraftPanel(DressUpPanel):
                 texts.append((spot, "Faces to Draft", ink if manual else FACES_PINK))
         except Exception as error:
             App.Console.PrintLog("FreeCAD: Draft marks: %s\n" % error)
+        if manual and draft_picks_sw() and hasattr(self.overlay, "show_callouts"):
+            # SW read 89: blue rims on both picks, boxed labels on leaders; only the pull arrow stays a plain mark
+            texts = []
+            ink = (0.55, 0.55, 0.56)     # SW's small pull arrow at the corner is grey
+            self._draw_sw_callouts()
+        elif hasattr(self.overlay, "show_callouts"):
+            self.overlay.show_callouts([], None, [])
         self.overlay.show_marks(edges, ink if manual else NEUTRAL_CYAN, texts)
+
+    def _draw_sw_callouts(self):
+        rims, callouts = [], []
+        try:
+            shape = self._plane_shape()
+            if self.plane is not None and shape is not None and self.plane[1].startswith("Face"):
+                rims += list(shape.Edges)
+                face = shape.Faces[0]
+                u0, u1, v0, v1 = face.ParameterRange
+                callouts.append((face.valueAt((u0 + u1) / 2.0, (v0 + v1) / 2.0), "Neutral Plane", (40, 150), "above"))
+            if self.items and self.base is not None:
+                for n, sub in enumerate(self.items):
+                    face = self.base.Shape.getElement(sub)
+                    rims += list(face.Edges)
+                    if n == 0:
+                        u0, u1, v0, v1 = face.ParameterRange
+                        callouts.append((face.valueAt((u0 + u1) / 2.0, (v0 + v1) / 2.0), "Draft Face", (110, -10), "right"))
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD: Draft callouts: %s\n" % error)
+        self.overlay.show_callouts(rims, DRAFT_SW_RIM, callouts)
 
     def _fill(self):
         super()._fill()
@@ -6674,6 +7230,15 @@ class _AppObserver:
 
 
 class _GuiObserver:
+    def slotChangedObject(self, view_provider, prop):
+        if prop != "DisplayModeBody":
+            return
+        try:
+            doc, name = view_provider.Object.Document.Name, view_provider.Object.Name
+        except Exception:
+            return
+        QtCore.QTimer.singleShot(0, lambda: _body_tip_fine(doc, name))
+
     def slotInEdit(self, view_provider):
         try:
             obj = view_provider.Object
@@ -6696,6 +7261,37 @@ class _GuiObserver:
             except Exception:
                 pass
             QtCore.QTimer.singleShot(0, lambda: take_over(obj))
+
+
+def _body_tip_fine(doc_name, name):
+    """BodyOwnMeshLean: a Body switched to Tip display draws its own mesh, so it gets its features'
+    mesh setting back instead of the coarse one it kept for the unseen mesh (lead review N1). FreeCAD
+    copies the values to its features, which have them already."""
+    try:
+        body = App.getDocument(doc_name).getObject(name)
+        vo = body.ViewObject if body is not None else None
+        if vo is None or body.TypeId != "PartDesign::Body" or getattr(vo, "DisplayModeBody", "") != "Tip":
+            return False
+        dev, ang = BODY_MESH
+        if abs(float(vo.Deviation) - dev) > 1e-9 or abs(float(vo.AngularDeflection) - ang) > 1e-6:
+            return False        # not FreeWorks' coarse setting: the person's own, left alone
+        src = body.Tip if body.Tip is not None else None
+        svo = getattr(src, "ViewObject", None)
+        if svo is None or "Deviation" not in svo.PropertiesList:
+            src = next((o for o in body.Group if getattr(o, "ViewObject", None) is not None
+                        and "Deviation" in o.ViewObject.PropertiesList), None)
+            svo = src.ViewObject if src is not None else None
+        if svo is None:
+            want = (App.ParamGet("User parameter:BaseApp/Preferences/Mod/Part").GetFloat("MeshDeviation", 0.5),
+                    App.ParamGet("User parameter:BaseApp/Preferences/Mod/Part").GetFloat("MeshAngularDeflection", 28.5))
+        else:
+            want = (float(svo.Deviation), float(svo.AngularDeflection))
+        vo.AngularDeflection = want[1]
+        vo.Deviation = want[0]
+        return True
+    except Exception as _fw_err:
+        _fw_log("filletpm.py:body_tip_fine", _fw_err)
+        return False
 
 
 def enabled():

@@ -2162,6 +2162,21 @@ def _fold(lay, titles, stop=()):
         lay.addWidget(body)
 
 
+def type_icon():
+    return QtGui.QIcon(_kind_icon("Counterbore"))
+
+
+def positions_icon():
+    return Gui.getIcon("Sketcher_CreatePoint") if hasattr(Gui, "getIcon") else QtGui.QIcon()
+
+
+def _positions_text():
+    from . import holeposition as hp
+    if hp.positions_sw():
+        return hp.SW_BEFORE
+    return "Select the face for the holes.\nThen click once for each hole, and exit the sketch when done."
+
+
 def _bold(parent, text):
     label = QtWidgets.QLabel(text, parent)
     font = label.font()
@@ -2284,8 +2299,8 @@ class HoleSpecPanel:
         lay.setContentsMargins(4, 4, 4, 4)
         self.tabs = QtWidgets.QTabBar(self.form)
         self.tabs.setObjectName(PANEL + "Tabs")
-        self.tabs.addTab(QtGui.QIcon(_kind_icon("Counterbore")), "Type")
-        self.tabs.addTab(Gui.getIcon("Sketcher_CreatePoint") if hasattr(Gui, "getIcon") else QtGui.QIcon(),
+        self.tabs.addTab(type_icon(), "Type")
+        self.tabs.addTab(positions_icon(),
                          "Positions")
         self.tabs.setExpanding(False)       # SolidWorks: two compact tabs at the left (2026 video frame)
         lay.addWidget(self.tabs, 0, QtCore.Qt.AlignLeft)
@@ -2822,9 +2837,10 @@ class HoleSpecPanel:
         page = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(_bold(page, "Hole Position"))
-        self.positions_note = QtWidgets.QLabel(
-            "Select the face for the holes.\nThen click once for each hole, and exit the sketch when done.", page)
+        from . import holeposition as hp
+        sw = hp.positions_sw()
+        lay.addWidget(_bold(page, hp.SW_HEADER if sw else "Hole Position"))
+        self.positions_note = QtWidgets.QLabel(_positions_text(), page)
         self.positions_note.setObjectName(PANEL + "PositionsNote")
         self.positions_note.setWordWrap(True)
         lay.addWidget(self.positions_note)
@@ -2850,6 +2866,23 @@ class HoleSpecPanel:
         self.existing_box.setToolTip("The sketch whose points are the hole positions")
         self.existing_box.hide()
         lay.addWidget(self.existing_box)
+        if sw:
+            # SOLIDWORKS (shot 54): the words and both buttons in one yellow box, Existing 2D Sketch first
+            box, box_lay = hp.message_box(page)
+            at = lay.indexOf(self.positions_note)
+            for w in (self.positions_note, self.sketch3d, self.existing2d):
+                lay.removeWidget(w)
+            self.positions_note.setParent(box)
+            self.sketch3d.setParent(box)
+            self.existing2d.setParent(box)
+            more = QtWidgets.QLabel(hp.SW_BEFORE_3D, box)
+            more.setObjectName(PANEL + "PositionsNote3D")
+            more.setWordWrap(True)
+            box_lay.addWidget(self.positions_note)
+            box_lay.addWidget(self.existing2d)
+            box_lay.addWidget(more)
+            box_lay.addWidget(self.sketch3d)
+            lay.insertWidget(at, box)
         self.existing = None                # the existing 2D sketch picked
         self.skip_label = _bold(page, "Instances to Skip")
         self.skip_label.hide()
@@ -3753,8 +3786,7 @@ class HoleSpecPanel:
             self.positions_note.setText("Existing 2D Sketch: select the sketch; a hole goes at each of its "
                                         "points and end points. Tick any to skip, then OK.")
         elif not self.sketch3d.isChecked():
-            self.positions_note.setText("Select the face for the holes.\nThen click once for each hole, and "
-                                        "exit the sketch when done.")
+            self.positions_note.setText(_positions_text())
         self._show_existing()
 
     def set_existing(self, sketch):
@@ -3822,8 +3854,7 @@ class HoleSpecPanel:
             self.positions_note.setText("3D Sketch: click a point on any face for each hole (the hole goes in "
                                         "along the face there), then OK.")
         else:
-            self.positions_note.setText("Select the face for the holes.\nThen click once for each hole, and "
-                                        "exit the sketch when done.")
+            self.positions_note.setText(_positions_text())
         self._show_points()
 
     def _show_points(self):

@@ -663,7 +663,8 @@ if Gui is not None:
 
 
 def install():
-    _patch_gmsh()
+    from . import afterimport          # startfast-1218: on when FEM's mesher is first imported (LazyFemPatches)
+    afterimport.when_imported("femmesh.gmshtools", _patch_gmsh)
     if Gui is None:
         return
     have = set(Gui.listCommands())

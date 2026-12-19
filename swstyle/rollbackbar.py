@@ -65,6 +65,46 @@ MENU = (("RollForward", "Roll Forward"), ("RollToPrevious", "Roll to Previous"),
         ("DeleteBelow", "Delete Features Below Rollback"))   # SolidWorks 2025
 
 
+TREE_ENTRIES = (("DocumentProperties", "Document Properties..."), ("TreeItems", "Hide/Show Tree Items..."),
+                ("Collapse", "Collapse Items"), ("Customize", "Customize Menu"))
+MENU_KIND = "rollback"
+
+
+def _tree_entries_on():
+    """Switch: Mod/FreeWorks RollbackMenuTreeEntries (default on). Off = only the roll entries."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("RollbackMenuTreeEntries", True)
+    except Exception:
+        return True
+
+
+def _hidden_entries():
+    try:
+        from . import fmmenu
+        return fmmenu.hidden_entries(MENU_KIND)
+    except Exception:
+        return set()
+
+
+def _tree_entry(name, view):
+    """The tree entries of the bar's menu run after the menu has closed (their dialogs are modal)."""
+    def run():
+        try:
+            from . import fmmenu
+            if name == "DocumentProperties":
+                fmmenu._document_properties()
+            elif name == "TreeItems":
+                fmmenu.tree_items()
+            elif name == "Collapse":
+                fmmenu.collapse(view if view is not None and alive(view) else None)
+            elif name == "Customize":
+                rows = [(k, t) for k, t in MENU + TREE_ENTRIES if k != "Customize"]
+                fmmenu._run_dialog(fmmenu.CustomizeDialog(MENU_KIND, rows), lambda box: box.apply())
+        except Exception as error:
+            _fw_log("rollbackbar.py:tree entry " + name, error)
+    QtCore.QTimer.singleShot(0, run)
+
+
 def _role(value):
     return getattr(value, "value", value)
 
@@ -1550,12 +1590,24 @@ class RollbackBar(QtCore.QObject):
             return None             # nothing applies (at the end, never moved): no menu of dead entries
         menu = QtWidgets.QMenu(self.tree)
         menu.setObjectName("SWRollbackMenu")
+        tree_rows = _tree_entries_on()
+        hidden = _hidden_entries() if tree_rows else set()
         for name, text in MENU:
-            if not can[name]:
+            if not can[name] or name in hidden:
                 continue            # only what applies now (no greyed entries)
             action = menu.addAction(text)
             action.setObjectName(name)
             action.triggered.connect(lambda checked=False, name=name, key=key: self._chosen(name, key))
+        if tree_rows:
+            # SolidWorks' bar menu goes on with the tree's own entries (study shot 25b): Document
+            # Properties..., Hide/Show Tree Items..., Collapse Items, Customize Menu
+            view = self.tree
+            for name, text in TREE_ENTRIES:
+                if name in hidden:
+                    continue
+                action = menu.addAction(text)
+                action.setObjectName(name)
+                action.triggered.connect(lambda checked=False, name=name, view=view: _tree_entry(name, view))
         menu.aboutToHide.connect(self._menu_hidden)
         self.menu, self._menu_body = menu, key
         menu.popup(global_pos)

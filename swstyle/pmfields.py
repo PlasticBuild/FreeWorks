@@ -654,6 +654,11 @@ class ExtrudeFields(QtCore.QObject):
         self.second.toggled.connect(self._second_toggled)
         sides.currentIndexChanged.connect(self.sync)
         mode.currentIndexChanged.connect(self.sync)
+        try:
+            from . import dblupto           # double-click a face = Up To Surface on that face (SOLIDWORKS)
+            dblupto.arm(self)
+        except Exception as _fw_err:
+            _fw_log("pmfields.py:dblupto", _fw_err)
 
     def items(self):
         if self.cut:

@@ -15,6 +15,12 @@
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -1305,7 +1311,11 @@ def sheet_window(scene):
     if key is None:
         return None
     mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
-    for sub in (mdi.subWindowList() if mdi is not None else []):
+    subs = mdi.subWindowList() if mdi is not None else []
+    # sheetnewwin r1: the sheet's own window before a second window of it
+    subs = [s for s in subs if not s.widget() or not s.widget().property("fwSecondSheet")] + \
+           [s for s in subs if s.widget() and s.widget().property("fwSecondSheet")]
+    for sub in subs:
         try:
             if any(_ptr(v.scene()) == key for v in sub.findChildren(QtWidgets.QGraphicsView)):
                 return sub
@@ -1318,8 +1328,14 @@ def sheet_window(scene):
 def show_page(page):
     """The sheet's window in front (opened when it is not open yet)."""
     try:
+        from . import sheetnewwin
+        if sheetnewwin.show_in_second(page):
+            return              # sheetnewwin r1: a tab picked in a second window shows that sheet there
+    except Exception as _fw_err:
+        _fw_log("drawsheet.py:second", _fw_err)
+    try:
         import TechDrawGui
-        scene = TechDrawGui.getSceneForPage(page)
+        scene = _tdscene().scene_for_page(page)
         mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
         sub = sheet_window(scene)
         if sub is not None:
@@ -1409,6 +1425,14 @@ SHEET_CLIP = {}
 # and the views still show the same models; the pasted sheet goes in right after the sheet right-clicked. Off (as
 # shipped): Paste only in the drawing the sheet was copied from, at the end, as before.
 SHEET_PASTE_ANY = False
+
+
+def sheet_tab_menu_sw():
+    """Mod/FreeWorks SheetTabMenuSW (default on): the sheet tab's right-click menu in SolidWorks' rows and order."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SheetTabMenuSW", True)
+    except Exception:
+        return True
 
 
 def _model_links(objs):
@@ -2277,6 +2301,13 @@ class SheetTabs(QtWidgets.QWidget):
                 ("Copy", lambda: copy_sheet(p)),
                 ("Paste", lambda: paste_sheet(d, after=p) if SHEET_PASTE_ANY else paste_sheet(d)),
                 ("Rename", lambda: self.rename(i)), ("Delete", lambda: delete_sheet(p))]
+        if sheet_tab_menu_sw():
+            # SolidWorks 2024 (read sheetwindow 6): Edit Sheet Format, Add Sheet..., Copy, Delete, Rename. Properties...
+            # stays, last, until a read shows where SolidWorks keeps it (read 77).
+            fmt = ("Edit Sheet" if editing_format(p) else "Edit Sheet Format",
+                   lambda: self._toggle_format(p))
+            by = dict(acts)
+            acts = [fmt] + [(t, by[t]) for t in ("Add Sheet...", "Copy", "Paste", "Delete", "Rename", "Properties...")]
         for text, fn in acts:
             if text == "Delete" and len(pages(d)) < 2:
                 continue
@@ -2286,6 +2317,16 @@ class SheetTabs(QtWidgets.QWidget):
             a = m.addAction(text)
             a.triggered.connect(fn)
         m.popup(self.tabs.mapToGlobal(pos))
+
+    def _toggle_format(self, p):
+        """Edit Sheet Format / Edit Sheet from the sheet's tab: that sheet comes up first, as a tab click does."""
+        try:
+            if active_page() is not p:
+                show_page(p)
+            edit_sheet_format(p, not editing_format(p))
+            p.Document.recompute()
+        except Exception as _fw_err:
+            _fw_log("drawsheet.tabformat", _fw_err)
 
     def rename(self, i):
         d = self.doc()
@@ -2320,7 +2361,7 @@ def _page_windows():
         d = App.getDocument(name)
         for p in pages(d):
             try:
-                scene = TechDrawGui.getSceneForPage(p)
+                scene = _tdscene().scene_for_page(p)
             except Exception:
                 scene = None
             if scene is None:
@@ -2512,8 +2553,8 @@ def install():
         _Watch.timer = timer
         try:
             mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)
-            mdi.subWindowActivated.connect(lambda *_: QtCore.QTimer.singleShot(200, sheet_tabs_refresh))
-            mdi.subWindowActivated.connect(lambda *_: QtCore.QTimer.singleShot(250, status_scale))
+            mdi.subWindowActivated.connect(lambda *_: _startq().later(200, sheet_tabs_refresh))
+            mdi.subWindowActivated.connect(lambda *_: _startq().later(250, status_scale))
         except Exception as _fw_err:
             _fw_log("drawsheet.py:1995", _fw_err)
 
@@ -2741,3 +2782,9 @@ def _pixmap(name):
         return drawings.pixmap(name)
     except Exception:
         return name
+
+
+def _tdscene():
+    """tdscene r1: TechDraw's sheet scene, with the FreeCAD 26.3 fallback (getSceneForPage fails to wrap there)."""
+    from . import tdscene
+    return tdscene

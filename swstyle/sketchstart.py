@@ -52,6 +52,21 @@ PLANE_FILL = (0.62, 0.72, 0.86)
 PLANE_EDGE = (0.30, 0.42, 0.62)
 HOVER_FILL = (1.00, 0.62, 0.20)
 HOVER_EDGE = (0.95, 0.45, 0.05)
+# sketchmsg2 (SOLIDWORKS 2024 shots 30, 30b): outlines only, light blue, names in blue slanted letters inside
+# a top corner, dotted dark lines where the planes cross; the plane under the pointer has an orange outline
+SW_PLANE_EDGE = (0.36, 0.56, 0.93)
+SW_PLANE_TEXT = (0.36, 0.56, 0.93)
+SW_HOVER_EDGE = (1.00, 0.55, 0.10)
+SW_CROSS = (0.25, 0.25, 0.25)
+SW_CROSS_DARK = (0.72, 0.72, 0.72)     # review N3: the dark grey vanished on the Dark background
+
+
+def _sw_details():
+    try:
+        from . import sketchdetails
+        return sketchdetails.on()
+    except Exception:
+        return True       # review N5: same fallback as the other switch readers
 
 _active = None
 
@@ -292,7 +307,7 @@ def run(native):
     body = _body()
     if body is None:
         return False
-    panel = PlanePicker(body)
+    panel = PlanePicker(body, message=sketch_message())
     Gui.Control.showDialog(panel)
     return True
 
@@ -740,6 +755,23 @@ MESSAGE = ("Select:\n"
            "2) An existing sketch to edit.")
 
 
+# sketchmsg-1218: SOLIDWORKS 2024's Edit Sketch box (Sketch with nothing picked) says exactly this, in the
+# Message and on the status bar (solidworks-study shot 30, FINDINGS "Sketch tab > Sketch with nothing picked").
+# A flat face or an existing sketch is still taken, as SOLIDWORKS also does. Switch Mod/FreeWorks
+# SketchMessageSW (default on); off = the older two-line text above.
+MESSAGE_SW = "Select a plane on which to create a sketch for the entity."
+
+
+def sketch_message():
+    try:
+        from . import paths
+        if not paths.params().GetBool("SketchMessageSW", True):
+            return MESSAGE
+    except Exception:
+        pass
+    return MESSAGE_SW
+
+
 class PlanePicker:
     """The "Edit Sketch" PropertyManager that waits for a plane or face.
 
@@ -760,6 +792,8 @@ class PlanePicker:
         # Read by propertymanager.py for the title row.
         self.form.setProperty("swstyle_pm_title", title)
         self.form.setProperty("swstyle_pm_icon", icon)
+        if title == "Edit Sketch" and _sw_details():
+            self.form.setProperty("swstyle_pm_noicon", True)     # sketchmsg2: SOLIDWORKS 2024 shot 30, no icon
         layout = QtWidgets.QVBoxLayout(self.form)
         layout.setContentsMargins(4, 4, 4, 4)
         text = QtWidgets.QLabel(message)
@@ -1001,6 +1035,8 @@ class PlaneOverlay:
         hints.shapeType = coin.SoShapeHints.UNKNOWN_SHAPE_TYPE
         self.root.addChild(hints)
         lo, hi = self._extent()
+        self.sw = _sw_details()
+        self._span = max(h - l for l, h in zip(lo, hi))
         for name, role, (u, v) in DEFAULT_PLANES:
             feature = features.get(role)
             if feature is None:
@@ -1013,6 +1049,8 @@ class PlaneOverlay:
             normal = 3 - u - v
             fill, edge = self._node(corners, name)
             self.planes.append((name, feature, corners, normal, (u, v), fill, edge))
+        if self.sw and self.planes:
+            self._cross_lines(lo, hi)
         self.view.getSceneGraph().addChild(self.root)
         self.callbacks = [
             (coin.SoMouseButtonEvent.getClassTypeId(), self._click),
@@ -1035,11 +1073,78 @@ class PlaneOverlay:
             _fw_log("sketchstart.py:707", _fw_err)
         return lo, hi
 
+    def _cross_lines(self, lo, hi):
+        """sketchmsg2: dotted dark lines where the planes cross (the X, Y and Z axes within the planes)."""
+        sep = coin.SoSeparator()
+        mat = coin.SoMaterial()
+        try:
+            from . import style as _style
+            cross = SW_CROSS_DARK if _style.dark() else SW_CROSS
+        except Exception:
+            cross = SW_CROSS
+        mat.diffuseColor.setValue(*cross)
+        sep.addChild(mat)
+        draw = coin.SoDrawStyle()
+        draw.lineWidth.setValue(1.0)
+        draw.linePattern.setValue(0x3333)
+        sep.addChild(draw)
+        pts = []
+        for k in range(3):
+            a, b = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+            a[k], b[k] = lo[k], hi[k]
+            pts += [tuple(a), tuple(b)]
+        coords = coin.SoCoordinate3()
+        coords.point.setValues(0, len(pts), pts)
+        sep.addChild(coords)
+        lines = coin.SoLineSet()
+        lines.numVertices.setValues(0, 3, [2, 2, 2])
+        sep.addChild(lines)
+        self.root.addChild(sep)
+
+    def _plane_label(self, corners, name):
+        """sketchmsg2: the plane's name written in the plane, slanted, inside its top-left corner."""
+        u_axis = [b - a for a, b in zip(corners[0], corners[1])]
+        v_axis = [b - a for a, b in zip(corners[0], corners[3])]
+        lu = sum(x * x for x in u_axis) ** 0.5 or 1.0
+        lv = sum(x * x for x in v_axis) ** 0.5 or 1.0
+        u_axis = [x / lu for x in u_axis]
+        v_axis = [x / lv for x in v_axis]
+        n_axis = [u_axis[1] * v_axis[2] - u_axis[2] * v_axis[1], u_axis[2] * v_axis[0] - u_axis[0] * v_axis[2],
+                  u_axis[0] * v_axis[1] - u_axis[1] * v_axis[0]]
+        size = 0.085 * self._span
+        pad = 0.03 * self._span
+        if name == "Top Plane":
+            # FreeCAD's Z-up view puts Top's far edge right behind Front's top edge: its name goes in the near
+            # corner so the two names never cross
+            origin = [c + (u + v) * pad for c, u, v in zip(corners[0], u_axis, v_axis)]
+        else:
+            origin = [c + u * pad - v * (pad + size) for c, u, v in zip(corners[3], u_axis, v_axis)]
+        slant = 0.25
+        rows = (u_axis, [v + slant * u for v, u in zip(v_axis, u_axis)], n_axis, origin)
+        label = coin.SoSeparator()
+        mat = coin.SoMaterial()
+        mat.diffuseColor.setValue(*SW_PLANE_TEXT)
+        label.addChild(mat)
+        xf = coin.SoMatrixTransform()
+        xf.matrix.setValue(coin.SbMatrix(rows[0][0], rows[0][1], rows[0][2], 0,
+                                         rows[1][0], rows[1][1], rows[1][2], 0,
+                                         rows[2][0], rows[2][1], rows[2][2], 0,
+                                         rows[3][0], rows[3][1], rows[3][2], 1))
+        label.addChild(xf)
+        font = coin.SoFont()
+        font.name.setValue("Sans:Bold")
+        font.size.setValue(size)
+        label.addChild(font)
+        text = coin.SoAsciiText()
+        text.string.setValue(name)
+        label.addChild(text)
+        return label
+
     def _node(self, corners, name=""):
         sep = coin.SoSeparator()
         fill = coin.SoMaterial()
         fill.diffuseColor.setValue(*PLANE_FILL)
-        fill.transparency.setValue(0.78)
+        fill.transparency.setValue(1.0 if self.sw else 0.78)
         sep.addChild(fill)
         coords = coin.SoCoordinate3()
         coords.point.setValues(0, 4, corners)
@@ -1048,7 +1153,7 @@ class PlaneOverlay:
         face.numVertices.setValue(4)
         sep.addChild(face)
         edge = coin.SoMaterial()
-        edge.diffuseColor.setValue(*PLANE_EDGE)
+        edge.diffuseColor.setValue(*(SW_PLANE_EDGE if self.sw else PLANE_EDGE))
         sep.addChild(edge)
         draw = coin.SoDrawStyle()
         draw.lineWidth.setValue(1.5)
@@ -1059,7 +1164,9 @@ class PlaneOverlay:
         line = coin.SoLineSet()
         line.numVertices.setValue(5)
         sep.addChild(line)
-        if name:
+        if name and self.sw:
+            sep.addChild(self._plane_label(corners, name))
+        elif name:
             # SolidWorks writes each plane's name by its corner ("Front Plane", "Top Plane", "Right Plane")
             label = coin.SoSeparator()
             move = coin.SoTranslation()
@@ -1147,6 +1254,9 @@ class PlaneOverlay:
             return
         for item in self.planes:
             lit = item is plane
+            if self.sw:     # sketchmsg2 (shot 30b): an orange outline, no fill
+                item[6].diffuseColor.setValue(*(SW_HOVER_EDGE if lit else SW_PLANE_EDGE))
+                continue
             item[5].diffuseColor.setValue(*(HOVER_FILL if lit else PLANE_FILL))
             item[5].transparency.setValue(0.70 if lit else 0.78)
             item[6].diffuseColor.setValue(*(HOVER_EDGE if lit else PLANE_EDGE))

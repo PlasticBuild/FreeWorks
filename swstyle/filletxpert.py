@@ -386,7 +386,7 @@ def _commit_and_reopen(panel, text, work):
 
 def _need_picks(panel):
     try:
-        Gui.getMainWindow().statusBar().showMessage("Pick the fillets to change first (a face of each, or a size under Existing Fillets)", 6000)
+        Gui.getMainWindow().statusBar().showMessage(__import__("importlib").import_module(".pmprompts", __package__).sw_words("Pick the fillets to change first (a face of each, or a size under Existing Fillets)"), 6000)
     except Exception as _fw_err:
         _fw_log("filletxpert.py:need picks", _fw_err)
 

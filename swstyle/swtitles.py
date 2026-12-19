@@ -84,6 +84,10 @@ def title_for(sub, subs=None):
     """The SolidWorks title for a document window, or None when it is not a document's window."""
     try:
         from . import windowmenu
+        if windowmenu.sheet_windows_sw():
+            sheet = windowmenu._sheet_name(sub, "")
+            if sheet is not None:
+                return sheet        # sheetwin r1: "Draw1 - Sheet1 *", never ":1" / ":2" (read sheetwindow 1)
         doc = windowmenu.document_of(sub)
         if doc is None:
             return None

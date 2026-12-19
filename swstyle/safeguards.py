@@ -30,6 +30,7 @@ def _fw_log(site, err):
         return
 
 import sys
+import weakref
 
 import FreeCAD as App
 from PySide import QtCore
@@ -44,6 +45,10 @@ except ImportError:                                 # pragma: no cover (PySide2 
 
 PACKAGES = ("swstyle", "smcore")
 WRAPPED = "_fw_guarded"
+# quitguard r2: set by teardown at aboutToQuit (first slot). From then on every FreeWorks event filter lets events
+# through untouched and no new FreeWorks filter is installed (QUIT-PATHS G1/G3: ~363 widget filters stay installed,
+# 10 of them reparented, showed or hid widgets as Qt deleted the main window).
+QUIT = [False]
 
 
 def valid(obj):
@@ -120,9 +125,9 @@ def _guard(cls):
     _is_valid = _shiboken.isValid if _shiboken is not None else None
     _types = {}                 # class of the filter object -> the event types its code acts on, or None for all
 
-    def eventFilter(self, obj, event, _fn=fn, _is_valid=_is_valid, _types=_types):
-        if self is None or obj is None:
-            return False
+    def eventFilter(self, obj, event, _fn=fn, _is_valid=_is_valid, _types=_types, _quit=QUIT):
+        if _quit[0] or self is None or obj is None:
+            return False        # quitguard r2 G3: FreeCAD is quitting; no FreeWorks filter acts on the dying window
         if not isinstance(event, QtCore.QEvent):
             return False        # PySide 6 can hand a filter a layout item instead of the event (Table-Pattern edit)
         try:
@@ -234,7 +239,86 @@ def _single_shot(*args, **kwargs):
         return None
 
 
+# The Python application filters in the order Qt holds them (oldest first; Qt runs the newest first), whoever installed
+# them (every Python installEventFilter goes through the hook below). events.newer_filters() reads it: the sketch tools'
+# handlers may share the add-on's one filter only while no other Python filter sits between them (fix71b, speed 053j).
+# 053j r2 (review J3): an entry must not keep a filter alive. A filter Python owns (no parent) is held by a weak
+# reference, so it still dies, and leaves Qt's list, when its owner drops it. A filter Qt owns (a parent) is held as it
+# is: that reference does not keep the C++ object alive, and the wrapper may be a temporary one that a weak reference
+# would lose while the filter is still installed.
+# Start-up (J4): our filters held back by HOLD are noted when they are asked for, release() installs them later. A
+# filter another add-on installs in between is then older in Qt than this list says. That only makes newer_than()
+# report a filter that is not newer, so the sketch handlers keep their own filter (the safe side), never the reverse.
+APP_ORDER = []          # [(get, filter id)]: get() -> the filter, or None once it is gone
+
+
+def _entry(filter_obj):
+    try:
+        if _shiboken is not None and _shiboken.ownedByPython(filter_obj):
+            return (weakref.ref(filter_obj), id(filter_obj))
+    except (TypeError, AttributeError):
+        pass
+    return ((lambda f=filter_obj: f), id(filter_obj))
+
+
+def _live(get):
+    f = get()
+    if f is None:
+        return None
+    if _shiboken is not None and not _shiboken.isValid(f):
+        return None
+    return f
+
+
+def _note_app(target, filter_obj, add):
+    try:
+        if isinstance(target, QtCore.QCoreApplication) and target is QtCore.QCoreApplication.instance():
+            kept = []
+            for e in APP_ORDER:
+                f = _live(e[0])
+                if f is not None and f is not filter_obj:
+                    kept.append(e)
+            APP_ORDER[:] = kept
+            if add:
+                APP_ORDER.append(_entry(filter_obj))
+    except Exception as _fw_err:
+        _fw_log("safeguards.py:app-order", _fw_err)
+
+
+def app_order():
+    """The live Python application filters, oldest first (dead entries are dropped)."""
+    live = []
+    for get, _i in list(APP_ORDER):
+        f = _live(get)
+        if f is not None:
+            live.append(f)
+    APP_ORDER[:] = [e for e in APP_ORDER if _live(e[0]) is not None]
+    return live
+
+
+def tracking():
+    """True when every Python install and remove on the application is seen (both hooks are in)."""
+    return _orig_install is not None and _orig_remove is not None
+
+
+def newer_than(filter_obj):
+    """The live Python application filters installed after filter_obj (None: not known to be installed)."""
+    live = app_order()
+    for i, f in enumerate(live):
+        if f is filter_obj:
+            return live[i + 1:]
+    return None
+
+
 def _install_event_filter(self, filter_obj, *args):
+    if QUIT[0]:
+        try:
+            if _ours(type(filter_obj)):
+                return None     # quitguard r2 G1: viewkeys/pencil re-attached to the main window as it was deleted
+        except Exception:
+            pass
+    if not args:
+        _note_app(self, filter_obj, True)
     try:
         cls = type(filter_obj)
         if _ours(cls):
@@ -261,6 +345,8 @@ _orig_remove = None
 
 
 def _remove_event_filter(self, filter_obj, *args):
+    if not args:
+        _note_app(self, filter_obj, False)
     try:
         if HOLD is not None and any(f is filter_obj for f in HOLD):
             HOLD[:] = [f for f in HOLD if f is not filter_obj]

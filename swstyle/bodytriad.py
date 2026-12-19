@@ -35,6 +35,26 @@ AXES = (App.Vector(1, 0, 0), App.Vector(0, 1, 0), App.Vector(0, 0, 1))
 COLOURS = ((0.85, 0.1, 0.1), (0.1, 0.7, 0.1), (0.1, 0.25, 0.95))
 HOVER = (1.0, 0.55, 0.0)
 RING_SEGMENTS = 48
+# SolidWorks 2024 read 96 (sw-96-move-copy-triad.jpg): orange arms and rings, black X/Y/Z letters at the tips and a
+# white centre dot. Mod/FreeWorks BodyTriadSW (default on); off = the red/green/blue triad above.
+SW_ARM = (1.0, 0.59, 0.08)
+SW_RING = (0.90, 0.60, 0.15)
+SW_HOVER = (0.10, 0.67, 0.69)       # the teal SolidWorks shows on a handle under the pointer (read 80)
+
+
+def _sw():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("BodyTriadSW", True)
+    except Exception:
+        return True
+
+
+def _part_colour(kind, i, hovered):
+    if not _sw():
+        return HOVER if hovered else COLOURS[i]
+    if hovered:
+        return SW_HOVER
+    return SW_ARM if kind == "arm" else SW_RING
 NAME = "SWBodyTriad"
 
 _current = []           # the triad shown now (tests)
@@ -139,7 +159,7 @@ class BodyTriad(QtCore.QObject):
             self.clear()
             return
         mm = self._mm_per_px(view, base)
-        key = (round(base.x, 6), round(base.y, 6), round(base.z, 6), round(mm, 9), self.hover)
+        key = (round(base.x, 6), round(base.y, 6), round(base.z, 6), round(mm, 9), self.hover, _sw())
         if self.sep is not None and key == self.cache:
             return
         self.clear()
@@ -161,7 +181,7 @@ class BodyTriad(QtCore.QObject):
             for kind, pts in (("arm", [base, base + axis * arm]), ("ring", self._ring_points(base, i, ring))):
                 part = coin.SoSeparator()
                 colour = coin.SoBaseColor()
-                colour.rgb.setValue(*(HOVER if self.hover == (kind, i) else COLOURS[i]))
+                colour.rgb.setValue(*_part_colour(kind, i, self.hover == (kind, i)))
                 coords = coin.SoCoordinate3()
                 coords.point.setValues(0, len(pts), [(p.x, p.y, p.z) for p in pts])
                 line = coin.SoLineSet()
@@ -180,7 +200,32 @@ class BodyTriad(QtCore.QObject):
                     head.addChild(move)
                     head.addChild(cone)
                     part.addChild(head)
+                    if _sw():
+                        label = coin.SoSeparator()
+                        at = coin.SoTranslation()
+                        spot = base + axis * (arm + 16 * mm)
+                        at.translation.setValue(spot.x, spot.y, spot.z)
+                        ink = coin.SoBaseColor()
+                        ink.rgb.setValue(0.0, 0.0, 0.0)
+                        font = coin.SoFont()
+                        font.size.setValue(14)
+                        text = coin.SoText2()
+                        text.string.setValue("XYZ"[i])
+                        for child in (ink, at, font, text):
+                            label.addChild(child)
+                        part.addChild(label)
                 sep.addChild(part)
+        if _sw():
+            dot = coin.SoSeparator()
+            at = coin.SoTranslation()
+            at.translation.setValue(base.x, base.y, base.z)
+            white = coin.SoBaseColor()
+            white.rgb.setValue(1.0, 1.0, 1.0)
+            ball = coin.SoSphere()
+            ball.radius = 5 * mm
+            for child in (white, at, ball):
+                dot.addChild(child)
+            sep.addChild(dot)
         root = view.getSceneGraph()
         root.addChild(sep)
         self.sep, self.root, self.cache = sep, root, key

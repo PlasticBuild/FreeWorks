@@ -39,6 +39,115 @@ BOSSES = PRIMITIVE_BOSSES | PATTERNS | {"PartDesign::Pad", "PartDesign::Revoluti
                              "PartDesign::AdditiveLoft", "PartDesign::AdditiveHelix"}
 CUT_TRANSPARENCY = 0.55          # the cut volume: the part shows through it
 
+# look-053b: SOLIDWORKS draws the material a cut removes as a see-through body in the same warm
+# yellow as the boss preview, in every viewport theme (0.5.3 drew a Pocket's volume dim olive in
+# Light and grey in Dark). Mod/FreeWorks CutPreviewSW = False brings the 0.5.3 look back;
+# CutPreviewTransparency (percent) sets how much of the part shows through; the colour itself
+# follows Options > Colors > Remove Material, as before. NOT YET CONFIRMED against a SOLIDWORKS read.
+CUT_SW_PARAM = "CutPreviewSW"
+CUT_ALPHA_PARAM = "CutPreviewTransparency"
+CUT_SW_DIFFUSE = (0.70, 0.70, 0.615)     # the boss preview's front (FE-8)
+CUT_SW_AMBIENT = (0.20, 0.20, 0.17)
+CUT_SW_EMISSIVE = (0.30, 0.29, 0.10)
+
+
+# previewsw (post-release): what SOLIDWORKS 2024 shows, from its own screenshots
+#   shot 50 (Cut-Extrude preview, iso): the part stays UNCUT while the Cut PropertyManager is open; the cut is a flat
+#     see-through cap on the face (#bbbea9 on a #a7acc0 top face) and a thin yellow outline of the far end seen
+#     through the part. FreeCAD 26.3 showed the finished hole with the volume's lit walls inside it.
+#   shot 10d (Boss-Extrude preview): every edge of the preview is a solid light-yellow line; ours were dotted
+#     orange (the lines lost the depth test against the preview's own faces).
+# Mod/FreeWorks PreviewLookSW (default True; 26.3+) turns all three on; False = 1103s exactly.
+PREVIEW_SW_PARAM = "PreviewLookSW"
+SW_PREVIEW_EDGE = (0xD6 / 255.0, 0xE1 / 255.0, 0x61 / 255.0)       # shot 10d, line core on white
+# the cap over the uncut face, fitted on cloud 26.3 to shot 50's tint relative to its face (+20, +18, -23)
+SW_CUT_DIFFUSE = (0x94 / 255.0, 0x96 / 255.0, 0x78 / 255.0)
+SW_CUT_EMISSIVE = (0x4A / 255.0, 0x48 / 255.0, 0x0C / 255.0)
+
+
+def _preview_sw():
+    try:
+        from . import paths
+        return (tuple(map(int, App.Version()[:2])) >= (26, 3)
+                and paths.params().GetBool(PREVIEW_SW_PARAM, True))
+    except Exception:
+        return False
+
+
+def _cut_sw():
+    try:
+        from . import paths
+        return (tuple(map(int, App.Version()[:2])) >= (26, 3)
+                and paths.params().GetBool(CUT_SW_PARAM, True))
+    except Exception:
+        return False
+
+
+# look-053d: SOLIDWORKS previews every cut the same way (Cut-Extrude, Hole Wizard, Revolved Cut, Swept
+# and Lofted Cut, cut primitives): the see-through yellow volume of the removed material, with the
+# part's result behind it. 053b/c gave that look to the Pocket only; the others kept the 0.5.3 overlay
+# on top of FreeCAD's own red tool preview. Mod/FreeWorks CutPreviewSWAllCuts = False keeps the
+# Pocket-only look (only read while CutPreviewSW is on).
+CUT_ALL_PARAM = "CutPreviewSWAllCuts"
+
+
+def _cut_all():
+    try:
+        from . import paths
+        return _cut_sw() and paths.params().GetBool(CUT_ALL_PARAM, True)
+    except Exception:
+        return False
+
+
+def _sw_cut_look(feature):
+    """True when this cut feature is drawn with the SOLIDWORKS cut look (or the Pocket's 0.5.3 look)."""
+    type_id = getattr(feature, "TypeId", "")
+    if type_id == "PartDesign::Pocket":
+        return True
+    return type_id in CUTS and _cut_all()
+
+
+# look-053c: the SOLIDWORKS cut look's colours as settings, so the numbers read from SOLIDWORKS drop in
+# without a new build. Mod/FreeWorks strings "RRGGBB" (hex, '#' optional); empty or bad = the default.
+CUT_COLOUR_PARAMS = (("CutPreviewDiffuse", "diffuse"), ("CutPreviewAmbient", "ambient"),
+                     ("CutPreviewEmissive", "emissive"), ("CutPreviewEdge", "edge"))
+
+
+def _hex(text):
+    import re
+    text = (text or "").strip().lstrip("#")
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}", text):      # r2: "-1-1-1", " 1 2 3", "+F+F+F" fall back too
+        return None
+    return tuple(int(text[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+def cut_colours():
+    """diffuse, ambient, emissive (RGB 0..1) and edge (RGB or None = the overlay's own) of the
+    SOLIDWORKS cut look."""
+    out = {"diffuse": CUT_SW_DIFFUSE, "ambient": CUT_SW_AMBIENT, "emissive": CUT_SW_EMISSIVE, "edge": None}
+    if _preview_sw():       # previewsw: the cap over the uncut part (shot 50); settings still win
+        out["diffuse"], out["emissive"] = SW_CUT_DIFFUSE, SW_CUT_EMISSIVE
+    try:
+        from . import paths
+        p = paths.params()
+        for name, key in CUT_COLOUR_PARAMS:
+            rgb = _hex(p.GetString(name, ""))
+            if rgb is not None:
+                out[key] = rgb
+    except Exception:
+        pass
+    return out
+
+
+def cut_transparency():
+    """0..0.9: how see-through the cut volume is (CutPreviewTransparency, default 55 %)."""
+    try:
+        from . import paths
+        value = paths.params().GetInt(CUT_ALPHA_PARAM, int(round(CUT_TRANSPARENCY * 100)))
+        return max(0.0, min(0.9, value / 100.0))
+    except Exception:
+        return CUT_TRANSPARENCY
+
 
 def _alive(w):
     try:
@@ -74,6 +183,21 @@ def kind_of(feature):
         kind = (getattr(feature, "SWStyleKind", "") or "")
         return "cut" if "Cut" in kind else ("boss" if kind else None)
     return None
+
+
+def _sw_scene():
+    """look-053: the Light scene on the 26.3 renderer, the scene the warm SOLIDWORKS preview colours
+    below were matched in (our FE-8 Boss-Extrude shot). They were written for 0.5.3's model-pinned
+    lights; style.SW_VIEW_LIGHTS (lights following the view) gives the same Trimetric face colours,
+    so the preview keeps them whether or not the lights are pinned (only the boss front's diffuse
+    differs, see _pad_layers). It no longer follows Edit Scene's Lock environment (realview.locked):
+    the lights follow the camera unless LightsLockedToModel is on."""
+    try:
+        from . import style
+        return (tuple(map(int, App.Version()[:2])) >= (26, 3) and not style.scene_dark()
+                and style.current_scene() in (-1, 0))
+    except Exception:
+        return False
 
 
 def _separate_tools(tool):
@@ -533,17 +657,23 @@ def _pad_layers(feature, faces):
         back.diffuseColor = (0.22, 0.22, 0.198)
         back.emissiveColor = (0.89, 0.89, 0.59)
         back.transparency = 0.12
-        if (len(walls) == 4 and style.model_lights()
+        if (len(walls) == 4 and _sw_scene()
                 and all(isinstance(w.Surface, Part.Plane) for w in walls)):
-            from . import realview
             # Restrict additive back lighting to a straight rectangular boss.
             # A concave profile could show more than one rear wall in a pixel.
             axis0 = walls[0].normalAt(0, 0)
-            if realview.locked() and all(
+            if all(
                     abs(axis0.dot(w.normalAt(0, 0))) < 1e-6
                     or abs(axis0.dot(w.normalAt(0, 0))) > 1 - 1e-6 for w in walls[1:]):
                 front.ambientColor = back.ambientColor = (0., 0., 0.)
-                front.diffuseColor = (0.99, 0.99, 0.87)
+                # look-053: 0.99 is for the model-pinned lights (LightsLockedToModel); under
+                # SW_VIEW_LIGHTS 0.70 gives FE-8 (top #b2b29b)
+                try:
+                    from . import style as _style
+                    pinned = _style.model_lights()
+                except Exception:
+                    pinned = False
+                front.diffuseColor = (0.99, 0.99, 0.87) if pinned else (0.70, 0.70, 0.615)
                 front.emissiveColor = (0.24, 0.24, 0.18)
                 front.transparency = 0.11
                 back.diffuseColor = (0., 0., 0.)
@@ -557,19 +687,17 @@ def _pad_layers(feature, faces):
                 rear.addChild(blend)
                 rear.addChild(back)
                 return caps + walls, (len(caps), front, rear, (0.195, 0.18, 0.17))
-        if len(walls) == 1 and isinstance(walls[0].Surface, Part.Cylinder) and style.model_lights():
-            from . import realview
-            if realview.locked():
-                # With the default scene's soft ambient light, let the
-                # near wall catch the key and keep the far wall warm
-                # through the translucent cap.
-                front.ambientColor = back.ambientColor = (0., 0., 0.)
-                front.diffuseColor = (0.40, 0.40, 0.36)
-                front.emissiveColor = (0.395, 0.395, 0.315)
-                front.transparency = 0.25
-                back.diffuseColor = (0.035, 0.035, 0.0315)
-                back.emissiveColor = (0.87, 0.87, 0.64)
-                back.transparency = 0.085
+        if len(walls) == 1 and isinstance(walls[0].Surface, Part.Cylinder) and _sw_scene():
+            # With the default scene's soft ambient light, let the
+            # near wall catch the key and keep the far wall warm
+            # through the translucent cap.
+            front.ambientColor = back.ambientColor = (0., 0., 0.)
+            front.diffuseColor = (0.40, 0.40, 0.36)
+            front.emissiveColor = (0.395, 0.395, 0.315)
+            front.transparency = 0.25
+            back.diffuseColor = (0.035, 0.035, 0.0315)
+            back.emissiveColor = (0.87, 0.87, 0.64)
+            back.transparency = 0.085
         return caps + walls, (len(caps), front, back)
     except Exception as exc:
         _fw_log("pmpreview.pad_layers", exc)
@@ -600,6 +728,10 @@ class Preview(QtCore.QObject):
         if kind is None or _eye_on(self.view):
             self.clear()
             return
+        if kind == "cut" and getattr(self, "_native_boxes", None):
+            self._keep_native_off(feature)
+        if kind == "cut":
+            self._show_uncut()
         if feature.TypeId in ("PartDesign::Revolution", "PartDesign::Groove"):
             from . import revolvepm
             # FreeCAD can compute a temporary volume around V_Axis
@@ -621,11 +753,15 @@ class Preview(QtCore.QObject):
             # Default Pad layers and Pocket emission follow the viewport scene
             # even when editing leaves the shape and its placement unchanged.
             scene = None
-            if rgb is None and feature.TypeId in ("PartDesign::Pad", "PartDesign::Pocket"):
+            if rgb is None and (feature.TypeId in ("PartDesign::Pad", "PartDesign::Pocket")
+                                or (kind == "cut" and _sw_cut_look(feature))):
                 try:
                     from . import style, realview
-                    warm = style.model_lights() and realview.locked()
-                    scene = (warm, feature.TypeId == "PartDesign::Pad" and style.scene_dark())
+                    warm = _sw_scene()
+                    scene = (warm, feature.TypeId == "PartDesign::Pad" and style.scene_dark(),
+                             _cut_sw() and (cut_transparency(),
+                                            tuple(sorted(cut_colours().items()))),    # look-053b/c: a live switch redraws
+                             _preview_sw())
                 except Exception:
                     pass
             key = (feature.Name, kind, rgb, scene, shape.hashCode(), shape.countElement("Face"),
@@ -671,6 +807,8 @@ class Preview(QtCore.QObject):
                 xf.rotation.setValue(coin.SbRotation(*parent.Rotation.Q))
                 self.overlay.preview.insertChild(xf, 0)
             if kind == "cut":
+                if feature.TypeId != "PartDesign::Pocket" and _cut_all():
+                    self._native_result(feature)
                 self._see_through()
                 if (feature.TypeId in PRIMITIVE_CUTS
                         or feature.TypeId in ("PartDesign::Pocket", "PartDesign::Hole")):
@@ -693,6 +831,61 @@ class Preview(QtCore.QObject):
                 self.key = key
             else:
                 self._failed_key = key
+
+    def _show_uncut(self):
+        """previewsw: SOLIDWORKS keeps the part uncut while a cut's PropertyManager is open (shot 50): FreeCAD's own
+        "Show final result" (a hidden box on the page) is turned off once per page. It is not a saved setting; FreeCAD
+        shows the finished feature again when the page closes."""
+        if not _preview_sw():
+            return
+        done = getattr(self, "_uncut_box", None)
+        if done is not None and _alive(done):
+            return          # already done for this page (the poll runs every 250 ms: no search each time)
+        try:
+            for box in self.view.findChildren(QtWidgets.QCheckBox, "showFinalCheckBox"):
+                self._uncut_box = box
+                if box.property("fw_sw_uncut"):
+                    continue
+                box.setProperty("fw_sw_uncut", True)
+                if box.isChecked():
+                    box.setChecked(False)
+        except RuntimeError as _fw_err:
+            _fw_log("pmpreview.py:uncut", _fw_err)
+
+    def _sw_edges(self, offset_faces):
+        """previewsw: the preview's edges as solid light-yellow lines (shot 10d). offset_faces pushes the faces back
+        a little so the lines on their borders are no longer cut into dashes."""
+        if not _preview_sw():
+            return
+        from pivy import coin
+        for node in self._style_nodes():
+            if (isinstance(node, coin.SoSeparator) and node.getNumChildren()
+                    and isinstance(node.getChild(0), coin.SoBaseColor)):
+                node.getChild(0).rgb.setValue(*SW_PREVIEW_EDGE)
+                for i in range(node.getNumChildren()):
+                    style = node.getChild(i)
+                    if isinstance(style, coin.SoDrawStyle) and style.lineWidth.getValue() < 2.0:
+                        # A 1 px line on the part's own border loses every other pixel to the
+                        # part's faces; 2 px keeps the edge whole, like shot 10d.
+                        style.lineWidth = 2.0
+                if not (node.getNumChildren() > 1 and isinstance(node.getChild(1), coin.SoDepthBuffer)):
+                    try:
+                        # Pull the lines a hair toward the camera so the part's own edge lines, at the
+                        # same depth, can't cut them into dashes.
+                        front = coin.SoDepthBuffer()
+                        front.range.setValue(0.0, 0.9995)
+                        node.insertChild(front, 1)    # after the colour, which others look for at 0
+                    except Exception:
+                        pass
+        if offset_faces:
+            sep = self.overlay.preview
+            if sep.getNumChildren() and isinstance(sep.getChild(0), coin.SoPolygonOffset):
+                return
+            bias = coin.SoPolygonOffset()
+            bias.factor = 1.0
+            bias.units = 1.0
+            bias.styles = coin.SoPolygonOffset.FILLED
+            sep.insertChild(bias, 0)
 
     def _preferred_colour(self, kind):
         """optioncolors-1119: Options > Colors > Add Material (a boss) or Remove Material (a cut), else
@@ -725,16 +918,24 @@ class Preview(QtCore.QObject):
                     node.emissiveColor.setValue(0.92, 0.90, 0.53)
                     node.transparency = 0.23
                     break
+            self._sw_edges(offset_faces=True)    # previewsw r2: Revolve edges as the Extrude's (shot 10d)
             return None
         # Pad already has a native tinted preview behind this layer. The
         # fillet overlay's yellow emission would otherwise tint it twice.
         if (rgb is None and kind == "cut" and tuple(map(int, App.Version()[:2])) >= (26, 3)
-                and getattr(_edited(), "TypeId", "") == "PartDesign::Pocket"):
+                and _sw_cut_look(_edited())):
             from pivy import coin
             from . import style, realview
-            warm = style.model_lights() and realview.locked()
+            warm = _sw_scene()
+            sw = _cut_sw()
+            look = cut_colours() if sw else None
             for node in self._style_nodes():
-                if isinstance(node, coin.SoMaterial):
+                if isinstance(node, coin.SoMaterial) and sw:
+                    node.diffuseColor.setValue(*look["diffuse"])
+                    node.ambientColor.setValue(*look["ambient"])
+                    node.emissiveColor.setValue(*look["emissive"])
+                    node.transparency = cut_transparency()
+                elif isinstance(node, coin.SoMaterial):
                     node.diffuseColor.setValue(0.30, 0.30, 0.29)
                     if warm:
                         # Compensate for the cool ambient light on the cut floor.
@@ -743,10 +944,14 @@ class Preview(QtCore.QObject):
                     else:
                         node.emissiveColor.setValue(0.05, 0.05, 0.05)
                     node.transparency = 0.62
-                elif (warm and isinstance(node, coin.SoSeparator) and node.getNumChildren()
+                elif ((warm or sw) and isinstance(node, coin.SoSeparator) and node.getNumChildren()
                       and isinstance(node.getChild(0), coin.SoBaseColor)):
                     # Show the end outline through the stock. Keep depth testing
                     # on the volume and isolate the line state in its separator.
+                    if sw and look["edge"] is not None:
+                        node.getChild(0).rgb.setValue(*look["edge"])    # look-053c CutPreviewEdge
+                    elif sw and _preview_sw():
+                        node.getChild(0).rgb.setValue(*SW_PREVIEW_EDGE)    # previewsw: shot 50's far-end outline
                     depth = coin.SoDepthBuffer()
                     depth.test = False
                     depth.write = False
@@ -764,8 +969,11 @@ class Preview(QtCore.QObject):
                     node.emissiveColor.setValue(*(cap_emission or (0.15, 0.15, 0.15)))
                     node.transparency = 0.4
                     break  # Only the cap material. Separate wall materials are ready.
+            self._sw_edges(offset_faces=True)
             return None
         if rgb is None:
+            if kind == "boss":
+                self._sw_edges(offset_faces=True)    # previewsw r2: every other boss preview (loft, sweep, primitives...)
             return None
         from pivy import coin
         for node in self._style_nodes():
@@ -784,12 +992,49 @@ class Preview(QtCore.QObject):
                     colour.rgb.setValue(*rgb)
         return rgb
 
+    def _native_result(self, feature):
+        """look-053d: as for the Pocket (extrudepm), the panel shows the cut result and not FreeCAD's red
+        tool overlay, so the yellow volume is the only preview. Once per feature and panel: a later
+        tick of the user's own boxes stays theirs."""
+        mark = (feature.Name, id(self.view))
+        if getattr(self, "_native_done", None) == mark or not _alive(self.view):
+            return
+        self._native_done = mark
+        self._native_boxes = None
+        try:
+            final = self.view.findChild(QtWidgets.QCheckBox, "showFinalCheckBox")
+            overlay = self.view.findChild(QtWidgets.QCheckBox, "showTransparentPreviewCheckBox")
+            if final is not None and overlay is not None:
+                # previewsw: SOLIDWORKS shows the part uncut under a cut's preview (shot 50)
+                want = not _preview_sw()
+                if final.isChecked() != want:
+                    final.setChecked(want)
+                if overlay.isChecked():
+                    overlay.setChecked(False)
+                self._native_boxes = (mark, overlay)
+        except Exception as _fw_err:
+            _fw_log("pmpreview.py:native_result", _fw_err)
+
+    def _keep_native_off(self, feature):
+        """Revolved Cut: revolvepm ticks the hidden overlay box again once an axis is picked. While the
+        box stays hidden (nobody can tick it by hand) keep it off; a visible box is the user's."""
+        boxes = getattr(self, "_native_boxes", None)
+        if not boxes or boxes[0] != (feature.Name, id(self.view)):
+            return
+        overlay = boxes[1]
+        try:
+            if overlay.isChecked() and not overlay.isVisible():
+                overlay.setChecked(False)
+        except RuntimeError:
+            self._native_boxes = None
+
     def _see_through(self):
         """The cut volume lets the part show through, and sits in place (no draw-over)."""
         from pivy import coin
         for node in self._style_nodes():
             if isinstance(node, coin.SoMaterial):
-                node.transparency = CUT_TRANSPARENCY
+                # look-053b r2: the setting only with the SOLIDWORKS cut look (26.3+, CutPreviewSW)
+                node.transparency = cut_transparency() if _cut_sw() else CUT_TRANSPARENCY
             elif isinstance(node, coin.SoDepthBuffer):
                 node.test = True
 
@@ -807,6 +1052,8 @@ class Preview(QtCore.QObject):
 
     def clear(self):
         self._failed_key = None
+        self._native_done = None      # review L1: a new panel (even for the same feature) sets the boxes again
+        self._native_boxes = None
         if self.overlay is not None:
             try:
                 self.overlay.remove()

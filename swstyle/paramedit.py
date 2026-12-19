@@ -1127,6 +1127,47 @@ def wire(page, fields, kind):
         f.textEdited.connect(lambda text, w=f: _begin_edit(page, w))
         f.textChanged.connect(lambda text, w=f: _clear_edit(w))
         f.editingFinished.connect(lambda k=key, w=f: _finish_field(page, k, w))
+    if kind in ("rect", "slot"):
+        _grey_until_started(page, list(fields.values()))
+
+
+def _grey_until_started(page, fields):
+    """sketchmsg2 (SOLIDWORKS 2024 shots 04, 43a): the Rectangle and Slot Parameters are greyed until the
+    first point is clicked; then they show the entity being placed and, between placements, the last one."""
+    try:
+        from . import sketchdetails
+        if not sketchdetails.on():
+            return
+        from PySide import QtCore
+    except Exception:
+        return
+
+    def started():
+        t = _tool(page)
+        if t is None:
+            return False
+        try:
+            return bool(getattr(t, "placements", None)) or not t.is_first_state()
+        except Exception:
+            return True
+
+    def tick():
+        try:
+            want = started()
+            for f in fields:
+                if f.isEnabled() != want:
+                    f.setEnabled(want)
+        except RuntimeError:
+            timer.stop()
+
+    for f in fields:
+        f.setProperty("fw_keep_grey", True)      # greyed, as SOLIDWORKS shows them, not hidden (pmnogrey)
+    timer = QtCore.QTimer(page)
+    timer.setInterval(120)
+    timer.timeout.connect(tick)
+    timer.start()
+    page._fw_grey_timer = timer
+    tick()
 
 
 def _finish_field(page, key, widget):
