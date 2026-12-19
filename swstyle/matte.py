@@ -95,26 +95,6 @@ def make_smooth(doc):
     return n
 
 
-# look-053: the FreeWorks blue-grey default part (style DefaultShapeColor 0x8F94AA) saved with FreeCAD's
-# grey ambient (0.333) shows a grey shadow side under SOLIDWORKS' strong ambient light; it gets the
-# default part's own shadow tone (style DefaultAmbientColor 0x51535F), as a part made now has.
-_BLUE_GREY = (0x8F / 255.0, 0x94 / 255.0, 0xAA / 255.0)
-_FREECAD_AMBIENT = 0x55 / 255.0
-SHADOW_TONE = (0x51 / 255.0, 0x53 / 255.0, 0x5F / 255.0)
-
-
-def grey_shadow_default(material):
-    """An older part at the stock blue-grey with FreeCAD's grey ambient. Only on 26.3 and later,
-    where the theme writes the SOLIDWORKS shadow tone for new parts (look-053 r2)."""
-    try:
-        if tuple(map(int, App.Version()[:2])) < (26, 3):
-            return False
-    except Exception:
-        return False
-    return (all(abs(c - _FREECAD_AMBIENT) < 0.02 for c in material.AmbientColor[:3])
-            and all(abs(a - b) < 0.01 for a, b in zip(material.DiffuseColor[:3], _BLUE_GREY)))
-
-
 def make_matte(doc):
     """Gives every appearance of doc still at FreeCAD's shiny default the matte shine (and its
     round faces the smooth drawing)."""
@@ -132,14 +112,12 @@ def make_matte(doc):
             looks = list(vo.ShapeAppearance)
         except Exception:
             continue
-        if not looks or not any(shiny_default(m) or grey_shadow_default(m) for m in looks):
+        if not looks or not any(shiny_default(m) for m in looks):
             continue
         for m in looks:
             if shiny_default(m):
                 m.SpecularColor = SPECULAR + (1.0,)
                 m.Shininess = SHININESS
-            if grey_shadow_default(m):
-                m.AmbientColor = SHADOW_TONE + (1.0,)
         try:
             vo.ShapeAppearance = looks
             changed.append((doc.Name, obj.Name))

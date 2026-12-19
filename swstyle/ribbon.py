@@ -228,7 +228,6 @@ class OverflowStrip(QtWidgets.QFrame):
         self.page.relayout(100000)
         self.page.setFixedWidth(self.page.needed_width() + self.page.s(4))
         lay.addWidget(self.page)
-        self._filtered = []
         for b in self.page.buttons():
             try:
                 b.binding.resolve()
@@ -236,14 +235,6 @@ class OverflowStrip(QtWidgets.QFrame):
             except Exception as _fw_err:
                 _fw_log("ribbon.py:strip-state", _fw_err)
             b.installEventFilter(self)
-            self._filtered.append(b)
-
-    def closeEvent(self, event):
-        # crashclass-r1: stop filtering the child buttons before Qt deletes the strip (WA_DeleteOnClose)
-        from . import deleteguard
-        deleteguard.drop_filters(self, *getattr(self, "_filtered", ()))
-        self._filtered = []
-        super().closeEvent(event)
 
     def eventFilter(self, obj, event):
         if isinstance(event, QtCore.QEvent) and event.type() == QtCore.QEvent.MouseButtonRelease:

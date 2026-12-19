@@ -15,12 +15,6 @@ LABEL = "Notification Area"
 STATE = {"filter": None, "menu_bar": None}
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def shown():
     return uiextras._param().GetBool(KEY, False)
 
@@ -92,4 +86,4 @@ def install():
         sb.customContextMenuRequested.connect(_context_menu)
     apply()
     for ms in (500, 2000, 6000):
-        _startq().later(ms, apply)
+        QtCore.QTimer.singleShot(ms, apply)

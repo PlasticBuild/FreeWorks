@@ -19,12 +19,6 @@ CommandManager's bindings. The Features tab in an empty part is the Features thr
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -651,4 +645,4 @@ def install():
     register()
     # buttons added later (add-in tabs, Simulation...) are wrapped once they exist
     for ms in (1500, 6000):
-        _startq().later(ms, register)
+        QtCore.QTimer.singleShot(ms, register)

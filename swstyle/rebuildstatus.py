@@ -50,17 +50,6 @@ def rebuild_text():
 _observer = None
 
 
-QUIET_QUICK = "RebuildMessageQuietWhenQuick"
-
-
-def quiet_quick():
-    """speed053d switch (Mod/FreeWorks RebuildMessageQuietWhenQuick, default on): no message for quick rebuilds."""
-    try:
-        return paths.params().GetBool(QUIET_QUICK, True)
-    except Exception:
-        return True
-
-
 def enabled():
     return paths.params().GetBool(PARAM, True)
 
@@ -116,18 +105,10 @@ class _Observer:
             bar = _bar()
             if bar is None:
                 return
-            first = SLOW if len(doc.Objects) > FEW else 0.0     # never rebuilt yet: slow only when it is big
-            if self._took.get(name, first) < SLOW and quiet_quick():
-                # speed053d: a rebuild that is known to be quick gets no message. Qt paints the status bar at once on
-                # showMessage and again on clearMessage (6-8 ms each here, twice per rebuild: closing a sketch for a
-                # feature rebuilds twice, a PM preview on every change), for a line that showed for a frame or two
-                self.skipped += 1
-                self._late(name)      # r2 (review R1): this one may turn out slow after all
-                return
             text = PREVIEW_TEXT if PREVIEW[0] else rebuild_text()
             bar.showMessage(text)
             self._showing = True
-            self._watch()
+            first = SLOW if len(doc.Objects) > FEW else 0.0     # never rebuilt yet: slow only when it is big
             if self._took.get(name, first) < SLOW:
                 self.skipped += 1       # its rebuilds are quick: the message shows, no forced paint
             elif now - self._last_paint < PAINT_GAP:
@@ -139,56 +120,7 @@ class _Observer:
         except Exception as _fw_err:
             _fw_log("rebuildstatus.py:120", _fw_err)
 
-    def _late(self, name):
-        """speed053d r2: a rebuild skipped as quick that is still running after SLOW seconds gets the message then.
-        FreeCAD's abortable rebuild lets events through now and then (to catch Esc), so the timer fires mid-rebuild
-        only when it really runs long; a quick one ends first and stops the timer."""
-        try:
-            from PySide import QtCore
-            t = getattr(self, "_late_timer", None)
-            if t is None:
-                t = self._late_timer = QtCore.QTimer()
-                t.setSingleShot(True)
-                t.setInterval(int(SLOW * 1000))
-                t.timeout.connect(self._late_show)
-            self._late_name = name
-            t.start()
-        except Exception as _fw_err:
-            _fw_log("rebuildstatus.py:late", _fw_err)
-
-    def _late_show(self):
-        try:
-            name = getattr(self, "_late_name", None)
-            if name is None or name not in self._started or self._showing:
-                return
-            doc = App.listDocuments().get(name)
-            if doc is None or not getattr(doc, "Recomputing", True):
-                return          # ended without the recomputed signal (stopped with Esc): nothing to say
-            bar = _bar()
-            if bar is None:
-                return
-            text = PREVIEW_TEXT if PREVIEW[0] else rebuild_text()
-            bar.showMessage(text)
-            self._showing = True
-            self._watch()
-            self.shown.append(text)
-            self.late = getattr(self, "late", 0) + 1     # for checks
-        except Exception as _fw_err:
-            _fw_log("rebuildstatus.py:late show", _fw_err)
-
-    def _late_stop(self):
-        t = getattr(self, "_late_timer", None)
-        if t is not None:
-            try:
-                t.stop()
-            except Exception:
-                pass
-
     def slotRecomputedDocument(self, doc):
-        # 053f (review D1): an inner document (a component rebuilt inside an assembly rebuild) that ends first
-        # must not stop the outer document's late message
-        if getattr(doc, "Name", None) == getattr(self, "_late_name", None):
-            self._late_stop()
         try:
             began = self._started.pop(doc.Name, None)
             if began is not None:
@@ -197,9 +129,6 @@ class _Observer:
             _fw_log("rebuildstatus.py:128", _fw_err)
         if not self._showing:
             return
-        self._clear()
-
-    def _clear(self):
         try:
             bar = _bar()
             if bar is not None and bar.currentMessage() in (TEXT, ESC_TEXT, PREVIEW_TEXT):
@@ -207,46 +136,6 @@ class _Observer:
             self._showing = False
         except Exception as _fw_err:
             _fw_log("rebuildstatus.py:137", _fw_err)
-        self._watch_stop()
-
-    def _watch(self):
-        """053f (review D2): Esc can stop a rebuild without the "recomputed" signal; the message then stayed up
-        until the next rebuild. While it is up, a 0.5 s check clears it once no document is rebuilding."""
-        try:
-            from PySide import QtCore
-            t = getattr(self, "_watch_timer", None)
-            if t is None:
-                t = self._watch_timer = QtCore.QTimer()
-                t.setInterval(500)
-                t.timeout.connect(self._watch_tick)
-            if not t.isActive():
-                t.start()
-        except Exception as _fw_err:
-            _fw_log("rebuildstatus.py:watch", _fw_err)
-
-    def _watch_stop(self):
-        t = getattr(self, "_watch_timer", None)
-        if t is not None:
-            try:
-                t.stop()
-            except Exception:
-                pass
-
-    def _watch_tick(self):
-        try:
-            if not self._showing:
-                self._watch_stop()
-                return
-            docs = App.listDocuments()
-            for name in list(self._started):
-                doc = docs.get(name)
-                if doc is not None and getattr(doc, "Recomputing", False):
-                    return              # still rebuilding: keep the message
-                self._started.pop(name, None)     # ended without the signal
-            self.aborted = getattr(self, "aborted", 0) + 1    # for checks
-            self._clear()
-        except Exception as _fw_err:
-            _fw_log("rebuildstatus.py:watch tick", _fw_err)
 
     def slotDeletedDocument(self, doc):
         try:

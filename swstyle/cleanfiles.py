@@ -197,115 +197,15 @@ def restore(doc):
                     obj.Proxy = proxy
                     if hasattr(proxy, "onDocumentRestored"):
                         proxy.onDocumentRestored(obj)
-                else:
-                    _first_try(doc, obj)        # not a FreeWorks class: never waited for again
             except Exception as error:
-                if _first_try(doc, obj):
-                    App.Console.PrintWarning("FreeCAD: %s could not get its class back (%s)\n" % (obj.Label, error))
+                App.Console.PrintWarning("FreeCAD: %s could not get its class back (%s)\n" % (obj.Label, error))
             obj.purgeTouched()
-            if _ours(getattr(obj, "Proxy", None)) and _lost_pick(obj):
-                # F11: a rebuild that ran before the class was back (restorehook reports the open 100 ms or
-                # more later) made nothing and marked the feature Valid: a FreeWorks Fillet whose pick is lost
-                # (?Edge10) lost its error mark. Rebuilt now with its class, it shows the error again.
-                was = _modified(doc)
-                try:
-                    obj.recompute()
-                except Exception as _fw_err:
-                    _fw_log("cleanfiles.py:lost pick", _fw_err)
-                _keep_modified(doc, was)
         if VIEW_PROP in props and obj.getPropertyByName(VIEW_PROP):
             views.append(obj)
     if (views or _hidden_of(doc)) and App.GuiUp:
         from PySide import QtCore
         names = (doc.Name, [o.Name for o in views])     # now: the document can be gone when the timer fires
         QtCore.QTimer.singleShot(0, lambda: _restore_views(*names))
-
-
-def _lost_pick(obj):
-    """obj links to an element FreeCAD marks lost (?Edge10)."""
-    try:
-        for prop in obj.PropertiesList:
-            if obj.getTypeIdOfProperty(prop) not in ("App::PropertyLinkSub", "App::PropertyLinkSubList",
-                                                     "App::PropertyLinkSubHidden", "App::PropertyXLinkSub",
-                                                     "App::PropertyXLinkSubList"):
-                continue
-            value = getattr(obj, prop)
-            items = [value] if isinstance(value, tuple) and len(value) == 2 and not isinstance(value[0], tuple) \
-                else list(value or [])
-            for item in items:
-                try:
-                    _target, subs = item
-                except Exception:
-                    continue
-                subs = [subs] if isinstance(subs, str) else list(subs or [])
-                if any("?" in str(x) for x in subs):
-                    return True
-    except Exception as _fw_err:
-        _fw_log("cleanfiles.py:lost pick test", _fw_err)
-    return False
-
-
-_tried = {}         # (r2) document name -> names of objects whose class could not come back (tried once)
-_plain = set()      # (r2) documents with no FreeWorks class notes: nothing to wait for (checked once)
-
-
-def _first_try(doc, obj):
-    names = _tried.setdefault(doc.Name, set())
-    if obj.Name in names:
-        return False
-    names.add(obj.Name)
-    return True
-
-
-def _modified(doc):
-    try:
-        return Gui.getDocument(doc.Name).Modified if App.GuiUp and Gui is not None else None
-    except Exception:
-        return None
-
-
-def _keep_modified(doc, was):
-    """Rebuilds FreeWorks does by itself right after an open do not make the file "modified" (no save
-    prompt on close for a file the user did not change), as _rehide."""
-    if was is False:
-        try:
-            gdoc = Gui.getDocument(doc.Name)
-            if gdoc.Modified:
-                gdoc.Modified = False
-        except Exception as _fw_err:
-            _fw_log("cleanfiles.py:keep modified", _fw_err)
-
-
-def _waits(obj):
-    try:
-        props = obj.PropertiesList
-        return APP_PROP in props and "Proxy" in props and bool(obj.getPropertyByName(APP_PROP)) \
-            and not _ours(getattr(obj, "Proxy", None))
-    except Exception:
-        return False
-
-
-def _waiting(doc):
-    """Some object of doc still waits for its FreeWorks class (noted in the file, not on it yet), and was not
-    tried already. A document with no class notes is checked once, then skipped (large files pay nothing)."""
-    if doc.Name in _plain:
-        return False
-    objs = doc.Objects
-    if not any(APP_PROP in o.PropertiesList for o in objs):
-        _plain.add(doc.Name)
-        return False
-    tried = _tried.get(doc.Name, ())
-    return any(o.Name not in tried and _waits(o) for o in objs)
-
-
-def _rebuild_again(name, doc):
-    if App.listDocuments().get(name) is doc:
-        was = _modified(doc)
-        try:
-            doc.recompute()
-        except Exception as _fw_err:
-            _fw_log("cleanfiles.py:rebuild again", _fw_err)
-        _keep_modified(doc, was)
 
 
 def restore_named(name):
@@ -392,39 +292,11 @@ def _reclaim(doc_name, names):
 
 
 class _Observer:
-    def slotDeletedDocument(self, doc):
-        _tried.pop(doc.Name, None)      # (r2) a later document of the same name starts clean
-        _plain.discard(doc.Name)
-
     def slotStartSaveDocument(self, doc, filename):
         strip(doc)
 
     def slotFinishSaveDocument(self, doc, filename):
         put_back(doc)
-
-    def slotRecomputedDocument(self, doc):
-        # F11: a rebuild ran before the classes were back (restorehook reports an opened file 100 ms or
-        # more later; the user can delete a hole before that, or FreeCAD rebuilds at once): each class-less
-        # FreeWorks feature made nothing and read Valid, with a stale shape and a lost pick (?Edge10) not
-        # shown. The classes go back now and those features are rebuilt with them.
-        try:
-            if doc.Restoring or not _waiting(doc):
-                return
-            names = [o.Name for o in doc.Objects if _waits(o)]
-            restore(doc)
-            back = []
-            for name in names:
-                obj = doc.getObject(name)
-                if obj is not None and _ours(getattr(obj, "Proxy", None)):
-                    obj.touch()
-                    back.append(name)
-            # (r2) rebuilt again only when a class did come back: one that cannot (a newer file's class, a
-            # renamed one, another add-on's) is tried once per document and then left, never a rebuild loop
-            if back:
-                from PySide import QtCore
-                QtCore.QTimer.singleShot(0, lambda n=doc.Name, d=doc: _rebuild_again(n, d))
-        except Exception as _fw_err:
-            _fw_log("cleanfiles.py:recomputed", _fw_err)
 
     def slotFinishRestoreDocument(self, doc):
         # FreeCAD sets the saved (empty) Proxy values after this signal: put the classes on after it

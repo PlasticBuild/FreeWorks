@@ -488,8 +488,7 @@ class ShortcutBar(QtWidgets.QMenu):
     def showEvent(self, e):
         super().showEvent(e)
         if self._search_first:
-            from . import safe_later as _sl     # crashclass-r1: skipped when the bar is gone by then
-            _sl.later(0, lambda: self.search.setFocus(Qt.PopupFocusReason), self, "search")
+            QtCore.QTimer.singleShot(0, lambda: self.search.setFocus(Qt.PopupFocusReason))
 
     # SW help (Shortcut Bars): arrow keys move through the tools, Alt + Down opens the selected tool's menu, Enter runs it,
     # Esc dismisses the bar (QMenu already does). Off by default: Customize option ShortcutBarArrowKeys.

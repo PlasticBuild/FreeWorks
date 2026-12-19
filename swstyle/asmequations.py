@@ -198,10 +198,10 @@ def _ref_text(eq, doc, obj, path, target):
     return r
 
 
-def _to_freecad(doc, text, units=None, target=None, missing=None, _cells=None):
+def _to_freecad(doc, text, units=None, target=None, missing=None):
     asm = _asm(doc)
     if asm is None:
-        return _ORIG["to_freecad"](doc, text, units, target, missing, _cells=_cells)
+        return _ORIG["to_freecad"](doc, text, units, target, missing)
     from . import equations as eq
     sym = eq._doc_length(doc)[0]
 
@@ -225,7 +225,7 @@ def _to_freecad(doc, text, units=None, target=None, missing=None, _cells=None):
         held.append(r)
         return " FWAEQ%dX " % (len(held) - 1)   # put back after FreeCAD's own pass (it reads "1 mm" in it as a length)
     pre = re.sub(r'"([^"]+)"', hold, text)
-    out = _ORIG["to_freecad"](doc, pre, units, target, missing, _cells=_cells)
+    out = _ORIG["to_freecad"](doc, pre, units, target, missing)
     out = re.sub(r"\s*FWAEQ(\d+)X\s*", lambda m: held[int(m.group(1))], out)
     if target is not None and mate_prop(target[0]) == "Distance" and target[1].lstrip(".") == "Distance" \
             and _side(target[0]) < 0 and out.strip():
@@ -237,10 +237,10 @@ _XDOC = re.compile(r"(\w+)#(?:<<([^>]+)>>|(\w+))(\.Constraints(?:\.\w+|\[\d+\])|
 _MATE = re.compile(r"abs\((?:<<([^>]+)>>|(\w+))\.Distance\)")
 
 
-def _to_sw(doc, expr, units=None, owner=None, _display=None):
+def _to_sw(doc, expr, units=None, owner=None):
     asm = _asm(doc)
     if asm is None or not expr:
-        return _ORIG["to_sw"](doc, expr, units, owner, _display=_display)
+        return _ORIG["to_sw"](doc, expr, units, owner)
     e = expr.strip()
     if owner is not None and mate_prop(owner) == "Distance":
         m = re.match(r"^-1\s*\*\s*(.+)$", e)     # FreeCAD may drop the brackets: -1 * (a) * 1 mm
@@ -270,7 +270,7 @@ def _to_sw(doc, expr, units=None, owner=None, _display=None):
         j = hits[0] if hits else doc.getObject(label)
         return '"D1@%s"' % j.Label if j is not None and mate_prop(j) == "Distance" else m.group(0)
     e = _MATE.sub(mate, e)
-    return _ORIG["to_sw"](doc, e, units, owner, _display=_display)
+    return _ORIG["to_sw"](doc, e, units, owner)
 
 
 # ============================================================================= r2: driving a component's dimension

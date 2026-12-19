@@ -509,23 +509,10 @@ class _Observer:
 
 
 def _busy(doc, again):
-    """True while it is not safe to add the row and rebuild: the document recomputes ("Recursive
-    calling of recompute"), or (padclose-1217) an undo step is open, a task panel is up or closing,
-    or FreeCAD quits. A part made by a script gets its Body and first feature before this timer
-    runs, so the row used to be added inside that feature's "Make Pad" step and rebuilt with the
-    panel open; Cancel or Undo then took the row away, and on FreeCAD 26.3 a rebuild while the
-    panel closed crashed (36 of 200 stress starts). Wait until it is calm, then try again."""
-    try:
-        from . import calmrecompute
-    except Exception as _fw_err:
-        _fw_log("material.py:calm", _fw_err)
-        if getattr(doc, "Recomputing", False):
-            QtCore.QTimer.singleShot(50, again)
-            return True
-        return False
-    if calmrecompute.busy(doc):
-        # no limit: the row must come once the user closes the panel, however long it stays open
-        calmrecompute.when_calm(again, doc.Name, ms=250, tries=None, first_ms=250)
+    """True while the document recomputes; the timer can fire inside it, and FreeCAD refuses a
+    recompute there ("Recursive calling of recompute"), so try again a little later."""
+    if getattr(doc, "Recomputing", False):
+        QtCore.QTimer.singleShot(50, again)
         return True
     return False
 
@@ -540,23 +527,12 @@ def _new_document(doc_name):
         return
     if doc.FileName or doc.Objects or row(doc) is not None:
         return
-    _quiet_make(doc)
+    make(doc)
+    doc.recompute()
     try:   # an empty new part closes without a save prompt
         Gui.getDocument(doc_name).Modified = False
     except Exception as _fw_err:
         _fw_log("material.py:466", _fw_err)
-
-
-def _quiet_make(doc):
-    """Add the row without rebuilding the document (padclose-1217): the row computes nothing (execute is
-    empty), so a whole-document rebuild here only rebuilt other features at an odd moment. Clear the row's
-    own touched mark instead."""
-    obj = make(doc)
-    try:
-        obj.purgeTouched()
-    except Exception as _fw_err:
-        _fw_log("material.py:purge", _fw_err)
-    return obj
 
 
 def _first_body(doc_name):
@@ -568,7 +544,8 @@ def _first_body(doc_name):
         return
     obj = row(doc)
     if obj is None:
-        _quiet_make(doc)
+        make(doc)
+        doc.recompute()
     else:
         _to_bodies(doc, obj)
 

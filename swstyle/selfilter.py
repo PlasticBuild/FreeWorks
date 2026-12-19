@@ -449,17 +449,6 @@ def _ours(cursor):
         return False
 
 
-QUIET_POLL = "QuietPollers"
-
-
-def _quiet_poll_on():
-    """speed053c switch (Mod/FreeWorks QuietPollers, default on): pollers skip ticks with nothing to do."""
-    try:
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(QUIET_POLL, True)
-    except Exception:
-        return True
-
-
 def _tool_busy():
     """A task panel or a tool with its own cursor (Sketcher tools) may have its own gate in."""
     try:
@@ -523,28 +512,8 @@ class _Manager:
         if self.enabled and not busy:
             if cursor.shape() == Qt.ArrowCursor:
                 widget.setCursor(filter_cursor())
-            self._funnel_mark(widget, True)
         elif _ours(cursor):
             widget.setCursor(Qt.ArrowCursor)
-            self._funnel_mark(widget, False)
-        elif not self.enabled:
-            self._funnel_mark(widget, False)    # off, and the funnel is not on this view
-
-    def _funnel_mark(self, widget, on):
-        """speed053c: the views that may still show our funnel pointer (another view keeps the slow poll on until
-        it is active again and gets the arrow back, as before)."""
-        seen = getattr(self, "_funneled", None)
-        if seen is None:
-            seen = self._funneled = set()
-        try:
-            import shiboken6
-            key = shiboken6.getCppPointer(widget)[0]
-        except Exception:
-            key = id(widget)
-        if on:
-            seen.add(key)
-        else:
-            seen.discard(key)
 
     def refused(self):
         """A pick the filters stopped: say why on the status bar, as SolidWorks' pointer does."""
@@ -560,12 +529,6 @@ class _Manager:
             _fw_log("selfilter.py:510", _fw_err)
 
     def poll(self):
-        if not self.enabled and self.gate is None and getattr(self, "_funneled", None) == set() and _quiet_poll_on():
-            # speed053c: filters off, none of our gate in, our pointer on no view: nothing for this tick to do.
-            # It looked for the 3D view's GL widget and listed every widget of the window (3-7 ms) every 400 ms.
-            # Turning a filter on runs sync() at once (state().changed), which works out busy afresh.
-            self.busy = False
-            return
         busy = _tool_busy()
         try:
             self.show_cursor(busy)

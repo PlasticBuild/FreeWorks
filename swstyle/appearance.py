@@ -304,23 +304,6 @@ def _template(body):
     return _defaults[key]
 
 
-# look-053: the ambient part of an applied colour, as a share of the colour. SOLIDWORKS lights every
-# face with a strong ambient; the default part's shadow tone is 0x51535F on 0x8F94AA (style.SW_VIEW_LIGHTS),
-# so a picked colour gets the same share and its turned-away faces read like the default part's
-# (0.3 made a red part's shadow side near black under the 26.3 lights). FreeCAD before 26.3 keeps
-# its own lights and the old 0.3 (look-053 r2: gated, so 1.1.4 looks exactly as in 0.5.3).
-SHADOW = 0.565
-OLD_SHADOW = 0.3
-
-
-def shadow():
-    """The ambient share of an applied colour for the running FreeCAD."""
-    try:
-        return SHADOW if tuple(map(int, App.Version()[:2])) >= (26, 3) else OLD_SHADOW
-    except Exception:
-        return OLD_SHADOW
-
-
 def _material(template, rgbt):
     m = App.Material()
     for attr in ("AmbientColor", "SpecularColor", "EmissiveColor", "Shininess", "Transparency", "DiffuseColor"):
@@ -331,15 +314,14 @@ def _material(template, rgbt):
     if rgbt is not None:
         r, g, b, t = rgbt[:4]
         m.DiffuseColor = (r, g, b)
-        share = shadow()
-        m.AmbientColor = (r * share, g * share, b * share)
+        m.AmbientColor = (r * 0.3, g * 0.3, b * 0.3)
         m.Transparency = t
         if len(rgbt) >= 4 + len(ILLUMINATION):
             diffuse, specular, spread, reflection, blurry, luminous = rgbt[4:4 + len(ILLUMINATION)]
             m.DiffuseColor = tuple(min(1.0, c * diffuse / 0.8) for c in (r, g, b))
             # a reflection shows as a brighter ambient and a sharper highlight; blurry spreads it again
-            amb = share + 0.4 * reflection
-            m.AmbientColor = tuple(min(1.0, c * amb) for c in (r, g, b))
+            amb = 0.3 + 0.4 * reflection
+            m.AmbientColor = (r * amb, g * amb, b * amb)
             m.SpecularColor = (specular, specular, specular)
             m.Shininess = max(0.0, min(1.0, (1.0 - spread) * (1.0 - 0.5 * blurry)))
             m.EmissiveColor = (r * luminous, g * luminous, b * luminous)

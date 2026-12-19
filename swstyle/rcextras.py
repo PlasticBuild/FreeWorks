@@ -165,21 +165,22 @@ def preview_text(sketch, element):
         return None
     name = type(g).__name__
     if name == "LineSegment":
-        return length_text(g.length(), sketch.Document)
+        return length_text(g.length())
     if name == "Circle":
-        return "⌀" + length_text(g.Radius * 2.0, sketch.Document)
+        return "⌀" + length_text(g.Radius * 2.0)
     if name == "ArcOfCircle":
-        return "R" + length_text(g.Radius, sketch.Document)
+        return "R" + length_text(g.Radius)
     return None
 
 
-def length_text(mm, doc=None):
-    """T3/CG-1153: the number in the part's own unit and decimals (MKS autoscaled 63.43 mm to '63.43' in a metre part)."""
+def length_text(mm):
     try:
-        from . import pmlength
-        return pmlength.doc_length_text(abs(mm), doc=doc, with_unit=False)
+        _s, factor, _unit = App.Units.Quantity(abs(mm), App.Units.Length).getUserPreferred()
+        value = abs(mm) / factor if factor else abs(mm)
     except Exception:
-        return "%.2f" % abs(mm)
+        value = abs(mm)
+    decimals = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
+    return "%.*f" % (decimals, value)
 
 
 def show_preview(pos=None):
@@ -689,9 +690,9 @@ def properties(tool, sketch):
 def value_text(sketch, index):
     c = sketch.Constraints[index]
     if c.Type == "Angle":
-        from . import pmlength
-        return pmlength._shown(math.degrees(abs(c.Value)), pmlength.angle_decimals(sketch.Document))
-    return length_text(c.Value, sketch.Document)
+        decimals = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("Decimals", 2)
+        return "%.*f" % (decimals, math.degrees(abs(c.Value)))
+    return length_text(c.Value)
 
 
 def _flags(sketch, prop):

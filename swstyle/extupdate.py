@@ -37,9 +37,6 @@ import urllib.request
 import zipfile
 
 API = "https://api.github.com"
-# updater053: isolated test runs only (a local fake GitHub); the host check below is off while it is set
-if os.environ.get("FREEWORKS_UPDATE_API", ""):
-    API = os.environ["FREEWORKS_UPDATE_API"].rstrip("/")
 UA = "FreeWorks-updater"
 HOSTS = ("api.github.com", "github.com", "codeload.github.com", "objects.githubusercontent.com",
          "release-assets.githubusercontent.com")
@@ -92,13 +89,6 @@ def _json(url):
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
-        if e.code in (403, 429) and (e.headers or {}).get("X-RateLimit-Remaining") == "0":    # updater053
-            try:
-                wait = max(1, int((int(e.headers.get("X-RateLimit-Reset", "0")) - time.time()) // 60) + 1)
-            except ValueError:
-                wait = 60
-            raise UpdateError("GitHub's limit on update checks from this network was reached; "
-                              "try again in about %d minutes" % wait)
         if e.code in (401, 403) and not TOKEN:
             raise UpdateError("GitHub needs a token for this repository (Options > General > Software updates)")
         if e.code in (401, 403):

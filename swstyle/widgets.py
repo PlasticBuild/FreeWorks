@@ -135,18 +135,6 @@ def watch_target(widget, owner):
     return False
 
 
-def _teardown_keeps(timer):
-    """backstop-1217: True for a safetimer pool timer that holds a call teardown scheduled (exit_cleanly's os._exit
-    backstop). safetimer._at_quit leaves it armed; stopping it here left a check run that hit a modal box inside the
-    shutdown (a nested event loop) waiting for ever."""
-    try:
-        import sys
-        st = sys.modules.get((__package__ or "swstyle") + ".safetimer")
-        return st is not None and isinstance(timer, st._ShotTimer) and timer._fn is not None and st._quit_ok(timer._fn)
-    except Exception:
-        return False
-
-
 def release_python_hooks():
     """Run when FreeCAD's event loop ends (QApplication.aboutToQuit), before FreeCAD shuts Python
     down. Qt keeps sending events to the add-on's application-wide event filters and firing its
@@ -157,11 +145,6 @@ def release_python_hooks():
     app = QtWidgets.QApplication.instance()
     if app is None:
         return 0
-    try:
-        from . import gcquiet
-        gcquiet.thaw()      # speed-gc review G1: objects set aside by gc.freeze() are invisible to gc.get_objects()
-    except Exception:
-        gc.unfreeze()
     count = 0
     for obj in gc.get_objects():
         try:
@@ -169,8 +152,6 @@ def release_python_hooks():
                 continue
             module = type(obj).__module__ or ""
             if isinstance(obj, QtCore.QTimer):
-                if _teardown_keeps(obj):
-                    continue        # backstop-1217: exit_cleanly's os._exit backstop stays armed (safetimer keeps it too)
                 obj.stop()
                 count += 1
                 continue

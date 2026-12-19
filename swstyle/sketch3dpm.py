@@ -429,8 +429,7 @@ def _label(doc, name):
 
 def _fmt(value):
     try:
-        from . import pmlength
-        return pmlength.doc_length_text(value)   # T3: the part's unit (MKS: 0.06 m, not 63.43 mm)
+        return App.Units.Quantity(value, App.Units.Length).UserString
     except Exception:
         return "%.2f mm" % value
 

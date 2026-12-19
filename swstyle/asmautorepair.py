@@ -173,29 +173,12 @@ def _by_memo(joint, prop, shape):
         return None
 
 
-def _same_element(joint, prop, shape, new, old):
-    """1096: Auto Repair never puts a mate on another element than the one it lost (another hole's
-    bore); without history to prove it, only an element at the mate's own place (_by_place) counts."""
-    try:
-        from . import asmpersist, lostrefs
-    except Exception:
-        return True
-    old_map = asmpersist._MAPS.get((joint.Document.Name, joint.Name, prop))
-    verdict = lostrefs.same(old_map, shape, new)
-    if verdict is False:
-        lostrefs.refuse("Auto Repair", joint.Label, prop, old, new, "another element (history differs)")
-        return False
-    return True
-
-
 def repair_joint(joint):
     """Auto Repair one mate. Returns [(property, old, new)] for the references put back."""
     done = []
     for prop, comp, name in missing_refs(joint):
         target, shape = _shape(comp)
         new = _by_memo(joint, prop, shape)
-        if new and not _same_element(joint, prop, shape, new, name):
-            new = None
         if not new or _missing(shape, new) or _kind(new) != _kind(name):
             plc = getattr(joint, "Placement1" if prop == "Reference1" else "Placement2", None)
             if plc is None:
@@ -204,8 +187,6 @@ def repair_joint(joint):
             local = tp.multiply(plc)            # the mate's frame where the part's shape is
             z = local.Rotation.multVec(App.Vector(0, 0, 1))
             new = _by_place(shape, _kind(name), local.Base, z)
-            if new and not _same_element(joint, prop, shape, new, name):
-                new = None
         if not new:
             continue
         try:

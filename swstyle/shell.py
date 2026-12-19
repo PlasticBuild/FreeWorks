@@ -13,12 +13,6 @@ from .i18n import command_label, tr
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -1900,7 +1894,7 @@ class Shell(QtCore.QObject):
         style.mark_applied()
         style.apply_settings()
         style.apply_palette()
-        _startq().later(1500, keys.drop_group_copies)
+        QtCore.QTimer.singleShot(1500, keys.drop_group_copies)
 
         # top: quick access + CommandManager + tabs, alone on the first toolbar row
         self.top_tb = QtWidgets.QToolBar("CommandManager", mw)

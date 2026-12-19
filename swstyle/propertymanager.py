@@ -45,7 +45,6 @@ import FreeCADGui as Gui
 from PySide import QtCore, QtGui, QtWidgets
 
 import string
-import time
 
 from . import contours, filletchamfer, icons, multibody, pmboxes, pmfields, pmhandles, pmkeys, pmmessage, pmpreview, pmvalues, selectionbox, pmlayout, pmundo
 
@@ -531,29 +530,6 @@ def page_scope_on():
         return False
 
 
-LIGHT_TICK = "PMLightTick"
-
-
-def _light_tick_on():
-    """User parameter:BaseApp/Preferences/Mod/FreeWorks PMLightTick (default on, speed053): the PropertyManager
-    header's 300 ms tick re-dresses the page only when it changed. Off = the full dressing on every tick, as before."""
-    try:
-        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool(LIGHT_TICK, True)
-    except Exception:
-        return True
-
-
-def _cpp(widget):
-    """The C++ address of a widget (0 for None): which object it is, whatever Python wrapper hands it back."""
-    if widget is None:
-        return 0
-    try:
-        import shiboken6
-        return shiboken6.getCppPointer(widget)[0]
-    except Exception:
-        return id(widget)
-
-
 def _stacked_view(widget):
     """True for FreeCAD 26.3's task pane (a stack of per-document pages)."""
     try:
@@ -720,14 +696,7 @@ class _TabCycle(QtCore.QObject):
 
     @classmethod
     def on(cls, view, widgets):
-        # panelleak-1217: the cycle is a child of the view, so it is looked up there (it was looked up in the 26.3
-        # page, never found, and a new one, filtering the view, was made for every page: ~5 per PM, all session;
-        # Tab from the page's last box also stopped wrapping to its first)
-        cycle = None
-        for c in view.children():
-            if isinstance(c, cls):
-                cycle = c
-                break
+        cycle = _scope(view).findChild(cls)
         if cycle is None:
             cycle = cls(view)
         for w in cycle.widgets:
@@ -1790,12 +1759,7 @@ class Header(QtWidgets.QWidget):
         self.buttons = []
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(300)
-        # speed053: the tick re-dresses the page only when it changed (_tick); events and page changes still
-        # call sync() for a full dressing at once
-        self._fp = None
-        self._fp_time = 0.0
-        self._fp_open = False
-        self.timer.timeout.connect(self._tick)
+        self.timer.timeout.connect(self.sync)
         self.timer.start()
         # pkg97: a page that opens or closes is dressed at once, not at the next tick: the
         # TaskPanel gets the page's boxes as children, and the view says so (taskUpdate)
@@ -1837,9 +1801,7 @@ class Header(QtWidgets.QWidget):
     def _sync_now(self):
         self._soon_pending = False
         try:
-            # speed053c: a page that did not change since the last full dressing (our own dressing adds and removes
-            # children too, which comes back here) only gets the light pass; a new or changed page the full one
-            self.sync(light=_light_tick_on())
+            self.sync()
         except RuntimeError as _fw_err:
             _fw_log("propertymanager.py:1221", _fw_err)
         if not getattr(self, "_parked", False):
@@ -1894,14 +1856,7 @@ class Header(QtWidgets.QWidget):
         except Exception as _fw_err:
             _fw_log("propertymanager.py:error_lines", _fw_err)
 
-    def _tick(self):
-        """The 300 ms tick (speed053): a full dressing of the page only when something on it changed since the
-        last one (or FULL_EVERY seconds passed); otherwise only the buttons, title and preview eye follow.
-        The full dressing ran on every tick before and cost 20-50 ms each time, also with a sketch open, which
-        showed as a stutter every 300 ms (rotate, drag, type) and slowed opening a feature after a sketch."""
-        self.sync(light=_light_tick_on())
-
-    def sync(self, light=False):
+    def sync(self):
         """Mirror the native button box: which buttons exist, enabled, visible."""
         global _current_title
         # On 26.3, removing a document page from the task stack need not
@@ -1914,85 +1869,11 @@ class Header(QtWidgets.QWidget):
         self._retheme()
         self._error_lines()
         title, icon = _title(self.view)
-        if light and self._unchanged(title):
-            self._light()
-            return
         _current_title = (id(self.view), title)
         try:
             self._sync(title, icon)
         finally:
             _current_title = None
-        # what the page looks like once dressed: the next ticks compare with it
-        self._fp = self._fingerprint(title)
-        self._fp_time = time.monotonic()
-        try:        # taskbox-fix-1217: our objects in the page stay held until Qt has deleted them (holdguard.py)
-            from . import holdguard
-            holdguard.hold_under(self.view)
-        except Exception as _fw_err:
-            _fw_log("propertymanager.py:hold", _fw_err)
-
-    FULL_EVERY = 5.0        # seconds: a full dressing at least this often while the page stays the same
-
-    def _fingerprint(self, title):
-        """A cheap summary of the page (about 1 ms): which widgets there are, shown or hidden, enabled, and the
-        words on labels and buttons. A page that builds, swaps a group or rewrites its texts changes it.
-        None when it cannot be read (then the tick does a full dressing)."""
-        try:
-            widgets = _children(self.view)
-            control = None
-            parts = [title, pm_comment(), _cpp(_scope(self.view)), len(widgets), icons.generation()]
-            for w in widgets:
-                if w is self or self.isAncestorOf(w):
-                    continue        # the header's own buttons follow in _light
-                if control is None and _class(w) == "Gui::TaskView::TaskEditControl":
-                    control = w
-                parts.append(_cpp(w))      # which widget (a page rebuilt with the same shape still differs)
-                parts.append(w.isHidden())
-                parts.append(w.isEnabled())
-                if isinstance(w, (QtWidgets.QLabel, QtWidgets.QAbstractButton)):
-                    parts.append(w.text())
-                elif isinstance(w, QtWidgets.QGroupBox):
-                    parts.append(w.title())
-            parts.append(_cpp(control))
-            self._fp_open = control is not None
-            return hash(tuple(parts))
-        except Exception as _fw_err:
-            _fw_log("propertymanager.py:fingerprint", _fw_err)
-            return None
-
-    def _unchanged(self, title):
-        if self._fp is None or time.monotonic() - self._fp_time > self.FULL_EVERY:
-            return False
-        now = self._fingerprint(title)
-        return now is not None and now == self._fp
-
-    def _light(self):
-        """The parts of _sync that follow live state on a page that did not change: OK ready or not, the
-        enabled native buttons, Undo/Redo and the preview eye."""
-        blocked = pmmessage.blocked(self.view)
-        try:
-            box = self.box
-            for native, mine in self.buttons:
-                try:
-                    enabled = native.isEnabled()
-                    if box is not None and box.buttonRole(native) in OK_ROLES:
-                        mine.setProperty("fw_ready", bool(enabled and not blocked))
-                        enabled = True
-                    if mine.isEnabled() != enabled:
-                        mine.setEnabled(enabled)
-                except RuntimeError as _fw_err:
-                    _fw_log("propertymanager.py:light buttons", _fw_err)
-        except Exception as _fw_err:
-            _fw_log("propertymanager.py:light", _fw_err)
-        try:
-            from . import detailedpreview
-            detailedpreview.sync(self.eye, self.detail, self._fp_open)
-        except Exception as _fw_err:
-            _fw_log("propertymanager.py:light eye", _fw_err)
-        try:
-            pmundo._refresh()
-        except Exception as _fw_err:
-            _fw_log("propertymanager.py:light undo", _fw_err)
 
     def _prompt_follow(self, control):
         """pkg243: a page's status-bar prompt goes with the page. Mirror's "Select a face or plane to
@@ -2323,12 +2204,9 @@ def style(dock):
         header = Header(view)
         if not _place_header(view, header):
             view.layout().insertWidget(0, header)
-        header.sync()
     else:
         _place_header(view, header)
-        # speed053c: the page opener and the shell both style the page as it opens (50 ms apart); the same page
-        # is dressed once, and again only when it changed (Header._fingerprint) or FULL_EVERY seconds passed
-        header.sync(light=_light_tick_on())
+    header.sync()
     return True
 
 

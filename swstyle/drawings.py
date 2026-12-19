@@ -15,12 +15,6 @@
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -3696,7 +3690,7 @@ def register():
     for name in COMMANDS:
         if name not in Gui.listCommands():
             Gui.addCommand(name, _Command(name))
-    _startq().later(2500, drawn_command_icons)     # the drawn set, once every drawing command is there
+    QtCore.QTimer.singleShot(2500, drawn_command_icons)     # the drawn set, once every drawing command is there
 
 
 # --------------------------------------------------------------------------- Make Drawing from Part/Assembly

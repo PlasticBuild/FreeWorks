@@ -21,12 +21,6 @@ _FW_SEEN = set()
 
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _alive(obj):
     """False for None or an object deleted under its wrapper (teardown.alive, review 1119)."""
     from . import teardown
@@ -834,7 +828,7 @@ class _Watch:
         QtCore.QTimer.singleShot(0, lambda: _safe(marked))
 
     def slotCreatedDocument(self, doc):
-        _startq().later(800, lambda: _safe(apply_background_image))
+        QtCore.QTimer.singleShot(800, lambda: _safe(apply_background_image))
 
     def slotFinishRestoreDocument(self, doc):
         QtCore.QTimer.singleShot(800, lambda: _safe(apply_background_image))
@@ -1069,8 +1063,8 @@ def install():
     except Exception as _fw_err:
         _fw_log("optionsextras.py:options-wire", _fw_err)
     _installed.append({"close": close, "reminder": reminder, "watch": watch})
-    _startq().later(1500, _open_last_at_start)
-    _startq().later(2500, lambda: _safe(apply_fixed))
+    QtCore.QTimer.singleShot(1500, _open_last_at_start)
+    QtCore.QTimer.singleShot(2500, lambda: _safe(apply_fixed))
     try:
         from . import optionsextras2      # import check, mass properties on save, graphics, multi-user
         optionsextras2.install()

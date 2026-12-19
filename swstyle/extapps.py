@@ -20,12 +20,6 @@ user's data leaves the computer except what they load into ScanRuler themselves.
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -1364,7 +1358,7 @@ def install():
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: menu commands not added to Search Commands (%s)\n" % error)
         apply_tabs()
-        _startq().later(FIRST_CHECK_MS, startup_check)
+        QtCore.QTimer.singleShot(FIRST_CHECK_MS, startup_check)
     except Exception as error:
         App.Console.PrintError("FreeCAD: add-in apps not added (%s)\n" % error)
 

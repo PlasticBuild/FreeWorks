@@ -16,12 +16,6 @@ Save. Dismissing a native row hides that snapshot for this session only.
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -881,7 +875,7 @@ def install():
     t.timeout.connect(tick)
     t.start()
     # after FreeCAD's own recovery at startup has had its turn
-    _startq().later(6000, _offer_recovery)
+    QtCore.QTimer.singleShot(6000, _offer_recovery)
 
 
 def _offer_recovery():

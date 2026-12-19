@@ -17,7 +17,6 @@ COMMANDS = (("Std_Undo", "Undo", "UndoNames"), ("Std_Redo", "Redo", "RedoNames")
 
 _watch = None
 _observer = None
-QUIET = set()       # speed053m: documents whose next Undo / Redo needs no rebuild (see sketchexit._drop_idle_rebuild)
 
 
 def enabled():
@@ -170,9 +169,6 @@ class _Steps:
 
     def _later(self, doc=None, rebuild=False):
         name = getattr(doc, "Name", None)
-        if rebuild and name in QUIET:
-            QUIET.discard(name)
-            rebuild = False         # speed053m: an Undo that changed nothing (sketchexit): no rebuild after it
 
         def run():
             # A new document may already have reused the name.
