@@ -13,6 +13,12 @@ Other Add-ins > Active takes the tab away or brings it back.
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -291,7 +297,7 @@ def install():
     try:
         from PySide import QtCore
         for ms in (1500, 6000, 20000):       # the Mod folders after this one register their workbenches meanwhile
-            QtCore.QTimer.singleShot(ms, rescan_quietly)
+            _startq().later(ms, rescan_quietly)
     except Exception as _fw_err:
         _fw_log("otherwbtabs.py:timers", _fw_err)
     _hook_search()

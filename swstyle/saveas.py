@@ -4709,12 +4709,10 @@ def missing_parts(path):
     import zipfile
     try:
         with zipfile.ZipFile(path) as z:
-            names = set(z.namelist())
-            xml = z.read("Document.xml").decode("utf-8", "replace")
+            # dmgbrep r3 (review S1): the same rule as damage() (XLink* skipped, names unescaped, UTF-8 zip names)
+            return missing_entries(zip_names(z), z.read("Document.xml"))
     except Exception:
         return []
-    wanted = re.findall(r'<(?!XLink\b)\w+\b[^>]*?\sfile="([^"]+)"', xml)
-    return sorted({w for w in wanted if w and w not in names})
 
 
 def _tell_missing_parts(path, doc=None):
@@ -5744,6 +5742,45 @@ def _opened_clean(doc):
 
 # ---------------------------------------------------------------- dmg151: a damaged file opens read-only
 _OBJECT = re.compile(r'<Object\s+type="[^"]*"\s+name="([^"]+)"')
+_LISTED_FILE = re.compile(rb'<(\w+)\b[^>]*?\sfile="([^"]+)"')   # <Part ... file="Pad.Shape.brp"/>, element maps, included files
+
+
+def zip_names(z):
+    """dmgbrep r2: the zip's entry names as FreeCAD wrote them. FreeCAD writes UTF-8 names without the zip UTF-8 flag
+    (0x800), so zipfile reads them as cp437 ("cafe\u0301" -> mojibake); turn those back into UTF-8 (review D3)."""
+    out = set()
+    for info in z.infolist():
+        name = info.filename
+        if not info.flag_bits & 0x800:
+            try:
+                name = name.encode("cp437").decode("utf-8")
+            except UnicodeError:
+                pass
+        out.add(name)
+    return out
+
+
+def missing_entries(names, xml):
+    """dmgbrep: the files Document.xml names (shapes, element maps, included files) that the zip does not hold,
+    sorted. names = zip_names(z). A regex over the bytes already read plus the zip's name list: no parse, no extra
+    file read (~5 ms average over 46 FreeCAD example files).
+    r2 (review D1-D3): <XLink*> file="..." names ANOTHER document (a link to another file), never a zip entry: skipped;
+    attribute values are XML-escaped ("a &amp; b.txt"): unescaped before comparing; zip names fixed by zip_names()."""
+    from xml.sax.saxutils import unescape
+    have = set(names)
+    want = set()
+    for tag, value in _LISTED_FILE.findall(xml):
+        if tag.startswith(b"XLink"):
+            continue
+        want.add(unescape(value.decode("utf-8", "replace"), {"&quot;": '"', "&apos;": "'"}))
+    return sorted(want - have)
+
+
+def _missing_text(missing):
+    shown = ", ".join(missing[:4]) + (", ..." if len(missing) > 4 else "")
+    return ("%d of its saved shape files %s missing (%s)" % (len(missing), "is" if len(missing) == 1 else "are", shown)
+            if any(m.lower().endswith((".brp", ".brep")) for m in missing)
+            else "%d of the files it lists %s missing (%s)" % (len(missing), "is" if len(missing) == 1 else "are", shown))
 
 
 def damage(path):
@@ -5754,9 +5791,11 @@ def damage(path):
     import xml.etree.ElementTree as ET
     try:
         with zipfile.ZipFile(path) as z:
-            if "Document.xml" not in z.namelist():
+            names = z.namelist()
+            if "Document.xml" not in names:
                 return 0, "it has no Document.xml"
             xml = z.read("Document.xml")
+            names = zip_names(z)
     except Exception as error:
         return 0, "it could not be read (%s)" % error
     try:
@@ -5767,13 +5806,39 @@ def damage(path):
         listed = re.search(r'<Objects\s+Count="(\d+)"', text)      # the count comes before the list
         return max(named, int(listed.group(1)) if listed else 0, 1), "its Document.xml is cut off or damaged"
     objects = root.find("Objects")
+    # dmgbrep: Document.xml whole, but a shape file it names is not in the zip (FreeCAD then reads every object and
+    # shows the shape empty or rebuilds it, with only a Report view line): damaged, like a cut-off file
+    missing = missing_entries(names, xml)
     if objects is None:
-        return 0, ""
+        return 0, (_missing_text(missing) if missing else "")
     try:
         count = int(objects.get("Count", "0"))
     except ValueError:
         count = len(objects.findall("Object"))
-    return count, ""
+    return count, (_missing_text(missing) if missing else "")
+
+
+def _quick_whole(path):
+    """speed053l: the object count of a whole Document.xml, without building its tree (ElementTree built ~50 ms
+    of tree per open of a 41-object part just to read one count); None when it is not whole: then damage()
+    decides. Whole = every file it names is in the zip, it ends with </Document>, and expat, with no handlers,
+    reads it to the end: the same well-formedness test ElementTree makes (both are expat), so a file garbled in
+    the middle that FreeCAD still reads (FreeCAD 1.1.4 skips the junk) is caught as before (053l r2; damaged-file
+    gate rows docxml_garbled*)."""
+    import zipfile
+    from xml.parsers import expat
+    try:
+        with zipfile.ZipFile(path) as z:
+            data = z.read("Document.xml")       # zipfile checks the entry's CRC
+            if missing_entries(zip_names(z), data):
+                return None         # dmgbrep: a listed shape file is missing: damage() decides and says so
+        if not data.rstrip().endswith(b"</Document>"):
+            return None
+        expat.ParserCreate().Parse(data, True)  # raises ExpatError where ElementTree raises ParseError
+        listed = re.search(rb'<Objects\s+Count="(\d+)"', data)
+        return int(listed.group(1)) if listed else None
+    except Exception:
+        return None
 
 
 def listed_objects(path):
@@ -5848,6 +5913,14 @@ def _module_loads(module):
         return False
 
 
+def _quick_open_on():
+    """Mod/FreeWorks QuickOpenCheck (default on): skip the full Document.xml parse for a whole file."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("QuickOpenCheck", True)
+    except Exception:
+        return True
+
+
 def _opened_damaged(doc):
     """SolidWorks refuses a corrupt file and says so. FreeCAD opened a .FCStd whose Document.xml was missing or
     cut off as an empty or partial part with only a Report view line, and Save then wrote that over the whole
@@ -5856,8 +5929,13 @@ def _opened_damaged(doc):
     path = _READ_FROM.pop(doc.Name, "") or getattr(doc, "FileName", "") or ""
     if not path.lower().endswith(".fcstd") or not os.path.isfile(path):
         return
-    expected, why = damage(path)
     read = len(doc.Objects)
+    partial = bool(getattr(doc, "Partial", False))
+    quick = _quick_whole(path) if _quick_open_on() else None
+    if quick is not None and (read >= quick or partial):
+        _opened_newer(doc, path)        # the usual case: whole file, everything read
+        return
+    expected, why = damage(path)
     # fh186: a part a drawing or assembly needs is loaded only in part (FreeCAD's partial loading: only the
     # objects it links to), so fewer items than the file has is not damage; SolidWorks opens it quietly
     partial = bool(getattr(doc, "Partial", False))
@@ -6017,9 +6095,26 @@ def install_drop():
     if app is None:
         return None
     f = _DropOpens(app)
-    app.installEventFilter(f)
+    if not _shared_drop(f):
+        app.installEventFilter(f)
     _DROP.append(f)
     return f
+
+
+def _shared_drop(f):
+    """speed053b: file drops ride on the add-on's one application filter (events.py) instead of a QApplication filter
+    of their own, which every Qt event in FreeCAD went through (see pmkeys._shared_filter). Drag and drop events only.
+    Switch: Mod/FreeWorks SharedEventFilters (default on). True when registered there."""
+    try:
+        if not App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("SharedEventFilters", True):
+            return False
+        from . import events
+        events.register("saveas.dropopens", (QtCore.QEvent.DragEnter, QtCore.QEvent.DragMove, QtCore.QEvent.Drop),
+                        f.eventFilter, first=True)
+        return True
+    except Exception as _fw_err:
+        _fw_log("saveas.py:shared drop", _fw_err)
+        return False
 
 
 def install_smart_save():

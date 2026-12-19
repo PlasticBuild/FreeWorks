@@ -35,6 +35,12 @@ from . import editobj
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -2992,7 +2998,7 @@ def install(sh=None):
         App.Console.PrintWarning("FreeCAD: Alt hides a face: %s\n" % error)
     try:
         from . import simplifiedui      # SolidWorks 2026's "Simplified Interface" in the status bar (after the shell's)
-        QtCore.QTimer.singleShot(3000, simplifiedui.install)
+        _startq().later(3000, simplifiedui.install)
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: Simplified Interface note: %s\n" % error)
     try:

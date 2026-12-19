@@ -223,9 +223,18 @@ def restored_rims(obj):
     """Read older files' saved picks without writing to the document on open."""
     if not hasattr(obj, "FwRimBounds") and obj.Base:
         try:
+            # (while the file is read the feature itself always shows Touched; its parent shows
+            # the state it was saved in)
+            if ("Touched" in obj.Base[0].State or "Invalid" in obj.Base[0].State) \
+                    and any(s.rsplit(".", 1)[-1].lstrip("?").startswith("Edge") for s in obj.Base[1]):
+                # Saved before it was rebuilt on a changed parent: the parent's edges now are
+                # not the ones picked. Do not learn the picks from it; ask for them again.
+                obj.Proxy._fw_stale = True
+                _needs(obj, True)        # kept when saved: only a new pick clears it
+                return
             bounds = {}
             obj.Proxy._original_rims = _inner_rims(obj.Base[0].Shape, obj.Base[1], bounds)
-            obj.Proxy._original_bounds = {s: v for s, v in bounds.items() if v[0] > 2}
+            obj.Proxy._original_bounds = {s: v for s, v in bounds.items() if v[0] > 1}
         except Exception as err:
             _fw_log("multiradius.restored_rims", err)
 
@@ -244,6 +253,17 @@ def repick_rim(obj, name):
     old = getattr(obj, "FwInnerRimEdges", getattr(obj.Proxy, "_original_rims", ()))
     if name in old:
         _set_rims(obj, [s for s in old if s != name])
+    obj.Proxy._fw_explicit = set(getattr(obj.Proxy, "_fw_explicit", ())) | {name}
+    obj.Proxy._fw_stale = False
+    _needs(obj, False)
+
+
+def _needs(obj, on):
+    try:
+        from . import persistrefs
+        persistrefs._flag(obj, on)
+    except Exception as err:
+        _fw_log("multiradius._needs", err)
 
 
 def _set_bounds(obj, current):
@@ -270,22 +290,52 @@ def _preserve_rims(obj):
             _set_bounds(obj, bounds)
 
 
-def _guard_bounds(obj, old, bounds):
-    """When one hole is deleted, another inner wire can inherit its number."""
+RIM_TOL = 1e-3     # mm: a hole is the picked one only where its centre still is
+
+
+def _same_hole(a, b):
+    return all(abs((a[i] + a[i + 3]) - (b[i] + b[i + 3])) <= 2 * RIM_TOL for i in (1, 2, 3))
+
+
+def _guard_bounds(obj, old, bounds, subs, mapped):
+    """When one hole is deleted, another inner wire can inherit its number.
+
+    A part without naming history (an imported or plain solid) names edges by number only: the
+    number of a picked hole edge can then belong to another hole, the same size or not, whatever
+    the count of holes. Such a pick is kept only where the hole's centre still is; otherwise the
+    feature asks for a new pick, as SolidWorks reports a missing reference."""
     import json
     if hasattr(obj, "FwRimBounds"):
         previous = json.loads(obj.FwRimBounds or "{}")
     else:
-        previous = getattr(obj.Proxy, "_original_bounds", {})
+        previous = dict(getattr(obj.Proxy, "_original_bounds", {}))
+    stored = dict(previous)
+    picked = previous.pop("*", None)
+    explicit = getattr(obj.Proxy, "_fw_explicit", set())
     for name in set(old).intersection(previous, bounds):
         a, b = previous[name], bounds[name]
+        if not mapped and name not in explicit and not _same_hole(a, b):
+            raise RuntimeError("The hole at %s changed. Remove the missing pick and select again." % name)
         if b[0] < a[0] and any(a[i + 3] + 1e-6 < b[i] or b[i + 3] + 1e-6 < a[i]
                                for i in (1, 2, 3)):
             raise RuntimeError("The hole at %s changed. Remove the missing pick and select again." % name)
-    # Only faces with multiple inner wires can lose one and still have another.
-    current = {s: v for s, v in bounds.items() if v[0] > 2}
-    if current != previous:
+    # A hole pick renumbered without history: the new number must be on the same hole.
+    vanished = [n for n in old if n not in subs and n not in explicit]
+    if vanished and not mapped:
+        known = set(picked if picked is not None else old)
+        holes = [previous[n] for n in vanished if n in previous]
+        for sub in subs:
+            if sub in known or sub in explicit:
+                continue
+            if sub in bounds and any(_same_hole(bounds[sub], v) for v in holes):
+                continue
+            raise RuntimeError("The hole at %s changed. Remove the missing pick and select again."
+                               % vanished[0])
+    current = {s: v for s, v in bounds.items() if v[0] > 1}
+    current["*"] = list(subs)
+    if current != stored:
         _set_bounds(obj, current)
+    obj.Proxy._fw_explicit = set()
 
 
 def _guard_rims(obj, subs):
@@ -295,14 +345,28 @@ def _guard_rims(obj, subs):
         return
     old = getattr(obj, "FwInnerRimEdges", getattr(obj.Proxy, "_original_rims", ()))
     bounds = {}
-    now = _inner_rims(obj.Base[0].Shape, subs, bounds)
+    shape = obj.Base[0].Shape
+    now = _inner_rims(shape, subs, bounds)
     missing = set(old).intersection(subs).difference(now)
     if missing:
         raise RuntimeError("The inner boundary at %s changed. Remove the missing pick and select again."
                            % sorted(missing)[0])
     if old or now:
-        _guard_bounds(obj, old, bounds)
+        _guard_bounds(obj, old, bounds, subs, _named(shape, subs))
         _set_rims(obj, now)
+
+
+def _named(shape, subs):
+    """True when FreeCAD names every picked edge through the features that made it (a tag after
+    ;:H). A plain or imported solid has no names or only numbered ones (Edge10;:H,E)."""
+    import re
+    edges = [s.rsplit(".", 1)[-1].lstrip("?") for s in subs]
+    edges = [n for n in edges if n.startswith("Edge")]
+    try:
+        return bool(edges) and all(re.search(r";:H-?[0-9a-fA-F]+", str(shape.getElementMappedName(n) or ""))
+                                   for n in edges)
+    except Exception:
+        return False
 
 
 def feature_subs(obj):
@@ -316,6 +380,9 @@ def feature_subs(obj):
         # different surface. Leave repair to the reference tools.
         if sub.startswith("?") or sub.rsplit(".", 1)[-1].startswith("?"):
             raise RuntimeError("Select %s again. Its reference has changed." % sub)
+    if getattr(getattr(obj, "Proxy", None), "_fw_stale", False) or getattr(obj, "FwNeedsRepick", False):
+        raise RuntimeError("The part changed before this file was saved. Edit the feature and select "
+                           "the edges again.")
     _guard_rims(obj, subs)
     return subs
 
@@ -796,12 +863,16 @@ class MultiRadiusFeature:
         pairs = edge_radii(base, source.Shape, subs, list(obj.ItemRadii), obj.Radius.Value)
         self.passes = 1
         try:
-            obj.Shape = multi_fillet(base, pairs)
+            shape = multi_fillet(base, pairs)
         except RuntimeError:
             if len(pairs) < 2:
                 raise
             shape, self.passes = in_passes(base, pairs)
-            obj.Shape = shape
+        # A failed rebuild shows the base (rebuildretry), which also gives this feature the base's placement:
+        # take the result's own placement, or the result would be moved by it (Undo of a hole delete).
+        if hasattr(shape, "Placement"):
+            obj.Placement = shape.Placement
+        obj.Shape = shape
 
     def onDocumentRestored(self, obj):
         self.setup(obj)

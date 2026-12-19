@@ -437,6 +437,12 @@ class FileSearch(QtWidgets.QFrame):
             return True
         return False
 
+    def closeEvent(self, event):
+        # crashclass-r1: stop filtering the child search box before Qt deletes the popup (WA_DeleteOnClose)
+        from . import deleteguard
+        deleteguard.drop_filters(self, getattr(self, "box", None))
+        super().closeEvent(event)
+
     def open_current(self):
         item = self.list.currentItem()
         if item is None:

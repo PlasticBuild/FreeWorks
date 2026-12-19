@@ -1431,6 +1431,9 @@ def _close_unit(edit):
     old = edit.blockSignals(True)
     try:
         edit.setText(new)
+        # pmkeys puts FreeCAD's text back before the box's next showEvent (no stray valueChanged)
+        edit.setProperty("fw_fc_text", text)
+        edit.setProperty("fw_sw_text", new)
         if start >= 0 and length:
             edit.setSelection(shift(start), shift(start + length) - shift(start))
         else:

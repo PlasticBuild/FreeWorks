@@ -472,11 +472,204 @@ def interest(fn, cls=None):
     """frozenset of the QEvent types fn can act on, or ALL (None) when it may act on any / is not understood."""
     if QtCore is None:
         return ALL
+    import time
+    began = time.perf_counter()
+    try:
+        return _interest(fn, cls)
+    finally:
+        _CACHE["spent_ms"] = _CACHE.get("spent_ms", 0.0) + (time.perf_counter() - began) * 1000    # for checks
+        _CACHE["calls"] = _CACHE.get("calls", 0) + 1
+
+
+def _interest(fn, cls):
+    key = _cache_key(fn, cls)
+    if key is not None:
+        hit = _cache_get(key)
+        if hit is not _MISS:
+            return hit
     try:
         ts = _Analysis(fn, cls).run()
     except Exception:
         return ALL
-    if ts.neg:
-        return ALL
-    return ts.items
+    found = ALL if ts.neg else ts.items
+    if key is not None:
+        _cache_put(key, found)
+    return found
+
+
+# ---- speed-053f: the answers kept between sessions --------------------------------------------------------
+# Reading and scanning a filter's source costs ~1.3 ms per filter class (up to 9 ms; 256 classes, ~330 ms a
+# session), paid at the first event each class sees: the first Extrude/Cut page alone paid ~190 ms on a cold
+# start (three classes). The answer depends only on the add-on's source, Qt and Python, so it is kept in the
+# user cache folder, stamped with every .py file of the package (size + mtime), Qt, PySide, Python, the FreeCAD
+# version, platform and executable (review C1); only functions in the files the stamp covers are kept (C2).
+# Switch: Mod/FreeWorks EventTypesCache (default on).
+import os as _os
+import sys as _sys
+
+_MISS = object()
+_CACHE = {"stamp": None, "entries": None, "dirty": False, "path": None, "on": None, "timer": None, "files": set()}
+
+
+def _cache_on():
+    if _CACHE["on"] is None:
+        try:
+            import FreeCAD as App
+            _CACHE["on"] = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("EventTypesCache", True)
+        except Exception:
+            _CACHE["on"] = False
+    return _CACHE["on"]
+
+
+def _package_dir():
+    return _os.path.dirname(_os.path.abspath(__file__))
+
+
+def _stamp():
+    """Every .py of the package (name, size, mtime), Qt, PySide and Python: one string."""
+    import hashlib
+    h = hashlib.md5()
+    root = _package_dir()
+    scanned = _CACHE["files"] = set()      # review C2: only these files' functions are kept
+
+    def scan(folder):
+        # Python packages only (a folder with __init__.py): the icon and resource trees hold ~60,000 files
+        try:
+            found = sorted(_os.scandir(folder), key=lambda e: e.name)
+        except OSError:
+            return
+        for e in found:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if e.name != "__pycache__" and _os.path.isfile(_os.path.join(e.path, "__init__.py")):
+                        scan(e.path)
+                elif e.name.endswith(".py"):
+                    st = e.stat()
+                    scanned.add(_os.path.normcase(_os.path.abspath(e.path)))
+                    h.update(("%s|%d|%d\n" % (_os.path.relpath(e.path, root), st.st_size, st.st_mtime_ns))
+                             .encode("utf-8", "replace"))
+            except OSError:
+                continue
+    scan(root)
+    try:
+        import PySide6
+        side = PySide6.__version__
+    except Exception:
+        side = "?"
+    try:
+        import FreeCAD as App
+        fc = ".".join(str(x) for x in App.Version()[:4])
+    except Exception:
+        fc = "?"
+    # review C1: an answer can read values from outside the package (FreeCAD's own Python, the platform)
+    h.update(("%s|%s|%s|%s|%s|%s" % (QtCore.qVersion(), side, _sys.version, fc, _sys.platform,
+                                      _sys.executable)).encode("utf-8", "replace"))
+    return h.hexdigest()
+
+
+def _cache_path():
+    try:
+        import FreeCAD as App
+        folder = App.getUserCachePath()
+    except Exception:
+        import tempfile
+        folder = tempfile.gettempdir()
+    return _os.path.join(folder, "FreeWorks", "evtypes-cache.json")
+
+
+def _load():
+    if _CACHE["entries"] is not None:
+        return
+    _CACHE["entries"] = {}
+    try:
+        _CACHE["stamp"] = _stamp()
+        _CACHE["path"] = _cache_path()
+        import json
+        with open(_CACHE["path"], "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("stamp") == _CACHE["stamp"] and isinstance(data.get("entries"), dict):
+            _CACHE["entries"] = data["entries"]
+    except Exception:
+        pass                # no file yet, an old stamp, or unreadable: start empty
+
+
+def _cache_key(fn, cls):
+    """module:qualname:first line, for code of this package only; None when it is not kept."""
+    try:
+        if not _cache_on():
+            return None
+        code = getattr(fn, "__code__", None)
+        if code is None:
+            return None
+        _load()
+        if _os.path.normcase(_os.path.abspath(code.co_filename)) not in _CACHE.get("files", ()):
+            return None             # review C2: a file the stamp did not cover (or outside the package)
+        owner = "%s.%s" % (cls.__module__, cls.__qualname__) if cls is not None else ""
+        return "%s:%s:%s:%d" % (fn.__module__, owner, fn.__qualname__, code.co_firstlineno)
+    except Exception:
+        return None
+
+
+def _cache_get(key):
+    try:
+        _load()
+        if key not in _CACHE["entries"]:
+            return _MISS
+        value = _CACHE["entries"][key]
+        if value is None:
+            return ALL
+        return frozenset(QtCore.QEvent.Type(v) for v in value)
+    except Exception:
+        return _MISS
+
+
+def _cache_put(key, found):
+    try:
+        _load()
+        if found is ALL:
+            value = None
+        else:
+            value = sorted(int(getattr(t, "value", t)) for t in found)
+            if frozenset(QtCore.QEvent.Type(v) for v in value) != found:
+                return          # not plain event types: not kept
+        _CACHE["entries"][key] = value
+        _CACHE["dirty"] = True
+        _save_later()
+    except Exception:
+        pass
+
+
+def _save_later():
+    """One write two seconds after the last new answer (and when FreeCAD quits)."""
+    try:
+        if _CACHE["timer"] is None:
+            import atexit
+            atexit.register(_save)
+            app = QtCore.QCoreApplication.instance()
+            if app is not None:
+                app.aboutToQuit.connect(_save)      # File > Exit
+            t = QtCore.QTimer()
+            t.setSingleShot(True)
+            t.setInterval(2000)
+            t.timeout.connect(_save)
+            _CACHE["timer"] = t
+        _CACHE["timer"].start()
+    except Exception:
+        pass
+
+
+def _save():
+    if not _CACHE["dirty"] or not _CACHE["path"]:
+        return
+    try:
+        import json
+        folder = _os.path.dirname(_CACHE["path"])
+        _os.makedirs(folder, exist_ok=True)
+        tmp = _CACHE["path"] + ".%d.tmp" % _os.getpid()
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"stamp": _CACHE["stamp"], "entries": _CACHE["entries"]}, f, sort_keys=True)
+        _os.replace(tmp, _CACHE["path"])
+        _CACHE["dirty"] = False
+    except Exception:
+        pass
 

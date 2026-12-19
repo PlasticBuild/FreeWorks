@@ -10,9 +10,9 @@ This Windows evaluation build targets FreeCAD **26.3**. Linux and macOS support 
 
 FreeCAD checks this file before loading the add-on. You can leave the add-on folder and your preferences in place. If the marker already exists, leave it alone and check that you found the profile and copy of FreeWorks that FreeCAD actually uses.
 
-- **Find the folder.** Look in the profile where you installed FreeWorks. Use the folder containing both `InitGui.py` and `swstyle`. On Windows a common location is `%APPDATA%\FreeCAD\v26-3\Mod\FreeWorks`. On Linux, show hidden files and look under the FreeCAD data directory in `~/.local/share`. Sandboxed applications and custom profiles can use different locations. If the Python console opens, enter `App.getUserAppDataDir()` and look under `Mod` in the returned folder.
+- **Find the folder.** Look in the profile where you installed FreeWorks. Use the folder containing both `InitGui.py` and `swstyle`. On Windows a common location is `%APPDATA%\FreeCAD\v26-3\Mod\FreeWorks`. On Linux, show hidden files and look under the FreeCAD data directory in `~/.local/share` (for FreeCAD 26.3 usually `~/.local/share/FreeCAD/v26-3/Mod/FreeWorks`). Sandboxed applications and custom profiles can use different locations. If the Python console opens, enter `App.getUserAppDataDir()` and look under `Mod` in the returned folder.
 - **Turn it back on.** With FreeCAD closed, rename only the `ADDON_DISABLED` marker you created manually or through the switch to an unused name such as `ADDON_DISABLED.off`. Start FreeCAD again.
-- **If the list looks empty.** This candidate also offers **Tools > Add-Ins... > Switch to Stock FreeCAD...**. FreeCAD’s own **Addon Manager** is a separate catalog. A manually installed copy can be active even when that catalog has no entry for it.
+- **If the list looks empty.** This candidate also offers **Tools > Add-Ins... > Switch to Stock FreeCAD...**. FreeCAD’s own **Addon Manager** is a separate catalog. A manually installed copy can be active even when that catalog has no entry for it; see [FreeCAD's Addon Manager](#freecads-addon-manager) to list it there if you want.
 
 If the crash continues with FreeWorks disabled, record which copy you disabled, the FreeCAD version, your operating system and when the crash occurs. Remove personal paths before sharing any logs.
 
@@ -34,7 +34,18 @@ Check the output before installing. Running the same command without `-DryRun` c
 
 ## Other versions
 
-The [source repository](https://github.com/PlasticBuild/FreeWorks) and versions obtained through a custom repository in Addon Manager may differ from this evaluation ZIP. Keep a separate profile for each comparison. When updating manually, close FreeCAD and back up the old add-on outside `Mod` before installing the new version in an empty folder.
+The [source repository](https://github.com/PlasticBuild/FreeWorks) may differ from this evaluation ZIP between releases. Keep a separate profile for each comparison. When updating manually, close FreeCAD and back up the old add-on outside `Mod` before installing the new version in an empty folder.
+
+## FreeCAD's Addon Manager
+
+FreeCAD's Addon Manager lists only its online catalog and the entries under **Addon Manager > Preferences > Custom repositories**, so it does not show FreeWorks on its own. Listing it there is optional and off by default. FreeWorks never changes this setting at start-up.
+
+- **To list it**, open **Tools > Add-Ins...**, click **Show in Addon Manager...** and confirm with **Add to Addon Manager**. This adds one line to Custom repositories: `https://github.com/PlasticBuild/FreeWorks main`. The Addon Manager then shows FreeWorks as installed, with **Disable**, **Update** and **Uninstall**. **Cancel** or closing the question changes nothing.
+- Your other entries are kept in their order. Nothing is added when Custom repositories already has an entry for a repository named FreeWorks (yours or a fork), or when FreeWorks does not run from your profile's `Mod/FreeWorks` folder.
+- **To undo**, click **Remove from Addon Manager...** in the same place. Only the line FreeWorks added is removed. If you edit or remove the line yourself in the Addon Manager's preferences, that is fine too.
+- **After Uninstall in the Addon Manager**, the line stays in Custom repositories (FreeWorks then shows as not installed) and FreeWorks forgets that it added it. Remove it in the Addon Manager's preferences if you do not want it.
+- **Two update offers.** With the line added, the Addon Manager's **Update** and FreeWorks' own update check (Options > General > Software updates) both install the latest release. Use either one.
+- **Release rule (maintainers).** The Addon Manager installs the `main` branch as it is. `main` may only move at a release and must then hold exactly the released version, so the Addon Manager never offers an unreleased build.
 
 ## Restore toolbars
 

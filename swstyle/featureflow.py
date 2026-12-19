@@ -562,10 +562,15 @@ def handing_off(sketch):
 _launch_ticket = None
 
 
-def _start_when_free(native, tries=20, profile=None, replace=False):
+FIRST_TRY_MS = 0       # speed053: the first look as soon as the events queued by the sketch close have run
+RETRY_MS = 25          # then every 25 ms while the sketch's panel is still there (two seconds at most, as before)
+
+
+def _start_when_free(native, tries=80, profile=None, replace=False):
     """pkg108: the feature command runs once the sketch's task panel is really gone (on the PC a
     0 ms timer still found it there and FreeCAD crashed in the new command, pmsw2 Helix Boss);
-    checked every 100 ms, two seconds at most."""
+    go() checks that the panel is gone before it starts anything, so it may look early.
+    speed053: first look at 0 ms, then every 25 ms (was a fixed 100 ms wait, then every 100 ms), two seconds at most."""
     global _launch_ticket
     ticket = _launch_ticket = object()
     doc, gui = App.ActiveDocument, Gui.ActiveDocument
@@ -624,11 +629,11 @@ def _start_when_free(native, tries=20, profile=None, replace=False):
             if not waiting:
                 _pending_profiles.pop(ticket, None)
 
-    def schedule():
+    def schedule(first=False):
         try:
-            QtCore.QTimer.singleShot(100, go)
+            QtCore.QTimer.singleShot(FIRST_TRY_MS if first else RETRY_MS, go)
         except Exception:
             _pending_profiles.pop(ticket, None)
             raise
 
-    schedule()
+    schedule(first=True)

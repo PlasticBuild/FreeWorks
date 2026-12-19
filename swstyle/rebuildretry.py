@@ -72,7 +72,7 @@ def moved_picks(doc):
             base, subs = obj.Base
             if not sigs or base is None or "Invalid" in base.State:
                 continue
-            want = [picksgeo.match(base.Shape, sig) or picksgeo.match_near(base.Shape, sig) for _sub, sig in sigs]
+            want = picksgeo.found_again(obj, base.Shape, sigs)      # 1096: only the same elements
             if None not in want and want != list(subs):
                 out.append(obj)
         except Exception:
@@ -295,6 +295,7 @@ class _Watch:
             from . import picksgeo          # a document opened later under the same name starts clean
             for k in [k for k in picksgeo._good if k[0] == doc.Name]:
                 picksgeo._good.pop(k, None)
+                picksgeo._good_maps.pop(k, None)
             for k in [k for k in picksgeo._links_good if k[0] == doc.Name]:
                 picksgeo._links_good.pop(k, None)
         except Exception as _fw_err:

@@ -22,6 +22,12 @@ _state = {"pill": None, "session_hidden": False}    # pillsession-1127; pillbar-
 _FW_SEEN = set()
 
 
+def _startq():
+    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
+    from . import startq
+    return startq
+
+
 def _fw_log(site, err):
     try:
         if site not in _FW_SEEN:
@@ -197,7 +203,7 @@ def _replace():
     except Exception as _fw_err:
         _fw_log("feedbackpill.py:replace", _fw_err)
     finally:
-        QtCore.QTimer.singleShot(50, lambda: _state.update(placing=False))
+        _startq().later(50, lambda: _state.update(placing=False))
 
 
 def _bar():
@@ -238,7 +244,7 @@ def install():
     """From startup: once the main window is up (after the look is applied)."""
     if Gui is None:
         return
-    QtCore.QTimer.singleShot(1500, apply)
+    _startq().later(1500, apply)
     try:
         f = _state["dialog_filter"] = _DialogWatch(QtWidgets.QApplication.instance())
         from . import events

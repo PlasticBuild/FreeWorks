@@ -517,7 +517,16 @@ def _snapshot(objs):
         sigs = [(sub, _signature(shape, sub)) for sub in subs]
         if all(sig is not None for _s, sig in sigs):
             out.append((obj, prop, base, sigs))
+            _maps[(obj.Document.Name, obj.Name, prop)] = [_mapped(shape, sub) for sub in subs]
     return out
+
+
+_maps = {}      # (document, feature, property) -> the picks' history names at the snapshot (1096)
+
+
+def _mapped(shape, sub):
+    from . import picksgeo
+    return picksgeo._mapped(shape, sub)
 
 
 def _match(shape, sig):
@@ -551,11 +560,16 @@ def _repair(saved):
                 if len(got) != 1 or got[0][0] is None:
                     continue
                 base, now = got[0][0], None        # a lost name ("?Edge4"): found again below
-            subs = [_match(base.Shape, sig) for _sub, sig in sigs]
+            from . import picksgeo
+            exact = [_match(base.Shape, sig) for _sub, sig in sigs]
+            subs = list(exact)
             if None in subs and prop == "AttachmentSupport":
                 # the face a sketch is on changed where its point was (a boss came back there)
-                from . import picksgeo
                 subs = [x or picksgeo.match_near(base.Shape, sig) for x, (_sub, sig) in zip(subs, sigs)]
+            maps = _maps.get((obj.Document.Name, obj.Name, prop)) or [None] * len(sigs)
+            # 1096: only the same elements, never a look-alike of a pick that is gone
+            subs = [x if x is not None and picksgeo._allowed(m, base.Shape, x, e is not None, obj, prop, s)
+                    else None for x, e, m, (s, _sig) in zip(subs, exact, maps, sigs)]
             if None in subs or now == subs:
                 continue
             _write(obj, prop, base, subs)

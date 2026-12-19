@@ -257,7 +257,9 @@ def remember_face(plane):
         if sig is None:
             return
         kind, p, n, size = sig
-        plane.DecalFaceSig = json.dumps([kind, [p.x, p.y, p.z], [n.x, n.y, n.z], size])
+        # (1096) with the face's history name, so a look-alike face is never taken for it
+        plane.DecalFaceSig = json.dumps([kind, [p.x, p.y, p.z], [n.x, n.y, n.z], size,
+                                         picksgeo._mapped(_sig_shape(obj), sub)])
     except Exception as _fw_err:
         _fw_log("decalpm.py:244", _fw_err)
 
@@ -271,12 +273,17 @@ def follow(plane):
         text = getattr(plane, "DecalFaceSig", "")
         if obj is None or not text or obj.Shape.isNull():
             return False
-        kind, p, n, size = json.loads(text)
+        got = json.loads(text)
+        kind, p, n, size = got[:4]
+        old_map = got[4] if len(got) > 4 else None
         sig = (kind, V(*p), V(*n), size)
         shape = _sig_shape(obj)
-        sub = picksgeo.match(shape, sig) or picksgeo.match_near(shape, sig)
+        exact = picksgeo.match(shape, sig)
+        sub = exact or picksgeo.match_near(shape, sig)
         if sub is None:
             return False
+        if not picksgeo._allowed(old_map, shape, sub, exact is not None, plane, "DecalFace", plane.DecalFace):
+            return False        # 1096: its face is gone; the decal does not jump to a look-alike
         old = App.Placement(plane.Placement)
         if sub != plane.DecalFace:
             plane.DecalFace = sub

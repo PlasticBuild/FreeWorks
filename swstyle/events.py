@@ -21,16 +21,53 @@ _BY_TYPE = {}           # QEvent.Type -> [(name, handler)]
 _NAMES = {}             # name -> (types, handler)
 _FAILED = set()
 _CONSUMED = set()       # (name, QEvent.Type) logged once when a handler eats an event
+_PRE = set()            # names that run ahead of every other handler (a guard that was its own, newer filter)
 _filter = None
+_FRONT = [None, frozenset()]    # (handler, its types): the sketch tools' handlers, run ahead of everything here (053j)
+_FRONT_FAILED = [False]
+_DEPTH = [0]            # application-filter deliveries of ours running now (053j r2: J1/J2)
+_LATER = []             # work that changes Qt's application filter list, run once no delivery of ours is running
+_LATER_SET = [False]
+
+
+class _LiveTypes:
+    """The types the filter acts on now: a registered handler's, or the front handler's."""
+    __slots__ = ()
+
+    def __contains__(self, t):
+        return t in _BY_TYPE or t in _FRONT[1]
 
 
 class _Dispatcher(QtCore.QObject):
-    FW_EVENT_TYPES = _BY_TYPE   # extapps/63: the guard (safeguards.py) answers False for types nothing is registered for
+    FW_EVENT_TYPES = _LiveTypes()   # extapps/63: the guard (safeguards.py) answers False for the other types
 
     def eventFilter(self, obj, event):
+        _DEPTH[0] += 1
+        try:
+            return self._deliver(obj, event)
+        finally:
+            _DEPTH[0] -= 1
+            if not _DEPTH[0] and _LATER:
+                delivery_done()
+
+    def _deliver(self, obj, event):
         if not isinstance(event, QtCore.QEvent):
             return False        # a stale PySide wrapper (QLayoutItem etc.) can arrive here
         kind = event.type()
+        front = _FRONT[0]
+        if front is not None and kind in _FRONT[1]:
+            # what the sketch tools' own filter did when it ran right ahead of this one
+            if not valid(obj):
+                return False
+            try:
+                if front(obj, event):
+                    return True
+            except Exception as error:
+                if not _FRONT_FAILED[0]:
+                    _FRONT_FAILED[0] = True
+                    App.Console.PrintWarning("FreeCAD sketch event handlers: %s\n" % error)
+            if not valid(obj):
+                return True
         handlers = _BY_TYPE.get(kind)
         if not handlers or not valid(obj):
             return False
@@ -103,22 +140,30 @@ def watch(name, types, observer):
     register(name, types, observer.eventFilter, first=True)
 
 
-def register(name, types, handler, *, first=False):
+def register(name, types, handler, *, first=False, pre=False):
     """Registers handler(obj, event) -> bool for the event types; a name registers once (the
-    later registration replaces the earlier one)."""
-    _register(name, types, handler, first=first)
+    later registration replaces the earlier one). pre=True: it runs ahead of every other handler,
+    watchers included (a guard that drops an event before anything else sees it)."""
+    _register(name, types, handler, first=first, pre=pre)
 
 
-def _register(name, types, handler, *, first=False):
+def _register(name, types, handler, *, first=False, pre=False):
     """Return the identity of this registration, including across nested delivery."""
     types = tuple(types)
     unregister(name)
     registration = (types, handler)
     _NAMES[name] = registration
+    if pre:
+        _PRE.add(name)
     for t in types:
         handlers = _BY_TYPE.setdefault(t, [])
-        if first:
+        lead = 0
+        while lead < len(handlers) and handlers[lead][0] in _PRE and handlers[lead][0] != name:
+            lead += 1
+        if pre:
             handlers.insert(0, (name, handler))
+        elif first:
+            handlers.insert(lead, (name, handler))
         else:
             handlers.append((name, handler))
     _FAILED.discard(name)
@@ -132,6 +177,7 @@ def _register(name, types, handler, *, first=False):
 
 
 def unregister(name):
+    _PRE.discard(name)
     entry = _NAMES.pop(name, None)
     if entry is None:
         return False
@@ -140,6 +186,75 @@ def unregister(name):
         if not _BY_TYPE[t]:
             del _BY_TYPE[t]
     return True
+
+
+def set_front(handler, types=()):
+    """handler(obj, event) -> bool runs first for these types, ahead of every registered handler (None: none)."""
+    _FRONT[1] = frozenset(types) if handler is not None else frozenset()
+    _FRONT[0] = handler
+
+
+def front():
+    return _FRONT[0]
+
+
+def to_front():
+    """Puts the shared filter at the front of Qt's application filters (Qt runs the newest first)."""
+    f = install()
+    app = QtWidgets.QApplication.instance()
+    if valid(f) and valid(app):
+        app.installEventFilter(f)       # again: Qt moves an installed filter to the front
+    return f
+
+
+def newer_filters():
+    """The Python application filters installed after the shared one (None: not known)."""
+    from . import safeguards
+    if not safeguards.tracking() or not valid(_filter):
+        return None
+    return safeguards.newer_than(_filter)
+
+
+def delivering():
+    """True while one of our application filters is running for an event (Qt is walking its filter list)."""
+    return _DEPTH[0] > 0
+
+
+def after_delivery(fn):
+    """Runs fn() now, or, while one of our application filters is running, once the event loop is back.
+
+    053j r2 (review J1/J2): Qt walks its application filters by index. A filter removed and another one installed
+    while that walk runs makes the walk skip the next filter (the shared one, at the event that ends a tool), and a
+    filter newly installed in front makes it call the running filter again with the same event. Changes like
+    that wait for this.
+    053j r3 (review K1): no timer while waiting. The outermost delivery of ours arms one 0 ms timer when it ends
+    (delivery_done). A menu or dialog that runs its own event loop inside one of our filters (a right-click that ends
+    a tool, then a context menu) therefore keeps every tool start or stop in that loop waiting until it closes."""
+    if not delivering():
+        fn()
+        return False
+    if not any(f is fn for f in _LATER):
+        _LATER.append(fn)
+    return True
+
+
+def delivery_done():
+    """Called when the outermost delivery of ours ends: one 0 ms timer for the waiting work."""
+    if _LATER and not _LATER_SET[0]:
+        _LATER_SET[0] = True
+        QtCore.QTimer.singleShot(0, _run_later)
+
+
+def _run_later():
+    _LATER_SET[0] = False
+    if delivering():
+        return          # a nested event loop ran the timer inside a delivery: the outermost one arms it again when it ends
+    todo, _LATER[:] = list(_LATER), []
+    for fn in todo:
+        try:
+            fn()
+        except Exception as error:
+            App.Console.PrintLog("FreeCAD events (later): %s\n" % error)
 
 
 def registered():

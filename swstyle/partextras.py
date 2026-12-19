@@ -377,14 +377,16 @@ def _row(form, label, text):
 
 def _len(x):
     try:
-        return App.Units.Quantity(x, App.Units.Length).UserString
+        from . import pmlength
+        return pmlength.doc_length_text(x)       # T3: the part's unit, not FreeCAD's autoscaled one
     except Exception:
         return "%.3f mm" % x
 
 
 def _area(x):
     try:
-        return App.Units.Quantity(x, App.Units.Area).UserString
+        from . import pmlength
+        return pmlength.doc_length_text(x, power=2)
     except Exception:
         return "%.3f mm^2" % x
 

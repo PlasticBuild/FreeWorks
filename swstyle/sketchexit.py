@@ -111,7 +111,70 @@ class Snapshot:
 REBUILD = "Sketch recompute"
 
 
-def _drop_idle_rebuild(snap, count):
+def _quiet_on():
+    """Mod/FreeWorks IdleSketchNoRebuild (default on): closing an unchanged sketch rebuilds the part once, not twice."""
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("IdleSketchNoRebuild", True)
+    except Exception:
+        return True
+
+
+def _marked(doc, sketch=None):
+    """Names of the objects marked as needing a rebuild or in error (the sketch being edited left out)."""
+    try:
+        return {o.Name for o in doc.Objects if o is not sketch and ("Touched" in o.State or "Invalid" in o.State)}
+    except Exception:
+        return None
+
+
+def _solids(doc):
+    """(name, box, face and edge counts, volume, each face's area and centre) of every solid body's shape: the
+    second check that an Undo gave back the same model."""
+    out = []
+    for o in doc.Objects:
+        try:
+            if o.TypeId == "PartDesign::Body" or (o.TypeId.startswith("Part::") and not o.InList):
+                sh = o.Shape
+                if not sh.isNull():
+                    b = sh.BoundBox
+                    # (review 053m S1) every face's area and centre too: a feature that moved inside the part
+                    # (same box, counts and volume) must not pass as "the same model back"
+                    faces = sorted((round(f.Area, 6),) + tuple(round(v, 6) for v in f.CenterOfMass) for f in sh.Faces)
+                    out.append((o.Name, tuple(round(v, 6) for v in (b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax)),
+                                len(sh.Faces), len(sh.Edges), round(sh.Volume, 6), tuple(faces)))
+        except Exception:
+            out.append((getattr(o, "Name", "?"), None, None))
+    return sorted(out)
+
+
+class _OtherChanges:
+    """fix296-halfundo + speed053m r2: an App document observer, on while a sketch is edited, that notes any property
+    change of another object made outside a rebuild (a macro, the Python console, a FreeWorks timer, a property edit
+    with no step of its own), in this document or another one (an outside reference). The close's "Sketch
+    recompute" step then holds that change's results: undoing it would take them back while the change itself
+    stays (a cell's content new, its value old), and skipping the rebuild after it would leave old geometry."""
+    QUIET = ("Visibility", "Label2")    # shown/hidden around the edit; Label2 = fix296's own Redo clear; and FreeCAD's
+    # own bookkeeping properties ("_GroupTouched" etc., names starting with "_")
+
+    def __init__(self, sketch):
+        self.doc, self.sketch, self.changed = sketch.Document, sketch, []
+
+    def slotChangedObject(self, obj, prop):
+        try:
+            if obj is self.sketch or prop in self.QUIET or prop.startswith("_"):
+                return
+            doc = getattr(obj, "Document", None)
+            if doc is not None and getattr(doc, "Recomputing", False):
+                return          # a rebuild's own output
+            if "Recompute" in (getattr(obj, "State", None) or ()):
+                return          # (review r2 F2) the object's own recompute output (obj.recompute() by a timer)
+            if len(self.changed) < 8:
+                self.changed.append("%s%s.%s" % ("" if doc is self.doc else "%s#" % getattr(doc, "Name", "?"), obj.Name, prop))
+        except Exception as _fw_err:
+            _fw_log("sketchexit.py:other_changes", _fw_err)
+
+
+def _drop_idle_rebuild(snap, count, entry=None, others=None):
     """fix296: FreeCAD records the part's rebuild as an undo step ("Sketch recompute") whenever a sketch
     closes, also when nothing in it changed. SolidWorks adds nothing to undo then: that step is undone
     at once (it changed nothing). Only when it is the one step added since the sketch opened."""
@@ -120,12 +183,28 @@ def _drop_idle_rebuild(snap, count):
         obj = snap.sketch()
         if obj is None or sketch_in_edit() is not None or snap.changed():
             return
+        if others:
+            App.Console.PrintLog("FreeCAD: sketch close step kept (other changes during the edit: %s)\n" % ", ".join(others))
+            return      # fix296-halfundo: the step holds other changes' results: keep it, as stock FreeCAD does
         names = list(doc.UndoNames)
         if doc.UndoCount != count + 1 or not names or names[0] != REBUILD:
             return
         from .fwsketch import undoclose
         busy = undoclose._busy[0]
         undoclose._busy[0] = True         # its Undo follow-up would take the step under this one too
+        marked = _marked(doc)
+        # speed053m: the Undo puts back the shapes the rebuild had just made again (the sketch did not change), but
+        # marks every feature as needing a rebuild, and the rebuild after Undo (undowording.settle) then rebuilt the
+        # whole part a second time (~1.2 s on a 41-object part). Those marks are taken off instead, only when
+        # everything marked as the sketch opened is still marked after FreeCAD's rebuild (a mark that rebuild
+        # cleared was a model out of date: the old way then) and the solids come back the same.
+        # r2 (review S1): only reached when nothing besides the sketch changed while it was open (_OtherChanges,
+        # above: else the step is kept); the solids check stays as a second guard
+        quiet = (others is not None and entry is not None and marked is not None and entry <= marked and _quiet_on())
+        if quiet:
+            before = _solids(doc)
+            from . import undowording
+            undowording.QUIET.add(doc.Name)
         try:
             doc.undo()
             if list(doc.RedoNames)[:1] == [REBUILD]:
@@ -138,8 +217,18 @@ def _drop_idle_rebuild(snap, count):
                     obj.Label2 = keep
                 finally:
                     doc.abortTransaction()      # also when the sketch is gone or refuses the write
+            if quiet:
+                if _solids(doc) == before:
+                    for o in doc.Objects:
+                        if o.Name not in marked and "Touched" in o.State and "Invalid" not in o.State:
+                            o.purgeTouched()
+                else:
+                    name = doc.Name     # not the same model back: rebuild after the Undo as before
+                    QtCore.QTimer.singleShot(0, lambda: App.listDocuments().get(name) is doc and undowording.settle(doc))
         finally:
             undoclose._busy[0] = busy
+            if quiet:
+                undowording.QUIET.discard(doc.Name)     # taken by that Undo; never left for a later one
     except Exception as _fw_err:
         _fw_log("sketchexit.py: idle rebuild step", _fw_err)
 
@@ -158,6 +247,14 @@ class Watcher:
             self.undo_count = obj.Document.UndoCount      # fix296
         except Exception:
             self.undo_count = None
+        self.entry_marked = _marked(obj.Document, obj)  # speed053m
+        self._stop_others()
+        try:
+            self.others = _OtherChanges(obj)
+            App.addDocumentObserver(self.others)
+        except Exception as _fw_err:
+            self.others = None
+            _fw_log("sketchexit.py:other_changes_start", _fw_err)
         try:
             self.snapshot = Snapshot(obj)
             if self.snapshot.empty:
@@ -166,11 +263,24 @@ class Watcher:
             self.snapshot = None
             App.Console.PrintWarning("FreeCAD: could not save %s for Discard: %s\n" % (obj.Name, error))
 
+    def _stop_others(self):
+        """The changes noted (None when no watch ran: then neither the step is dropped quietly nor the rebuild
+        skipped)."""
+        others = getattr(self, "others", None)
+        self.others = None
+        if others is not None:
+            try:
+                App.removeDocumentObserver(others)
+            except Exception as _fw_err:
+                _fw_log("sketchexit.py:other_changes_stop", _fw_err)
+        return list(others.changed) if others is not None else None
+
     def slotResetEdit(self, vp):
-        snap, count = self.snapshot, getattr(self, "undo_count", None)
+        snap, count, entry = self.snapshot, getattr(self, "undo_count", None), getattr(self, "entry_marked", None)
         self.snapshot = None
+        changed = self._stop_others()
         if snap is not None and count is not None:
-            QtCore.QTimer.singleShot(0, lambda: _drop_idle_rebuild(snap, count))
+            QtCore.QTimer.singleShot(0, lambda: _drop_idle_rebuild(snap, count, entry, changed))
 
     def ready(self):
         """The snapshot of the sketch being edited, or None (opened before the style was on)."""

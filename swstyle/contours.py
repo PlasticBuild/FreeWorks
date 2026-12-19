@@ -998,7 +998,75 @@ class _Plain:
 
 def settings(feature):
     """The feature's profile object, FreeCAD 26.3's own Start, or the plain settings."""
-    return helper_of(feature) or _native_settings(feature) or _Plain()
+    return helper_of(feature) or _native_settings(feature) or _with_thin_memo(_Plain(), feature)
+
+
+# ---- Thin Feature values kept while Thin is off -------------------------------------------
+# SolidWorks keeps a feature's Thin Feature values (type, T1, T2, reverse, cap ends, auto-fillet)
+# when Thin Feature is unticked, and shows them again when it is ticked. When Thin goes off and
+# nothing else needs the profile object, the object goes, so the values are kept on the feature.
+
+THIN_MEMO = "FwThinMemo"
+THIN_KEYS = ("ThinType", "ThinT1", "ThinT2", "ThinReverse", "CapEnds", "CapT", "AutoFillet", "FilletRadius")
+THIN_KINDS = {"ThinType": str, "ThinT1": float, "ThinT2": float, "ThinReverse": bool, "CapEnds": bool, "CapT": float,
+              "AutoFillet": bool, "FilletRadius": float}
+
+
+def _thin_memo(feature):
+    """The Thin Feature values kept on the feature ({} when none)."""
+    try:
+        if feature is None or THIN_MEMO not in feature.PropertiesList:
+            return {}
+        import json
+        memo = json.loads(getattr(feature, THIN_MEMO) or "{}")
+        if not isinstance(memo, dict):
+            return {}
+        out = {}
+        for k, v in memo.items():       # only the values of the expected kind: a bad one is skipped, never blocks Thin
+            want = THIN_KINDS.get(k)
+            if want is None or isinstance(v, bool) and want is not bool:
+                continue
+            if want is float and isinstance(v, int):
+                v = float(v)
+            if isinstance(v, want):
+                out[k] = v
+        return out
+    except Exception as _fw_err:
+        _fw_log("contours.py:thin memo", _fw_err)
+        return {}
+
+
+def _keep_thin(feature, helper, values):
+    """Keeps the profile object's Thin Feature values (with this change's) on the feature, as it goes."""
+    try:
+        memo = {}
+        for k in THIN_KEYS:
+            v = values.get(k, getattr(helper, k, None)) if helper is not None else values.get(k)
+            if v is None:
+                continue
+            memo[k] = v if isinstance(v, (bool, str)) else float(v)
+        plain = {k: getattr(_Plain, k, None) for k in THIN_KEYS}
+        plain.update(AutoFillet=False, FilletRadius=1.0)
+        default = all(memo.get(k, plain[k]) == plain[k] or
+                      (k == "CapT" and memo.get(k) == memo.get("ThinT1", 1.0)) for k in THIN_KEYS)
+        if THIN_MEMO not in feature.PropertiesList:
+            if default:
+                return
+            feature.addProperty("App::PropertyString", THIN_MEMO, "Base",
+                                "Thin Feature values kept while Thin Feature is off", 0, False, True)
+        import json
+        text = json.dumps(memo, sort_keys=True)
+        if getattr(feature, THIN_MEMO) != text:
+            setattr(feature, THIN_MEMO, text)
+    except Exception as _fw_err:
+        _fw_log("contours.py:keep thin", _fw_err)
+
+
+def _with_thin_memo(plain, feature):
+    """The plain settings showing the feature's kept Thin Feature values."""
+    for k, v in _thin_memo(feature).items():
+        setattr(plain, k, v)
+    return plain
 
 
 # ---- FreeCAD 26.3+: From in the Pad / Pocket's own Start ----------------------------------
@@ -1074,7 +1142,7 @@ def _native_settings(feature):
     """FreeCAD 26.3's Start read as SolidWorks' From (None: no native From)."""
     if not native_from_on(feature) or feature.StartType not in ("Offset", "Reference"):
         return None
-    p = _Plain()
+    p = _with_thin_memo(_Plain(), feature)
     if feature.StartType == "Offset":
         p.From = "Offset"
         if SW_OFFSET in feature.PropertiesList:
@@ -1206,6 +1274,7 @@ def set_options(feature, **values):
         bool(current["Thin"]) or (bool(current["FlipSide"]) and bool(current["Picks"]))
     if not wanted:
         if helper is not None:
+            _keep_thin(feature, helper, values)
             _set_caps(feature, helper, False)
             feature.Profile = (sketch, [])
             _axis_to(feature, helper, sketch)
@@ -1227,6 +1296,12 @@ def set_options(feature, **values):
         body = _body(sketch)
         if body is not None:
             body.insertObject(helper, sketch, True)
+        for key, value in _thin_memo(feature).items():      # the Thin Feature values kept while it was off
+            if key not in values:
+                try:
+                    setattr(helper, key, value)
+                except Exception as _fw_err:                    # one bad value is skipped, Thin still goes on
+                    _fw_log("contours.py:thin memo value", _fw_err)
     for key, value in values.items():
         if value is None and key == "FromRef":
             helper.FromRef = None
@@ -1876,14 +1951,18 @@ def _open_only(feature):
 
 
 class ThinBox(_Part):
-    """SolidWorks' Thin Feature box: a wall along the profile instead of its area."""
+    """SolidWorks' Thin Feature box: a wall along the profile instead of its area.
+
+    speed-053g: only the "Thin Feature" check box is made with the page; the box under it (type, T1/T2, cap ends,
+    auto-fillet) is made the first time Thin Feature is on (it is hidden until then). That was ~12 ms of every
+    Extrude/Cut opening. Param Mod/FreeWorks LazyPMSections (default on; off = made with the page as before)."""
 
     def __init__(self, host, feature):
         super().__init__(host, feature)
         opts = settings(feature)
         self.box = QtWidgets.QWidget(host)
         self.box.setObjectName(THIN_BOX)
-        lay = QtWidgets.QVBoxLayout(self.box)
+        self._lay = lay = QtWidgets.QVBoxLayout(self.box)
         lay.setContentsMargins(0, 6, 0, 0)
         self.on = QtWidgets.QCheckBox("Thin Feature", self.box)
         self.on.setObjectName(THIN_BOX + "On")
@@ -1892,6 +1971,21 @@ class ThinBox(_Part):
         self.on.setFont(font)
         self.on.setChecked(bool(opts.Thin))
         lay.addWidget(self.on)
+        self.body = None
+        if self.on.isChecked() or not lazy_sections_on():
+            self._build(opts)
+        self.on.toggled.connect(self.changed)
+        if not opts.Thin and _open_only(feature):
+            # SolidWorks: an extrude or cut of an open sketch is a thin feature, Thin Feature ticked
+            from . import safe_later as _sl; _sl.later(0, lambda: self.on.setChecked(True) if _alive_widget(self.on) else None, self, "on")
+
+    def _build(self, opts=None):
+        """The box under Thin Feature, from the feature's saved settings."""
+        if self.body is not None:
+            return False
+        feature = self.feature()
+        if opts is None:
+            opts = settings(feature)
         self.body = QtWidgets.QWidget(self.box)
         inner = QtWidgets.QVBoxLayout(self.body)
         inner.setContentsMargins(0, 0, 0, 0)
@@ -1916,7 +2010,7 @@ class ThinBox(_Part):
         self.t2_label = QtWidgets.QLabel("T2", self.body)
         form.addRow(self.t2_label, self.t2)
         inner.addLayout(form)
-        self.caps_ok = caps_allowed(feature)
+        self.caps_ok = caps_allowed(feature) if feature is not None else False
         self.cap = QtWidgets.QCheckBox("Cap ends", self.body)
         self.cap.setObjectName(THIN_BOX + "CapEnds")
         self.cap.setChecked(bool(getattr(opts, "CapEnds", False)))
@@ -1928,7 +2022,7 @@ class ThinBox(_Part):
         cap_form.addRow(self.capt_label, self.capt)
         inner.addLayout(cap_form)
         # SolidWorks: Auto-fillet corners and its Fillet Radius, for the wall of an open profile
-        self.rounds_ok = _open_only(feature) and getattr(feature, "TypeId", "") == "PartDesign::Pad"
+        self.rounds_ok = feature is not None and _open_only(feature) and getattr(feature, "TypeId", "") == "PartDesign::Pad"
         self.rounds = QtWidgets.QCheckBox("Auto-fillet corners", self.body)
         self.rounds.setObjectName(THIN_BOX + "AutoFillet")
         self.rounds.setChecked(bool(getattr(opts, "AutoFillet", False)))
@@ -1938,8 +2032,8 @@ class ThinBox(_Part):
         self.radius_label = QtWidgets.QLabel("Fillet Radius", self.body)
         rounds_form.addRow(self.radius_label, self.radius)
         inner.addLayout(rounds_form)
-        lay.addWidget(self.body)
-        self.on.toggled.connect(self.changed)
+        self._lay.addWidget(self.body)
+        self._tab_order()
         self.kind.activated.connect(self.changed)
         self.reverse.toggled.connect(self.changed)
         self.t1.valueChanged.connect(self.changed)
@@ -1949,11 +2043,11 @@ class ThinBox(_Part):
         self.rounds.toggled.connect(self.changed)
         self.radius.valueChanged.connect(self.changed)
         self.layout_for()
-        if not opts.Thin and _open_only(feature):
-            # SolidWorks: an extrude or cut of an open sketch is a thin feature, Thin Feature ticked
-            from . import safe_later as _sl; _sl.later(0, lambda: self.on.setChecked(True) if _alive_widget(self.on) else None, self, "on")
+        return True
 
     def layout_for(self):
+        if self.body is None:
+            return
         self.body.setVisible(self.on.isChecked())
         two = self.kind.currentText() == "Two-Direction"
         self.t2.setVisible(two)
@@ -1969,12 +2063,48 @@ class ThinBox(_Part):
         self.radius_label.setVisible(rounded)
 
     def changed(self, *args):
+        made = self.on.isChecked() and self._build()
         self.layout_for()
+        if made:
+            # dressed before the rebuild: FreeCAD's rebuild pumps events and would paint it undressed
+            _dress_now(self.box)
         _thin_label(self.feature(), self.on.isChecked())
-        self.change(Thin=self.on.isChecked(), ThinType=self.kind.currentText(), ThinT1=self.t1.value(),
-                    ThinT2=self.t2.value(), ThinReverse=self.reverse.isChecked(),
-                    CapEnds=self.cap.isChecked(), CapT=self.capt.value(),
-                    AutoFillet=self.rounds_ok and self.rounds.isChecked(), FilletRadius=self.radius.value())
+        if self.body is None:
+            # never opened: only Thin itself changes; the other settings stay as saved
+            self.change(Thin=self.on.isChecked())
+        else:
+            self.change(Thin=self.on.isChecked(), ThinType=self.kind.currentText(), ThinT1=self.t1.value(),
+                        ThinT2=self.t2.value(), ThinReverse=self.reverse.isChecked(),
+                        CapEnds=self.cap.isChecked(), CapT=self.capt.value(),
+                        AutoFillet=self.rounds_ok and self.rounds.isChecked(), FilletRadius=self.radius.value())
+
+    def _tab_order(self):
+        """Tab from Thin Feature goes through its own fields first (made after the page, Qt put them last)."""
+        try:
+            chain = [self.on, self.reverse, self.kind, self.t1, self.t2, self.cap, self.capt, self.rounds, self.radius]
+            for a, b in zip(chain, chain[1:]):
+                QtWidgets.QWidget.setTabOrder(a, b)
+        except RuntimeError as _fw_err:
+            _fw_log("contours.py:thin tab order", _fw_err)
+
+
+def lazy_sections_on():
+    try:
+        return App.ParamGet("User parameter:BaseApp/Preferences/Mod/FreeWorks").GetBool("LazyPMSections", True)
+    except Exception:
+        return True
+
+
+def _dress_now(widget):
+    """Widgets made after the page opened get the PropertyManager's dressing at once (not a tick later, which
+    would show them undressed for a frame). The page changed, so this is the full dressing the tick would do."""
+    try:
+        from . import propertymanager
+        header = propertymanager._header_of(widget)
+        if header is not None:
+            header.sync()
+    except Exception as _fw_err:
+        _fw_log("contours.py:dress now", _fw_err)
 
 
 def _form_of(view):

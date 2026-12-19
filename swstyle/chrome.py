@@ -1454,7 +1454,7 @@ def _decimals(kind="length"):
     """The document's decimals as the Units page sets them (Length: FreeCAD's Decimals preference; Angle row)."""   # look-audit sbarfmt-1120
     try:
         from . import unitspage
-        n = unitspage.angle_decimals() if kind == "angle" else unitspage.decimals()
+        n = unitspage.angle_decimals() if kind == "angle" else unitspage.length_decimals()
         return max(0, min(8, int(n)))
     except Exception:
         return 2
@@ -1462,7 +1462,11 @@ def _decimals(kind="length"):
 
 def _trim(value, n=None):
     """'37.7', '0', '-56.19': n decimals, trailing zeros dropped, never '-0' (SolidWorks' status bar)."""
-    text = "%.*f" % (_decimals() if n is None else n, value)
+    try:
+        from .pmlength import _shown
+        text = _shown(value, _decimals() if n is None else n, converted=True)   # T3: half up, as dimensions
+    except Exception:
+        text = "%.*f" % (_decimals() if n is None else n, value)
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return "0" if text in ("-0", "") else text
@@ -1470,16 +1474,11 @@ def _trim(value, n=None):
 
 def _point_text(point):
     """'-31.82mm,-31.82mm,0mm': a point as SolidWorks' status bar writes a centre."""
-    return ",".join(_measure_text(v) for v in (point.x, point.y, point.z))      # '0mm,44mm,-228mm': no trailing zeros
+    return ",".join(_measure_text(v, tiny=False) for v in (point.x, point.y, point.z))      # '0mm,44mm,-228mm': no trailing zeros
 
 
 def _area_text(value):
-    try:
-        shown, factor, unit = App.Units.Quantity(10.0, App.Units.Length).getUserPreferred()
-        value = value / (factor * factor)
-    except Exception:
-        unit = "mm"
-    return _trim(value) + unit + "^2"
+    return _measure_text(value, 2) + "^2"
 
 
 def _sketch_point(sketch, name):
@@ -1534,7 +1533,8 @@ def _one_readout(shape):
     kind = shape.ShapeType
     if kind == "Vertex":
         p = shape.Point
-        return "X: %s Y: %s Z: %s" % (_measure_text(p.x), _measure_text(p.y), _measure_text(p.z))
+        return "X: %s Y: %s Z: %s" % (_measure_text(p.x, tiny=False), _measure_text(p.y, tiny=False),
+                                      _measure_text(p.z, tiny=False))
     if kind == "Edge":
         curve = type(shape.Curve).__name__
         if curve == "Circle":
@@ -1618,14 +1618,20 @@ def sketch_readout(sketch):
     return selection_readout(sketch)
 
 
-def _measure_text(value):
-    """'45mm', '22.5mm': SolidWorks' status bar measurement, no trailing zeros, no space."""
-    try:
-        shown, factor, unit = App.Units.Quantity(10.0, App.Units.Length).getUserPreferred()
-        value, unit = value / factor, unit
-    except Exception:
-        unit = "mm"
-    return _trim(value) + unit
+def _measure_text(value, power=1, tiny=True):
+    """Use the panel's document unit even when FreeCAD would autoscale a sample."""
+    from . import pmlength
+    unit, factor = pmlength.unit()
+    shown = value / (factor ** power)
+    text = _trim(shown)
+    # A small feature may round to zero in metres or square metres.
+    # Keep it visible, ignoring coordinate noise below modelling tolerance.
+    # T3: fixed notation (never 1e-05m), and not for coordinates (a pointer 0.004 mm off an axis reads 0mm).
+    if tiny and text == "0" and abs(value) >= 1e-7 ** power:
+        import math
+        places = min(12, max(0, 2 - int(math.floor(math.log10(abs(shown))))))
+        text = ("%.*f" % (places, shown)).rstrip("0").rstrip(".")
+    return text + unit
 
 
 def hover_readout():
@@ -1665,14 +1671,7 @@ def hover_readout():
 
 
 def _coordinate_text(value):
-    """'-43.33mm': SolidWorks' pointer coordinate, two decimals and no space before the unit."""
-    try:
-        # the document's length unit, not one scaled to the value (FreeCAD writes 25 µm)
-        shown, factor, unit = App.Units.Quantity(10.0, App.Units.Length).getUserPreferred()
-        value = value / factor
-        return _trim(value) + unit          # SW 2024: '37.76mm', '37.7mm', '0mm'; the Units page decimals
-    except Exception:
-        return _trim(value) + "mm"
+    return _measure_text(value, tiny=False)
 
 
 def pointer_position(sketch):
@@ -1797,8 +1796,9 @@ class StatusInfo(QtWidgets.QLabel):
         self.setTextFormat(Qt.RichText)
         self.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
         self.linkActivated.connect(self._resolve)
-        self.linkHovered.connect(lambda link: self.setToolTip(
-            self.TIPS.get(link, self.OVER_TIP) if link else ""))
+        self._readout_tip = ""
+        self._hover_link = ""
+        self.linkHovered.connect(self._hover_tip)
         self.plain = ""             # the text without markup, for checks and other readers
         self.last = (None, "")      # (sketch name, state) of the last refresh
         self.notice = ""            # the last one-shot notice shown, for checks
@@ -1825,11 +1825,17 @@ class StatusInfo(QtWidgets.QLabel):
         except Exception as error:
             App.Console.PrintWarning("FreeCAD: Display/Delete Relations not opened: %s\n" % error)
 
-    def _markup(self, text):
+    def _hover_tip(self, link):
+        self._hover_link = link
+        self.setToolTip(self.TIPS.get(link, self._readout_tip))
+
+    def _markup(self, text, state=""):
         html = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("    ", "&nbsp;" * 4)
         for words, link in (("Over Defined", "over"), ("No Solution Found", "unsolved"),
                             ("Invalid Solution Found", "invalid")):
-            if words not in text:
+            # A sketch or sheet label can contain a warning phrase. Only
+            # the actual solver state may become a warning link.
+            if state != words or words not in text:
                 continue
             red = "#ff6b6b" if style.dark() else "#e00000"
             # SolidWorks puts its yellow warning triangle in front of the red words
@@ -1885,6 +1891,7 @@ class StatusInfo(QtWidgets.QLabel):
     def refresh(self):
         text = ""
         sketching = False
+        state = ""
         try:
             gdoc = Gui.ActiveDocument
             if gdoc is not None:
@@ -1906,6 +1913,7 @@ class StatusInfo(QtWidgets.QLabel):
                 elif _sketch3d_open() is not None:
                     # fix311: SolidWorks' 3D sketch: its defined state and "Editing 3DSketch1", not "Editing Part"
                     obj3, state3 = _sketch3d_open()
+                    state = state3
                     text = "Editing " + obj3.Label
                     if state3:
                         text = state3 + "    " + text
@@ -1925,10 +1933,21 @@ class StatusInfo(QtWidgets.QLabel):
             text = ""
         if sketching != self.fast.isActive():
             self.fast.start() if sketching else self.fast.stop()
-        changed = text != self.plain
+        # A resize can change which complete fields fit even if the cursor
+        # and the underlying sketch data have stayed still.
+        # A stationary cursor may leave the visible text identical when
+        # the palette changes. Rebuild the embedded warning colour too.
+        tone = style.dark() if state in self.BAD else None
+        changed = (text != self.plain or tone != getattr(self, "_warning_dark", None)
+                   or (sketching and getattr(self, "_fit_width", 0) != self.width()))
+        self._warning_dark = tone
         if changed:
             self.plain = text
-            self.setText(self._markup(text))
+            shown = text
+            if sketching and text and self.width() < getattr(self, "_sketch_width", 0):
+                shown = self._fit_readout(text, state)
+            else:
+                self.setText(self._markup(text, state))
         self._hold_width(sketching)
         # Qt can repaint the new measurement before the queued status-bar
         # layout has widened its label. Keep the controls anchored on the right.
@@ -1936,20 +1955,65 @@ class StatusInfo(QtWidgets.QLabel):
             bar = self.parentWidget()
             if isinstance(bar, QtWidgets.QStatusBar) and bar.layout() is not None:
                 bar.layout().activate()
+        if changed:
+            self._fit_width = self.width()
+            if sketching and text and super().sizeHint().width() > self.width():
+                shown = self._fit_readout(text, state)
+            if shown != text:
+                from html import escape
+                self._readout_tip = "<qt>%s</qt>" % escape(text)
+            else:
+                self._readout_tip = ""
+            if self._hover_link:
+                # A solve can change warnings before the pointer moves.
+                self._hover_link = {"Over Defined": "over", "No Solution Found": "unsolved",
+                                    "Invalid Solution Found": "invalid"}.get(state, "") if shown else ""
+            self.setToolTip(self.TIPS.get(self._hover_link, self._readout_tip))
+
+    def _fit_readout(self, text, state):
+        # Skip the expensive rich-text layout for obviously oversized fields.
+        # QLabel still measures the final candidate including icons and padding.
+        short = text.removesuffix(" (Locked Focus)")
+        prefix, sep, editing = short.partition("    Editing ")
+        title = "Editing " + editing if sep else short
+        available = self.contentsRect().width()
+        metrics = self.fontMetrics()
+        for candidate in dict.fromkeys((text, short, prefix, (state + "    " + title) if state else title)):
+            if not candidate or metrics.horizontalAdvance(candidate) > available:
+                continue
+            self.setText(self._markup(candidate, state))
+            if super().sizeHint().width() <= self.width():
+                return candidate
+        fallback = state or title
+        self.setText(self._markup(fallback, state))
+        return fallback
+
+    def sizeHint(self):
+        # Keep the widest sketch readout as a preference. A hard minimum
+        # forces Qt to put the mouse and units controls on top of the text.
+        size = super().sizeHint()
+        size.setWidth(max(size.width(), getattr(self, "_sketch_width", 0)))
+        return size
 
     def _hold_width(self, sketching):
         """SolidWorks: while a sketch is open the coordinates change at every move and "Editing Sketch1" stays
         where it is. The field only grows while sketching and goes back when the sketch closes. Without the
         Simplified Interface label beside it, SolidWorks leaves a wide gap before the units box (shots/01)."""
         try:
-            base = 150
-            want = self.sizeHint().width()
-            self.setMinimumWidth(max(self.minimumWidth(), want, base) if sketching else base)
+            held = getattr(self, "_sketch_width", 0)
+            want = self.sizeHint().width() if sketching else 0
+            if held != want:
+                self._sketch_width = want
+                self.updateGeometry()
             beside = self.parentWidget().findChild(QtWidgets.QWidget, "SWSimplifiedInterface") \
                 if self.parentWidget() is not None else None
             # sbgaps-1127: Ati's SolidWorks 2024 (11-27) leaves about 125 px from "Editing Assembly" to "MMGS"; 84 px
             # here (with the units box's own padding and the bar's spacing) came to about 190, "very spread apart"
             gap = scaled(12) if beside is not None and beside.isVisible() else scaled(16)
+            if sketching:
+                # Give up the spacer before clipping a solver warning.
+                # Qt still keeps its own gap before the mouse control.
+                gap = min(gap, max(0, self.width() - self.minimumWidth()))
             if self.contentsMargins().right() != gap:
                 self.setContentsMargins(0, 0, gap, 0)
         except Exception as _fw_err:
