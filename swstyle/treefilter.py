@@ -15,12 +15,6 @@ sits under a matching row stays in view too). The choices are kept in Mod/FreeWo
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -341,7 +335,7 @@ if Gui is not None:
             Gui.addCommand(COMMAND, _Command())
         header = _header()
         if header is None and tries > 0:
-            _startq().later(1500, lambda: install(tries - 1))     # the left pane comes later
+            QtCore.QTimer.singleShot(1500, lambda: install(tries - 1))     # the left pane comes later
             return
         if header is not None and FUNNEL[0] is None:
             FUNNEL[0] = _FunnelClick(header)

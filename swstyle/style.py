@@ -322,47 +322,18 @@ DARK_VIEW_LIGHTS = ((LIGHTS, "Boolean", "EnableBacklight", True),
                     (LIGHTS, "Unsigned Long", "BacklightColor", 0xFFFFFFFF))
 
 
-# look-053: SOLIDWORKS' default lights follow the view (a face turned toward you brightens as you
-# rotate; no face goes black). 0.5.3 pinned them to the model in the Light theme, so the part's
-# front face stayed dark (#51535f) in every view. Mod/FreeWorks LightsLockedToModel = True brings
-# the pinned lights back (off by default).
-LOCKED_LIGHTS = "LightsLockedToModel"
-
-
 def model_lights(name=None):
-    """Lights pinned to the model (the 0.5.3 Light scene on the 26.3 renderer): only when
-    LightsLockedToModel is on."""
-    try:
-        wanted = paths.params().GetBool(LOCKED_LIGHTS, False)
-    except Exception:
-        wanted = False
-    return (wanted and (name or current_theme()) == "Light" and current_scene() in (-1, 0)
+    """Default Light scene on the 26.3 renderer."""
+    return ((name or current_theme()) == "Light" and current_scene() in (-1, 0)
             and tuple(map(int, App.Version()[:2])) >= (26, 3))
 
 
-# look-053: SOLIDWORKS' part shading on the 26.3 renderer, lights following the view, fitted to
-# Ati's SOLIDWORKS 2024 shots of a box in *Trimetric (FE-3: top #b8bdd3, front #51535f, right
-# #7d8093; measured here: #b1b6d0, #51535f, #7d8093) and the isometric plate (#a0a5bb, #51545f,
-# #7c8092; here #b3b8d3, #51535f, #76798b). One key light from the upper right in front of the
-# viewer plus SOLIDWORKS' strong ambient: a face turned away from the key keeps #51535f, never
-# black. The ambient part of new parts is the part colour's shadow tone (0x51535F).
-SW_VIEW_LIGHTS = ((VIEW, "Unsigned Long", "DefaultSpecularColor", 0x1A1A1AFF),
-                  (VIEW, "Integer", "DefaultShapeShininess", 10),
-                  (VIEW, "Unsigned Long", "DefaultAmbientColor", 0x51535FFF),
-                  (LIGHTS, "Integer", "AmbientLightIntensity", 100),
-                  (LIGHTS, "Unsigned Long", "AmbientLightColor", 0xFFFFFFFF),
-                  (LIGHTS, "Boolean", "EnableHeadlight", True),
-                  (LIGHTS, "String", "HeadlightDirection", "(-0.372,-0.677,-0.635)"),
-                  (LIGHTS, "Integer", "HeadlightIntensity", 73),
-                  (LIGHTS, "Unsigned Long", "HeadlightColor", 0xFFFFFFFF),
-                  (LIGHTS, "Boolean", "EnableFillLight", False),
-                  (LIGHTS, "Boolean", "EnableBacklight", False))
-
-
 def view_lights(name=None):
-    """The lights on the 26.3 renderer: SOLIDWORKS' view-following shading (SW_VIEW_LIGHTS) for every
-    theme, or the 0.5.3 model-pinned Light scene when LightsLockedToModel is on. Earlier releases keep
-    the old renderer's settings."""
+    """Balance the native directional lights on the 26.3 renderer.
+
+    Adjust the key independently on dark scenes, which also have a left
+    light. Retain the old renderer's settings on earlier releases.
+    """
     dark_view = scene_dark(name)
     base = DARK_VIEW_LIGHTS if dark_view else ((LIGHTS, "Boolean", "EnableBacklight", False),)
     if tuple(map(int, App.Version()[:2])) < (26, 3):
@@ -376,14 +347,8 @@ def view_lights(name=None):
         # A narrow reflection from the fill light brightens the top at
         # Trimetric without washing it out in Top or Isometric. Only change
         # the defaults for new objects, never an existing shape's material.
-        # look-053 r2: also put back what SW_VIEW_LIGHTS changes (stock ambient for new parts, the
-        # head and fill lights on), so switching LightsLockedToModel on gives 0.5.3's look exactly.
         return ((VIEW, "Unsigned Long", "DefaultSpecularColor", 0x838383FF),
                 (VIEW, "Integer", "DefaultShapeShininess", 71),
-                (VIEW, "Unsigned Long", "DefaultAmbientColor", 0x555555FF),
-                (LIGHTS, "Boolean", "EnableHeadlight", True),
-                (LIGHTS, "Unsigned Long", "HeadlightColor", 0xFFFFFFFF),
-                (LIGHTS, "Boolean", "EnableFillLight", True),
                 (LIGHTS, "Integer", "AmbientLightIntensity", 100),
                 (LIGHTS, "Unsigned Long", "AmbientLightColor", 0xDBE3FFFF),
                 (LIGHTS, "String", "HeadlightDirection", "(-0.705734,0.029273,-0.707872)"),
@@ -394,8 +359,16 @@ def view_lights(name=None):
                 (LIGHTS, "String", "BacklightDirection", "(0.963562,0.157251,0.216381)"),
                 (LIGHTS, "Integer", "BacklightIntensity", 25),
                 (LIGHTS, "Unsigned Long", "BacklightColor", 0xFFFFFFFF))
-    # look-053: every theme gets SOLIDWORKS' shading (SOLIDWORKS' Dark keeps the same part look).
-    return SW_VIEW_LIGHTS
+    if dark_view:
+        key, level, fill, amount = "(-0.50,-0.497,-0.644)", 96, "(0,0,-1)", 38
+    else:
+        key, level, fill, amount = "(-0.56,-0.48,-0.346)", 81, "(0.07,-0.008,-0.699)", 70
+    return base + ((LIGHTS, "Integer", "AmbientLightIntensity", 20),
+                   (LIGHTS, "Unsigned Long", "AmbientLightColor", 0xFFFFFFFF),
+                   (LIGHTS, "String", "HeadlightDirection", key),
+                   (LIGHTS, "Integer", "HeadlightIntensity", level),
+                   (LIGHTS, "String", "FillLightDirection", fill),
+                   (LIGHTS, "Integer", "FillLightIntensity", amount))
 
 
 _applied_style = None     # the Qt style set_theme put in place (Qt hides it behind QStyleSheetStyle)
@@ -1422,21 +1395,9 @@ def _dialog_qss():
 
 
 def qss():
-    """Keep the compact bar unless the host supplies 26.3's native mouse hints."""
-    hint = None
-    if App.GuiUp:
-        import FreeCADGui as Gui
-        win = Gui.getMainWindow()
-        if win is not None:
-            hint = win.findChild(QtWidgets.QLabel, "hintLabel")
-    native = hint is not None and hint.inherits("Gui::InputHintWidget")
-    scale = ui_scale()
-    sheet = fill(QSS_TEMPLATE, status_h="%dpx" % round((28 if native else 22) * scale))
-    if native:
-        # Qt reserves five pixels around the row. Remove the top whitespace
-        # in the 26 px hint table so its 22 px mouse fits without resizing
-        # the bar on every tool change. Keep the host's markup untouched.
-        sheet += "\nQStatusBar QLabel#hintLabel { min-height: 0px; margin-top: -%dpx; }\n" % round(3 * scale)
+    """The main window's style sheet for the current theme. The status bar is 22 px: Ati's SolidWorks 2026
+    recording has its 12 px text in a 21-22 px bar; at 16 px the text was cut off at the bottom."""
+    sheet = fill(QSS_TEMPLATE, status_h="%dpx" % int(round(22 * ui_scale())))
     try:
         if dark():
             sheet += fill(DARK_QSS)

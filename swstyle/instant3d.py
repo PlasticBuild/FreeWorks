@@ -151,17 +151,6 @@ def depth_handle(feature, face):
     return None
 
 
-def _value_text(v, unit, doc=None):
-    """T3/CG-1153: lengths in the part's unit and decimals (FreeCAD's UserString follows the live schema)."""
-    if unit == App.Units.Length:
-        try:
-            from . import pmlength
-            return pmlength.doc_length_text(v, doc=doc)
-        except Exception:
-            pass
-    return App.Units.Quantity(v, unit).UserString
-
-
 class _SketchDatum:
     """A driving length dimension of an extrude's sketch, as Instant3D sees it: its value as Value
     (SolidWorks: drag a side face of an extrude and the sketch dimension behind it follows)."""
@@ -1660,7 +1649,7 @@ class _Instant3D:
         if self.parts is None:
             return
         unit = App.Units.Angle if self.target is not None and self.target[1] == "Angle" else App.Units.Length
-        self.parts[2].string.setValue(_value_text(v, unit))
+        self.parts[2].string.setValue(App.Units.Quantity(v, unit).UserString)
 
     def release(self):
         if self.drag is None:
@@ -2080,7 +2069,7 @@ class _SketchDims(_Instant3D):
         if c.Type == "Angle":
             return App.Units.Quantity(math.degrees(v), App.Units.Angle).UserString
         prefix = "R" if c.Type == "Radius" else ("\u00d8" if c.Type == "Diameter" else "")
-        return prefix + _value_text(v, App.Units.Length, self.sketch_obj.Document)
+        return prefix + App.Units.Quantity(v, App.Units.Length).UserString
 
     def clear(self):
         self.close_editor()

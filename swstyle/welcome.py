@@ -731,13 +731,7 @@ class WelcomeDialog(QtWidgets.QDialog):
     TABS = ("Home", "Recent", "Learn", "Alerts")
 
     def __init__(self, parent=None):
-        try:
-            from . import teardown
-            teardown.sweep_wrappers("welcome")      # newsfix: drop dead layout-item wrappers before building
-        except Exception as _fw_err:
-            _fw_log("welcome.py:sweep", _fw_err)
         super().__init__(parent or Gui.getMainWindow())
-        self._held = []     # welcomefix-1217: see _hold_children
         self.setObjectName("SWWelcome")
         self.setWindowTitle(tr("Welcome - FreeCAD"))
         self.resize(760, 520)
@@ -748,7 +742,6 @@ class WelcomeDialog(QtWidgets.QDialog):
         self.tabs.addTab(self._recent(), tr("Recent"))
         self.tabs.addTab(self._learn(), tr("Learn"))
         self.tabs.addTab(self._alerts(), tr("Alerts"))
-        self.tabs.currentChanged.connect(self._tab_shown)   # newsfix: the news is fetched when Alerts is opened
         lay.addWidget(self.tabs, 1)
         bottom = QtWidgets.QHBoxLayout()
         setup = QtWidgets.QPushButton(tr("Setup..."), self)
@@ -771,31 +764,6 @@ class WelcomeDialog(QtWidgets.QDialog):
         lay.addLayout(bottom)
         from . import macwelcome       # macOS: title bar, tab capsule and islands as the main window's
         macwelcome.dress(self)
-        self._hold_children()
-
-    def _hold_children(self):
-        """welcomefix-1217: keep a Python reference to every layout and widget the dialog built, so none of
-        their PySide wrappers can be released before Qt tears the dialog down. A start-up crash (about 1 in 20
-        starts on 26.3, also in 0.5.3) was PySide releasing a nested layout's wrapper (a _heading_row returned
-        as a temporary) while Qt deleted the closed Welcome."""
-        try:
-            self._held = [o for o in self.findChildren(QtCore.QObject) if isinstance(o, QtCore.QObject)]
-        except RuntimeError:
-            self._held = []
-
-    def refresh(self):
-        """welcomefix-1217: the Welcome is kept and shown again (no delete on close): bring its lists up to date."""
-        for fill in (self._fill_home, self._fill_recent, lambda: self._fill_alerts(fetch=False)):
-            try:
-                fill()
-            except Exception as _fw_err:
-                _fw_log("welcome.py:refresh", _fw_err)
-        try:
-            self.no_startup.setChecked(not at_startup())
-            self.setup_box.setVisible(not paths.params().GetBool(SETUP_DONE, True))
-        except RuntimeError:
-            pass
-        self._hold_children()       # the fills may have made new rows
 
     # ---- Home
     def _home(self):
@@ -970,9 +938,6 @@ class WelcomeDialog(QtWidgets.QDialog):
         QtCore.QTimer.singleShot(0, self._fit_after_setup)
 
     def _fit_after_setup(self):
-        from .widgets import alive
-        if not alive(self):         # welcomefix-1217: a queued call after the dialog went away
-            return
         try:
             height = max(520, self.minimumSizeHint().height(), self._home_height())
             if self.height() > height:
@@ -1237,27 +1202,17 @@ class WelcomeDialog(QtWidgets.QDialog):
         self.alerts.setObjectName("SWWelcomeAlertsText")
         self.alerts.setOpenExternalLinks(True)
         lay.addWidget(self.alerts, 1)
-        self._fill_alerts(fetch=False)
+        self._fill_alerts()
         return w
 
-    def _tab_shown(self, index):
-        try:
-            page = self.tabs.widget(index)
-            if page is not None and page.objectName() == "SWWelcomeAlerts":
-                self._fill_alerts(fetch=True)
-        except RuntimeError:
-            pass
-
-    def _fill_alerts(self, fetch=True):
-        """newsfix (PC gate sq3qg5 p023/p131): the news download (a QNetworkAccessManager) is no longer started while
-        the Welcome is built at start-up; it starts when the Alerts tab is opened (or Help > News)."""
+    def _fill_alerts(self):
         try:
             from . import helpmenu
             if not helpmenu.news_wanted():
                 self.alerts.setHtml(alerts_html(""))
                 return
             self.alerts.setHtml(alerts_html(helpmenu.news_html()))
-            if helpmenu._NEWS["items"] is None and fetch:
+            if helpmenu._NEWS["items"] is None:
                 from .widgets import alive
                 # the dialog may be closed (and deleted) before the news arrives
                 helpmenu.fetch_news(lambda: self.alerts.setHtml(alerts_html(helpmenu.news_html()))
@@ -1323,25 +1278,16 @@ def close_for_document():
         box.close()
 
 
-def _forget_box(*_):
-    """welcomefix-1217: the dialog is gone (main window closing): drop the module's reference."""
-    _open[:] = []
-
-
 def show(tab=0):
     """Opens the Welcome dialog (one at a time) on the tab index given; returns it."""
     from .widgets import alive
-    # welcomefix-1217: one Welcome per session, hidden on close and shown again (it was deleted on close,
-    # WA_DeleteOnClose, and PySide crashed now and then while Qt tore it down: about 1 start in 20 on 26.3).
-    box = _open[0] if _open and alive(_open[0]) else None
+    box = _open[0] if _open and alive(_open[0]) and _open[0].isVisible() else None
     fresh = box is None
     if box is None:
         box = WelcomeDialog()
+        box.setAttribute(Qt.WA_DeleteOnClose, True)
+        _closer.watch(box)
         _open[:] = [box]
-        box.destroyed.connect(_forget_box)
-    elif not box.isVisible():
-        box.refresh()
-    _closer.watch(box)
     _closer.start()
     box.tabs.setCurrentIndex(tab)
     box.show()

@@ -2474,15 +2474,15 @@ def _general():
         ("Software updates", [
             BoolFn("UpdateCheck", "Check for updates automatically", lambda: _fw().GetBool("UpdateCheck", True),
                    lambda v: _fw().SetBool("UpdateCheck", bool(v)),
-                   "Off: no check at start-up (Help > Check for Updates still works)"),
-            TextFn("UpdateRepo", "Update repository (owner/name)", lambda: _fw().GetString("UpdateRepo", "") or "PlasticBuild/FreeWorks",
+                   "Off: FreeCAD never looks for a newer version by itself"),
+            TextFn("UpdateRepo", "Update repository (owner/name)", lambda: _fw().GetString("UpdateRepo", ""),
                    lambda v: _fw().SetString("UpdateRepo", v), "The GitHub repository the updates come from"),
             TextFn("UpdateToken", "Access token", lambda: _fw().GetString("UpdateToken", ""),
                    lambda v: _fw().SetString("UpdateToken", v),
                    "A GitHub token with read access, needed for a private repository; kept in this FreeCAD's "
                    "user settings", secret=True),
             Button("Check for Updates Now", lambda d: __import__("swstyle.selfupdate", fromlist=["x"]).check_now(d),
-                   "Opens Help > Check for Updates: installed and latest version, Install Update"),
+                   "Looks now, whatever the switch says"),
             Button("Go Back to Previous Version", lambda d: __import__("swstyle.selfupdate", fromlist=["x"]).go_back(d),
                    "Puts back the version kept at the last update, the next time FreeCAD starts"),
         ]),

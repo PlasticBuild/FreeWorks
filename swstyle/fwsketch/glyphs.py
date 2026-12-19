@@ -16,12 +16,6 @@
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from .. import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -170,7 +164,7 @@ def install(sizes=None):
         now = icon_size()
         try:
             from PySide import QtCore as _qc
-            _startq().later(4000, lambda: install(sorted(set(SIZES) | {icon_size()})))
+            _qc.QTimer.singleShot(4000, lambda: install(sorted(set(SIZES) | {icon_size()})))
             sizes = [now]
         except Exception:
             sizes = sorted(set(SIZES) | {now})

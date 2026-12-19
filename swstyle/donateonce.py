@@ -24,12 +24,6 @@ TEXT = (
 )
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _params():
     return FreeCAD.ParamGet(PREF_GROUP)
 
@@ -130,7 +124,7 @@ def _schedule(delay, after_busy):
         return
     from PySide import QtCore
     _pending = True
-    _startq().later(delay, lambda: _try_note(after_busy))
+    QtCore.QTimer.singleShot(delay, lambda: _try_note(after_busy))
 
 
 def install():

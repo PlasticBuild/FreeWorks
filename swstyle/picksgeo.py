@@ -5,12 +5,7 @@ SolidWorks keeps a fillet's or chamfer's edges when a feature is reordered, supp
 back. FreeCAD names them (Edge4) and its naming can lose or swap them when the base under the
 feature changes. signature() records where a pick is (a point in its middle, its direction or
 normal, its size); match() finds the edge or face of the new base that holds that point and runs
-the same way, the closest in size first.
-
-1096: a pick is only found again on the SAME element (lostrefs: same birth in FreeCAD's element
-history). When the picked face or edge was deleted, a look-alike nearby (another pocket's floor,
-another hole's rim) is not taken: the feature keeps its error and asks for the pick again, as
-SolidWorks does."""
+the same way, the closest in size first."""
 
 _FW_SEEN = set()
 
@@ -111,49 +106,11 @@ def dressups(objs):
         sigs = [(sub, signature(base.Shape, sub)) for sub in subs]
         if all(s is not None for _sub, s in sigs):
             _good[key] = sigs
-            _good_maps[key] = [_mapped(base.Shape, sub) for sub in subs]
             out.append((obj, base, sigs))
     return out
 
 
 _good = {}      # (document, feature) -> its picks' signatures the last time its base built
-_good_maps = {}  # (document, feature) -> its picks' history names (lostrefs) at that time
-
-
-def _mapped(shape, sub):
-    try:
-        from . import lostrefs
-        return lostrefs.mapped(shape, sub)
-    except Exception:
-        return None
-
-
-def _allowed(old_map, shape, sub, exact, obj=None, prop="", old_sub="", quiet=False):
-    """lostrefs's rule: sub may stand for the remembered pick (see lostrefs)."""
-    try:
-        from . import lostrefs
-    except Exception:
-        return exact            # no guard module: only exact matches
-    if quiet:
-        verdict = lostrefs.same(old_map, shape, sub)
-        return verdict is True or (verdict is None and exact)
-    return lostrefs.allow(old_map, shape, sub, exact, "picksgeo", getattr(obj, "Label", ""), prop, old_sub)
-
-
-def found_again(obj, base_shape, sigs, quiet=True):
-    """[sub] for obj's remembered dress-up picks on base_shape, None where a pick is not found or is
-    another element (lostrefs)."""
-    maps = _good_maps.get((obj.Document.Name, obj.Name)) or [None] * len(sigs)
-    out = []
-    for (sub, sig), old_map in zip(sigs, maps):
-        got = match(base_shape, sig)
-        exact = got is not None
-        if got is None:
-            got = match_near(base_shape, sig)
-        if got is not None and not _allowed(old_map, base_shape, got, exact, obj, "Base", sub, quiet):
-            got = None
-        out.append(got)
-    return out
 
 
 def remembered(obj):
@@ -176,9 +133,9 @@ def repick(saved):
             base, subs = obj.Base
             if base is None or "Invalid" in base.State:
                 continue        # an old shape: matching on it would pick the wrong faces
-            # where they are now: exact, else (an earlier feature changed size) the nearest like
-            # edge; either only when it is the same element (1096: never another hole's)
-            want = found_again(obj, base.Shape, sigs, quiet=False)
+            want = [match(base.Shape, sig) for _sub, sig in sigs]
+            if None in want:          # the earlier feature changed size: the nearest like edge
+                want = [w or match_near(base.Shape, sig) for w, (_sub, sig) in zip(want, sigs)]
             if None in want:
                 continue
             if list(subs) == want and "Invalid" not in obj.State:
@@ -261,7 +218,7 @@ def remember_links(objs):
                     if sig is None:
                         got = None
                         break
-                    got.append((o.Name, s, sig, _rel(o.Shape, sig[1]), _mapped(o.Shape, s)))
+                    got.append((o.Name, s, sig, _rel(o.Shape, sig[1])))
                 if got:
                     rec[p] = got
             if rec:
@@ -342,15 +299,11 @@ def repick_links(objs):
                 for item in items:
                     oname, sig = item[0], item[2]
                     rel = item[3] if len(item) > 3 else None
-                    old_map = item[4] if len(item) > 4 else None
                     o = doc.getObject(oname)
                     if o is None or "Invalid" in o.State:
                         new = None
                         break
-                    exact = match(o.Shape, sig)
-                    m = exact or match_near(o.Shape, sig, rel)
-                    if m is not None and not _allowed(old_map, o.Shape, m, exact is not None, obj, p, item[1]):
-                        m = None        # 1096: another element; the feature keeps its error
+                    m = match_near(o.Shape, sig, rel)
                     if m is None:
                         new = None
                         break

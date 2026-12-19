@@ -17,12 +17,6 @@ Options: User Parameter:BaseApp/Preferences/Mod/SolidWorksStyle  TabsOnGraphicsA
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -299,7 +293,7 @@ def apply(shell, value=None):
         _fw_log("tabstrip.py:281", _fw_err)
     _state["geometry"] = None
     QtCore.QTimer.singleShot(0, place)
-    _startq().later(200, place)
+    QtCore.QTimer.singleShot(200, place)
     if value and _state["timer"] is None:
         t = QtCore.QTimer(shell.window)
         t.setObjectName("FW_TabStripWatch")

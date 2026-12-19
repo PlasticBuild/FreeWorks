@@ -296,13 +296,6 @@ class AddInsDialog(QtWidgets.QDialog):
         self.switch.clicked.connect(self._switch_interface)
         self.interface.setBuddy(self.switch)
         row.addWidget(self.switch)
-        # GitHub #21: optional listing in FreeCAD's Addon Manager, only after the user confirms (off by default)
-        self.listing = QtWidgets.QPushButton(self)
-        self.listing.setObjectName("SWAddInsListing")
-        self.listing.setAutoDefault(False)
-        self.listing.setToolTip("Adds or removes this add-on's line in Addon Manager > Custom repositories. Asks first.")
-        self.listing.clicked.connect(self._listing)
-        row.addWidget(self.listing)
         lay.addLayout(row)
         self._interface_status()
         self.tree = QtWidgets.QTreeWidget(self)
@@ -340,24 +333,6 @@ class AddInsDialog(QtWidgets.QDialog):
         self.interface.setText((tr("%s is active until restart") if pending else tr("%s is active")) % name)
         self.switch.setText(tr("Restart or Keep Add-on...") if pending else tr("Switch to Stock FreeCAD..."))
         self.switch.setToolTip(tr("Manage the interface at the next start. Files and settings are kept."))
-        if getattr(self, "listing", None) is not None:
-            self._listing_status()
-
-    def _listing_status(self):
-        try:
-            from . import addonlisting
-            self.listing.setText(addonlisting.button_text())
-        except Exception as _fw_err:
-            self.listing.setText("Show in Addon Manager...")
-            _fw_log("addins.py:listing_status", _fw_err)
-
-    def _listing(self):
-        try:
-            from . import addonlisting
-            addonlisting.run(self)
-        except Exception as error:
-            QtWidgets.QMessageBox.information(self, "Addon Manager", "The Addon Manager entry was not changed (%s)." % error)
-        self._listing_status()
 
     def _switch_interface(self):
         from . import stockswitch
@@ -533,15 +508,8 @@ def show():
     box = AddInsDialog()
     _open[:] = [box]
     box.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
-    from . import deleteguard     # crashclass-r1: no dead dialog kept in _open after Qt deletes it
-    deleteguard.forget_on_destroy(box, _forget)
     box.show()
     return box
-
-
-def _forget(key):
-    if _open and id(_open[0]) == key:
-        _open[:] = []
 
 
 class AddInsCommand:

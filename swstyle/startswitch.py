@@ -123,7 +123,6 @@ class SwitchPill(QtWidgets.QFrame):
         lay.addWidget(QtWidgets.QLabel("Start screen:", self))
         group = QtWidgets.QButtonGroup(self)
         group.setExclusive(True)
-        self.group = group      # startpage-fix-1217: the crash was this group's wrapper, released under StartView's delete
         self.buttons = {}
         for key, text, tip in (("welcome", TO_WELCOME, "The Welcome screen, now and at start-up."),
                                ("start", TO_START, "FreeCAD's Start page, now and at start-up.")):
@@ -179,7 +178,7 @@ def use_welcome():
     welcome.show()
     # later, not now: the click came from a button on the Start page itself, and a Start page opened only
     # just now still has FreeCAD's own timers running (a close then crashed FreeCAD in StartGui's slot)
-    wait = max([0.0] + [SAFE_AGE - (time.monotonic() - _born(v)) for v in start_views()])
+    wait = max([0.0] + [SAFE_AGE - (time.monotonic() - getattr(v, "_fw_born", 0.0)) for v in start_views()])
     QtCore.QTimer.singleShot(int(wait * 1000), _close_if_welcome)
 
 
@@ -208,64 +207,16 @@ def open_start_page():
     QtCore.QTimer.singleShot(400, decorate_all)
 
 
-# startpage-fix-1217: about 1 start in 50 (FreeCAD 26.3, xvfb) crashed after File > New, when FreeCAD deleted its Start
-# page: the switch pill (a Python-made widget inside the Start page) had its PySide wrapper released while Qt tore the page
-# down (Shiboken releaseWrapper SEGV, under StartGui). The pill is now taken out of the page before the page goes
-# (Close or deferred delete of the page or its sub-window: it is unparented, hidden and parked, owned by Python), nothing
-# of ours is kept on the page's own wrapper (no view._fw_* attributes), and the corner keeper is parentless (Python's).
-_DECOR = {}         # id(view) -> {"born": time, "corner": _Corner, "pill": SwitchPill}
-_PARKED = []        # pills taken out of Start pages that went away (Python-owned, never deleted by Qt)
-
-
-def _born(view):
-    entry = _DECOR.get(id(view))
-    return entry["born"] if entry else 0.0
-
-
 class _Corner(QtCore.QObject):
-    """Keeps the switch in the view's bottom right corner as the view resizes, and takes it out of the view before
-    the view is deleted (startpage-fix-1217)."""
+    """Keeps the switch in the view's bottom right corner as the view resizes."""
 
     def __init__(self, view, button):
-        super().__init__()          # parentless: Python owns it, Qt never deletes it with the page
+        super().__init__(view)
         self.view, self.button = view, button
-        self.sub = view.parentWidget()
         view.installEventFilter(self)
-        if self.sub is not None:
-            self.sub.installEventFilter(self)
         self.place()
 
-    def _in_sub(self):
-        try:
-            return self.view is not None and self.sub is not None and self.view.parentWidget() is self.sub
-        except RuntimeError:
-            return True
-
-    def detach(self):
-        """The page is going: the pill leaves it now, while every wrapper is still whole."""
-        key = id(self.view)
-        for target in (self.view, self.sub):
-            try:
-                if target is not None:
-                    target.removeEventFilter(self)
-            except RuntimeError:
-                pass
-        pill, self.button = self.button, None
-        try:
-            if pill is not None:
-                pill.hide()
-                pill.setParent(None)
-                _PARKED.append(pill)
-        except RuntimeError:
-            pass
-        self.view = self.sub = None
-        entry = _DECOR.pop(key, None)
-        if entry is not None:
-            _PARKED.append(entry["corner"])     # dropped from inside its own filter call: keep it alive
-
     def place(self):
-        if self.button is None or self.view is None:
-            return
         try:
             hint = self.button.sizeHint()
             self.button.resize(hint)
@@ -289,14 +240,7 @@ class _Corner(QtCore.QObject):
             return
 
     def eventFilter(self, obj, event):
-        kind = event.type()
-        if kind in (QtCore.QEvent.Close, QtCore.QEvent.DeferredDelete):
-            # r2 (review P1): a sub-window going while the page lives on elsewhere (undock, full screen moves the
-            # view out of it first) leaves the switch on the page; only the view's own sub-window counts
-            if self.button is not None and (obj is self.view or self._in_sub()):
-                self.detach()
-            return False
-        if obj is self.view and kind in (QtCore.QEvent.Resize, QtCore.QEvent.Show, QtCore.QEvent.LayoutRequest):
+        if event.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Show, QtCore.QEvent.LayoutRequest):
             QtCore.QTimer.singleShot(0, self.place)
         return False
 
@@ -314,14 +258,12 @@ def decorate(view):
     """The look's theme on one Start page, and the switch in its bottom right corner."""
     try:
         view.setStyleSheet(_sheet())
-        entry = _DECOR.get(id(view))
-        if entry is not None and entry["corner"].view is not view:
-            entry = None            # an old page's entry at a reused address
-        if entry is None and view.findChild(QtWidgets.QFrame, BUTTON) is None:
+        if view.findChild(QtWidgets.QFrame, BUTTON) is None:
+            view._fw_born = time.monotonic()
             pill = SwitchPill(view, BUTTON, "start")
-            _DECOR[id(view)] = {"born": time.monotonic(), "corner": _Corner(view, pill), "pill": pill}
-        elif entry is not None:
-            entry["corner"].place()
+            view._fw_corner = _Corner(view, pill)
+        else:
+            view._fw_corner.place()
     except (RuntimeError, AttributeError) as _fw_err:
         _fw_log("startswitch.py:decorate", _fw_err)
 

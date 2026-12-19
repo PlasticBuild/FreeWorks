@@ -64,12 +64,6 @@ def bind(box, remove=None, clear=None):
     """The page's own way to take an item (row) or all of them out of this list."""
     _bound[id(box)] = (box, remove, clear)
     _watch(box)
-    # pmleak r1: the entry goes with its box like _filters below. Kept, the remove/clear callbacks
-    # (lambdas on the page's field helper) kept each closed Extrude page's field helpers and their widget wrappers.
-    try:
-        box.destroyed.connect(lambda *_a, k=id(box): _bound.pop(k, None))
-    except Exception:
-        pass
 
 
 def _bound_of(box):

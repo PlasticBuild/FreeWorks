@@ -20,12 +20,6 @@ ones read at the moment they matter (macro, import, backup, search).
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -537,4 +531,4 @@ def install():
     t.timeout.connect(_tick)
     t.start()
     _state["timer"] = t
-    _startq().later(3000, _hook_actions)
+    QtCore.QTimer.singleShot(3000, _hook_actions)

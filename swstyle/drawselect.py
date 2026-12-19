@@ -10,12 +10,6 @@ TechDraw dimension tool, the sheet sketch tools) instead of asking for a plane t
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -1413,7 +1407,7 @@ def start():
             commands.HOOKS.append(SheetHook())
     except Exception as error:
         App.Console.PrintWarning("FreeCAD: sheet sketch hook: %s\n" % error)
-    _startq().later(2000, hook_tree)
+    QtCore.QTimer.singleShot(2000, hook_tree)
     try:
         from . import drawpalette
         mdi = Gui.getMainWindow().findChild(QtWidgets.QMdiArea)

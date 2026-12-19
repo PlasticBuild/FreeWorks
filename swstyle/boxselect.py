@@ -21,12 +21,6 @@ works the SolidWorks way, and FreeCAD's Box Selection command (Shift+B) keeps it
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -1015,7 +1009,7 @@ def _start(tries=[0]):
     if sh is None or not hasattr(sh, "view_widget"):
         tries[0] += 1
         if tries[0] < 60:
-            _startq().later(500, _start)
+            QtCore.QTimer.singleShot(500, _start)
         return
     if BOX is None:
         BOX = BoxSelect(sh)

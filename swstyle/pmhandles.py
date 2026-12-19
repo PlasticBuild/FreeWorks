@@ -400,8 +400,7 @@ class PMHandle(instant3d._Instant3D):
     def _show_value(self, v):
         if self.parts is None:
             return
-        from . import instant3d
-        self.parts[2].string.setValue(instant3d._value_text(v, self.unit))
+        self.parts[2].string.setValue(App.Units.Quantity(v, self.unit).UserString)
 
     def _read(self):
         if isinstance(self.sink, tuple):

@@ -289,10 +289,7 @@ class OffsetChamferFeature:
                 include(b)
             else:
                 raise RuntimeError("Select the items for this chamfer again.")
-        shape = chamfer(base, obj.Mode, edges, faces, d1, d2)
-        if hasattr(shape, "Placement"):    # a failed rebuild may have left the base's placement here
-            obj.Placement = shape.Placement
-        obj.Shape = shape
+        obj.Shape = chamfer(base, obj.Mode, edges, faces, d1, d2)
 
     def onDocumentRestored(self, obj):
         self.setup(obj)

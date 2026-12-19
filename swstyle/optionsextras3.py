@@ -14,12 +14,6 @@ _FW_SEEN = set()
 
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _alive(obj):
     """False for None or an object deleted under its wrapper (teardown.alive, review 1119)."""
     from . import teardown
@@ -307,7 +301,7 @@ def install():
     _state["documents"] = _CameraDocuments()
     App.addDocumentObserver(_state["documents"])
     _sync_camera_timer()
-    _startq().later(4000, _wrap)
+    QtCore.QTimer.singleShot(4000, _wrap)
     try:
         from . import optionsextras4      # colours, macros, backups, import, search, mouse (features/153)
         optionsextras4.install()

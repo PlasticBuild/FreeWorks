@@ -315,11 +315,10 @@ def _face_picks(objs):
             got = []
             for sub in picks:
                 plain = sub.split(".")[-1].lstrip("?")
-                got.append((plain, picksgeo.signature(shape, plain), len(shape.Faces), shape.getElement(plain).Surface.TypeId,
-                            picksgeo._mapped(shape, plain)))
+                got.append((plain, picksgeo.signature(shape, plain), len(shape.Faces), shape.getElement(plain).Surface.TypeId))
         except Exception:
             continue
-        if all(sig is not None for _s, sig, _n, _k, _m in got):
+        if all(sig is not None for _s, sig, _n, _k in got):
             out.append((obj, base.Name, got))
     return out
 
@@ -341,19 +340,14 @@ def _follow_faces(saved, body):
             continue
         shape = base.Shape
         names = []
-        for plain, sig, count, kind, old_map in picks:
-            exact = picksgeo.match(shape, sig)
-            name = exact or picksgeo.match_near(shape, sig)
-            if name is not None and not picksgeo._allowed(old_map, shape, name, exact is not None, obj, "Faces", plain):
-                name = None     # 1096: another face (history differs): no look-alike, and no number fallback
-                break
+        for plain, sig, count, kind in picks:
+            name = picksgeo.match(shape, sig) or picksgeo.match_near(shape, sig)
             if name is None:
                 # a Scale or Move Face above changed the face's size or place but not the part's
                 # faces: the same face by number, when it is the same kind of surface
                 try:
-                    if len(shape.Faces) == count and shape.getElement(plain).Surface.TypeId == kind \
-                            and picksgeo._allowed(old_map, shape, plain, False, obj, "Faces", plain):
-                        name = plain    # (1096: only when its history says it is the same face)
+                    if len(shape.Faces) == count and shape.getElement(plain).Surface.TypeId == kind:
+                        name = plain
                 except Exception:
                     name = None
             if name is None:

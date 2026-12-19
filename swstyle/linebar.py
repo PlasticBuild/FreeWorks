@@ -6,12 +6,6 @@ setting is kept. Line Thickness and Line Style drop their list from the button."
 _FW_SEEN = set()
 
 
-def _startq():
-    """startq-1217: the add-on's one queue for delayed calls (one timer, not one per call)."""
-    from . import startq
-    return startq
-
-
 def _fw_log(site, err):
     """Log a swallowed error once per place (Log level: invisible in the Report view at normal level)."""
     try:
@@ -182,7 +176,7 @@ def _when_ready(tries=[0]):
     if mw is None or not mw.isVisible():
         if tries[0] < 100:
             tries[0] += 1
-            _startq().later(200, _when_ready)
+            QtCore.QTimer.singleShot(200, _when_ready)
         return
     tb = toolbar()
     if tb is not None and _params().GetBool(PARAM, False):
