@@ -1,5 +1,15 @@
 # Builds the release zip from the committed source whenever a version tag is pushed.
 # The zip is exactly `git archive` of the tag, with one top folder FreeWorks/, so it always matches the repository.
+#
+# Full release: when the tag's tree holds .github/release/<tag>/notes.md, the release is published as a full (not pre-)
+# release marked Latest, with that file as its notes (HTML comments removed, SHA-256 line added), and every file in
+# .github/release/<tag>/assets/ is attached next to the zip. .github/ is export-ignored, so none of this enters the zip.
+# Without that file the old behaviour stays: a pre-release with generated notes (never offered by the in-app updater).
+# Upgrader: for a full release, when tools/upgrader/source/FreeWorksUpgrader.csproj is in the tag's tree, a second job
+# builds FreeWorks-Upgrader.exe from that source (SDK pinned by its global.json, deterministic), checks it is
+# byte-identical to the reviewed exe pinned in .github/release/<tag>/upgrader.sha256, and attaches it with its
+# .sha256, plus tools/upgrader/FreeWorks-Update.FCMacro when present. tools/upgrader/ is export-ignored, so it is not
+# in the zip either.
 name: Release zip
 
 on:
@@ -12,6 +22,8 @@ permissions:
 jobs:
   zip:
     runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.notes.outputs.full }}
     steps:
       - uses: actions/checkout@v4
 
@@ -32,14 +44,81 @@ jobs:
           sha256sum "$ZIP" > "$ZIP.sha256"
           unzip -l "$ZIP" | tail -1
 
+      - name: Prepare the release notes
+        id: notes
+        run: |
+          DIR=".github/release/${GITHUB_REF_NAME}"
+          if [ ! -f "$DIR/notes.md" ]; then echo "full=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          ZIP="FreeWorks-${GITHUB_REF_NAME#v}.zip"
+          python3 .github/release/notes.py "$DIR/notes.md" "$ZIP.sha256" > release-notes.md
+          echo "full=true" >> "$GITHUB_OUTPUT"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
       - name: Attach it to the release
         env:
           GH_TOKEN: ${{ github.token }}
+          FULL: ${{ steps.notes.outputs.full }}
+          DIR: ${{ steps.notes.outputs.dir }}
         run: |
-          ZIP="FreeWorks-${GITHUB_REF_NAME#v}.zip"
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" "$ZIP" "$ZIP.sha256" --clobber
+          TAG="${GITHUB_REF_NAME}"
+          ZIP="FreeWorks-${TAG#v}.zip"
+          TITLE="FreeWorks ${TAG#v}"
+          if [ "$FULL" = "true" ]; then
+            set -- "$ZIP" "$ZIP.sha256"
+            if [ -d "$DIR/assets" ]; then for f in "$DIR"/assets/*; do [ -f "$f" ] && set -- "$@" "$f"; done; fi
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$@" --clobber
+              gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md --prerelease=false --draft=false --latest
+            else
+              gh release create "$TAG" "$@" --verify-tag --title "$TITLE" --notes-file release-notes.md --latest
+            fi
+            gh release view "$TAG" --json isPrerelease,isDraft,assets --jq '{isPrerelease,isDraft,assets:[.assets[].name]}'
+          elif gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" "$ZIP.sha256" --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" "$ZIP" "$ZIP.sha256" --verify-tag --prerelease \
-              --title "FreeWorks ${GITHUB_REF_NAME#v}" --generate-notes
+            gh release create "$TAG" "$ZIP" "$ZIP.sha256" --verify-tag --prerelease \
+              --title "$TITLE" --generate-notes
           fi
+
+  upgrader:
+    needs: zip
+    if: needs.zip.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Is there an upgrader in this tag?
+        id: has
+        run: |
+          if [ -f tools/upgrader/source/FreeWorksUpgrader.csproj ]; then echo "build=true" >> "$GITHUB_OUTPUT"; else echo "build=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/setup-dotnet@v4
+        if: steps.has.outputs.build == 'true'
+        with:
+          global-json-file: tools/upgrader/source/global.json
+
+      - name: Build FreeWorks-Upgrader.exe
+        if: steps.has.outputs.build == 'true'
+        run: |
+          dotnet --version
+          dotnet build tools/upgrader/source/FreeWorksUpgrader.csproj -c Release -o out
+          mkdir -p up
+          cp out/FreeWorks-Upgrader.exe up/
+          (cd up && sha256sum FreeWorks-Upgrader.exe > FreeWorks-Upgrader.exe.sha256 && cat FreeWorks-Upgrader.exe.sha256)
+          if [ -f tools/upgrader/FreeWorks-Update.FCMacro ]; then cp tools/upgrader/FreeWorks-Update.FCMacro up/; fi
+          # The build is deterministic: the exe must be byte-identical to the reviewed one, whose sha256 the release
+          # pins in .github/release/<tag>/upgrader.sha256 ("<sha256>  FreeWorks-Upgrader.exe"). No pin = no publish.
+          PIN=".github/release/${GITHUB_REF_NAME}/upgrader.sha256"
+          test -f "$PIN" || { echo "missing $PIN: pin the reviewed exe's sha256"; exit 1; }
+          WANT=$(awk '{print $1; exit}' "$PIN"); GOT=$(awk '{print $1}' up/FreeWorks-Upgrader.exe.sha256)
+          if [ "$WANT" != "$GOT" ]; then echo "built exe $GOT differs from the reviewed $WANT"; exit 1; fi
+          echo "exe matches the reviewed build"
+
+      - name: Attach it to the release
+        if: steps.has.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -- up/FreeWorks-Upgrader.exe up/FreeWorks-Upgrader.exe.sha256
+          if [ -f up/FreeWorks-Update.FCMacro ]; then set -- "$@" up/FreeWorks-Update.FCMacro; fi
+          gh release upload "${GITHUB_REF_NAME}" "$@" --clobber
